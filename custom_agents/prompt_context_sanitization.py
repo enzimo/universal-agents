@@ -73,6 +73,18 @@ def render_current_request_context(
         ]
     )
     lines.extend(_replied_message_block(getattr(task, "replied_message", None)))
+    root_req_context = getattr(meta, "root_request_context_text", None) if meta is not None else None
+    if isinstance(root_req_context, str) and root_req_context.strip():
+        lines.extend(
+            [
+                "",
+                "Root Request (read-only background; follow your delegated task instructions above):",
+                render_fenced_message_content(
+                    root_req_context.strip(),
+                    label="ROOT REQUEST",
+                ),
+            ]
+        )
     attachment_lines = _render_attachment_summary(getattr(task, "attachments", None))
     if attachment_lines:
         lines.append("")
@@ -168,6 +180,8 @@ def render_incoming_message_summary(
     header: Optional[MessageHeader],
     meta: Optional[MessageMeta],
     verified_sender_line: Optional[str] = None,
+    work_ledger: Any = None,
+    root_task_id: Optional[str] = None,
 ) -> str:
     """Render a compact envelope summary with verified sender attribution (never ``meta.from_agent_name``)."""
 
@@ -244,7 +258,16 @@ def render_incoming_message_summary(
 
         escalation = getattr(meta, "manager_escalation", None)
         if escalation is not None:
-            # These typed details carry the worker's choices and proposal; keep them strictly fenced (C08).
+            from custom_agents.worker_mediation import render_worker_need_context
+
+            # Typed worker mediation details + choices/proposals stay strictly fenced (A2, C08).
+            lines.extend(
+                render_worker_need_context(
+                    escalation,
+                    ledger=work_ledger,
+                    root_task_id=root_task_id,
+                )
+            )
             lines.append("Worker Escalation Context:")
             lines.append(
                 render_fenced_message_content(

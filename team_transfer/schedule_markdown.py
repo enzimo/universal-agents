@@ -17,6 +17,7 @@ _BLOCK = re.compile(r"^```yaml\s*\n(.*?)^```\s*$", re.MULTILINE | re.DOTALL)
 _EDITABLE = frozenset(
     {
         "schedule_name",
+        "fixed_message_text",
         "interval_ms",
         "cron_expression",
         "cron_timezone",

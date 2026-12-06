@@ -336,10 +336,11 @@ def build_delegated_task_request_body(
     delivery_ref: Optional[str] = None,
     delivery_mode: Optional[str] = None,
     topology: str = "hub_and_spoke",
-    instructions_blob_ref: Optional[Mapping[str, Any]] = None,
+    root_request_blob_ref: Optional[Mapping[str, Any]] = None,
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     reassignment: Optional[TaskRedispatchNoticeV1] = None,
+    decisions_ahead: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -374,14 +375,26 @@ def build_delegated_task_request_body(
         work["delivery_ref"] = delivery_ref.strip()
     if delivery_mode and delivery_mode in _VALID_DELIVERY_MODES:
         work["delivery_mode"] = delivery_mode
-    if instructions_blob_ref is not None:
-        work["root_request"] = dict(instructions_blob_ref)
+    if root_request_blob_ref is not None:
+        work["root_request"] = dict(root_request_blob_ref)
+    if decisions_ahead:
+        from team_services.decisions_ahead import validate_decisions_ahead
+
+        validated_decisions = validate_decisions_ahead(
+            list(decisions_ahead),
+            sender_authorized=True,
+        )
+        if validated_decisions:
+            work["decisions_ahead"] = [entry.to_wire_dict() for entry in validated_decisions]
 
     inline_instructions = str(instructions or "")
     if len(inline_instructions) > LONG_TEXT_MAX:
-        if instructions_blob_ref is None:
+        # C05: Never silently truncate or upload oversized lead delegation instructions as
+        # work.root_request; refuse loudly so callers pass large content by reference.
+        if origin == "delegation" or root_request_blob_ref is None:
             raise ValueError(
-                f"task.request instructions exceed {LONG_TEXT_MAX} chars without instructions_blob_ref"
+                f"task.request instructions ({len(inline_instructions)} chars) exceed {LONG_TEXT_MAX}; "
+                "pass large content by reference via attachment_ids (A<n>) or blob refs instead of inline instructions."
             )
         inline_instructions = inline_instructions[: LONG_TEXT_MAX - 64] + "\n...[full instructions in work.root_request]"
     if not inline_instructions.strip():
@@ -1044,6 +1057,11 @@ def _encode_escalation_choices(choices: Sequence[TaskQueryChoiceOption]) -> list
     return encoded
 
 
+MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES = frozenset(
+    {"input", "scope", "budget", "coordination", "help", "outside_help"}
+)
+
+
 def build_escalation_task_question_body(
     *,
     question_id: str,
@@ -1052,12 +1070,43 @@ def build_escalation_task_question_body(
     escalation: ManagerEscalationContext,
     sequence: int = 1,
 ) -> dict[str, Any]:
-    """Encode a blocking worker ``ManagerEscalationContext`` into a protocol 1 ``task.question`` body."""
+    """Encode a blocking worker ``ManagerEscalationContext`` into a protocol 1 ``task.question`` body (F7, C49)."""
+
+    from custom_agents.worker_mediation import build_worker_need_question_body
 
     esc_type = escalation.escalation_type
     purpose: dict[str, Any]
+    explicit_purpose_type = str(getattr(escalation, "question_purpose_type", None) or "").strip()
+    purpose_details = (
+        dict(getattr(escalation, "question_purpose_details", None) or {})
+        if isinstance(getattr(escalation, "question_purpose_details", None), Mapping)
+        else {}
+    )
     target_specialist = (escalation.target_specialist_type or "").strip()
-    if esc_type == "needs_specialist_support" and target_specialist:
+    allow_free_text = (
+        bool(escalation.allow_free_text)
+        if getattr(escalation, "allow_free_text", None) is not None
+        else True
+    )
+    if explicit_purpose_type:
+        if "type" in purpose_details:
+            raise ValueError(
+                "question_purpose_details must not contain a 'type' key; set question_purpose_type instead."
+            )
+        if explicit_purpose_type not in MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES:
+            raise ValueError(
+                f"Unsupported escalation question_purpose_type {explicit_purpose_type!r}; "
+                f"allowed worker need types: {sorted(MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES)}."
+            )
+        purpose = {**purpose_details, "type": explicit_purpose_type}
+        if explicit_purpose_type == "input":
+            purpose.setdefault("allow_free_text", allow_free_text)
+            encoded_choices = _encode_escalation_choices(escalation.choices)
+            if encoded_choices and "choices" not in purpose:
+                purpose["choices"] = encoded_choices
+                if escalation.choice_mode in {"single", "multiple"} and "choice_mode" not in purpose:
+                    purpose["choice_mode"] = escalation.choice_mode
+    elif esc_type == "needs_specialist_support" and target_specialist:
         purpose = {
             "type": "help",
             "agent_type": target_specialist,
@@ -1083,20 +1132,35 @@ def build_escalation_task_question_body(
             purpose["proposed_changes"] = changes
     else:
         encoded_choices = _encode_escalation_choices(escalation.choices)
-        purpose = {"type": "input", "allow_free_text": True}
+        purpose = {"type": "input", "allow_free_text": allow_free_text}
         if encoded_choices:
             purpose["choices"] = encoded_choices
             if escalation.choice_mode in {"single", "multiple"}:
                 purpose["choice_mode"] = escalation.choice_mode
 
-    return {
-        "question_id": question_id.strip(),
-        "task_id": task_id.strip(),
-        "sequence": max(1, int(sequence)),
-        "text": (text or "Worker requires manager guidance.").strip()[:LONG_TEXT_MAX],
-        "can_answer": "lead",
-        "purpose": purpose,
-    }
+    explicit_can_answer = str(getattr(escalation, "can_answer", None) or "").strip()
+    if explicit_can_answer in {"person", "lead"}:
+        resolved_can_answer = explicit_can_answer
+    elif esc_type == "needs_user_input":
+        resolved_can_answer = "person"
+    else:
+        resolved_can_answer = "lead"
+
+    final_purpose_type = str(purpose.get("type") or "").strip()
+    if final_purpose_type not in MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES:
+        raise ValueError(
+            f"Unsupported escalation purpose type {final_purpose_type!r}; "
+            f"allowed worker need types: {sorted(MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES)}."
+        )
+
+    return build_worker_need_question_body(
+        question_id=question_id.strip(),
+        task_id=task_id.strip(),
+        sequence=max(1, int(sequence)),
+        text=(text or "Worker requires manager guidance.").strip()[:LONG_TEXT_MAX],
+        can_answer=resolved_can_answer,
+        purpose=purpose,
+    )
 
 
 def build_setup_task_question_body(
@@ -1151,6 +1215,8 @@ class DecodedAgentTaskQuestion:
     escalation_context: Optional[ManagerEscalationContext] = None
     setup_service: Optional[str] = None
     setup_need: Optional[str] = None
+    deadline: Optional[str] = None
+    assumption: Optional[dict[str, Any]] = None
 
 
 def _decode_choices_from_purpose(purpose: Mapping[str, Any]) -> list[TaskQueryChoiceOption]:
@@ -1195,8 +1261,17 @@ def decode_agent_task_question(
     sequence = int(body["sequence"])
     text = str(body["text"])
     can_answer = str(body["can_answer"])
+    can_answer_lit: Literal["lead", "person"] = "person" if can_answer == "person" else "lead"
     purpose_type = str(purpose.get("type") or "")
     relays_question_id = _optional_str(body, "relays_question_id")
+    deadline = _optional_str(body, "deadline")
+    raw_assumption = body.get("assumption")
+    assumption = dict(raw_assumption) if isinstance(raw_assumption, Mapping) else None
+    purpose_details: dict[str, Any] = {k: v for k, v in purpose.items() if k != "type"}
+    if deadline:
+        purpose_details["deadline"] = deadline
+    if assumption is not None:
+        purpose_details["assumption"] = assumption
 
     issuer_agent = verified.frame.issuer.agent
     sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
@@ -1214,6 +1289,7 @@ def decode_agent_task_question(
         choice_mode: Optional[Literal["single", "multiple"]] = (
             "single" if raw_mode == "single" else ("multiple" if raw_mode == "multiple" else None)
         )
+        allow_free_text = bool(purpose.get("allow_free_text", True))
         query_reason = TaskQueryReason.CLARIFICATION
         allowed_decisions: list[TaskQueryDecision] = []
         pause_trigger: Optional[RecoverablePauseTrigger] = None
@@ -1240,7 +1316,7 @@ def decode_agent_task_question(
             recoverable_pause_trigger=pause_trigger,
             choice_mode=choice_mode,
             choices=choices,
-            allow_free_text=bool(purpose.get("allow_free_text", True)),
+            allow_free_text=allow_free_text,
         )
         task_query_envelope = MessageEnvelope(
             msg_content=query,
@@ -1270,6 +1346,10 @@ def decode_agent_task_question(
                 source_named_agent_type=sender_agent_type,
                 choice_mode=choice_mode,
                 choices=choices,
+                can_answer=can_answer_lit,
+                allow_free_text=allow_free_text,
+                question_purpose_type=purpose_type,
+                question_purpose_details=purpose_details,
             )
     elif purpose_type == "help":
         escalation_context = ManagerEscalationContext(
@@ -1280,6 +1360,9 @@ def decode_agent_task_question(
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
             target_specialist_type=_optional_str(purpose, "agent_type"),
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
     elif purpose_type == "scope":
         raw_changes = purpose.get("proposed_changes")
@@ -1296,6 +1379,9 @@ def decode_agent_task_question(
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
             proposed_config_changes=proposed,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
     elif purpose_type == "setup":
         setup_service = _optional_str(purpose, "service")
@@ -1307,6 +1393,9 @@ def decode_agent_task_question(
             source_agent_id=sender_id,
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
     else:
         escalation_context = ManagerEscalationContext(
@@ -1316,6 +1405,9 @@ def decode_agent_task_question(
             source_agent_id=sender_id,
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
 
     return DecodedAgentTaskQuestion(
@@ -1334,6 +1426,8 @@ def decode_agent_task_question(
         escalation_context=escalation_context,
         setup_service=setup_service,
         setup_need=setup_need,
+        deadline=deadline,
+        assumption=assumption,
     )
 
 

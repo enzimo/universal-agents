@@ -39,7 +39,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
 from pydantic import MISSING
@@ -56,6 +56,7 @@ from custom_messages.contracts.access_v2 import (
     GrantLifetime,
     GrantV1,
     SubjectKind,
+    SubjectRefV1,
 )
 from custom_messages.wire.authority_bindings import ACCESS_REQUEST_BINDING
 from custom_messages.wire.encoding import format_timestamp
@@ -85,11 +86,48 @@ _LOGGER = logging.getLogger(__name__)
 
 ACCESS_RESOLVED_KIND = "access.resolved"
 ACCESS_DECISION_KIND = "access.decision"
+LEAD_WITHDRAW_NOTE_PREFIX = "[lead_withdraw:"
 # Margin past JetStream's 120s duplicate window when re-routing access.decision to a new
 # holder on the same partition stream (same idempotency key / Nats-Msg-Id; F3 / CON-2).
 ACCESS_DECISION_REROUTE_DUPLICATE_WINDOW_SECONDS = 125
 
 _NOTE_MAX_CHARS = 2000
+
+
+def lead_withdraw_note_tag(command_request_id: str) -> str:
+    """Return the exact structured tag prefix recorded on lead-withdrawn access requests (C44)."""
+
+    return f"{LEAD_WITHDRAW_NOTE_PREFIX}{str(command_request_id).strip()}]"
+
+
+def format_lead_withdraw_note(
+    command_request_id: str,
+    reason: str = "",
+    *,
+    max_chars: int = 500,
+) -> str:
+    """Build the tagged ``decision_note`` persisted when a lead withdraws a request (C34, C44)."""
+
+    tag = lead_withdraw_note_tag(command_request_id)
+    cleaned = str(reason or "").strip()
+    return (f"{tag} {cleaned}" if cleaned else tag)[:max_chars]
+
+
+def parse_lead_withdraw_note(decision_note: Optional[str]) -> tuple[bool, str]:
+    """Return ``(is_lead_withdraw, clean_note)`` from a stored withdrawal ``decision_note`` (C44).
+
+    Never guesses from free-text keywords: only notes starting with
+    :data:`LEAD_WITHDRAW_NOTE_PREFIX` classify as lead-initiated withdrawals, and
+    the internal ``[lead_withdraw:<id>]`` tag is stripped from ``clean_note``.
+    """
+
+    raw = str(decision_note or "").strip()
+    if raw.startswith(LEAD_WITHDRAW_NOTE_PREFIX):
+        end_idx = raw.find("]")
+        if end_idx > len(LEAD_WITHDRAW_NOTE_PREFIX):
+            return True, raw[end_idx + 1 :].strip()
+        return True, ""
+    return False, raw
 
 
 def _is_present(value: Any) -> bool:
@@ -251,6 +289,7 @@ class TeamAccessDecisionService:
         outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
+        clock: Optional[Callable[[], datetime]] = None,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         self._team_id = team_id
@@ -260,6 +299,7 @@ class TeamAccessDecisionService:
         self._outbox_fn = outbox_fn
         self._installation_fn = installation_fn
         self._replay_ledger = replay_ledger
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(timezone.utc))
         self._logger = logger
 
     def _refuse_bad_authority(self, *, message_id: str, request_id: str, reason: str, detail: str) -> FrameRefused:
@@ -406,8 +446,8 @@ class TeamAccessDecisionService:
 
         return request, raw_body
 
-    async def _resolve_waiting_holder(self, request: AccessRequestV1) -> Optional[tuple[str, str]]:
-        """Return ``(task_id, holder_agent_id)`` for an open agent wait, or ``None`` when no decision is sent."""
+    async def _resolve_waiting_holder(self, request: AccessRequestV1) -> Optional[tuple[str, str, Any]]:
+        """Return ``(task_id, holder_agent_id, custody_row)`` for an open agent wait, or ``None`` when no decision is sent."""
 
         if request.requester_agent_id is None or not request.task_id:
             self._logger.info(
@@ -471,7 +511,7 @@ class TeamAccessDecisionService:
             )
             return None
 
-        return task_id, holder_agent_id
+        return task_id, holder_agent_id, custody_row
 
     async def _enqueue_access_decision(
         self,
@@ -665,6 +705,47 @@ class TeamAccessDecisionService:
             )
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
 
+        # F4: If a stale ONE_TIME granted decision is re-routed after custody moved,
+        # fail closed instead of delivering granted to the new holder.
+        reroute_req = await asyncio.to_thread(self._access_repository.get_request, request_id)
+        if (
+            reroute_req is not None
+            and reroute_req.lifetime is GrantLifetime.ONE_TIME
+            and reroute_req.custody_token is not None
+            and custody_row.custody_token != reroute_req.custody_token
+        ):
+            self._logger.warning(
+                "Refusing stale ONE_TIME access.decision re-route because custody_token advanced (F4). "
+                "event=team_access_decision_reroute_stale_custody_token team=%s request_id=%s task_id=%s "
+                "bound_custody_token=%s live_custody_token=%s new_holder=%s",
+                self._team_id,
+                request_id,
+                task_id,
+                reroute_req.custody_token,
+                custody_row.custody_token,
+                new_holder,
+            )
+            if reroute_req.status is AccessRequestStatus.GRANTED and reroute_req.grant_ids:
+                await asyncio.to_thread(
+                    self._access_repository.revoke_all,
+                    self._team_id,
+                    reroute_req.grant_ids,
+                    actor=SubjectRefV1(kind=SubjectKind.TEAM, id=self._team_id),
+                    at=self._clock(),
+                )
+            decision_body = {
+                "request_id": request_id,
+                "task_id": task_id,
+                "status": {
+                    "state": "refused",
+                    "code": "not_allowed",
+                    "message": (
+                        "This one-time access request was bound to an earlier custody run "
+                        "and is no longer valid for the current holder."
+                    ),
+                },
+            }
+
         partition_count = outbox.partitions or DEFAULT_PARTITION_COUNT
         same_partition = (
             agent_partition(self._team_id, old_holder, partition_count)
@@ -694,14 +775,52 @@ class TeamAccessDecisionService:
         if resolved is None:
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
 
-        task_id, holder_agent_id = resolved
-        decision_body = await asyncio.to_thread(
-            build_access_decision_body,
-            request,
-            task_id=task_id,
-            access_repository=self._access_repository,
-            resolved_body=resolved_body,
-        )
+        task_id, holder_agent_id, custody_row = resolved
+        if (
+            request.lifetime is GrantLifetime.ONE_TIME
+            and request.custody_token is not None
+            and custody_row is not None
+            and custody_row.custody_token != request.custody_token
+        ):
+            self._logger.warning(
+                "Refusing stale ONE_TIME access.resolved because live custody_token advanced (F4). "
+                "event=team_access_resolved_stale_custody_token team=%s request_id=%s task_id=%s "
+                "bound_custody_token=%s live_custody_token=%s holder=%s",
+                self._team_id,
+                request.request_id,
+                task_id,
+                request.custody_token,
+                custody_row.custody_token,
+                holder_agent_id,
+            )
+            if request.status is AccessRequestStatus.GRANTED and request.grant_ids:
+                await asyncio.to_thread(
+                    self._access_repository.revoke_all,
+                    self._team_id,
+                    request.grant_ids,
+                    actor=SubjectRefV1(kind=SubjectKind.TEAM, id=self._team_id),
+                    at=self._clock(),
+                )
+            decision_body = {
+                "request_id": request.request_id,
+                "task_id": task_id,
+                "status": {
+                    "state": "refused",
+                    "code": "not_allowed",
+                    "message": (
+                        "This one-time access request was bound to an earlier custody run "
+                        "and is no longer valid for the current holder."
+                    ),
+                },
+            }
+        else:
+            decision_body = await asyncio.to_thread(
+                build_access_decision_body,
+                request,
+                task_id=task_id,
+                access_repository=self._access_repository,
+                resolved_body=resolved_body,
+            )
 
         outbox = self._outbox_fn()
         installation = self._installation_fn()
@@ -794,9 +913,9 @@ class TeamAccessDecisionService:
                         unclaimed_task_id,
                         valid_raced,
                     )
-                    resolved = (unclaimed_task_id, valid_raced)
+                    resolved = (unclaimed_task_id, valid_raced, None)
         if resolved is not None:
-            task_id, holder_agent_id = resolved
+            task_id, holder_agent_id, _custody_row = resolved
             task_id_for_fact = task_id
             decision_body: dict[str, Any] = {
                 "request_id": request.request_id,
@@ -837,6 +956,44 @@ class TeamAccessDecisionService:
             if fact_entry is not None:
                 entries_to_commit.append(fact_entry)
 
+        # A4: Notify the gateway edge with access.review(closed, reason='withdrawn') so the Inbox card closes.
+        edge_id: Optional[str] = None
+        if task_id_for_fact:
+            custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, task_id_for_fact)
+            if custody_row is not None:
+                root_row = (
+                    custody_row
+                    if custody_row.task_id == custody_row.root_task_id
+                    else await asyncio.to_thread(
+                        self._custody_repository.get, self._team_id, custody_row.root_task_id
+                    )
+                )
+                if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id:
+                    edge_id = str(root_row.requester_id).strip() or None
+        if edge_id:
+            entries_to_commit.append(
+                outbox.prepare_entry(
+                    kind="access.review",
+                    team=self._team_id,
+                    body={
+                        "request_id": request.request_id,
+                        "state": {"type": "closed", "reason": "withdrawn"},
+                    },
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "edge",
+                        "id": edge_id,
+                    },
+                    agent=None,
+                    authority=None,
+                    correlation={
+                        "request_id": request.request_id,
+                        "task_id": task_id_for_fact,
+                    },
+                )
+            )
+
         if not entries_to_commit:
             return 0
         stored_entries = await asyncio.to_thread(
@@ -866,7 +1023,11 @@ class TeamAccessDecisionService:
 __all__ = [
     "ACCESS_DECISION_KIND",
     "ACCESS_RESOLVED_KIND",
+    "LEAD_WITHDRAW_NOTE_PREFIX",
     "TeamAccessDecisionService",
     "build_access_decision_body",
+    "format_lead_withdraw_note",
+    "lead_withdraw_note_tag",
+    "parse_lead_withdraw_note",
     "resolve_granted_decision_terms",
 ]

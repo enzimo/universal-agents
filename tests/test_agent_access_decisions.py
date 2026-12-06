@@ -293,7 +293,13 @@ async def _pause_on_access_request(agent: SimpleNamespace, *, tool_id: str = "fn
     set_agent_ref(agent)
     context = Context()
     with pytest.raises(InterruptException) as raised:
-        access_tools.request_access(tool_id=tool_id, level="write", reason="Need access", tool_context=context)
+        await asyncio.to_thread(
+            access_tools.request_access,
+            tool_id=tool_id,
+            level="write",
+            reason="Need access",
+            tool_context=context,
+        )
     request_id = context.raised[0]["access_request_id"]
     task_id = agent.test_task_id
     info = agent.task_manager.get_task_info(task_id)
@@ -878,10 +884,14 @@ async def test_c04_batch_crash_recovery_deduplicates_and_session_vanish_fallthro
     set_agent_ref(worker)
     c1 = Context("tu-1")
     with pytest.raises(InterruptException) as r1:
-        access_tools.request_access(tool_id="fn:schedules", level="write", reason="r1", tool_context=c1)
+        await asyncio.to_thread(
+            access_tools.request_access, tool_id="fn:schedules", level="write", reason="r1", tool_context=c1
+        )
     c2 = Context("tu-2")
     with pytest.raises(InterruptException):
-        access_tools.request_access(tool_id="fn:publishing", level="write", reason="r2", tool_context=c2)
+        await asyncio.to_thread(
+            access_tools.request_access, tool_id="fn:publishing", level="write", reason="r2", tool_context=c2
+        )
     req1 = c1.raised[0]["access_request_id"]
     req2 = c2.raised[0]["access_request_id"]
 

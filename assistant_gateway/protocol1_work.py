@@ -33,7 +33,7 @@ import logging
 import re
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Sequence, get_args, get_origin
+from typing import Annotated, Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, get_args, get_origin
 
 from nats.errors import (
     ConnectionClosedError as NatsConnectionClosedError,
@@ -181,7 +181,7 @@ from custom_transport.protocol1.work_blobs import (
     validate_protocol1_media_type,
 )
 from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -431,6 +431,20 @@ def _render_failure_message(failure: Mapping[str, Any]) -> str:
     return "The task failed before producing an answer."
 
 
+def _apply_answer_note(answer: Any, text: str) -> str:
+    """Prepend ``answer.note`` when a forwarded ``task.result`` carries both a short lead note and answer body (A2)."""
+
+    if not isinstance(answer, Mapping):
+        return text
+    note = str(answer.get("note") or "").strip()
+    if not note:
+        return text
+    cleaned_text = text.strip()
+    if not cleaned_text or cleaned_text == note:
+        return note
+    return f"{note}\n\n{cleaned_text}"
+
+
 def _render_completed(
     outcome: Mapping[str, Any],
     summary: str,
@@ -442,7 +456,8 @@ def _render_completed(
         if answer_text_override is not None
         else (_extract_answer_text(answer) if isinstance(answer, Mapping) else "")
     )
-    return text or summary, ProgressState.COMPLETED, None
+    rendered = _apply_answer_note(answer, text)
+    return rendered or summary, ProgressState.COMPLETED, None
 
 
 def _render_partial(
@@ -456,10 +471,11 @@ def _render_partial(
         if answer_text_override is not None
         else (_extract_answer_text(answer) if isinstance(answer, Mapping) else "")
     )
+    rendered = _apply_answer_note(answer, text)
     missing = str(outcome.get("missing") or "").strip()
-    if text and missing:
-        return f"{text}\n\n(Incomplete: {missing})", ProgressState.PARTIAL, None
-    return text or missing or summary, ProgressState.PARTIAL, None
+    if rendered and missing:
+        return f"{rendered}\n\n(Incomplete: {missing})", ProgressState.PARTIAL, None
+    return rendered or missing or summary, ProgressState.PARTIAL, None
 
 
 def _render_failed(
@@ -1528,6 +1544,7 @@ class GatewayProtocol1WorkBridge:
         blob_store: Optional[BlobStore] = None,
         attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
         outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
+        on_access_review: Optional[Callable[[Mapping[str, Any]], Awaitable[Any]]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         on_started: Optional[Callable[[str], None]] = None,
         is_closing: Optional[Callable[[], bool]] = None,
@@ -1553,6 +1570,7 @@ class GatewayProtocol1WorkBridge:
         self._blob_store = blob_store
         self._attachment_bytes_loader = attachment_bytes_loader
         self._outbound_attachment_stager = outbound_attachment_stager
+        self._on_access_review = on_access_review
         self._on_stopped = on_stopped
         self._on_started = on_started
         self._is_closing = is_closing
@@ -2320,6 +2338,8 @@ class GatewayProtocol1WorkBridge:
             return await self._handle_credential_form_request(delivery)
         if kind == "tool.setup.request":
             return await self._handle_tool_setup_request(delivery)
+        if kind == "access.review":
+            return await self._handle_access_review(delivery)
         if kind == "task.report":
             report_task_id = body_task_id
             if report_task_id:
@@ -3030,7 +3050,52 @@ class GatewayProtocol1WorkBridge:
         delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+        raw_notice_id = body.get("notice_id")
+        notice_id = str(raw_notice_id).strip() if isinstance(raw_notice_id, str) and raw_notice_id.strip() else ""
+        notice_admission: Optional[ReplayAdmission] = None
+        if notice_id:
+            # C38: Deduplicate person.notify by deterministic notice_id across retried frames
+            # (e.g. team_services crash between outbox enqueue and update_after_fire).
+            notice_admission = ReplayAdmission(
+                receiver_scope=delivery.admission.receiver_scope,
+                installation=delivery.admission.installation,
+                runtime="notice_dedupe",
+                membership_epoch=0,
+                message_id=f"person.notify:notice:{notice_id}",
+                kind="person.notify.notice",
+                frame_digest=delivery.admission.frame_digest,
+                idempotency_key=f"person.notify:notice:{notice_id}",
+                admitted_at_utc=delivery.admission.admitted_at_utc,
+                keep_until_utc=delivery.admission.keep_until_utc,
+            )
+            if self._replay_ledger.lookup(notice_admission.replay_key) is not None:
+                self._logger.info(
+                    "Gateway skipped duplicate person.notify with already-delivered notice_id. "
+                    "event=gateway_edge_person_notify_duplicate_notice notice_id=%s message_id=%s",
+                    notice_id,
+                    verified.frame.message_id,
+                )
+                self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+                return ReplayStatus.DUPLICATE
         is_lead, is_team_services, _ = _sender_role_flags(verified)
+        reason_obj = body.get("reason")
+        if (
+            isinstance(reason_obj, Mapping)
+            and reason_obj.get("source") == "code"
+            and reason_obj.get("code") == "fixed_reminder"
+        ):
+            # A5 / C12 (B13): Only team_services may send code-generated fixed_reminder notifications.
+            if not is_team_services:
+                self._logger.warning(
+                    "Gateway refused person.notify(fixed_reminder) from unauthorized non-team_services sender. "
+                    "event=gateway_edge_fixed_reminder_sender_refused task_id=%s message_id=%s issuer_runtime=%s",
+                    task_id or "-",
+                    verified.frame.message_id,
+                    verified.frame.issuer.runtime,
+                )
+                raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
+            if not delivery_ref:
+                raise DeliveryRefused("task_unknown", task_id=task_id or None)
         if str(recipient.get("type") or "") == "administrators":
             if not (is_team_services or is_lead):
                 self._logger.warning(
@@ -3143,6 +3208,8 @@ class GatewayProtocol1WorkBridge:
             attachments=staged_attachments,
         )
         await self._manager_client.handle_response(envelope)
+        if notice_admission is not None:
+            self._replay_ledger.record_standalone(notice_admission)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
     def _verify_lead_person_request(
@@ -3419,6 +3486,37 @@ class GatewayProtocol1WorkBridge:
         if resolved.correlation_id:
             return resolved.correlation_id
         return f"{_DELEGATED_SETUP_CORR_PREFIX}{task_id}" if task_id else None
+
+    def set_access_review_handler(
+        self,
+        handler: Optional[Callable[[Mapping[str, Any]], Awaitable[Any]]],
+    ) -> None:
+        """Attach or replace the gateway Access Inbox handler for wire ``access.review`` frames (A4)."""
+
+        self._on_access_review = handler
+
+    async def _handle_access_review(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Admit a verified ``access.review`` frame from ``team_services`` (A4, C04)."""
+
+        verified = delivery.verified
+        _, is_team_services, _ = _sender_role_flags(verified)
+        if not is_team_services or verified.session is not None:
+            self._logger.warning(
+                "Gateway refused protocol 1 access.review from unauthorized sender. "
+                "event=gateway_edge_access_review_sender_refused message_id=%s",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("edge_not_allowed")
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("edge_not_allowed")
+        state = body.get("state")
+        task_id = str(state.get("task_id") or "").strip() if isinstance(state, Mapping) else ""
+        if self._delivery_key(delivery) in self._delivered_unrecorded:
+            return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
+        if self._on_access_review is not None:
+            await self._on_access_review(body)
+        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
 
     async def _handle_tool_setup_request(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
@@ -3856,6 +3954,7 @@ def create_gateway_protocol1_work_bridge(
     blob_store: Optional[BlobStore] = None,
     attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
     outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
+    on_access_review: Optional[Callable[[Mapping[str, Any]], Awaitable[Any]]] = None,
     on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
     on_started: Optional[Callable[[str], None]] = None,
     is_closing: Optional[Callable[[], bool]] = None,
@@ -3898,6 +3997,7 @@ def create_gateway_protocol1_work_bridge(
         blob_store=blob_store,
         attachment_bytes_loader=attachment_bytes_loader,
         outbound_attachment_stager=outbound_attachment_stager,
+        on_access_review=on_access_review,
         on_stopped=on_stopped,
         on_started=on_started,
         is_closing=is_closing,

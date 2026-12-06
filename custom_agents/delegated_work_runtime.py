@@ -808,6 +808,16 @@ async def fail_after_worker_losses(
         resume_parent=True,
         synthetic_context=message,
     )
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if bridge is not None:
+        from custom_agents.worker_mediation import cleanup_mediation_for_terminal_subtask
+
+        await cleanup_mediation_for_terminal_subtask(
+            bridge=bridge,
+            subtask_id=subtask_id,
+            reason="request_ended",
+            custody_repo=getattr(bridge, "team_custody_repo", None),
+        )
 
 
 # -- stops (requester) -------------------------------------------------------------

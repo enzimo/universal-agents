@@ -1556,13 +1556,24 @@ class WebsiteOperationsApplication:
         may_change_system = self._schedules.may_change_system_schedules(self._route(context))
         projected: list[WebScheduleV1] = []
         for schedule in response.schedules:
-            actions: tuple[Literal["pause", "resume", "disable", "remove"], ...] = (
+            actions: tuple[
+                Literal["pause", "resume", "disable", "remove", "switch_to_task", "switch_to_fixed_message"],
+                ...,
+            ] = (
                 ("resume", "remove")
                 if not schedule.enabled or schedule.paused_until or "paused_until" in schedule.invalid_time_fields
                 else ("pause", "disable", "remove")
             )
-            if schedule.management_class == ScheduleManagementClass.SYSTEM and not may_change_system:
-                actions = ()
+            if schedule.management_class == ScheduleManagementClass.SYSTEM:
+                if not may_change_system:
+                    actions = ()
+            else:
+                toggle_action: Literal["switch_to_task", "switch_to_fixed_message"] = (
+                    "switch_to_task"
+                    if schedule.action_type == "fixed_message"
+                    else "switch_to_fixed_message"
+                )
+                actions = (*actions, toggle_action)
             # The contract leaves out empty fields; the page names "no agent" as null.
             worker = {"agent_type": None, "agent_id": None, **schedule.worker}
             explanation = worker.get("not_running_explanation")
@@ -1575,6 +1586,7 @@ class WebsiteOperationsApplication:
                     schedule_name=schedule.schedule_name,
                     objective_id=schedule.objective_id,
                     management_class=schedule.management_class.value,
+                    action_type=schedule.action_type,
                     system_schedule_kind=(
                         (schedule.system_schedule_kind or "unclassified")
                         if schedule.management_class == ScheduleManagementClass.SYSTEM

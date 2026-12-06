@@ -58,6 +58,7 @@ from storage.blob_index_repository import AllowedRequestHolderRole
 from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from team_services.access_decisions import TeamAccessDecisionService
+from team_services.access_requests import TeamAccessRequestService
 from team_services.blobs import BlobService
 from team_services.custody import TeamCustodyService
 from team_services.person_steering import PersonSteeringService
@@ -122,6 +123,7 @@ class TeamWorkInbox:
         custody: Optional[TeamCustodyService] = None,
         person_steering: Optional[PersonSteeringService] = None,
         access_decisions: Optional[TeamAccessDecisionService] = None,
+        access_requests: Optional[TeamAccessRequestService] = None,
         outbox: Optional[Protocol1DurableOutbox] = None,
         on_expired: Optional[ExpiredCallback] = None,
         refresh_trust_fn: Optional[Callable[[], Any]] = None,
@@ -140,6 +142,7 @@ class TeamWorkInbox:
         self._custody = custody
         self._person_steering = person_steering
         self._access_decisions = access_decisions
+        self._access_requests = access_requests
         self._outbox = outbox
         self._on_expired = on_expired
         self._refresh_trust_fn = refresh_trust_fn
@@ -242,6 +245,10 @@ class TeamWorkInbox:
         if kind == "task.stop":
             if self._custody is not None:
                 return await self._custody.handle_task_stop_copy(delivery)
+            raise DeliveryRefused("task_unknown")
+        if kind == "access.request":
+            if self._access_requests is not None:
+                return await self._access_requests.handle_access_request(delivery)
             raise DeliveryRefused("task_unknown")
         if kind == "access.resolved":
             if self._access_decisions is not None:

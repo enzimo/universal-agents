@@ -1187,8 +1187,32 @@ async def _publish_redispatch(
         dispatched_actions=handed_back.dispatched_actions,
         ledger_snapshot=handed_back.ledger_snapshot,
     )
+    from custom_agents.worker_mediation import (
+        commit_pending_mediation_answers_for_redispatch,
+        prepare_pending_mediation_answers_for_redispatch,
+    )
+
+    pending_lines, pending_attachments, pending_wait_ids = await asyncio.to_thread(
+        prepare_pending_mediation_answers_for_redispatch,
+        agent,
+        subtask_id=handed_back.task_id,
+    )
+    redispatched_task = handed_back.task
+    if pending_lines or pending_attachments:
+        updates: dict[str, Any] = {}
+        if pending_lines:
+            extra = "\n".join(pending_lines)
+            base_stmt = str(redispatched_task.problem_statement or "").rstrip()
+            updates["problem_statement"] = f"{base_stmt}\n\n{extra}" if base_stmt else extra
+        if pending_attachments:
+            existing_ids = {a.attachment_id for a in (redispatched_task.attachments or ())}
+            merged = list(redispatched_task.attachments or ()) + [
+                a for a in pending_attachments if a.attachment_id not in existing_ids
+            ]
+            updates["attachments"] = merged
+        redispatched_task = redispatched_task.model_copy(update=updates)
     envelope = MessageEnvelope(
-        msg_content=handed_back.task,
+        msg_content=redispatched_task,
         # Keep the original sender and reply route so the result reaches the
         # original requester; a direct-id route becomes the shared type queue.
         msg_header=handed_back.header.model_copy(
@@ -1212,6 +1236,14 @@ async def _publish_redispatch(
     sequence: int | None = await send_agent_outbound(
         agent, message=envelope, routing_key=route
     )
+    # C18: Close pending waits ONLY AFTER send_agent_outbound succeeds so a failed/retried publish never loses them.
+    if pending_wait_ids:
+        await asyncio.to_thread(
+            commit_pending_mediation_answers_for_redispatch,
+            agent,
+            subtask_id=handed_back.task_id,
+            wait_ids=pending_wait_ids,
+        )
     agent._logger.warning(
         "Returned task sent out again for another worker. "
         "event=worker_task_redispatched agent_id=%s handback_id=%s task_id=%s "
@@ -1722,8 +1754,32 @@ async def handle_protocol1_confirmation_timeout_handback(
         interrupted_at_utc=datetime.now(timezone.utc),
         dispatched_actions=[],
     )
+    from custom_agents.worker_mediation import (
+        commit_pending_mediation_answers_for_redispatch,
+        prepare_pending_mediation_answers_for_redispatch,
+    )
+
+    pending_lines, pending_attachments, pending_wait_ids = await asyncio.to_thread(
+        prepare_pending_mediation_answers_for_redispatch,
+        agent,
+        subtask_id=task_id,
+    )
+    redispatched_task = info.task.model_copy(deep=True)
+    if pending_lines or pending_attachments:
+        updates: dict[str, Any] = {}
+        if pending_lines:
+            extra = "\n".join(pending_lines)
+            base_stmt = str(redispatched_task.problem_statement or "").rstrip()
+            updates["problem_statement"] = f"{base_stmt}\n\n{extra}" if base_stmt else extra
+        if pending_attachments:
+            existing_ids = {a.attachment_id for a in (redispatched_task.attachments or ())}
+            merged = list(redispatched_task.attachments or ()) + [
+                a for a in pending_attachments if a.attachment_id not in existing_ids
+            ]
+            updates["attachments"] = merged
+        redispatched_task = redispatched_task.model_copy(update=updates)
     envelope = MessageEnvelope(
-        msg_content=info.task.model_copy(deep=True),
+        msg_content=redispatched_task,
         msg_header=info.header.model_copy(
             update={
                 "message_id": new_id("msg_id"),
@@ -1739,6 +1795,13 @@ async def handle_protocol1_confirmation_timeout_handback(
         ),
     )
     await send_agent_outbound(agent, message=envelope, routing_key=route)
+    if pending_wait_ids:
+        await asyncio.to_thread(
+            commit_pending_mediation_answers_for_redispatch,
+            agent,
+            subtask_id=task_id,
+            wait_ids=pending_wait_ids,
+        )
     await run_tm_op(
         task_manager,
         partial(

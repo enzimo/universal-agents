@@ -2491,6 +2491,38 @@ class AccessRepository:
             conn.commit()
         return [AccessRequestV1.model_validate_json(row[1]) for row in rows]
 
+    def claim_unannounced_request(self, team_id: str, request_id: str) -> AccessRequestV1 | None:
+        """Atomically claim one waiting unannounced request for wire ``access.review`` dedup (C04).
+
+        Returns the ``AccessRequestV1`` if this call transitioned ``announced`` from ``ANNOUNCE_NEW``
+        to ``ANNOUNCE_TOLD``, or ``None`` if already claimed by ``claim_unannounced`` or a prior
+        ``access.review`` delivery.
+        """
+
+        cleaned_id = str(request_id or "").strip()
+        if not cleaned_id:
+            return None
+        p = self.dialect.bind
+        with self._connect() as conn:
+            conn.begin_write()
+            row = conn.execute(
+                f"SELECT payload_json FROM access_requests WHERE team_id={p} AND request_id={p} "
+                f"AND status={p} AND announced={p}",
+                (team_id, cleaned_id, AccessRequestStatus.WAITING.value, ANNOUNCE_NEW),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            cursor = conn.execute(
+                f"UPDATE access_requests SET announced={p} "
+                f"WHERE team_id={p} AND request_id={p} AND status={p} AND announced={p}",
+                (ANNOUNCE_TOLD, team_id, cleaned_id, AccessRequestStatus.WAITING.value, ANNOUNCE_NEW),
+            )
+            conn.commit()
+            if not getattr(cursor, "rowcount", 0):
+                return None
+        return AccessRequestV1.model_validate_json(row[0])
+
     def unsent_resolutions(self, team_id: str) -> list[AccessRequestV1]:
         """Decided requests whose waiting agent was not yet told (withdrawn ones need no message)."""
 

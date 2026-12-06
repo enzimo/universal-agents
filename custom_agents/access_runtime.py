@@ -38,8 +38,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from typing import Any, cast
 
@@ -107,6 +108,7 @@ from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,
     AccessRequestStatus,
+    GrantLifetime,
     OperationResolutionV1,
     TaskContextV1,
     ToolKind,
@@ -145,6 +147,20 @@ def _default_agent_trust_source() -> Any:
     return None
 
 
+_MAX_REFUSED_ACTIONS = 256
+
+
+@dataclass(frozen=True)
+class RefusedActionBinding:
+    """Trusted-code record of the latest refused call for ``(task_id, tool_id)`` (C02, C27)."""
+
+    tool_id: str
+    operation: str
+    level: str
+    action_digest: str
+    summary: str
+
+
 @dataclass
 class RuntimeAccess:
     """Access decisions for one team in this process (shared by its agents)."""
@@ -156,6 +172,9 @@ class RuntimeAccess:
     service: AccessService | None
     # Live checks of scheduled runs that carry a schedule permit (task_identity).
     schedule_runs: ScheduleRunLookup | None = None
+    # Trusted-code refused-action bindings keyed by (task_id, tool_id) for one-time requests (C02, C27, C42).
+    _refused_actions: dict[tuple[str, str], RefusedActionBinding] = field(default_factory=dict)
+    _refused_actions_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def catalog(self) -> ToolCatalog:
@@ -163,6 +182,149 @@ class RuntimeAccess:
         if self.service is not None and self.service.catalog is not catalog:
             self.service.catalog = catalog
         return catalog
+
+
+def record_refused_action(
+    access: RuntimeAccess,
+    *,
+    task_id: str,
+    tool_id: str,
+    operation: str,
+    level: str,
+    action_digest: str,
+    summary: str,
+) -> RefusedActionBinding:
+    """Record a refused tool call's trusted-code digest + safe summary for ``(task_id, tool_id)`` (C27, C42)."""
+
+    key = (str(task_id).strip(), str(tool_id).strip())
+    binding = RefusedActionBinding(
+        tool_id=key[1],
+        operation=str(operation).strip(),
+        level=str(level).strip().lower(),
+        action_digest=action_digest,
+        summary=summary,
+    )
+    with access._refused_actions_lock:
+        access._refused_actions.pop(key, None)
+        access._refused_actions[key] = binding
+        while len(access._refused_actions) > _MAX_REFUSED_ACTIONS:
+            oldest = next(iter(access._refused_actions))
+            access._refused_actions.pop(oldest, None)
+    return binding
+
+
+def record_broker_access_refusal(
+    payload: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    task_id: str | None = None,
+    arguments: Mapping[str, Any] | None = None,
+    http_status: int | None = None,
+) -> RefusedActionBinding | None:
+    """Record a trusted broker HTTP 403 ``access_denied`` refusal for ``(task_id, tool_id)`` (F1, C47).
+
+    Called strictly from trusted broker client 403 handlers (``broker_web_requests``,
+    ``secure_cli_tool``, ``BrokeredMCPClient``, ``broker_execution_ssh``) — never by
+    parsing untrusted tool output. Uses the broker's canonical ``action_digest`` so
+    ``request_access(..., lifetime="one_time")`` binds to the exact broker action.
+    """
+
+    if http_status is not None and http_status != 403:
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    if str(payload.get("reason_code") or "").strip() != REASON_ACCESS_DENIED:
+        return None
+    tool_id = str(payload.get("tool_id") or "").strip()
+    operation = str(payload.get("operation") or "").strip()
+    level = str(payload.get("level") or "").strip().lower()
+    if not tool_id or not operation or not level:
+        return None
+    try:
+        from access_control.action_binding import (
+            compute_action_digest,
+            summarize_refused_action,
+            validate_action_digest,
+        )
+        from custom_tools.runtime_context import active_task_context, get_agent_ref
+
+        resolved_agent = agent if agent is not None else get_agent_ref()
+        if resolved_agent is None:
+            return None
+        resolved_tid = str(task_id or "").strip()
+        if not resolved_tid:
+            active_tid, _ = active_task_context(resolved_agent)
+            resolved_tid = str(active_tid or "").strip()
+        if not resolved_tid:
+            resolved_tid = str(getattr(resolved_agent, "current_task_id", None) or "").strip()
+        if not resolved_tid:
+            return None
+        access = runtime_access(resolved_agent)
+        if access is None:
+            return None
+        digest: str | None = None
+        if payload.get("action_digest"):
+            try:
+                digest = validate_action_digest(payload.get("action_digest"))
+            except ValueError:
+                digest = None
+        if not digest:
+            if arguments is None:
+                return None
+            digest = compute_action_digest(
+                tool_id=tool_id,
+                operation=operation,
+                level=level,
+                arguments=arguments,
+            )
+        return record_refused_action(
+            access,
+            task_id=resolved_tid,
+            tool_id=tool_id,
+            operation=operation,
+            level=level,
+            action_digest=digest,
+            summary=summarize_refused_action(
+                tool_id=tool_id,
+                operation=operation,
+                level=level,
+                arguments=arguments,
+            ),
+        )
+    except Exception:  # noqa: BLE001 - refusal tracking must never break broker error reporting
+        logger.debug("Could not record broker access refusal for %s.", tool_id, exc_info=True)
+        return None
+
+
+def latest_refused_action(agent: Any, task_id: str | None, tool_id: str | None) -> RefusedActionBinding | None:
+    """Return the trusted-code refused action binding for ``(task_id, tool_id)``, if any (C27, C42)."""
+
+    tid = str(task_id or "").strip()
+    tool = str(tool_id or "").strip()
+    if not tid or not tool:
+        return None
+    try:
+        access = runtime_access(agent)
+    except Exception:
+        return None
+    with access._refused_actions_lock:
+        return access._refused_actions.get((tid, tool))
+
+
+def clear_refused_actions_for_task(agent: Any, task_id: str | None) -> None:
+    """Drop all recorded refused-action bindings for an ended or released task (C27, C42)."""
+
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+    try:
+        access = runtime_access(agent)
+    except Exception:
+        return
+    with access._refused_actions_lock:
+        stale = [key for key in list(access._refused_actions) if key[0] == tid]
+        for key in stale:
+            access._refused_actions.pop(key, None)
 
 
 @lru_cache(maxsize=8)
@@ -786,11 +948,66 @@ def _decide_call_outcome(
                     "or an allowed registered data folder."
                 ),
             )
+        if pending:
+            # C02: Verify trusted-code action_digest and custody_token binding on every pending
+            # ONE_TIME grant BEFORE consume_all runs so substituted actions or stale custody
+            # holders are refused without spending the one-time approval.
+            from access_control.action_binding import (
+                compute_action_digest,
+                verify_one_time_grant_binding,
+            )
+
+            expected_digest: str | None = None
+            live_token: int | None = None
+            token_checked = False
+            assert access.service is not None
+            for grant_id in sorted(pending):
+                grant = access.service.store.get(grant_id)
+                if grant is None or grant.lifetime is not GrantLifetime.ONE_TIME:
+                    continue
+                if grant.action_digest and expected_digest is None:
+                    expected_digest = compute_action_digest(
+                        tool_id=resolution.tool_id,
+                        operation=resolution.operation,
+                        level=resolution.level.value,
+                        arguments=arguments,
+                    )
+                if grant.custody_token is not None and not token_checked:
+                    token_checked = True
+                    live_token = live_custody_token_for_task(agent, task_id)
+                binding_refusal = verify_one_time_grant_binding(
+                    grant,
+                    expected_action_digest=expected_digest,
+                    live_custody_token=live_token,
+                )
+                if binding_refusal is not None:
+                    logger.warning(
+                        "Refused one-time grant use due to action_digest/custody_token mismatch (C02). "
+                        "event=access_one_time_binding_refused agent_id=%s task_id=%s grant_id=%s "
+                        "tool_id=%s operation=%s",
+                        getattr(agent, "id", "-"),
+                        task_id or "-",
+                        grant_id,
+                        resolution.tool_id,
+                        resolution.operation,
+                    )
+                    return AccessDecisionV1(
+                        allowed=False,
+                        tool_id=resolution.tool_id,
+                        operation=resolution.operation,
+                        level=resolution.level,
+                        reason=binding_refusal,
+                        next_step=(
+                            f"Call request_access(tool_id={resolution.tool_id!r}, "
+                            f"level={resolution.level.value!r}, reason=...) for this exact action."
+                        ),
+                        blocking_policy_ids=(grant_id,),
+                    )
         if guard_check is not None:
             return guard_check(pending_grant_ids=pending)
         return None
 
-    before_consume = _before_consume if (extra_folders is not None or guard_check is not None) else None
+    before_consume = _before_consume
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     decisions = access.service.decide_all(
         agent=principal,
@@ -806,12 +1023,38 @@ def _decide_call_outcome(
         observe_in_tool_decisions(active=active, decisions=decisions)
     denied = next((decision for decision in decisions if not decision.allowed), None)
     if denied is not None:
+        refusal_code = invalid_path_reason_code[-1] if invalid_path_reason_code else None
+        if task_id and refusal_code is None and denied.tool_id == resolution.tool_id:
+            from access_control.action_binding import (
+                compute_action_digest,
+                summarize_refused_action,
+            )
+
+            record_refused_action(
+                access,
+                task_id=task_id,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+                level=resolution.level.value,
+                action_digest=compute_action_digest(
+                    tool_id=resolution.tool_id,
+                    operation=resolution.operation,
+                    level=resolution.level.value,
+                    arguments=arguments,
+                ),
+                summary=summarize_refused_action(
+                    tool_id=resolution.tool_id,
+                    operation=resolution.operation,
+                    level=resolution.level.value,
+                    arguments=arguments,
+                ),
+            )
         return _CallDecisionOutcome(
             decision=denied,
             task_id=task_id,
             identity_key=identity_key,
             operation_id=effective_op_id,
-            refusal_reason_code=invalid_path_reason_code[-1] if invalid_path_reason_code else None,
+            refusal_reason_code=refusal_code,
         )
     return _CallDecisionOutcome(
         decision=decisions[0],
@@ -820,6 +1063,47 @@ def _decide_call_outcome(
         operation_id=effective_op_id,
         consumed_grant_ids=_consumed_ids_of(decisions),
     )
+
+
+def live_custody_token_for_task(agent: Any, task_id: str | None) -> int | None:
+    """Return the active task's live protocol 1 custody_token via real custody APIs, else ``None`` (C02, C27, F4).
+
+    When ``team_custody_repo`` holds a row for ``task_id``, it is authoritative: returns a
+    token ONLY while ``row.state == STATE_CLAIMED`` and ``row.holder_agent_id == agent.id``,
+    never falling back to a stale cached token on the coordinator.
+    """
+
+    from storage.team_custody_repository import STATE_CLAIMED
+
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    custody_repo = getattr(bridge, "team_custody_repo", None) if bridge is not None else None
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    agent_id = str(getattr(agent, "id", "") or "").strip()
+    if custody_repo is not None and team_id and callable(getattr(custody_repo, "get", None)):
+        row = custody_repo.get(team_id, tid)
+        if row is not None:
+            if (
+                getattr(row, "state", None) != STATE_CLAIMED
+                or str(getattr(row, "holder_agent_id", "") or "").strip() != agent_id
+            ):
+                return None
+            row_token = getattr(row, "custody_token", None)
+            if isinstance(row_token, int) and not isinstance(row_token, bool) and row_token >= 1:
+                return row_token
+            return None
+    coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
+    if coord is None:
+        coord = getattr(agent, "_protocol1_custody_coordinator", None)
+    if coord is not None:
+        last_token = getattr(coord, "last_custody_token", None)
+        if callable(last_token):
+            raw = last_token(tid)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                return raw
+    return None
 
 
 def decide_call(
@@ -1881,6 +2165,7 @@ def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None)
         why=why,
         expected_requester_agent_id=agent.id,
     )
+    clear_refused_actions_for_task(agent, task_id)
 
 
 def _withdraw_waiting_requests(
@@ -2332,6 +2617,14 @@ def register_task_access_cleanup(agent: Any) -> None:
 
         def callback(task_id: str, state: ProgressState, _timestamp: str) -> None:
             _clean_up_ended_task(agent, task_id, state)
+            try:
+                clear_refused_actions_for_task(agent, task_id)
+            except Exception:
+                logger.exception(
+                    "Failed to clear refused-action bindings after task end. "
+                    "event=clear_refused_actions_failed task_id=%s",
+                    task_id,
+                )
 
         agent._task_access_terminal_callback = callback
     agent.task_manager.add_task_terminal_callback(callback)

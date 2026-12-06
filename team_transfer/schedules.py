@@ -905,7 +905,10 @@ class SchedulesSection:
     # 9: ManagerEscalationContext adds optional protocol 1 task.question reply metadata
     #    (reply_question_id, reply_worker_agent_id, reply_worker_task_id); older exports
     #    omit them and default to None.
-    schema_version: ClassVar[int] = 9
+    # 10: MessageMeta adds optional pass-by-reference root_request metadata and lead
+    #     decisions_ahead; ScheduledMessage adds action_type ('task' | 'fixed_message'),
+    #     fixed_message_text, fixed_message_attachments, and fixed_message_edge_id.
+    schema_version: ClassVar[int] = 10
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ScheduleTransferRecordV2
@@ -1078,9 +1081,10 @@ def _upgrade_schedules_to_v8(records: SectionRecords) -> SectionRecords:
 # legacy SignedTaskContextV1/SignedSchedulePermitV1 with protocol 1 AuthorityToken while
 # carrying vouching in owner_vouched and stripping carried task_context/schedule_run/delivery_ref,
 # and V8 removed chat fields (session_key, channel_name, user_id, chat_id, thread_id) from
-# GatewayContext, and V9 added optional ManagerEscalationContext protocol 1 task.question reply
-# metadata (defaults to None when omitted).
-for _previous_schedules_version in (3, 4, 5, 6, 7, 8):
+# GatewayContext, V9 added optional ManagerEscalationContext protocol 1 task.question reply
+# metadata, and V10 added optional MessageMeta root_request/decisions_ahead fields plus
+# ScheduledMessage fixed_message fields (action_type defaults to 'task' when omitted).
+for _previous_schedules_version in (3, 4, 5, 6, 7, 8, 9):
     SECTION_UPGRADES[
         (SchedulesSection.name, _previous_schedules_version, SchedulesSection.schema_version)
     ] = _upgrade_schedules_to_v8

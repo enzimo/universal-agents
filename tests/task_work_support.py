@@ -29,6 +29,172 @@ from custom_tools.runtime_context import TaskWork, _task_work, task_work
 from custom_tools.runtime_context import set_agent_ref as _set_agent_ref
 
 
+class FakeProtocol1AccessBridge:
+    """In-process Protocol 1 access wire bridge for unit tests (C03, C28).
+
+    Routes ``send_access_request`` and ``send_access_withdraw`` through the
+    test agent's ``AccessRequests`` service and returns the exact wire status
+    payloads ``team_services.access_requests`` produces, while keeping
+    production ``custom_tools/providers/access.py`` strictly wire-only.
+    """
+
+    def __init__(self, agent: Any) -> None:
+        self._agent = agent
+
+    async def send_access_request(
+        self,
+        *,
+        request_id: str,
+        task_id: str,
+        target_kind: str,
+        target_id: str,
+        level: str,
+        lifetime: str,
+        reason: str,
+        hand_on: bool = False,
+        hours: int | None = None,
+        action_digest: str | None = None,
+        authority: Any = None,
+        wait_timeout_seconds: float = 5.0,
+    ) -> dict[str, Any]:
+        del authority, wait_timeout_seconds
+        from access_control.decisions import FolderTargetRefused, HandDownRefused
+        from access_control.folders import FolderIdError
+        from custom_agents.access_runtime import (
+            live_custody_token_for_task,
+            runtime_access,
+            runtime_requests,
+            task_access,
+        )
+        from custom_messages.contracts.access_v2 import (
+            AccessLevel,
+            AccessRequestStatus,
+            GrantLifetime,
+            TargetKind,
+            TargetRefV1,
+        )
+        from custom_tools.runtime_context import active_task_context
+
+        access = runtime_access(self._agent)
+        requests = runtime_requests(self._agent)
+        principal, person, active_tid = task_access(self._agent, access)
+        _tid, meta = active_task_context(self._agent)
+        try:
+            outcome = requests.submit(
+                requester=principal,
+                person=person,
+                target=TargetRefV1(kind=TargetKind(target_kind), id=target_id),
+                level=AccessLevel(level),
+                reason=reason,
+                lifetime=GrantLifetime(lifetime),
+                hours=hours,
+                task_id=active_tid or task_id,
+                conversation_id=getattr(meta, "conversation_id", None),
+                hand_on=hand_on,
+                request_id=request_id,
+                action_digest=action_digest,
+                custody_token=live_custody_token_for_task(self._agent, active_tid or task_id),
+            )
+        except (HandDownRefused, FolderTargetRefused, FolderIdError, ValueError) as exc:
+            msg = str(exc)
+            code = "blocked" if "blocked" in msg.lower() else "not_allowed"
+            return {"state": "refused", "code": code, "message": msg}
+        if outcome.already_held or outcome.request is None:
+            return {"state": "already_held"}
+        if outcome.request.status is AccessRequestStatus.GRANTED:
+            return {
+                "state": "handed_down",
+                "level": outcome.grant.level.value if outcome.grant else outcome.request.level.value,
+                "lifetime": outcome.grant.lifetime.value if outcome.grant else GrantLifetime.TASK.value,
+            }
+        decider = "administrator" if outcome.request.person_lacks_access else "person"
+        return {"state": "waiting", "decider": decider}
+
+    async def send_access_withdraw(
+        self,
+        *,
+        access_request_id: str,
+        reason: str | None = None,
+        authority: Any = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        del authority, timeout
+        from custom_agents.access_runtime import agent_principal, runtime_requests
+        from custom_messages.contracts.access_v2 import AccessRequestStatus
+
+        requests = runtime_requests(self._agent)
+        principal = agent_principal(self._agent)
+        stored = requests.service.store.get_request(access_request_id)
+        if stored is None or stored.team_id != requests.service.team_id:
+            return {"outcome": "not_found", "message": f"Access request {access_request_id} was not found."}
+        owner_work_id = stored.work_id or stored.task_id
+        if principal.work_id and owner_work_id != principal.work_id:
+            return {"outcome": "not_own_request", "message": "A lead may withdraw access requests only for its own request."}
+        if stored.status is not AccessRequestStatus.WAITING:
+            return {"outcome": "ok", "state": "already_decided", "decided_state": stored.status.value}
+        requests.withdraw(access_request_id, why=reason or "Withdrawn by team lead.")
+        return {"outcome": "ok", "state": "withdrawn"}
+
+
+_FAKE_AGENT_LOOP: Any = None
+_FAKE_AGENT_LOOP_LOCK: Any = None
+
+
+def _ensure_fake_agent_loop() -> Any:
+    """Return a shared running background event loop for sync unit tests calling ``_run_agent_coroutine`` (C36)."""
+    import asyncio
+    import threading
+
+    global _FAKE_AGENT_LOOP, _FAKE_AGENT_LOOP_LOCK
+    if _FAKE_AGENT_LOOP_LOCK is None:
+        _FAKE_AGENT_LOOP_LOCK = threading.Lock()
+    with _FAKE_AGENT_LOOP_LOCK:
+        if _FAKE_AGENT_LOOP is not None and _FAKE_AGENT_LOOP.is_running():
+            return _FAKE_AGENT_LOOP
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=_runner, name="test-fake-agent-loop", daemon=True)
+        thread.start()
+        ready.wait(timeout=5.0)
+        _FAKE_AGENT_LOOP = loop
+        return loop
+
+
+def attach_fake_access_bridge(agent: Any) -> Any:
+    """Attach ``FakeProtocol1AccessBridge`` and running loop/owned-task attrs if missing on a test agent (C36)."""
+    import threading
+
+    if agent is not None:
+        if not hasattr(agent, "_protocol1_work_bridge"):
+            try:
+                setattr(agent, "_protocol1_work_bridge", FakeProtocol1AccessBridge(agent))
+            except (AttributeError, TypeError):
+                pass
+        existing_loop = getattr(agent, "_runtime_loop", None)
+        if existing_loop is None or not existing_loop.is_running():
+            try:
+                setattr(agent, "_runtime_loop", _ensure_fake_agent_loop())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "_should_exit"):
+            try:
+                setattr(agent, "_should_exit", threading.Event())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "_owned_tasks"):
+            try:
+                setattr(agent, "_owned_tasks", set())
+            except (AttributeError, TypeError):
+                pass
+    return agent
+
+
 def bind_task(task_id: str | None) -> TaskWork:
     """Make ``task_id`` the task of this context's tool calls until the test ends or binds another."""
 
@@ -44,9 +210,33 @@ def declared_task_id(agent: Any) -> str | None:
     return str(task_id) if task_id else None
 
 
+def _agent_uses_access_bridge(agent: Any) -> bool:
+    """Only auto-attach the fake access bridge + background loop on lightweight access test doubles."""
+    if agent is None:
+        return False
+    # Never stub _protocol1_work_bridge or _runtime_loop on a real UniversalAgent instance.
+    if type(agent).__name__ == "UniversalAgent":
+        return False
+    auth_cfg = getattr(agent, "authorization_config", None)
+    if isinstance(auth_cfg, dict) and auth_cfg.get("enabled") is False:
+        return False
+    return any(
+        getattr(agent, attr, None) is not None
+        for attr in (
+            "access_service",
+            "access_store",
+            "access_requests",
+            "_runtime_access",
+            "authorization_config",
+        )
+    )
+
+
 def set_agent_ref(agent: Any) -> None:
     """``runtime_context.set_agent_ref``, also binding the task the test agent works on (module docstring)."""
 
+    if _agent_uses_access_bridge(agent):
+        attach_fake_access_bridge(agent)
     _set_agent_ref(agent)
     if agent is None:
         return
@@ -58,6 +248,8 @@ def set_agent_ref(agent: Any) -> None:
 def use_agent(agent: Any, task_id: str | None) -> TaskWork:
     """Run the following tool calls as ``agent`` working on ``task_id``."""
 
+    if _agent_uses_access_bridge(agent):
+        attach_fake_access_bridge(agent)
     _set_agent_ref(agent)
     return bind_task(task_id)
 

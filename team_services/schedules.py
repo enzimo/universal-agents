@@ -80,6 +80,10 @@ from custom_transport.protocol1.knowledge_blobs import (
 from storage.operation_outcomes import CommandOutcome
 from storage.runtime_state_repository import RuntimeStateRepository, create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
+from team_services.decisions_ahead import (
+    DecisionAheadValidationError,
+    validate_decisions_ahead,
+)
 from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, InstallActorCheck, command_person, schedule_install_actor
 from team_services.service import OperationFamily
@@ -140,6 +144,7 @@ class ScheduleOperations:
         install_defaults: Optional[ScheduleInstallDefaults] = None,
         custody_repository: Optional[TeamCustodyRepository] = None,
         runtime_state_repository: Optional[RuntimeStateRepository] = None,
+        edge_for_gateway_runtime: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self._store = store
         self._people = people
@@ -149,8 +154,10 @@ class ScheduleOperations:
         self._logger = logger
         self._blobs = blobs
         self._on_schedule_installed = on_schedule_installed
+        self._on_fixed_message_changed: Optional[Callable[[], None]] = None
         self._conversations = conversations
         self._install_defaults = install_defaults or ScheduleInstallDefaults()
+        self._edge_for_gateway_runtime = edge_for_gateway_runtime
         storage_settings = getattr(store, "_storage_settings", None)
         self._custody_repository = (
             custody_repository
@@ -166,6 +173,11 @@ class ScheduleOperations:
                 else None
             )
         )
+
+    def set_on_fixed_message_changed(self, callback: Optional[Callable[[], None]]) -> None:
+        """Register a wake callback triggered when a ``fixed_message`` schedule is installed or resumed (C34)."""
+
+        self._on_fixed_message_changed = callback
 
     def family(self) -> OperationFamily:
         return OperationFamily({kind: self.handle for kind in SCHEDULE_KINDS}, frozenset(SCHEDULE_KINDS),
@@ -183,8 +195,13 @@ class ScheduleOperations:
         if verified.frame.kind == "schedules.install":
             body = verified.raw["body"]
             action_spec = body.get("action")
-            if isinstance(action_spec, dict) and action_spec.get("type") == "task":
-                instruction_content = action_spec.get("instruction")
+            if isinstance(action_spec, dict):
+                if action_spec.get("type") == "task":
+                    instruction_content = action_spec.get("instruction")
+                elif action_spec.get("type") == "fixed_message":
+                    instruction_content = action_spec.get("text")
+                else:
+                    instruction_content = None
                 if isinstance(instruction_content, dict) and instruction_content.get("type") == "blob":
                     try:
                         resolved_instruction = await self._decode_blob_instruction(instruction_content)
@@ -265,8 +282,11 @@ class ScheduleOperations:
                                        person.person_id)
                 return _message("runtime_error", "The schedules could not be listed.")
         assert once is not None
-        return once.run(lambda: self._change(person, action, body, once.outcome, cancelled),
-                        refusal_for=lambda error: self._refusal(person, action, body, error))
+        reply = once.run(lambda: self._change(person, action, body, once.outcome, cancelled),
+                         refusal_for=lambda error: self._refusal(person, action, body, error))
+        if action == "resume" and reply.get("outcome") == "ok" and self._on_fixed_message_changed is not None:
+            self._on_fixed_message_changed()
+        return reply
 
     # -- install ----------------------------------------------------------------------
 
@@ -535,6 +555,7 @@ class ScheduleOperations:
         body: dict[str, Any],
         *,
         resolved_instruction: Optional[str],
+        existing: Optional[ScheduledMessage] = None,
     ) -> tuple[ScheduledMessage, Optional[str]]:
         assert actor.person is not None
         person = actor.person
@@ -545,22 +566,93 @@ class ScheduleOperations:
             system_kind = SystemScheduleKind(body.get("system_schedule_kind") or "unclassified")
 
         action_spec = body["action"]
-        if action_spec["type"] == "fixed_message":
-            raise ScheduleInstallRefused(
-                "invalid_request",
-                "Fixed-message schedules without a model turn are not supported by this runtime yet.",
-            )
-        instruction_content = action_spec["instruction"]
-        if instruction_content["type"] == "inline":
-            instruction = str(instruction_content["text"])
-        else:
-            if resolved_instruction is None:
+        action_type = str(action_spec["type"])
+        fixed_message_text: Optional[str] = None
+        fixed_message_attachments: Optional[list[dict[str, Any]]] = None
+        if action_type == "fixed_message":
+            if management_class == ScheduleManagementClass.SYSTEM:
                 raise ScheduleInstallRefused(
-                    "invalid_request", "Blob-backed schedule instructions must be resolved before saving."
+                    "invalid_request",
+                    "System-managed schedules cannot use action.type='fixed_message'.",
                 )
-            instruction = resolved_instruction
-        if not instruction.strip():
-            raise ScheduleInstallRefused("invalid_request", "Schedule instruction must not be empty.")
+            text_content = action_spec["text"]
+            if text_content["type"] == "inline":
+                fixed_message_text = str(text_content["text"])
+            else:
+                if resolved_instruction is None:
+                    raise ScheduleInstallRefused(
+                        "invalid_request",
+                        "Blob-backed fixed_message text must be resolved before saving.",
+                    )
+                fixed_message_text = resolved_instruction
+            if not fixed_message_text.strip():
+                raise ScheduleInstallRefused("invalid_request", "Fixed reminder text must not be empty.")
+            raw_attachments = action_spec.get("attachments")
+            if isinstance(raw_attachments, list) and raw_attachments:
+                candidate_attachments = [dict(item) for item in raw_attachments if isinstance(item, dict)]
+                if len(candidate_attachments) != len(raw_attachments):
+                    raise ScheduleInstallRefused(
+                        "invalid_request",
+                        "Each fixed_message attachment must be a valid attachment object.",
+                    )
+                # C37: Validate attachments against person.notify schema at install time so
+                # malformed attachments are refused up front and can never break the runner.
+                try:
+                    notify_adapter, _ = body_model("person.notify")
+                    notify_adapter.validate_python(
+                        {
+                            "notice_id": "validate_attachment",
+                            "recipient": {"type": "person", "delivery_ref": "validate_ref"},
+                            "text": "validate",
+                            "urgency": "normal",
+                            "reason": {"source": "code", "code": "fixed_reminder"},
+                            "attachments": candidate_attachments,
+                        }
+                    )
+                except Exception as exc:
+                    raise ScheduleInstallRefused(
+                        "invalid_request",
+                        f"Invalid fixed_message attachment: {exc}",
+                    ) from exc
+                fixed_message_attachments = candidate_attachments
+            instruction = fixed_message_text.strip()
+        else:
+            instruction_content = action_spec["instruction"]
+            if instruction_content["type"] == "inline":
+                instruction = str(instruction_content["text"])
+            else:
+                if resolved_instruction is None:
+                    raise ScheduleInstallRefused(
+                        "invalid_request", "Blob-backed schedule instructions must be resolved before saving."
+                    )
+                instruction = resolved_instruction
+            if not instruction.strip():
+                raise ScheduleInstallRefused("invalid_request", "Schedule instruction must not be empty.")
+
+        # C09: when the gateway toggles a user schedule between task and fixed_message via
+        # schedules.install(mode="replace"), preserve full stored text (if the list preview was
+        # truncated), stored attachments, and the stored worker assignment.
+        is_gateway_action_toggle = (
+            existing is not None
+            and actor.from_gateway
+            and str(body.get("mode") or "") == "replace"
+            and (getattr(existing, "action_type", "task") or "task") != action_type
+        )
+        if is_gateway_action_toggle and existing is not None:
+            existing_full = str(
+                existing.fixed_message_text
+                if (getattr(existing, "action_type", "task") or "task") == "fixed_message"
+                and existing.fixed_message_text
+                else existing.payload.problem_statement
+            ).strip()
+            existing_preview = " ".join(existing_full.split())[:_PREVIEW_MAX]
+            incoming_preview = " ".join(instruction.split())[:_PREVIEW_MAX]
+            if existing_full and incoming_preview == existing_preview:
+                instruction = existing_full
+                if action_type == "fixed_message":
+                    fixed_message_text = existing_full
+            if action_type == "fixed_message" and fixed_message_attachments is None and existing.fixed_message_attachments:
+                fixed_message_attachments = [dict(item) for item in existing.fixed_message_attachments]
 
         timing = body["timing"]
         timing_kind = timing["kind"]
@@ -609,13 +701,41 @@ class ScheduleOperations:
         worker = body.get("worker") or {}
         agent_type = worker.get("agent_type")
         agent_id = worker.get("agent_id")
+        if not agent_type and not agent_id and is_gateway_action_toggle and existing is not None:
+            # C09: restore stored worker type/id across fixed_message <-> task toggles, or default to lead.
+            agent_type = (
+                existing.claim_named_agent_type
+                or getattr(existing.payload_meta, "to_named_agent_type", None)
+            )
+            agent_id = existing.claim_agent_id
         if not agent_type and not agent_id:
             spec = system_schedule_spec(system_kind) if system_kind is not None else None
             agent_type = (spec.agent_type if spec is not None and spec.agent_type else None) or self._install_defaults.lead_agent_type
 
         deliver_to = body.get("deliver_to")
-        delivery_ref = str(deliver_to["delivery_ref"]) if isinstance(deliver_to, dict) and deliver_to.get("delivery_ref") else None
-        conversation_id = str(deliver_to["conversation_id"]) if isinstance(deliver_to, dict) and deliver_to.get("conversation_id") else None
+        existing_gw = getattr(existing.payload_meta, "gateway_context", None) if existing is not None else None
+        delivery_ref = (
+            str(deliver_to["delivery_ref"])
+            if isinstance(deliver_to, dict) and deliver_to.get("delivery_ref")
+            else (
+                str(existing_gw.delivery_ref)
+                if actor.from_gateway and str(body.get("mode") or "") == "replace" and existing_gw and existing_gw.delivery_ref
+                else None
+            )
+        )
+        conversation_id = (
+            str(deliver_to["conversation_id"])
+            if isinstance(deliver_to, dict) and deliver_to.get("conversation_id")
+            else (
+                str(existing.payload_meta.conversation_id)
+                if actor.from_gateway
+                and str(body.get("mode") or "") == "replace"
+                and existing is not None
+                and existing.payload_meta is not None
+                and existing.payload_meta.conversation_id
+                else None
+            )
+        )
         followup_to_task_id: Optional[str] = None
         if self._conversations is not None:
             seed_task_id = schedule_conversation_seed_task_id(schedule_id)
@@ -660,6 +780,24 @@ class ScheduleOperations:
             if system_kind == SystemScheduleKind.ISOLATED_RECOVERY_CHECKPOINT
             else f"schedule_corr_{schedule_id}"
         )
+        raw_decisions_ahead = body.get("decisions_ahead")
+        decisions_authorized = bool(
+            actor.from_agent
+            and actor.is_lead_host
+            and actor.session_agent_role == "lead"
+        )
+        try:
+            validated_decisions = validate_decisions_ahead(
+                raw_decisions_ahead,
+                sender_authorized=decisions_authorized,
+            )
+        except DecisionAheadValidationError as exc:
+            raise ScheduleInstallRefused(
+                "not_allowed" if not decisions_authorized else "invalid_request",
+                str(exc),
+            ) from exc
+        decisions_ahead_dicts = [entry.to_wire_dict() for entry in validated_decisions] or None
+
         payload_meta = MessageMeta(
             from_agent_name=(
                 f"{self._install_defaults.instance_name}_gateway"
@@ -674,6 +812,7 @@ class ScheduleOperations:
             requester_type=RequesterType.TIMER_REQUESTER,
             is_response_requested=is_response_requested,
             to_named_agent_type=agent_type if agent_type and agent_type != self._install_defaults.lead_agent_type else None,
+            decisions_ahead=decisions_ahead_dicts,
             gateway_context=GatewayContext(
                 gateway_instance_name=self._install_defaults.instance_name or None,
                 delivery_ref=delivery_ref,
@@ -683,12 +822,39 @@ class ScheduleOperations:
                 heartbeat_source_id=heartbeat_source_id,
             ),
         )
+        if action_type == "fixed_message" and not delivery_ref:
+            raise ScheduleInstallRefused(
+                "invalid_request",
+                "Fixed-message schedules require deliver_to.delivery_ref so team_services knows where to deliver the reminder.",
+            )
+        fixed_message_edge_id: Optional[str] = None
+        if (
+            str(body.get("mode") or "") == "replace"
+            and existing is not None
+            and existing.fixed_message_edge_id
+        ):
+            fixed_message_edge_id = str(existing.fixed_message_edge_id).strip() or None
+        if fixed_message_edge_id is None:
+            if actor.from_gateway and actor.gateway_runtime_id and self._edge_for_gateway_runtime is not None:
+                resolved_edge = self._edge_for_gateway_runtime(actor.gateway_runtime_id)
+                if resolved_edge and str(resolved_edge).strip():
+                    fixed_message_edge_id = str(resolved_edge).strip()
+            elif actor.from_agent and actor.bound_root_task_id and self._custody_repository is not None:
+                root_row = self._custody_repository.get(person.team_id, actor.bound_root_task_id)
+                if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id:
+                    fixed_message_edge_id = str(root_row.requester_id).strip() or None
+        if fixed_message_edge_id is None and existing is not None and existing.fixed_message_edge_id:
+            fixed_message_edge_id = str(existing.fixed_message_edge_id).strip() or None
         schedule = ScheduledMessage(
             schedule_id=schedule_id,
             schedule_name=schedule_name,
             management_class=management_class,
             system_schedule_kind=system_kind,
             objective_id=body.get("objective_id"),
+            action_type="fixed_message" if action_type == "fixed_message" else "task",
+            fixed_message_text=fixed_message_text.strip() if fixed_message_text is not None else None,
+            fixed_message_attachments=fixed_message_attachments,
+            fixed_message_edge_id=fixed_message_edge_id,
             payload=Task(
                 task_type=MessageMetaType.REQUEST,
                 problem_statement=instruction.strip(),
@@ -705,8 +871,8 @@ class ScheduleOperations:
             enabled=bool(body["enabled"]),
             schedule_memory=schedule_memory,
             claim_team_id=person.team_id,
-            claim_named_agent_type=agent_type,
-            claim_agent_id=agent_id,
+            claim_named_agent_type=None if action_type == "fixed_message" else agent_type,
+            claim_agent_id=None if action_type == "fixed_message" else agent_id,
         )
         return schedule, delivery_ref
 
@@ -724,8 +890,23 @@ class ScheduleOperations:
         person = actor.person
         now = self._clock().astimezone(timezone.utc)
         self._check_permit_source(actor, now)
+        raw_existing = (
+            self._store.get_scheduled_message(str(body["schedule_id"]))
+            if str(body.get("mode") or "") == "replace"
+            else None
+        )
+        # Only inherit metadata/text from an existing schedule that belongs to this same person.
+        existing_for_replace = (
+            raw_existing
+            if raw_existing is not None
+            and owner_canonical_user_id_for_schedule(raw_existing) == person.person_id
+            else None
+        )
         schedule, delivery_ref = self._build_schedule_from_install(
-            actor, body, resolved_instruction=resolved_instruction
+            actor,
+            body,
+            resolved_instruction=resolved_instruction,
+            existing=existing_for_replace,
         )
         allow_team_owner_change = self._authorize_install(
             actor, body, schedule.management_class, schedule.system_schedule_kind
@@ -801,6 +982,8 @@ class ScheduleOperations:
             command_outcome=_capturing(outcome, replies),
         )
         captured.append(result)
+        if schedule.action_type == "fixed_message" and self._on_fixed_message_changed is not None:
+            self._on_fixed_message_changed()
         self._logger.info(
             "Installed schedule via schedules.install. event=team_schedule_installed schedule_id=%s "
             "mode=%s state=%s person=%s from_gateway=%s owner_vouched=%s",
@@ -884,7 +1067,7 @@ class ScheduleOperations:
     def _list_page(self, rows: list[ScheduledMessage], person: CommandPerson, *, offset: int, limit: int) -> dict[str, Any]:
         """Stop before the next row would exceed the signed reply's byte budget."""
 
-        shown = []
+        shown: list[dict[str, Any]] = []
         size = encoded_size({"outcome": "ok", "schedules": [], "total": len(rows), "next_offset": len(rows)})
         for schedule in rows[offset:offset + limit]:
             wire = self._wire_schedule(schedule, person)
@@ -907,12 +1090,11 @@ class ScheduleOperations:
             worker["not_running_since"] = _timestamp(worker["not_running_since"])
         if "not_running_explanation" in worker:
             worker["not_running_explanation"] = {"type": "inline", "text": worker["not_running_explanation"]}
+        sched_action_type = getattr(schedule, "action_type", "task") or "task"
         row: dict[str, Any] = {
             "schedule_id": schedule.schedule_id,
             "management_class": schedule.management_class.value,
-            # A stored schedule's payload is always a task for a model turn (ScheduledMessage.payload);
-            # no stored schedule sends a fixed message.
-            "action": {"type": "task"},
+            "action": {"type": sched_action_type},
             "timing": _timing(schedule),
             "enabled": bool(schedule.enabled),
             "timing_revision": int(getattr(schedule, "timing_revision", 0) or 0),
@@ -925,12 +1107,18 @@ class ScheduleOperations:
             row["name"] = self._bounded(schedule, "name", schedule.schedule_name)
         if schedule.objective_id:
             row["objective_id"] = schedule.objective_id
-        preview = " ".join(str(schedule.payload.problem_statement or "").split())
+        raw_preview = (
+            schedule.fixed_message_text
+            if sched_action_type == "fixed_message" and schedule.fixed_message_text
+            else schedule.payload.problem_statement
+        )
+        preview = " ".join(str(raw_preview or "").split())
         if preview:
             row["instruction_preview"] = preview[:_PREVIEW_MAX]
         self._wire_times(schedule, row, worker)
-        if getattr(schedule, "repeat_count", None) is not None:
-            row["repeat_count"] = int(schedule.repeat_count)
+        repeat_count = getattr(schedule, "repeat_count", None)
+        if repeat_count is not None:
+            row["repeat_count"] = int(repeat_count)
         self._wire_notes(schedule, row)
         return row
 

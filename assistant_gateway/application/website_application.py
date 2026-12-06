@@ -595,12 +595,16 @@ class WebScheduleV1(WebsiteContractV1):
     schedule_name: str | None = None
     objective_id: str | None = None
     management_class: str
+    action_type: Literal["task", "fixed_message"] = "task"
     system_schedule_kind: str | None = None
     enabled: bool
     paused_until: datetime | None = None
     next_fire_at: datetime | None = None
     worker_assignment: WebScheduleWorkerAssignmentV1
-    available_actions: tuple[Literal["pause", "resume", "disable", "remove"], ...] = ()
+    available_actions: tuple[
+        Literal["pause", "resume", "disable", "remove", "switch_to_task", "switch_to_fixed_message"],
+        ...,
+    ] = ()
 
 
 class WebScheduleListV1(WebsiteContractV1):
@@ -610,7 +614,7 @@ class WebScheduleListV1(WebsiteContractV1):
 class WebScheduleControlRequestV1(WebsiteContractV1):
     context: GatewayRouteContextV1
     schedule_id: str = Field(min_length=1, max_length=240)
-    action: Literal["pause", "resume", "disable", "remove"]
+    action: Literal["pause", "resume", "disable", "remove", "switch_to_task", "switch_to_fixed_message"]
     expected_record_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     paused_until: datetime | None = None
 

@@ -23,6 +23,17 @@ runtime setting change (`fn:runtime_settings`), call its functions through
 Load `runtime-operations-workflows` and its scheduled-worker repair reference
 when creating recurring specialist work or repairing an orphaned occurrence.
 
+## Plain Reminders vs. Specialist Scheduled Jobs
+
+- If the person only wants a fixed reminder message sent on a schedule (no live
+  tool calls, workspace inspection, or fresh reasoning at run time), create a
+  `fixed_message` schedule (`action_type="fixed_message"`, `fixed_message_text`)
+  instead of a specialist job: `team_services` delivers `person.notify` directly
+  with zero agent turns, and the person can toggle it to `task` later in
+  Settings → Schedules & Tasks.
+- Use an `action_type="task"` specialist schedule below whenever each run must
+  actually inspect data, call tools, or produce fresh output.
+
 ## Eligibility And Default Startup Policy
 
 - Choose the exact specialist type from `get_available_agent_types`, including

@@ -59,6 +59,7 @@ class TaskThreadRecordRow:
     status: str
     created_at: str
     updated_at: str
+    root_request_ref_json: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -129,10 +130,14 @@ def ensure_thread_record_schema(conn: Any) -> None:
             status TEXT NOT NULL DEFAULT 'open',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            root_request_ref_json TEXT,
             PRIMARY KEY (team_id, owner_agent_id, task_id)
         )
         """
     )
+    from storage.table_columns import ensure_column
+
+    ensure_column(conn, "agent_task_thread_records", "root_request_ref_json", "TEXT")
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_agent_task_thread_records_root
@@ -217,6 +222,7 @@ def row_to_thread_record(raw: Sequence[Any]) -> TaskThreadRecordRow:
         status=str(raw[19]),
         created_at=str(raw[20]),
         updated_at=str(raw[21]),
+        root_request_ref_json=None if len(raw) <= 22 or raw[22] is None else str(raw[22]),
     )
 
 
@@ -254,7 +260,8 @@ _THREAD_RECORD_COLS = (
     "team_id, owner_agent_id, task_id, requester_target, requester_id, requester_role, "
     "person_ref, delivery_ref, delivery_edge, root_task_id, parent_task_id, origin, "
     "authority_token_id, authority_bound_type, authority_bound_id, authority_schedule_id, "
-    "topology, intent_version, conversation_id, status, created_at, updated_at"
+    "topology, intent_version, conversation_id, status, created_at, updated_at, "
+    "root_request_ref_json"
 )
 
 _DELEGATION_COLS = (
@@ -276,7 +283,7 @@ def upsert_thread_record_on_conn(
     """Insert or update a thread record; topology is immutable once written for a task."""
 
     b = dialect.bind
-    placeholders = ", ".join(b for _ in range(22))
+    placeholders = ", ".join(b for _ in range(23))
     conn.execute(
         f"""
         INSERT INTO agent_task_thread_records ({_THREAD_RECORD_COLS})
@@ -302,7 +309,11 @@ def upsert_thread_record_on_conn(
             END,
             conversation_id = COALESCE(excluded.conversation_id, agent_task_thread_records.conversation_id),
             status = excluded.status,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            root_request_ref_json = COALESCE(
+                excluded.root_request_ref_json,
+                agent_task_thread_records.root_request_ref_json
+            )
         """,
         (
             row.team_id,
@@ -327,8 +338,35 @@ def upsert_thread_record_on_conn(
             row.status,
             row.created_at,
             row.updated_at,
+            row.root_request_ref_json,
         ),
     )
+
+
+def set_thread_record_root_request_ref_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    task_id: str,
+    root_request_ref_json: str,
+    now: Optional[str] = None,
+) -> bool:
+    """Persist ``root_request_ref_json`` onto an existing thread record row (C26)."""
+
+    b = dialect.bind
+    ts = _utc_now_iso(now)
+    cursor = conn.execute(
+        f"""
+        UPDATE agent_task_thread_records
+        SET root_request_ref_json = COALESCE(root_request_ref_json, {b}),
+            updated_at = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+        """,
+        (root_request_ref_json, ts, team_id, owner_agent_id, task_id),
+    )
+    return bool(cursor.rowcount)
 
 
 def get_thread_record_on_conn(

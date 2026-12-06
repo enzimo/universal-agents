@@ -72,6 +72,7 @@ from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
+from team_services.access_requests import TeamAccessRequestService
 from team_services.blobs import BlobOperations, BlobService
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
@@ -90,7 +91,7 @@ from team_services.memory import MemoryOperations
 from team_services.objectives import ObjectiveOperations
 from team_services.partitions import PartitionService
 from team_services.relays import Relays
-from team_services.scheduler import SCHEDULER_ADDRESS, SchedulerOperations
+from team_services.scheduler import FixedMessageScheduleRunner, SCHEDULER_ADDRESS, SchedulerOperations
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
 from team_services.person_standing import PersonStandingOperations
 from team_services.person_steering import PersonSteeringService
@@ -463,6 +464,36 @@ def team_operations(
     )
     runtime_state_repo = create_runtime_state_repository(storage_settings=storage, logger=_LOGGER)
     system_schedule_check = SystemScheduleCheck(config, people)
+    install_team_id = config.manager.team_id
+
+    def _edge_for_gateway_runtime(runtime_id: str) -> Optional[str]:
+        try:
+            hosts = read_expected_hosts(config.layout.trust_expected_hosts_path)
+            item = hosts.get(runtime_id)
+            if item is not None:
+                edges = item.edges.get(install_team_id, ())
+                if edges:
+                    if len(edges) > 1:
+                        _LOGGER.warning(
+                            "Gateway runtime serves multiple edges for team; selecting first edge for fixed_message schedule (C50). "
+                            "event=team_services_gateway_multiple_edges_ambiguous team=%s runtime=%s edges=%s selected_edge=%s",
+                            install_team_id,
+                            runtime_id,
+                            list(edges),
+                            edges[0],
+                        )
+                    return str(edges[0])
+            return None
+        except Exception:
+            _LOGGER.warning(
+                "Could not resolve gateway edge for runtime from expected-hosts.json. "
+                "event=team_services_gateway_edge_lookup_failed team=%s runtime=%s",
+                install_team_id,
+                runtime_id,
+                exc_info=True,
+            )
+            return None
+
     schedules = ScheduleOperations(
         schedule_store,
         people,
@@ -482,6 +513,7 @@ def team_operations(
         ),
         custody_repository=custody_repo,
         runtime_state_repository=runtime_state_repo,
+        edge_for_gateway_runtime=_edge_for_gateway_runtime,
     )
     families: list[OperationFamily] = [memory.family(), knowledge.family(), topics.family(), schedules.family()]
     if blob_service is not None:
@@ -551,6 +583,19 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        if scheduler is not None:
+            fixed_message_runner = FixedMessageScheduleRunner(
+                store=schedule_store,
+                team_id=team_id,
+                outbox_fn=lambda: shared_outbox,
+                installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+                edges_fn=_gateway_edges,
+                people=people,
+                clock=clock,
+                logger=_LOGGER,
+            )
+            scheduler.set_fixed_message_runner(fixed_message_runner)
+            schedules.set_on_fixed_message_changed(fixed_message_runner.wake)
         objective_repository = create_objective_repository(storage_settings=storage, logger=_LOGGER)
         team_view_writer = TeamViewWriter(
             team_id=team_id,
@@ -584,6 +629,7 @@ def team_operations(
             people=people,
             stream_withdrawal=stream_withdrawal,
             schedule_store=schedule_store,
+            edges_fn=_gateway_edges,
             clock=clock,
             logger=_LOGGER,
         )
@@ -624,6 +670,61 @@ def team_operations(
             outbox_fn=lambda: shared_outbox,
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             replay_ledger=replay_ledger,
+            logger=_LOGGER,
+        )
+        access_requests_holder: list[Any] = [None]
+        access_catalog_holder: list[Any] = [None]
+
+        def _get_access_requests_service() -> Any:
+            if not getattr(config.authorization, "enabled", False):
+                return None
+            from access_catalog.catalog import CatalogSource
+            from access_control.cedar import CedarAccessClient
+            from access_control.data_folders import folder_roots_provider
+            from access_control.decisions import AccessService
+            from access_control.entities import agent_role_resolver
+            from access_control.inbox import StoredAccessInbox
+            from access_control.requests import AccessRequests
+            from runtime_settings.services import web_service_urls
+
+            if access_catalog_holder[0] is None:
+                service_urls = web_service_urls(config.web_services) if hasattr(config, "web_services") else None
+                access_catalog_holder[0] = CatalogSource(config.instance_root_path, service_urls=service_urls)
+            catalogs = access_catalog_holder[0]
+            if access_requests_holder[0] is None:
+                cedar_path = getattr(config.authorization, "cedar_binary_path", None)
+                service = AccessService(
+                    store=access_repo,
+                    catalog=catalogs.current(),
+                    cedar=CedarAccessClient(binary=str(cedar_path) if cedar_path else None),
+                    team_id=team_id,
+                    agent_role_of=agent_role_resolver(config.manager.named_agent_type),
+                    lead_agent_type=config.manager.named_agent_type,
+                    folder_roots=folder_roots_provider(config.instance_root_path, access_repo, team_id),
+                    clock=clock,
+                )
+                access_requests_holder[0] = AccessRequests(
+                    service,
+                    StoredAccessInbox(access_repo),
+                    lead_agent_type=config.manager.named_agent_type,
+                )
+            else:
+                # C33: Refresh the catalog on each request just like gateway & agent processes.
+                current_catalog = catalogs.current()
+                if access_requests_holder[0].service.catalog is not current_catalog:
+                    access_requests_holder[0].service.catalog = current_catalog
+            return access_requests_holder[0]
+
+        access_requests = TeamAccessRequestService(
+            team_id=team_id,
+            requests_fn=_get_access_requests_service,
+            people=people,
+            custody_repository=custody_repo,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            replay_ledger=replay_ledger,
+            authorization_enabled_fn=lambda: bool(getattr(config.authorization, "enabled", False)),
+            clock=clock,
             logger=_LOGGER,
         )
         task_operations = TaskOperations(
@@ -690,6 +791,7 @@ def team_operations(
             custody=custody_service,
             person_steering=person_steering,
             access_decisions=access_decisions,
+            access_requests=access_requests,
             outbox=shared_outbox,
             on_expired=_on_team_outbox_expired,
             refresh_trust_fn=host.refresh_trust,

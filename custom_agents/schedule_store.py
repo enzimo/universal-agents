@@ -518,6 +518,7 @@ def _definition_columns(msg: "ScheduledMessage", *, remaining_count: Optional[in
         "claim_agent_id": msg.claim_agent_id,
         "owner_canonical_user_id": owner_canonical_user_id_for_schedule(msg),
         "parallel_thread": 1 if schedule_runs_in_parallel_lane(msg.payload_meta) else 0,
+        "action_type": getattr(msg, "action_type", "task") or "task",
     }
 
 
@@ -598,6 +599,17 @@ def schedule_stopped_reason(schedule: "ScheduledMessage", now: datetime) -> Opti
     if end and end <= now:
         return SCHEDULE_ENDED
     return None
+
+
+def claimed_occurrence_changed(claimed: Mapping[str, Any], due_at: Optional[str], now: datetime) -> bool:
+    """Whether a claimed schedule's occurrence was retimed after the claim was acquired (C07)."""
+
+    if not due_at or due_at != claimed.get("next_fire_at"):
+        return True
+    due = _parse_utc_datetime(due_at)
+    if due is None:
+        return True
+    return due > now
 
 
 def _claim_live(row: Mapping[str, Any], now: datetime) -> bool:
@@ -1920,6 +1932,36 @@ class ScheduleStore:
             self._logger.error(f"Failed to claim next due schedule: {e}")
             return None
 
+    def claim_next_due_fixed_message(
+        self,
+        *,
+        claimer_id: str,
+        team_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+        claim_ttl_seconds: int = DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
+        exclude_schedule_ids: tuple[str, ...] = (),
+    ) -> Optional[dict[str, Any]]:
+        """Claim the earliest due ``fixed_message`` schedule for 0-turn delivery from team_services (A5, C07)."""
+
+        now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        claim_expires_at = (
+            now_dt + timedelta(seconds=max(1, int(claim_ttl_seconds)))
+        ).isoformat()
+        claim_token = new_id("sched_fm_claim")
+        try:
+            self.prune_expired(now=now_dt)
+            return self._repository.claim_next_due_fixed_message(
+                now_iso=now_dt.isoformat(),
+                claim_expires_at=claim_expires_at,
+                claimer_id=claimer_id,
+                claim_token=claim_token,
+                team_id=team_id,
+                exclude_schedule_ids=exclude_schedule_ids,
+            )
+        except Exception as exc:
+            self._logger.error(f"Failed to claim next due fixed_message schedule: {exc}")
+            return None
+
     def release_claim(
         self,
         schedule_id: str,
@@ -2105,6 +2147,18 @@ class ScheduleStore:
                 request_binding=request_binding,
             )
             stored = _stored_message(row).model_copy(update=changes)
+            if (
+                changes.get("enabled") is False
+                and stored.payload_meta is not None
+                and stored.payload_meta.decisions_ahead
+            ):
+                stored = stored.model_copy(
+                    update={
+                        "payload_meta": stored.payload_meta.model_copy(
+                            update={"decisions_ahead": None}
+                        )
+                    }
+                )
             columns = {**changes, "schedule_json": stored.model_dump_json()}
             if "enabled" in columns:
                 columns["enabled"] = 1 if columns["enabled"] else 0

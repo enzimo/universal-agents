@@ -82,6 +82,7 @@ from .thread_record_sql import (
     list_thread_delegations_on_conn,
     list_thread_questions_on_conn,
     list_thread_records_on_conn,
+    set_thread_record_root_request_ref_on_conn,
     transfer_thread_records_on_conn,
 )
 from .work_ledger_sql import (
@@ -616,6 +617,16 @@ class RuntimeStateRepository(Protocol):
         owner_agent_id: str,
         task_id: str,
     ) -> Optional[TaskThreadRecordRow]: ...
+
+    def set_task_thread_root_request_ref(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        root_request_ref_json: str,
+        now: Optional[str] = None,
+    ) -> bool: ...
 
     def list_task_thread_records(
         self,
@@ -3120,6 +3131,29 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 task_id=task_id,
             )
+
+    def set_task_thread_root_request_ref(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        root_request_ref_json: str,
+        now: Optional[str] = None,
+    ) -> bool:
+        with self._connect() as conn:
+            conn.begin_write()
+            updated = set_thread_record_root_request_ref_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                root_request_ref_json=root_request_ref_json,
+                now=now,
+            )
+            conn.commit()
+            return updated
 
     def list_task_thread_records(
         self,

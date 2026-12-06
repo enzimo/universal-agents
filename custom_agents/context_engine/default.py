@@ -899,11 +899,43 @@ class DefaultContextEngine:
             if verified_sender_line is not None
             else self._resolve_verified_sender_line(request)
         )
+        ledger = None
+        root_tid = None
+        meta = request.incoming_meta
+        if meta is not None and getattr(meta, "manager_escalation", None) is not None:
+            store = getattr(self.task_manager, "runtime_state_store", None)
+            team_id = getattr(self, "team_id", None) or getattr(self.task_manager, "team_id", None)
+            agent_id = getattr(self, "agent_id", None) or getattr(self.task_manager, "agent_id", None)
+            if (
+                store is not None
+                and hasattr(store, "apply_work_ledger_changes")
+                and isinstance(team_id, str)
+                and team_id.strip()
+                and isinstance(agent_id, str)
+                and agent_id.strip()
+            ):
+                from custom_agents.work_ledger import WorkLedger
+
+                ledger = WorkLedger(
+                    repository=store,
+                    team_id=team_id.strip(),
+                    owner_agent_id=agent_id.strip(),
+                )
+            resolve_root = getattr(self.task_manager, "resolve_root_task_id", None)
+            if callable(resolve_root) and request.execution_task_id:
+                try:
+                    candidate = resolve_root(request.execution_task_id)
+                    if isinstance(candidate, str) and candidate.strip():
+                        root_tid = candidate.strip()
+                except Exception:
+                    root_tid = None
         return render_incoming_message_summary(
             content=request.incoming_content,
             header=request.incoming_header,
             meta=request.incoming_meta,
             verified_sender_line=resolved_line,
+            work_ledger=ledger,
+            root_task_id=root_tid,
         )
 
     def _render_task_runtime_timing_context(self, request: ContextAssemblyRequest) -> str:

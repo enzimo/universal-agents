@@ -537,6 +537,7 @@ async def _subtask_files(
             getattr(self, "_conversation_store", None),
             request_info,
             list(attachment_ids),
+            self,
         )
     else:
         files = delegated_files(TaskAttachments.load(parent_task_info, None, request_info=request_info), attachment_ids)
@@ -551,12 +552,56 @@ async def _subtask_files(
     return files
 
 
+def _ledger_wire_attachments_for_task(
+    agent: Any,
+    task_id: str,
+) -> dict[str, UserTaskAttachment]:
+    """Load wire-backed ``A<n>`` attachments (e.g. subtask artifacts) from ``WorkLedger`` for selective delegation (A2)."""
+
+    from custom_agents.label_intent import work_ledger_for_agent
+    from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+    from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
+
+    ledger = work_ledger_for_agent(agent) if agent is not None else None
+    if ledger is None or not task_id:
+        return {}
+    by_id: dict[str, UserTaskAttachment] = {}
+    for row in ledger.list_labels(task_id=task_id, label_kind=LABEL_KIND_ATTACHMENT, open_only=False):
+        raw_wire = (row.metadata or {}).get("wire_attachment")
+        if not isinstance(raw_wire, dict):
+            continue
+        decoded = decode_protocol1_attachments([raw_wire])
+        for item in decoded:
+            by_id[item.attachment_id] = item
+    return by_id
+
+
 def _named_files(
-    parent_task_info: TaskInfo, conversation_store: Any, request_info: Any, attachment_ids: Sequence[str]
+    parent_task_info: TaskInfo,
+    conversation_store: Any,
+    request_info: Any,
+    attachment_ids: Sequence[str],
+    agent: Any = None,
 ) -> list[UserTaskAttachment]:
     """The files ``attachment_ids`` name for a subtask of ``parent_task_info``; blocking, so run in a thread."""
 
     scope = TaskAttachments.load(parent_task_info, conversation_store, request_info=request_info)
+    ledger_attachments = _ledger_wire_attachments_for_task(agent, parent_task_info.task.task_id)
+    if ledger_attachments:
+        # Resolve in requested order: prefer parent/conversation scope, falling back to WorkLedger A<n> wire artifacts.
+        own_ids = {item.attachment_id for item in scope.own}
+        selected: list[UserTaskAttachment] = []
+        remaining_ids: list[str] = []
+        for aid in attachment_ids:
+            if aid in ledger_attachments and aid not in own_ids:
+                selected.append(ledger_attachments[aid])
+            else:
+                remaining_ids.append(aid)
+        if not remaining_ids:
+            return selected
+        scope_selected = delegated_files(scope, remaining_ids)
+        by_aid = {a.attachment_id: a for a in [*scope_selected, *selected]}
+        return [by_aid[aid] for aid in attachment_ids if aid in by_aid]
     return delegated_files(scope, attachment_ids)
 
 

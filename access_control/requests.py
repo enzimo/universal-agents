@@ -404,9 +404,12 @@ class AccessRequests:
         delegation_depth: int = 0,
         for_person_id: str | None = None,
         for_agent_type: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
     ) -> GrantV1:
         task_bound = lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME}
         bound_agent = str(for_agent_type or "").strip() or None
+        is_one_time = lifetime is GrantLifetime.ONE_TIME
         return GrantV1(
             grant_id="new",
             team_id=self.service.team_id,
@@ -416,7 +419,7 @@ class AccessRequests:
             lifetime=lifetime,
             expires_at_utc=expires_at if lifetime is GrantLifetime.UNTIL else None,
             task_id=task_id if task_bound else None,
-            uses_remaining=1 if lifetime is GrantLifetime.ONE_TIME else None,
+            uses_remaining=1 if is_one_time else None,
             delegation_depth=delegation_depth,
             granted_by=granted_by,
             reason=reason,
@@ -424,9 +427,11 @@ class AccessRequests:
             for_person_id=for_person_id if subject.kind is not SubjectKind.USER else None,
             for_agent_type=(
                 bound_agent
-                if subject.kind is SubjectKind.USER and lifetime is GrantLifetime.ONE_TIME
+                if subject.kind is SubjectKind.USER and is_one_time
                 else None
             ),
+            action_digest=action_digest if is_one_time else None,
+            custody_token=custody_token if is_one_time else None,
         )
 
     def approval_specs(
@@ -484,6 +489,10 @@ class AccessRequests:
                 for_person_id=request.person_id,
                 for_agent_type=for_agent_type,
                 delegation_depth=depth,
+                # F11: Drop action_digest if the reviewer downgraded the level (e.g. approve_read on a write ask)
+                # so the approved read-only grant is not locked to a write-level digest.
+                action_digest=request.action_digest if (when is GrantLifetime.ONE_TIME and level == request.level) else None,
+                custody_token=request.custody_token if when is GrantLifetime.ONE_TIME else None,
             )
 
         if not lasting:
@@ -597,6 +606,9 @@ class AccessRequests:
         conversation_id: str | None = None,
         tool_use_id: str | None = None,
         hand_on: bool = False,
+        request_id: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
     ) -> tuple[AccessRequestV1 | None, RequestOutcome | None, bool, bool]:
         """Validate and draft an access request without storing it or notifying anyone."""
 
@@ -612,10 +624,15 @@ class AccessRequests:
         person_id = person.person_id if person else None
         # hand_on: only the team lead asks for access its workers' tasks can draw on.
         hand_on = hand_on and requester.agent_type == self.lead_agent_type
-        # A one-time grant satisfies only another one-time ask (preventing
-        # duplicate Inbox requests before spending); asking for reusable access
-        # (task, until, until_revoked) must not short-circuit on a one-time grant.
-        allow_one_time = lifetime is GrantLifetime.ONE_TIME
+        from access_control.action_binding import validate_action_digest
+
+        validated_digest = validate_action_digest(action_digest)
+        validated_custody = int(custody_token) if custody_token is not None else None
+        if validated_custody is not None and validated_custody < 1:
+            raise ValueError("custody_token must be >= 1.")
+        # A bound one-time ask (action_digest or custody_token) cannot short-circuit on an
+        # unrelated existing one-time grant; check only grants compatible with this ask.
+        allow_one_time = lifetime is GrantLifetime.ONE_TIME and not validated_digest and validated_custody is None
         agent_holds = self.service.holds(
             requester,
             target,
@@ -645,7 +662,7 @@ class AccessRequests:
             person, target, level, task_id=work_id, include_one_time=False
         )
         request = AccessRequestV1(
-            request_id=new_id("access_req"),
+            request_id=str(request_id).strip() if request_id and str(request_id).strip() else new_id("access_req"),
             team_id=self.service.team_id,
             requester_agent_id=requester.agent_id,
             requester_agent_type=requester.agent_type,
@@ -663,6 +680,8 @@ class AccessRequests:
             tool_use_id=tool_use_id,
             person_lacks_access=person_lacks,
             hand_on=hand_on,
+            action_digest=validated_digest if lifetime is GrantLifetime.ONE_TIME else None,
+            custody_token=validated_custody if lifetime is GrantLifetime.ONE_TIME else None,
             created_at_utc=self.service.clock(),
         )
         self._check(request)
@@ -682,6 +701,9 @@ class AccessRequests:
         conversation_id: str | None = None,
         tool_use_id: str | None = None,
         hand_on: bool = False,
+        request_id: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
     ) -> None:
         """Run every pre-submission check (including workflow step denial checks) without side effects."""
 
@@ -697,6 +719,9 @@ class AccessRequests:
             conversation_id=conversation_id,
             tool_use_id=tool_use_id,
             hand_on=hand_on,
+            request_id=request_id,
+            action_digest=action_digest,
+            custody_token=custody_token,
         )
 
     def submit(
@@ -713,6 +738,9 @@ class AccessRequests:
         conversation_id: str | None = None,
         tool_use_id: str | None = None,
         hand_on: bool = False,
+        request_id: str | None = None,
+        action_digest: str | None = None,
+        custody_token: int | None = None,
     ) -> RequestOutcome:
         """Ask for access for the requester's agent type (see module docstring).
 
@@ -733,6 +761,9 @@ class AccessRequests:
             conversation_id=conversation_id,
             tool_use_id=tool_use_id,
             hand_on=hand_on,
+            request_id=request_id,
+            action_digest=action_digest,
+            custody_token=custody_token,
         )
         if already_held is not None:
             return already_held
@@ -802,15 +833,23 @@ class AccessRequests:
         if request.schedule_id or not request.work_id:
             return None
         lead = self.lead()
+        hand_down_lifetime = (
+            GrantLifetime.ONE_TIME
+            if request.lifetime is GrantLifetime.ONE_TIME
+            and (request.action_digest is not None or request.custody_token is not None)
+            else GrantLifetime.TASK
+        )
         spec = self._spec(
             subject=request.subject,
             target=request.target,
             level=request.level,
-            lifetime=GrantLifetime.TASK,
+            lifetime=hand_down_lifetime,
             task_id=request.work_id,
             granted_by=lead.type_subject(),
             reason=f"Asked for by {request.requester_agent_type}: {request.reason}",
             for_person_id=request.person_id,
+            action_digest=request.action_digest if hand_down_lifetime is GrantLifetime.ONE_TIME else None,
+            custody_token=request.custody_token if hand_down_lifetime is GrantLifetime.ONE_TIME else None,
         )
         try:
             grant = self.service.hand_down(

@@ -86,6 +86,7 @@ class InstallActorCheck:
     is_lead_host: bool = False
     session_agent_role: Optional[str] = None
     person_ref: Optional[str] = None
+    gateway_runtime_id: Optional[str] = None
 
 
 def command_person(verified: VerifiedFrame, people: PeopleDirectory, logger: logging.Logger) -> PersonCheck:
@@ -153,6 +154,11 @@ def schedule_install_actor(
             from_agent=False,
             owner_vouched=check.person is not None,
             gateway_signed_token=check.person is not None,
+            gateway_runtime_id=(
+                str(verified.frame.issuer.runtime or "").strip() or None
+                if check.person is not None
+                else None
+            ),
         )
     if bound.type != ROOT_TASK_BINDING:
         return InstallActorCheck(None, "Schedule installation requires a command or root-task authority token.", None)

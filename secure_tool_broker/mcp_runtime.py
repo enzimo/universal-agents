@@ -624,6 +624,7 @@ class BrokerMCPRuntime:
                 "team_id": principal.team_id,
                 "task_id": payload.task_id,
             },
+            arguments=payload.arguments if isinstance(payload.arguments, Mapping) else None,
         )
         if gate.allowed:
             return gate.account_link

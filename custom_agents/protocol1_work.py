@@ -32,7 +32,7 @@ import re
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, get_args
+from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, cast, get_args
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
@@ -81,7 +81,7 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, idempotency_key
+from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.models import (
     CredentialFieldKind,
@@ -106,12 +106,14 @@ from custom_agents.protocol1_control_work import (
     decode_task_steer,
     decode_task_stop,
     send_compensating_cancelled_result,
+    verify_access_decision_sender_and_audience,
 )
 from custom_agents.protocol1_custody_runtime import (
     PerTaskLockRegistry,
     Protocol1CustodyCoordinator,
 )
 from custom_agents.protocol1_delegation import (
+    LONG_TEXT_MAX,
     DecodedAgentTaskQuestion,
     DecodedCustodyConfirmed,
     DecodedCustodyMoved,
@@ -181,6 +183,7 @@ from custom_transport.protocol1.work_blobs import (
     encode_protocol1_attachment,
     encode_protocol1_notify_attachment,
     encode_root_request_text,
+    store_root_request_blob,
     encode_template_variant_blob,
     needs_answer_text_blob,
     normalize_blob_name,
@@ -200,7 +203,7 @@ _LOGGER = logging.getLogger(__name__)
 # Contract text bounds (contracts/messages/v1/schemas/common.schema.json).
 _SHORT_TEXT_MAX = 500
 _NOTE_TEXT_MAX = 2000
-_LONG_TEXT_MAX = 32768
+_LONG_TEXT_MAX = LONG_TEXT_MAX
 # Quiescence grace window for taken-over gone-lead consumer drains so late gateway outbox
 # retries addressed to the replaced lead still arrive and drain cleanly (F16 / CON-6).
 DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS = 65.0
@@ -405,6 +408,8 @@ def decode_task_request_envelope(
     taken_over_from_agent_id: Optional[str] = None,
     instructions_override: Optional[str] = None,
     replied_message_override: Optional[Mapping[str, Any]] = None,
+    root_request_context_text: Optional[str] = None,
+    root_request_blob_ref: Optional[Mapping[str, Any]] = None,
     stored_at: Optional[datetime] = None,
     from_pool: bool = False,
 ) -> DecodedProtocol1TaskRequest:
@@ -414,6 +419,11 @@ def decode_task_request_envelope(
     ``thread_id``, ``original_message_id``) are populated on ``GatewayContext``.
     ``canonical_user_id`` is derived strictly from the verified authority token's
     ``person`` reference via ``person_resolver``.
+
+    CG-4 invariant: ``instructions_override`` replaces ``body["instructions"]`` ONLY when
+    ``work.origin == "person_request"``; for delegations and scheduled/system work,
+    ``body["instructions"]`` is preserved intact and any ``work.root_request`` blob is
+    surfaced strictly as read-only fenced context (``root_request_context_text``).
     """
 
     body = verified.raw.get("body")
@@ -424,8 +434,26 @@ def decode_task_request_envelope(
         raise ValueError("task.request body must include work context")
 
     task_id = str(body["task_id"])
-    instructions = instructions_override if instructions_override is not None else str(body["instructions"])
     origin = str(work.get("origin") or "person_request")
+    if origin == "person_request" and instructions_override is not None:
+        instructions = instructions_override
+    else:
+        instructions = str(body["instructions"])
+    effective_root_context = (
+        root_request_context_text
+        if origin != "person_request"
+        else None
+    )
+    if effective_root_context is None and origin != "person_request" and instructions_override is not None:
+        # Defensive CG-4 guard: if a caller passed decoded root_request text via instructions_override
+        # on a non-person_request frame, keep it as read-only context rather than overwriting instructions.
+        effective_root_context = instructions_override
+    raw_work_root_blob = work.get("root_request")
+    effective_root_blob_ref = (
+        dict(root_request_blob_ref)
+        if isinstance(root_request_blob_ref, Mapping)
+        else (dict(raw_work_root_blob) if isinstance(raw_work_root_blob, Mapping) else None)
+    )
     root_task_id = str(work.get("root_task_id") or task_id)
     parent_task_id = _optional_str(work, "parent_task_id")
     if parent_task_id is None and task_id != root_task_id:
@@ -536,6 +564,8 @@ def decode_task_request_envelope(
             ),
             gateway_context=gateway_context,
             redispatch_notice=reassignment_notice,
+            root_request_blob_ref=effective_root_blob_ref,
+            root_request_context_text=effective_root_context,
         ),
     )
     return DecodedProtocol1TaskRequest(
@@ -587,18 +617,26 @@ def _build_answer_object(
     text: str,
     answer_text_blob: Optional[Mapping[str, Any]] = None,
     fallback_text: str = "Completed.",
+    forwarded_from_task_id: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> dict[str, Any]:
     if answer_text_blob is not None:
-        return {"form": "file", "text_file": dict(answer_text_blob)}
-    resolved = text.strip() if text else ""
-    if not resolved:
-        resolved = fallback_text
-    if len(resolved) > _LONG_TEXT_MAX:
-        raise ValueError(
-            f"Inline task.result answer text ({len(resolved)} chars) exceeds {_LONG_TEXT_MAX}; "
-            "store oversized answers in UA1_BLOBS and pass answer_text_blob."
-        )
-    return {"form": "text", "text": resolved}
+        answer: dict[str, Any] = {"form": "file", "text_file": dict(answer_text_blob)}
+    else:
+        resolved = text.strip() if text else ""
+        if not resolved:
+            resolved = fallback_text
+        if len(resolved) > _LONG_TEXT_MAX:
+            raise ValueError(
+                f"Inline task.result answer text ({len(resolved)} chars) exceeds {_LONG_TEXT_MAX}; "
+                "store oversized answers in UA1_BLOBS and pass answer_text_blob."
+            )
+        answer = {"form": "text", "text": resolved}
+    if forwarded_from_task_id and str(forwarded_from_task_id).strip():
+        answer["forwarded_from_task_id"] = str(forwarded_from_task_id).strip()
+    if note and str(note).strip():
+        answer["note"] = str(note).strip()[:_NOTE_TEXT_MAX]
+    return answer
 
 
 def _completed_outcome(
@@ -606,11 +644,19 @@ def _completed_outcome(
     custody_token: int,
     answer_text_blob: Optional[Mapping[str, Any]],
     artifacts: Sequence[Mapping[str, Any]],
+    *,
+    forwarded_from_task_id: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> dict[str, Any]:
     outcome: dict[str, Any] = {
         "state": "completed",
         "custody_token": custody_token,
-        "answer": _build_answer_object(text=text, answer_text_blob=answer_text_blob),
+        "answer": _build_answer_object(
+            text=text,
+            answer_text_blob=answer_text_blob,
+            forwarded_from_task_id=forwarded_from_task_id,
+            note=note,
+        ),
     }
     if artifacts:
         outcome["artifacts"] = [dict(item) for item in artifacts]
@@ -624,6 +670,9 @@ def _partial_outcome(
     answer_text_blob: Optional[Mapping[str, Any]],
     artifacts: Sequence[Mapping[str, Any]],
     missing: Optional[str],
+    *,
+    forwarded_from_task_id: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> dict[str, Any]:
     missing_text = (missing or (task.errors[0] if task.errors else "") or "Task finished partially.").strip()
     outcome: dict[str, Any] = {
@@ -633,6 +682,8 @@ def _partial_outcome(
             text=text,
             answer_text_blob=answer_text_blob,
             fallback_text="Partial result.",
+            forwarded_from_task_id=forwarded_from_task_id,
+            note=note,
         ),
         "missing": missing_text[:_NOTE_TEXT_MAX],
     }
@@ -683,10 +734,39 @@ def _build_outcome(
     failure_category: str,
 ) -> dict[str, Any]:
     text = _answer_text_from_task(task)
+    task_answer = task.answer if isinstance(task.answer, TaskAnswer) else None
+    forwarded_from = getattr(task_answer, "forwarded_from_task_id", None)
+    forward_note = getattr(task_answer, "forward_note", None)
+    effective_blob = (
+        answer_text_blob
+        if answer_text_blob is not None
+        else getattr(task_answer, "forwarded_text_file", None)
+    )
+    effective_artifacts: Sequence[Mapping[str, Any]] = (
+        artifacts
+        if artifacts
+        else tuple(getattr(task_answer, "forwarded_artifacts", ()) or ())
+    )
     if state is ProgressState.COMPLETED:
-        return _completed_outcome(text, custody_token, answer_text_blob, artifacts)
+        return _completed_outcome(
+            text,
+            custody_token,
+            effective_blob,
+            effective_artifacts,
+            forwarded_from_task_id=forwarded_from,
+            note=forward_note,
+        )
     if state is ProgressState.PARTIAL:
-        return _partial_outcome(task, text, custody_token, answer_text_blob, artifacts, missing)
+        return _partial_outcome(
+            task,
+            text,
+            custody_token,
+            effective_blob,
+            effective_artifacts,
+            missing,
+            forwarded_from_task_id=forwarded_from,
+            note=forward_note,
+        )
     if state is ProgressState.CANCELLED:
         reason = cancel_reason if cancel_reason in _VALID_CANCEL_REASONS else "stopped"
         return {"state": "cancelled", "custody_token": custody_token, "reason": reason}
@@ -830,6 +910,9 @@ def build_task_question_body(
     sequence: int = 1,
     can_answer: str = "person",
     require_delivery_ref: bool = True,
+    relays_question_id: Optional[str] = None,
+    raw_purpose: Optional[Mapping[str, Any]] = None,
+    deadline: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a protocol 1 ``task.question`` body from an agent's ``TaskQuery`` (no chat fields)."""
 
@@ -843,18 +926,23 @@ def build_task_question_body(
         raise ValueError("task.question requires non-empty question text")
     if len(text) > _LONG_TEXT_MAX:
         raise ValueError(f"task.question text ({len(text)} chars) exceeds {_LONG_TEXT_MAX}")
+    purpose = dict(raw_purpose) if raw_purpose is not None else _build_question_purpose(query)
     body: dict[str, Any] = {
         "question_id": query.task_query_id,
         "task_id": resolved_task_id,
         "sequence": max(1, int(sequence)),
         "text": text,
         "can_answer": can_answer,
-        "purpose": _build_question_purpose(query),
+        "purpose": purpose,
     }
+    if relays_question_id and relays_question_id.strip():
+        body["relays_question_id"] = relays_question_id.strip()
     if delivery_ref and delivery_ref.strip():
         body["delivery_ref"] = delivery_ref.strip()
     if conversation_id and conversation_id.strip():
         body["conversation_id"] = conversation_id.strip()
+    if deadline and deadline.strip():
+        body["deadline"] = deadline.strip()
     return body
 
 
@@ -1695,6 +1783,9 @@ class AgentProtocol1WorkBridge:
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
         custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
+        access_withdraw_sender: Optional[
+            Callable[[dict[str, Any], Optional[Mapping[str, Any]], float], Awaitable[dict[str, Any]]]
+        ] = None,
         custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
         adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
@@ -1767,6 +1858,11 @@ class AgentProtocol1WorkBridge:
         self._on_control_delivery = on_control_delivery
         self._on_terminal_result_task_closed = on_terminal_result_task_closed
         self._custody_decide_sender = custody_decide_sender
+        self._access_withdraw_sender = access_withdraw_sender
+        self._pending_access_request_events: dict[
+            str,
+            tuple[asyncio.AbstractEventLoop, asyncio.Event, list[dict[str, Any]]],
+        ] = {}
         self._custody_row_lookup = custody_row_lookup
         self._adopt_approved_takeover = adopt_approved_takeover
         self._inbox_ready = inbox_ready
@@ -1878,6 +1974,12 @@ class AgentProtocol1WorkBridge:
             team_id=self.team_id,
             owner_agent_id=self.agent_id,
         )
+
+    @property
+    def thread_store(self) -> Any:
+        """Read-only ThreadRecordStore facade for mediation and tool presentation callers (C15)."""
+
+        return self._thread_record_store()
 
     def digest_sources(self) -> dict[str, Any]:
         """Return public read-only sources for the ``Your Work`` digest (C33)."""
@@ -2474,6 +2576,25 @@ class AgentProtocol1WorkBridge:
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "access.decision":
             decoded_decision = decode_access_decision(delivery.verified)
+            raw_body = delivery.verified.raw.get("body")
+            raw_status = raw_body.get("status") if isinstance(raw_body, Mapping) else None
+            status_payload = dict(raw_status) if isinstance(raw_status, Mapping) else {"state": decoded_decision.state}
+            # C29 / F5: If request_access is actively awaiting the initial verdict for this request_id,
+            # verify sender/audience, atomically pop & wake the waiter once, record replay, and skip
+            # the paused-turn resume handler. Because _notify_pending_access_request pops the waiter
+            # atomically on the first verdict (waiting/handed_down), any fast subsequent terminal
+            # access.decision (granted/denied/withdrawn) falls directly through to self._on_access_decision.
+            if decoded_decision.request_id in self._pending_access_request_events:
+                expected_agent_id = taken_over_from_agent_id or self.agent_id
+                verify_access_decision_sender_and_audience(
+                    decoded_decision,
+                    delivery.verified,
+                    expected_agent_id=expected_agent_id,
+                    team_id=self.team_id,
+                    logger=self._logger,
+                )
+                if self._notify_pending_access_request(decoded_decision.request_id, status_payload):
+                    return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
             if self._on_access_decision is not None:
                 decision_handler = self._on_access_decision
                 return await self._invoke_on_agent_loop(
@@ -2577,7 +2698,10 @@ class AgentProtocol1WorkBridge:
         task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
         instructions_override: Optional[str] = None
         replied_override: Optional[Mapping[str, Any]] = None
+        root_request_context_text: Optional[str] = None
+        root_request_blob_ref: Optional[dict[str, Any]] = None
         work = body.get("work") if isinstance(body, Mapping) else None
+        origin = str(work.get("origin") or "person_request") if isinstance(work, Mapping) else "person_request"
         raw_root_blob = work.get("root_request") if isinstance(work, Mapping) else None
         if isinstance(raw_root_blob, Mapping):
             if self._blob_store is None:
@@ -2590,7 +2714,7 @@ class AgentProtocol1WorkBridge:
                 )
                 raise DeliveryRefused("task_unknown", task_id=task_id or None)
             try:
-                instructions_override, replied_override = await decode_root_request_blob(
+                decoded_root_text, decoded_replied = await decode_root_request_blob(
                     self._blob_store,
                     raw_root_blob,
                 )
@@ -2605,6 +2729,14 @@ class AgentProtocol1WorkBridge:
                     exc,
                 )
                 raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+            root_request_blob_ref = dict(raw_root_blob)
+            if origin == "person_request":
+                instructions_override = decoded_root_text
+                replied_override = decoded_replied
+            else:
+                # CG-4: On delegations and scheduled/system work, never overwrite the lead's
+                # instructions with work.root_request; surface it as read-only fenced context.
+                root_request_context_text = decoded_root_text
         try:
             decoded = decode_task_request_envelope(
                 delivery.verified,
@@ -2613,6 +2745,8 @@ class AgentProtocol1WorkBridge:
                 taken_over_from_agent_id=taken_over_from_agent_id,
                 instructions_override=instructions_override,
                 replied_message_override=replied_override,
+                root_request_context_text=root_request_context_text,
+                root_request_blob_ref=root_request_blob_ref,
                 stored_at=delivery.stored_at,
                 from_pool=from_pool,
             )
@@ -2755,12 +2889,58 @@ class AgentProtocol1WorkBridge:
             work_ledger,
             task_id,
         )
+        raw_issuer_agent = getattr(getattr(verified.frame, "issuer", None), "agent", None)
+        sender_agent_id = (
+            raw_issuer_agent.strip()
+            if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip()
+            else None
+        )
+        asking_custody_token: Optional[int] = None
+        if kind == "task.question":
+            # C48: Capture the asking worker run's custody_token at question receipt so
+            # handback+re-claim before lead relay/link/answer is still detected accurately.
+            child_tid = str(body_map.get("task_id") or task_id or "").strip()
+            if child_tid:
+                custody_repo = getattr(self, "team_custody_repo", None)
+                if custody_repo is not None:
+                    row = await asyncio.to_thread(custody_repo.get, self.team_id, child_tid)
+                    if (
+                        row is not None
+                        and isinstance(row.custody_token, int)
+                        and not isinstance(row.custody_token, bool)
+                        and row.custody_token >= 1
+                        and (not sender_agent_id or row.holder_agent_id == sender_agent_id)
+                    ):
+                        asking_custody_token = int(row.custody_token)
+                if asking_custody_token is None and resolved_tid:
+                    from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+
+                    subtask_label = await asyncio.to_thread(
+                        work_ledger.get_label_by_record_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=child_tid,
+                        task_id=resolved_tid,
+                    )
+                    if subtask_label is not None:
+                        s_meta = dict(subtask_label.metadata or {})
+                        s_holder = str(s_meta.get("holder") or "").strip() or None
+                        raw_tok = s_meta.get("custody_token")
+                        if (
+                            isinstance(raw_tok, int)
+                            and not isinstance(raw_tok, bool)
+                            and raw_tok >= 1
+                            and (not sender_agent_id or not s_holder or s_holder == sender_agent_id)
+                        ):
+                            asking_custody_token = int(raw_tok)
         changes = build_ledger_effect_changes(
             kind,
             body_map,
             event_id=event_id,
             task_id=resolved_tid,
             direction="inbound",
+            sender_agent_id=sender_agent_id,
+            message_id=getattr(getattr(verified, "frame", None), "message_id", None),
+            asking_custody_token=asking_custody_token,
         )
         if not changes.is_empty:
             await asyncio.to_thread(work_ledger.apply_changes, changes)
@@ -2948,6 +3128,18 @@ class AgentProtocol1WorkBridge:
                 verified.frame.issuer.agent or "-",
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
+        # Phase 4 Step 4 (A1, C06): Pre-turn code-only person answer return for relayed worker
+        # questions. Runs AFTER gateway authority verification and BEFORE lead turn admission
+        # so the answer goes directly to the subtask's live custody holder with 0 lead turns.
+        from custom_agents.worker_mediation import try_forward_relayed_task_answer
+
+        if await try_forward_relayed_task_answer(
+            bridge=self,
+            verified=delivery.verified,
+            custody_repo=getattr(self, "team_custody_repo", None),
+            sender_is_gateway=sender_is_gateway,
+        ):
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         answer_text_override: Optional[str] = None
         raw_text_file = body.get("text_file") if isinstance(body, Mapping) else None
         if isinstance(raw_text_file, Mapping):
@@ -3025,6 +3217,14 @@ class AgentProtocol1WorkBridge:
 
         verified = delivery.verified
         decoded = decode_question_closed(verified)
+        from custom_agents.worker_mediation import try_propagate_relayed_question_closed
+
+        if await try_propagate_relayed_question_closed(
+            bridge=self,
+            decoded_closed=decoded,
+            custody_repo=getattr(self, "team_custody_repo", None),
+        ):
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if self._on_question_closed is not None:
             closed_handler = self._on_question_closed
             return await self._invoke_on_agent_loop(
@@ -3344,6 +3544,11 @@ class AgentProtocol1WorkBridge:
             resolved_answer_blob = answer_text_blob
             resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
             if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
+                if isinstance(task.answer, TaskAnswer):
+                    if resolved_answer_blob is None and isinstance(task.answer.forwarded_text_file, Mapping):
+                        resolved_answer_blob = dict(task.answer.forwarded_text_file)
+                    if not resolved_artifacts and task.answer.forwarded_artifacts:
+                        resolved_artifacts = [dict(item) for item in task.answer.forwarded_artifacts]
                 if (
                     not resolved_artifacts
                     and isinstance(task.answer, TaskAnswer)
@@ -3434,6 +3639,9 @@ class AgentProtocol1WorkBridge:
         task_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         sequence: int = 1,
+        relays_question_id: Optional[str] = None,
+        raw_purpose: Optional[Mapping[str, Any]] = None,
+        deadline: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue, and publish ``task.question`` to ``reply_edge``."""
 
@@ -3448,6 +3656,9 @@ class AgentProtocol1WorkBridge:
             sequence=sequence,
             can_answer="person",
             require_delivery_ref=True,
+            relays_question_id=relays_question_id,
+            raw_purpose=raw_purpose,
+            deadline=deadline,
         )
         audience = {
             "installation": identity.installation,
@@ -3806,6 +4017,8 @@ class AgentProtocol1WorkBridge:
         parallel_thread: bool = False,
         reassignment_notice: Optional[TaskRedispatchNoticeV1] = None,
         attachments: Sequence[Mapping[str, Any]] = (),
+        root_request_blob_ref: Optional[Mapping[str, Any]] = None,
+        decisions_ahead: Sequence[Mapping[str, Any]] = (),
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
@@ -3830,18 +4043,51 @@ class AgentProtocol1WorkBridge:
             if attachments
             else self._encode_task_attachments(task.attachments or ())
         )
-        owner = blob_owner or blob_owner_from_authority(
-            authority,
-            schedule_run=schedule_run,
-            fallback_agent_id=self.agent_id,
-        )
-        inline_instructions, inline_replied, root_request_blob = await encode_root_request_text(
-            self._blob_store,
-            owner=owner,
-            instructions=str(task.problem_statement or ""),
-            replied_message=task.replied_message,
-            attachments=resolved_attachments,
-        )
+        raw_instructions = str(task.problem_statement or "")
+        inline_replied: Any
+        if origin == "delegation":
+            # C05: Never encode oversized lead delegation instructions into work.root_request
+            # or silently truncate them; propagate the original work.root_request untouched.
+            from custom_transport.protocol1.work_blobs import needs_root_request_blob
+
+            if len(raw_instructions) > _LONG_TEXT_MAX or needs_root_request_blob(
+                raw_instructions,
+                task.replied_message,
+                attachments=resolved_attachments,
+            ):
+                raise ValueError(
+                    f"Delegated task.request instructions ({len(raw_instructions)} chars) exceed the inline frame budget "
+                    f"(max {_LONG_TEXT_MAX} chars / inline JSON byte limit); "
+                    "pass large content by reference via attachment_ids (A<n>) or blob refs instead."
+                )
+            inline_instructions = raw_instructions
+            inline_replied = (
+                task.replied_message.model_dump(mode="json", exclude_none=True)
+                if task.replied_message is not None and hasattr(task.replied_message, "model_dump")
+                else (dict(task.replied_message) if isinstance(task.replied_message, Mapping) else None)
+            )
+            effective_root_blob = dict(root_request_blob_ref) if isinstance(root_request_blob_ref, Mapping) else None
+        elif isinstance(root_request_blob_ref, Mapping):
+            inline_instructions = raw_instructions
+            inline_replied = (
+                task.replied_message.model_dump(mode="json", exclude_none=True)
+                if task.replied_message is not None and hasattr(task.replied_message, "model_dump")
+                else (dict(task.replied_message) if isinstance(task.replied_message, Mapping) else None)
+            )
+            effective_root_blob = dict(root_request_blob_ref)
+        else:
+            owner = blob_owner or blob_owner_from_authority(
+                authority,
+                schedule_run=schedule_run,
+                fallback_agent_id=self.agent_id,
+            )
+            inline_instructions, inline_replied, effective_root_blob = await encode_root_request_text(
+                self._blob_store,
+                owner=owner,
+                instructions=raw_instructions,
+                replied_message=task.replied_message,
+                attachments=resolved_attachments,
+            )
         body = build_delegated_task_request_body(
             task_id=task.task_id,
             target_kind=target_kind,
@@ -3858,10 +4104,11 @@ class AgentProtocol1WorkBridge:
             delivery_ref=delivery_ref,
             delivery_mode=delivery_mode,
             time_zone=time_zone,
-            instructions_blob_ref=root_request_blob,
+            root_request_blob_ref=effective_root_blob,
             replied_message=inline_replied,
             attachments=resolved_attachments,
             reassignment=reassignment_notice,
+            decisions_ahead=decisions_ahead,
         )
         identity = self._identity_provider()
         audience = {
@@ -4248,6 +4495,8 @@ class AgentProtocol1WorkBridge:
         recipient_agent_id: str,
         lessons_report: Optional[AfterActionReport] = None,
         worker_result_task: Optional[Task] = None,
+        notice_task: Optional[Task] = None,
+        notice_urgency: str = "normal",
         source_task_id: Optional[str] = None,
         summary: Optional[str] = None,
         for_person: bool = True,
@@ -4256,13 +4505,29 @@ class AgentProtocol1WorkBridge:
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
-        """Send a ``task.report`` (``lessons`` or ``worker_result``) to ``work.control.<recipient_agent_id>``."""
+        """Send a ``task.report`` (``lessons``, ``worker_result``, or ``notice``) to ``work.control.<recipient_agent_id>``."""
 
         cleaned_recipient = str(recipient_agent_id or "").strip()
         if not cleaned_recipient:
             raise ValueError("send_task_report requires a non-empty recipient_agent_id")
         if lessons_report is not None:
             body = build_lessons_report_body(lessons_report)
+            report_id = body["report_id"]
+        elif notice_task is not None:
+            from custom_agents.worker_mediation import build_notice_report_body
+
+            resolved_source = str(source_task_id or notice_task.parent_task_id or "").strip()
+            encoded_attachments = self._encode_task_attachments(notice_task.attachments or ())
+            report_text = str(notice_task.problem_statement or "").strip()
+            body = build_notice_report_body(
+                report_id=notice_task.task_id,
+                task_id=resolved_source,
+                summary=(summary or report_text[:_SHORT_TEXT_MAX] or "Worker notice").strip()[:_SHORT_TEXT_MAX],
+                text=report_text or "Worker notice.",
+                for_person=bool(for_person),
+                urgency=str(notice_urgency or "normal"),
+                attachments=encoded_attachments,
+            )
             report_id = body["report_id"]
         elif worker_result_task is not None:
             resolved_source = str(source_task_id or worker_result_task.parent_task_id or "").strip()
@@ -4277,7 +4542,7 @@ class AgentProtocol1WorkBridge:
             )
             report_id = body["report_id"]
         else:
-            raise ValueError("send_task_report requires either lessons_report or worker_result_task")
+            raise ValueError("send_task_report requires lessons_report, notice_task, or worker_result_task")
         identity = self._identity_provider()
         audience = {
             "installation": identity.installation,
@@ -4387,6 +4652,10 @@ class AgentProtocol1WorkBridge:
         selected_choice_ids: Sequence[str] = (),
         decision: Optional[str] = None,
         attachments: Sequence[UserTaskAttachment] = (),
+        wire_text_file: Optional[Mapping[str, Any]] = None,
+        wire_attachments: Sequence[Mapping[str, Any]] = (),
+        passed_on_from: Optional[str] = None,
+        passed_on_message_id: Optional[str] = None,
         authority: Optional[Mapping[str, Any]] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
@@ -4398,9 +4667,14 @@ class AgentProtocol1WorkBridge:
         if not cleaned_recipient:
             raise ValueError("send_task_answer requires a non-empty recipient_agent_id")
         resolved_text = str(text or "")
-        encoded_attachments = self._encode_task_attachments(attachments)
-        text_file_blob: Optional[dict[str, Any]] = None
-        if needs_answer_text_blob(resolved_text, attachments=encoded_attachments):
+        encoded_attachments = list(self._encode_task_attachments(attachments))
+        for raw_att in wire_attachments:
+            if isinstance(raw_att, Mapping):
+                encoded_attachments.append(dict(raw_att))
+        text_file_blob: Optional[dict[str, Any]] = (
+            dict(wire_text_file) if isinstance(wire_text_file, Mapping) else None
+        )
+        if text_file_blob is None and needs_answer_text_blob(resolved_text, attachments=encoded_attachments):
             owner = blob_owner or blob_owner_from_authority(
                 authority,
                 schedule_run=schedule_run,
@@ -4420,6 +4694,8 @@ class AgentProtocol1WorkBridge:
             selected_choice_ids=selected_choice_ids,
             decision=decision,
             attachments=encoded_attachments,
+            passed_on_from=passed_on_from,
+            passed_on_message_id=passed_on_message_id,
         )
         identity = self._identity_provider()
         audience = {
@@ -4535,7 +4811,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._enqueue_and_publish_checked(
+        result = await self._enqueue_and_publish_checked(
             kind="task.stop",
             team=self.team_id,
             body=body,
@@ -4549,6 +4825,17 @@ class AgentProtocol1WorkBridge:
                 "agent_id": self.agent_id,
             },
         )
+        # C16: Stopping or withdrawing a delegated subtask closes any open person-bound relays
+        # and linked coordination waits referencing this subtask (idempotent).
+        from custom_agents.worker_mediation import cleanup_mediation_for_terminal_subtask
+
+        await cleanup_mediation_for_terminal_subtask(
+            bridge=self,
+            subtask_id=task_id,
+            reason="request_ended",
+            custody_repo=getattr(self, "team_custody_repo", None),
+        )
+        return result
 
     async def send_task_steer(
         self,
@@ -4784,6 +5071,120 @@ class AgentProtocol1WorkBridge:
             return True
         await pool_rx.stop()
         return True
+
+    def _notify_pending_access_request(
+        self,
+        request_id: str,
+        status_payload: dict[str, Any],
+    ) -> bool:
+        waiter = self._pending_access_request_events.pop(request_id, None)
+        if waiter is None:
+            return False
+        loop, event, result_box = waiter
+        if not result_box:
+            result_box.append(dict(status_payload))
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            event.set()
+        elif not loop.is_closed():
+            # C36: Wake the agent loop's selector from the host loop thread immediately.
+            loop.call_soon_threadsafe(event.set)
+        return True
+
+    async def send_access_request(
+        self,
+        *,
+        request_id: str,
+        task_id: str,
+        target_kind: str,
+        target_id: str,
+        level: str,
+        lifetime: str,
+        reason: str,
+        hand_on: bool = False,
+        hours: Optional[int] = None,
+        action_digest: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        wait_timeout_seconds: float = 5.0,
+    ) -> Optional[dict[str, Any]]:
+        """Send a signed durable ``access.request`` to ``team_services`` and wait boundedly for ``access.decision`` (A4, C03)."""
+
+        identity = self._identity_provider()
+        what: dict[str, Any] = {
+            "type": "access",
+            "target": {"kind": str(target_kind).strip(), "id": str(target_id).strip()},
+            "level": str(level).strip().lower(),
+            "lifetime": str(lifetime).strip().lower(),
+            "hand_on": bool(hand_on),
+        }
+        if what["lifetime"] == "until" and hours is not None:
+            what["hours"] = int(hours)
+        if action_digest and str(action_digest).strip():
+            what["action_digest"] = str(action_digest).strip()
+        body: dict[str, Any] = {
+            "request_id": str(request_id).strip(),
+            "task_id": str(task_id).strip(),
+            "reason": str(reason or "").strip() or "Access requested by task.",
+            "what": what,
+        }
+        adapter, _ = body_model("access.request")
+        validated = cast(dict[str, Any], adapter.validate_python(body).model_dump(mode="json", exclude_none=True))
+
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        result_box: list[dict[str, Any]] = []
+        self._pending_access_request_events[validated["request_id"]] = (loop, event, result_box)
+        try:
+            await self._enqueue_and_publish_checked(
+                kind="access.request",
+                team=self.team_id,
+                body=validated,
+                audience={
+                    "installation": identity.certificate.installation,
+                    "team": self.team_id,
+                    "target": "team_services",
+                    "id": self.team_id,
+                },
+                agent=self.agent_id,
+                authority=dict(authority) if isinstance(authority, Mapping) else None,
+                correlation={"request_id": validated["request_id"], "task_id": validated["task_id"]},
+            )
+            timeout = max(0.05, float(wait_timeout_seconds))
+            try:
+                await asyncio.wait_for(event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                return None
+            return result_box[0] if result_box else None
+        finally:
+            self._pending_access_request_events.pop(validated["request_id"], None)
+
+    async def send_access_withdraw(
+        self,
+        *,
+        access_request_id: str,
+        reason: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Send a signed lead ``access.withdraw`` request to ``svc.team`` (A4)."""
+
+        if self._access_withdraw_sender is None:
+            raise RuntimeError(
+                f"Cannot send protocol 1 access.withdraw for agent {self.agent_id} without a team request sender."
+            )
+        body: dict[str, Any] = {
+            "request_id": new_id("aw"),
+            "access_request_id": str(access_request_id).strip(),
+        }
+        cleaned_reason = str(reason or "").strip()
+        if cleaned_reason:
+            body["reason"] = cleaned_reason[:500]
+        adapter, _ = body_model("access.withdraw")
+        validated = cast(dict[str, Any], adapter.validate_python(body).model_dump(mode="json", exclude_none=True))
+        return dict(await self._access_withdraw_sender(validated, authority, float(timeout)))
 
     async def request_custody_decide(
         self,
@@ -6085,6 +6486,9 @@ def create_agent_protocol1_work_bridge(
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
     custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
+    access_withdraw_sender: Optional[
+        Callable[[dict[str, Any], Optional[Mapping[str, Any]], float], Awaitable[dict[str, Any]]]
+    ] = None,
     custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
     adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
@@ -6181,6 +6585,7 @@ def create_agent_protocol1_work_bridge(
         on_control_delivery=on_control_delivery,
         on_terminal_result_task_closed=on_terminal_result_task_closed,
         custody_decide_sender=custody_decide_sender,
+        access_withdraw_sender=access_withdraw_sender,
         custody_row_lookup=custody_row_lookup,
         adopt_approved_takeover=adopt_approved_takeover,
         inbox_ready=inbox_ready,
@@ -6876,6 +7281,20 @@ async def dispatch_agent_protocol1_outbound(
                 routing_key=routing_key,
                 fallback_task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
             )
+            # F7: Non-blocking for_person notices travel on task.report(kind='notice') rather than task.question.
+            if bool(getattr(esc, "for_person", False)) and not bool(getattr(meta, "is_response_requested", True)):
+                await bridge.send_task_report(
+                    recipient_agent_id=lead_id,
+                    notice_task=content,
+                    notice_urgency=str(getattr(esc, "notice_urgency", None) or "normal"),
+                    source_task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
+                    summary=str(content.problem_statement or "")[:_SHORT_TEXT_MAX],
+                    for_person=True,
+                    authority=authority,
+                    schedule_run=schedule_run,
+                    person_id=person_id,
+                )
+                return True
             await bridge.send_agent_task_question(
                 recipient_agent_id=lead_id,
                 escalation_task=content,
@@ -6905,6 +7324,107 @@ async def dispatch_agent_protocol1_outbound(
             # must address replies to themselves rather than the gone agent.
             reply_id = str(getattr(agent, "id", "") or "").strip() or reply_route
         lifetime_seconds = int(ttl_seconds) if isinstance(ttl_seconds, (int, float)) and ttl_seconds >= 1 else None
+        propagated_root_blob = getattr(meta, "root_request_blob_ref", None)
+        root_info = None
+        tm = getattr(agent, "task_manager", None)
+        get_info = getattr(tm, "get_task_info", None) if tm is not None else None
+        if callable(get_info):
+            for candidate_tid in (content.parent_task_id, root_task_id):
+                if not candidate_tid:
+                    continue
+                candidate_info = get_info(candidate_tid)
+                if candidate_info is None:
+                    continue
+                if root_info is None and candidate_tid == root_task_id:
+                    root_info = candidate_info
+                if not isinstance(propagated_root_blob, Mapping):
+                    parent_blob = getattr(getattr(candidate_info, "meta", None), "root_request_blob_ref", None)
+                    if isinstance(parent_blob, Mapping):
+                        propagated_root_blob = dict(parent_blob)
+        if not isinstance(propagated_root_blob, Mapping) and root_task_id:
+            # C21 / C26 / F6 / C50: Read persisted work.root_request ref from the root task's
+            # durable ThreadRecordStore (survives restarts with zero unbounded process-local cache).
+            # If absent, materialize root_request.json once and persist it onto the root thread
+            # record; if UA1_BLOBS is transiently unavailable for a short root, log and continue
+            # delegating instead of stalling every delegation in outbox recovery.
+            thread_store = bridge._thread_record_store() if callable(getattr(bridge, "_thread_record_store", None)) else None
+            owner_agent_id = str(getattr(bridge, "agent_id", None) or getattr(agent, "id", "") or "").strip()
+            bridge_team_id = str(getattr(bridge, "team_id", None) or getattr(agent, "team_id", "") or "").strip()
+            if thread_store is not None:
+                try:
+                    raw_ref_json = await asyncio.to_thread(
+                        thread_store.get_root_request_ref_json,
+                        root_task_id,
+                    )
+                    if isinstance(raw_ref_json, str) and raw_ref_json.strip():
+                        parsed_ref = json.loads(raw_ref_json)
+                        if isinstance(parsed_ref, Mapping):
+                            propagated_root_blob = dict(parsed_ref)
+                except Exception:
+                    _LOGGER.warning(
+                        "Failed to read persisted root_request_ref_json from thread record; will re-materialize if needed. "
+                        "event=protocol1_root_request_ref_read_failed team_id=%s agent_id=%s root_task_id=%s",
+                        bridge_team_id,
+                        owner_agent_id,
+                        root_task_id,
+                        exc_info=True,
+                    )
+            if not isinstance(propagated_root_blob, Mapping) and getattr(bridge, "_blob_store", None) is not None and root_info is not None:
+                root_task_obj = getattr(root_info, "task", None)
+                root_text = str(getattr(root_task_obj, "problem_statement", "") or "").strip()
+                if root_text:
+                    root_owner = blob_owner_from_authority(
+                        req_authority,
+                        schedule_run=schedule_run,
+                        fallback_agent_id=owner_agent_id or None,
+                    )
+                    try:
+                        stored_ref = await store_root_request_blob(
+                            bridge._blob_store,
+                            owner=root_owner,
+                            instructions=root_text,
+                            replied_message=getattr(root_task_obj, "replied_message", None),
+                        )
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "Could not store short root_request.json blob in UA1_BLOBS; continuing delegation without work.root_request (C26). "
+                            "event=protocol1_root_request_blob_store_failed team_id=%s agent_id=%s root_task_id=%s error=%s",
+                            bridge_team_id or "-",
+                            owner_agent_id or "-",
+                            root_task_id,
+                            exc,
+                        )
+                    else:
+                        propagated_root_blob = dict(stored_ref)
+                        if thread_store is not None:
+                            serialized_ref = json.dumps(stored_ref, sort_keys=True, separators=(",", ":"))
+                            try:
+                                await asyncio.to_thread(
+                                    thread_store.set_root_request_ref,
+                                    root_task_id,
+                                    serialized_ref,
+                                )
+                            except Exception:
+                                _LOGGER.warning(
+                                    "Could not persist root_request_ref_json onto thread record (C26). "
+                                    "event=protocol1_root_request_ref_persist_failed team_id=%s agent_id=%s root_task_id=%s",
+                                    bridge_team_id,
+                                    owner_agent_id,
+                                    root_task_id,
+                                    exc_info=True,
+                                )
+                        root_meta = getattr(root_info, "meta", None)
+                        if root_meta is not None and hasattr(root_meta, "root_request_blob_ref"):
+                            try:
+                                root_meta.root_request_blob_ref = dict(stored_ref)
+                            except Exception:
+                                pass
+        raw_decisions_ahead = getattr(meta, "decisions_ahead", None)
+        if raw_decisions_ahead and not (
+            getattr(agent, "is_team_lead", False)
+            or getattr(agent, "named_agent_type", None) == "TeamArchitect"
+        ):
+            raise RuntimeError("Only the team lead may attach decisions_ahead to a delegated task.request.")
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -6922,6 +7442,8 @@ async def dispatch_agent_protocol1_outbound(
             delivery_mode=_valid_protocol1_delivery_mode(getattr(gw_ctx, "delivery_mode", None)),
             time_zone=getattr(meta, "request_timezone", None),
             reassignment_notice=getattr(meta, "redispatch_notice", None),
+            root_request_blob_ref=propagated_root_blob,
+            decisions_ahead=raw_decisions_ahead or (),
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,
@@ -6956,8 +7478,19 @@ async def dispatch_agent_protocol1_outbound(
             if not answer_text.strip() and not answer_attachments:
                 answer_state = _latest_progress_state(content)
                 answer_text = f"Escalation ended ({answer_state.value})."
+            from custom_agents.worker_mediation import _bridge_thread_store, resolve_current_subtask_holder
+
+            resolved_holder = await asyncio.to_thread(
+                resolve_current_subtask_holder,
+                team_id=str(getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""),
+                subtask_id=str(reply_worker_task),
+                root_task_id=getattr(esc_meta, "root_task_id", None) or getattr(meta, "root_task_id", None),
+                custody_repo=getattr(bridge, "team_custody_repo", None),
+                thread_store=_bridge_thread_store(bridge),
+            )
+            target_holder_id = resolved_holder.holder_agent_id or str(reply_worker_id)
             await bridge.send_task_answer(
-                recipient_agent_id=str(reply_worker_id),
+                recipient_agent_id=target_holder_id,
                 question_id=str(reply_q_id),
                 task_id=str(reply_worker_task),
                 text=answer_text,
@@ -8150,6 +8683,12 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
         return status
 
+    _DECISION_AHEAD_DEFER_DELAY_SECONDS = 0.5
+    _DECISION_AHEAD_MAX_DEFER_ATTEMPTS = 12
+    _DECISION_AHEAD_MAX_DEFER_SECONDS = 10.0
+    _DECISION_AHEAD_DEFERRAL_CACHE_LIMIT = 1024
+    decision_ahead_deferrals: dict[str, tuple[int, datetime]] = {}
+
     async def _admit_delegated_result(
         decoded: DecodedDelegatedTaskResult,
         verified: VerifiedFrame,
@@ -8214,6 +8753,89 @@ def build_agent_protocol1_work_bridge(
             from custom_transport.protocol1.durable_receiver import DeferDelivery
 
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+        # A3 / C01 / C23: When this subtask carries forward_result_to_person, team_services'
+        # verdict on work.team is the single authority. If the lead receives the worker's
+        # primary task.result before team_services has closed the subtask copy, defer delivery
+        # cleanly (bounded) BEFORE any WorkLedger/relay/inbox side effects so the lead never
+        # starts a model turn while team_services is still forwarding the result.
+        owner_root_tid = root_task_id or parent_task_id
+        has_forward_decision = False
+        if owner_root_tid and decoded.outcome_state in ("completed", "partial"):
+            has_forward_decision = bool(
+                custody_rec is not None
+                and any(d.get("kind") == "forward_result_to_person" for d in custody_rec.decisions_ahead)
+            )
+            if not has_forward_decision and bridge_holder and parent_task_id:
+                ledger = bridge_holder[0]._work_ledger()
+                if ledger is not None:
+                    sub_lbl = await asyncio.to_thread(
+                        ledger.label_for_record,
+                        parent_task_id,
+                        "subtask",
+                        decoded.task_id,
+                    )
+                    raw_da = (sub_lbl.metadata or {}).get("decisions_ahead") if sub_lbl is not None else None
+                    if isinstance(raw_da, list):
+                        has_forward_decision = any(
+                            isinstance(d, Mapping) and d.get("kind") == "forward_result_to_person"
+                            for d in raw_da
+                        )
+        root_already_closed_by_da = False
+        if has_forward_decision and owner_root_tid:
+            now_dt = clock()
+            subtask_still_open_in_custody = False
+            if team_custody_repo is not None:
+                if custody_rec is not None and custody_rec.is_open:
+                    subtask_still_open_in_custody = True
+                else:
+                    # F3: Trust ONLY the explicit atomic decision_ahead_result_forwarded marker
+                    # written by team_services when forward_specs were actually enqueued, never
+                    # inferring forwarding from terminal state alone (a lead-reporting schedule_run
+                    # whose forward declined still marks state='completed' and MUST be admitted).
+                    root_custody = await asyncio.to_thread(team_custody_repo.get, team_id, owner_root_tid)
+                    if (
+                        (custody_rec is not None and bool(getattr(custody_rec, "decision_ahead_result_forwarded", False)))
+                        or (
+                            root_custody is not None
+                            and bool(getattr(root_custody, "decision_ahead_result_forwarded", False))
+                        )
+                    ):
+                        root_already_closed_by_da = True
+            else:
+                local_root_info = await _run_task_manager_op(
+                    agent.task_manager, agent.task_manager.get_task_info, owner_root_tid
+                )
+                if local_root_info is not None and agent.task_manager.is_terminal_state(local_root_info.state):
+                    root_already_closed_by_da = True
+                else:
+                    subtask_still_open_in_custody = True
+            if subtask_still_open_in_custody:
+                attempts, first_at = decision_ahead_deferrals.get(decoded.task_id, (0, now_dt))
+                elapsed_s = max(0.0, (now_dt - first_at).total_seconds())
+                if attempts < _DECISION_AHEAD_MAX_DEFER_ATTEMPTS and elapsed_s < _DECISION_AHEAD_MAX_DEFER_SECONDS:
+                    if len(decision_ahead_deferrals) >= _DECISION_AHEAD_DEFERRAL_CACHE_LIMIT and decoded.task_id not in decision_ahead_deferrals:
+                        oldest_key = next(iter(decision_ahead_deferrals))
+                        decision_ahead_deferrals.pop(oldest_key, None)
+                    decision_ahead_deferrals[decoded.task_id] = (attempts + 1, first_at)
+                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                    raise DeferDelivery(
+                        delay_seconds=_DECISION_AHEAD_DEFER_DELAY_SECONDS,
+                        reason="awaiting_decision_ahead_verdict",
+                    )
+                decision_ahead_deferrals.pop(decoded.task_id, None)
+                agent_logger.warning(
+                    "Timed out waiting for team_services decisions_ahead verdict on subtask result; "
+                    "admitting to lead normally (C23). event=protocol1_decision_ahead_verdict_timeout "
+                    "team_id=%s task_id=%s root_task_id=%s attempts=%d elapsed_s=%.2f",
+                    team_id,
+                    decoded.task_id,
+                    owner_root_tid,
+                    attempts,
+                    elapsed_s,
+                )
+            else:
+                decision_ahead_deferrals.pop(decoded.task_id, None)
         if bridge_holder:
             await bridge_holder[0]._apply_registry_ledger_effect(
                 "task.result",
@@ -8221,6 +8843,42 @@ def build_agent_protocol1_work_bridge(
                 event_id=f"task.result:{decoded.task_id}:{verified.frame.message_id}",
                 task_id=parent_task_id,
             )
+            from custom_agents.worker_mediation import (
+                close_open_relays_for_subtask,
+                deliver_coordination_waits_for_subtask,
+            )
+
+            await close_open_relays_for_subtask(
+                bridge=bridge_holder[0],
+                subtask_id=decoded.task_id,
+                reason="request_ended",
+            )
+            await deliver_coordination_waits_for_subtask(
+                bridge=bridge_holder[0],
+                subtask_id=decoded.task_id,
+                outcome_state=decoded.outcome_state,
+                verified=verified,
+                custody_repo=team_custody_repo,
+            )
+        if root_already_closed_by_da and owner_root_tid:
+            from custom_agents.task_terminalization_runtime import (
+                silent_complete_root_for_decision_ahead,
+            )
+
+            await silent_complete_root_for_decision_ahead(
+                agent,
+                root_task_id=owner_root_tid,
+                now_iso=clock().isoformat(),
+                logger=agent_logger,
+            )
+            agent_logger.info(
+                "Skipped deferred_inbox admission for subtask result already forwarded by decisions_ahead. "
+                "event=protocol1_delegated_result_closed_by_decision_ahead team_id=%s task_id=%s root_task_id=%s",
+                team_id,
+                decoded.task_id,
+                owner_root_tid,
+            )
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             if parent_task_id:
                 envelope = envelope.model_copy(
@@ -8288,6 +8946,16 @@ def build_agent_protocol1_work_bridge(
             else None
         )
         runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+        # C18: Deliver pending mediation answers BEFORE committing the claim replay so a
+        # transient publish failure lets JetStream redelivery retry instead of losing the answer.
+        if authoritative_holder and bridge_holder:
+            from custom_agents.worker_mediation import deliver_pending_mediation_answers_for_subtask
+
+            await deliver_pending_mediation_answers_for_subtask(
+                bridge=bridge_holder[0],
+                subtask_id=decoded.task_id,
+                holder_agent_id=authoritative_holder,
+            )
         if (
             authoritative_holder
             and runtime_store is not None
@@ -8504,6 +9172,12 @@ def build_agent_protocol1_work_bridge(
             source_agent_name=decoded.sender_agent_id,
             source_named_agent_type=decoded.sender_agent_type,
             original_requester="worker_schedule" if provenance.schedule_id else "worker_task",
+            for_person=decoded.for_person,
+            notice_urgency=(
+                "urgent"
+                if decoded.notice_urgency == "urgent"
+                else ("normal" if decoded.notice_urgency == "normal" else None)
+            ),
         )
         base_meta = MessageMeta(
             from_agent_name=decoded.sender_agent_id,
@@ -8583,7 +9257,12 @@ def build_agent_protocol1_work_bridge(
             and decoded.question_id.startswith(("task_query_id_", "query_"))
             and task_info_for_query is not None
         )
-        is_setup_question = decoded.purpose_type == "setup"
+        from custom_agents.worker_mediation import is_direct_worker_credential_request_id
+
+        is_direct_setup_refusal = (
+            decoded.purpose_type == "setup"
+            and is_direct_worker_credential_request_id(decoded.question_id)
+        )
         provenance = await asyncio.to_thread(
             verify_report_or_question_holder,
             team_custody_repo,
@@ -8593,7 +9272,7 @@ def build_agent_protocol1_work_bridge(
             sender_agent_id=decoded.sender_agent_id,
             receiver_agent_id=agent_id,
             receiver_is_lead=is_lead,
-            require_lead_receiver=not (is_setup_question or is_direct_task_query),
+            require_lead_receiver=not (is_direct_setup_refusal or is_direct_task_query),
             logger=agent_logger,
         )
         if (
@@ -8606,9 +9285,10 @@ def build_agent_protocol1_work_bridge(
             from custom_transport.protocol1.durable_receiver import DeferDelivery
 
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
-        # Worker credential/signup setup requests are refused directly per message_routing.py
-        # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL instead of admitting a lead turn (C32).
-        if is_setup_question:
+        # Raw worker credential/signup form requests (cred_req_/signup_req_) are refused directly
+        # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL (C32); Phase 4 mediated setup task.question
+        # turns proceed to the lead so the lead opens the form while secrets stay person->gateway->broker.
+        if is_direct_setup_refusal:
             existing_digest = await asyncio.to_thread(replay_ledger.lookup, replay_admission.replay_key)
             if existing_digest is not None:
                 return (
@@ -8960,12 +9640,22 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
+        from custom_agents.task_terminalization_runtime import (
+            silent_complete_root_for_decision_ahead,
+        )
+
         status: ReplayStatus = await control_coordinator.handle_ledger_fact(
             agent,
             decoded=decoded,
             verified=verified,
             replay_admission=replay_admission,
             taken_over_from_agent_id=taken_over_from_agent_id,
+            on_decision_ahead_root_closed=lambda root_tid: silent_complete_root_for_decision_ahead(
+                agent,
+                root_task_id=root_tid,
+                now_iso=clock().isoformat(),
+                logger=agent_logger,
+            ),
         )
         return status
 
@@ -9059,6 +9749,38 @@ def build_agent_protocol1_work_bridge(
         from custom_agents.agent_requests import ask_team
 
         return await ask_team(agent, "custody.decide", body, timeout=timeout)
+
+    async def _send_access_withdraw_body(
+        body: dict[str, Any],
+        authority: Optional[Mapping[str, Any]],
+        timeout: float,
+    ) -> dict[str, Any]:
+        host_ask_team = getattr(host, "ask_team", None)
+        if callable(host_ask_team):
+            return dict(
+                await host_ask_team(
+                    "access.withdraw",
+                    body,
+                    sender_agent=agent_id,
+                    authority=authority,
+                    timeout=timeout,
+                )
+            )
+        inner_host = getattr(host, "host", None)
+        inner_ask_team = getattr(inner_host, "ask_team", None)
+        if callable(inner_ask_team):
+            return dict(
+                await inner_ask_team(
+                    "access.withdraw",
+                    body,
+                    sender_agent=agent_id,
+                    authority=authority,
+                    timeout=timeout,
+                )
+            )
+        from custom_agents.agent_requests import ask_team
+
+        return await ask_team(agent, "access.withdraw", body, authority=authority, timeout=timeout)
 
     async def _adopt_approved_takeover(
         takeover: Any,
@@ -9178,6 +9900,7 @@ def build_agent_protocol1_work_bridge(
         handlers_apply_ledger_effects=True,
         on_terminal_result_task_closed=_on_terminal_result_task_closed,
         custody_decide_sender=_send_custody_decide_body,
+        access_withdraw_sender=_send_access_withdraw_body,
         custody_row_lookup=_lookup_custody_row,
         adopt_approved_takeover=_adopt_approved_takeover,
         inbox_ready=inbox_ready,

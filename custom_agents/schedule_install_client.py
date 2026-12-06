@@ -128,12 +128,23 @@ def schedule_install_body(
     delivery_ref: Optional[str] = None,
     default_timezone: Optional[str] = None,
     instruction_content: Optional[dict[str, Any]] = None,
+    include_decisions_ahead: bool = True,
 ) -> dict[str, Any]:
     """Build a contract-valid ``schedules.install`` request body from a ``ScheduledMessage``."""
 
     instruction_text = str(getattr(schedule.payload, "problem_statement", "") or "").strip()
-    if instruction_content is None:
-        instruction_content = {"type": "inline", "text": instruction_text}
+    sched_action_type = getattr(schedule, "action_type", "task") or "task"
+    if sched_action_type == "fixed_message":
+        fixed_text = str(getattr(schedule, "fixed_message_text", None) or instruction_text).strip()
+        text_content = instruction_content if instruction_content is not None else {"type": "inline", "text": fixed_text}
+        action_obj: dict[str, Any] = {"type": "fixed_message", "text": dict(text_content)}
+        raw_atts = getattr(schedule, "fixed_message_attachments", None)
+        if raw_atts:
+            action_obj["attachments"] = [dict(item) for item in raw_atts]
+    else:
+        if instruction_content is None:
+            instruction_content = {"type": "inline", "text": instruction_text}
+        action_obj = {"type": "task", "instruction": dict(instruction_content)}
 
     if schedule.interval_ms is not None:
         timing: dict[str, Any] = {"kind": "interval", "interval_ms": int(schedule.interval_ms)}
@@ -156,7 +167,7 @@ def schedule_install_body(
         "management_class": schedule.management_class.value,
         "timing": timing,
         "enabled": bool(schedule.enabled),
-        "action": {"type": "task", "instruction": instruction_content},
+        "action": action_obj,
     }
     if seen_version:
         body["seen_version"] = seen_version
@@ -188,6 +199,10 @@ def schedule_install_body(
     run_notes = _wire_run_notes(schedule)
     if run_notes is not None:
         body["run_notes"] = run_notes
+
+    raw_decisions = getattr(getattr(schedule, "payload_meta", None), "decisions_ahead", None)
+    if include_decisions_ahead and raw_decisions:
+        body["decisions_ahead"] = [dict(entry) for entry in raw_decisions]
 
     if delivery_ref:
         deliver_to: dict[str, Any] = {"delivery_ref": delivery_ref}
@@ -413,6 +428,10 @@ async def install_schedule_via_team_services(
         ),
         timeout=remaining,
     )
+    is_lead_caller = bool(
+        getattr(agent, "is_team_lead", False)
+        or getattr(agent, "named_agent_type", None) == "TeamArchitect"
+    )
     body = schedule_install_body(
         schedule,
         mode=mode,
@@ -421,6 +440,7 @@ async def install_schedule_via_team_services(
         delivery_ref=resolved_delivery_ref,
         default_timezone=getattr(agent, "instance_timezone", None),
         instruction_content=content,
+        include_decisions_ahead=is_lead_caller,
     )
     reply, last_error = await _send_install_with_resend(
         agent,

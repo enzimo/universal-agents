@@ -464,6 +464,23 @@ class RuntimeStateStore:
             task_id=task_id,
         )
 
+    def set_task_thread_root_request_ref(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        root_request_ref_json: str,
+        now: Optional[str] = None,
+    ) -> bool:
+        return self._repository.set_task_thread_root_request_ref(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+            root_request_ref_json=root_request_ref_json,
+            now=now,
+        )
+
     def list_task_thread_records(
         self,
         *,

@@ -315,21 +315,18 @@ def _truncate_utf8_with_suffix(
     return candidate[:best] + suffix
 
 
-async def encode_root_request_text(
+async def store_root_request_blob(
     blobs: Optional[BlobStore],
     *,
     owner: BlobOwner,
     instructions: str,
     replied_message: Optional[RepliedMessage] = None,
-    attachments: Sequence[Mapping[str, Any]] = (),
-) -> tuple[str, Optional[RepliedMessage], Optional[dict[str, Any]]]:
-    """Keep root request inline when within char & UTF-8 byte budgets, else store full payload in ``UA1_BLOBS`` (F27)."""
+) -> dict[str, Any]:
+    """Store ``root_request.json`` in ``UA1_BLOBS`` and return its verified ``blob_ref`` (11A.5, C21)."""
 
-    if not needs_root_request_blob(instructions, replied_message, attachments=attachments):
-        return instructions, replied_message, None
     if blobs is None:
         raise RuntimeError(
-            "Oversized root request text requires UA1_BLOBS, which is not configured on this gateway."
+            "Storing work.root_request requires UA1_BLOBS, which is not configured on this host."
         )
     blob_payload = {
         "instructions": instructions,
@@ -346,6 +343,27 @@ async def encode_root_request_text(
         owner=owner,
         name="root_request.json",
     )
+    return dict(ref)
+
+
+async def encode_root_request_text(
+    blobs: Optional[BlobStore],
+    *,
+    owner: BlobOwner,
+    instructions: str,
+    replied_message: Optional[RepliedMessage] = None,
+    attachments: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, Optional[RepliedMessage], Optional[dict[str, Any]]]:
+    """Keep root request inline when within char & UTF-8 byte budgets, else store full payload in ``UA1_BLOBS`` (F27)."""
+
+    if not needs_root_request_blob(instructions, replied_message, attachments=attachments):
+        return instructions, replied_message, None
+    ref = await store_root_request_blob(
+        blobs,
+        owner=owner,
+        instructions=instructions,
+        replied_message=replied_message,
+    )
     inline_instructions = _truncate_utf8_with_suffix(
         instructions,
         max_chars=min(INLINE_TEXT_MAX_CHARS, OFFLOADED_PREVIEW_MAX_UTF8_BYTES),
@@ -354,7 +372,7 @@ async def encode_root_request_text(
     )
     # Full replied_message is stored in root_request.json and restored on decode; omit inline copy
     # so large multi-byte replied_message payloads never push the signed frame past MAX_FRAME_BYTES.
-    return inline_instructions, None, dict(ref)
+    return inline_instructions, None, ref
 
 
 async def decode_root_request_blob(
@@ -781,5 +799,6 @@ __all__ = [
     "normalize_sha256_for_vouch",
     "sha256_b64url_from_hex",
     "sha256_hex_from_b64url",
+    "store_root_request_blob",
     "validate_protocol1_media_type",
 ]

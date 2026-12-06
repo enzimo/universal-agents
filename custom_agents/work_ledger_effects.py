@@ -25,6 +25,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from custom_messages.wire.kinds import KINDS
 from storage.work_ledger_sql import (
+    LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
@@ -79,6 +80,9 @@ class LedgerEffectContext:
     person_ref: Optional[str] = None
     now: Optional[str] = None
     direction: str = "inbound"
+    sender_agent_id: Optional[str] = None
+    message_id: Optional[str] = None
+    asking_custody_token: Optional[int] = None
 
 
 EffectHandler = Callable[[LedgerEffectContext], WorkLedgerChanges]
@@ -446,6 +450,22 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         if child_task_id:
             wait_meta["child_task_id"] = child_task_id
             label_meta["child_task_id"] = child_task_id
+        if isinstance(raw_purpose, Mapping):
+            label_meta["purpose_payload"] = dict(raw_purpose)
+        can_answer = _str_opt(ctx.body.get("can_answer"))
+        if can_answer:
+            label_meta["can_answer"] = can_answer
+        deadline = _str_opt(ctx.body.get("deadline"))
+        if deadline:
+            label_meta["deadline"] = deadline
+            wait_meta["deadline"] = deadline
+        raw_assumption = ctx.body.get("assumption")
+        if isinstance(raw_assumption, Mapping):
+            label_meta["assumption"] = dict(raw_assumption)
+        if ctx.sender_agent_id:
+            label_meta["sender_agent_id"] = ctx.sender_agent_id
+        if isinstance(ctx.asking_custody_token, int) and not isinstance(ctx.asking_custody_token, bool) and ctx.asking_custody_token >= 1:
+            label_meta["asking_custody_token"] = int(ctx.asking_custody_token)
         raw_q = ctx.body.get("question")
         q_text = ""
         if isinstance(raw_q, Mapping):
@@ -454,6 +474,8 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             q_text = raw_q.strip()
         if not q_text:
             q_text = str(ctx.body.get("text") or "").strip()
+        if q_text:
+            label_meta["text"] = q_text
         label_summary = (q_text or f"Worker question ({purpose})")[:200]
         label_allocations = (
             WorkLedgerLabelAllocation(
@@ -490,6 +512,49 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             ),
         ),
     )
+
+
+def _attachment_label_allocations(
+    *,
+    task_id: Optional[str],
+    raw_items: Any,
+    now: Optional[str],
+    source: str,
+) -> tuple[WorkLedgerLabelAllocation, ...]:
+    """Allocate idempotent ``A<n>`` labels for inbound wire attachments/artifacts (A2)."""
+
+    if not task_id or not isinstance(raw_items, list):
+        return ()
+    allocs: list[WorkLedgerLabelAllocation] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        aid = _str_opt(item.get("attachment_id"))
+        if not aid:
+            continue
+        raw_blob = item.get("blob")
+        blob: Mapping[str, Any] = raw_blob if isinstance(raw_blob, Mapping) else {}
+        name = _str_opt(blob.get("name")) or aid
+        allocs.append(
+            WorkLedgerLabelAllocation(
+                task_id=task_id,
+                label_kind=LABEL_KIND_ATTACHMENT,
+                record_id=aid,
+                idempotency_key=f"attach:{aid}",
+                state="open",
+                summary=name[:200],
+                metadata={
+                    "filename": name,
+                    "kind": _str_opt(item.get("kind")) or "other",
+                    "content_type": _str_opt(blob.get("media_type")) or "",
+                    "source": source,
+                    "wire_attachment": dict(item),
+                },
+                reopen_if_closed=True,
+                now=now,
+            )
+        )
+    return tuple(allocs)
 
 
 def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
@@ -547,7 +612,14 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 now=ctx.now,
             ),
         )
+    attachment_allocs = _attachment_label_allocations(
+        task_id=task_id,
+        raw_items=ctx.body.get("attachments"),
+        now=ctx.now,
+        source="task_answer",
+    )
     return WorkLedgerChanges(
+        label_allocations=attachment_allocs,
         label_updates=label_updates,
         wait_closes=wait_closes,
         events=(
@@ -571,13 +643,27 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if child_task_id:
+        metadata_patch: dict[str, Any] = {"outcome_state": outcome_state}
+        if ctx.message_id:
+            metadata_patch["result_message_id"] = ctx.message_id
+        raw_answer = outcome.get("answer")
+        if isinstance(raw_answer, Mapping):
+            metadata_patch["result_answer"] = dict(raw_answer)
+        raw_artifacts = outcome.get("artifacts")
+        if isinstance(raw_artifacts, list):
+            artifacts_list = [dict(item) for item in raw_artifacts if isinstance(item, Mapping)]
+            if artifacts_list:
+                metadata_patch["result_artifacts"] = artifacts_list
+        raw_missing = _str_opt(outcome.get("missing"))
+        if raw_missing:
+            metadata_patch["result_missing"] = raw_missing
         label_updates = (
             WorkLedgerLabelStateUpdate(
                 task_id=parent_task_id,
                 label_kind=LABEL_KIND_SUBTASK,
                 record_id=child_task_id,
                 state=label_state,
-                metadata_patch={"outcome_state": outcome_state},
+                metadata_patch=metadata_patch,
                 now=ctx.now,
             ),
         )
@@ -594,7 +680,14 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 now=ctx.now,
             ),
         )
+    artifact_allocs = _attachment_label_allocations(
+        task_id=parent_task_id,
+        raw_items=outcome.get("artifacts"),
+        now=ctx.now,
+        source=f"subtask:{child_task_id}" if child_task_id else "subtask",
+    )
     return WorkLedgerChanges(
+        label_allocations=artifact_allocs,
         label_updates=label_updates,
         wait_closes=wait_closes,
         events=(
@@ -727,6 +820,9 @@ def build_ledger_effect_changes(
     person_ref: Optional[str] = None,
     now: Optional[str] = None,
     direction: str = "inbound",
+    sender_agent_id: Optional[str] = None,
+    message_id: Optional[str] = None,
+    asking_custody_token: Optional[int] = None,
 ) -> WorkLedgerChanges:
     """Build ``WorkLedgerChanges`` for any Protocol 1 kind via ``KINDS[kind].ledger``."""
 
@@ -748,6 +844,9 @@ def build_ledger_effect_changes(
         person_ref=person_ref,
         now=now,
         direction=direction,
+        sender_agent_id=sender_agent_id,
+        message_id=message_id,
+        asking_custody_token=asking_custody_token,
     )
     return handler(ctx)
 

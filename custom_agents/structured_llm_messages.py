@@ -118,6 +118,14 @@ class StructuredScheduledMessagePayload(BaseModel):
         description="The new schedule's id, assigned by the runtime; never chosen by a model.",
     )
     payload: StructuredTaskPayload = Field(description="Required. The task to run when the schedule fires.")
+    action_type: Literal["task", "fixed_message"] = Field(
+        default="task",
+        description="'fixed_message' for 0-turn plain reminders or 'task' for agent turns.",
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Plain reminder text sent directly by team_services when action_type='fixed_message'.",
+    )
     interval_ms: Optional[int] = Field(
         default=None,
         description="Optional fixed repeat interval in milliseconds.",
@@ -130,11 +138,21 @@ class StructuredScheduledMessagePayload(BaseModel):
     next_fire_at: Optional[str] = Field(default=None, description="Optional next-fire timestamp.")
     created_at: Optional[str] = Field(default=None, description="Optional created-at timestamp.")
     enabled: Optional[bool] = Field(default=True, description="Optional enabled flag.")
+    decisions_ahead: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description="Optional team-lead pre-approved code-only decisions for runs of this schedule.",
+    )
 
     def to_scheduled_message(self) -> ScheduledMessage:
-        schedule_kwargs = self.model_dump(exclude_none=True)
+        schedule_kwargs = self.model_dump(exclude_none=True, exclude={"decisions_ahead"})
         schedule_kwargs["payload"] = self.payload.to_task()
         schedule_kwargs["management_class"] = ScheduleManagementClass.USER
+        if self.decisions_ahead:
+            from custom_messages.contracts.routing_v1 import MessageMeta
+
+            schedule_kwargs["payload_meta"] = MessageMeta(
+                decisions_ahead=[dict(entry) for entry in self.decisions_ahead]
+            )
         return ScheduledMessage(**schedule_kwargs)
 
 
@@ -196,6 +214,10 @@ Choose exactly the action that matches the turn:
 - To create a schedule, use `action_type="schedule_message"` with
   `actions[].scheduled_message`, followed by `task_response` to confirm it,
   or an action that waits for a result. A schedule cannot finish a task turn.
+  For plain reminders that need no model turn (for example, "remind me to call
+  the bank at 9"), set `fixed_message_text` (defaults `action_type` to
+  `"fixed_message"` with 0 model turns; omit `payload`). Use `action_type="task"`
+  with `payload` only when an agent must inspect, search, or act when fired.
   This action only creates a new schedule. To change, pause, resume, turn off
   or remove an existing one, use the schedule tools.
 {credential_guidance}
@@ -776,9 +798,9 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     query_type: MessageMetaType = Field(description="`request` or `response`.")
-    message: str = Field(
-        min_length=1,
-        description="Non-empty query or response text.",
+    message: Optional[str] = Field(
+        default=None,
+        description="Query or response text (optional when relaying a question by label).",
     )
     query_reason: Optional[TaskQueryReason] = Field(
         default=None,
@@ -808,9 +830,45 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
         default=None,
         description="Selected option ids (for responses).",
     )
+    relay_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) to relay to the person in one turn.",
+    )
+    target_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) for coordination answer/wait.",
+    )
+    answer_from_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) answering a coordination question.",
+    )
+    wait_for_subtask: Optional[str] = Field(
+        default=None,
+        description="Running subtask label (e.g. S2) to wait on for coordination.",
+    )
+
+    @model_validator(mode="after")
+    def validate_message_or_relay(self) -> "ModelTaskQueryPayload":
+        has_relay = bool(self.relay_question_label)
+        has_coord_answer = bool(self.answer_from_subtask)
+        has_coord_wait = bool(self.wait_for_subtask)
+        if sum((has_relay, has_coord_answer, has_coord_wait)) > 1:
+            raise ValueError(
+                "Set at most one of relay_question_label, answer_from_subtask, or wait_for_subtask."
+            )
+        if has_relay and self.query_type != MessageMetaType.REQUEST:
+            raise ValueError("relay_question_label may only be set when query_type is 'request'.")
+        if (has_coord_answer or has_coord_wait) and self.query_type != MessageMetaType.RESPONSE:
+            raise ValueError(
+                "answer_from_subtask and wait_for_subtask may only be set when query_type is 'response'."
+            )
+        if not (has_relay or has_coord_answer or has_coord_wait) and not self.message:
+            raise ValueError("task_query.message must be non-empty.")
+        return self
 
     def to_task_query(self) -> TaskQuery:
         query_kwargs = self.model_dump(exclude_none=True)
+        query_kwargs.setdefault("message", "")
         return TaskQuery(**query_kwargs)
 
 
@@ -824,7 +882,21 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
 
     model_config = ConfigDict(extra="forbid")
 
-    payload: ModelTaskRequestPayload = Field(description="Task to run when fired.")
+    payload: Optional[ModelTaskRequestPayload] = Field(
+        default=None,
+        description="Task to run when fired (required when action_type='task'; omit for plain fixed_message reminders).",
+    )
+    action_type: Optional[Literal["task", "fixed_message"]] = Field(
+        default=None,
+        description=(
+            "Use 'fixed_message' for plain reminders that need no model turn (default when "
+            "fixed_message_text is provided without payload); use 'task' when an agent turn must run."
+        ),
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Plain reminder text delivered directly with 0 model turns when action_type='fixed_message'.",
+    )
     interval_ms: Optional[int] = Field(
         default=None,
         description="Repeat interval in ms.",
@@ -842,20 +914,83 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         default=None, description="Optional created-at timestamp."
     )
     enabled: Optional[bool] = Field(default=True, description="Enabled flag.")
+    decisions_ahead: Optional[List[Literal[
+        "forward_result_to_person",
+        "forward_progress_to_person",
+        "forward_steering_to_holders",
+    ]]] = Field(
+        default=None,
+        description="Optional team-lead pre-approved code-only decisions for runs of this schedule.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_schedule_action(self) -> "ModelScheduledMessagePayload":
+        resolved_type = self._resolved_action_type()
+        if resolved_type == "fixed_message":
+            text = (self.fixed_message_text or "").strip() or (
+                self.payload.problem_statement.strip() if self.payload is not None else ""
+            )
+            if not text:
+                raise ValueError("fixed_message schedules require non-empty fixed_message_text.")
+        elif self.payload is None:
+            raise ValueError("task schedules require payload (or provide fixed_message_text for a plain reminder).")
+        return self
+
+    def _resolved_action_type(self) -> Literal["task", "fixed_message"]:
+        if self.action_type is not None:
+            return self.action_type
+        if (self.fixed_message_text or "").strip() and self.payload is None:
+            return "fixed_message"
+        return "task"
 
     def to_structured_scheduled_message_payload(self) -> StructuredScheduledMessagePayload:
         # The runtime names the new schedule before the outbox saves the action,
         # so running the saved action again finds the schedule it created
         # instead of creating a second one.
+        from team_services.decisions_ahead import normalize_model_decisions_ahead
+
+        normalized_decisions = (
+            normalize_model_decisions_ahead(self.decisions_ahead) if self.decisions_ahead else None
+        )
+        resolved_type = self._resolved_action_type()
+        if resolved_type == "fixed_message":
+            reminder_text = (self.fixed_message_text or "").strip() or (
+                self.payload.problem_statement.strip() if self.payload is not None else ""
+            )
+            task_payload = (
+                self.payload.to_structured_task_payload()
+                if self.payload is not None
+                else StructuredTaskPayload(
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement=reminder_text,
+                )
+            )
+            return StructuredScheduledMessagePayload(
+                schedule_id=new_schedule_id(),
+                payload=task_payload,
+                action_type="fixed_message",
+                fixed_message_text=reminder_text,
+                interval_ms=self.interval_ms,
+                cron_expression=self.cron_expression,
+                repeat_count=self.repeat_count,
+                next_fire_at=self.next_fire_at,
+                created_at=self.created_at,
+                enabled=self.enabled,
+                decisions_ahead=normalized_decisions or None,
+            )
+        assert self.payload is not None
         return StructuredScheduledMessagePayload(
             schedule_id=new_schedule_id(),
             payload=self.payload.to_structured_task_payload(),
+            action_type="task",
+            fixed_message_text=None,
             interval_ms=self.interval_ms,
             cron_expression=self.cron_expression,
             repeat_count=self.repeat_count,
             next_fire_at=self.next_fire_at,
             created_at=self.created_at,
             enabled=self.enabled,
+            decisions_ahead=normalized_decisions or None,
         )
 
 
@@ -873,6 +1008,45 @@ _SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION = (
 )
 # One id as a model names it: surrounding spaces removed, never empty.
 DelegatedAttachmentId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+DecisionAheadKind = Literal[
+    "forward_result_to_person",
+    "forward_progress_to_person",
+    "forward_steering_to_holders",
+]
+DELEGATION_DECISIONS_AHEAD_DESCRIPTION = (
+    "Optional pre-approved code-only actions for team_services on this delegated task: "
+    "'forward_result_to_person' (forward the subtask's result directly to the person if no other subtasks remain), "
+    "'forward_progress_to_person' (forward progress updates to the person), or "
+    "'forward_steering_to_holders' (record steering forwarding ahead). Team lead only."
+)
+
+
+def _validate_model_escalation_payload(
+    escalation: ManagerEscalationContext,
+    problem_statement: str,
+) -> None:
+    """Validate escalation question/notice fields at model-action parse time (C49)."""
+
+    from custom_agents.protocol1_delegation import build_escalation_task_question_body
+
+    if getattr(escalation, "for_person", False) and not getattr(escalation, "blocking", True):
+        urgency = str(getattr(escalation, "notice_urgency", None) or "normal").strip()
+        if urgency not in {"normal", "urgent"}:
+            raise ValueError(
+                f"Unsupported notice_urgency {urgency!r}; expected 'normal' or 'urgent'."
+            )
+        return
+    if (
+        getattr(escalation, "blocking", True)
+        or getattr(escalation, "question_purpose_type", None)
+        or getattr(escalation, "question_purpose_details", None)
+    ):
+        build_escalation_task_question_body(
+            question_id="q_validate",
+            task_id="task_validate",
+            text=str(problem_statement or "").strip() or "Worker requires manager guidance.",
+            escalation=escalation,
+        )
 
 
 class ModelDelegateTaskAction(_ModelTurnSchemaBase):
@@ -899,11 +1073,38 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         max_length=INVENTORY_LIMIT,
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION,
     )
+    decisions_ahead: Optional[List[DecisionAheadKind]] = Field(
+        default=None,
+        max_length=8,
+        description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
+    )
+
+    @model_validator(mode="after")
+    def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
+        from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+
+        if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
+            raise ValueError(
+                f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
+                "shorten them or pass large content by reference via attachment_ids (A<n>)."
+            )
+        if self.decisions_ahead is not None and len(set(self.decisions_ahead)) != len(self.decisions_ahead):
+            raise ValueError("decisions_ahead must not contain duplicate kinds.")
+        if self.manager_escalation is not None:
+            _validate_model_escalation_payload(self.manager_escalation, str(self.task.problem_statement or ""))
+        return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":
+        from team_services.decisions_ahead import normalize_model_decisions_ahead
+
         target_named_agent_type = self.target_named_agent_type
         if self.manager_escalation is not None and not target_named_agent_type and not self.target_agent_name:
             target_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
+        normalized_decisions = (
+            normalize_model_decisions_ahead(self.decisions_ahead)
+            if self.decisions_ahead
+            else None
+        )
         return DelegateTaskAction(
             task=self.task.to_structured_task_payload(),
             target_named_agent_type=target_named_agent_type,
@@ -911,6 +1112,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             check_back_after_minutes=self.check_back_after_minutes,
             manager_escalation=self.manager_escalation,
             attachment_ids=self.attachment_ids,
+            decisions_ahead=normalized_decisions,
         )
 
 
@@ -926,6 +1128,7 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
         default=None,
         description="Worker escalation metadata for TeamArchitect.",
     )
+    decisions_ahead: SkipJsonSchema[None] = None
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -938,6 +1141,18 @@ class ModelManagerEscalationAction(_ModelTurnSchemaBase):
         description="Task for TeamArchitect describing the decision, help, or result."
     )
     escalation: ManagerEscalationContext = Field(description="Escalation metadata.")
+
+    @model_validator(mode="after")
+    def validate_delegation_instructions_budget(self) -> "ModelManagerEscalationAction":
+        from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+
+        if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
+            raise ValueError(
+                f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
+                "shorten them or pass large content by reference via attachment_ids (A<n>)."
+            )
+        _validate_model_escalation_payload(self.escalation, str(self.task.problem_statement or ""))
+        return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":
         return DelegateTaskAction(
@@ -954,7 +1169,19 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
     model_config = ConfigDict(extra="forbid")
 
     action_type: Literal["task_response"] = "task_response"
-    task: ModelTaskResponsePayload = Field(description="Task response payload.")
+    task: Optional[ModelTaskResponsePayload] = Field(
+        default=None,
+        description="Task response payload (optional when forward_subtask is set).",
+    )
+    forward_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) to forward verbatim by reference.",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Optional short note alongside forward_subtask.",
+    )
     suppress_outbound_dispatch: bool = Field(
         default=False,
         description=(
@@ -992,9 +1219,40 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
             normalized["task"] = task_payload
         return normalized
 
+    @model_validator(mode="after")
+    def validate_task_or_forward(self) -> "ModelTaskResponseAction":
+        if self.note is not None and not self.forward_subtask:
+            raise ValueError("note may only be set when forward_subtask is specified.")
+        if self.task is None and not self.forward_subtask:
+            raise ValueError("task_response requires either task or forward_subtask.")
+        if self.forward_subtask:
+            # C22: Validate forward_subtask against the active agent's WorkLedger DURING the turn
+            # so unknown/open/non-forwardable labels return a structured tool error to the model
+            # immediately instead of failing later in outbox recovery.
+            from custom_tools.runtime_context import bound_task_id, get_agent_ref
+
+            active_agent = get_agent_ref()
+            if active_agent is not None:
+                from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+
+                resolve_forwarded_subtask_answer(
+                    active_agent,
+                    subtask_label=self.forward_subtask.strip(),
+                    current_task_id=bound_task_id(),
+                    note=self.note,
+                )
+        return self
+
     def to_runtime_action(self) -> "TaskResponseAction":
+        payload = (
+            self.task.to_structured_task_payload()
+            if self.task is not None
+            else StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer=None)
+        )
         return TaskResponseAction(
-            task=self.task.to_structured_task_payload(),
+            task=payload,
+            forward_subtask=self.forward_subtask,
+            note=self.note,
             suppress_outbound_dispatch=self.suppress_outbound_dispatch,
             after_action_report=self.after_action_report,
         )
@@ -1183,7 +1441,10 @@ class FireworksModelTaskQueryPayload(_ModelTurnSchemaBase):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     query_type: Literal["request", "response"] = Field(description="`request` or `response`.")
-    message: str = Field(description="Non-empty query or response text.")
+    message: Optional[str] = Field(
+        default=None,
+        description="Query or response text (optional when relaying a question by label).",
+    )
     query_reason: Optional[TaskQueryReason] = Field(default=None, description="Query reason.")
     allowed_decisions: Optional[List[TaskQueryDecision]] = Field(
         default=None,
@@ -1209,10 +1470,39 @@ class FireworksModelTaskQueryPayload(_ModelTurnSchemaBase):
         default=None,
         description="Selected option ids (for responses).",
     )
+    relay_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) to relay to the person in one turn.",
+    )
+    target_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) for coordination answer/wait.",
+    )
+    answer_from_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) answering a coordination question.",
+    )
+    wait_for_subtask: Optional[str] = Field(
+        default=None,
+        description="Running subtask label (e.g. S2) to wait on for coordination.",
+    )
 
     @model_validator(mode="after")
     def validate_message(self) -> "FireworksModelTaskQueryPayload":
-        if not self.message:
+        has_relay = bool(self.relay_question_label)
+        has_coord_answer = bool(self.answer_from_subtask)
+        has_coord_wait = bool(self.wait_for_subtask)
+        if sum((has_relay, has_coord_answer, has_coord_wait)) > 1:
+            raise ValueError(
+                "Set at most one of relay_question_label, answer_from_subtask, or wait_for_subtask."
+            )
+        if has_relay and self.query_type != "request":
+            raise ValueError("relay_question_label may only be set when query_type is 'request'.")
+        if (has_coord_answer or has_coord_wait) and self.query_type != "response":
+            raise ValueError(
+                "answer_from_subtask and wait_for_subtask may only be set when query_type is 'response'."
+            )
+        if not (has_relay or has_coord_answer or has_coord_wait) and not self.message:
             raise ValueError("task_query.message must be non-empty.")
         return self
 
@@ -1281,15 +1571,59 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         default=None,
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION + " Only for delegate_task.",
     )
+    decisions_ahead: Optional[List[DecisionAheadKind]] = Field(
+        default=None,
+        max_length=8,
+        description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION + " Only for delegate_task.",
+    )
+    forward_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) to forward verbatim (task_response only).",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Optional short note alongside forward_subtask (task_response only).",
+    )
 
     @model_validator(mode="after")
     def validate_action_payload(self) -> "FireworksModelTurnAction":
         if self.attachment_ids is not None and self.action_type != "delegate_task":
             raise ValueError("attachment_ids may only be set when action_type is delegate_task.")
+        if self.decisions_ahead is not None:
+            if self.action_type != "delegate_task":
+                raise ValueError("decisions_ahead may only be set when action_type is delegate_task.")
+            if len(set(self.decisions_ahead)) != len(self.decisions_ahead):
+                raise ValueError("decisions_ahead must not contain duplicate kinds.")
+        if (self.forward_subtask is not None or self.note is not None) and self.action_type != "task_response":
+            raise ValueError("forward_subtask and note may only be set when action_type is task_response.")
+        if self.note is not None and not self.forward_subtask:
+            raise ValueError("note may only be set when forward_subtask is specified.")
+        if self.action_type == "delegate_task" and self.task is not None:
+            from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+
+            if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
+                raise ValueError(
+                    f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
+                    "shorten them or pass large content by reference via attachment_ids (A<n>)."
+                )
+        if self.action_type == "task_response" and self.forward_subtask:
+            from custom_tools.runtime_context import bound_task_id, get_agent_ref
+
+            active_agent = get_agent_ref()
+            if active_agent is not None:
+                from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+
+                resolve_forwarded_subtask_answer(
+                    active_agent,
+                    subtask_label=self.forward_subtask.strip(),
+                    current_task_id=bound_task_id(),
+                    note=self.note,
+                )
         required_payload_fields_by_action_type = {
             "delegate_task": ("task",),
             "manager_escalation": ("task", "escalation"),
-            "task_response": ("task",),
+            "task_response": () if self.forward_subtask else ("task",),
             "task_query": ("task_query",),
             "schedule_message": ("scheduled_message",),
             "secure_credential_collection_request": ("secure_credential_collection_request",),
@@ -1410,6 +1744,7 @@ class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     )
     secure_credential_collection_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
     signup_automation_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    decisions_ahead: SkipJsonSchema[None] = None
 
 
 class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
@@ -1446,6 +1781,10 @@ class DelegateTaskAction(BaseModel):
         default=None,
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION,
     )
+    decisions_ahead: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
+    )
 
     @model_validator(mode="after")
     def validate_delegate_task(self) -> "DelegateTaskAction":
@@ -1453,6 +1792,11 @@ class DelegateTaskAction(BaseModel):
             raise ValueError("delegate_task requires task.task_type='request'.")
         if self.manager_escalation is not None and not self.target_named_agent_type and not self.target_agent_name:
             self.target_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
+        if self.decisions_ahead is not None:
+            from team_services.decisions_ahead import normalize_model_decisions_ahead
+
+            normalized = normalize_model_decisions_ahead(self.decisions_ahead)
+            self.decisions_ahead = normalized or None
         return self
 
 
@@ -1461,6 +1805,15 @@ class TaskResponseAction(BaseModel):
 
     action_type: Literal["task_response"] = "task_response"
     task: StructuredTaskPayload = Field(description="Task response payload.")
+    forward_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) to forward verbatim to the requester by reference.",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Optional short note alongside forward_subtask.",
+    )
     suppress_outbound_dispatch: bool = Field(
         default=False,
         description=(

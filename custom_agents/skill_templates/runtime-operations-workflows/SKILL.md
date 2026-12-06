@@ -68,7 +68,12 @@ When creating a schedule with the structured `schedule_message` action, follow
 it with `task_response` confirming the saved schedule, or an action that waits
 for a result. A schedule alone cannot finish the person's current request. The
 action only creates a new schedule and takes no schedule id; change an existing
-schedule with the schedule tools (below).
+schedule with the schedule tools (below). When the person only wants a plain
+text reminder delivered at a scheduled time (no agent reasoning or tools needed
+when it fires), set `action_type="fixed_message"` with `fixed_message_text` so
+`team_services` delivers the reminder directly with zero agent turns; use
+`action_type="task"` only when an agent must inspect live state, run tools, or
+draft fresh content on each run.
 
 A saved change can succeed with warnings when task history, reporting or a
 scheduler wake fails afterward. Keep the returned schedule or heartbeat id;
@@ -1007,11 +1012,14 @@ feature's documented agreement-backed path instead.
 
 ### Delegated framework-tool access
 
-When a worker's call is refused, the worker calls `request_access`. If your
-access covers it and lets you hand it on without asking, the runtime hands it
-down at once and tells the person; you never approve requests yourself.
-Otherwise a person decides in the Inbox, and the worker's task resumes with the
-decision. Keep the parent waiting for the worker's result meanwhile.
+When a worker's call is refused, the worker calls `request_access` (which sends
+a signed `access.request` frame to `team_services`). If your access covers it
+and lets you hand it on without asking, `team_services` hands it down at once
+and tells the person; you never approve requests yourself. Otherwise a person
+decides in the Inbox (pushed via `access.review`), and the worker's task resumes
+with the signed `access.decision`. Keep the parent waiting for the worker's
+result meanwhile, or cancel an unneeded pending worker request with
+`withdraw_access_request`.
 
 Access follows the work: workers keep no access of their own. Each task you
 give a worker gets what you may hand on without asking for the person, the
@@ -1475,8 +1483,21 @@ and preserves any existing pause, disabled state, and cadence.
 
 ## Proactive User Notifications
 
-When you need to proactively send a user-visible progress note, blocker, or
-completion notice outside the terminal task response, use `notify_user`.
+When you (as TeamLead or an undelegated top-level agent) need to proactively
+send a user-visible progress note, blocker, or completion notice outside the
+terminal task response, use `notify_user`.
+
+Delegated workers do **not** have `notify_user`. A worker communicates only
+with its delegating TeamLead through `task.report`, `task.progress`,
+`task.question`, and `task.result` (including binary `artifacts` uploaded to
+`UA1_BLOBS`). The TeamLead mediates worker needs: relay a person-directed
+worker question by short label (`relay_question_label`) so the person's answer
+returns straight to the worker without an extra lead turn, forward a finished
+subtask's answer and blob artifacts by short label (`forward_subtask`) without
+rewriting or re-uploading, or attach bounded `decisions_ahead` rules on
+delegation (`forward_result_to_person`, `forward_progress_to_person`, or
+`forward_steering_to_holders`, where `forward_steering_to_holders` is persisted
+for steering forwarding) when direct pass-through is appropriate.
 
 `notify_user` routes through opaque delivery references resolved by the gateway
 (never returning chat, channel, or account identifiers to agents) and defaults
@@ -1535,7 +1556,10 @@ Do not paste binary bytes or base64 into `notify_user`; the agent host uploads
 the file to `UA1_BLOBS` (verified by SHA-256) and sends its blob reference to
 the gateway's edge queue, where the gateway verifies the digest, copies it once
 into `scratch/sent/` of the person's folder (`agents/scratch/sent/` for work for no
-person), and every channel sends that copy through its own API. Do not change
+person), and every channel sends that copy through its own API. Delegated
+workers return binary artifacts on `task.result` (`artifacts`, backed by
+`UA1_BLOBS`) rather than calling `notify_user`, so the TeamLead can pass them
+through by reference with `forward_subtask` without copying or re-uploading. Do not change
 or replace files in `scratch/sent/`: a copy that no longer matches what the
 gateway recorded is not sent, and Web Chat shows it as no longer available.
 Old copies are deleted with the rest of `scratch/`.

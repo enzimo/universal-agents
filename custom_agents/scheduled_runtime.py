@@ -65,6 +65,7 @@ from custom_agents.turn_failure_runtime import release_orphaned_slot_when_idle
 from custom_agents.schedule_store import (
     DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
     AdvanceOutcome,
+    claimed_occurrence_changed,
     compute_next_fire_at,
     owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
@@ -602,6 +603,9 @@ def _heartbeat_item_meta(agent: Any, scheduled_message: ScheduledMessage, item: 
             is_response_requested=False,
         )
     )
+    # C35: Strip schedule-level decisions_ahead from the fired run's in-turn metadata so
+    # workers executing a scheduled job never inherit lead-only decisions_ahead onto delegations.
+    internal_meta.decisions_ahead = None
     internal_meta.requester_type = RequesterType.TIMER_REQUESTER
     internal_meta.conversation_id = item.conversation_id
     internal_meta.followup_to_task_id = None
@@ -1331,6 +1335,9 @@ def _fired_header_and_meta(
             is_response_requested=False,
         )
     )
+    # C35: Strip schedule-level decisions_ahead from the fired run's in-turn metadata so
+    # workers executing a scheduled job never inherit lead-only decisions_ahead onto delegations.
+    internal_meta.decisions_ahead = None
     internal_meta.requester_type = RequesterType.TIMER_REQUESTER
     internal_meta.objective_id = scheduled_message.objective_id or getattr(
         internal_meta, "objective_id", None
@@ -2189,12 +2196,7 @@ async def _fire_claimed_schedule(
 
 
 def _claimed_occurrence_changed(claimed: dict[str, Any], due_at: str, now: datetime) -> bool:
-    if due_at != claimed["next_fire_at"]:
-        return True
-    due = datetime.fromisoformat(due_at)
-    if due.tzinfo is None:
-        due = due.replace(tzinfo=timezone.utc)
-    return due > now
+    return claimed_occurrence_changed(claimed, due_at, now)
 
 
 async def _release_retimed_claim(agent: Any, claimed: dict[str, Any], next_fire_at: str) -> None:

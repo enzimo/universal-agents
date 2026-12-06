@@ -165,6 +165,10 @@ def _validate_manager_mediated_worker_delegation(self, action: TurnAction) -> No
                            "Finish locally or report that this work needs the restarted team.")
     if getattr(self, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
         return
+    if action.decisions_ahead:
+        raise RuntimeError(
+            "Only TeamArchitect (the team lead) may set decisions_ahead on delegated tasks."
+        )
     if (
         action.manager_escalation is not None
         and action.target_named_agent_type == TEAM_ARCHITECT_AGENT_TYPE
@@ -184,6 +188,7 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
             to_agent_name=action.target_agent_name,
             requester_type=action.requester_type,
             manager_escalation=action.manager_escalation,
+            decisions_ahead=action.decisions_ahead,
         )
         # A delegation is always a new task, so its id is generated, never taken
         # from the model: task ids are team-wide keys (one custody row per task,
@@ -1358,6 +1363,25 @@ async def _record_delegation_before_publish(
     )
 
 
+async def _complete_escalation_task_for_mediation(agent: Any, task_id: str) -> None:
+    """Complete a lead's synthetic worker-escalation task through ``run_complete_task`` (C14, C20)."""
+
+    from custom_agents.task_terminalization_runtime import run_complete_task
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+    outcome = await run_complete_task(
+        agent,
+        task_id,
+        timestamp,
+        post_write_event="mediation_escalation_complete_post_write_error",
+        custody_moved_event="mediation_escalation_complete_custody_moved",
+    )
+    schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+    if callable(schedule_aar):
+        for batch in outcome.aar_batches:
+            await schedule_aar(batch)
+
+
 async def _execute_turn_action_record(
     self,
     *,
@@ -1456,6 +1480,24 @@ async def _execute_turn_action_record(
         status="prepared",
         phase="validate",
     )
+    if isinstance(action, TaskResponseAction) and action.forward_subtask and action.forward_subtask.strip():
+        from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+
+        fwd_answer, fwd_state = resolve_forwarded_subtask_answer(
+            self,
+            subtask_label=action.forward_subtask.strip(),
+            current_task_id=getattr(incoming_content, "task_id", None),
+            note=action.note,
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prog_state = ProgressState.PARTIAL if fwd_state == "partial" else ProgressState.COMPLETED
+        content = content.model_copy(
+            update={
+                "answer": fwd_answer,
+                "task_state": [(prog_state, now_iso)],
+            }
+        )
+        comms_message.msg_content = content
     if isinstance(action, TaskResponseAction):
         await _repair_invalid_explicit_suppressed_task_response(
             self,
@@ -1574,6 +1616,7 @@ async def _execute_turn_action_record(
                             expected_kind=LABEL_KIND_ATTACHMENT,
                             current_task_id=current_tid,
                             require_open=False,
+                            require_own_request=True,
                         )
                         for att_ref in action.attachment_ids
                     ]
@@ -1608,6 +1651,12 @@ async def _execute_turn_action_record(
                 from custom_agents.label_intent import allocate_action_label_idempotent
                 from custom_agents.work_ledger import LABEL_KIND_SUBTASK
 
+                label_meta: Dict[str, Any] = {
+                    "target": delegated_target_type,
+                    "outbox_action_id": record_id,
+                }
+                if isinstance(action, DelegateTaskAction) and action.decisions_ahead:
+                    label_meta["decisions_ahead"] = list(action.decisions_ahead)
                 await self.task_manager.operations_runtime.run(
                     partial(
                         allocate_action_label_idempotent,
@@ -1617,10 +1666,7 @@ async def _execute_turn_action_record(
                         record_id=content.task_id,
                         idempotency_key=f"outbox:{record_id}",
                         summary=str(content.problem_statement or "")[:200],
-                        metadata={
-                            "target": delegated_target_type,
-                            "outbox_action_id": record_id,
-                        },
+                        metadata=label_meta,
                         durable=True,
                     )
                 )
@@ -1815,6 +1861,86 @@ async def _execute_turn_action_record(
                             f"Unable to finalize suppressed task response for task {incoming_content.task_id}."
                         )
     elif isinstance(content, TaskQuery):
+        if content.relay_question_label and content.relay_question_label.strip():
+            from custom_agents.worker_mediation import relay_worker_question_to_person
+
+            esc_meta = getattr(incoming_meta, "manager_escalation", None)
+            current_tid = (
+                getattr(esc_meta, "root_task_id", None)
+                or getattr(incoming_meta, "root_task_id", None)
+                or content.parent_task_id
+                or getattr(incoming_content, "parent_task_id", None)
+                or getattr(incoming_content, "task_id", None)
+            )
+            await relay_worker_question_to_person(
+                self,
+                relay_question_label=content.relay_question_label.strip(),
+                current_task_id=current_tid,
+                note=str(content.message or "").strip() or None,
+                lead_question_id=content.task_query_id,
+            )
+            # C14 + C20: Finish the lead's synthetic worker-escalation task through run_complete_task
+            # (handling post-save recovery, custody-moved check, and AAR batch review) without sending
+            # a duplicate escalation task.answer.
+            if esc_meta is not None and isinstance(incoming_content, Task):
+                await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
+            await self.task_manager.operations_runtime.run(
+                self.task_manager.mark_turn_action_record,
+                record_id,
+                status="completed",
+                phase="complete",
+            )
+            return content
+        if (content.answer_from_subtask and content.answer_from_subtask.strip()) or (
+            content.wait_for_subtask and content.wait_for_subtask.strip()
+        ):
+            from custom_agents.worker_mediation import (
+                answer_coordination_from_subtask,
+                link_coordination_wait_to_subtask,
+            )
+
+            esc_meta = getattr(incoming_meta, "manager_escalation", None)
+            current_tid = (
+                getattr(esc_meta, "root_task_id", None)
+                or getattr(incoming_meta, "root_task_id", None)
+                or content.parent_task_id
+                or getattr(incoming_content, "parent_task_id", None)
+                or getattr(incoming_content, "task_id", None)
+            )
+            question_ref = (
+                str(content.target_question_label or "").strip()
+                or str(getattr(esc_meta, "reply_question_id", "") or "").strip()
+                or str(content.task_query_id or "").strip()
+            )
+            note = str(content.message or "").strip() or None
+            if content.answer_from_subtask and content.answer_from_subtask.strip():
+                await answer_coordination_from_subtask(
+                    self,
+                    question_ref=question_ref,
+                    source_subtask_label=content.answer_from_subtask.strip(),
+                    current_task_id=current_tid,
+                    note=note,
+                )
+            else:
+                await link_coordination_wait_to_subtask(
+                    self,
+                    question_ref=question_ref,
+                    dependency_subtask_label=str(content.wait_for_subtask or "").strip(),
+                    current_task_id=current_tid,
+                    note=note,
+                )
+            # C14 + C20: Finish the lead's synthetic worker-escalation task through run_complete_task
+            # (handling post-save recovery, custody-moved check, and AAR batch review) without sending
+            # a duplicate escalation task.answer.
+            if esc_meta is not None and isinstance(incoming_content, Task):
+                await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
+            await self.task_manager.operations_runtime.run(
+                self.task_manager.mark_turn_action_record,
+                record_id,
+                status="completed",
+                phase="complete",
+            )
+            return content
         if content.query_type == MessageMetaType.REQUEST:
             parent_task_id = content.parent_task_id
             if parent_task_id:

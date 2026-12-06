@@ -289,6 +289,12 @@ function scheduleCard(schedule) {
     var lifecycle = schedule.enabled
       ? (schedule.paused_until ? "Paused" : (assignment.not_running_since ? "Not running" : "Enabled"))
       : "Disabled";
+    var isFixedReminder = schedule.action_type === "fixed_message";
+    header.appendChild(operations.uiElement(
+      "span",
+      "objective-policy-badge schedule-action-type is-" + (isFixedReminder ? "fixed-message" : "task"),
+      isFixedReminder ? "Fixed reminder (0 turns)" : "Agent task"
+    ));
     header.appendChild(operations.uiElement(
       "span",
       "objective-status-badge schedule-status is-" + lifecycle.toLowerCase().replace(/ /g, "-"),
@@ -318,32 +324,38 @@ function scheduleCard(schedule) {
         "span", "", "Review agent: " + objectiveValue(assignment.review_agent_type, "Not specified")
       ));
     }
-    details.appendChild(operations.uiElement(
-      "span", "", systemReview
-        ? (assignment.upgrade_required ? "Upgrade required: Move this timer to the local scheduler" : "Managed by: Local scheduler")
-        : "Assigned agent type: " + objectiveValue(assignment.agent_type, "Not specified")
-    ));
-    if (assignment.agent_id) {
-      details.appendChild(operations.uiElement("span", "", "Specific agent: " + assignment.agent_id));
-    }
-    var automaticCreationLabels = {
-      not_configured: "Not configured",
-      enabled: "Enabled by TeamLead",
-      disabled: "Disabled by TeamLead",
-      default_policy: "Allowed by default policy",
-    };
-    details.appendChild(operations.uiElement(
-      "span", "", (systemReview ? "Agent startup: " : "Automatic creation: ") + automaticCreationLabels[assignment.automatic_creation]
-    ));
-    if (assignment.reassignment_pending) {
+    if (isFixedReminder) {
       details.appendChild(operations.uiElement(
-        "span", "", "Pending agent type: " + assignment.desired_agent_type + " (after the current claim ends)"
+        "span", "", "Delivered by: Team services (no model turn)"
       ));
-    }
-    if (!assignment.upgrade_required && ["enabled", "default_policy"].includes(assignment.automatic_creation)) {
+    } else {
       details.appendChild(operations.uiElement(
-        "span", "", "Starts when needed, subject to current access and launch limits."
+        "span", "", systemReview
+          ? (assignment.upgrade_required ? "Upgrade required: Move this timer to the local scheduler" : "Managed by: Local scheduler")
+          : "Assigned agent type: " + objectiveValue(assignment.agent_type, "Not specified")
       ));
+      if (assignment.agent_id) {
+        details.appendChild(operations.uiElement("span", "", "Specific agent: " + assignment.agent_id));
+      }
+      var automaticCreationLabels = {
+        not_configured: "Not configured",
+        enabled: "Enabled by TeamLead",
+        disabled: "Disabled by TeamLead",
+        default_policy: "Allowed by default policy",
+      };
+      details.appendChild(operations.uiElement(
+        "span", "", (systemReview ? "Agent startup: " : "Automatic creation: ") + automaticCreationLabels[assignment.automatic_creation]
+      ));
+      if (assignment.reassignment_pending) {
+        details.appendChild(operations.uiElement(
+          "span", "", "Pending agent type: " + assignment.desired_agent_type + " (after the current claim ends)"
+        ));
+      }
+      if (!assignment.upgrade_required && ["enabled", "default_policy"].includes(assignment.automatic_creation)) {
+        details.appendChild(operations.uiElement(
+          "span", "", "Starts when needed, subject to current access and launch limits."
+        ));
+      }
     }
     details.appendChild(operations.uiElement(
       "span",
@@ -384,10 +396,14 @@ function scheduleCard(schedule) {
           .slice(0, 16);
         controls.appendChild(pauseInput);
       }
+      var actionLabels = {
+        remove: "Delete",
+        switch_to_task: "Switch to agent task",
+        switch_to_fixed_message: "Switch to fixed reminder",
+      };
       actions.forEach(function (action) {
-        var label = action === "remove"
-          ? "Delete"
-          : action.charAt(0).toUpperCase() + action.slice(1);
+        var label = actionLabels[action]
+          || (action.charAt(0).toUpperCase() + action.slice(1));
         var button = runtimeActionButton(
           label,
           action,
@@ -413,6 +429,8 @@ function scheduleCard(schedule) {
     return card;
   }
 
+var scheduleActionTypeFilter = "all";
+
 function renderSchedules(schedules) {
     schedules = schedules.slice().sort(function (left, right) {
       var leftTime = Date.parse(left.next_fire_at);
@@ -421,20 +439,49 @@ function renderSchedules(schedules) {
       rightTime = Number.isFinite(rightTime) ? rightTime : Infinity;
       return leftTime - rightTime || String(left.schedule_id || "").localeCompare(String(right.schedule_id || ""));
     });
-    var signature = JSON.stringify(schedules);
+    var signature = scheduleActionTypeFilter + ":" + JSON.stringify(schedules);
     if (signature === sharedState.objectivesSnapshotSignature && sharedState.objectivesContent.childNodes.length) {
       return;
     }
     sharedState.objectivesSnapshotSignature = signature;
     var fragment = document.createDocumentFragment();
-    if (!schedules.length) {
+    var hasFixed = schedules.some(function (s) { return s.action_type === "fixed_message"; });
+    if (schedules.length && hasFixed) {
+      var filterBar = operations.uiElement("div", "runtime-schedule-type-filter");
+      [
+        ["all", "All schedules"],
+        ["task", "Agent tasks"],
+        ["fixed_message", "Fixed reminders"],
+      ].forEach(function (pair) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "runtime-filter-button" + (scheduleActionTypeFilter === pair[0] ? " is-active" : "");
+        btn.textContent = pair[1];
+        btn.setAttribute("aria-pressed", scheduleActionTypeFilter === pair[0] ? "true" : "false");
+        btn.addEventListener("click", function () {
+          scheduleActionTypeFilter = pair[0];
+          sharedState.objectivesSnapshotSignature = "";
+          renderSchedules(schedules);
+        });
+        filterBar.appendChild(btn);
+      });
+      fragment.appendChild(filterBar);
+    }
+    var visible = scheduleActionTypeFilter === "all"
+      ? schedules
+      : schedules.filter(function (s) {
+          return (s.action_type || "task") === scheduleActionTypeFilter;
+        });
+    if (!visible.length) {
       fragment.appendChild(operations.uiElement(
         "p",
         "permission-empty-state objectives-empty-state",
-        "No schedules are registered for this user."
+        schedules.length
+          ? "No schedules match this filter."
+          : "No schedules are registered for this user."
       ));
     } else {
-      schedules.forEach(function (schedule) {
+      visible.forEach(function (schedule) {
         fragment.appendChild(scheduleCard(schedule));
       });
     }

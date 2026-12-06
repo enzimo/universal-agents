@@ -47,6 +47,22 @@ class TaskAnswer(BaseModel):
         default_factory=list,
         description="Staged file artifacts delivered alongside this answer.",
     )
+    forwarded_from_task_id: Optional[str] = Field(
+        default=None,
+        description="Subtask id whose result is passed on verbatim by code (0 rewrite turns).",
+    )
+    forward_note: Optional[str] = Field(
+        default=None,
+        description="Optional short lead note (<=1000 chars) delivered alongside a forwarded subtask answer.",
+    )
+    forwarded_text_file: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Verified blob_ref of a file-form subtask answer forwarded without downloading or rewriting.",
+    )
+    forwarded_artifacts: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Verified wire artifact attachment dicts copied verbatim from the forwarded subtask.",
+    )
 
 
 # History entry ``details`` key set by ``TaskManager._bubble_subtask_entries``
@@ -446,6 +462,22 @@ class TaskQuery(BaseModel):
     )
     selected_choice_ids: List[str] = Field(
         default_factory=list, description="Selected option ids for TaskQuery responses."
+    )
+    relay_question_label: Optional[str] = Field(
+        default=None,
+        description="Lead-only: short worker question label (e.g. Q1) to relay verbatim to the person in one turn.",
+    )
+    target_question_label: Optional[str] = Field(
+        default=None,
+        description="Lead-only: short worker question label (e.g. Q1) being answered or wait-linked.",
+    )
+    answer_from_subtask: Optional[str] = Field(
+        default=None,
+        description="Lead-only: completed subtask label (e.g. S1) whose result answers a worker coordination question.",
+    )
+    wait_for_subtask: Optional[str] = Field(
+        default=None,
+        description="Lead-only: running subtask label (e.g. S2) to link a durable coordination dependency wait.",
     )
 
     def get_id(self) -> str:

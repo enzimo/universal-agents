@@ -63,9 +63,21 @@ from storage.team_custody_repository import (
     is_untransferred_legacy_migration,
 )
 from team_services.blobs import BlobService
+from team_services.decisions_ahead import (
+    DECISION_FORWARD_PROGRESS,
+    DECISION_FORWARD_RESULT,
+    DecisionAheadValidationError,
+    build_forwarded_progress_notify_body,
+    build_forwarded_root_task_result_body,
+    find_decision_ahead,
+    parse_decisions_ahead,
+    serialize_decisions_ahead,
+    validate_decisions_ahead,
+)
 from team_services.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
+    decision_ahead_used_fact,
     normalize_fact_id,
 )
 from team_services.sessions import AGENT_SESSION, session_key
@@ -484,6 +496,30 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         else None
     )
 
+    decisions_authorized = bool(
+        sender_is_team_services
+        or sender_is_scheduler
+        or (sender_is_lead_host and session_role == "lead")
+    )
+    raw_decisions = work.get("decisions_ahead")
+    try:
+        validated_decisions = validate_decisions_ahead(
+            raw_decisions,
+            sender_authorized=decisions_authorized,
+        )
+    except DecisionAheadValidationError as exc:
+        _LOGGER.warning(
+            "Refused task.request copy with invalid or unauthorized work.decisions_ahead. "
+            "event=team_custody_decisions_ahead_refused team=%s task_id=%s runtime=%s roles=%s error=%s",
+            team_id,
+            task_id or "-",
+            verified.frame.issuer.runtime,
+            sorted(cert_roles),
+            exc,
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=task_id or None) from exc
+    decisions_ahead_json = serialize_decisions_ahead(validated_decisions)
+
     # Protocol1DurableOutbox signs the primary frame's message_id into the work.team
     # copy's causation_id so delivery.refused (which names the primary message_id) can
     # be bound strictly to the request team_services recorded (F1 / C17 / C20).
@@ -533,6 +569,7 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         has_reassignment=has_reassignment,
         reassignment_prior_holder=reassignment_prior_holder,
         reassignment_handback_id=reassignment_handback_id,
+        decisions_ahead_json=decisions_ahead_json,
     )
 
 
@@ -551,6 +588,7 @@ class TeamCustodyService:
         people: Optional[PeopleDirectory] = None,
         stream_withdrawal: Optional[StreamWithdrawalService] = None,
         schedule_store: Any = None,
+        edges_fn: Callable[[], tuple[str, ...]] = lambda: (),
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -563,6 +601,7 @@ class TeamCustodyService:
         self._people = people
         self._stream_withdrawal = stream_withdrawal
         self._schedule_store = schedule_store
+        self._edges_fn = edges_fn
         self._clock = clock
         self._logger = logger
         self._holder_window_checker: Optional[
@@ -1123,6 +1162,32 @@ class TeamCustodyService:
             await self._publish_entry_best_effort(outcome.outbox_entry)
         return outcome.replay_status
 
+    def _resolve_forward_edge_and_lead(
+        self,
+        subtask_rec: TeamTaskCustodyRecord,
+        root_rec: TeamTaskCustodyRecord,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Return ``(edge_id, lead_agent_id)`` for a ``decisions_ahead`` forward (C35).
+
+        For a delegated subtask under an edge-requested root, the target edge is
+        ``root_rec.requester_id`` and the lead is ``root_rec.holder_agent_id``.
+        For a lead-reporting ``schedule_run`` root (``requester_target == 'agent'``),
+        the target edge comes from configured gateway edges and the lead is
+        ``root_rec.requester_id`` (never ``holder_agent_id``, which is the run's worker).
+        """
+
+        if root_rec.requester_target == "edge" and root_rec.requester_id:
+            lead_agent_id = root_rec.holder_agent_id or (
+                subtask_rec.requester_id if subtask_rec.requester_target == "agent" else None
+            )
+            return root_rec.requester_id, lead_agent_id
+        if root_rec.origin == "schedule_run" and root_rec.requester_target == "agent" and root_rec.requester_id:
+            edges = tuple(dict.fromkeys(str(e).strip() for e in self._edges_fn() if str(e).strip()))
+            if not edges:
+                return None, None
+            return edges[0], root_rec.requester_id
+        return None, None
+
     async def handle_task_result_copy(self, delivery: DurableDelivery) -> ReplayStatus:
         """Enforce holder + custody_token, scrub stored authority token, update team view, and end blobs."""
 
@@ -1139,6 +1204,80 @@ class TeamCustodyService:
         sender_is_lead, sender_is_team_services = _task_result_sender_flags(verified)
         now = self._clock()
 
+        def _build_forward_result_outbox(
+            subtask_rec: TeamTaskCustodyRecord,
+            root_rec: TeamTaskCustodyRecord,
+        ) -> Sequence[NewDurableOutboxEntry]:
+            decision = find_decision_ahead(
+                parse_decisions_ahead(subtask_rec.decisions_ahead_json),
+                DECISION_FORWARD_RESULT,
+            )
+            if decision is None or not isinstance(outcome, Mapping):
+                return ()
+            edge_id, lead_agent_id = self._resolve_forward_edge_and_lead(subtask_rec, root_rec)
+            if not edge_id:
+                return ()
+            outbox, installation = self._require_outbox_and_installation()
+            try:
+                forwarded_body = build_forwarded_root_task_result_body(
+                    root_task_id=root_rec.task_id,
+                    subtask_id=subtask_rec.task_id,
+                    delivery_ref=root_rec.delivery_ref or "",
+                    conversation_id=root_rec.conversation_id,
+                    custody_token=max(1, int(root_rec.custody_token)),
+                    sequence=max(1, int(root_rec.custody_sequence)) + 1,
+                    subtask_outcome=outcome,
+                )
+            except ValueError as exc:
+                self._logger.warning(
+                    "Skipping forward_result_to_person because subtask outcome could not be forwarded cleanly; "
+                    "leaving root open for team lead. event=team_custody_decision_ahead_forward_skipped "
+                    "team=%s root_task_id=%s subtask_id=%s error=%s",
+                    self._team_id,
+                    root_rec.task_id,
+                    subtask_rec.task_id,
+                    exc,
+                )
+                return ()
+            result_entry = outbox.prepare_entry(
+                kind="task.result",
+                team=self._team_id,
+                body=forwarded_body,
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "edge",
+                    "id": edge_id,
+                },
+                correlation={
+                    "task_id": root_rec.task_id,
+                    "forwarded_from_task_id": subtask_rec.task_id,
+                    "decision_id": decision.decision_id,
+                },
+            )
+            entries: list[NewDurableOutboxEntry] = [result_entry]
+            if lead_agent_id:
+                ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+                fact_entry = ledger_fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=lead_agent_id,
+                    fact_id=normalize_fact_id(
+                        "decision_ahead_used",
+                        root_rec.task_id,
+                        decision.decision_id,
+                        subtask_rec.task_id,
+                    ),
+                    task_id=root_rec.task_id,
+                    fact=decision_ahead_used_fact(
+                        decision_id=decision.decision_id,
+                        produced_message_id=result_entry.message_id,
+                    ),
+                )
+                if fact_entry is not None:
+                    entries.append(fact_entry)
+            return tuple(entries)
+
         result = await asyncio.to_thread(
             self._repository.record_task_result_copy,
             team_id=self._team_id,
@@ -1149,6 +1288,7 @@ class TeamCustodyService:
             outcome_custody_token=outcome_token,
             now=now,
             replay_admission=delivery.admission,
+            build_decision_ahead_forward_outbox=_build_forward_result_outbox,
         )
         if result.refusal_code is not None:
             self._logger.warning(
@@ -1186,6 +1326,26 @@ class TeamCustodyService:
             )
         if result.applied and result.record is not None:
             await self._sync_view_best_effort(result.record, now)
+        for extra_rec in result.extra_records:
+            await self._sync_view_best_effort(extra_rec, now)
+            if self._blobs is not None and extra_rec.task_id == extra_rec.root_task_id:
+                await self._blobs.mark_request_ended_for_task(
+                    extra_rec.task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+        for extra_entry in result.extra_outbox_entries:
+            await self._publish_entry_best_effort(extra_entry)
+        if result.extra_records:
+            self._logger.info(
+                "Forwarded subtask result directly to person edge via decisions_ahead and closed root custody. "
+                "event=team_custody_decision_ahead_result_forwarded team=%s subtask_id=%s root_task_id=%s state=%s",
+                self._team_id,
+                task_id,
+                result.extra_records[0].task_id,
+                outcome_state,
+            )
         return result.replay_status
 
     def _schedule_occurrence_handback_seed(
@@ -1590,8 +1750,75 @@ class TeamCustodyService:
         raw_token = body.get("custody_token")
         token = int(raw_token) if isinstance(raw_token, int) else None
         progress_state = str(body.get("state") or "")
+        status_text = str(body.get("status") or "").strip()
+        raw_seq = body.get("sequence")
+        progress_seq = int(raw_seq) if isinstance(raw_seq, int) and raw_seq >= 1 else 1
         sender_agent = str(verified.frame.issuer.agent or "").strip() or None
         now = self._clock()
+
+        def _build_forward_progress_outbox(
+            subtask_rec: TeamTaskCustodyRecord,
+            root_rec: TeamTaskCustodyRecord,
+        ) -> Sequence[NewDurableOutboxEntry]:
+            if not status_text:
+                return ()
+            decision = find_decision_ahead(
+                parse_decisions_ahead(subtask_rec.decisions_ahead_json),
+                DECISION_FORWARD_PROGRESS,
+            )
+            if decision is None:
+                return ()
+            edge_id, lead_agent_id = self._resolve_forward_edge_and_lead(subtask_rec, root_rec)
+            if not edge_id:
+                return ()
+            outbox, installation = self._require_outbox_and_installation()
+            notice_id = normalize_fact_id("progress_notify", subtask_rec.task_id, str(progress_seq))
+            notify_body = build_forwarded_progress_notify_body(
+                notice_id=notice_id,
+                delivery_ref=root_rec.delivery_ref or "",
+                task_id=root_rec.task_id,
+                status_text=status_text,
+                conversation_id=root_rec.conversation_id,
+            )
+            notify_entry = outbox.prepare_entry(
+                kind="person.notify",
+                team=self._team_id,
+                body=notify_body,
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "edge",
+                    "id": edge_id,
+                },
+                correlation={
+                    "task_id": root_rec.task_id,
+                    "subtask_id": subtask_rec.task_id,
+                    "decision_id": decision.decision_id,
+                },
+            )
+            entries: list[NewDurableOutboxEntry] = [notify_entry]
+            if lead_agent_id:
+                ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+                fact_entry = ledger_fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=lead_agent_id,
+                    fact_id=normalize_fact_id(
+                        "decision_ahead_used",
+                        root_rec.task_id,
+                        decision.decision_id,
+                        subtask_rec.task_id,
+                        str(progress_seq),
+                    ),
+                    task_id=root_rec.task_id,
+                    fact=decision_ahead_used_fact(
+                        decision_id=decision.decision_id,
+                        produced_message_id=notify_entry.message_id,
+                    ),
+                )
+                if fact_entry is not None:
+                    entries.append(fact_entry)
+            return tuple(entries)
 
         result = await asyncio.to_thread(
             self._repository.record_task_progress_or_account_copy,
@@ -1603,6 +1830,7 @@ class TeamCustodyService:
             now=now,
             replay_admission=delivery.admission,
             require_custody_token=True,
+            build_decision_ahead_progress_outbox=_build_forward_progress_outbox,
         )
         if result.refusal_code is not None:
             current_token = (
@@ -1617,6 +1845,16 @@ class TeamCustodyService:
             )
         if result.applied and result.record is not None:
             await self._sync_view_best_effort(result.record, now)
+        for extra_entry in result.extra_outbox_entries:
+            await self._publish_entry_best_effort(extra_entry)
+        if result.extra_outbox_entries:
+            self._logger.info(
+                "Forwarded subtask progress directly to person edge via decisions_ahead. "
+                "event=team_custody_decision_ahead_progress_forwarded team=%s subtask_id=%s sequence=%d",
+                self._team_id,
+                task_id,
+                progress_seq,
+            )
         return result.replay_status
 
     async def handle_task_account_copy(self, delivery: DurableDelivery) -> ReplayStatus:

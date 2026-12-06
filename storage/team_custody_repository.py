@@ -246,7 +246,9 @@ _SELECT_COLUMNS = """
     ended_at,
     request_paused,
     request_paused_at,
-    request_pause_reason
+    request_pause_reason,
+    decisions_ahead_json,
+    decision_ahead_forwarded_at
 """
 
 
@@ -323,6 +325,25 @@ class TeamTaskCustodyRecord:
     request_paused: bool = False
     request_paused_at: Optional[datetime] = None
     request_pause_reason: Optional[str] = None
+    decisions_ahead_json: Optional[str] = None
+    decision_ahead_forwarded_at: Optional[datetime] = None
+
+    @property
+    def decision_ahead_result_forwarded(self) -> bool:
+        """True iff team_services atomically enqueued a forward_result_to_person frame for this task/root (F3)."""
+        return self.decision_ahead_forwarded_at is not None
+
+    @property
+    def decisions_ahead(self) -> tuple[dict[str, Any], ...]:
+        if not self.decisions_ahead_json:
+            return ()
+        try:
+            loaded = json.loads(self.decisions_ahead_json)
+            if isinstance(loaded, list):
+                return tuple(dict(item) for item in loaded if isinstance(item, Mapping))
+        except (ValueError, TypeError):
+            pass
+        return ()
 
     @property
     def stop_requested(self) -> bool:
@@ -409,6 +430,7 @@ class NewTaskCustodyRequest:
     has_reassignment: bool = False
     reassignment_prior_holder: Optional[str] = None
     reassignment_handback_id: Optional[str] = None
+    decisions_ahead_json: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -444,6 +466,8 @@ class CustodyTransitionResult:
     replay_status: ReplayStatus
     refusal_code: Optional[CustodyRefusalCode] = None
     refusal_reason: str = ""
+    extra_records: tuple[TeamTaskCustodyRecord, ...] = ()
+    extra_outbox_entries: tuple[DurableOutboxEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -518,6 +542,10 @@ def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
         request_pause_reason=(
             None if row["request_pause_reason"] is None else str(row["request_pause_reason"])
         ),
+        decisions_ahead_json=(
+            None if row["decisions_ahead_json"] is None else str(row["decisions_ahead_json"])
+        ),
+        decision_ahead_forwarded_at=_opt_parse_utc(row["decision_ahead_forwarded_at"]),
     )
 
 
@@ -710,6 +738,8 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             request_paused INTEGER NOT NULL DEFAULT 0,
             request_paused_at TEXT,
             request_pause_reason TEXT,
+            decisions_ahead_json TEXT,
+            decision_ahead_forwarded_at TEXT,
             PRIMARY KEY (team_id, task_id)
         )"""
     )
@@ -719,6 +749,8 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused_at", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_pause_reason", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "decisions_ahead_json", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "decision_ahead_forwarded_at", "TEXT")
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_holder "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, holder_agent_id)"
@@ -1643,9 +1675,10 @@ class TeamCustodyRepository:
                             custody_token, custody_sequence, custody_window_json, authority_token_json,
                             person_ref, schedule_id, objective_id, delivery_ref, conversation_id,
                             team_view_sequence, team_view_dirty, team_view_delete_after,
-                            copy_expires_at, created_at, claimed_at, updated_at, ended_at
+                            copy_expires_at, created_at, claimed_at, updated_at, ended_at,
+                            decisions_ahead_json
                         ) VALUES (
-                            {", ".join([p] * 36)}
+                            {", ".join([p] * 37)}
                         ) ON CONFLICT (team_id, task_id) DO NOTHING""",
                     (
                         req.team_id,
@@ -1684,6 +1717,7 @@ class TeamCustodyRepository:
                         None,
                         now_text,
                         initial_ended_at,
+                        req.decisions_ahead_json,
                     ),
                 )
                 if int(inserted.rowcount or 0) == 1:
@@ -2344,6 +2378,9 @@ class TeamCustodyRepository:
         outcome_custody_token: Optional[int],
         now: datetime,
         replay_admission: Optional[ReplayAdmission] = None,
+        build_decision_ahead_forward_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord, TeamTaskCustodyRecord], Sequence[NewDurableOutboxEntry]]
+        ] = None,
     ) -> CustodyTransitionResult:
         """Enforce open-claim + holder + custody_token and transition custody on a ``task.result`` copy."""
 
@@ -2493,8 +2530,146 @@ class TeamCustodyRepository:
                     (progress, now_text, team_id, task_id),
                 )
             updated = self._select_one(conn, team_id, task_id)
+            extra_records: list[TeamTaskCustodyRecord] = []
+            extra_outbox_entries: list[DurableOutboxEntry] = []
+            # A3 / C01 / C32: Atomically execute pre-approved forward_result_to_person inside the exact
+            # same DB transaction as task closure for either a delegated subtask OR a schedule_run root.
+            if (
+                updated is not None
+                and not sender_is_team_services
+                and outcome_state in ("completed", "partial")
+                and updated.decisions_ahead_json
+                and build_decision_ahead_forward_outbox is not None
+                and any(d.get("kind") == "forward_result_to_person" for d in updated.decisions_ahead)
+            ):
+                is_delegated_subtask = (
+                    updated.parent_task_id is not None and updated.root_task_id != updated.task_id
+                )
+                is_scheduled_run_root = (
+                    updated.origin == "schedule_run" and updated.root_task_id == updated.task_id
+                )
+                if is_delegated_subtask:
+                    root_row = self._select_one(conn, team_id, updated.root_task_id, for_update=True)
+                    if (
+                        root_row is not None
+                        and root_row.is_open
+                        and root_row.stop_requested_at is None
+                        and not root_row.request_paused
+                        and root_row.requester_target == "edge"
+                        and bool(root_row.requester_id)
+                        and bool(root_row.delivery_ref)
+                    ):
+                        other_open_row = conn.execute(
+                            f"""SELECT COUNT(*) FROM {TEAM_CUSTODY_TABLE}
+                                WHERE team_id = {p}
+                                  AND root_task_id = {p}
+                                  AND task_id != {p}
+                                  AND task_id != {p}
+                                  AND state IN ({p}, {p}, {p})""",
+                            (
+                                team_id,
+                                updated.root_task_id,
+                                updated.root_task_id,
+                                updated.task_id,
+                                STATE_QUEUED,
+                                STATE_CLAIMED,
+                                STATE_HANDED_BACK,
+                            ),
+                        ).fetchone()
+                        other_open_count = int(other_open_row[0]) if other_open_row is not None else 0
+                        if other_open_count == 0:
+                            forward_specs = tuple(build_decision_ahead_forward_outbox(updated, root_row))
+                            if forward_specs:
+                                root_delete_after = now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                                conn.execute(
+                                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                                        SET state = {p},
+                                            progress_state = {p},
+                                            authority_token_json = NULL,
+                                            team_view_sequence = team_view_sequence + 1,
+                                            team_view_dirty = 1,
+                                            team_view_delete_after = {p},
+                                            ended_at = {p},
+                                            updated_at = {p},
+                                            decision_ahead_forwarded_at = {p}
+                                        WHERE team_id = {p} AND task_id = {p}""",
+                                    (
+                                        outcome_state,
+                                        progress,
+                                        _iso_utc(root_delete_after),
+                                        now_text,
+                                        now_text,
+                                        now_text,
+                                        team_id,
+                                        root_row.task_id,
+                                    ),
+                                )
+                                conn.execute(
+                                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                                        SET decision_ahead_forwarded_at = {p}
+                                        WHERE team_id = {p} AND task_id = {p}""",
+                                    (now_text, team_id, updated.task_id),
+                                )
+                                refreshed_sub = self._select_one(conn, team_id, updated.task_id)
+                                if refreshed_sub is not None:
+                                    updated = refreshed_sub
+                                self._delete_pending_access_withdrawals_on_conn(conn, team_id, root_row.task_id)
+                                updated_root = self._select_one(conn, team_id, root_row.task_id)
+                                if updated_root is not None:
+                                    extra_records.append(updated_root)
+                                for spec in forward_specs:
+                                    extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
+                elif (
+                    is_scheduled_run_root
+                    and updated.stop_requested_at is None
+                    and not updated.request_paused
+                    and updated.requester_target == "agent"
+                    and bool(updated.requester_id)
+                    and bool(updated.delivery_ref)
+                ):
+                    # C35 / F3: Only forward lead-reporting schedule runs (requester_target == 'agent');
+                    # edge-replying schedule runs already send task.result straight to the gateway.
+                    # Mark decision_ahead_forwarded_at atomically ONLY when forward_specs are enqueued.
+                    other_open_row = conn.execute(
+                        f"""SELECT COUNT(*) FROM {TEAM_CUSTODY_TABLE}
+                            WHERE team_id = {p}
+                              AND root_task_id = {p}
+                              AND task_id != {p}
+                              AND state IN ({p}, {p}, {p})""",
+                        (
+                            team_id,
+                            updated.task_id,
+                            updated.task_id,
+                            STATE_QUEUED,
+                            STATE_CLAIMED,
+                            STATE_HANDED_BACK,
+                        ),
+                    ).fetchone()
+                    other_open_count = int(other_open_row[0]) if other_open_row is not None else 0
+                    if other_open_count == 0:
+                        forward_specs = tuple(build_decision_ahead_forward_outbox(updated, updated))
+                        if forward_specs:
+                            conn.execute(
+                                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                                    SET decision_ahead_forwarded_at = {p},
+                                        updated_at = {p}
+                                    WHERE team_id = {p} AND task_id = {p}""",
+                                (now_text, now_text, team_id, updated.task_id),
+                            )
+                            refreshed_run = self._select_one(conn, team_id, updated.task_id)
+                            if refreshed_run is not None:
+                                updated = refreshed_run
+                            for spec in forward_specs:
+                                extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
             conn.commit()
-            return CustodyTransitionResult(True, updated, None, status)
+            return CustodyTransitionResult(
+                True,
+                updated,
+                None,
+                status,
+                extra_records=tuple(extra_records),
+                extra_outbox_entries=tuple(extra_outbox_entries),
+            )
 
     def record_task_request_refused(
         self,
@@ -3090,6 +3265,9 @@ class TeamCustodyRepository:
         now: datetime,
         replay_admission: Optional[ReplayAdmission] = None,
         require_custody_token: bool = False,
+        build_decision_ahead_progress_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord, TeamTaskCustodyRecord], Sequence[NewDurableOutboxEntry]]
+        ] = None,
     ) -> CustodyTransitionResult:
         """Enforce open-claim + holder + custody_token on ``task.progress`` / ``task.account`` copies."""
 
@@ -3176,8 +3354,59 @@ class TeamCustodyRepository:
                 (mapped, now_text, team_id, task_id),
             )
             updated = self._select_one(conn, team_id, task_id)
+            extra_outbox_entries: list[DurableOutboxEntry] = []
+            # A3: Atomically enqueue pre-approved forward_progress_to_person person.notify +
+            # ledger.fact(decision_ahead_used) inside the same transaction while root is open.
+            if (
+                updated is not None
+                and updated.decisions_ahead_json
+                and build_decision_ahead_progress_outbox is not None
+                and any(d.get("kind") == "forward_progress_to_person" for d in updated.decisions_ahead)
+            ):
+                is_delegated_subtask = (
+                    updated.parent_task_id is not None and updated.root_task_id != updated.task_id
+                )
+                is_scheduled_run_root = (
+                    updated.origin == "schedule_run" and updated.root_task_id == updated.task_id
+                )
+                if is_delegated_subtask:
+                    target_root = self._select_one(conn, team_id, updated.root_task_id)
+                    can_forward_progress = (
+                        target_root is not None
+                        and target_root.is_open
+                        and target_root.stop_requested_at is None
+                        and not target_root.request_paused
+                        and target_root.requester_target == "edge"
+                        and bool(target_root.requester_id)
+                        and bool(target_root.delivery_ref)
+                    )
+                elif is_scheduled_run_root:
+                    # C35: Never duplicate progress for edge-replying schedule runs; forward only
+                    # lead-reporting schedule runs (requester_target == 'agent').
+                    target_root = updated
+                    can_forward_progress = (
+                        target_root.is_open
+                        and target_root.stop_requested_at is None
+                        and not target_root.request_paused
+                        and target_root.requester_target == "agent"
+                        and bool(target_root.requester_id)
+                        and bool(target_root.delivery_ref)
+                    )
+                else:
+                    target_root = None
+                    can_forward_progress = False
+                if can_forward_progress and target_root is not None:
+                    progress_specs = tuple(build_decision_ahead_progress_outbox(updated, target_root))
+                    for spec in progress_specs:
+                        extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
             conn.commit()
-            return CustodyTransitionResult(True, updated, None, status)
+            return CustodyTransitionResult(
+                True,
+                updated,
+                None,
+                status,
+                extra_outbox_entries=tuple(extra_outbox_entries),
+            )
 
     def mark_delivery_receipt(
         self,

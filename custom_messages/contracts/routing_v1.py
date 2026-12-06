@@ -165,6 +165,30 @@ class ManagerEscalationContext(BaseModel):
         default=None,
         description="Worker task id referenced by the protocol 1 task.question for this lead escalation turn.",
     )
+    can_answer: Optional[Literal["lead", "person"]] = Field(
+        default=None,
+        description="Who the worker believes can answer a protocol 1 task.question ('lead' or 'person').",
+    )
+    allow_free_text: Optional[bool] = Field(
+        default=None,
+        description="Whether free-text replies are allowed alongside choices on a task.question.",
+    )
+    question_purpose_type: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 task.question purpose.type (input, setup, scope, budget, coordination, help, outside_help).",
+    )
+    question_purpose_details: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Typed fields carried by the protocol 1 task.question purpose/deadline/assumption.",
+    )
+    for_person: Optional[bool] = Field(
+        default=None,
+        description="Whether a worker task.report requests telling the person something now.",
+    )
+    notice_urgency: Optional[Literal["normal", "urgent"]] = Field(
+        default=None,
+        description="Urgency of a worker task.report(kind='notice').",
+    )
 
 
 class MessageMeta(BaseModel):
@@ -240,6 +264,21 @@ class MessageMeta(BaseModel):
     redispatch_notice: Optional[TaskRedispatchNoticeV1] = Field(
         default=None,
         description="(optional) set by the TeamLead when it sends a task out again after a worker handed it back; the receiving worker tells the model what an interrupted run already did",
+    )
+    root_request_blob_ref: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Verified Protocol 1 work.root_request blob_ref propagated untouched across delegations.",
+    )
+    root_request_context_text: Optional[str] = Field(
+        default=None,
+        description="Decoded read-only root request text for delegated workers (CG-4), rendered inside content fences.",
+    )
+    decisions_ahead: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description=(
+            "Optional pre-approved team-lead decisions_ahead entries attached to a delegated "
+            "Protocol 1 task.request (work.decisions_ahead)."
+        ),
     )
 
     model_config = ConfigDict(extra="allow")

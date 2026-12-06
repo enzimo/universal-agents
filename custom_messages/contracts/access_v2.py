@@ -640,6 +640,10 @@ class GrantV1(AccessContractModel):
     # in the same request cannot spend the one-time approval meant for the
     # requester.
     for_agent_type: str | None = Field(default=None, max_length=240)
+    # C02: Optional one-time action_digest and custody_token binding verified by trusted code
+    # at tool-use time before consume_all so substituted actions or stale holders cannot spend it.
+    action_digest: str | None = Field(default=None, max_length=128)
+    custody_token: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def _consistent(self) -> "GrantV1":
@@ -1407,6 +1411,9 @@ class AccessRequestV1(AccessContractModel):
     # without asking (set_up_tools for work a worker does; request_access
     # hand_on=True). The review card's "may hand it on" box is ticked from the start.
     hand_on: bool = False
+    # C02: Optional one-time action_digest and custody_token propagated onto approved ONE_TIME grants.
+    action_digest: str | None = Field(default=None, max_length=128)
+    custody_token: int | None = Field(default=None, ge=1)
     grant_ids: tuple[str, ...] = ()
     decided_by: SubjectRefV1 | None = None
     decision: AccessReviewChoice | None = None

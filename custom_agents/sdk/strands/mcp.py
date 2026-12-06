@@ -268,6 +268,9 @@ class BrokeredMCPClient(MCPClient):
         cancel_signal: threading.Event | None = None,
     ):
         del read_timeout_seconds, meta, progress_callback, cancel_signal
+        agent: Any = None
+        task_id = ""
+        call_arguments = dict(arguments or {})
         try:
             from custom_agents.access_runtime import acting_agent
 
@@ -284,7 +287,7 @@ class BrokeredMCPClient(MCPClient):
             request = MCPInvocationRequestV1(
                 record_digest=self._ua_record_digest,
                 operation_name=name,
-                arguments=dict(arguments or {}),
+                arguments=call_arguments,
                 # Gemini thinking models may embed an opaque thought signature in
                 # this id. Strands needs the original value when the result returns,
                 # but the broker uses only a bounded correlation identifier.
@@ -315,6 +318,16 @@ class BrokeredMCPClient(MCPClient):
             )
             return self._handle_tool_result(tool_use_id, result)
         except BrokerRefusal as refusal:
+            if refusal.status_code == 403 and refusal.payload.get("reason_code") == "access_denied":
+                from custom_agents.access_runtime import record_broker_access_refusal
+
+                record_broker_access_refusal(
+                    refusal.payload,
+                    agent=agent,
+                    task_id=task_id or None,
+                    arguments=call_arguments,
+                    http_status=refusal.status_code,
+                )
             LOGGER.warning(
                 "The broker refused an MCP call; the model is told why. event=mcp_broker_invocation_refused "
                 "connection_id=%s operation=%s reason_code=%s",
