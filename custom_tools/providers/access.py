@@ -24,7 +24,6 @@ a call that still arrives says so.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -93,23 +92,11 @@ def _extract_wire_authority(meta: Any) -> dict[str, Any] | None:
 
 
 def _run_bridge_coro(agent: Any, coro: Any, *, timeout: float) -> Any:
-    """Execute a protocol 1 bridge coroutine from a sync tool (worker thread or direct unit test)."""
+    """Execute a protocol 1 bridge coroutine strictly on the agent's running ``_runtime_loop`` (C36)."""
 
-    runtime_loop = getattr(agent, "_runtime_loop", None)
-    if runtime_loop is not None and runtime_loop.is_running():
-        from custom_tools.providers._runtime import _run_agent_coroutine
+    from custom_tools.providers._runtime import _run_agent_coroutine
 
-        return _run_agent_coroutine(agent, coro, timeout=timeout)
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-    import concurrent.futures
-    import contextvars
-
-    ctx = contextvars.copy_context()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(ctx.run, asyncio.run, coro).result(timeout=timeout)
+    return _run_agent_coroutine(agent, coro, timeout=timeout)
 
 
 def _format_wire_access_status(

@@ -38,6 +38,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -157,8 +158,9 @@ class RuntimeAccess:
     service: AccessService | None
     # Live checks of scheduled runs that carry a schedule permit (task_identity).
     schedule_runs: ScheduleRunLookup | None = None
-    # Trusted-code refused-action bindings keyed by (task_id, tool_id) for one-time requests (C02, C27).
+    # Trusted-code refused-action bindings keyed by (task_id, tool_id) for one-time requests (C02, C27, C42).
     _refused_actions: dict[tuple[str, str], RefusedActionBinding] = field(default_factory=dict)
+    _refused_actions_lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
     def catalog(self) -> ToolCatalog:
@@ -178,7 +180,7 @@ def record_refused_action(
     action_digest: str,
     summary: str,
 ) -> RefusedActionBinding:
-    """Record a refused tool call's trusted-code digest + safe summary for ``(task_id, tool_id)`` (C27)."""
+    """Record a refused tool call's trusted-code digest + safe summary for ``(task_id, tool_id)`` (C27, C42)."""
 
     key = (str(task_id).strip(), str(tool_id).strip())
     binding = RefusedActionBinding(
@@ -188,16 +190,17 @@ def record_refused_action(
         action_digest=action_digest,
         summary=summary,
     )
-    access._refused_actions.pop(key, None)
-    access._refused_actions[key] = binding
-    while len(access._refused_actions) > _MAX_REFUSED_ACTIONS:
-        oldest = next(iter(access._refused_actions))
-        access._refused_actions.pop(oldest, None)
+    with access._refused_actions_lock:
+        access._refused_actions.pop(key, None)
+        access._refused_actions[key] = binding
+        while len(access._refused_actions) > _MAX_REFUSED_ACTIONS:
+            oldest = next(iter(access._refused_actions))
+            access._refused_actions.pop(oldest, None)
     return binding
 
 
 def latest_refused_action(agent: Any, task_id: str | None, tool_id: str | None) -> RefusedActionBinding | None:
-    """Return the trusted-code refused action binding for ``(task_id, tool_id)``, if any (C27)."""
+    """Return the trusted-code refused action binding for ``(task_id, tool_id)``, if any (C27, C42)."""
 
     tid = str(task_id or "").strip()
     tool = str(tool_id or "").strip()
@@ -207,11 +210,12 @@ def latest_refused_action(agent: Any, task_id: str | None, tool_id: str | None) 
         access = runtime_access(agent)
     except Exception:
         return None
-    return access._refused_actions.get((tid, tool))
+    with access._refused_actions_lock:
+        return access._refused_actions.get((tid, tool))
 
 
 def clear_refused_actions_for_task(agent: Any, task_id: str | None) -> None:
-    """Drop all recorded refused-action bindings for an ended or released task (C27)."""
+    """Drop all recorded refused-action bindings for an ended or released task (C27, C42)."""
 
     tid = str(task_id or "").strip()
     if not tid:
@@ -220,9 +224,10 @@ def clear_refused_actions_for_task(agent: Any, task_id: str | None) -> None:
         access = runtime_access(agent)
     except Exception:
         return
-    stale = [key for key in access._refused_actions if key[0] == tid]
-    for key in stale:
-        access._refused_actions.pop(key, None)
+    with access._refused_actions_lock:
+        stale = [key for key in list(access._refused_actions) if key[0] == tid]
+        for key in stale:
+            access._refused_actions.pop(key, None)
 
 
 @lru_cache(maxsize=8)
@@ -1958,8 +1963,15 @@ def register_task_access_cleanup(agent: Any) -> None:
     if callback is None:
 
         def callback(task_id: str, state: ProgressState, _timestamp: str) -> None:
-            clear_refused_actions_for_task(agent, task_id)
             _clean_up_ended_task(agent, task_id, state)
+            try:
+                clear_refused_actions_for_task(agent, task_id)
+            except Exception:
+                logger.exception(
+                    "Failed to clear refused-action bindings after task end. "
+                    "event=clear_refused_actions_failed task_id=%s",
+                    task_id,
+                )
 
         agent._task_access_terminal_callback = callback
     agent.task_manager.add_task_terminal_callback(callback)

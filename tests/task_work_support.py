@@ -136,14 +136,62 @@ class FakeProtocol1AccessBridge:
         return {"outcome": "ok", "state": "withdrawn"}
 
 
-def attach_fake_access_bridge(agent: Any) -> Any:
-    """Attach ``FakeProtocol1AccessBridge`` if ``agent`` has no ``_protocol1_work_bridge`` attribute."""
+_FAKE_AGENT_LOOP: Any = None
+_FAKE_AGENT_LOOP_LOCK: Any = None
 
-    if agent is not None and not hasattr(agent, "_protocol1_work_bridge"):
-        try:
-            setattr(agent, "_protocol1_work_bridge", FakeProtocol1AccessBridge(agent))
-        except (AttributeError, TypeError):
-            pass
+
+def _ensure_fake_agent_loop() -> Any:
+    """Return a shared running background event loop for sync unit tests calling ``_run_agent_coroutine`` (C36)."""
+    import asyncio
+    import threading
+
+    global _FAKE_AGENT_LOOP, _FAKE_AGENT_LOOP_LOCK
+    if _FAKE_AGENT_LOOP_LOCK is None:
+        _FAKE_AGENT_LOOP_LOCK = threading.Lock()
+    with _FAKE_AGENT_LOOP_LOCK:
+        if _FAKE_AGENT_LOOP is not None and _FAKE_AGENT_LOOP.is_running():
+            return _FAKE_AGENT_LOOP
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=_runner, name="test-fake-agent-loop", daemon=True)
+        thread.start()
+        ready.wait(timeout=5.0)
+        _FAKE_AGENT_LOOP = loop
+        return loop
+
+
+def attach_fake_access_bridge(agent: Any) -> Any:
+    """Attach ``FakeProtocol1AccessBridge`` and running loop/owned-task attrs if missing on a test agent (C36)."""
+    import threading
+
+    if agent is not None:
+        if not hasattr(agent, "_protocol1_work_bridge"):
+            try:
+                setattr(agent, "_protocol1_work_bridge", FakeProtocol1AccessBridge(agent))
+            except (AttributeError, TypeError):
+                pass
+        existing_loop = getattr(agent, "_runtime_loop", None)
+        if existing_loop is None or not existing_loop.is_running():
+            try:
+                setattr(agent, "_runtime_loop", _ensure_fake_agent_loop())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "_should_exit"):
+            try:
+                setattr(agent, "_should_exit", threading.Event())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "_owned_tasks"):
+            try:
+                setattr(agent, "_owned_tasks", set())
+            except (AttributeError, TypeError):
+                pass
     return agent
 
 

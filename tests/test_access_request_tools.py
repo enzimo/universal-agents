@@ -342,7 +342,9 @@ async def test_an_access_interrupt_waits_here_and_a_decision_resumes_the_task(st
     set_agent_ref(worker)
     context = Context()
     with pytest.raises(InterruptException) as raised:
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
+        await asyncio.to_thread(
+            tools.request_access, tool_id="fn:schedules", level="write", reason="Track", tool_context=context
+        )
     request_id = context.raised[0]["access_request_id"]
     manager = worker.task_manager
     task_id = worker.test_task_id
@@ -567,7 +569,9 @@ async def _waiting_on_request(storage, tmp_path):
     set_agent_ref(worker)
     context = Context()
     with pytest.raises(InterruptException) as raised:
-        tools.request_access(tool_id="fn:schedules", level="write", reason="Track", tool_context=context)
+        await asyncio.to_thread(
+            tools.request_access, tool_id="fn:schedules", level="write", reason="Track", tool_context=context
+        )
     task_id = worker.test_task_id
     info = worker.task_manager.get_task_info(task_id)
     bind_turn(info.task.task_id)
@@ -751,7 +755,9 @@ async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refu
     worker, granted_id, task_id = await _waiting_on_request(storage, tmp_path)
     second = Context("tooluse-2")
     with pytest.raises(InterruptException):
-        tools.request_access(tool_id="fn:publishing", level="write", reason="Post", tool_context=second)
+        await asyncio.to_thread(
+            tools.request_access, tool_id="fn:publishing", level="write", reason="Post", tool_context=second
+        )
     refused_id = second.raised[0]["access_request_id"]
     manager = worker.task_manager
     blocker = dict(get_human_interaction_blocker(manager, task_id))

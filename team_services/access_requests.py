@@ -360,10 +360,24 @@ class TeamAccessRequestService:
             }, extra_entries
 
         if stored_req.status is AccessRequestStatus.WITHDRAWN:
+            note = str(stored_req.decision_note or "").strip()
+            lower_note = note.lower()
+            decided_by = str(stored_req.decided_by or "").strip().lower()
+            # C41: Preserve whether withdrawal was initiated by the lead vs task end/custody move.
+            if (
+                decided_by == "lead"
+                or ("lead" in lower_note and "task" not in lower_note and "custody" not in lower_note)
+            ):
+                by_value = "lead"
+            else:
+                by_value = "task_ended"
+            status_obj: dict[str, Any] = {"state": "withdrawn", "by": by_value}
+            if note:
+                status_obj["note"] = note[:_NOTE_MAX_CHARS]
             return {
                 "request_id": stored_req.request_id,
                 "task_id": task_id,
-                "status": {"state": "withdrawn", "by": "task_ended"},
+                "status": status_obj,
             }, extra_entries
 
         # WAITING
@@ -568,6 +582,37 @@ class TeamAccessRequestService:
         # through _commit_and_publish (replay ledger + outbox idempotency make repeats harmless).
         existing_req = await asyncio.to_thread(requests_svc.service.store.get_request, request_id)
         if existing_req is not None:
+            # C41: Never replay another task's or agent's request_id to a different sender/task.
+            if existing_req.task_id != task_id or existing_req.requester_agent_id != sender_agent_id:
+                self._logger.warning(
+                    "Refused access.request whose request_id belongs to a different task or requester. "
+                    "event=team_access_request_id_owner_mismatch team=%s request_id=%s "
+                    "frame_task_id=%s stored_task_id=%s frame_agent=%s stored_agent=%s",
+                    self._team_id,
+                    request_id,
+                    task_id,
+                    existing_req.task_id,
+                    sender_agent_id,
+                    existing_req.requester_agent_id,
+                )
+                return await self._commit_and_publish(
+                    delivery,
+                    outbox=outbox,
+                    installation=installation,
+                    request_id=request_id,
+                    task_id=task_id,
+                    sender_agent_id=sender_agent_id,
+                    decision_body={
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "status": {
+                            "state": "refused",
+                            "code": "not_allowed",
+                            "message": "This access request id belongs to a different task or agent.",
+                        },
+                    },
+                    extra_entries=(),
+                )
             rebuilt_decision, rebuilt_extra = await asyncio.to_thread(
                 self._build_replies_from_stored_request,
                 existing_req,

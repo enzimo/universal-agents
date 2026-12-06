@@ -245,12 +245,14 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
-            _runtime_loop=None,
             _protocol1_work_bridge=SimpleNamespace(
                 _custody_coordinator=None,
                 team_custody_repo=custody_repo,
             ),
         )
+        from tests.task_work_support import attach_fake_access_bridge
+
+        attach_fake_access_bridge(agent)
 
         # 0. Pre-tool hook refuses the ungranted call and records trusted-code action_digest + safe summary (C27).
         from custom_agents.access_runtime import latest_refused_action
@@ -1180,9 +1182,11 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
-            _runtime_loop=None,
             _protocol1_work_bridge=_MockBridge(),
         )
+        from tests.task_work_support import attach_fake_access_bridge
+
+        attach_fake_access_bridge(worker_agent)
         set_agent_ref(worker_agent)
 
         class _PauseSignal(Exception):
@@ -1257,9 +1261,9 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
-            _runtime_loop=None,
             _protocol1_work_bridge=_MockBridge(),
         )
+        attach_fake_access_bridge(lead_agent)
         set_agent_ref(lead_agent)
         res_lead_w = json.loads(withdraw_access_request(request_id="ar_123", reason="Plan changed"))
         assert res_lead_w["status"] == "withdrawn"
@@ -1601,3 +1605,171 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
     f_off = json.loads(js.published[0][1].decode("utf-8"))
     assert f_off["body"]["status"]["state"] == "refused"
     assert "disabled" in f_off["body"]["status"]["message"].lower()
+
+    # C41: Replaying another task's request_id is refused with not_allowed; WITHDRAWN preserves by='lead'
+    auth_enabled[0] = True
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub-c41-other",
+            root_task_id="root-A",
+            parent_task_id="root-A",
+            request_id="req-A",
+            task_number=3,
+            origin="delegation",
+            requester_id="lead-1",
+            requester_target="agent",
+            target_kind="agent",
+            target_id="worker-1",
+            dispatch_message_id=_uuid7_like(),
+            authority_token=None,
+            person_ref="pref_alice",
+            schedule_id=None,
+            objective_id=None,
+            delivery_ref="dr_0123456789abcdef",
+            conversation_id="conv-A",
+            copy_expires_at=now + timedelta(days=7),
+            now=now,
+        )
+    )
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub-c41-other",
+        claimant_agent_id="worker-1",
+        claimant_runtime_id="rt_w1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_w1",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    js.published.clear()
+    await svc.handle_access_request(
+        _delivery_with_auth(req_id="ar_c31_crash", tid="sub-c41-other", bound_root="root-A", person_ref="pref_alice")
+    )
+    f_mismatch = json.loads(js.published[0][1].decode("utf-8"))
+    assert f_mismatch["body"]["status"]["state"] == "refused"
+    assert f_mismatch["body"]["status"]["code"] == "not_allowed"
+
+    # Withdraw ar_c31_crash by lead -> rebuild reports by='lead' (not 'task_ended')!
+    requests_svc.withdraw("ar_c31_crash", why="Withdrawn by team lead.")
+    rebuilt_w, _ = svc._build_replies_from_stored_request(
+        repo.get_request("ar_c31_crash"),  # type: ignore[arg-type]
+        outbox=outbox,
+        installation="install_example",
+        task_id="sub-c30",
+        sender_agent_id="worker-1",
+        custody_row=custody_repo.get(TEAM, "sub-c30"),
+        root_row=None,
+        requests_svc=requests_svc,
+        now=now,
+    )
+    assert rebuilt_w["status"]["state"] == "withdrawn"
+    assert rebuilt_w["status"]["by"] == "lead"
+
+
+def test_c36_cross_thread_handed_down_wakes_idle_agent_loop_immediately(tmp_path: Path) -> None:
+    """C36: handle_control_delivery on host-loop thread wakes send_access_request on agent-loop thread well under 5s."""
+    import asyncio
+    import threading
+    import time
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c36.db")}})
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, sessions={"worker-1": "sess_w1"})
+    js = _StubJetStream()
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope="agent:worker-1",
+        identity_provider=lambda: worker_id,
+        clock=lambda: now,
+    )
+    replay = Protocol1ReplayLedger(storage, receiver_scope="agent:worker-1")
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker-1",
+        outbox=outbox,
+        replay_ledger=replay,
+        identity_provider=lambda: worker_id,
+        on_task_request=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        clock=lambda: now,
+    )
+
+    agent_loop = asyncio.new_event_loop()
+    host_loop = asyncio.new_event_loop()
+    agent_ready = threading.Event()
+    host_ready = threading.Event()
+
+    def _run_loop(loop: asyncio.AbstractEventLoop, ready: threading.Event) -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+
+    t_agent = threading.Thread(target=_run_loop, args=(agent_loop, agent_ready), daemon=True)
+    t_host = threading.Thread(target=_run_loop, args=(host_loop, host_ready), daemon=True)
+    t_agent.start()
+    t_host.start()
+    agent_ready.wait(timeout=5.0)
+    host_ready.wait(timeout=5.0)
+
+    try:
+        started = time.monotonic()
+        wait_fut = asyncio.run_coroutine_threadsafe(
+            bridge.send_access_request(
+                request_id="ar_c36_xthread",
+                task_id="sub-c36",
+                target_kind="tool",
+                target_id="fn:hosted_pages",
+                level="write",
+                lifetime="task",
+                reason="Cross-thread hand-down test",
+                wait_timeout_seconds=5.0,
+            ),
+            agent_loop,
+        )
+        # Wait until send_access_request registers its waiter on agent_loop (idle selector!)
+        for _ in range(100):
+            if "ar_c36_xthread" in bridge._pending_access_request_events:
+                break
+            time.sleep(0.01)
+        assert "ar_c36_xthread" in bridge._pending_access_request_events
+
+        # Deliver handed_down on host_loop (a DIFFERENT OS thread + event loop!)
+        delivery = _fake_delivery(
+            kind="access.decision",
+            body={
+                "request_id": "ar_c36_xthread",
+                "task_id": "sub-c36",
+                "status": {"state": "handed_down", "level": "write", "lifetime": "task"},
+            },
+            cert_roles=("team_services",),
+            issuer_runtime="rt_ts",
+            issuer_agent=None,
+            agent_role=None,
+            audience_target="agent",
+            audience_id="worker-1",
+            receiver_scope="agent:worker-1",
+        )
+        deliver_fut = asyncio.run_coroutine_threadsafe(bridge.handle_control_delivery(delivery), host_loop)
+        assert deliver_fut.result(timeout=2.0) is ReplayStatus.NEW
+
+        status = wait_fut.result(timeout=2.0)
+        elapsed = time.monotonic() - started
+        assert status == {"state": "handed_down", "level": "write", "lifetime": "task"}
+        assert elapsed < 1.5, f"Cross-thread wakeup took {elapsed:.2f}s (expected < 1.5s)"
+    finally:
+        agent_loop.call_soon_threadsafe(agent_loop.stop)
+        host_loop.call_soon_threadsafe(host_loop.stop)
+        t_agent.join(timeout=2.0)
+        t_host.join(timeout=2.0)
+        agent_loop.close()
+        host_loop.close()

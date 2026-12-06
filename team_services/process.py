@@ -598,6 +598,7 @@ def team_operations(
             people=people,
             stream_withdrawal=stream_withdrawal,
             schedule_store=schedule_store,
+            edges_fn=_gateway_edges,
             clock=clock,
             logger=_LOGGER,
         )

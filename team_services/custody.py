@@ -588,6 +588,7 @@ class TeamCustodyService:
         people: Optional[PeopleDirectory] = None,
         stream_withdrawal: Optional[StreamWithdrawalService] = None,
         schedule_store: Any = None,
+        edges_fn: Callable[[], tuple[str, ...]] = lambda: (),
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -600,6 +601,7 @@ class TeamCustodyService:
         self._people = people
         self._stream_withdrawal = stream_withdrawal
         self._schedule_store = schedule_store
+        self._edges_fn = edges_fn
         self._clock = clock
         self._logger = logger
         self._holder_window_checker: Optional[
@@ -1160,6 +1162,32 @@ class TeamCustodyService:
             await self._publish_entry_best_effort(outcome.outbox_entry)
         return outcome.replay_status
 
+    def _resolve_forward_edge_and_lead(
+        self,
+        subtask_rec: TeamTaskCustodyRecord,
+        root_rec: TeamTaskCustodyRecord,
+    ) -> tuple[Optional[str], Optional[str]]:
+        """Return ``(edge_id, lead_agent_id)`` for a ``decisions_ahead`` forward (C35).
+
+        For a delegated subtask under an edge-requested root, the target edge is
+        ``root_rec.requester_id`` and the lead is ``root_rec.holder_agent_id``.
+        For a lead-reporting ``schedule_run`` root (``requester_target == 'agent'``),
+        the target edge comes from configured gateway edges and the lead is
+        ``root_rec.requester_id`` (never ``holder_agent_id``, which is the run's worker).
+        """
+
+        if root_rec.requester_target == "edge" and root_rec.requester_id:
+            lead_agent_id = root_rec.holder_agent_id or (
+                subtask_rec.requester_id if subtask_rec.requester_target == "agent" else None
+            )
+            return root_rec.requester_id, lead_agent_id
+        if root_rec.origin == "schedule_run" and root_rec.requester_target == "agent" and root_rec.requester_id:
+            edges = tuple(dict.fromkeys(str(e).strip() for e in self._edges_fn() if str(e).strip()))
+            if not edges:
+                return None, None
+            return edges[0], root_rec.requester_id
+        return None, None
+
     async def handle_task_result_copy(self, delivery: DurableDelivery) -> ReplayStatus:
         """Enforce holder + custody_token, scrub stored authority token, update team view, and end blobs."""
 
@@ -1185,6 +1213,9 @@ class TeamCustodyService:
                 DECISION_FORWARD_RESULT,
             )
             if decision is None or not isinstance(outcome, Mapping):
+                return ()
+            edge_id, lead_agent_id = self._resolve_forward_edge_and_lead(subtask_rec, root_rec)
+            if not edge_id:
                 return ()
             outbox, installation = self._require_outbox_and_installation()
             try:
@@ -1216,7 +1247,7 @@ class TeamCustodyService:
                     "installation": installation,
                     "team": self._team_id,
                     "target": "edge",
-                    "id": root_rec.requester_id,
+                    "id": edge_id,
                 },
                 correlation={
                     "task_id": root_rec.task_id,
@@ -1225,9 +1256,6 @@ class TeamCustodyService:
                 },
             )
             entries: list[NewDurableOutboxEntry] = [result_entry]
-            lead_agent_id = root_rec.holder_agent_id or (
-                subtask_rec.requester_id if subtask_rec.requester_target == "agent" else None
-            )
             if lead_agent_id:
                 ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
                 fact_entry = ledger_fact_pub.prepare_entry(
@@ -1740,6 +1768,9 @@ class TeamCustodyService:
             )
             if decision is None:
                 return ()
+            edge_id, lead_agent_id = self._resolve_forward_edge_and_lead(subtask_rec, root_rec)
+            if not edge_id:
+                return ()
             outbox, installation = self._require_outbox_and_installation()
             notice_id = normalize_fact_id("progress_notify", subtask_rec.task_id, str(progress_seq))
             notify_body = build_forwarded_progress_notify_body(
@@ -1757,7 +1788,7 @@ class TeamCustodyService:
                     "installation": installation,
                     "team": self._team_id,
                     "target": "edge",
-                    "id": root_rec.requester_id,
+                    "id": edge_id,
                 },
                 correlation={
                     "task_id": root_rec.task_id,
@@ -1766,9 +1797,6 @@ class TeamCustodyService:
                 },
             )
             entries: list[NewDurableOutboxEntry] = [notify_entry]
-            lead_agent_id = root_rec.holder_agent_id or (
-                subtask_rec.requester_id if subtask_rec.requester_target == "agent" else None
-            )
             if lead_agent_id:
                 ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
                 fact_entry = ledger_fact_pub.prepare_entry(

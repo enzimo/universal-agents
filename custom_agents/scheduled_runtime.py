@@ -603,6 +603,9 @@ def _heartbeat_item_meta(agent: Any, scheduled_message: ScheduledMessage, item: 
             is_response_requested=False,
         )
     )
+    # C35: Strip schedule-level decisions_ahead from the fired run's in-turn metadata so
+    # workers executing a scheduled job never inherit lead-only decisions_ahead onto delegations.
+    internal_meta.decisions_ahead = None
     internal_meta.requester_type = RequesterType.TIMER_REQUESTER
     internal_meta.conversation_id = item.conversation_id
     internal_meta.followup_to_task_id = None
@@ -1332,6 +1335,9 @@ def _fired_header_and_meta(
             is_response_requested=False,
         )
     )
+    # C35: Strip schedule-level decisions_ahead from the fired run's in-turn metadata so
+    # workers executing a scheduled job never inherit lead-only decisions_ahead onto delegations.
+    internal_meta.decisions_ahead = None
     internal_meta.requester_type = RequesterType.TIMER_REQUESTER
     internal_meta.objective_id = scheduled_message.objective_id or getattr(
         internal_meta, "objective_id", None

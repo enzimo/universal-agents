@@ -1540,7 +1540,9 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
     assert "decisions_ahead" not in non_lead_body
     body_model("schedules.install")[0].validate_python(non_lead_body)
 
-    # 3. End-to-end scheduled run with origin='schedule_run' + decisions_ahead -> forwards progress & result to edge!
+    # 3. C35: Edge-replying schedule_run (requester_target='edge') already replies straight to the gateway,
+    # so team_services MUST NOT emit a duplicate forward; lead-replying schedule_run (requester_target='agent')
+    # forwards ONCE to the configured gateway edge and emits ledger.fact(decision_ahead_used) to the team lead!
     storage = _sqlite_settings(tmp_path, "c32_run.db")
     repo = TeamCustodyRepository(storage)
     outbox_repo = Protocol1DurableOutboxRepository(storage)
@@ -1566,39 +1568,114 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
         team_view=None,
         outbox_fn=lambda: outbox,
         installation_fn=lambda: INSTALL_EX,
+        edges_fn=lambda: ("edge_main",),
         clock=lambda: now,
     )
 
-    run_task_id = "sched_run_c32_1"
-    run_req = NewTaskCustodyRequest(
-        team_id=TEAM_EX,
-        task_id=run_task_id,
-        root_task_id=run_task_id,
-        parent_task_id=None,
-        request_id="req_sched_c32",
-        task_number=1,
-        origin="schedule_run",
-        requester_id="edge_main",
-        requester_target="edge",
-        target_kind="pool",
-        target_id="Researcher",
-        dispatch_message_id=_uuid7_like(),
-        authority_token=None,
-        person_ref="pref_alice",
-        schedule_id=sched.schedule_id,
-        objective_id=None,
-        delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
-        conversation_id="conv_sched_1",
-        copy_expires_at=now + timedelta(days=7),
-        now=now,
-        decisions_ahead_json=serialize_decisions_ahead(
-            validate_decisions_ahead(sched.payload_meta.decisions_ahead)
-        ),
+    decisions_json = serialize_decisions_ahead(validate_decisions_ahead(sched.payload_meta.decisions_ahead))
+
+    # Case A: Edge-replying schedule_run -> ZERO duplicate forwards from team_services!
+    edge_run_id = "sched_run_edge_1"
+    repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM_EX,
+            task_id=edge_run_id,
+            root_task_id=edge_run_id,
+            parent_task_id=None,
+            request_id="req_sched_edge",
+            task_number=1,
+            origin="schedule_run",
+            requester_id="edge_main",
+            requester_target="edge",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id=_uuid7_like(),
+            authority_token=None,
+            person_ref="pref_alice",
+            schedule_id=sched.schedule_id,
+            objective_id=None,
+            delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
+            conversation_id="conv_sched_edge",
+            copy_expires_at=now + timedelta(days=7),
+            now=now,
+            decisions_ahead_json=decisions_json,
+        )
     )
-    repo.record_task_request_copy(run_req)
+    repo.process_claim(
+        team_id=TEAM_EX,
+        task_id=edge_run_id,
+        claimant_agent_id="worker_sched_edge",
+        claimant_runtime_id="rt_worker",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_we",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    await custody_svc.handle_task_progress_copy(
+        _fake_delivery(
+            kind="task.progress",
+            body={"task_id": edge_run_id, "custody_token": 1, "state": "working", "status": "Working", "sequence": 1},
+            cert_roles=("worker_host",),
+            issuer_runtime="rt_worker",
+            issuer_agent="worker_sched_edge",
+            agent_role="worker",
+        )
+    )
+    await custody_svc.handle_task_result_copy(
+        _fake_delivery(
+            kind="task.result",
+            body={
+                "task_id": edge_run_id,
+                "outcome": {
+                    "state": "completed",
+                    "summary": "Direct edge result",
+                    "answer": {"form": "text", "text": "Direct edge result"},
+                    "custody_token": 1,
+                    "sequence": 2,
+                },
+            },
+            cert_roles=("worker_host",),
+            issuer_runtime="rt_worker",
+            issuer_agent="worker_sched_edge",
+            agent_role="worker",
+        )
+    )
+    assert published == [], "C35: edge-replying schedule_run must not emit duplicate forwards"
+
+    # Case B: Lead-replying schedule_run (requester_target='agent', requester_id='lead_1') ->
+    # forwards progress + result ONCE to edge_main and sends ledger.fact(decision_ahead_used) to lead_1 (NOT worker)!
+    lead_run_id = "sched_run_lead_1"
+    repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM_EX,
+            task_id=lead_run_id,
+            root_task_id=lead_run_id,
+            parent_task_id=None,
+            request_id="req_sched_lead",
+            task_number=1,
+            origin="schedule_run",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id=_uuid7_like(),
+            authority_token=None,
+            person_ref="pref_alice",
+            schedule_id=sched.schedule_id,
+            objective_id=None,
+            delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
+            conversation_id="conv_sched_lead",
+            copy_expires_at=now + timedelta(days=7),
+            now=now,
+            decisions_ahead_json=decisions_json,
+        )
+    )
     claim = repo.process_claim(
         team_id=TEAM_EX,
-        task_id=run_task_id,
+        task_id=lead_run_id,
         claimant_agent_id="worker_sched_1",
         claimant_runtime_id="rt_worker",
         claimant_agent_type="Researcher",
@@ -1611,22 +1688,23 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
     )
     assert claim.record is not None and claim.record.custody_token == 1
 
-    # Progress update on schedule_run -> forwards person.notify directly to edge!
-    prog_delivery = _fake_delivery(
-        kind="task.progress",
-        body={
-            "task_id": run_task_id,
-            "custody_token": 1,
-            "state": "working",
-            "status": "Collecting nightly metrics",
-            "sequence": 1,
-        },
-        cert_roles=("worker_host",),
-        issuer_runtime="rt_worker",
-        issuer_agent="worker_sched_1",
-        agent_role="worker",
+    # Progress update -> forwards person.notify to edge_main and ledger.fact to lead_1!
+    await custody_svc.handle_task_progress_copy(
+        _fake_delivery(
+            kind="task.progress",
+            body={
+                "task_id": lead_run_id,
+                "custody_token": 1,
+                "state": "working",
+                "status": "Collecting nightly metrics",
+                "sequence": 1,
+            },
+            cert_roles=("worker_host",),
+            issuer_runtime="rt_worker",
+            issuer_agent="worker_sched_1",
+            agent_role="worker",
+        )
     )
-    await custody_svc.handle_task_progress_copy(prog_delivery)
     prog_frames = [json.loads(p.decode("utf-8")) for _s, p in published]
     assert any(
         f["kind"] == "person.notify"
@@ -1635,33 +1713,58 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
         and f["body"]["reason"]["code"] == "delegated_work_progress"
         for f in prog_frames
     )
-
-    # Result on schedule_run -> forwards task.result directly to edge!
-    published.clear()
-    res_delivery = _fake_delivery(
-        kind="task.result",
-        body={
-            "task_id": run_task_id,
-            "outcome": {
-                "state": "completed",
-                "summary": "Nightly metrics ready: 99.98% uptime.",
-                "answer": {"form": "text", "text": "Nightly metrics ready: 99.98% uptime."},
-                "custody_token": 1,
-                "sequence": 2,
-            },
-        },
-        cert_roles=("worker_host",),
-        issuer_runtime="rt_worker",
-        issuer_agent="worker_sched_1",
-        agent_role="worker",
-    )
-    await custody_svc.handle_task_result_copy(res_delivery)
-    res_frames = [json.loads(p.decode("utf-8")) for _s, p in published]
     assert any(
-        f["kind"] == "task.result"
+        f["kind"] == "ledger.fact"
+        and f["audience"]["target"] == "agent"
+        and f["audience"]["id"] == "lead_1"
+        and f["body"]["fact"]["type"] == "decision_ahead_used"
+        for f in prog_frames
+    )
+    assert not any(
+        f["kind"] == "ledger.fact" and f["audience"]["id"] == "worker_sched_1"
+        for f in prog_frames
+    )
+
+    # Result -> forwards task.result to edge_main and ledger.fact(decision_ahead_used) to lead_1 (NOT worker)!
+    published.clear()
+    await custody_svc.handle_task_result_copy(
+        _fake_delivery(
+            kind="task.result",
+            body={
+                "task_id": lead_run_id,
+                "outcome": {
+                    "state": "completed",
+                    "summary": "Nightly metrics ready: 99.98% uptime.",
+                    "answer": {"form": "text", "text": "Nightly metrics ready: 99.98% uptime."},
+                    "custody_token": 1,
+                    "sequence": 2,
+                },
+            },
+            cert_roles=("worker_host",),
+            issuer_runtime="rt_worker",
+            issuer_agent="worker_sched_1",
+            agent_role="worker",
+        )
+    )
+    res_frames = [json.loads(p.decode("utf-8")) for _s, p in published]
+    forwarded_results = [
+        f for f in res_frames
+        if f["kind"] == "task.result"
         and f["audience"]["target"] == "edge"
         and f["audience"]["id"] == "edge_main"
-        and f["body"]["task_id"] == run_task_id
+        and f["body"]["task_id"] == lead_run_id
+    ]
+    assert len(forwarded_results) == 1
+    lead_facts = [
+        f for f in res_frames
+        if f["kind"] == "ledger.fact"
+        and f["audience"]["target"] == "agent"
+        and f["audience"]["id"] == "lead_1"
+        and f["body"]["fact"]["type"] == "decision_ahead_used"
+    ]
+    assert len(lead_facts) == 1
+    assert not any(
+        f["kind"] == "ledger.fact" and f["audience"]["id"] == "worker_sched_1"
         for f in res_frames
     )
 

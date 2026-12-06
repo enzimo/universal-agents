@@ -1859,7 +1859,10 @@ class AgentProtocol1WorkBridge:
         self._on_terminal_result_task_closed = on_terminal_result_task_closed
         self._custody_decide_sender = custody_decide_sender
         self._access_withdraw_sender = access_withdraw_sender
-        self._pending_access_request_events: dict[str, tuple[asyncio.Event, list[dict[str, Any]]]] = {}
+        self._pending_access_request_events: dict[
+            str,
+            tuple[asyncio.AbstractEventLoop, asyncio.Event, list[dict[str, Any]]],
+        ] = {}
         self._custody_row_lookup = custody_row_lookup
         self._adopt_approved_takeover = adopt_approved_takeover
         self._inbox_ready = inbox_ready
@@ -5020,10 +5023,18 @@ class AgentProtocol1WorkBridge:
         waiter = self._pending_access_request_events.get(request_id)
         if waiter is None:
             return
-        event, result_box = waiter
+        loop, event, result_box = waiter
         if not result_box:
             result_box.append(dict(status_payload))
-        event.set()
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            event.set()
+        elif not loop.is_closed():
+            # C36: Wake the agent loop's selector from the host loop thread immediately.
+            loop.call_soon_threadsafe(event.set)
 
     async def send_access_request(
         self,
@@ -5064,9 +5075,10 @@ class AgentProtocol1WorkBridge:
         adapter, _ = body_model("access.request")
         validated = cast(dict[str, Any], adapter.validate_python(body).model_dump(mode="json", exclude_none=True))
 
+        loop = asyncio.get_running_loop()
         event = asyncio.Event()
         result_box: list[dict[str, Any]] = []
-        self._pending_access_request_events[validated["request_id"]] = (event, result_box)
+        self._pending_access_request_events[validated["request_id"]] = (loop, event, result_box)
         try:
             await self._outbox.enqueue_and_publish(
                 kind="access.request",

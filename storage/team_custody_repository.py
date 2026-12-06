@@ -2602,10 +2602,12 @@ class TeamCustodyRepository:
                     is_scheduled_run_root
                     and updated.stop_requested_at is None
                     and not updated.request_paused
-                    and updated.requester_target == "edge"
+                    and updated.requester_target == "agent"
                     and bool(updated.requester_id)
                     and bool(updated.delivery_ref)
                 ):
+                    # C35: Only forward lead-reporting schedule runs (requester_target == 'agent');
+                    # edge-replying schedule runs already send task.result straight to the gateway.
                     other_open_row = conn.execute(
                         f"""SELECT COUNT(*) FROM {TEAM_CUSTODY_TABLE}
                             WHERE team_id = {p}
@@ -3334,20 +3336,33 @@ class TeamCustodyRepository:
                 is_scheduled_run_root = (
                     updated.origin == "schedule_run" and updated.root_task_id == updated.task_id
                 )
-                target_root = (
-                    self._select_one(conn, team_id, updated.root_task_id)
-                    if is_delegated_subtask
-                    else (updated if is_scheduled_run_root else None)
-                )
-                if (
-                    target_root is not None
-                    and target_root.is_open
-                    and target_root.stop_requested_at is None
-                    and not target_root.request_paused
-                    and target_root.requester_target == "edge"
-                    and bool(target_root.requester_id)
-                    and bool(target_root.delivery_ref)
-                ):
+                if is_delegated_subtask:
+                    target_root = self._select_one(conn, team_id, updated.root_task_id)
+                    can_forward_progress = (
+                        target_root is not None
+                        and target_root.is_open
+                        and target_root.stop_requested_at is None
+                        and not target_root.request_paused
+                        and target_root.requester_target == "edge"
+                        and bool(target_root.requester_id)
+                        and bool(target_root.delivery_ref)
+                    )
+                elif is_scheduled_run_root:
+                    # C35: Never duplicate progress for edge-replying schedule runs; forward only
+                    # lead-reporting schedule runs (requester_target == 'agent').
+                    target_root = updated
+                    can_forward_progress = (
+                        target_root.is_open
+                        and target_root.stop_requested_at is None
+                        and not target_root.request_paused
+                        and target_root.requester_target == "agent"
+                        and bool(target_root.requester_id)
+                        and bool(target_root.delivery_ref)
+                    )
+                else:
+                    target_root = None
+                    can_forward_progress = False
+                if can_forward_progress and target_root is not None:
                     progress_specs = tuple(build_decision_ahead_progress_outbox(updated, target_root))
                     for spec in progress_specs:
                         extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
