@@ -204,3 +204,224 @@ async def test_build_outgoing_meta_propagates_root_request_blob_ref_for_nested_d
     )
     assert out_meta.root_request_blob_ref == root_blob
     assert datetime.now(timezone.utc) is not None
+
+
+# ---------------------------------------------------------------------------
+# Sub-unit A2.2: Selective A<n> attachment labels & blob_ref delegation
+# ---------------------------------------------------------------------------
+
+
+def test_selective_attachment_labels_allocate_on_answer_and_result_and_filter_delegation(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A2.2: A<n> labels allocate for request/answer/subtask artifacts; selective delegation passes only chosen refs."""
+
+    from custom_agents.delegation_runtime import _named_files
+    from custom_agents.label_intent import LabelIntentError, resolve_target_reference
+    from custom_agents.work_ledger import (
+        LABEL_KIND_ATTACHMENT,
+        LABEL_KIND_SUBTASK,
+        WorkLedger,
+        WorkLedgerChanges,
+        WorkLedgerLabelAllocation,
+        WorkLedgerTaskUpsert,
+    )
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+    from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    import base64
+    import hashlib
+
+    def _b64sha(data: bytes) -> str:
+        return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+
+    repo = create_runtime_state_repository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "att_labels.db")))
+    )
+    ledger = WorkLedger(repository=repo, team_id="team-1", owner_agent_id="lead-1")
+    now = datetime.now(timezone.utc).isoformat()
+    att1_wire = {
+        "attachment_id": "att_req_1",
+        "kind": "document",
+        "blob": {
+            "sha256": _b64sha(b"brief"),
+            "size": 100,
+            "media_type": "application/pdf",
+            "name": "brief.pdf",
+        },
+    }
+    att2_wire = {
+        "attachment_id": "att_ans_2",
+        "kind": "document",
+        "blob": {
+            "sha256": _b64sha(b"unused"),
+            "size": 200,
+            "media_type": "text/csv",
+            "name": "unused.csv",
+        },
+    }
+    att3_wire = {
+        "attachment_id": "att_sub_3",
+        "kind": "document",
+        "blob": {
+            "sha256": _b64sha(b"subtask_output"),
+            "size": 300,
+            "media_type": "text/csv",
+            "name": "subtask_output.csv",
+        },
+    }
+
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="root-1",
+                    root_task_id="root-1",
+                    person_ref="person:alice",
+                    state="open",
+                    now=now,
+                ),
+                WorkLedgerTaskUpsert(
+                    task_id="root-other",
+                    root_task_id="root-other",
+                    person_ref="person:alice",
+                    state="open",
+                    now=now,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root-1",
+                    label_kind=LABEL_KIND_ATTACHMENT,
+                    record_id="att_req_1",
+                    idempotency_key="attach:att_req_1",
+                    summary="brief.pdf",
+                    metadata={"wire_attachment": att1_wire},
+                    now=now,
+                ),
+                WorkLedgerLabelAllocation(
+                    task_id="root-1",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-1",
+                    summary="Extract metrics",
+                    now=now,
+                ),
+                WorkLedgerLabelAllocation(
+                    task_id="root-other",
+                    label_kind=LABEL_KIND_ATTACHMENT,
+                    record_id="att_other_req",
+                    idempotency_key="attach:att_other_req",
+                    summary="secret.pdf",
+                    now=now,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+
+    # Inbound task.answer allocates A2; inbound subtask task.result artifact allocates A3.
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.answer",
+            {"question_id": "q-1", "task_id": "root-1", "text": "Here", "attachments": [att2_wire]},
+            event_id="task.answer:q-1",
+            task_id="root-1",
+            root_task_id="root-1",
+            person_ref="person:alice",
+            now=now,
+        ),
+        durable=True,
+    )
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.result",
+            {
+                "task_id": "sub-1",
+                "sequence": 1,
+                "intent_version": 1,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": 1,
+                    "answer": {"form": "text", "text": "Done"},
+                    "artifacts": [att3_wire],
+                },
+            },
+            event_id="task.result:sub-1:m1",
+            task_id="root-1",
+            root_task_id="root-1",
+            person_ref="person:alice",
+            now=now,
+        ),
+        durable=True,
+    )
+
+    labels = {
+        row.label: row.record_id
+        for row in ledger.list_labels(task_id="root-1", label_kind=LABEL_KIND_ATTACHMENT, open_only=False)
+    }
+    assert labels == {"A1": "att_req_1", "A2": "att_ans_2", "A3": "att_sub_3"}
+
+    fake_lead = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=repo),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+
+    resolved_ids = [
+        resolve_target_reference(
+            fake_lead,
+            ref,
+            expected_kind=LABEL_KIND_ATTACHMENT,
+            current_task_id="root-1",
+            require_open=False,
+            require_own_request=True,
+        )
+        for ref in ("A1", "A3")
+    ]
+    assert resolved_ids == ["att_req_1", "att_sub_3"]
+
+    # Cross-request T2.A1 is refused by require_own_request=True.
+    with pytest.raises(LabelIntentError):
+        resolve_target_reference(
+            fake_lead,
+            "T2.A1",
+            expected_kind=LABEL_KIND_ATTACHMENT,
+            current_task_id="root-1",
+            require_open=False,
+            require_own_request=True,
+        )
+
+    # Cross-person Bob cannot resolve Alice's A1.
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:bob")
+    with pytest.raises(LabelIntentError):
+        resolve_target_reference(
+            fake_lead,
+            "A1",
+            expected_kind=LABEL_KIND_ATTACHMENT,
+            current_task_id="root-1",
+            require_open=False,
+            require_own_request=True,
+        )
+
+    # Selective delegation via _named_files passes ONLY A1 and A3 (omitting A2) with protocol1 blob_ref intact!
+    parent_atts: list[UserTaskAttachment] = decode_protocol1_attachments([att1_wire, att2_wire])
+    parent_info = SimpleNamespace(
+        task=Task(
+            task_id="root-1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Analyze brief and subtask output",
+            attachments=parent_atts,
+        ),
+        meta=MessageMeta(),
+        queries=[],
+    )
+    selected = _named_files(parent_info, None, None, resolved_ids, agent=fake_lead)
+    assert [a.attachment_id for a in selected] == ["att_req_1", "att_sub_3"]
+    assert all(any(r.storage_type == "blob" for r in a.storage_refs) for a in selected)
+

@@ -25,6 +25,7 @@ from typing import Any, Callable, Mapping, Optional
 
 from custom_messages.wire.kinds import KINDS
 from storage.work_ledger_sql import (
+    LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
@@ -510,6 +511,48 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     )
 
 
+def _attachment_label_allocations(
+    *,
+    task_id: Optional[str],
+    raw_items: Any,
+    now: Optional[str],
+    source: str,
+) -> tuple[WorkLedgerLabelAllocation, ...]:
+    """Allocate idempotent ``A<n>`` labels for inbound wire attachments/artifacts (A2)."""
+
+    if not task_id or not isinstance(raw_items, list):
+        return ()
+    allocs: list[WorkLedgerLabelAllocation] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        aid = _str_opt(item.get("attachment_id"))
+        if not aid:
+            continue
+        blob = item.get("blob") if isinstance(item.get("blob"), Mapping) else {}
+        name = _str_opt(blob.get("name")) or aid
+        allocs.append(
+            WorkLedgerLabelAllocation(
+                task_id=task_id,
+                label_kind=LABEL_KIND_ATTACHMENT,
+                record_id=aid,
+                idempotency_key=f"attach:{aid}",
+                state="open",
+                summary=name[:200],
+                metadata={
+                    "filename": name,
+                    "kind": _str_opt(item.get("kind")) or "other",
+                    "content_type": _str_opt(blob.get("media_type")) or "",
+                    "source": source,
+                    "wire_attachment": dict(item),
+                },
+                reopen_if_closed=True,
+                now=now,
+            )
+        )
+    return tuple(allocs)
+
+
 def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     question_id = _str_opt(ctx.body.get("question_id")) or ""
     task_id = _resolve_task_id(ctx)
@@ -565,7 +608,14 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 now=ctx.now,
             ),
         )
+    attachment_allocs = _attachment_label_allocations(
+        task_id=task_id,
+        raw_items=ctx.body.get("attachments"),
+        now=ctx.now,
+        source="task_answer",
+    )
     return WorkLedgerChanges(
+        label_allocations=attachment_allocs,
         label_updates=label_updates,
         wait_closes=wait_closes,
         events=(
@@ -626,7 +676,14 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 now=ctx.now,
             ),
         )
+    artifact_allocs = _attachment_label_allocations(
+        task_id=parent_task_id,
+        raw_items=outcome.get("artifacts"),
+        now=ctx.now,
+        source=f"subtask:{child_task_id}" if child_task_id else "subtask",
+    )
     return WorkLedgerChanges(
+        label_allocations=artifact_allocs,
         label_updates=label_updates,
         wait_closes=wait_closes,
         events=(

@@ -1574,6 +1574,7 @@ async def _execute_turn_action_record(
                             expected_kind=LABEL_KIND_ATTACHMENT,
                             current_task_id=current_tid,
                             require_open=False,
+                            require_own_request=True,
                         )
                         for att_ref in action.attachment_ids
                     ]
