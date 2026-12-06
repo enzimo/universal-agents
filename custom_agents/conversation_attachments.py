@@ -3,8 +3,9 @@
 A person's files reach the team through the gateway, which stores the bytes
 in this host's upload folder (``state/uploads``) and puts a ``UserTaskAttachment`` record on the
 task's messages: the request's own files on ``Task.attachments``, files sent
-while it runs on its guidance and interrupt answers (``TaskSteering``), and
-files sent with an answer to one of its questions (``TaskQuery``). Trusted
+while it runs on its guidance and interrupt answers (protocol 1 ``tasks.steer`` /
+``task.steer``), and files sent with an answer to one of its questions
+(``TaskQuery``). Trusted
 runtime code keeps those records in two places: the task's own history (one
 ``TASK_FILES_EVENT`` entry per accepted guidance or answer with files, written
 by ``custom_agents.sent_files_runtime``) and the conversation turn the task
@@ -15,18 +16,20 @@ prompt's file list and delegation all ask it.
 
 Which files are kept at all, before anything is saved:
 
-- A top-level task keeps the files on its request, guidance and answers only
+- A top-level task keeps the files on its request and question answers only
   when the gateway vouches that it sent exactly those files with that
   message for this task, in this conversation, for this person: the
   message's own signed context names all three and has the id derived from
   the message's key and its file records
   (``access_control.ownership.sent_files_access``, checked by
-  ``admit_request_files`` at admission, ``steering_files_check`` for guidance
-  and interrupt answers and ``answer_files_check`` for answers to
-  questions). Other agent processes also send tasks and steering
-  messages, every worker of a request holds a copy of its signed context,
-  and every agent process receives each guidance's context; the rule's
-  docstring explains why none of them can vouch for other files.
+  ``admit_request_files`` at admission and ``answer_files_check`` for answers
+  to questions). Guidance and interrupt-answer files arrive only through
+  signed protocol 1 ``task.steer``, where
+  ``custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments``
+  verifies their ``UA1_BLOBS`` digest and byte size directly against
+  ``BlobStore``. Other agent processes also send tasks and steering
+  messages, and every worker of a request holds a copy of its signed context;
+  the rule's docstring explains why none of them can vouch for other files.
   Refused files are dropped from the message itself and logged one by one.
 - A delegated task keeps no files from guidance, and questions an agent
   asks bring none; a delegated task's files are the ones its delegation
@@ -152,12 +155,11 @@ from access_control.ownership import (
     request_context_id,
     request_files_access,
     sent_files_access,
-    steering_context_id,
 )
 from custom_agents.task_context_runtime import context_verifier
 from custom_messages.contracts.access_v2 import TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
 from custom_transport.protocol1.blob_errors import (
     MAX_TASK_ATTACHMENT_BYTES,
@@ -1221,36 +1223,6 @@ def _vouched_request_files(
     return []
 
 
-def steering_files_check(
-    task_info: Any,
-    steering: TaskSteering,
-    meta: Any,
-    *,
-    team_id: str,
-    agent: Any = None,
-    valid_at: Optional[datetime] = None,
-    reached_at: Optional[datetime] = None,
-) -> OwnershipDecision:
-    """Whether the files on ``steering`` (a guidance or an answer, with message meta ``meta``) may become the task's.
-
-    A delegated task keeps none (module docstring). For a top-level task the
-    message must carry a gateway-signed authority token bound to this message
-    and these files; ``steering`` is the message as it arrived.
-    """
-
-    if task_info.task.parent_task_id is not None:
-        return OwnershipDecision(False, DELEGATED_TASK_REASON)
-    return _sent_to_task_check(
-        task_info,
-        meta,
-        team_id,
-        steering_context_id(steering),
-        agent=agent,
-        valid_at=valid_at,
-        reached_at=reached_at,
-    )
-
-
 def answer_files_check(
     task_info: Any,
     answer: TaskQuery,
@@ -1474,7 +1446,6 @@ __all__ = [
     "points_into_upload_folder",
     "resolve_agent_blob_store",
     "sent_file_lines",
-    "steering_files_check",
     "step_request",
     "task_files_details",
     "team_lead_escalation",

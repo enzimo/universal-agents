@@ -54,9 +54,8 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, get_args
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -92,8 +91,9 @@ from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.replied_message_v1 import (
     REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS,
     REPLIED_MESSAGE_MAX_CHARS,
+    VALID_REPLIED_MESSAGE_AUTHORS,
     RepliedMessage,
-    RepliedMessageAuthor,
+    encode_replied_message,
 )
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import (
@@ -178,31 +178,6 @@ def _tasks_steer_limits() -> tuple[int, int]:
     return int(properties["text"]["maxLength"]), int(properties["attachments"]["maxItems"])
 
 
-_REPLIED_AUTHORS = frozenset(get_args(RepliedMessageAuthor))
-
-
-def _encode_wire_replied_message(replied: RepliedMessage) -> dict[str, Any]:
-    encoded: dict[str, Any] = {
-        "author": replied.author,
-        "text": replied.text,
-        "shortened": bool(replied.shortened),
-    }
-    if replied.author_name:
-        encoded["author_name"] = replied.author_name
-    if replied.quoted_text:
-        encoded["quoted_text"] = replied.quoted_text
-    if replied.sent_at:
-        parsed = datetime.fromisoformat(replied.sent_at.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        encoded["sent_at"] = (
-            parsed.astimezone(timezone.utc)
-            .isoformat(timespec="milliseconds")
-            .replace("+00:00", "Z")
-        )
-    return encoded
-
-
 def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[str, Any] | None]:
     """Validate protocol 1 ``tasks.steer`` bounds before sending so invalid guidance settles as refused."""
 
@@ -225,7 +200,7 @@ def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[st
     if steering.replied_message is None:
         return None, None
     replied = steering.replied_message
-    if replied.author not in _REPLIED_AUTHORS:
+    if replied.author not in VALID_REPLIED_MESSAGE_AUTHORS:
         return "The replied message author is not supported, so this guidance was not sent.", None
     if not replied.text or len(replied.text) > REPLIED_MESSAGE_MAX_CHARS:
         return (
@@ -245,9 +220,10 @@ def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[st
             "so this guidance was not sent.",
             None,
         )
-    try:
-        encoded = _encode_wire_replied_message(replied)
-    except ValueError:
+    encoded = encode_replied_message(replied)
+    if encoded is None:
+        return "The replied message could not be encoded, so this guidance was not sent.", None
+    if replied.sent_at and "sent_at" not in encoded:
         return "The replied message timestamp could not be read, so this guidance was not sent.", None
     return None, encoded
 

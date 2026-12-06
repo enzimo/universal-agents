@@ -1542,3 +1542,46 @@ def test_gateway_delivery_presentation_rejects_legacy_task_steering() -> None:
     )
     with pytest.raises(ValueError, match="Unsupported gateway delivery content type: TaskSteering"):
         GatewayDeliveryPresentation.render_envelope(envelope)
+
+
+def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_codec() -> None:
+    """Feature 3 / C05: gateway tasks.steer validation uses shared encode_replied_message while keeping bounds/timestamp refusals."""
+
+    from assistant_gateway.application.thread_guidance import _validate_steer_payload
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage, encode_replied_message
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    replied = RepliedMessage(
+        author="other",
+        author_name="Bob   Jones",
+        text="Quoted report line",
+        quoted_text="report line",
+        sent_at="2026-10-12T15:03:00.456789+02:00",
+    )
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="task_codec",
+        guidance_text="Check this",
+        replied_message=replied,
+    )
+    refusal, encoded = _validate_steer_payload(steering)
+    assert refusal is None
+    assert encoded == encode_replied_message(replied)
+    assert encoded is not None
+    assert encoded["sent_at"] == "2026-10-12T13:03:00.456Z"
+    assert encoded["author_name"] == "Bob Jones"
+
+    # Unparseable or whitespace-only sent_at still refuses locally instead of silently dropping sent_at.
+    for bad_ts in ("not-a-timestamp", "   "):
+        bad_replied = replied.model_copy(update={"sent_at": bad_ts})
+        bad_steering = steering.model_copy(update={"replied_message": bad_replied})
+        err, out = _validate_steer_payload(bad_steering)
+        assert err == "The replied message timestamp could not be read, so this guidance was not sent."
+        assert out is None
+
+    # Unsupported author still refuses locally.
+    bad_author = RepliedMessage.model_construct(author="invalid", text="hi")
+    err, out = _validate_steer_payload(steering.model_copy(update={"replied_message": bad_author}))
+    assert err == "The replied message author is not supported, so this guidance was not sent."
+    assert out is None

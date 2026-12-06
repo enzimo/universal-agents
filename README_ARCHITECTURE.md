@@ -1989,15 +1989,14 @@ run while the timer ticks.
 Once the charge, the record and `WAITING` have committed, the pause is flushed
 to disk once. An agent process defers its SQLite flushes until it sends
 something (decision 82, `storage/sqlite_connection.py` "Flushing before
-sending"), and a pause whose every interrupt waits locally (an access request,
-a setup run or a timed wait) sends nothing to a requester, so
-`task_steering_runtime.send_interrupt_request_for_result` flushes once itself,
-through the send barrier (`custom_agents.commit_flushes.flush_local_pause_commits`),
-right after `WAITING` is saved and before the setup run's pages open or the
-scheduler is woken. A pause that also asks a requester needs no separate flush:
-the send barrier flushes before its requester message is published, so a power
-loss leaves the state the agent had at its last send, as for any other work.
-Without the flush, a power cut could roll back the pause and bring the task
+sending"). Every pause waits locally (an access request, a setup run or a timed
+wait) and sends nothing to a requester, while upstream Strands interrupts are
+refused before anything is saved (`UnroutableTaskInterruptError`).
+`task_steering_runtime.send_interrupt_request_for_result` therefore flushes
+once unconditionally through the send barrier
+(`custom_agents.commit_flushes.flush_local_pause_commits`), right after
+`WAITING` is saved and before the setup run's pages open or the scheduler is
+woken. Without the flush, a power cut could roll back the pause and bring the task
 back as an interrupted running turn, re-run from the start or failed as stale
 after `restart_executing_task_grace_seconds`, although it was only waiting
 (a person may decide an access request hours later). The records of all three
@@ -5884,11 +5883,13 @@ question on `TaskQuery.attachments`. Web Chat and chat apps send an answer's
 files with the answer.
 
 Which files and requests are admitted. The agent side cannot read the gateway's
-upload records, so the team lead keeps a message's files only when the message's
-own signed context vouches for them: it names the person the task works for, the
-task, its conversation, and an id derived from that message and its exact file
-records (`access_control.ownership.sent_files_access`, `request_context_id`,
-`steering_context_id`, `answer_context_id`). For a new top-level request,
+upload records, so the team lead keeps a request's or question answer's files
+only when the message's own signed context vouches for them: it names the person
+the task works for, the task, its conversation, and an id derived from that
+message and its exact file records (`access_control.ownership.sent_files_access`,
+`request_context_id`, `answer_context_id`); protocol 1 `task.steer` attachments
+arrive on signed `task.steer` frames and are verified directly against
+`UA1_BLOBS` (`custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments`). For a new top-level request,
 `request_context_id` digests the task id, text (`problem_statement`), canonical
 `replied_message` (`custom_messages/contracts/replied_message_v1.py`, shared across
 inline frames, `work.root_request` blobs, and digesting), `conversation_id`, and

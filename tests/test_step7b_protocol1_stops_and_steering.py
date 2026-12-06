@@ -2109,3 +2109,115 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
         assert exc_info.value.reason == "task_closed"
 
     asyncio.run(_run())
+
+
+def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) -> None:
+    """Feature 3 / C05: task.steer build/decode uses custom_messages.contracts.replied_message_v1."""
+
+    from access_control.ownership import steering_context_id
+    from custom_messages.contracts.replied_message_v1 import (
+        decode_replied_message,
+        encode_replied_message,
+    )
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    asyncio.run(
+        env["place_and_open_session"](
+            "lead_1",
+            host_identity=env["lead_id"],
+            agent_type="TeamArchitect",
+            agent_role="lead",
+            sess_id="s-lead",
+        )
+    )
+
+    full_replied = RepliedMessage(
+        author="other",
+        author_name="Alice   Smith",
+        text="  keep leading and trailing spaces  ",
+        quoted_text="leading and trailing",
+        sent_at="2026-10-12T15:03:00+02:00",
+        shortened=False,
+    )
+    body = build_task_steer_body(
+        task_id="sub_codec",
+        steer_id="steer_codec_1",
+        action_type="guidance",
+        guidance_source="lead",
+        guidance_text="Follow up on this",
+        replied_message=full_replied,
+    )
+    expected_wire = encode_replied_message(full_replied)
+    assert expected_wire is not None
+    assert body["action"]["replied_message"] == expected_wire
+    assert body["action"]["replied_message"]["sent_at"] == "2026-10-12T13:03:00.000Z"
+    assert body["action"]["replied_message"]["author_name"] == "Alice Smith"
+    assert body["action"]["replied_message"]["text"] == "  keep leading and trailing spaces  "
+
+    delivery = _make_delivery(
+        env=env,
+        sender_id=env["lead_id"],
+        sender_agent="lead_1",
+        sender_session="s-lead",
+        receiver_agent="worker_1",
+        receiver_runtime=env["w1_id"].runtime,
+        kind="task.steer",
+        body=body,
+        clock=clock,
+    )
+    decoded = decode_task_steer(delivery.verified)
+    assert decoded.replied_message == decode_replied_message(expected_wire)
+    assert decoded.replied_message is not None
+    assert decoded.replied_message.sent_at == "2026-10-12T13:03:00.000Z"
+    assert decoded.replied_message.text == "  keep leading and trailing spaces  "
+
+    # None, empty text, and invalid/mis-cased authors are omitted rather than coerced or raising.
+    for omitted_input in (
+        None,
+        {"author": "assistant", "text": ""},
+        {"author": "ASSISTANT", "text": "mis-cased"},
+        {"author": "unknown", "text": "bad author"},
+    ):
+        omitted_body = build_task_steer_body(
+            task_id="sub_codec",
+            steer_id="steer_codec_omit",
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text="No replied message",
+            replied_message=omitted_input,
+        )
+        assert "replied_message" not in omitted_body["action"]
+
+    # Decode also drops invalid wire replied_message cleanly instead of raising ValidationError.
+    raw_bad = SimpleNamespace(
+        raw={
+            "body": {
+                "task_id": "sub_codec",
+                "steer_id": "steer_codec_bad",
+                "action": {
+                    "type": "guidance",
+                    "source": "lead",
+                    "text": "Still delivered",
+                    "replied_message": {"author": "unknown", "text": "invalid author"},
+                },
+            }
+        },
+        certificate=delivery.verified.certificate,
+        session=delivery.verified.session,
+        frame=delivery.verified.frame,
+    )
+    decoded_bad = decode_task_steer(raw_bad)  # type: ignore[arg-type]
+    assert decoded_bad.replied_message is None
+
+    # Guidance digests (steering_context_id) do not cover replied_message and stay unchanged.
+    base_steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="root_codec",
+        guidance_text="Follow up",
+        idempotency_key="corr_codec_1",
+    )
+    with_replied = base_steering.model_copy(update={"replied_message": full_replied})
+    assert steering_context_id(with_replied) == steering_context_id(base_steering)

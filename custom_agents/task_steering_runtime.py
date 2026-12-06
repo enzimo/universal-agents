@@ -39,21 +39,22 @@ recorded, and the block says how many, so the model can ask for them again.
 
 Files are recorded before the message itself, so a message can be refused
 after its files were kept. That happens when (1) a guidance's task ends
-between its files entry and the guidance entry; (2) an interrupt answer's
-live session ends while its files are recorded, with the restart fallback
-off; or (3) an earlier delivery of the same message recorded its files and
-then failed or stopped before the message itself was recorded (a store
-error, a restart), and a redelivery is refused: no live session is left for an
-answer with the restart fallback off, or mid-turn steering was turned off
-meanwhile. The files then stay on the turn and among the task's files while the
-person is told the message was not used. Every such refusal logs
-``event=sent_files_kept_message_refused`` with the task, the message and the
-files (``_warn_files_kept_for_refused_message``: the files this delivery kept,
-and those the task's history records for the message's ``steering_id``). A
-resend whose task is no longer held here at all cannot read its record and logs
-nothing; its files stay on the conversation turn. A resend of a message the
-task already took (its guidance entry, or its answer's resumed turn or recovery
-entry, is in the history) that is still refused logs
+between its files entry and the guidance entry; (2) an earlier delivery of the
+same message recorded its files and then failed or stopped before the message
+itself was recorded (a store error, a restart), and a redelivery is refused
+because mid-turn steering was turned off meanwhile; or (3) for persisted
+waiting-for-requester state only (new pauses wait locally and
+``send_interrupt_request_for_result`` refuses upstream Strands interrupts
+before saving anything), an interrupt answer's live session is gone with the
+restart fallback off. The files then stay on the turn and among the task's
+files while the person is told the message was not used. Every such refusal
+logs ``event=sent_files_kept_message_refused`` with the task, the message and
+the files (``_warn_files_kept_for_refused_message``: the files this delivery
+kept, and those the task's history records for the message's ``steering_id``).
+A resend whose task is no longer held here at all cannot read its record and
+logs nothing; its files stay on the conversation turn. A resend of a message
+the task already took (its guidance entry, or a persisted answer's resumed
+turn or recovery entry, is in the history) that is still refused logs
 ``event=sent_files_taken_message_resend_refused`` at info level
 (``_message_was_taken``).
 """
@@ -1293,10 +1294,13 @@ async def send_interrupt_request_for_result(
     full_prompt: str,
     start_notes: Optional[TurnStartNotes] = None,
 ) -> TaskSteering:
-    """Keep the paused turn's Strands agent for its resume and ask for what it waits on.
+    """Save a local-wait pause (access request, setup run, or timed wait) and refuse upstream interrupts.
 
-    The paused turn is the one bound in this context; its Strands agent and
-    tool state (its work record's ``strands``) go to the session.
+    Upstream Strands interrupts raise ``UnroutableTaskInterruptError`` before
+    mutating session state, task history, or ``ProgressState.WAITING``. For a
+    local wait, the paused turn bound in this context (its work record's
+    ``strands``) is kept in the session, its blocker and ``WAITING`` state are
+    persisted and flushed locally, and nothing is published to a requester.
     """
 
     work = current_task_work()
