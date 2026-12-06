@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -47,7 +48,7 @@ _CANDIDATE_CEDAR_BINARIES = (
     Path("/home/node/projects/ua-scratch/release-target/debug/ua-cedar-authorizer"),
 )
 CEDAR_BINARY = next((p for p in _CANDIDATE_CEDAR_BINARIES if p.is_file()), _CANDIDATE_CEDAR_BINARIES[0])
-TEAM = "team-a4"
+TEAM = "team_example"
 OWNER = PersonPrincipal("user-alice", TEAM, ("admin",))
 
 
@@ -224,3 +225,585 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
         assert d_second is not None and not d_second.allowed
     finally:
         forget_task_context_keys()
+
+
+# -- A4.2: Wire access.request -> team_services -> access.review -> Gateway Inbox C04 dedup --
+
+
+def _uuid7_like() -> str:
+    import uuid
+
+    raw = uuid.uuid4().hex
+    return f"{raw[0:8]}-{raw[8:12]}-7{raw[13:16]}-a{raw[17:20]}-{raw[20:32]}"
+
+
+def _fake_delivery(
+    *,
+    kind: str,
+    body: dict[str, object],
+    cert_roles: tuple[str, ...],
+    issuer_runtime: str = "rt_worker",
+    issuer_agent: str | None = "worker-1",
+    agent_role: str | None = "worker",
+    agent_type: str = "Researcher",
+    audience_target: str = "team_services",
+    audience_id: str = TEAM,
+    receiver_scope: str = "team_services:work.team",
+    person_ref: str | None = None,
+    message_id: str | None = None,
+    now: datetime | None = None,
+):
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    moment = now or datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    msg_id = message_id or _uuid7_like()
+    session = (
+        SimpleNamespace(agent_role=agent_role, agent_type=agent_type)
+        if agent_role is not None
+        else None
+    )
+    authority = (
+        SimpleNamespace(token=SimpleNamespace(person=person_ref, schedule_id=None))
+        if person_ref
+        else None
+    )
+    frame = SimpleNamespace(
+        message_id=msg_id,
+        kind=kind,
+        issuer=SimpleNamespace(runtime=issuer_runtime, agent=issuer_agent, session="sess_1" if issuer_agent else None),
+        audience=SimpleNamespace(installation="install_a4", team=TEAM, target=audience_target, id=audience_id),
+        causation_id=None,
+        idempotency_key=f"{kind}:{msg_id}",
+    )
+    verified = SimpleNamespace(
+        frame=frame,
+        raw={"body": body, "kind": kind, "message_id": msg_id},
+        certificate=SimpleNamespace(roles=cert_roles),
+        session=session,
+        authority=authority,
+    )
+    from datetime import timedelta
+
+    admission = ReplayAdmission(
+        receiver_scope=receiver_scope,
+        installation="install_example",
+        runtime=issuer_runtime,
+        membership_epoch=1,
+        message_id=msg_id,
+        kind=kind,
+        frame_digest="0" * 64,
+        idempotency_key=f"{kind}:{msg_id}",
+        admitted_at_utc=moment,
+        keep_until_utc=moment + timedelta(hours=1),
+    )
+    return DurableDelivery(
+        verified=verified,  # type: ignore[arg-type]
+        admission=admission,
+        message=None,
+        stored_at=moment,
+        arrived_on=f"work.team.{TEAM}",
+    )
+
+
+class _StubPeopleDirectory:
+    def __init__(self, people: dict[str, SimpleNamespace]) -> None:
+        self._by_ref = people
+
+    def person_by_ref(self, ref: str) -> SimpleNamespace | None:
+        return self._by_ref.get(ref)
+
+
+class _StubJetStream:
+    def __init__(self) -> None:
+        self.published: list[tuple[str, bytes]] = []
+
+    async def publish(self, subject: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
+        self.published.append((subject, payload))
+        return SimpleNamespace(stream="TEST", seq=len(self.published))
+
+
+@pytest.mark.asyncio
+async def test_team_access_request_service_waiting_hand_down_already_held_refused_and_guards(tmp_path: Path) -> None:
+    import json
+
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        DelegationMode,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+    )
+    from custom_messages.wire.frame import body_model
+    from custom_messages.wire.refusals import FrameRefused
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from team_services.access_requests import TeamAccessRequestService
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    cedar_bin = _require_cedar()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "a42.db")}})
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    repo = AccessRepository(storage)
+    service = AccessService(
+        store=repo,
+        catalog=load_catalog(None),
+        cedar=CedarAccessClient(binary=str(cedar_bin)),
+        team_id=TEAM,
+        clock=lambda: now,
+    )
+    requests_svc = AccessRequests(service, StoredAccessInbox(repo), lead_agent_type="TeamArchitect")
+
+    site_tool = service.catalog.resolve_function("publish_single_page_site", {"site_name": "q4"})
+    assert site_tool is not None
+    blocked_tool_id = next(
+        tid for tid in service.catalog.tools if tid.startswith("fn:") and tid != site_tool.tool_id
+    )
+
+    custody_repo = TeamCustodyRepository(storage)
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope="team_services:work.team")
+    js = _StubJetStream()
+    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: ts_identity,
+        clock=lambda: now,
+    )
+    people = _StubPeopleDirectory(
+        {
+            "pref_alice": SimpleNamespace(
+                person_id=OWNER.person_id,
+                person_ref="pref_alice",
+                roles=("admin",),
+                active=True,
+            )
+        }
+    )
+
+    from datetime import timedelta
+
+    # Seed root task (lead-1) and delegated subtask (worker-1, custody_token=1)
+    root_req = NewTaskCustodyRequest(
+        team_id=TEAM,
+        task_id="root-1",
+        root_task_id="root-1",
+        parent_task_id=None,
+        request_id="work-req-1",
+        task_number=1,
+        origin="person_request",
+        requester_id="edge_main",
+        requester_target="edge",
+        target_kind="agent",
+        target_id="lead-1",
+        dispatch_message_id=_uuid7_like(),
+        authority_token=None,
+        person_ref="pref_alice",
+        schedule_id=None,
+        objective_id=None,
+        delivery_ref="dr_0123456789abcdef",
+        conversation_id="conv-1",
+        copy_expires_at=now + timedelta(days=7),
+        now=now,
+    )
+    custody_repo.record_task_request_copy(root_req)
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="root-1",
+        claimant_agent_id="lead-1",
+        claimant_runtime_id="rt_lead",
+        claimant_agent_type="TeamArchitect",
+        claimant_roles=frozenset({"lead_host"}),
+        claimant_agent_types=frozenset({"TeamArchitect"}),
+        claimant_session_role="lead",
+        claimant_session_id="sess_lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    sub_req = NewTaskCustodyRequest(
+        team_id=TEAM,
+        task_id="sub-1",
+        root_task_id="root-1",
+        parent_task_id="root-1",
+        request_id="work-req-1",
+        task_number=2,
+        origin="delegation",
+        requester_id="lead-1",
+        requester_target="agent",
+        target_kind="agent",
+        target_id="worker-1",
+        dispatch_message_id=_uuid7_like(),
+        authority_token=None,
+        person_ref="pref_alice",
+        schedule_id=None,
+        objective_id=None,
+        delivery_ref="dr_0123456789abcdef",
+        conversation_id="conv-1",
+        copy_expires_at=now + timedelta(days=7),
+        now=now,
+    )
+    custody_repo.record_task_request_copy(sub_req)
+    claim = custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub-1",
+        claimant_agent_id="worker-1",
+        claimant_runtime_id="rt_worker",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    assert claim.record is not None and claim.record.custody_token == 1
+
+    svc = TeamAccessRequestService(
+        team_id=TEAM,
+        requests_fn=lambda: requests_svc,
+        people=people,  # type: ignore[arg-type]
+        custody_repository=custody_repo,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: "install_example",
+        replay_ledger=replay_ledger,
+        clock=lambda: now,
+    )
+
+    # 1. Worker asks for a tool it doesn't hold (one_time + action_digest) -> WAITING + access.review + ledger.fact
+    digest = compute_action_digest(
+        tool_id=site_tool.tool_id,
+        operation=site_tool.operation,
+        level=site_tool.level.value,
+        arguments={"site_name": "q4"},
+    )
+    ask_body = {
+        "request_id": "ar_wait_1",
+        "task_id": "sub-1",
+        "reason": "Publish approved Q4 page once",
+        "what": {
+            "type": "access",
+            "target": {"kind": "tool", "id": site_tool.tool_id},
+            "level": "write",
+            "lifetime": "one_time",
+            "hand_on": False,
+            "action_digest": digest,
+        },
+    }
+    body_model("access.request")[0].validate_python(ask_body)
+    d_wait = _fake_delivery(kind="access.request", body=ask_body, cert_roles=("worker_host",), person_ref="pref_alice")
+    status = await svc.handle_access_request(d_wait)
+    assert status is ReplayStatus.NEW
+
+    stored = repo.get_request("ar_wait_1")
+    assert stored is not None
+    assert stored.status is AccessRequestStatus.WAITING
+    assert stored.action_digest == digest
+    assert stored.custody_token == 1
+
+    # Inspect published frames: access.decision(waiting) to worker-1, access.review(open) to edge_main, ledger.fact to lead-1
+    decoded_frames = [json.loads(payload.decode("utf-8")) for _subj, payload in js.published]
+    kinds = {f["kind"] for f in decoded_frames}
+    assert kinds == {"access.decision", "access.review", "ledger.fact"}
+    decision_frame = next(f for f in decoded_frames if f["kind"] == "access.decision")
+    assert decision_frame["audience"]["id"] == "worker-1"
+    assert decision_frame["body"]["status"] == {"state": "waiting", "decider": "person"}
+    review_frame = next(f for f in decoded_frames if f["kind"] == "access.review")
+    assert review_frame["audience"]["target"] == "edge"
+    assert review_frame["audience"]["id"] == "edge_main"
+    assert review_frame["body"]["state"]["type"] == "open"
+    assert review_frame["body"]["state"]["what"]["action_digest"] == digest
+    fact_frame = next(f for f in decoded_frames if f["kind"] == "ledger.fact")
+    assert fact_frame["audience"]["id"] == "lead-1"
+    assert fact_frame["body"]["fact"]["type"] == "access_requested"
+
+    # Duplicate redelivery is idempotent (zero new frames)
+    count_before = len(js.published)
+    dup_status = await svc.handle_access_request(d_wait)
+    assert dup_status is ReplayStatus.DUPLICATE
+    assert len(js.published) == count_before
+
+    # 2. Lead holds an automatic delegable grant -> immediate handed_down + access_requested + access_decided facts (no access.review)
+    lead_grant = GrantV1(
+        grant_id="g_lead_handon",
+        team_id=TEAM,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id=site_tool.tool_id),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.UNTIL_REVOKED,
+        for_person_id=OWNER.person_id,
+        delegation_depth=1,
+        delegation_mode=DelegationMode.AUTOMATIC,
+        created_at_utc=now,
+        granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+    )
+    repo.create(lead_grant)
+    js.published.clear()
+    ask_hand = {
+        "request_id": "ar_hand_1",
+        "task_id": "sub-1",
+        "reason": "Need site publish via lead hand-down",
+        "what": {
+            "type": "access",
+            "target": {"kind": "tool", "id": site_tool.tool_id},
+            "level": "write",
+            "lifetime": "task",
+            "hand_on": False,
+        },
+    }
+    d_hand = _fake_delivery(kind="access.request", body=ask_hand, cert_roles=("worker_host",), person_ref="pref_alice")
+    assert (await svc.handle_access_request(d_hand)) is ReplayStatus.NEW
+    hand_frames = [json.loads(p.decode("utf-8")) for _s, p in js.published]
+    assert {f["kind"] for f in hand_frames} == {"access.decision", "ledger.fact"}
+    dec = next(f for f in hand_frames if f["kind"] == "access.decision")
+    assert dec["body"]["status"]["state"] == "handed_down"
+    fact_types = {f["body"]["fact"]["type"] for f in hand_frames if f["kind"] == "ledger.fact"}
+    assert fact_types == {"access_requested", "access_decided"}
+
+    # 3. Asking again for the same tool now that worker holds it -> already_held
+    js.published.clear()
+    ask_held = dict(ask_hand, request_id="ar_held_1")
+    d_held = _fake_delivery(kind="access.request", body=ask_held, cert_roles=("worker_host",), person_ref="pref_alice")
+    assert (await svc.handle_access_request(d_held)) is ReplayStatus.NEW
+    held_frames = [json.loads(p.decode("utf-8")) for _s, p in js.published]
+    assert len(held_frames) == 1
+    assert held_frames[0]["body"]["status"] == {"state": "already_held"}
+
+    # 4. Blocked tool -> access.decision(refused, code="blocked")
+    requests_svc.block(
+        OWNER,
+        subject=SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM),
+        target=TargetRefV1(kind=TargetKind.TOOL, id=blocked_tool_id),
+        reason="Disabled for test",
+    )
+    js.published.clear()
+    ask_blocked = {
+        "request_id": "ar_blocked_1",
+        "task_id": "sub-1",
+        "reason": "Want blocked tool",
+        "what": {
+            "type": "access",
+            "target": {"kind": "tool", "id": blocked_tool_id},
+            "level": "write",
+            "lifetime": "task",
+            "hand_on": False,
+        },
+    }
+    d_blk = _fake_delivery(kind="access.request", body=ask_blocked, cert_roles=("worker_host",), person_ref="pref_alice")
+    assert (await svc.handle_access_request(d_blk)) is ReplayStatus.NEW
+    blk_frames = [json.loads(p.decode("utf-8")) for _s, p in js.published]
+    assert blk_frames[0]["body"]["status"]["state"] == "refused"
+    assert blk_frames[0]["body"]["status"]["code"] == "blocked"
+
+    # 5. Security guards: non-holder -> DeliveryRefused("not_holder"); non-agent -> FrameRefused("wrong_sender"); closed task -> task_closed
+    d_other = _fake_delivery(
+        kind="access.request",
+        body=dict(ask_wait := ask_body, request_id="ar_not_holder"),
+        cert_roles=("worker_host",),
+        issuer_agent="worker-other",
+        person_ref="pref_alice",
+    )
+    with pytest.raises(DeliveryRefused) as exc_nh:
+        await svc.handle_access_request(d_other)
+    assert exc_nh.value.reason == "not_holder"
+
+    d_non_agent = _fake_delivery(
+        kind="access.request",
+        body=dict(ask_wait, request_id="ar_non_agent"),
+        cert_roles=("gateway",),
+        issuer_agent=None,
+        agent_role=None,
+    )
+    with pytest.raises(FrameRefused) as exc_na:
+        await svc.handle_access_request(d_non_agent)
+    assert exc_na.value.code == "wrong_sender"
+
+    # Lead terminalization closes subtask; subsequent access.request -> task_closed
+    custody_repo.record_task_result_copy(
+        team_id=TEAM,
+        task_id="sub-1",
+        sender_agent_id="worker-1",
+        sender_is_team_services=False,
+        outcome_state="completed",
+        outcome_custody_token=1,
+        now=now,
+    )
+    d_closed = _fake_delivery(
+        kind="access.request",
+        body=dict(ask_wait, request_id="ar_closed_1"),
+        cert_roles=("worker_host",),
+        person_ref="pref_alice",
+    )
+    with pytest.raises(DeliveryRefused) as exc_cl:
+        await svc.handle_access_request(d_closed)
+    assert exc_cl.value.reason == "task_closed"
+
+
+@pytest.mark.asyncio
+async def test_gateway_access_review_wire_and_poll_c04_dedup(tmp_path: Path) -> None:
+    from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+    from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
+    from custom_messages.contracts.access_v2 import AccessLevel
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    cedar_bin = _require_cedar()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "gw_c04.db")}})
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    repo = AccessRepository(storage)
+    service = AccessService(
+        store=repo,
+        catalog=load_catalog(None),
+        cedar=CedarAccessClient(binary=str(cedar_bin)),
+        team_id=TEAM,
+        clock=lambda: now,
+    )
+    requests_svc = AccessRequests(service, StoredAccessInbox(repo), lead_agent_type="TeamArchitect")
+
+    # Create two waiting requests in the shared access store
+    site_tool = service.catalog.resolve_function("publish_single_page_site", {"site_name": "q4"})
+    assert site_tool is not None
+    worker = AgentPrincipal("worker-1", "Researcher", AGENT_ROLE_WORKER, TEAM, work_id="work-c04")
+    r1 = requests_svc.submit(
+        requester=worker,
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id=site_tool.tool_id),
+        level=AccessLevel.WRITE,
+        reason="First review",
+        lifetime=GrantLifetime.TASK,
+        task_id="t1",
+        request_id="ar_c04_1",
+    ).request
+    r2 = requests_svc.submit(
+        requester=worker,
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id=site_tool.tool_id),
+        level=AccessLevel.WRITE,
+        reason="Second review",
+        lifetime=GrantLifetime.TASK,
+        task_id="t2",
+        request_id="ar_c04_2",
+    ).request
+    assert r1 is not None and r2 is not None
+
+    announced: list[str] = []
+
+    class _FakeMemberships:
+        def roles_of(self, _person_id: str, _team_id: str) -> tuple[str, ...]:
+            return ("admin",)
+
+        def team_people(self, _team_id: str) -> tuple[Any, ...]:
+            return ()
+
+        def display_name(self, person_id: str) -> str:
+            return person_id
+
+    inbox = GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=TEAM,
+            instance_name="inst-a4",
+            lead_agent_type="TeamArchitect",
+            inbox_url="/webchat",
+            instance_root=None,
+            storage_settings=storage,
+            cedar_binary=str(cedar_bin),
+            authorization_enabled=True,
+        ),
+        memberships=_FakeMemberships(),  # type: ignore[arg-type]
+        session_repository=SimpleNamespace(),
+        proactive_session=lambda: None,
+        emit_delivery_event=lambda _ev: None,  # type: ignore[arg-type]
+    )
+
+    async def _fake_announce(req: Any) -> bool:
+        announced.append(req.request_id)
+        return True
+
+    inbox.announce = _fake_announce  # type: ignore[method-assign]
+
+    gw_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        _StubJetStream(),
+        owner_scope=f"gateway:{TEAM}",
+        identity_provider=lambda: gw_identity,
+        clock=lambda: now,
+    )
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope="gateway:edge_main")
+    bridge = GatewayProtocol1WorkBridge(
+        team_id=TEAM,
+        edge_ids=("edge_main",),
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        projection=SimpleNamespace(),  # type: ignore[arg-type]
+        requests=SimpleNamespace(get_by_task_id=lambda _tid: None),  # type: ignore[arg-type]
+        manager_client=SimpleNamespace(),  # type: ignore[arg-type]
+        identity_provider=lambda: gw_identity,
+        admin_targets_resolver=lambda: (),
+        on_access_review=inbox.handle_wire_access_review,
+        clock=lambda: now,
+    )
+
+    # Order A: Wire access.review(open) arrives first -> announces ar_c04_1 ONCE; poll returns only ar_c04_2!
+    review_1 = {
+        "request_id": "ar_c04_1",
+        "state": {"type": "open", "task_id": "t1"},
+    }
+    d_rev1 = _fake_delivery(
+        kind="access.review",
+        body=review_1,
+        cert_roles=("team_services",),
+        issuer_runtime="rt_ts",
+        issuer_agent=None,
+        agent_role=None,
+        audience_target="edge",
+        audience_id="edge_main",
+        receiver_scope="gateway:edge_main",
+    )
+    assert (await bridge.handle_edge_delivery(d_rev1)) is ReplayStatus.NEW
+    assert announced == ["ar_c04_1"]
+
+    polled = repo.claim_unannounced(TEAM)
+    assert [r.request_id for r in polled] == ["ar_c04_2"]
+
+    # Order B: ar_c04_2 was already claimed by poll -> subsequent wire access.review(open) announces ZERO times!
+    review_2 = {
+        "request_id": "ar_c04_2",
+        "state": {"type": "open", "task_id": "t2"},
+    }
+    d_rev2 = _fake_delivery(
+        kind="access.review",
+        body=review_2,
+        cert_roles=("team_services",),
+        issuer_runtime="rt_ts",
+        issuer_agent=None,
+        agent_role=None,
+        audience_target="edge",
+        audience_id="edge_main",
+        receiver_scope="gateway:edge_main",
+    )
+    assert (await bridge.handle_edge_delivery(d_rev2)) is ReplayStatus.NEW
+    assert announced == ["ar_c04_1"]
+
+    # Non-team_services sender on access.review is refused!
+    d_bad_sender = _fake_delivery(
+        kind="access.review",
+        body=review_1,
+        cert_roles=("worker_host",),
+        issuer_runtime="rt_worker",
+        issuer_agent="worker-1",
+        agent_role="worker",
+        audience_target="edge",
+        audience_id="edge_main",
+        receiver_scope="gateway:edge_main",
+    )
+    with pytest.raises(DeliveryRefused) as exc_bad:
+        await bridge.handle_edge_delivery(d_bad_sender)
+    assert exc_bad.value.reason == "edge_not_allowed"

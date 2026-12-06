@@ -56,7 +56,7 @@ import functools
 import logging
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 from urllib.parse import quote
 
 from access_catalog.catalog import CatalogSource, ToolCatalog
@@ -1382,6 +1382,47 @@ class GatewayAccessInbox:
         )
         return True
 
+    async def handle_wire_access_review(self, review_body: Mapping[str, Any]) -> bool:
+        """Handle a verified protocol 1 ``access.review`` frame from ``team_services`` (A4, C04).
+
+        Atomically claims the request via ``claim_unannounced_request`` so wire
+        ``access.review(open)`` and the background ``claim_unannounced`` maintenance
+        poll never double-announce the same review card.
+        """
+
+        request_id = str(review_body.get("request_id") or "").strip()
+        state = review_body.get("state")
+        if not request_id or not isinstance(state, Mapping):
+            return False
+        state_type = str(state.get("type") or "").strip()
+        if state_type == "open":
+            store = self.access_store()
+            claimed = await asyncio.to_thread(
+                store.claim_unannounced_request,
+                self._settings.team_id,
+                request_id,
+            )
+            if claimed is None:
+                self._logger.debug(
+                    "Skipping wire access.review announcement because request was already claimed or absent. "
+                    "event=gateway_access_review_already_claimed team_id=%s request_id=%s",
+                    self._settings.team_id,
+                    request_id,
+                )
+                return False
+            await self.announce(claimed)
+            return True
+        if state_type in {"decided", "closed", "refused"}:
+            self._logger.info(
+                "Received wire access.review terminal/status update. "
+                "event=gateway_access_review_state_received team_id=%s request_id=%s state=%s",
+                self._settings.team_id,
+                request_id,
+                state_type,
+            )
+            return True
+        return False
+
     async def run_once(self) -> None:
         requests = self.requests()
         store = requests.service.store
@@ -1487,7 +1528,7 @@ def build_gateway_access_inbox(
     person_ref_resolver: Callable[[str], str | None] | None = None,
     logger: logging.Logger | None = None,
 ) -> GatewayAccessInbox:
-    return GatewayAccessInbox(
+    inbox = GatewayAccessInbox(
         settings=access_inbox_settings(config),
         memberships=MembershipRoles(identity_repository),
         session_repository=session_repository,
@@ -1497,6 +1538,11 @@ def build_gateway_access_inbox(
         person_ref_resolver=person_ref_resolver,
         logger=logger,
     )
+    if protocol1_work is not None:
+        setter = getattr(protocol1_work, "set_access_review_handler", None)
+        if callable(setter):
+            setter(inbox.handle_wire_access_review)
+    return inbox
 
 
 __all__ = [

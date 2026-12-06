@@ -72,6 +72,7 @@ from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
+from team_services.access_requests import TeamAccessRequestService
 from team_services.blobs import BlobOperations, BlobService
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
@@ -626,6 +627,47 @@ def team_operations(
             replay_ledger=replay_ledger,
             logger=_LOGGER,
         )
+        access_requests_holder: list[Any] = [None]
+
+        def _get_access_requests_service() -> Any:
+            if access_requests_holder[0] is not None:
+                return access_requests_holder[0]
+            if not getattr(config.authorization, "enabled", False):
+                return None
+            from access_catalog.catalog import load_catalog
+            from access_control.cedar import CedarAccessClient
+            from access_control.decisions import AccessService
+            from access_control.inbox import StoredAccessInbox
+            from access_control.requests import AccessRequests
+
+            cedar_path = getattr(config.authorization, "cedar_binary_path", None)
+            if not cedar_path:
+                return None
+            service = AccessService(
+                store=access_repo,
+                catalog=load_catalog(config.instance_root_path),
+                cedar=CedarAccessClient(binary=str(cedar_path)),
+                team_id=team_id,
+                clock=clock,
+            )
+            access_requests_holder[0] = AccessRequests(
+                service,
+                StoredAccessInbox(access_repo),
+                lead_agent_type=config.manager.named_agent_type,
+            )
+            return access_requests_holder[0]
+
+        access_requests = TeamAccessRequestService(
+            team_id=team_id,
+            requests_fn=_get_access_requests_service,
+            people=people,
+            custody_repository=custody_repo,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            replay_ledger=replay_ledger,
+            clock=clock,
+            logger=_LOGGER,
+        )
         task_operations = TaskOperations(
             team_id=team_id,
             custody_repository=custody_repo,
@@ -690,6 +732,7 @@ def team_operations(
             custody=custody_service,
             person_steering=person_steering,
             access_decisions=access_decisions,
+            access_requests=access_requests,
             outbox=shared_outbox,
             on_expired=_on_team_outbox_expired,
             refresh_trust_fn=host.refresh_trust,

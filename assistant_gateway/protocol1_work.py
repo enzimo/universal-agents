@@ -33,7 +33,7 @@ import logging
 import re
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any, Callable, Literal, Mapping, Optional, Sequence, get_args, get_origin
+from typing import Annotated, Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, get_args, get_origin
 
 from nats.errors import (
     ConnectionClosedError as NatsConnectionClosedError,
@@ -1544,6 +1544,7 @@ class GatewayProtocol1WorkBridge:
         blob_store: Optional[BlobStore] = None,
         attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
         outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
+        on_access_review: Optional[Callable[[Mapping[str, Any]], Awaitable[Any]]] = None,
         on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
         on_started: Optional[Callable[[str], None]] = None,
         is_closing: Optional[Callable[[], bool]] = None,
@@ -1569,6 +1570,7 @@ class GatewayProtocol1WorkBridge:
         self._blob_store = blob_store
         self._attachment_bytes_loader = attachment_bytes_loader
         self._outbound_attachment_stager = outbound_attachment_stager
+        self._on_access_review = on_access_review
         self._on_stopped = on_stopped
         self._on_started = on_started
         self._is_closing = is_closing
@@ -2336,6 +2338,8 @@ class GatewayProtocol1WorkBridge:
             return await self._handle_credential_form_request(delivery)
         if kind == "tool.setup.request":
             return await self._handle_tool_setup_request(delivery)
+        if kind == "access.review":
+            return await self._handle_access_review(delivery)
         if kind == "task.report":
             report_task_id = body_task_id
             if report_task_id:
@@ -3436,6 +3440,37 @@ class GatewayProtocol1WorkBridge:
             return resolved.correlation_id
         return f"{_DELEGATED_SETUP_CORR_PREFIX}{task_id}" if task_id else None
 
+    def set_access_review_handler(
+        self,
+        handler: Optional[Callable[[Mapping[str, Any]], Awaitable[Any]]],
+    ) -> None:
+        """Attach or replace the gateway Access Inbox handler for wire ``access.review`` frames (A4)."""
+
+        self._on_access_review = handler
+
+    async def _handle_access_review(self, delivery: DurableDelivery) -> ReplayStatus:
+        """Admit a verified ``access.review`` frame from ``team_services`` (A4, C04)."""
+
+        verified = delivery.verified
+        _, is_team_services, _ = _sender_role_flags(verified)
+        if not is_team_services or verified.session is not None:
+            self._logger.warning(
+                "Gateway refused protocol 1 access.review from unauthorized sender. "
+                "event=gateway_edge_access_review_sender_refused message_id=%s",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("edge_not_allowed")
+        body = verified.raw.get("body")
+        if not isinstance(body, Mapping):
+            raise DeliveryRefused("edge_not_allowed")
+        state = body.get("state")
+        task_id = str(state.get("task_id") or "").strip() if isinstance(state, Mapping) else ""
+        if self._delivery_key(delivery) in self._delivered_unrecorded:
+            return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
+        if self._on_access_review is not None:
+            await self._on_access_review(body)
+        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
+
     async def _handle_tool_setup_request(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
         body = verified.raw.get("body")
@@ -3872,6 +3907,7 @@ def create_gateway_protocol1_work_bridge(
     blob_store: Optional[BlobStore] = None,
     attachment_bytes_loader: Optional[Callable[[UserTaskAttachment], bytes]] = None,
     outbound_attachment_stager: Optional[Callable[..., UserNotificationAttachment]] = None,
+    on_access_review: Optional[Callable[[Mapping[str, Any]], Awaitable[Any]]] = None,
     on_stopped: Optional[Callable[[str, Optional[BaseException]], None]] = None,
     on_started: Optional[Callable[[str], None]] = None,
     is_closing: Optional[Callable[[], bool]] = None,
@@ -3914,6 +3950,7 @@ def create_gateway_protocol1_work_bridge(
         blob_store=blob_store,
         attachment_bytes_loader=attachment_bytes_loader,
         outbound_attachment_stager=outbound_attachment_stager,
+        on_access_review=on_access_review,
         on_stopped=on_stopped,
         on_started=on_started,
         is_closing=is_closing,
