@@ -1202,7 +1202,9 @@ def test_c01_f9_removed_computes_and_persists_delivery_refs_before_forget_and_re
     """C01 / F9: _removed() computes delivery_refs before forget() deletes sessions, persists them in
     the gateway store until team_services confirms, and deletes dr_-only copies on retry."""
 
-    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from assistant_gateway.application.person_lifecycle import (
+        PersonTeamDataDeletionResult,
+    )
     from custom_transport.protocol1.dead_letters import raw_copy_names_person
     from custom_transport.protocol1.delivery_refs import DeliveryRefs
 
@@ -1311,7 +1313,9 @@ def test_c08_disable_persists_delivery_refs_and_gateway_upkeep_retries(world: Wo
     """C08: Disabling a person while team services fail persists delivery_refs independent of a hold row,
     and gateway upkeep retries and deletes dr_-only copies; re-enabling clears pending refs."""
 
-    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from assistant_gateway.application.person_lifecycle import (
+        PersonTeamDataDeletionResult,
+    )
     from custom_transport.protocol1.dead_letters import raw_copy_names_person
     from custom_transport.protocol1.delivery_refs import DeliveryRefs
 
@@ -1401,7 +1405,9 @@ def test_c08_disable_persists_delivery_refs_and_gateway_upkeep_retries(world: Wo
 def test_c08_remove_when_hold_raises_still_persists_delivery_refs(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """C08: If _hold raises during removal, delivery_refs are still persisted before forget() deletes sessions."""
 
-    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from assistant_gateway.application.person_lifecycle import (
+        PersonTeamDataDeletionResult,
+    )
     from custom_transport.protocol1.dead_letters import raw_copy_names_person
     from custom_transport.protocol1.delivery_refs import DeliveryRefs
 
@@ -1535,7 +1541,10 @@ def test_c10_demoted_actor_falls_back_to_active_admin_and_refusal_backs_off(
     """C10: Retry requires an active administrator, falls back when original actor is demoted, skips when
     no active administrator exists, and backs off on not_allowed refusals instead of retrying at full rate."""
 
-    from assistant_gateway.application.person_lifecycle import PersonTeamDataDeletionResult
+    from assistant_gateway.application.person_lifecycle import (
+        PersonTeamDataDeletionResult,
+        PersonTeamDataRetryDisposition,
+    )
     from custom_transport.protocol1.dead_letters import raw_copy_names_person
     from custom_transport.protocol1.delivery_refs import DeliveryRefs
 
@@ -1583,7 +1592,12 @@ def test_c10_demoted_actor_falls_back_to_active_admin_and_refusal_backs_off(
             if mode["state"] == "refused":
                 return PersonTeamDataDeletionResult(
                     problem="Only an administrator may delete a departed person's team data.",
-                    refused=True,
+                    retry_disposition=PersonTeamDataRetryDisposition.REFUSED_BACKOFF,
+                )
+            if mode["state"] == "unconfirmed":
+                return PersonTeamDataDeletionResult(
+                    problem="Their temporary blob storage and set-aside message copies could not be cleared yet (invalid_body).",
+                    retry_disposition=PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
                 )
             deleted = 0
             for name in list(dlq_copies):
@@ -1619,20 +1633,38 @@ def test_c10_demoted_actor_falls_back_to_active_admin_and_refusal_backs_off(
     assert calls == [], "must not send when no active administrator qualifies"
     assert "event=person_delivery_refs_retry_no_administrator" in caplog.text
 
-    # 4. When team_services refuses with not_allowed (refused=True), log distinct ERROR and back off.
+    # 4. When team_services returns a signed not_allowed refusal (REFUSED_BACKOFF), log ERROR and back off.
     monkeypatch.undo()
     world.lifecycle._departure_retry_backoff.clear()
     mode["state"] = "refused"
     caplog.clear()
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.WARNING):
         assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=300.0, refused_backoff_seconds=300.0)) == 0
         # Immediate retry within backoff window is skipped (not hammered every 60s).
         assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=360.0, refused_backoff_seconds=300.0)) == 0
     assert len(calls) == 1
-    assert "event=person_delivery_refs_retry_refused" in caplog.text
+    refused_recs = [rec for rec in caplog.records if "event=person_delivery_refs_retry_refused" in rec.getMessage()]
+    assert len(refused_recs) == 1 and refused_recs[0].levelno == logging.ERROR
+
+    # 5. When an unsigned UA-Refused header arrives (UNCONFIRMED_BACKOFF), log WARNING unconfirmed and back off.
+    world.lifecycle._departure_retry_backoff.clear()
+    calls.clear()
+    mode["state"] = "unconfirmed"
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=500.0, refused_backoff_seconds=300.0)) == 0
+        # Immediate retry within backoff window is skipped (bounded retry, not every 60s).
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=560.0, refused_backoff_seconds=300.0)) == 0
+    assert len(calls) == 1
+    unconfirmed_recs = [
+        rec for rec in caplog.records if "event=person_delivery_refs_retry_unconfirmed" in rec.getMessage()
+    ]
+    assert len(unconfirmed_recs) == 1 and unconfirmed_recs[0].levelno == logging.WARNING
+    assert "event=person_delivery_refs_retry_refused" not in caplog.text
+
     # Once backoff expires, retry runs again and clears when accepted.
     mode["state"] = "ok"
-    assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=601.0, refused_backoff_seconds=300.0)) == 1
+    assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=801.0, refused_backoff_seconds=300.0)) == 1
     assert len(calls) == 2
     assert dlq_copies == {}
     assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
@@ -1724,14 +1756,19 @@ def test_c10_retry_loop_survives_unexpected_exception_and_continues(
     assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
 
 
-def test_c13_gateway_team_data_maps_permanent_refusals_and_transient_errors(
+def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transient_errors(
+    world: World,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C13: GatewayTeamData maps real not_allowed replies and permanent TeamCommandRefused codes to
-    refused=True (ERROR log), while handler_failed and TeamServicesUnavailable stay transient (WARNING)."""
+    """C13 + C03: GatewayTeamData maps signed not_allowed replies to REFUSED_BACKOFF (ERROR),
+    unsigned TeamCommandRefused headers (including invalid_body/not_allowed/handler_failed) to
+    UNCONFIRMED_BACKOFF (WARNING, never refused), and TeamServicesUnavailable to RETRY (WARNING),
+    and person_lifecycle backs off on unsigned invalid_body without hammering every 60s."""
 
+    from assistant_gateway.application.person_lifecycle import PersonTeamDataRetryDisposition
     from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
     from assistant_gateway.person_departure import GatewayTeamData
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs
 
     class _FakeRefs:
         def person_ref(self, person_id: str) -> str:
@@ -1740,52 +1777,61 @@ def test_c13_gateway_team_data_maps_permanent_refusals_and_transient_errors(
     class _FakeTeamCommands:
         def __init__(self, behavior: Any) -> None:
             self._behavior = behavior
+            self.calls = 0
 
         async def request(self, kind: str, payload: dict[str, Any], *, person_id: str) -> dict[str, Any]:
             assert kind == "team.delete_person_data"
+            self.calls += 1
             if isinstance(self._behavior, BaseException):
                 raise self._behavior
             return dict(self._behavior)
 
-    cases: list[tuple[str, Any, bool, int, str]] = [
+    cases: list[tuple[str, Any, PersonTeamDataRetryDisposition, int, str]] = [
         (
             "reply_not_allowed",
             {"outcome": "not_allowed", "message": "administrator required"},
-            True,
+            PersonTeamDataRetryDisposition.REFUSED_BACKOFF,
             logging.ERROR,
             "event=person_team_data_delete_refused",
         ),
         (
             "exc_not_allowed",
             TeamCommandRefused("team.delete_person_data", "not_allowed"),
-            True,
-            logging.ERROR,
-            "event=person_team_data_delete_refused",
+            PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
+            logging.WARNING,
+            "event=person_team_data_delete_unconfirmed",
         ),
         (
             "exc_invalid_body",
             TeamCommandRefused("team.delete_person_data", "invalid_body"),
-            True,
-            logging.ERROR,
-            "event=person_team_data_delete_refused",
+            PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
+            logging.WARNING,
+            "event=person_team_data_delete_unconfirmed",
+        ),
+        (
+            "exc_wrong_sender",
+            TeamCommandRefused("team.delete_person_data", "wrong_sender"),
+            PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
+            logging.WARNING,
+            "event=person_team_data_delete_unconfirmed",
         ),
         (
             "exc_handler_failed",
             TeamCommandRefused("team.delete_person_data", "handler_failed"),
-            False,
+            PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
             logging.WARNING,
-            "event=person_team_data_delete_unavailable",
+            "event=person_team_data_delete_unconfirmed",
         ),
         (
             "exc_unavailable",
             TeamServicesUnavailable("no responders"),
-            False,
+            PersonTeamDataRetryDisposition.RETRY,
             logging.WARNING,
             "event=person_team_data_delete_unavailable",
         ),
     ]
 
-    for label, behavior, expected_refused, expected_level, expected_event in cases:
+    for label, behavior, expected_disposition, expected_level, expected_event in cases:
         caplog.clear()
         test_logger = logging.getLogger(f"test.c13.{label}")
         team_data = GatewayTeamData(
@@ -1802,10 +1848,53 @@ def test_c13_gateway_team_data_maps_permanent_refusals_and_transient_errors(
                 )
             )
         assert result.problem is not None, label
-        assert result.refused is expected_refused, label
+        assert result.retry_disposition is expected_disposition, label
         assert expected_event in caplog.text, (label, caplog.text)
         matching = [rec for rec in caplog.records if expected_event in rec.getMessage()]
         assert matching and matching[0].levelno == expected_level, (label, matching)
+
+    # End-to-end through GatewayTeamData -> GatewayPersonLifecycle.retry_pending_departure_refs:
+    # unsigned invalid_body backs off and logs unconfirmed; signed not_allowed backs off and logs refused.
+    drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
+    mia_session = "telegram:chat-mia-c13-e2e"
+    world.gateway.upsert_session(
+        session_key=mia_session,
+        channel_name="telegram",
+        user_id="tg_mia_c13",
+        chat_id="chat-mia-c13-e2e",
+        conversation_id="conv_mia_c13",
+        last_task_id=None,
+        manager_agent_id=LEAD,
+        owner_canonical_user_id=MIA,
+    )
+    world.lifecycle._records._delivery_refs = drefs  # type: ignore[attr-defined]
+    fake_cmds = _FakeTeamCommands(TeamCommandRefused("team.delete_person_data", "invalid_body"))
+    world.lifecycle._team_data = GatewayTeamData(
+        team_commands=fake_cmds,  # type: ignore[arg-type]
+        references=_FakeRefs(),  # type: ignore[arg-type]
+    )
+    world.disable(ADAM, MIA)
+    fake_cmds.calls = 0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1000.0, refused_backoff_seconds=300.0)) == 0
+        # Inside backoff window: skipped (not retried at 60s).
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1060.0, refused_backoff_seconds=300.0)) == 0
+    assert fake_cmds.calls == 1
+    assert "event=person_team_data_delete_unconfirmed" in caplog.text
+    assert "event=person_delivery_refs_retry_unconfirmed" in caplog.text
+    assert "event=person_team_data_delete_refused" not in caplog.text
+    assert "event=person_delivery_refs_retry_refused" not in caplog.text
+
+    # After backoff expires, a signed not_allowed reply backs off and logs ERROR refused events.
+    fake_cmds._behavior = {"outcome": "not_allowed", "message": "administrator required"}
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1301.0, refused_backoff_seconds=300.0)) == 0
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1400.0, refused_backoff_seconds=300.0)) == 0
+    assert fake_cmds.calls == 2
+    assert "event=person_team_data_delete_refused" in caplog.text
+    assert "event=person_delivery_refs_retry_refused" in caplog.text
 
 
 def test_f18_pending_departure_refs_concurrent_record_and_exact_ref_clear(tmp_path: Path) -> None:

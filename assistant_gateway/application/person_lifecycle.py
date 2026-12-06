@@ -50,6 +50,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
 from assistant_gateway.domain.identity import PendingDepartureRefsRecord
@@ -158,6 +159,14 @@ class GatewayPersonRecords(Protocol):
         """Move the held folder back, run optional locked identity callback, and mark restored."""
 
 
+class PersonTeamDataRetryDisposition(StrEnum):
+    """How ``person_lifecycle`` retries an unfinished ``team.delete_person_data`` call."""
+
+    RETRY = "retry"
+    UNCONFIRMED_BACKOFF = "unconfirmed_backoff"
+    REFUSED_BACKOFF = "refused_backoff"
+
+
 @dataclass(frozen=True)
 class PersonTeamDataDeletionResult:
     """Outcome of deleting a departed person's blobs and dead-letter raw copies (``team.delete_person_data``)."""
@@ -169,7 +178,7 @@ class PersonTeamDataDeletionResult:
     dlq_copies_kept: int = 0
     continuing_in_background: bool = False
     problem: str | None = None
-    refused: bool = False
+    retry_disposition: PersonTeamDataRetryDisposition = PersonTeamDataRetryDisposition.RETRY
 
 
 @runtime_checkable
@@ -650,7 +659,7 @@ class GatewayPersonLifecycle:
                 len(refs),
             )
             return True
-        if result.refused:
+        if result.retry_disposition is PersonTeamDataRetryDisposition.REFUSED_BACKOFF:
             delay = self._record_departure_retry_backoff(
                 row.person_id,
                 now_m=now_m,
@@ -660,6 +669,22 @@ class GatewayPersonLifecycle:
             self._logger.error(
                 "Team services refused retrying departed-person delivery references; backing off. "
                 "event=person_delivery_refs_retry_refused person_id=%s actor_person_id=%s "
+                "backoff_seconds=%.0f message=%s",
+                row.person_id,
+                actor_id,
+                delay,
+                result.problem,
+            )
+        elif result.retry_disposition is PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF:
+            delay = self._record_departure_retry_backoff(
+                row.person_id,
+                now_m=now_m,
+                base_seconds=refused_backoff_seconds,
+                max_seconds=max_refused_backoff_seconds,
+            )
+            self._logger.warning(
+                "Retrying departed-person delivery references received an unsigned refusal header; backing off. "
+                "event=person_delivery_refs_retry_unconfirmed person_id=%s actor_person_id=%s "
                 "backoff_seconds=%.0f message=%s",
                 row.person_id,
                 actor_id,
@@ -988,4 +1013,5 @@ __all__ = [
     "HeldPersonData",
     "PersonStandingResult",
     "PersonTeamDataDeletionResult",
+    "PersonTeamDataRetryDisposition",
 ]
