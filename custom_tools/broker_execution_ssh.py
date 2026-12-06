@@ -3,10 +3,12 @@
 Sealbox-backed SSH credentials, ephemeral ``ssh-agent`` sockets, and live SSH
 sessions live inside the ``secure_tool_broker`` process (never in agent
 processes). This client posts each SSH action to ``POST /v1/tools/execution_ssh``
-with the active task's signed context (``trusted_broker_context``) so the
-broker's ``BrokerAccessGate`` verifies the calling process token, signed task
-context, and Cedar access under ``fn:execution_control`` before
-``SSHSessionBroker`` runs the operation.
+with the active task's signed context (``trusted_broker_context``) and the
+verified active hook call's ``call_operation_id``
+(``attach_active_call_operation_id``) so the broker's ``BrokerAccessGate``
+verifies the calling process token, signed task context, and fresh Cedar access
+under ``fn:execution_control`` while claiming any matching hook-held one-time
+use at most once before ``SSHSessionBroker`` runs the operation.
 """
 
 from __future__ import annotations
@@ -75,9 +77,7 @@ def _broker_connection() -> tuple[str, str]:
 
 
 def _trusted_context() -> dict[str, Any]:
-    from custom_agents.access_runtime import active_call_operation_id
-    from custom_tools.runtime_context import get_agent_ref
-    from custom_tools.secure_cli_tool import trusted_broker_context
+    from custom_tools.secure_cli_tool import attach_active_call_operation_id, trusted_broker_context
 
     context = trusted_broker_context(allow_system_work=False)
     if context is None or not ({"task_context", "schedule_run"} & context.keys()):
@@ -85,14 +85,7 @@ def _trusted_context() -> dict[str, Any]:
             "Brokered SSH operations require an active task working for a verified registered person.",
             error_code=REASON_TASK_CONTEXT_MISSING,
         )
-    agent = get_agent_ref()
-    operation_id = active_call_operation_id(agent) if agent is not None else None
-    if operation_id is not None:
-        # Carried from the verified active tool call (never model-chosen) so
-        # the broker's access gate can claim the hook's held one-time use once
-        # instead of spending a second use for the same tool call.
-        context = {**context, "call_operation_id": operation_id}
-    return context
+    return attach_active_call_operation_id(context)
 
 
 def _parse_error_response(status: int, raw: str) -> ExecutionSSHBrokerError:

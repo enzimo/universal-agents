@@ -727,6 +727,7 @@ async def _start_agent_bridge(
         inbox_ready=inbox_ready,
         custody_coordinator=coord,
         person_resolver=_resolve_person,
+        team_lead_id_provider=lambda: LEAD_AGENT_ID,
     )
     if agent_stub is not None:
         agent_stub._protocol1_work_bridge = bridge
@@ -1663,11 +1664,14 @@ async def test_live_step8_objectives_lifecycle_digest_blob_and_task_stop(
             status=ObjectiveStatus.ACTIVE,
             owner_agent_id=f"manager_scope:{TEAM}:{LEAD_TYPE}",
         )
-        # Attach an active worker task to obj_1.
+        # Attach an active delegated worker task to obj_1.
         obj_task_id = "task_s8_obj1_worker"
+        obj_root_id = "task_s8_obj1_root"
         _seed_live_task(
             ts["custody_repo"],
             task_id=obj_task_id,
+            parent_task_id=obj_root_id,
+            root_task_id=obj_root_id,
             person_ref=ALICE_REF,
             now=now,
             target_kind="agent",
@@ -1677,7 +1681,13 @@ async def test_live_step8_objectives_lifecycle_digest_blob_and_task_stop(
             objective_id=obj1_id,
             claim_by=(WORKER1_AGENT_ID, POOL_TYPE, "worker"),
         )
-        _add_tm_task(worker_tm, obj_task_id, to_routing_path=POOL_TYPE)
+        _add_tm_task(
+            worker_tm,
+            obj_task_id,
+            parent_task_id=obj_root_id,
+            root_task_id=obj_root_id,
+            to_routing_path=POOL_TYPE,
+        )
 
         # 1) objectives.list returns both objectives and offloads obj_1 details_file to UA1_BLOBS.
         listed = await _gw_command(
@@ -1881,9 +1891,12 @@ async def test_live_step8_people_set_standing_stops_work_transfers_schedules_and
         )
 
         alice_task_id = "task_s8_alice_running"
+        alice_root_id = "task_s8_alice_root"
         _seed_live_task(
             ts["custody_repo"],
             task_id=alice_task_id,
+            parent_task_id=alice_root_id,
+            root_task_id=alice_root_id,
             person_ref=ALICE_REF,
             now=now,
             target_kind="agent",
@@ -1892,7 +1905,13 @@ async def test_live_step8_people_set_standing_stops_work_transfers_schedules_and
             delivery_ref=ALICE_DELIVERY_REF,
             claim_by=(WORKER1_AGENT_ID, POOL_TYPE, "worker"),
         )
-        _add_tm_task(worker_tm, alice_task_id, to_routing_path=POOL_TYPE)
+        _add_tm_task(
+            worker_tm,
+            alice_task_id,
+            parent_task_id=alice_root_id,
+            root_task_id=alice_root_id,
+            to_routing_path=POOL_TYPE,
+        )
 
         # Seed a team schedule owned by Alice that must move to an administrator on departure.
         team_sched = _seed_schedule(

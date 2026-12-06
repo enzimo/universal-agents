@@ -697,6 +697,26 @@ class GatewayDeliveryProjection:
                 return matched
         return None
 
+    def is_registered_scheduled_target(
+        self,
+        *,
+        delivery_ref: str | None,
+        conversation_id: str | None = None,
+    ) -> bool:
+        """Return True iff ``delivery_ref`` matches a registered ``gateway_scheduled_targets`` row."""
+
+        if not delivery_ref or self._delivery_refs is None:
+            return False
+        return (
+            self._match_scheduled_target_session_ref(
+                delivery_ref=delivery_ref,
+                scheduled_job_id=None,
+                conversation_id=conversation_id,
+                expected_owner=None,
+            )
+            is not None
+        )
+
     def peek_session_for_delivery_ref(self, *, delivery_ref: str) -> SessionRecord | None:
         """Read-only lookup of a gateway session matching ``delivery_ref`` without side effects (F14)."""
 

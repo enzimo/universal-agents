@@ -4,8 +4,11 @@ Exa, Brave Search and this instance's Crawl4AI server need a key. The keys are
 linked accounts in the credential store (``http:exa``, ``http:brave-search``,
 ``http:crawl4ai`` in ``ua_definitions/access/tools/broker.yaml``), not
 environment variables. Each request goes to the broker's ``secure_requests``
-action: the broker's access gate checks the signed task context, decides the
-request with the access service (the three tools are in the ``internet`` set
+action with the verified active hook call's ``call_operation_id``
+(``attach_active_call_operation_id``): the broker's access gate checks the
+signed task context, decides the request fresh with the access service (claiming
+any matching hook-held one-time use for ``http:exa``, ``http:brave-search``, or
+``http:crawl4ai`` at most once; the three tools are in the ``internet`` set
 that every agent and person holds unless someone blocks it) and chooses the
 account link, the person's own first and then the team's. The broker then adds
 the key where the link says and sends the request.
@@ -132,7 +135,7 @@ def _broker_connection() -> tuple[str, str]:
 
 
 def _task_context() -> dict[str, Any]:
-    from custom_tools.secure_cli_tool import trusted_broker_context
+    from custom_tools.secure_cli_tool import attach_active_call_operation_id, trusted_broker_context
 
     context = trusted_broker_context(allow_system_work=True)
     if context is None or not ({"task_context", "schedule_run"} & context.keys()):
@@ -141,7 +144,7 @@ def _task_context() -> dict[str, Any]:
             "for. This is a runtime problem, not a missing key.",
             reason_code=REASON_NO_TASK_CONTEXT,
         )
-    return context
+    return attach_active_call_operation_id(context)
 
 
 def _post(url: str, body: Mapping[str, Any], token: str, timeout: float) -> dict[str, Any]:

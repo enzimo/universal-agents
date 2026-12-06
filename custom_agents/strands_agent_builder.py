@@ -25,6 +25,7 @@ from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_steering_runtime import RuntimeSteeringPlugin
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.tool_result_offloader import TaskAwareToolResultOffloader
+from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
 
 
 def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[LoadedTools] = None) -> StrandsParts:
@@ -43,8 +44,8 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     # agent loads the folders itself when the plugin starts with it.
     agent._refresh_skills_plugins()
 
-    # Prepare the full system prompt with agent status placeholder
-    full_system_prompt = agent.system_prompt
+    # Prepare the full system prompt with verified self-identity and generated topology contact_text.
+    full_system_prompt = ensure_agent_identity_and_topology_prompt(agent, agent.system_prompt)
     guardrails = RuntimeGuardrailsPlugin(
         structured_output_failure_threshold=agent.structured_output_failure_threshold,
         max_tool_calls=agent.max_tool_calls_per_task,

@@ -273,27 +273,39 @@ words. On an access request:
   is tied to the requesting agent type so another agent working on the same
   request cannot spend that approval first. When a single tool call needs
   more than one access decision (such as `code:unconfined`, saving a review
-  lesson to `fn:knowledge`, execution or SSH access checks, or opening
-  folders), all required checks on both sides are decided together so one-time
-  grants are used in one all-or-nothing step. A refused call, or a check that
-  only looks at access without running the tool, uses nothing on either side.
-  Whenever the agent side or the person side already holds lasting or standard
-  access for the call, that side keeps its one-time grant untouched. Once a
-  call's access checks pass, the one-time grants for that call stay used even
-  if the tool fails later for a non-access reason (such as a command exiting
-  with an error or the task being stopped). One use covers one tool call: a
-  one-time `code:unconfined` grant covers one `shell` or `python_env` call
-  (including all commands in that call), a one-time `fn:execution_control`
-  grant covers one allowed broker-backed SSH tool call across both the agent
-  check and the broker check, and a one-time folder or file-share grant covers
-  one tool call that may check or open several files in the folder, after which
-  the next tool call is refused. A block or a removal still takes effect at
-  once, even inside that call. Execution jobs and SSH sessions that rely on
-  held access (including polling a running command with
-  `get_execution_ssh_command`) require lasting access on both the agent and the
-  person rather than one-time approvals — if either side holds only a one-time
-  grant, the call is refused before anything is used, so give lasting access
-  (`Until I remove it` or a time limit) for those tools instead.
+  lesson to `fn:knowledge`, a web research call and its backing web service
+  `http:exa`, `http:brave-search`, or `http:crawl4ai`, a `set_up_tools` call
+  and its `procedure:tool_setup` check when the call reaches the broker,
+  execution or SSH access checks, or opening folders), all required checks on
+  both sides are decided together so one-time grants are used in one
+  all-or-nothing step. A refused call (including when a backing web service or
+  `procedure:tool_setup` is blocked or denied), or a check that only looks at
+  access without running the tool, uses nothing on either side. Whenever the
+  agent side or the person side already holds lasting or standard access for the
+  call, that side keeps its one-time grant untouched. Once a call's access
+  checks pass, the one-time grants for that call stay used even if the tool
+  fails later for a non-access reason (such as a command exiting with an error,
+  a missing or expired linked account, an unlisted host, or the task being
+  stopped). One use covers one tool call: a one-time `code:unconfined` grant
+  covers one `shell` or `python_env` call (including all commands in that call),
+  a one-time `fn:web_research`, `http:exa`, `http:brave-search`, `http:crawl4ai`,
+  or `internet` grant covers one allowed web research call across both the agent
+  check and the broker check, a one-time `fn:tool_setup` or
+  `procedure:tool_setup` grant covers one allowed `set_up_tools` call (when a
+  paused `set_up_tools` call resumes and finds its stored setup run, it makes no
+  broker request, so it is decided on `fn:tool_setup` alone, uses no
+  `procedure:tool_setup` grant, and is not affected by a `procedure:tool_setup`
+  block), a one-time `fn:execution_control` grant covers one allowed
+  broker-backed SSH tool call across both the agent check and the broker check,
+  and a one-time folder or file-share grant covers one tool call that may check
+  or open several files in the folder, after which the next tool call is
+  refused. A block or a removal still takes effect at once on every check that
+  the call actually runs. Execution jobs and SSH sessions that rely on held
+  access (including polling a running command with `get_execution_ssh_command`)
+  require lasting access on both the agent and the person rather than one-time
+  approvals — if either side holds only a one-time grant, the call is refused
+  before anything is used, so give lasting access (`Until I remove it` or a time
+  limit) for those tools instead.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 
@@ -591,7 +603,10 @@ Administrators turn internet access off with a [block](#blocking-access):
   whole `internet` set.
 
 The block applies from the next action; `/access unblock <block id>` turns
-internet access on again.
+internet access on again. Blocking an individual backing web service (`http:exa`,
+`http:brave-search`, or `http:crawl4ai`) refuses the matching web research tool
+call before it runs, leaving any one-time grant untouched and writing no
+research artifact.
 
 ## Files and folders
 
@@ -1874,7 +1889,10 @@ The task waits until everything is done, then continues on its own:
   explains which step is missing and who can do it, and ends the task.
 
 No access request or page is opened by the model itself: `set_up_tools` is the
-only way, and setting a tool up grants no access.
+only way, and setting a tool up grants no access. If `procedure:tool_setup` is
+blocked or denied for TeamLead or the person the task works for, `set_up_tools`
+is refused before it starts (rather than continuing without the broker's sign-in
+and account-link check), and any one-time grant stays unused.
 
 TeamLead does not check again each time: trusted code keeps each person's last
 known setup state per tool (from every tool call, setup page, `/link` and check,

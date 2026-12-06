@@ -956,7 +956,7 @@ def test_rebind_requests_and_finish_request_guards_on_postgres(
 def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(settings: StorageSettings) -> None:
     """F2: Under PostgreSQL write lock, a hook-held one-time use can be broker-claimed once and only for its scope."""
 
-    from storage.access_repository import GrantUseScope
+    from storage.access_repository import GrantUseScope, HeldUseMatch
 
     first, second = AccessRepository(settings), AccessRepository(settings)
     subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent")
@@ -989,11 +989,14 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
         operation_id="tool_call:pg-ssh-1",
         use_scopes={g_once.grant_id: hook_scope},
     ) == ((g_once.grant_id,), ())
+    broker_match = HeldUseMatch.for_scope(
+        hook_scope,
+        broker_claim=True,
+        allowed_operations=("open_execution_ssh_session",),
+    )
     assert first.held_grant_ids(
         "tool_call:pg-ssh-1",
-        scope=hook_scope,
-        require_unclaimed_broker=True,
-        allowed_operations=("open_execution_ssh_session",),
+        held_match=broker_match,
     ) == frozenset({g_once.grant_id})
 
     # Mismatched agent, task, person, tool, or operation must not match broker claim.
@@ -1007,9 +1010,11 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
         assert not first.use_held(
             g_once.grant_id,
             "tool_call:pg-ssh-1",
-            scope=bad_scope,
-            require_unclaimed_broker=True,
-            allowed_operations=(bad_scope.operation,),
+            held_match=HeldUseMatch.for_scope(
+                bad_scope,
+                broker_claim=True,
+                allowed_operations=(bad_scope.operation,),
+            ),
         )
 
     # Concurrent race of two broker claims for the same hook-held use: exactly one wins, the other conflicts.
@@ -1021,16 +1026,14 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
             at=NOW,
             operation_id="tool_call:pg-ssh-1",
             use_scopes={g_once.grant_id: hook_scope},
-            claim_broker_use=True,
-            allowed_operations=("open_execution_ssh_session",),
+            held_match=broker_match,
         ),
         lambda: second.consume_all(
             (g_once.grant_id,),
             at=NOW,
             operation_id="tool_call:pg-ssh-1",
             use_scopes={g_once.grant_id: hook_scope},
-            claim_broker_use=True,
-            allowed_operations=("open_execution_ssh_session",),
+            held_match=broker_match,
         ),
     )
     assert outcomes.count(((), (g_once.grant_id,))) == 1, outcomes
@@ -1058,8 +1061,7 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
         at=NOW,
         operation_id="tool_call:forged-pg",
         use_scopes={g_forged.grant_id: hook_scope},
-        claim_broker_use=True,
-        allowed_operations=("open_execution_ssh_session",),
+        held_match=broker_match,
     ) == ((g_forged.grant_id,), ())
     assert not first.use_held(g_forged.grant_id, "tool_call:forged-pg")
     with pytest.raises(AccessStoreConflict):
@@ -1068,15 +1070,14 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
             at=NOW,
             operation_id="tool_call:forged-pg",
             use_scopes={g_forged.grant_id: hook_scope},
-            claim_broker_use=True,
-            allowed_operations=("open_execution_ssh_session",),
+            held_match=broker_match,
         )
 
 
 def test_person_only_recorded_use_scope_isolation_and_both_sides_race_under_postgres(settings: StorageSettings) -> None:
     """C03e/A2: Under PostgreSQL, person-only recorded uses bind strictly to scope, and both-sides consume_all is atomic under race."""
 
-    from storage.access_repository import GrantUseScope
+    from storage.access_repository import GrantUseScope, HeldUseMatch
 
     first, second = AccessRepository(settings), AccessRepository(settings)
     person_subject = SubjectRefV1(kind=SubjectKind.USER, id=PERSON)
@@ -1113,8 +1114,10 @@ def test_person_only_recorded_use_scope_isolation_and_both_sides_race_under_post
         use_scopes={g_person_task.grant_id: person_scope},
     ) == ((g_person_task.grant_id,), ())
 
-    assert first.use_held(g_person_task.grant_id, "op-person-pg-1", scope=person_scope)
-    assert first.held_grant_ids("op-person-pg-1", scope=person_scope) == frozenset({g_person_task.grant_id})
+    assert first.use_held(g_person_task.grant_id, "op-person-pg-1", held_match=HeldUseMatch.for_scope(person_scope))
+    assert first.held_grant_ids("op-person-pg-1", held_match=HeldUseMatch.for_scope(person_scope)) == frozenset(
+        {g_person_task.grant_id}
+    )
     assert first.consume_all(
         (g_person_task.grant_id,),
         at=NOW,
@@ -1129,8 +1132,8 @@ def test_person_only_recorded_use_scope_isolation_and_both_sides_race_under_post
         GrantUseScope(team_id=TEAM, agent_id=None, task_id="work_pg_person", person_id="other_person", tool_id="folder:data/inbox", operation="read"),
         GrantUseScope(team_id="team_other", agent_id=None, task_id="work_pg_person", person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
     ):
-        assert not first.use_held(g_person_task.grant_id, "op-person-pg-1", scope=bad_scope)
-        assert first.held_grant_ids("op-person-pg-1", scope=bad_scope) == frozenset()
+        assert not first.use_held(g_person_task.grant_id, "op-person-pg-1", held_match=HeldUseMatch.for_scope(bad_scope))
+        assert first.held_grant_ids("op-person-pg-1", held_match=HeldUseMatch.for_scope(bad_scope)) == frozenset()
         with pytest.raises(AccessStoreConflict):
             first.consume_all(
                 (g_person_task.grant_id,),
@@ -1169,13 +1172,13 @@ def test_person_only_recorded_use_scope_isolation_and_both_sides_race_under_post
         operation_id="op-person-pg-2",
         use_scopes={g_person_only.grant_id: notask_scope},
     ) == ((g_person_only.grant_id,), ())
-    assert first.use_held(g_person_only.grant_id, "op-person-pg-2", scope=notask_scope)
+    assert first.use_held(g_person_only.grant_id, "op-person-pg-2", held_match=HeldUseMatch.for_scope(notask_scope))
     for bad_scope in (
         GrantUseScope(team_id=TEAM, agent_id="agent-1", task_id=None, person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
         GrantUseScope(team_id=TEAM, agent_id=None, task_id="work_pg_person", person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
         GrantUseScope(team_id=TEAM, agent_id=None, task_id=None, person_id="other_person", tool_id="folder:data/inbox", operation="read"),
     ):
-        assert not first.use_held(g_person_only.grant_id, "op-person-pg-2", scope=bad_scope)
+        assert not first.use_held(g_person_only.grant_id, "op-person-pg-2", held_match=HeldUseMatch.for_scope(bad_scope))
 
     # 3. Concurrent race on an agent + person one-time pair: one writer wins both, the other conflicts and leaves nothing half-spent.
     g_agent = first.create(
@@ -1235,12 +1238,237 @@ def test_person_only_recorded_use_scope_isolation_and_both_sides_race_under_post
         assert outcomes[0] == ((g_agent.grant_id, g_person.grant_id), ())
         assert first.get(g_agent.grant_id).uses_remaining == 0
         assert first.get(g_person.grant_id).uses_remaining == 0
-        assert first.held_grant_ids("op-race-pair-1", scope=pair_scope) == frozenset({g_agent.grant_id, g_person.grant_id})
-        assert first.held_grant_ids("op-race-pair-2", scope=pair_scope) == frozenset()
+        assert first.held_grant_ids("op-race-pair-1", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset(
+            {g_agent.grant_id, g_person.grant_id}
+        )
+        assert first.held_grant_ids("op-race-pair-2", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset()
     else:
         assert outcomes[1] == ((g_person.grant_id,), ())
         assert isinstance(outcomes[0], AccessStoreConflict)
         assert first.get(g_agent.grant_id).uses_remaining == 1
         assert first.get(g_person.grant_id).uses_remaining == 0
-        assert first.held_grant_ids("op-race-pair-1", scope=pair_scope) == frozenset()
-        assert first.held_grant_ids("op-race-pair-2", scope=pair_scope) == frozenset({g_person.grant_id})
+        assert first.held_grant_ids("op-race-pair-1", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset()
+        assert first.held_grant_ids("op-race-pair-2", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset(
+            {g_person.grant_id}
+        )
+
+
+def test_decide_all_backing_check_row_selection_and_broker_claim_under_postgres(
+    settings: StorageSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: Under PostgreSQL, decide_all records backing-check rows for http:* and procedure:tool_setup and broker claims once."""
+
+    from pathlib import Path
+
+    from access_catalog.catalog import load_catalog
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService, OperationCheck
+    from access_control.entities import AgentPrincipal, PersonPrincipal
+    from access_control.standard_grants import (
+        INTERNET_SET,
+        TEAM_LEAD_RUNTIME_SET,
+        standard_grants as real_standard_grants,
+    )
+    from custom_tools.call_arg_rules import (
+        EXA_SEARCH_URL,
+        TOOL_SETUP_BROKER_ACTION,
+        TOOL_SETUP_BROKER_PROVIDER,
+    )
+
+    binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    if not binary.exists():
+        pytest.skip("ua-cedar-authorizer binary is required for AccessService PostgreSQL test")
+
+    monkeypatch.setattr(
+        "access_control.decisions.standard_grants",
+        lambda team_id: [
+            g
+            for g in real_standard_grants(team_id)
+            if not (g.target.kind is TargetKind.TOOL_SET and g.target.id in {INTERNET_SET, TEAM_LEAD_RUNTIME_SET})
+        ],
+    )
+
+    repo = AccessRepository(settings)
+    catalog = load_catalog(None)
+    cedar = CedarAccessClient(binary=str(binary))
+    try:
+        service = AccessService(store=repo, catalog=catalog, cedar=cedar, team_id=TEAM, clock=lambda: NOW)
+        person = PersonPrincipal(person_id=PERSON, team_id=TEAM, roles=("owner",))
+        worker = AgentPrincipal(
+            agent_id="agent-pg-worker-1",
+            agent_type="WebResearchAgent",
+            team_id=TEAM,
+            role="worker",
+            work_id="work_pg_web",
+        )
+        lead = AgentPrincipal(
+            agent_id="agent-pg-lead-1",
+            agent_type="TeamArchitect",
+            team_id=TEAM,
+            role="team_lead",
+            work_id="work_pg_setup",
+        )
+
+        # 1. 2-use tool_set:internet grant: decide_all bundles fn:web_research#exa_search + http:exa#route:search
+        #    (broker_claimable=True) -> stores (http:exa, route:search), broker claims once, replay spends 2nd use.
+        g_internet = service.grant_by_person(
+            person,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{worker.agent_type}"),
+                target=TargetRefV1(kind=TargetKind.TOOL_SET, id=INTERNET_SET),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=worker.work_id,
+                uses_remaining=2,
+                for_person_id=person.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=person.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        fn_web_res = catalog.resolve_function("exa_search", {"query": "postgres"})
+        exa_res = catalog.resolve_http("POST", EXA_SEARCH_URL)
+        op_web = "tool_call:pg-exa-1"
+        hook_web = service.decide_all(
+            agent=worker,
+            person=person,
+            checks=(
+                OperationCheck(resolution=fn_web_res, hand_on_for_task=True),
+                OperationCheck(resolution=exa_res, hand_on_for_task=True, broker_claimable=True),
+            ),
+            task_id=worker.work_id,
+            consume=True,
+            operation_id=op_web,
+        )
+        assert all(d.allowed for d in hook_web)
+        assert repo.get(g_internet.grant_id).uses_remaining == 1
+        with repo._connect() as conn:
+            web_rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT tool_id, operation, broker_claimed_at FROM access_grant_uses WHERE grant_id=%s",
+                    (g_internet.grant_id,),
+                ).fetchall()
+            ]
+        assert len(web_rows) == 1
+        assert (web_rows[0]["tool_id"], web_rows[0]["operation"]) == ("http:exa", "route:search")
+        assert web_rows[0]["broker_claimed_at"] is None
+
+        broker_web = service.decide(
+            agent=worker,
+            person=person,
+            resolution=exa_res,
+            task_id=worker.work_id,
+            consume=True,
+            operation_id=op_web,
+            claim_broker_use=True,
+            allowed_source_operations=(exa_res.operation,),
+        )
+        assert broker_web.allowed
+        assert repo.get(g_internet.grant_id).uses_remaining == 1
+        with repo._connect() as conn:
+            claimed_row = dict(
+                conn.execute(
+                    "SELECT tool_id, operation, broker_claimed_at FROM access_grant_uses WHERE grant_id=%s",
+                    (g_internet.grant_id,),
+                ).fetchone()
+            )
+        assert claimed_row["broker_claimed_at"] is not None
+
+        # A second broker call with the same operation_id cannot re-claim; it spends the 2nd use.
+        broker_web_replay = service.decide(
+            agent=worker,
+            person=person,
+            resolution=exa_res,
+            task_id=worker.work_id,
+            consume=True,
+            operation_id=op_web,
+            claim_broker_use=True,
+            allowed_source_operations=(exa_res.operation,),
+        )
+        assert broker_web_replay.allowed
+        assert repo.get(g_internet.grant_id).uses_remaining == 0
+
+        # 2. 2-use tool_set:team_lead_runtime grant: decide_all bundles fn:tool_setup + procedure:tool_setup#status
+        #    (broker_claimable=True) -> stores (procedure:tool_setup, status), broker claims once, hook resume keeps it.
+        g_lead = service.grant_by_person(
+            person,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{lead.agent_type}"),
+                target=TargetRefV1(kind=TargetKind.TOOL_SET, id=TEAM_LEAD_RUNTIME_SET),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=lead.work_id,
+                uses_remaining=2,
+                for_person_id=person.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=person.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        fn_setup_res = catalog.resolve_function("set_up_tools", {"tool_ids": ["http:exa"]})
+        proc_setup_res = catalog.resolve_broker_action(
+            TOOL_SETUP_BROKER_PROVIDER, TOOL_SETUP_BROKER_ACTION, {}
+        )
+        op_setup = "tool_call:pg-setup-1"
+        hook_setup = service.decide_all(
+            agent=lead,
+            person=person,
+            checks=(
+                OperationCheck(resolution=fn_setup_res, hand_on_for_task=True),
+                OperationCheck(resolution=proc_setup_res, hand_on_for_task=True, broker_claimable=True),
+            ),
+            task_id=lead.work_id,
+            consume=True,
+            operation_id=op_setup,
+        )
+        assert all(d.allowed for d in hook_setup)
+        assert repo.get(g_lead.grant_id).uses_remaining == 1
+        with repo._connect() as conn:
+            setup_rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT tool_id, operation, broker_claimed_at FROM access_grant_uses WHERE grant_id=%s",
+                    (g_lead.grant_id,),
+                ).fetchall()
+            ]
+        assert len(setup_rows) == 1
+        assert (setup_rows[0]["tool_id"], setup_rows[0]["operation"]) == ("procedure:tool_setup", "status")
+        assert setup_rows[0]["broker_claimed_at"] is None
+
+        broker_setup = service.decide(
+            agent=lead,
+            person=person,
+            resolution=proc_setup_res,
+            task_id=lead.work_id,
+            consume=True,
+            operation_id=op_setup,
+            claim_broker_use=True,
+            allowed_source_operations=(proc_setup_res.operation,),
+        )
+        assert broker_setup.allowed
+        assert repo.get(g_lead.grant_id).uses_remaining == 1
+        with repo._connect() as conn:
+            claimed_setup = dict(
+                conn.execute(
+                    "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id=%s",
+                    (g_lead.grant_id,),
+                ).fetchone()
+            )
+        assert claimed_setup["broker_claimed_at"] is not None
+
+        # In-process hook resume (only fn:tool_setup, no broker_claim) still recognizes the held use.
+        resumed_setup = service.decide_all(
+            agent=lead,
+            person=person,
+            checks=(OperationCheck(resolution=fn_setup_res, hand_on_for_task=True),),
+            task_id=lead.work_id,
+            consume=True,
+            operation_id=op_setup,
+        )
+        assert all(d.allowed for d in resumed_setup)
+        assert repo.get(g_lead.grant_id).uses_remaining == 1
+    finally:
+        cedar.close()

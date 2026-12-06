@@ -44,9 +44,7 @@ from custom_agents.structured_llm_messages import (
     NoOpAction,
     ScheduleMessageAction,
     SecureCredentialCollectionAction,
-    SendMessageAction,
     SignupAutomationAction,
-    StructuredLLMResponse,
     StructuredAgentTurnDecision,
     StructuredScheduledMessagePayload,
     StructuredTaskPayload,
@@ -214,8 +212,6 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
         return CommsMessage(msg_content=action.secure_credential_collection_request)
     if isinstance(action, SignupAutomationAction):
         return CommsMessage(msg_content=action.signup_automation_request)
-    if isinstance(action, SendMessageAction):
-        return action.message.to_comms_message()
     return None
 
 
@@ -859,37 +855,30 @@ def _turn_decision_from_comms_message(
                 )
             ]
         )
-    if payload.__class__.__name__ == "AgentCreationRequest":
-        raise RuntimeError("Unsupported final LLM message type AgentCreationRequest")
-    payload_field_by_name = {
-        "AgentStatus": "agent_status",
-        "ControlInstruction": "control_instruction",
-        "NoOpMessage": "no_op_message",
-        "SecureCredentialCollectionRequest": "secure_credential_collection_request",
-        "SecureCredentialCollectionResult": "secure_credential_collection_result",
-        "SignupAutomationRequest": "signup_automation_request",
-        "SignupAutomationResult": "signup_automation_result",
-        "SystemStatusMessage": "system_status_message",
-    }
-    payload_name = payload.__class__.__name__
-    payload_field = payload_field_by_name.get(payload_name)
-    if payload_field is None:
+    if isinstance(payload, SecureCredentialCollectionRequest):
         return StructuredAgentTurnDecision(
             actions=[
-                NoOpAction(
-                    reason=(
-                        f"Unsupported runtime payload {payload_name} could not be converted "
-                        "into a turn action."
-                    )
+                SecureCredentialCollectionAction(
+                    secure_credential_collection_request=payload
                 )
             ]
         )
+    if isinstance(payload, SignupAutomationRequest):
+        return StructuredAgentTurnDecision(
+            actions=[SignupAutomationAction(signup_automation_request=payload)]
+        )
+    if payload.__class__.__name__ == "NoOpMessage":
+        reason = str(getattr(payload, "info_message", "") or "").strip() or "No runtime action requested."
+        return StructuredAgentTurnDecision(actions=[NoOpAction(reason=reason)])
+    if payload.__class__.__name__ == "AgentCreationRequest":
+        raise RuntimeError("Unsupported final LLM message type AgentCreationRequest")
+    payload_name = payload.__class__.__name__
     return StructuredAgentTurnDecision(
         actions=[
-            SendMessageAction(
-                message=StructuredLLMResponse(
-                    selected_message_type=payload_name,
-                    **{payload_field: payload},
+            NoOpAction(
+                reason=(
+                    f"Unsupported runtime payload {payload_name} could not be converted "
+                    "into a turn action."
                 )
             )
         ]
@@ -1044,8 +1033,10 @@ async def _schedule_turn_action_recovery(
         reason=f"Action {action_id} failed before later actions ran.",
     )
 
-    # Another attempt would meet the same refusal (custom_agents.turn_action_refusal).
-    refused = isinstance(exc, TurnActionRefused)
+    # Another attempt would meet the same refusal (custom_agents.turn_action_refusal or Layer 2 topology guard, C28).
+    from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
+
+    refused = isinstance(exc, (TurnActionRefused, TopologyEdgeNotAllowedError))
     automatic_retry_phases = {"persist", "publish", "post_publish_finalize"}
     if (
         not refused
@@ -1480,12 +1471,10 @@ async def _execute_turn_action_record(
         ),
         route_response_to_self=False,
         agent_id=self.id,
-        agent_name=self.name,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     parsed_comms_snapshot = self._parsed_comms_routing_snapshot(comms_message, header)
     if (
@@ -1504,7 +1493,6 @@ async def _execute_turn_action_record(
         incoming_meta=incoming_meta,
         content=content,
         from_agent_name=self.name,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     self._validate_outbound_request_routing(
         content=content,
@@ -1843,7 +1831,9 @@ async def _execute_turn_action_record(
         # The model's schedule schema leaves routing to trusted runtime code.
         # Supplying it here is normal construction, not a malformed-message repair.
         if content.payload_header is None:
-            content.payload_header = incoming_header.model_copy(deep=True)
+            content.payload_header = incoming_header.model_copy(
+                deep=True, update={"verified_issuer_kind": None}
+            )
         if content.payload_meta is None:
             content.payload_meta = incoming_meta.model_copy(deep=True)
         # A model's action only creates a schedule; changes to existing ones go
@@ -1872,12 +1862,8 @@ async def _execute_turn_action_record(
         header=header,
         incoming_header=incoming_header,
         incoming_meta=incoming_meta,
-        agent_id_by_name=self._agent_id_by_name,
-        named_agent_type_queue_map=self.named_agent_type_queue_map,
-        team_id=self.team_id,
         logger=self._logger,
         agent_id=self.id,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record,

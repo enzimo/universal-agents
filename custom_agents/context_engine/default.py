@@ -39,6 +39,10 @@ from custom_agents.prompt_context_sanitization import (
     render_current_request_context,
     render_incoming_message_summary,
 )
+from custom_agents.verified_sender import (
+    render_verified_sender_line,
+    resolve_verified_sender,
+)
 from custom_agents.token_estimation import count_text_tokens
 from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
 from custom_agents.workspace_prompt_context import build_workspace_turn_context
@@ -58,6 +62,12 @@ def _no_person_role_context(_meta: MessageMeta) -> str:
 
 
 def _no_team_view_context(_meta: MessageMeta) -> Any:
+    return ""
+
+
+def _default_verified_sender_line(
+    _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
+) -> str:
     return ""
 
 
@@ -81,6 +91,9 @@ class ContextEngineAdapters:
     # Person-scoped, change-only UA1_TEAM_VIEW_<team> digest
     # (custom_agents.team_view_reader.team_view_digest_for_agent); returns text or TeamViewDigestResult.
     build_team_view_context: Callable[[MessageMeta], Any] = _no_team_view_context
+    # Code-built verified sender line derived strictly from verified frame/thread/roster/people
+    # facts (custom_agents.verified_sender.build_verified_sender_line_for_agent), never meta.from_agent_name.
+    build_verified_sender_line: Callable[[Any, Any, Any, Optional[str]], str] = _default_verified_sender_line
 
 
 class DefaultContextEngine:
@@ -266,11 +279,17 @@ class DefaultContextEngine:
             if incoming_task is not None
             else ""
         )
+        verified_sender_line = self._resolve_verified_sender_line(request)
+        incoming_message_context = self._render_incoming_message_context(
+            request,
+            verified_sender_line=verified_sender_line,
+        )
         if incoming_task is not None:
             current_request_context = render_current_request_context(
                 incoming_task,
                 request.incoming_meta,
                 continuing=bool(earlier_turn_work),
+                verified_sender_line=verified_sender_line,
             )
             if current_request_context:
                 sections.append(
@@ -394,7 +413,7 @@ class DefaultContextEngine:
                 if request.incoming_content.parent_task_id is None and getattr(request.incoming_meta, "conversation_id", None):
                     available_thread_tokens = self._available_thread_tokens(
                         sections=sections,
-                        incoming_message_summary=self._render_incoming_message_context(request),
+                        incoming_message_summary=incoming_message_context,
                         pending_pinned_texts=[execution_digest, markdown_summary, attachment_inventory],
                     )
                     rendered_thread = self.thread_renderer.render(
@@ -465,7 +484,6 @@ class DefaultContextEngine:
                     source="TaskManager.render_task_runtime_timing_markdown",
                 )
 
-        incoming_message_context = self._render_incoming_message_context(request)
         self._append_prompt_section(
             sections,
             prompt_parts,
@@ -794,11 +812,44 @@ class DefaultContextEngine:
             estimated_tokens=self.estimate_tokens(text),
         )
 
-    def _render_incoming_message_context(self, request: ContextAssemblyRequest) -> str:
+    def _resolve_verified_sender_line(self, request: ContextAssemblyRequest) -> str:
+        custom_line = self.adapters.build_verified_sender_line(
+            request.incoming_content,
+            request.incoming_header,
+            request.incoming_meta,
+            request.execution_task_id,
+        )
+        if custom_line:
+            return custom_line
+        verified_person_id = self.adapters.verified_person_of(request.identity_meta)
+        return render_verified_sender_line(
+            resolve_verified_sender(
+                content=request.incoming_content,
+                header=request.incoming_header,
+                meta=request.incoming_meta,
+                receiver_agent_id=self.agent_id,
+                receiver_is_lead=self.is_team_lead,
+                verified_person_id=verified_person_id,
+                task_id=request.execution_task_id,
+            )
+        )
+
+    def _render_incoming_message_context(
+        self,
+        request: ContextAssemblyRequest,
+        *,
+        verified_sender_line: Optional[str] = None,
+    ) -> str:
+        resolved_line = (
+            verified_sender_line
+            if verified_sender_line is not None
+            else self._resolve_verified_sender_line(request)
+        )
         return render_incoming_message_summary(
             content=request.incoming_content,
             header=request.incoming_header,
             meta=request.incoming_meta,
+            verified_sender_line=resolved_line,
         )
 
     def _render_task_runtime_timing_context(self, request: ContextAssemblyRequest) -> str:

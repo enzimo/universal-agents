@@ -241,11 +241,10 @@ tools:
 
   - tool_id: fn:communication
     provider: communication
-    display_name: Messages to people and agents
-    description: Send the person a notification while you work, or a structured message to another agent.
+    display_name: Messages to the person
+    description: Send the person a notification while you work.
     tool_sets: [agent_runtime]
     functions:
-      send_message: write
       notify_user: write
 
   # Conversations and memory are split by who needs them (as the tool groups
@@ -870,11 +869,9 @@ tools:
 
 # Functions that keep a catalog level (every function needs one) but are never
 # offered to models: agents' tool lists follow their grants (access Phase 7),
-# and no agent was ever given these. send_message is the raw transport (agents
-# use the typed task and escalation tools); the context-epoch tools and
+# and no agent was ever given these. The context-epoch tools and
 # get_current_task_status are internal views kept for runtime code and tests.
 not_offered:
-  - send_message
   - get_context_status
   - compact_conversation_context
   - list_context_epochs

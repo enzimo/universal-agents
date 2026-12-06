@@ -137,13 +137,6 @@ async def send_control_status_response(
 
     response_key = await resolve_requester_routing_key(
         incoming_header=msg_header,
-        incoming_meta=msg_meta,
-        agent_id_by_name=agent._agent_id_by_name,
-        named_agent_type_queue_map=agent.named_agent_type_queue_map,
-        team_id=agent.team_id,
-        logger=agent._logger,
-        agent_id=agent.id,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     if not response_key:
         agent._logger.warning(
@@ -200,31 +193,24 @@ async def send_task_cancel_response(
         incoming_meta=msg_meta,
         content=cancelled_task,
         from_agent_name=agent.name,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     header = await construct_header(
         comms_message=CommsMessage(msg_content=cancelled_task, msg_meta=cancel_meta),
         explicit_to_path=None,
         route_response_to_self=False,
         agent_id=agent.id,
-        agent_name=agent.name,
         team_id=agent.team_id,
         named_agent_type_queue_map=agent.named_agent_type_queue_map,
         agent_id_by_name=agent._agent_id_by_name,
         logger=agent._logger,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     routing_key = await resolve_outgoing_routing(
         content=cancelled_task,
         header=header,
         incoming_header=msg_header,
         incoming_meta=msg_meta,
-        agent_id_by_name=agent._agent_id_by_name,
-        named_agent_type_queue_map=agent.named_agent_type_queue_map,
-        team_id=agent.team_id,
         logger=agent._logger,
         agent_id=agent.id,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     from custom_agents.protocol1_work import send_agent_outbound
 

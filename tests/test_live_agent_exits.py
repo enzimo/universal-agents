@@ -303,6 +303,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             lead_bridge = create_agent_protocol1_work_bridge(
                 team_id=TEAM,
                 agent_id=lead_id,
+                agent_role="lead",
                 outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
                 replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"agent:{TEAM}:{lead_id}"),
                 js=lambda: jetstream_for_host(lead_host.host.live),
@@ -315,6 +316,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
             worker_bridge = create_agent_protocol1_work_bridge(
                 team_id=TEAM,
                 agent_id=worker_id,
+                agent_role="worker",
                 outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
                 replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"agent:{TEAM}:{worker_id}"),
                 js=lambda: jetstream_for_host(worker_host.host.live),
@@ -322,6 +324,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
                 identity_provider=lambda: worker_host.host.live.identity,
                 on_task_request=lambda *_args, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW),
                 team_custody_repo=custody_repo,
+                team_lead_id_provider=lambda: lead_id,
                 owns_outbox_drainer=False,
             )
             lead._protocol1_work_bridge = lead_bridge

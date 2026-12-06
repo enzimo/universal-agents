@@ -1243,7 +1243,8 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
     )
     assert base_rendered.visible_turn_count == 1
     assert "Hi, what is on my schedule today?" in base_rendered.text
-    assert len(base_rendered.text) < 250
+    # Fenced earlier-turn markers (Phase 4 Step 2) add ~21 chars around the two short turns.
+    assert len(base_rendered.text) < 320
 
     # 2. Queue and dispatch both 10-fact summary jobs (coremem + usermem) and admit them,
     #    plus admit a conversation-review turn and a prefix-only review turn on the same thread.

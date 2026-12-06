@@ -429,12 +429,10 @@ async def _create_subtask_request(
         explicit_to_path=exact_route,
         route_response_to_self=True,
         agent_id=self.id,
-        agent_name=self.name,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     try:
         self._validate_outbound_request_routing(

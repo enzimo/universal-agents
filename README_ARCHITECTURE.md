@@ -2859,24 +2859,39 @@ requester's approval.
 
 When one tool call needs more than one access decision — `shell` or `python_env`
 running with `code:unconfined`, `resolve_after_action_report_review` saving a
-lesson to `fn:knowledge`, execution job activation or SSH session tools calling
-`ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose guard call
-depends on in-broker tracked command state), or a file-using tool (including
-`upload_execution_ssh_bundle`) checking folders — the hook bundles every
-required check into one `AccessService.decide_all` call through
-`custom_agents/call_access_checks.py` (using shared `custom_tools/call_arg_rules.py`,
-`assistant_gateway/attachments.py`, and `custom_tools/path_rules.py` helpers so
-`code:unconfined` and `fn:knowledge` are added only after the same cheap input
-and state checks the tool runs first, running the real `ExecutionAccessGuard`
-and local invalid-path refusal via `before_consume` projected past pending
-spends on both sides whenever one-time grants would be consumed and exact
-inputs can be built — with `ExecutionAccessGuard._decide_for_holder` passing
-`include_one_time=False` so held-access jobs and SSH sessions resting on any
-number of one-time agent or person grants are refused before anything is spent —
-and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
-primary/extra checks would spend a one-time grant or an active one-time
-folder/file grant exists for the task). A refused secondary decision or invalid
-planned path therefore leaves every one-time grant unspent. For allowed calls, the hook pushes the
+lesson to `fn:knowledge`, `fn:web_research` tools (`exa_search`,
+`exa_get_contents`, `brave_web_search_artifact`, `brave_llm_context_artifact`,
+`capture_web_screenshot`) calling backing broker web services (`http:exa`,
+`http:brave-search`, `http:crawl4ai`), `set_up_tools` calling
+`procedure:tool_setup#status` when the call reaches the broker (a resumed
+`set_up_tools` call that finds its stored run makes no broker call, so it is
+decided on `fn:tool_setup` alone, spends no `procedure:tool_setup` use, and is
+not stopped by a `procedure:tool_setup` block), execution job activation or SSH session tools
+calling `ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose
+guard call depends on in-broker tracked command state), or a file-using tool
+(including `upload_execution_ssh_bundle`) checking folders — the hook bundles
+every required check into one `AccessService.decide_all` call through
+`custom_agents/call_access_checks.py` (using Strands'
+`selected_tool._metadata.validate_input` — logging
+`event=backing_check_input_unvalidated` when a non-`None` tool lacks it — and
+shared `custom_tools/call_arg_rules.py`, `assistant_gateway/attachments.py`, and
+`custom_tools/path_rules.py` helpers so `code:unconfined`, `fn:knowledge`, and
+`broker_claimable=True` backing broker checks are added only after the same
+cheap input and state checks the tool runs first, running the real
+`ExecutionAccessGuard` and local invalid-path refusal via `before_consume`
+projected past pending spends on both sides whenever one-time grants would be
+consumed and exact inputs can be built — with
+`ExecutionAccessGuard._decide_for_holder` passing `include_one_time=False` so
+held-access jobs and SSH sessions resting on any number of one-time agent or
+person grants are refused before anything is spent — and evaluating folder
+checks lazily via `extra_checks_if_consuming` whenever primary/extra checks
+would spend a one-time grant or an active one-time folder/file grant exists for
+the task). A refused secondary or backing-tool decision or invalid planned path
+therefore leaves every one-time grant unspent; when one grant (such as a
+tool-set grant) covers both the primary function check and a `broker_claimable`
+backing check, `decide_all` records the backing `(tool_id, operation)` on
+`access_grant_uses` so the broker can claim that exact row once. For allowed
+calls, the hook pushes the
 call's `operation_id` onto `ActiveToolCall` (`custom_tools/runtime_context.py`,
 pushing `operation_id=None` for undecided calls so nested `run_tool_script` calls
 never inherit an outer id), and `custom_agents/code_access.py`,
@@ -2901,19 +2916,27 @@ restart all find the grant used: a paused call lives only in its process, so a
 restart never resumes it, and its use stays spent. The use is still taken at
 the decision, before the call runs, because that guarded update is what stops
 two sibling calls from both passing on one use. Once a call passes its access
-checks, a later non-access failure (such as a command error or task stop) still
-uses up those one-time grants. For broker-backed `fn:execution_control` SSH
-tools (`custom_tools/broker_execution_ssh.py`), trusted runtime code carries
-the active hook call's `operation_id` (`call_operation_id`, never model-chosen)
-in the broker request context. `secure_tool_broker/access_gate.py` still evaluates Cedar fresh (blocks,
-revocations, levels, and person side) and claims matching hook-held
-`access_grant_uses` rows on both sides (agent and person, bound to team, agent,
-task, person, tool, and allowed operation) in one `consume_all` transaction at
-most once (`broker_claimed_at`), so agent and person one-time
-`fn:execution_control` grants spend once across hook and broker while
-mismatched, forged, or replayed ids cannot reuse a held use (and direct broker
-callers without a hook continue to spend agent and person one-time grants once
-normally). Other broker
+checks, a later non-access failure (such as a command error, missing or expired
+linked account, unlisted host, or task stop) still uses up those one-time
+grants. For broker-backed `fn:execution_control` SSH tools
+(`custom_tools/broker_execution_ssh.py`), `fn:web_research` HTTP tools
+(`custom_tools/broker_web_requests.py`), and `set_up_tools`
+(`custom_tools/tool_setup_check.py`), trusted runtime code attaches the active
+hook call's `operation_id` via
+`custom_tools/secure_cli_tool.py::attach_active_call_operation_id`
+(`call_operation_id`, never model-chosen, never attached by
+`trusted_broker_context` for `secure_cli` or `model_keys`) in the broker request
+context. `secure_tool_broker/access_gate.py` still evaluates Cedar fresh
+(blocks, revocations, levels, and person side) and, for its explicit 5-tool
+allowlist (`fn:execution_control`, `http:exa`, `http:brave-search`,
+`http:crawl4ai`, `procedure:tool_setup`), claims matching hook-held
+`access_grant_uses` rows on both sides (agent and person) via
+`storage.access_repository.HeldUseMatch` (bound to team, agent, task, person,
+tool, and allowed operation) in one `consume_all` transaction at most once
+(`broker_claimed_at`), so agent and person one-time grants spend once across
+hook and broker while mismatched, forged, or replayed ids cannot reuse a held
+use (and direct broker callers without a hook continue to spend agent and person
+one-time grants once normally). Other broker
 actions are decided once at the broker gate without a hook call id. It skips calls the
 broker decides, Strands' structured-output tool (the turn answer), and names the
 agent has no tool for: nothing runs for those, and Strands answers "Unknown
@@ -5101,8 +5124,38 @@ this model remain (`assistant_cli.py execution-retire-old-records`).
 
 ## Gateway, tools, and models
 
-The runtime sets message sender names from the sending agent. New delegated
-tasks use `delegate_task`; `send_message` handles other structured messages.
+The runtime sets message sender identity strictly from verified Protocol 1 frame
+and store metadata (`custom_agents.verified_sender`); raw `send_message` (tool
+and `SendMessageAction`) and model-facing `StructuredLLMResponse.msg_meta` are
+deleted so models emit only typed turn actions (`delegate_task`, `task_response`,
+`task_query`, `schedule_message`, `secure_credential_collection_request`,
+`signup_automation_request`, `noop`).
+Every admitted task writes a durable per-task thread record
+(`custom_agents.thread_records`, `storage.thread_record_sql`, SQLite
+`synchronous=FULL` + PostgreSQL compatible) with verified requester, requester
+role, opaque `person_ref`, `delivery_ref`, `root_task_id`, `parent_task_id`,
+`origin`, authority binding, `topology` (default `hub_and_spoke`, configured via
+`agent.allowed_topologies` and published to `UA1_TEAM_VIEW_<team>`),
+`intent_version`, and indexed delegations/questions. Non-named reply and question
+routes resolve deterministically from the thread record without unverified name
+fallbacks (`custom_agents.message_routing` fails with `OutgoingRoutingError`
+instead of guessing from `from_agent_name` or leaving `NULL_ROUTE`).
+Registry-driven routing and 3-layer `hub_and_spoke` topology enforcement
+(`custom_agents.protocol1_routing`, backed by `custom_messages.wire.kinds.KINDS`
+and `custom_messages.wire.topology.edge_allowed`) guard every message at:
+(1) model tool/action exposure plus verified self-identity and generated
+`contact_text` from `team-topologies.yaml` in every agent system prompt,
+(2) sending-host pre-publish checks (returning a plain tool refusal for
+`notify_user` in delegated work without failing the task), and
+(3) receiving-host admission checks on agent and gateway edge queues that refuse
+disallowed edges with durable `delivery.refused(reason='edge_not_allowed')` while
+preserving `fixed_rules` (direct `schedule_run`/`system_work` output to person,
+`task.probe` on `down`, and `access.request` to `team_services`).
+Every prompt renderer replaces self-claimed `from_agent_name` with a code-built
+`Verified Sender:` line derived from thread records, verified issuer roles,
+`TeamViewReader` roster, or verified people directory, and wraps all untrusted
+sender-written text inside `<<<BEGIN ...>>>` / `<<<END ...>>>` fences with
+per-line `> ` quoting (`custom_agents.verified_sender.render_fenced_message_content`).
 Delegated results must match the saved parent and the worker holding the task.
 Active custody, then the completed-task archive, verifies admitted work even
 when its claim announcement was lost. Claims cannot override those records.
