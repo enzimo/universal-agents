@@ -295,7 +295,14 @@ class RuntimeSnapshotCoordinator:
         work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> Optional[ReplayStatus]:
         if not self.task_state.tasks:
-            self.runtime_state_store.clear_task_runtime(owner_agent_id)
+            if work_ledger_changes is not None and not work_ledger_changes.is_empty:
+                self.runtime_state_store.clear_task_runtime(
+                    owner_agent_id,
+                    team_id=self.identity.team_id,
+                    work_ledger_changes=work_ledger_changes,
+                )
+            else:
+                self.runtime_state_store.clear_task_runtime(owner_agent_id)
             self._holds_custody = False
             self._saved_task_ids = frozenset()
             return None

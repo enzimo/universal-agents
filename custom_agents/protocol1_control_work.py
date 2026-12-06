@@ -84,7 +84,7 @@ from custom_messages.enums import (
     TaskSteeringType,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import FrameRefused, VerifiedFrame
+from custom_messages.wire.frame import FrameRefused, VerifiedFrame, body_model
 from custom_messages.wire.models import AccessDecisionBody
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.blob_errors import MAX_TASK_ATTACHMENT_BYTES
@@ -327,6 +327,20 @@ class DecodedAccessDecision:
 
 
 @dataclass(frozen=True)
+class DecodedLedgerFact:
+    """Decoded agent-side representation of a verified protocol 1 ``ledger.fact`` frame (A2)."""
+
+    fact_id: str
+    task_id: Optional[str]
+    fact_type: str
+    fact: dict[str, Any]
+    body: dict[str, Any]
+    sender_agent_id: Optional[str]
+    sender_runtime: str
+    sender_is_team_services: bool
+
+
+@dataclass(frozen=True)
 class EarlyStopEntry:
     """Bounded buffered ``task.stop`` that arrived before its matching ``task.request``."""
 
@@ -537,6 +551,94 @@ def decode_access_decision(verified: VerifiedFrame) -> DecodedAccessDecision:
         sender_is_team_services=is_ts,
         expires_at_frame=expires_at_frame,
     )
+
+
+def decode_ledger_fact(verified: VerifiedFrame) -> DecodedLedgerFact:
+    """Decode and schema-validate a verified protocol 1 ``ledger.fact`` frame (A2)."""
+
+    raw_body = verified.raw.get("body")
+    if not isinstance(raw_body, Mapping):
+        raise FrameRefused("invalid_body", "ledger.fact body must be an object", at="/body")
+    sender_agent_id, sender_runtime, sender_is_team_services, _ = _verified_sender_flags(verified)
+    if not sender_is_team_services:
+        raise FrameRefused(
+            "wrong_sender",
+            "ledger.fact must be sent by team_services without an agent session",
+            at="/issuer",
+        )
+    try:
+        adapter, _ = body_model("ledger.fact")
+        validated = adapter.validate_python(dict(raw_body))
+        normalized = validated.model_dump(mode="json", exclude_none=True)
+    except Exception as exc:
+        raise FrameRefused("invalid_body", f"Invalid ledger.fact body: {exc}", at="/body") from exc
+    fact = dict(normalized["fact"])
+    return DecodedLedgerFact(
+        fact_id=str(normalized["fact_id"]),
+        task_id=str(normalized["task_id"]) if normalized.get("task_id") else None,
+        fact_type=str(fact["type"]),
+        fact=fact,
+        body=normalized,
+        sender_agent_id=sender_agent_id,
+        sender_runtime=sender_runtime,
+        sender_is_team_services=sender_is_team_services,
+    )
+
+
+def verify_ledger_fact_sender_and_audience(
+    decoded: DecodedLedgerFact,
+    verified: VerifiedFrame,
+    *,
+    expected_agent_id: str,
+    team_id: str,
+    logger: logging.Logger = _LOGGER,
+) -> None:
+    """Verify ``ledger.fact`` came from this installation's ``team_services`` for ``expected_agent_id`` (A2)."""
+
+    frame = verified.frame
+    issuer = frame.issuer
+    audience = frame.audience
+    cert = verified.certificate
+    if (
+        cert is None
+        or not decoded.sender_is_team_services
+        or issuer.installation != audience.installation
+        or cert.installation != audience.installation
+        or issuer.team != team_id
+    ):
+        logger.warning(
+            "Refused ledger.fact from unauthorized or cross-installation/cross-team sender. "
+            "event=agent_ledger_fact_wrong_sender team_id=%s fact_id=%s fact_type=%s "
+            "issuer_installation=%s audience_installation=%s issuer_team=%s sender_runtime=%s",
+            team_id,
+            decoded.fact_id,
+            decoded.fact_type,
+            issuer.installation,
+            audience.installation,
+            issuer.team,
+            decoded.sender_runtime,
+        )
+        raise FrameRefused(
+            "wrong_sender",
+            "ledger.fact must be sent by this installation's team_services without an agent session",
+            at="/issuer",
+        )
+    if audience.team != team_id or audience.target != "agent" or audience.id != expected_agent_id:
+        logger.warning(
+            "Refused ledger.fact with mismatched audience. "
+            "event=agent_ledger_fact_wrong_audience team_id=%s fact_id=%s expected_agent=%s audience=%s:%s:%s",
+            team_id,
+            decoded.fact_id,
+            expected_agent_id,
+            audience.team,
+            audience.target,
+            audience.id,
+        )
+        raise FrameRefused(
+            "wrong_audience",
+            f"ledger.fact audience {audience.team}:{audience.target}:{audience.id} does not match {team_id}:agent:{expected_agent_id}",
+            at="/audience",
+        )
 
 
 def verify_access_decision_sender_and_audience(
@@ -1921,6 +2023,67 @@ class Protocol1ControlCoordinator:
                 pending_takeover_from_holder=pending_from_holder,
             )
 
+    async def handle_ledger_fact(
+        self,
+        agent: Any,
+        *,
+        decoded: DecodedLedgerFact,
+        verified: VerifiedFrame,
+        replay_admission: Any,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> Any:
+        """Apply one verified ``ledger.fact`` to this agent's ``WorkLedger`` without waking the model (A2)."""
+
+        from custom_agents.work_ledger_effects import build_ledger_effect_changes
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        team_id = str(getattr(agent, "team_id", "") or "").strip()
+        expected_agent = (
+            str(taken_over_from_agent_id).strip()
+            if taken_over_from_agent_id
+            else self._agent_id
+        )
+        verify_ledger_fact_sender_and_audience(
+            decoded,
+            verified,
+            expected_agent_id=expected_agent,
+            team_id=team_id,
+            logger=self._logger,
+        )
+        changes = build_ledger_effect_changes(
+            "ledger.fact",
+            decoded.body,
+            event_id=f"ledger.fact:{decoded.fact_id}",
+            task_id=decoded.task_id,
+        )
+        manager = getattr(agent, "task_manager", None)
+        repo = getattr(manager, "runtime_state_store", None) or getattr(
+            manager, "runtime_state_repository", None
+        )
+        if repo is not None and callable(
+            getattr(repo, "commit_protocol1_replay_with_thread_changes", None)
+        ):
+            status = await asyncio.to_thread(
+                repo.commit_protocol1_replay_with_thread_changes,
+                team_id=team_id,
+                owner_agent_id=self._agent_id,
+                replay_admission=replay_admission,
+                work_ledger_changes=changes,
+            )
+            self._logger.debug(
+                "Recorded ledger.fact into WorkLedger without waking model. "
+                "event=agent_ledger_fact_recorded team_id=%s agent_id=%s fact_id=%s "
+                "fact_type=%s task_id=%s status=%s",
+                team_id,
+                self._agent_id,
+                decoded.fact_id,
+                decoded.fact_type,
+                decoded.task_id or "-",
+                getattr(status, "value", status),
+            )
+            return status
+        return ReplayStatus.NEW
+
 
 # -- outbound agent helpers ---------------------------------------------------------
 
@@ -1999,6 +2162,7 @@ __all__ = [
     "DEFAULT_MAX_EARLY_STEERS_PER_TASK",
     "DEFAULT_MAX_STOPPED_TASK_ENTRIES",
     "DecodedAccessDecision",
+    "DecodedLedgerFact",
     "DecodedTaskSteer",
     "DecodedTaskStop",
     "EarlyStopEntry",
@@ -2013,6 +2177,7 @@ __all__ = [
     "build_task_steer_body",
     "build_task_stop_body",
     "decode_access_decision",
+    "decode_ledger_fact",
     "decode_task_steer",
     "decode_task_stop",
     "deterministic_steer_id",
@@ -2025,6 +2190,7 @@ __all__ = [
     "send_protocol1_task_stop",
     "verify_access_decision_custody",
     "verify_access_decision_sender_and_audience",
+    "verify_ledger_fact_sender_and_audience",
     "verify_and_keep_protocol1_steer_attachments",
     "verify_task_steer_sender_and_holder",
     "verify_task_stop_sender",

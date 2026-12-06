@@ -63,6 +63,11 @@ from storage.team_custody_repository import (
     is_untransferred_legacy_migration,
 )
 from team_services.blobs import BlobService
+from team_services.ledger_facts import (
+    TeamLedgerFactPublisher,
+    custody_confirmed_fact,
+    normalize_fact_id,
+)
 from team_services.sessions import AGENT_SESSION, session_key
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.team_view import TeamViewTaskWriter
@@ -922,6 +927,38 @@ class TeamCustodyService:
                 correlation={"task_id": rec.task_id, "holder": claimant_agent_id},
             )
 
+        ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+
+        def _build_confirmed_extra(rec: TeamTaskCustodyRecord) -> tuple[NewDurableOutboxEntry, ...]:
+            # C07 / A2: Commit ledger.fact(custody_confirmed) for the delegating agent in the
+            # exact same DB transaction as process_claim so the requester's WorkLedger learns
+            # the confirmed holder without waking its model.
+            if (
+                rec.requester_target == "agent"
+                and rec.requester_id
+                and rec.requester_id != claimant_agent_id
+            ):
+                fact_entry = ledger_fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=rec.requester_id,
+                    fact_id=normalize_fact_id(
+                        "custody_confirmed",
+                        rec.task_id,
+                        str(rec.custody_token),
+                        claimant_agent_id,
+                    ),
+                    task_id=rec.task_id,
+                    fact=custody_confirmed_fact(
+                        holder=claimant_agent_id,
+                        custody_token=int(rec.custody_token),
+                        custody_window=window,
+                    ),
+                )
+                if fact_entry is not None:
+                    return (fact_entry,)
+            return ()
+
         def _build_moved(rec: TeamTaskCustodyRecord, reason: str) -> NewDurableOutboxEntry:
             moved_body: dict[str, Any] = {
                 "task_id": rec.task_id,
@@ -968,6 +1005,7 @@ class TeamCustodyService:
             clock_skew_seconds=CLOCK_SKEW_SECONDS,
             replay_admission=delivery.admission,
             build_confirmed_outbox=_build_confirmed,
+            build_confirmed_extra_outbox=_build_confirmed_extra,
             build_moved_outbox=_build_moved,
         )
 
@@ -992,6 +1030,8 @@ class TeamCustodyService:
         if outcome.decision == "confirmed" and outcome.record is not None:
             await self._sync_view_best_effort(outcome.record, now)
             await self._publish_entry_best_effort(outcome.outbox_entry)
+            for extra_entry in outcome.extra_outbox_entries:
+                await self._publish_entry_best_effort(extra_entry)
             self._logger.info(
                 "Confirmed task custody. event=team_custody_confirmed team=%s task_id=%s "
                 "holder=%s custody_token=%d sequence=%d",

@@ -28,7 +28,7 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 from storage.config import StorageSettings
 from storage.postgres_connection import (
@@ -543,8 +543,10 @@ class Protocol1DurableOutboxRepository:
         self,
         entry: NewDurableOutboxEntry,
         admission: ReplayAdmission,
+        *,
+        extra_entries: Sequence[NewDurableOutboxEntry] = (),
     ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
-        """Atomically record ``admission`` and persist ``entry`` in one transaction (C24).
+        """Atomically record ``admission`` and persist ``entry`` (plus any ``extra_entries``) in one transaction (C24, C07).
 
         When ``admission`` is already present as a duplicate or conflict, no outbox row is
         written and ``None`` is returned alongside the ``ReplayStatus`` so a refusal retry
@@ -556,6 +558,8 @@ class Protocol1DurableOutboxRepository:
         def _apply(conn: Any) -> None:
             nonlocal stored
             stored = self._insert_entry_on_conn(conn, entry)
+            for extra_entry in extra_entries:
+                self._insert_entry_on_conn(conn, extra_entry)
 
         with self._connect() as conn:
             conn.begin_write()

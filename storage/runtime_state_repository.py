@@ -104,6 +104,7 @@ from .work_ledger_sql import (
     list_ledger_labels_on_conn,
     list_ledger_tasks_on_conn,
     list_ledger_waits_on_conn,
+    list_visible_ledger_task_ids_on_conn,
     transfer_work_ledger_on_conn,
 )
 
@@ -362,6 +363,16 @@ class RuntimeStateRepository(Protocol):
         self, *, team_id: str, owner_agent_id: str, open_only: bool = False
     ) -> list[WorkLedgerTaskRow]: ...
 
+    def list_work_ledger_visible_task_ids(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: Optional[str],
+        root_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> frozenset[str]: ...
+
     def get_work_ledger_label(
         self,
         *,
@@ -420,7 +431,13 @@ class RuntimeStateRepository(Protocol):
         limit: int = 50,
     ) -> list[WorkLedgerEventRow]: ...
 
-    def clear_task_runtime(self, owner_agent_id: str) -> None: ...
+    def clear_task_runtime(
+        self,
+        owner_agent_id: str,
+        *,
+        team_id: Optional[str] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
+    ) -> None: ...
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]: ...
     def get_team_custody_states(
@@ -1846,8 +1863,20 @@ class _RelationalRuntimeStateRepository:
             is not None
         )
 
-    def clear_task_runtime(self, owner_agent_id: str) -> None:
-        self._delete_rows("active_task_runtime", [owner_agent_id], "active task runtime")
+    def clear_task_runtime(
+        self,
+        owner_agent_id: str,
+        *,
+        team_id: Optional[str] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
+    ) -> None:
+        self._delete_rows(
+            "active_task_runtime",
+            [owner_agent_id],
+            "active task runtime",
+            team_id=team_id,
+            work_ledger_changes=work_ledger_changes,
+        )
 
     def _team_custody_table_exists(self, conn: Any) -> bool:
         return self._table_exists_on_conn(conn, self._dialect, "team_services_task_custody")
@@ -2627,7 +2656,15 @@ class _RelationalRuntimeStateRepository:
             self._logger.error(f"Failed to load deferred message rows: {exc}")
             raise
 
-    def _delete_rows(self, table: str, owner_agent_ids: List[str], description: str) -> None:
+    def _delete_rows(
+        self,
+        table: str,
+        owner_agent_ids: List[str],
+        description: str,
+        *,
+        team_id: Optional[str] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
+    ) -> None:
         unique_owner_ids = [owner_id for owner_id in dict.fromkeys(owner_agent_ids) if owner_id]
         if not unique_owner_ids:
             return
@@ -2635,9 +2672,30 @@ class _RelationalRuntimeStateRepository:
             with self._connect() as conn:
                 self._begin_recovery(conn)
                 placeholders = ",".join(self._dialect.bind for _ in unique_owner_ids)
-                conn.execute(f"SELECT owner_agent_id FROM {table} WHERE owner_agent_id IN ({placeholders}) ORDER BY owner_agent_id{self._recovery_lock_clause}", sorted(unique_owner_ids)).fetchall()
+                locked = conn.execute(
+                    f"SELECT owner_agent_id, team_id FROM {table} WHERE owner_agent_id IN ({placeholders}) ORDER BY owner_agent_id{self._recovery_lock_clause}",
+                    sorted(unique_owner_ids),
+                ).fetchall()
+                resolved_team_id = team_id or next(
+                    (str(r[1]) for r in locked if len(r) > 1 and r[1]), None
+                )
                 self._delete_rows_with_connection(conn, table, unique_owner_ids)
                 if table == "active_task_runtime":
+                    if (
+                        work_ledger_changes is not None
+                        and not work_ledger_changes.is_empty
+                        and resolved_team_id
+                        and len(unique_owner_ids) == 1
+                    ):
+                        # C20: Apply final-task ledger changes (e.g. R labels, explicit handed_back
+                        # closures, ledger.fact events) BEFORE blanket open-row closure.
+                        apply_work_ledger_changes_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=resolved_team_id,
+                            owner_agent_id=unique_owner_ids[0],
+                            changes=work_ledger_changes,
+                        )
                     delete_thread_records_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
                     delete_work_ledger_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
                 conn.commit()
@@ -3200,6 +3258,26 @@ class _RelationalRuntimeStateRepository:
                 team_id=team_id,
                 owner_agent_id=owner_agent_id,
                 open_only=open_only,
+            )
+
+    def list_work_ledger_visible_task_ids(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: Optional[str],
+        root_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> frozenset[str]:
+        with self._connect() as conn:
+            return list_visible_ledger_task_ids_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                person_ref=person_ref,
+                root_task_id=root_task_id,
+                task_id=task_id,
             )
 
     def get_work_ledger_label(

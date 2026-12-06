@@ -188,8 +188,18 @@ class RuntimeStateStore:
             work_ledger_changes=work_ledger_changes,
         )
 
-    def clear_task_runtime(self, owner_agent_id: str) -> None:
-        self._repository.clear_task_runtime(owner_agent_id)
+    def clear_task_runtime(
+        self,
+        owner_agent_id: str,
+        *,
+        team_id: Optional[str] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
+    ) -> None:
+        self._repository.clear_task_runtime(
+            owner_agent_id,
+            team_id=team_id,
+            work_ledger_changes=work_ledger_changes,
+        )
 
     def commit_task_runtime_recovery(
         self, *, sources: Sequence[TaskRuntimeSnapshotRow], replacement: TaskRuntimeSnapshotRow,
@@ -572,6 +582,23 @@ class RuntimeStateStore:
     ) -> List[WorkLedgerTaskRow]:
         return self._repository.list_work_ledger_tasks(
             team_id=team_id, owner_agent_id=owner_agent_id, open_only=open_only
+        )
+
+    def list_work_ledger_visible_task_ids(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: Optional[str],
+        root_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> frozenset[str]:
+        return self._repository.list_work_ledger_visible_task_ids(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            person_ref=person_ref,
+            root_task_id=root_task_id,
+            task_id=task_id,
         )
 
     def get_work_ledger_label(

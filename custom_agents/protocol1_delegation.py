@@ -59,7 +59,7 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
@@ -1475,19 +1475,110 @@ def decode_task_account(verified: VerifiedFrame) -> DecodedTaskAccount:
     )
 
 
+QUESTION_CLOSED_REASONS = frozenset(
+    {
+        "answered_elsewhere",
+        "expired",
+        "withdrawn_by_guidance",
+        "request_ended",
+        "replaced",
+        "case_closed",
+    }
+)
+
+
+@dataclass(frozen=True)
+class DecodedQuestionClosed:
+    """Decoded agent-side representation of a verified protocol 1 ``question.closed`` frame (A2)."""
+
+    question_id: str
+    task_id: str
+    reason: str
+    sender_kind: str  # "gateway" | "team_services" | "lead_host"
+    sender_agent_id: Optional[str]
+    sender_runtime_id: str
+
+
+def build_question_closed_body(
+    *,
+    question_id: str,
+    task_id: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Build and schema-validate a protocol 1 ``question.closed`` body across all 6 contract reasons."""
+
+    cleaned_qid = str(question_id or "").strip()
+    cleaned_tid = str(task_id or "").strip()
+    cleaned_reason = str(reason or "").strip()
+    if cleaned_reason not in QUESTION_CLOSED_REASONS:
+        raise ValueError(
+            f"Unsupported question.closed reason {reason!r}; expected one of {sorted(QUESTION_CLOSED_REASONS)}"
+        )
+    raw = {
+        "question_id": cleaned_qid,
+        "task_id": cleaned_tid,
+        "reason": cleaned_reason,
+    }
+    adapter, _ = body_model("question.closed")
+    validated = adapter.validate_python(raw)
+    return validated.model_dump(mode="json", exclude_none=True)
+
+
+def decode_question_closed(verified: VerifiedFrame) -> DecodedQuestionClosed:
+    """Decode and verify sender + schema for a protocol 1 ``question.closed`` frame (A2)."""
+
+    cert = verified.certificate
+    cert_roles = set(cert.roles) if cert is not None else set()
+    session = verified.session
+    raw_agent = verified.frame.issuer.agent
+    sender_agent_id = raw_agent.strip() if isinstance(raw_agent, str) and raw_agent.strip() else None
+    if "gateway" in cert_roles and sender_agent_id is None and session is None:
+        sender_kind = "gateway"
+    elif "team_services" in cert_roles and sender_agent_id is None and session is None:
+        sender_kind = "team_services"
+    elif "lead_host" in cert_roles and session is not None and getattr(session, "agent_role", None) == "lead":
+        sender_kind = "lead_host"
+    else:
+        raise FrameRefused(
+            "wrong_sender",
+            "question.closed must be sent by gateway, team_services, or a verified lead_host lead session",
+            at="/issuer",
+        )
+    raw_body = verified.raw.get("body")
+    if not isinstance(raw_body, Mapping):
+        raise FrameRefused("invalid_body", "question.closed body must be an object", at="/body")
+    try:
+        adapter, _ = body_model("question.closed")
+        validated = adapter.validate_python(dict(raw_body))
+        normalized = validated.model_dump(mode="json", exclude_none=True)
+    except Exception as exc:
+        raise FrameRefused("invalid_body", f"Invalid question.closed body: {exc}", at="/body") from exc
+    return DecodedQuestionClosed(
+        question_id=str(normalized["question_id"]),
+        task_id=str(normalized["task_id"]),
+        reason=str(normalized["reason"]),
+        sender_kind=sender_kind,
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+    )
+
+
 __all__ = [
     "DecodedAgentTaskQuestion",
     "DecodedCustodyConfirmed",
     "DecodedCustodyMoved",
     "DecodedDelegatedTaskResult",
+    "DecodedQuestionClosed",
     "DecodedTaskAccount",
     "DecodedTaskClaimed",
     "DecodedTaskHandback",
     "DecodedTaskProgress",
     "DecodedTaskReport",
+    "QUESTION_CLOSED_REASONS",
     "build_delegated_task_request_body",
     "build_escalation_task_question_body",
     "build_lessons_report_body",
+    "build_question_closed_body",
     "build_reassignment_body",
     "build_setup_task_question_body",
     "build_task_answer_body",
@@ -1499,6 +1590,7 @@ __all__ = [
     "decode_custody_confirmed",
     "decode_custody_moved",
     "decode_delegated_task_result",
+    "decode_question_closed",
     "decode_reassignment_notice",
     "decode_task_account",
     "decode_task_claimed",

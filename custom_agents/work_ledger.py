@@ -511,7 +511,23 @@ class WorkLedger:
         )
         if scope is None:
             return raw_events[:limit]
-        visible_task_ids = frozenset(t.task_id for t in self.list_tasks(scope=scope, open_only=False))
+        scoped_id_lookup = getattr(self._repository, "list_work_ledger_visible_task_ids", None)
+        if callable(scoped_id_lookup):
+            visible_task_ids = frozenset(
+                scoped_id_lookup(
+                    team_id=self.team_id,
+                    owner_agent_id=self.owner_agent_id,
+                    person_ref=scope.verified_person_ref,
+                    root_task_id=None if scope.is_team_lead else scope.current_root_task_id,
+                    task_id=None
+                    if (scope.is_team_lead or scope.current_root_task_id)
+                    else scope.current_task_id,
+                )
+            )
+        else:
+            visible_task_ids = frozenset(
+                t.task_id for t in self.list_tasks(scope=scope, open_only=False)
+            )
         filtered = [
             ev
             for ev in raw_events

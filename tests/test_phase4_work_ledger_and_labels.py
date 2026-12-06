@@ -69,6 +69,7 @@ from storage.sql_dialect import POSTGRES
 from storage.sqlite_connection import SQLITE_SYNCHRONOUS
 from storage.thread_record_sql import TaskThreadRecordRow, ThreadRecordChanges
 from storage.work_ledger_sql import (
+    CLOSED_TASK_PRUNE_KEEP,
     apply_work_ledger_changes_on_conn,
     ensure_work_ledger_schema,
     transfer_work_ledger_on_conn,
@@ -1286,3 +1287,93 @@ def test_c18_postgres_real_server_work_ledger_lifecycle() -> None:
         task_id="pg-task-1", label_kind=LABEL_KIND_SUBTASK, record_id="pg-sub-dup", idempotency_key="pg:1"
     )
     assert s1.label == "S1" and s1_dup.label == "S1" and s1_dup.record_id == "pg-sub-1"
+
+
+def test_c19_closed_task_pruning_bounds_rows_and_preserves_monotonic_counters(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+
+    total = CLOSED_TASK_PRUNE_KEEP + 25
+    for idx in range(1, total + 1):
+        tid = f"task-hist-{idx}"
+        ledger.register_task(task_id=tid, root_task_id=tid, person_ref="person-a")
+        ledger.allocate_label(task_id=tid, label_kind=LABEL_KIND_SUBTASK, record_id=f"sub-{idx}")
+        ledger.apply_changes(
+            WorkLedgerChanges(
+                wait_upserts=(
+                    WorkLedgerWaitUpsert(wait_id=f"w-{idx}", task_id=tid, wait_kind="question", summary="Q"),
+                )
+            )
+        )
+        store.clear_task_runtime("lead-1")
+
+    # Closed tasks, labels, and waits stay strictly bounded at CLOSED_TASK_PRUNE_KEEP!
+    remaining_tasks = ledger.list_tasks(open_only=False)
+    assert len(remaining_tasks) == CLOSED_TASK_PRUNE_KEEP
+    assert len(ledger.list_labels(open_only=False)) == CLOSED_TASK_PRUNE_KEEP
+    assert len(ledger.list_waits(open_only=False)) == CLOSED_TASK_PRUNE_KEEP
+    assert ledger.list_tasks(open_only=True) == []
+
+    # Counters stayed monotonic -> next task gets T(total + 1), never reusing T1.
+    next_task = ledger.register_task(
+        task_id="task-fresh", root_task_id="task-fresh", person_ref="person-a"
+    )
+    assert next_task.task_number == total + 1
+    assert next_task.label == f"T{total + 1}"
+
+    # Pruned old T1 refuses cleanly as unknown_label (never silently remapped).
+    scope = LedgerVisibilityScope(
+        verified_person_ref="person-a",
+        is_team_lead=True,
+        current_task_id="task-fresh",
+        current_root_task_id="task-fresh",
+    )
+    with pytest.raises(LabelResolutionError) as pruned_exc:
+        ledger.resolve_label("T1", scope=scope, require_open=True)
+    assert pruned_exc.value.code == "unknown_label"
+    assert pruned_exc.value.valid_open_labels == (f"T{total + 1}",)
+
+
+def test_c20_clear_task_runtime_applies_final_work_ledger_changes_atomically(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="worker-last")
+
+    store.save_task_runtime(
+        owner_agent_id="worker-last",
+        owner_agent_name="Worker",
+        team_id="team-1",
+        owner_named_agent_type="ResearchAgent",
+        runtime_state_json=_snapshot_json("task-last", state=ProgressState.IN_PROGRESS),
+        expect_existing=False,
+        work_ledger_changes=WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="task-last", root_task_id="req-last", person_ref="person-a"),
+            )
+        ),
+    )
+
+    # Emptying the task list carries an R1 report allocation + explicit handed_back closure.
+    store.clear_task_runtime(
+        "worker-last",
+        team_id="team-1",
+        work_ledger_changes=WorkLedgerChanges(
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="task-last",
+                    label_kind=LABEL_KIND_REPORT,
+                    record_id="rep-final",
+                    idempotency_key="rep:final",
+                    summary="Final report",
+                ),
+            ),
+            task_closures=(
+                WorkLedgerTaskClosure(task_id="task-last", terminal_state="handed_back"),
+            ),
+        ),
+    )
+    row = ledger.get_task("task-last")
+    assert row is not None and row.state == "handed_back"
+    rep = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_REPORT, record_id="rep-final", task_id="task-last"
+    )
+    assert rep is not None and rep.label == "R1"

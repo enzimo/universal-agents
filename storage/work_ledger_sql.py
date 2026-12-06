@@ -87,6 +87,11 @@ WAIT_OPEN_STATES = frozenset({"open"})
 
 _EVENT_PRUNE_TAIL_KEEP = 200
 _EVENT_PRUNE_HARD_CAP = 2000
+# C19: Keep at most this many recently closed tasks (plus their labels and waits) per owner
+# so long-lived leads stay bounded while agent_work_ledger_counters stays monotonic forever.
+CLOSED_TASK_PRUNE_KEEP = 200
+_TASK_OPEN_STATES_SQL = "('open', 'waiting', 'paused', 'holding', 'working')"
+_LABEL_OPEN_STATES_SQL = "('open', 'standin', 'waiting')"
 
 
 def _utc_now_iso(now: Optional[str] = None) -> str:
@@ -555,6 +560,12 @@ def ensure_work_ledger_schema(conn: Any) -> None:
         ON agent_work_ledger_events(team_id, owner_agent_id, person_ref, event_seq)
         """
     )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_agent_work_ledger_tasks_state_updated
+        ON agent_work_ledger_tasks(team_id, owner_agent_id, state, updated_at)
+        """
+    )
 
 
 # -- Row deserializers -------------------------------------------------------------
@@ -806,19 +817,54 @@ def list_ledger_tasks_on_conn(
     open_only: bool = False,
 ) -> list[WorkLedgerTaskRow]:
     b = dialect.bind
+    state_clause = f" AND state IN {_TASK_OPEN_STATES_SQL}" if open_only else ""
     rows = conn.execute(
         f"""
         SELECT {_TASK_COLS}
         FROM agent_work_ledger_tasks
-        WHERE team_id = {b} AND owner_agent_id = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b}{state_clause}
         ORDER BY task_number ASC
         """,
         (team_id, owner_agent_id),
     ).fetchall()
-    parsed = [_row_to_task(r) for r in rows]
-    if open_only:
-        return [t for t in parsed if t.is_open]
-    return parsed
+    return [_row_to_task(r) for r in rows]
+
+
+def list_visible_ledger_task_ids_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    person_ref: Optional[str],
+    root_task_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+) -> frozenset[str]:
+    """Return task_ids visible to one person/request scope directly via SQL (C19)."""
+
+    b = dialect.bind
+    clauses = [f"team_id = {b}", f"owner_agent_id = {b}"]
+    params: list[Any] = [team_id, owner_agent_id]
+    if person_ref is None:
+        clauses.append("person_ref IS NULL")
+    else:
+        clauses.append(f"person_ref = {b}")
+        params.append(person_ref)
+    if root_task_id is not None:
+        clauses.append(f"root_task_id = {b}")
+        params.append(root_task_id)
+    elif task_id is not None:
+        clauses.append(f"task_id = {b}")
+        params.append(task_id)
+    rows = conn.execute(
+        f"""
+        SELECT task_id
+        FROM agent_work_ledger_tasks
+        WHERE {' AND '.join(clauses)}
+        """,
+        tuple(params),
+    ).fetchall()
+    return frozenset(str(r[0]) for r in rows)
 
 
 def get_ledger_label_on_conn(
@@ -922,6 +968,8 @@ def list_ledger_labels_on_conn(
     if label_kind is not None:
         clauses.append(f"label_kind = {b}")
         params.append(label_kind)
+    if open_only:
+        clauses.append(f"state IN {_LABEL_OPEN_STATES_SQL}")
     rows = conn.execute(
         f"""
         SELECT {_LABEL_COLS}
@@ -931,10 +979,7 @@ def list_ledger_labels_on_conn(
         """,
         tuple(params),
     ).fetchall()
-    parsed = [_row_to_label(r) for r in rows]
-    if open_only:
-        return [item for item in parsed if item.is_open]
-    return parsed
+    return [_row_to_label(r) for r in rows]
 
 
 def list_ledger_waits_on_conn(
@@ -1779,6 +1824,94 @@ def restore_ledger_snapshot_on_conn(
     return restored
 
 
+def prune_closed_work_ledger_tasks_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    owner_agent_ids: Sequence[str],
+    team_id: Optional[str] = None,
+    keep: int = CLOSED_TASK_PRUNE_KEEP,
+) -> int:
+    """Prune closed task rows (and their labels/waits) past ``keep`` per owner while preserving counters (C19).
+
+    ``agent_work_ledger_counters`` is never deleted here, so ``T`` numbers and ``event_seq`` remain
+    strictly monotonic and pruned old ``T`` labels cleanly refuse as ``unknown_label``.
+    """
+
+    cleaned = [str(o).strip() for o in owner_agent_ids if str(o or "").strip()]
+    if not cleaned:
+        return 0
+    keep_limit = max(0, int(keep))
+    b = dialect.bind
+    pruned_total = 0
+    for owner_id in cleaned:
+        if team_id is not None:
+            team_ids = [team_id]
+        else:
+            team_rows = conn.execute(
+                f"""
+                SELECT DISTINCT team_id
+                FROM agent_work_ledger_tasks
+                WHERE owner_agent_id = {b}
+                  AND state NOT IN {_TASK_OPEN_STATES_SQL}
+                """,
+                (owner_id,),
+            ).fetchall()
+            team_ids = [str(r[0]) for r in team_rows]
+        for tid_team in team_ids:
+            stale_rows = conn.execute(
+                f"""
+                SELECT task_id
+                FROM agent_work_ledger_tasks
+                WHERE team_id = {b} AND owner_agent_id = {b}
+                  AND state NOT IN {_TASK_OPEN_STATES_SQL}
+                ORDER BY updated_at DESC, task_number DESC
+                LIMIT -1 OFFSET {b}
+                """
+                if dialect != POSTGRES
+                else f"""
+                SELECT task_id
+                FROM agent_work_ledger_tasks
+                WHERE team_id = {b} AND owner_agent_id = {b}
+                  AND state NOT IN {_TASK_OPEN_STATES_SQL}
+                ORDER BY updated_at DESC, task_number DESC
+                OFFSET {b}
+                """,
+                (tid_team, owner_id, keep_limit),
+            ).fetchall()
+            stale_ids = [str(r[0]) for r in stale_rows]
+            if not stale_ids:
+                continue
+            chunk_size = 200
+            for idx in range(0, len(stale_ids), chunk_size):
+                batch = stale_ids[idx : idx + chunk_size]
+                ph = ", ".join(b for _ in batch)
+                params = (tid_team, owner_id, *batch)
+                conn.execute(
+                    f"""
+                    DELETE FROM agent_work_ledger_waits
+                    WHERE team_id = {b} AND owner_agent_id = {b} AND task_id IN ({ph})
+                    """,
+                    params,
+                )
+                conn.execute(
+                    f"""
+                    DELETE FROM agent_work_ledger_labels
+                    WHERE team_id = {b} AND owner_agent_id = {b} AND task_id IN ({ph})
+                    """,
+                    params,
+                )
+                conn.execute(
+                    f"""
+                    DELETE FROM agent_work_ledger_tasks
+                    WHERE team_id = {b} AND owner_agent_id = {b} AND task_id IN ({ph})
+                    """,
+                    params,
+                )
+            pruned_total += len(stale_ids)
+    return pruned_total
+
+
 def close_work_ledger_tasks_on_conn(
     conn: Any,
     dialect: SqlDialect,
@@ -1805,7 +1938,7 @@ def close_work_ledger_tasks_on_conn(
             UPDATE agent_work_ledger_tasks
             SET state = {b}, updated_at = {b}
             WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
-              AND state IN ('open', 'waiting', 'paused', 'holding', 'working')
+              AND state IN {_TASK_OPEN_STATES_SQL}
             """,
             (terminal_state, ts, team_id, owner_agent_id, task_id),
         )
@@ -1816,7 +1949,7 @@ def close_work_ledger_tasks_on_conn(
             UPDATE agent_work_ledger_labels
             SET state = {b}, updated_at = {b}
             WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
-              AND state IN ('open', 'standin', 'waiting')
+              AND state IN {_LABEL_OPEN_STATES_SQL}
             """,
             (close_open_labels_as, ts, team_id, owner_agent_id, task_id),
         )
@@ -1828,6 +1961,10 @@ def close_work_ledger_tasks_on_conn(
               AND state = 'open'
             """,
             (close_open_waits_as, ts, team_id, owner_agent_id, task_id),
+        )
+    if closed_count:
+        prune_closed_work_ledger_tasks_on_conn(
+            conn, dialect, team_id=team_id, owner_agent_ids=(owner_agent_id,)
         )
     return closed_count
 
@@ -2065,6 +2202,7 @@ def delete_work_ledger_for_owners_on_conn(
         """,
         (ts, *cleaned),
     )
+    prune_closed_work_ledger_tasks_on_conn(conn, dialect, owner_agent_ids=cleaned)
 
 
 def apply_work_ledger_changes_on_conn(
@@ -2144,6 +2282,7 @@ def apply_work_ledger_changes_on_conn(
 
 
 __all__ = [
+    "CLOSED_TASK_PRUNE_KEEP",
     "LABEL_CLOSED_STATES",
     "LABEL_KIND_ATTACHMENT",
     "LABEL_KIND_BY_PREFIX",
@@ -2190,6 +2329,8 @@ __all__ = [
     "list_ledger_labels_on_conn",
     "list_ledger_tasks_on_conn",
     "list_ledger_waits_on_conn",
+    "list_visible_ledger_task_ids_on_conn",
+    "prune_closed_work_ledger_tasks_on_conn",
     "restore_ledger_snapshot_on_conn",
     "transfer_work_ledger_on_conn",
     "update_ledger_label_state_on_conn",

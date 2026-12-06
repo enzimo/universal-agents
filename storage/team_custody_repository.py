@@ -415,6 +415,7 @@ class CustodyClaimOutcome:
     outbox_entry: Optional[DurableOutboxEntry]
     replay_status: ReplayStatus
     reason: str = ""
+    extra_outbox_entries: tuple[DurableOutboxEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1850,6 +1851,9 @@ class TeamCustodyRepository:
         clock_skew_seconds: int = 30,
         replay_admission: Optional[ReplayAdmission] = None,
         build_confirmed_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+        build_confirmed_extra_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord], Sequence[NewDurableOutboxEntry]]
+        ] = None,
         build_moved_outbox: Optional[Callable[[TeamTaskCustodyRecord, str], NewDurableOutboxEntry]] = None,
     ) -> CustodyClaimOutcome:
         """Atomically resolve a ``task.claimed`` frame under row lock with outbox persistence."""
@@ -2161,8 +2165,22 @@ class TeamCustodyRepository:
                     if build_confirmed_outbox is not None
                     else None
                 )
+                extra_entries = tuple(
+                    insert_outbox_entry_in_tx(conn, self.dialect, extra_spec)
+                    for extra_spec in (
+                        build_confirmed_extra_outbox(updated)
+                        if build_confirmed_extra_outbox is not None
+                        else ()
+                    )
+                )
                 conn.commit()
-                return CustodyClaimOutcome("confirmed", updated, outbox_entry, status)
+                return CustodyClaimOutcome(
+                    "confirmed",
+                    updated,
+                    outbox_entry,
+                    status,
+                    extra_outbox_entries=extra_entries,
+                )
 
             # row.state == STATE_CLAIMED
             if row.holder_agent_id == claimant_agent_id:

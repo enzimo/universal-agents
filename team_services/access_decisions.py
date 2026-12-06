@@ -73,6 +73,11 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     TeamCustodyRepository,
 )
+from team_services.ledger_facts import (
+    TeamLedgerFactPublisher,
+    access_decided_fact,
+    normalize_fact_id,
+)
 from team_services.people import GATEWAY_ROLE
 from team_services.wire_helpers import utc, valid_agent_id, valid_record_id
 
@@ -479,6 +484,7 @@ class TeamAccessDecisionService:
         holder_agent_id: str,
         decision_body: Mapping[str, Any],
         delay_publish_until_utc: Optional[datetime] = None,
+        delegator_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
         audience = {
             "installation": installation,
@@ -491,6 +497,21 @@ class TeamAccessDecisionService:
             "task_id": task_id,
             "holder_agent_id": holder_agent_id,
         }
+        extra_entries: tuple[Any, ...] = ()
+        if delegator_agent_id and delegator_agent_id != holder_agent_id:
+            decision_state = str((decision_body.get("status") or {}).get("state") or "")
+            if decision_state in ("handed_down", "granted", "denied", "withdrawn", "refused"):
+                fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+                fact_entry = fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=delegator_agent_id,
+                    fact_id=normalize_fact_id("access_decided", request_id, decision_state),
+                    task_id=task_id,
+                    fact=access_decided_fact(request_id=request_id, status=decision_state),
+                )
+                if fact_entry is not None:
+                    extra_entries = (fact_entry,)
 
         status, publish_result = await outbox.enqueue_and_publish_with_replay_ledger(
             replay_ledger=self._replay_ledger,
@@ -503,6 +524,7 @@ class TeamAccessDecisionService:
             authority=None,
             correlation=correlation,
             delay_publish_until_utc=delay_publish_until_utc,
+            extra_entries=extra_entries,
         )
 
         if status is ReplayStatus.NEW:
@@ -693,6 +715,15 @@ class TeamAccessDecisionService:
             )
             raise DeferDelivery(delay_seconds=1.0, reason="team_services_outbox_unavailable")
 
+        custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, task_id)
+        delegator_agent_id: Optional[str] = None
+        if (
+            custody_row is not None
+            and custody_row.requester_target == "agent"
+            and custody_row.requester_id
+        ):
+            delegator_agent_id = valid_agent_id(custody_row.requester_id)
+
         return await self._enqueue_access_decision(
             delivery,
             outbox=outbox,
@@ -701,6 +732,7 @@ class TeamAccessDecisionService:
             task_id=task_id,
             holder_agent_id=holder_agent_id,
             decision_body=decision_body,
+            delegator_agent_id=delegator_agent_id,
         )
 
 
