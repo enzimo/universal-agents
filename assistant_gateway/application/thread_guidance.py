@@ -32,8 +32,9 @@ held copy:
   ``contracts/messages/v1/README.md`` "Refused requests"): never treated as a
   final decision. Codes known to be temporary (``TRANSIENT_REFUSAL_CODES``:
   ``handler_failed``, ``revocations_not_current``) stay on the plain retry
-  cadence without backoff, logging a warning below
-  ``transient_refusal_alert_after`` and an ``ERROR`` alert at or above it.
+  cadence without backoff, logging ``ERROR`` every
+  ``transient_refusal_alert_after`` consecutive refusals and ``WARNING``
+  otherwise.
   Non-transient codes (every other code, such as ``invalid_body``,
   ``not_allowed``, ``wrong_sender``, ``unsupported``, ``unknown_key``,
   ``bad_authority``, or codes added later) keep the copy held
@@ -41,8 +42,10 @@ held copy:
   ``refusal_alert_after``, and at or above ``refusal_alert_after`` log an
   ``ERROR`` alert, enter per-message monotonic exponential backoff (so a
   persistent non-transient mismatch cannot wedge or silently hammer the retry
-  loop), and tell the person once that the message is stuck and later messages
-  are waiting behind it.
+  loop), and tell the person once that the message hasn't reached their
+  running request yet and later messages in the thread will wait until it goes
+  through or the request finishes, followed by a one-line confirmation if the
+  stuck message is later accepted.
   Because held guidance for a running request is delivered in write order
   (``_earlier_held``), later messages for that same running request wait behind
   an earlier held message until it is accepted or the running request finishes
@@ -160,11 +163,10 @@ class GatewayThreadGuidanceSettings:
 
 @dataclass
 class _RefusalBackoff:
-    """Per-message non-transient unsigned ``UA-Refused`` count, backoff deadline, and notice flag."""
+    """Per-message non-transient unsigned ``UA-Refused`` count and backoff deadline."""
 
     consecutive_count: int = 0
     next_retry_at: float | None = None
-    stuck_notified: bool = False
 
 
 @dataclass(frozen=True)
@@ -272,6 +274,8 @@ class GatewayThreadGuidance:
         # Per-guidance unsigned UA-Refused backoff/alert state (cleared on signed reply or release).
         self._refusal_state: dict[str, _RefusalBackoff] = {}
         self._transient_refusal_counts: dict[str, int] = {}
+        # Per-guidance memory that the person already got a stuck notice (cleared only on release or pruning).
+        self._stuck_notified: set[str] = set()
 
     # Building held guidance -------------------------------------------------
 
@@ -341,6 +345,9 @@ class GatewayThreadGuidance:
         for stale_id in list(self._transient_refusal_counts):
             if stale_id not in active_ids and stale_id not in self._in_flight:
                 self._transient_refusal_counts.pop(stale_id, None)
+        for stale_id in list(self._stuck_notified):
+            if stale_id not in active_ids and stale_id not in self._in_flight:
+                self._stuck_notified.discard(stale_id)
         for held in records:
             if held.correlation_id not in self._in_flight:
                 await self._send_and_settle(held, notify=True)
@@ -352,16 +359,17 @@ class GatewayThreadGuidance:
             return _Attempt(GuidanceDelivery.UNCONFIRMED)
         self._in_flight.add(held.correlation_id)
         try:
-            was_stuck_notified = bool(
-                (prev := self._refusal_state.get(held.correlation_id)) is not None and prev.stuck_notified
-            )
             attempt = await self._attempt(held)
-            await self._settle(held, attempt, notify=notify, was_stuck_notified=was_stuck_notified)
+            await self._settle(held, attempt, notify=notify)
             if notify and attempt.outcome == GuidanceDelivery.UNCONFIRMED:
                 state = self._refusal_state.get(held.correlation_id)
                 alert_after = max(1, int(self._settings.refusal_alert_after))
-                if state is not None and not state.stuck_notified and state.consecutive_count >= alert_after:
-                    state.stuck_notified = True
+                if (
+                    state is not None
+                    and held.correlation_id not in self._stuck_notified
+                    and state.consecutive_count >= alert_after
+                ):
+                    self._stuck_notified.add(held.correlation_id)
                     await self._notify(held, self._stuck_notice(held))
             return attempt
         finally:
@@ -655,7 +663,6 @@ class GatewayThreadGuidance:
         attempt: _Attempt,
         *,
         notify: bool,
-        was_stuck_notified: bool = False,
     ) -> None:
         status = _released_status(attempt)
         if status is None:
@@ -672,6 +679,8 @@ class GatewayThreadGuidance:
         )
         self._refusal_state.pop(held.correlation_id, None)
         self._transient_refusal_counts.pop(held.correlation_id, None)
+        was_stuck_notified = held.correlation_id in self._stuck_notified
+        self._stuck_notified.discard(held.correlation_id)
         if not released:
             return
         self._logger.info(

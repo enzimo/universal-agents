@@ -1505,6 +1505,7 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     assert gateway._request_service.get_held_guidance("corr_held_1") is None
     assert gateway._request_service.get_held_guidance("corr_held_2") is None
     assert tg._refusal_state == {}
+    assert tg._stuck_notified == set()
     assert len(emitted) == 3
     assert all("finished before" in event.text.lower() for event in emitted[1:])
 
@@ -1565,11 +1566,111 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     assert gateway._request_service.get_held_guidance("corr_rec_1") is None
     assert gateway._request_service.get_held_guidance("corr_rec_2") is None
     assert tg._refusal_state == {}
+    assert tg._stuck_notified == set()
     steer_texts = [call[1]["text"] for call in w["adapter"].calls if call[0] == "tasks.steer"]
     assert steer_texts == ["First recovered", "Second recovered"]
     assert len(emitted) == before_recover_emitted + 1
     assert "first recovered" in emitted[-1].text.lower()
     assert "has now reached your request." in emitted[-1].text.lower()
+
+
+@pytest.mark.asyncio
+async def test_stuck_notice_survives_non_final_signed_reply_and_prunes_when_stale(
+    tmp_path: Path,
+) -> None:
+    """C19: a non-final signed reply (not_started) resets unsigned refusal backoff without
+    forgetting that the person already got a stuck notice, so a resumed refusal streak does not
+    duplicate the stuck notice and later acceptance still emits the one-line confirmation."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    tg = gateway._thread_guidance
+    session = gateway.application.start_new_session()
+    _seed_task(
+        w["custody_repo"],
+        task_id="task_c19",
+        person_ref=w["alice_ref"],
+        now=NOW,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_run_c19",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Run C19",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_c19",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_run_c19")
+    assert running is not None
+    held = tg.held_record(
+        correlation_id="corr_steer_c19",
+        running=running,
+        text="Check the billing logs",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_c19",
+        session_key=session.session_key,
+        request_text="Check the billing logs",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held,
+    )
+
+    mono = {"now": 100.0}
+    tg._monotonic = lambda: mono["now"]
+    emitted: list[Any] = []
+    tg._event_output = AsyncMock(emit=AsyncMock(side_effect=emitted.append))
+
+    orig_cmd = w["adapter"].command
+    w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
+    try:
+        # 3 unsigned refusals -> backoff + one stuck notice.
+        await tg.deliver("corr_steer_c19")
+        await tg.retry_held()
+        await tg.retry_held()
+        assert tg._in_refusal_backoff("corr_steer_c19") is True
+        assert len(emitted) == 1
+        assert "hasn't reached your running request yet" in emitted[0].text.lower()
+
+        # Advance past backoff, receive a non-final signed reply (not_started).
+        mono["now"] += 600.0
+        w["adapter"].command = AsyncMock(return_value={"outcome": "not_started"})  # type: ignore[method-assign]
+        await tg.retry_held()
+        assert gateway._request_service.get_held_guidance("corr_steer_c19") is not None
+        assert "corr_steer_c19" not in tg._refusal_state
+        assert "corr_steer_c19" in tg._stuck_notified
+        assert len(emitted) == 1
+
+        # Unsigned refusals resume for 3 more attempts -> backoff re-engages, no duplicate stuck notice.
+        w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
+        await tg.retry_held()
+        await tg.retry_held()
+        await tg.retry_held()
+        assert tg._in_refusal_backoff("corr_steer_c19") is True
+        assert len(emitted) == 1
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+
+    # Advance past backoff -> real adapter accepts -> emits exactly one confirmation and clears state.
+    mono["now"] += 600.0
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_steer_c19") is None
+    assert tg._refusal_state == {}
+    assert tg._stuck_notified == set()
+    assert len(emitted) == 2
+    assert "has now reached your request." in emitted[-1].text.lower()
+
+    # Stale id pruning: if a stuck-notified row is released out-of-band, retry_held() prunes it.
+    tg._stuck_notified.add("corr_stale_gone")
+    await tg.retry_held()
+    assert "corr_stale_gone" not in tg._stuck_notified
 
 
 def test_gateway_delivery_presentation_rejects_legacy_task_steering() -> None:
