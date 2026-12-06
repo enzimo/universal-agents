@@ -98,24 +98,174 @@ def scripts_enabled(agent: Any) -> bool:
 TOOL_SCRIPTS_TOOL_ID = "fn:tool_scripts"
 CALL_TOOL_NAME = "call_tool"
 DESCRIBE_TOOLS_NAME = "describe_tools"
+NOTIFY_USER_NAME = "notify_user"
 # Index-setup helpers kept available whenever a non-empty operator allowlist is used with the tool index,
 # and withheld in full_definitions where every shown tool already carries its full schema.
 INDEX_MECHANISM_TOOLS = frozenset({CALL_TOOL_NAME, DESCRIBE_TOOLS_NAME})
 
+_SCHEDULED_DELIVERY_MODES = frozenset(
+    {"cron", "heartbeat", "memory_review", "internal_improvement", "knowledge_curation"}
+)
 
-def withheld_functions(agent: Any, catalog: Any) -> frozenset[str]:
-    """Functions never shown to this agent for its tool presentation setting.
+
+def _resolve_active_task_topology(
+    agent: Any,
+    *,
+    task_id: str | None = None,
+    origin: str | None = None,
+    topology: str | None = None,
+    parent_task_id: str | None = None,
+) -> tuple[str | None, str | None, str]:
+    """Resolve ``(origin, parent_task_id, topology)`` for ``agent``'s active task (11A.3, C11)."""
+
+    from custom_agents.protocol1_routing import resolve_local_execution_task_id
+    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, effective_step2_topology
+    from custom_tools.runtime_context import active_task_context
+
+    resolved_origin = str(origin or "").strip().lower() or None
+    resolved_parent = str(parent_task_id or "").strip() or None
+    resolved_topology = str(topology or "").strip() or None
+    if resolved_origin is not None:
+        return (
+            resolved_origin,
+            resolved_parent,
+            effective_step2_topology(resolved_topology or DEFAULT_THREAD_TOPOLOGY),
+        )
+
+    active_tid, active_meta = active_task_context(agent)
+    effective_tid = str(task_id or active_tid or "").strip() or None
+    tm = getattr(agent, "task_manager", None)
+    task_info_lookup = getattr(tm, "get_task_info", None) if tm is not None else None
+    if effective_tid and callable(task_info_lookup):
+        effective_tid = resolve_local_execution_task_id(effective_tid, task_info_lookup=task_info_lookup)
+
+    thread_record = None
+    if effective_tid:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        thread_store = getattr(bridge, "thread_store", None) if bridge is not None else None
+        if thread_store is not None and callable(getattr(thread_store, "get", None)):
+            try:
+                thread_record = thread_store.get(effective_tid)
+            except Exception:
+                thread_record = None
+        if thread_record is None and tm is not None:
+            runtime_store = getattr(tm, "runtime_state_store", None)
+            team_id = getattr(agent, "team_id", None)
+            agent_id = getattr(agent, "id", None)
+            if (
+                runtime_store is not None
+                and callable(getattr(runtime_store, "get_task_thread_record", None))
+                and isinstance(team_id, str)
+                and team_id.strip()
+                and isinstance(agent_id, str)
+                and agent_id.strip()
+            ):
+                try:
+                    thread_record = runtime_store.get_task_thread_record(
+                        team_id=team_id.strip(),
+                        owner_agent_id=agent_id.strip(),
+                        task_id=effective_tid,
+                    )
+                except Exception:
+                    thread_record = None
+
+    if thread_record is not None:
+        resolved_origin = str(getattr(thread_record, "origin", "") or "").strip().lower() or None
+        if resolved_parent is None:
+            raw_parent = getattr(thread_record, "parent_task_id", None)
+            resolved_parent = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+        if resolved_topology is None:
+            raw_topo = getattr(thread_record, "topology", None)
+            resolved_topology = str(raw_topo).strip() if isinstance(raw_topo, str) and raw_topo.strip() else None
+    elif effective_tid and callable(task_info_lookup):
+        try:
+            task_info = task_info_lookup(effective_tid)
+        except Exception:
+            task_info = None
+        if task_info is not None:
+            task_obj = getattr(task_info, "task", None)
+            if resolved_parent is None:
+                raw_parent = getattr(task_obj, "parent_task_id", None)
+                resolved_parent = (
+                    str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+                )
+            meta = getattr(task_info, "msg_meta", None) or active_meta
+            gw_ctx = getattr(meta, "gateway_context", None) if meta is not None else None
+            delivery_mode = str(getattr(gw_ctx, "delivery_mode", "") or "").strip().lower()
+            scheduled_job_id = getattr(gw_ctx, "scheduled_job_id", None)
+            req_type = getattr(getattr(meta, "requester_type", None), "value", getattr(meta, "requester_type", None))
+            if resolved_parent is not None:
+                resolved_origin = "delegation"
+            elif delivery_mode in _SCHEDULED_DELIVERY_MODES or scheduled_job_id or str(req_type or "").lower() == "timer_requester":
+                resolved_origin = "schedule_run"
+
+    return (
+        resolved_origin,
+        resolved_parent,
+        effective_step2_topology(resolved_topology or DEFAULT_THREAD_TOPOLOGY),
+    )
+
+
+def topology_withheld_functions(
+    agent: Any,
+    *,
+    task_id: str | None = None,
+    origin: str | None = None,
+    topology: str | None = None,
+    parent_task_id: str | None = None,
+) -> frozenset[str]:
+    """Single task-aware predicate returning catalog functions withheld by team topology (11A.3, C11).
+
+    In delegated worker turns (``origin == 'delegation'`` or a non-lead subtask when not top-level
+    ``schedule_run`` / ``system_work``), ``notify_user`` is withheld whenever the active topology
+    disallows the ``worker -> person`` edge (such as ``hub_and_spoke``). Leads and top-level
+    ``schedule_run`` / ``system_work`` turns retain ``notify_user``.
+    """
+
+    if bool(getattr(agent, "is_team_lead", False)):
+        return frozenset()
+    resolved_origin, resolved_parent, resolved_topology = _resolve_active_task_topology(
+        agent,
+        task_id=task_id,
+        origin=origin,
+        topology=topology,
+        parent_task_id=parent_task_id,
+    )
+    from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+    from custom_messages.wire.topology import PERSON, edge_allowed
+
+    if is_top_level_scheduled_or_system_work(resolved_origin, resolved_parent):
+        return frozenset()
+    is_delegated = resolved_origin == "delegation" or resolved_parent is not None
+    if is_delegated and not edge_allowed("person.notify", resolved_topology, "worker", PERSON, given_by_person=False):
+        return frozenset({NOTIFY_USER_NAME})
+    return frozenset()
+
+
+def withheld_functions(
+    agent: Any,
+    catalog: Any,
+    *,
+    task_id: str | None = None,
+    origin: str | None = None,
+    topology: str | None = None,
+    parent_task_id: str | None = None,
+) -> frozenset[str]:
+    """Functions never shown to this agent for its tool presentation setting and active task topology.
 
     - ``call_tool`` and ``describe_tools`` are shown only when the tool index is
       on (``index`` or ``index_and_scripts``); ``full_definitions`` withholds
       both because every shown tool already carries its full schema.
     - ``fn:tool_scripts`` functions (``run_tool_script``) are shown only when
       tool scripts are on and available on this host (``scripts_enabled``).
+    - ``notify_user`` is withheld from delegated worker turns under topologies
+      disallowing ``worker -> person`` (11A.3, C11), and retained for leads and
+      direct ``schedule_run`` / ``system_work`` turns.
 
-    Every agent holds ``fn:tool_loading`` and ``fn:tool_scripts`` by its role,
-    so the setting (and host sandbox availability), not a grant, decides whether
-    the model sees them; ``CallToolHook`` and ``run_tool_script`` also refuse
-    when their mode is off.
+    Every agent holds ``fn:tool_loading``, ``fn:tool_scripts``, and ``fn:user_notifications``
+    by its role, so the setting, sandbox availability, and active task topology — not a
+    grant — decide whether the model sees them; ``CallToolHook``, ``OnRequestToolHook``,
+    ``run_tool_script``, and Layer 2/3 topology guards also enforce refusal.
     """
 
     withheld: set[str] = set()
@@ -125,6 +275,15 @@ def withheld_functions(agent: Any, catalog: Any) -> frozenset[str]:
         withheld.update(
             name for name, binding in catalog.functions.items() if binding.tool_id == TOOL_SCRIPTS_TOOL_ID
         )
+    withheld.update(
+        topology_withheld_functions(
+            agent,
+            task_id=task_id,
+            origin=origin,
+            topology=topology,
+            parent_task_id=parent_task_id,
+        )
+    )
     return frozenset(withheld)
 
 
@@ -159,9 +318,11 @@ __all__ = [
     "CALL_TOOL_NAME",
     "DESCRIBE_TOOLS_NAME",
     "INDEX_MECHANISM_TOOLS",
+    "NOTIFY_USER_NAME",
     "index_enabled",
     "on_request_groups",
     "presentation",
     "scripts_enabled",
+    "topology_withheld_functions",
     "withheld_functions",
 ]
