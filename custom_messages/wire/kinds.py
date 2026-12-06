@@ -9,7 +9,7 @@ PROTOCOL = '1.0-pre'
 # The digest of the contract these files were generated from, which a host compares with a
 # peer's while the label is a pre-release (README, "Versions"). Generated files are not
 # contract sources, so naming it here does not change it.
-CONTRACT_SHA256 = '87525d1c01bc88e7b4f72290e6a20e0dfddb9bb72629ecf5804bf18c954b488f'
+CONTRACT_SHA256 = 'bed8d333b39fcb24c72ff4d8012723a0176c6d871872bd2c735601f638888832'
 SIGNING_DOMAIN = 'universal-agents/message-frame/v1'
 STATE_SIGNING_DOMAIN = 'universal-agents/state-record/v1'
 AUTHORITY_TOKEN_DOMAIN = 'universal-agents/authority-token/v1'

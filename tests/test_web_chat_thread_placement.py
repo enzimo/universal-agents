@@ -22,8 +22,8 @@ from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
-from custom_messages.enums import RequesterType, TaskSteeringType
+from custom_messages.contracts.task_v1 import TaskQuery
+from custom_messages.enums import MessageMetaType, RequesterType
 from tests.protocol1_work_support import attach_gateway_protocol1_work
 from tests.test_gateway_parallel_threads import WEB_CHAT_TOKEN, _AnsweringTransport, _send
 from tests.test_gateway_question_queue import REPORT_QUESTION, _Chat, _finished, _question
@@ -268,11 +268,11 @@ def _team_pause(gateway: UserGateway, task_id: str) -> MessageEnvelope:
     first = gateway.test_transport.protocol1_requests[0]  # type: ignore[attr-defined]
     work = first.body.get("work") or {}
     return MessageEnvelope(
-        msg_content=TaskSteering(
-            steering_type=TaskSteeringType.INTERRUPT_REQUEST,
-            target_task_id=task_id,
-            status_reason="Delete the old backups too? Reply to continue.",
-            interrupts=[TaskSteeringInterruptRecord(interrupt_id="ask_1", reason={"kind": "question"})],
+        msg_content=TaskQuery(
+            query_type=MessageMetaType.REQUEST,
+            task_query_id="ask_1",
+            parent_task_id=task_id,
+            query="Delete the old backups too? Reply to continue.",
         ),
         msg_header=MessageHeader(from_agent_id="manager_agent_1", to_routing_path="team_steering_gateway", agent_signature=""),
         msg_meta=MessageMeta(
@@ -300,7 +300,7 @@ async def test_a_team_pause_after_the_requests_wait_wakes_a_snooze(tmp_path: Pat
         browser = await _Browser.sign_in(client)
         key = (await _snoozed_with_running_request(client, browser, gateway, clock))["session_key"]
         await gateway.inbound_messages.handle(_team_pause(gateway, task_id))
-        assert _last_rows(gateway, key)[-1].message_type == "task_steering"
+        assert _last_rows(gateway, key)[-1].message_type == "task_query"
         row = await browser.listed(key)
         assert row["list_state"] == "woke" or row["needs_you"], row
 

@@ -9,7 +9,7 @@ the model read "cancelled" instead of "all setup steps are done".
 Real pieces: Strands agents on the locked SDK version with the production
 executor (``ChangesFirstToolExecutor``), the real ``RuntimeSteeringPlugin``, a
 real ``TaskManager``, and the real guidance acceptance
-(``handle_task_steering_message``). Every call to the agent goes through
+(``apply_person_task_steer``). Every call to the agent goes through
 ``invoke_with_tool_stop`` inside the task's work record, as turns do. Only the
 model is scripted. The later tests pin the Strands hook behaviour the plugin
 relies on to recognise a resumed call, and test that rule
@@ -45,7 +45,7 @@ from custom_agents.task_steering_runtime import (
     RuntimeSteeringPlugin,
     StrandsInterruptedTurnSession,
     _run_resumed_turn,
-    handle_task_steering_message,
+    apply_person_task_steer,
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
@@ -161,7 +161,7 @@ def _runtime_agent(tmp_path) -> SimpleNamespace:
     )
     manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
     return SimpleNamespace(
-        id="lead", name="Lead", team_id="team", task_manager=manager,
+        id="lead", name="Lead", team_id="team", paused=True, task_manager=manager,
         mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
         _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
         _logger=LOGGER,
@@ -197,13 +197,20 @@ async def _send_guidance(runtime: SimpleNamespace, *, while_waiting: bool = True
     if while_waiting:
         # The paused turn left its task waiting (send_interrupt_request_for_result).
         manager.update_main_task_state(TASK, ProgressState.WAITING, _now())
-    await handle_task_steering_message(
+
+    async def _no_files(*_args: Any, **_kwargs: Any) -> list[Any]:
+        return []
+
+    await apply_person_task_steer(
         runtime,
-        TaskSteering(
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id=TASK,
-            guidance_text=GUIDANCE, idempotency_key="guidance-1",
+        task_info=manager.get_task_info(TASK),
+        decoded=SimpleNamespace(
+            steer_id="guidance-1",
+            guidance_text=GUIDANCE,
+            attachments=(),
+            replied_message=None,
         ),
-        MessageHeader(), MessageMeta(is_response_requested=False),
+        keep_files=_no_files,
     )
     assert runtime._pending_proactive_task_steering[TASK][0].guidance_text == GUIDANCE
     if while_waiting:

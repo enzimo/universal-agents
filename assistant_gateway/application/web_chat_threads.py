@@ -51,10 +51,7 @@ from assistant_gateway.application.person_maintenance import is_person_maintenan
 from assistant_gateway.application.request_agents_service import WorkingAgent, agent_name
 from assistant_gateway.domain.agent_trail import EMPTY_TRAIL, AgentTrailUnreadable, ThreadTrail, decode_thread_trail
 from assistant_gateway.application.proactive_delivery import is_proactive_session_key
-from assistant_gateway.domain.request_state import (
-    REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
-    REQUEST_STATUS_WAITING_FOR_STEERING,
-)
+from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
 from assistant_gateway.domain.sessions import ThreadHiddenAs, WebChatThreadRecord
 
 LOGGER = logging.getLogger(__name__)
@@ -92,7 +89,6 @@ class NeedsYouReason(StrEnum):
     """
 
     QUESTION = "question"
-    REPLY = "reply"
     SETUP = "setup"
     CREDENTIAL = "credential"
 
@@ -226,8 +222,6 @@ def needs_you_reason(record: WebChatThreadRecord, *, now: datetime) -> NeedsYouR
 
     if record.has_open_question:
         return NeedsYouReason.QUESTION
-    if record.running_request_status == REQUEST_STATUS_WAITING_FOR_STEERING:
-        return NeedsYouReason.REPLY
     if record.has_waiting_setup:
         return NeedsYouReason.SETUP
     if _credential_form_open(record, now=now) or record.running_request_status == REQUEST_STATUS_WAITING_FOR_CREDENTIAL:

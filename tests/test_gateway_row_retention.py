@@ -62,7 +62,7 @@ def _seed_gateway_db(db_path: Path) -> StorageSettings:
             "correlation_id, session_key, request_kind, request_text, created_at, status, run_state"
             ") VALUES "
             "('req_running', 'sess_1', 'interactive', 'active', ?, 'accepted', 'running'), "
-            "('req_legacy_wait', 'sess_1', 'interactive', 'legacy', ?, 'waiting_for_steering', NULL), "
+            "('req_legacy_wait', 'sess_1', 'interactive', 'legacy', ?, 'waiting_for_credential', NULL), "
             "('req_finished', 'sess_1', 'interactive', 'done', ?, 'completed', 'finished')",
             (_iso(120), _iso(120), _iso(120)),
         )

@@ -25,8 +25,32 @@ held copy:
   message is not used. Guidance never becomes a new request: the person starts
   new work themselves (New Chat, ``/new``, or a message after the request
   finished);
-- ``feature_off`` or ``not_allowed``: the guidance was refused; the person is
-  told and the held copy is settled as rejected.
+- ``feature_off`` or ``not_allowed``: a signed refusal from ``team_services``
+  tells the person and settles the held copy as rejected. Local format/bounds
+  validation failures also settle the held copy as rejected before sending;
+- unsigned ``UA-Refused`` transport headers (``TeamCommandRefused``, per
+  ``contracts/messages/v1/README.md`` "Refused requests"): never treated as a
+  final decision. Codes known to be temporary (``TRANSIENT_REFUSAL_CODES``:
+  ``handler_failed``, ``revocations_not_current``) stay on the plain retry
+  cadence without backoff, logging ``ERROR`` every
+  ``transient_refusal_alert_after`` consecutive refusals and ``WARNING``
+  otherwise.
+  Non-transient codes (every other code, such as ``invalid_body``,
+  ``not_allowed``, ``wrong_sender``, ``unsupported``, ``unknown_key``,
+  ``bad_authority``, or codes added later) keep the copy held
+  (``GuidanceDelivery.UNCONFIRMED``), log a warning below
+  ``refusal_alert_after``, and at or above ``refusal_alert_after`` log an
+  ``ERROR`` alert, enter per-message monotonic exponential backoff (so a
+  persistent non-transient mismatch cannot wedge or silently hammer the retry
+  loop), and tell the person once that the message hasn't reached their
+  running request yet and later messages in the thread will wait until it goes
+  through or the request finishes, followed by a one-line confirmation if the
+  stuck message is later accepted.
+  Because held guidance for a running request is delivered in write order
+  (``_earlier_held``), later messages for that same running request wait behind
+  an earlier held message until it is accepted or the running request finishes
+  (checked before backoff so all waiting messages settle immediately when the
+  request ends).
 """
 
 from __future__ import annotations
@@ -34,10 +58,11 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-from datetime import datetime, timezone
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, get_args
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -53,6 +78,9 @@ from assistant_gateway.application.request_context import (
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.application.team_commands import (
+    DEFAULT_REFUSAL_ALERT_AFTER,
+    DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER,
+    TRANSIENT_REFUSAL_CODES,
     GatewayTeamCommandService,
     TeamCommandRefused,
     TeamServicesUnavailable,
@@ -61,7 +89,6 @@ from assistant_gateway.domain.message_types import TASK_STEERING_MESSAGE_TYPE
 from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.domain.request_state import (
     GUIDANCE_STATUS_REQUEST_FINISHED,
-    REQUEST_STATUS_WAITING_FOR_STEERING,
     RUN_STATE_RUNNING,
     HeldGuidanceRecord,
     RequestRecord,
@@ -72,8 +99,9 @@ from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.replied_message_v1 import (
     REPLIED_MESSAGE_AUTHOR_NAME_MAX_CHARS,
     REPLIED_MESSAGE_MAX_CHARS,
+    VALID_REPLIED_MESSAGE_AUTHORS,
     RepliedMessage,
-    RepliedMessageAuthor,
+    encode_replied_message,
 )
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import (
@@ -125,9 +153,20 @@ DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS = 5.0
 
 @dataclass(frozen=True)
 class GatewayThreadGuidanceSettings:
-    """Stable timing for guidance delivery."""
+    """Internal timing and alert thresholds for guidance delivery (not operator config knobs)."""
 
     retry_seconds: float = 15.0
+    refusal_alert_after: int = DEFAULT_REFUSAL_ALERT_AFTER
+    transient_refusal_alert_after: int = DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER
+    max_refusal_backoff_seconds: float = 300.0
+
+
+@dataclass
+class _RefusalBackoff:
+    """Per-message non-transient unsigned ``UA-Refused`` count and backoff deadline."""
+
+    consecutive_count: int = 0
+    next_retry_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -146,32 +185,6 @@ def _tasks_steer_limits() -> tuple[int, int]:
 
     properties = TasksSteerBody.model_json_schema()["properties"]
     return int(properties["text"]["maxLength"]), int(properties["attachments"]["maxItems"])
-
-
-_REPLIED_AUTHORS = frozenset(get_args(RepliedMessageAuthor))
-_PERMANENT_STEER_REFUSAL_CODES = frozenset({"invalid_body", "not_allowed", "wrong_sender"})
-
-
-def _encode_wire_replied_message(replied: RepliedMessage) -> dict[str, Any]:
-    encoded: dict[str, Any] = {
-        "author": replied.author,
-        "text": replied.text,
-        "shortened": bool(replied.shortened),
-    }
-    if replied.author_name:
-        encoded["author_name"] = replied.author_name
-    if replied.quoted_text:
-        encoded["quoted_text"] = replied.quoted_text
-    if replied.sent_at:
-        parsed = datetime.fromisoformat(replied.sent_at.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        encoded["sent_at"] = (
-            parsed.astimezone(timezone.utc)
-            .isoformat(timespec="milliseconds")
-            .replace("+00:00", "Z")
-        )
-    return encoded
 
 
 def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[str, Any] | None]:
@@ -196,7 +209,7 @@ def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[st
     if steering.replied_message is None:
         return None, None
     replied = steering.replied_message
-    if replied.author not in _REPLIED_AUTHORS:
+    if replied.author not in VALID_REPLIED_MESSAGE_AUTHORS:
         return "The replied message author is not supported, so this guidance was not sent.", None
     if not replied.text or len(replied.text) > REPLIED_MESSAGE_MAX_CHARS:
         return (
@@ -216,9 +229,10 @@ def _validate_steer_payload(steering: TaskSteering) -> tuple[str | None, dict[st
             "so this guidance was not sent.",
             None,
         )
-    try:
-        encoded = _encode_wire_replied_message(replied)
-    except ValueError:
+    encoded = encode_replied_message(replied)
+    if encoded is None:
+        return "The replied message could not be encoded, so this guidance was not sent.", None
+    if replied.sent_at and "sent_at" not in encoded:
         return "The replied message timestamp could not be read, so this guidance was not sent.", None
     return None, encoded
 
@@ -239,6 +253,7 @@ class GatewayThreadGuidance:
         clock: GatewayClock,
         team_commands: GatewayTeamCommandService,
         protocol1_work: GatewayProtocol1WorkPort | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -251,10 +266,16 @@ class GatewayThreadGuidance:
         self._clock = clock
         self._team_commands = team_commands
         self._protocol1_work = protocol1_work
+        self._monotonic = monotonic
         self._logger = logger or logging.getLogger(__name__)
         self._wake = asyncio.Event()
         # One sending attempt per guidance at a time in this process.
         self._in_flight: set[str] = set()
+        # Per-guidance unsigned UA-Refused backoff/alert state (cleared on signed reply or release).
+        self._refusal_state: dict[str, _RefusalBackoff] = {}
+        self._transient_refusal_counts: dict[str, int] = {}
+        # Per-guidance memory that the person already got a stuck notice (cleared only on release or pruning).
+        self._stuck_notified: set[str] = set()
 
     # Building held guidance -------------------------------------------------
 
@@ -270,11 +291,7 @@ class GatewayThreadGuidance:
         """The held copy of one message for ``running``; the caller saves it with the message."""
 
         steering = TaskSteering(
-            steering_type=(
-                TaskSteeringType.INTERRUPT_RESPONSE
-                if running.status == REQUEST_STATUS_WAITING_FOR_STEERING
-                else TaskSteeringType.PROACTIVE_GUIDANCE
-            ),
+            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
             conversation_id=running.conversation_id,
             guidance_text=text,
             attachments=list(attachments),
@@ -320,7 +337,18 @@ class GatewayThreadGuidance:
     async def retry_held(self) -> None:
         """Send every held message again, oldest first, and settle what it can."""
 
-        for held in await asyncio.to_thread(self._requests.held_guidance):
+        records = await asyncio.to_thread(self._requests.held_guidance)
+        active_ids = {held.correlation_id for held in records}
+        for stale_id in list(self._refusal_state):
+            if stale_id not in active_ids and stale_id not in self._in_flight:
+                self._refusal_state.pop(stale_id, None)
+        for stale_id in list(self._transient_refusal_counts):
+            if stale_id not in active_ids and stale_id not in self._in_flight:
+                self._transient_refusal_counts.pop(stale_id, None)
+        for stale_id in list(self._stuck_notified):
+            if stale_id not in active_ids and stale_id not in self._in_flight:
+                self._stuck_notified.discard(stale_id)
+        for held in records:
             if held.correlation_id not in self._in_flight:
                 await self._send_and_settle(held, notify=True)
 
@@ -333,6 +361,16 @@ class GatewayThreadGuidance:
         try:
             attempt = await self._attempt(held)
             await self._settle(held, attempt, notify=notify)
+            if notify and attempt.outcome == GuidanceDelivery.UNCONFIRMED:
+                state = self._refusal_state.get(held.correlation_id)
+                alert_after = max(1, int(self._settings.refusal_alert_after))
+                if (
+                    state is not None
+                    and held.correlation_id not in self._stuck_notified
+                    and state.consecutive_count >= alert_after
+                ):
+                    self._stuck_notified.add(held.correlation_id)
+                    await self._notify(held, self._stuck_notice(held))
             return attempt
         finally:
             self._in_flight.discard(held.correlation_id)
@@ -342,12 +380,94 @@ class GatewayThreadGuidance:
             return _Attempt(GuidanceDelivery.UNCONFIRMED)
         return await self._send_attempt(held)
 
+    def _in_refusal_backoff(self, correlation_id: str) -> bool:
+        state = self._refusal_state.get(correlation_id)
+        return state is not None and state.next_retry_at is not None and self._monotonic() < state.next_retry_at
+
+    def _record_transient_refusal(
+        self,
+        correlation_id: str,
+        *,
+        target_task_id: str | None,
+        code: str,
+    ) -> None:
+        """Record a transient unsigned ``UA-Refused`` header without backing off."""
+
+        count = self._transient_refusal_counts.get(correlation_id, 0) + 1
+        self._transient_refusal_counts[correlation_id] = count
+        alert_after = max(1, int(self._settings.transient_refusal_alert_after))
+        if count % alert_after == 0:
+            self._logger.error(
+                "Guidance keeps receiving a transient unsigned refusal header; keeping it held on plain retry cadence. "
+                "event=gateway_held_guidance_repeated_transient_refusal correlation_id=%s target_task_id=%s "
+                "code=%s consecutive_refusals=%d",
+                correlation_id,
+                target_task_id,
+                code,
+                count,
+            )
+            return
+        self._logger.warning(
+            "Guidance received a transient unsigned refusal header; keeping it held. "
+            "event=gateway_held_guidance_send_failed correlation_id=%s target_task_id=%s "
+            "error_type=TeamCommandRefused code=%s consecutive_refusals=%d",
+            correlation_id,
+            target_task_id,
+            code,
+            count,
+        )
+
+    def _record_unsigned_refusal(
+        self,
+        correlation_id: str,
+        *,
+        target_task_id: str | None,
+        code: str,
+    ) -> None:
+        """Record an unsigned ``UA-Refused`` header without treating it as a decision."""
+
+        state = self._refusal_state.get(correlation_id)
+        if state is None:
+            state = _RefusalBackoff()
+            self._refusal_state[correlation_id] = state
+        state.consecutive_count += 1
+        alert_after = max(1, int(self._settings.refusal_alert_after))
+        if state.consecutive_count < alert_after:
+            self._logger.warning(
+                "Guidance received an unsigned refusal header; keeping it held. "
+                "event=gateway_held_guidance_send_failed correlation_id=%s target_task_id=%s "
+                "error_type=TeamCommandRefused code=%s consecutive_refusals=%d",
+                correlation_id,
+                target_task_id,
+                code,
+                state.consecutive_count,
+            )
+            return
+        exponent = min(state.consecutive_count - alert_after + 1, 30)
+        delay = min(
+            max(0.0, float(self._settings.max_refusal_backoff_seconds)),
+            max(0.0, float(self._settings.retry_seconds)) * (2**exponent),
+        )
+        state.next_retry_at = self._monotonic() + delay
+        self._logger.error(
+            "Guidance keeps receiving an unsigned refusal header; keeping it held and backing off. "
+            "event=gateway_held_guidance_repeated_refusal correlation_id=%s target_task_id=%s "
+            "code=%s consecutive_refusals=%d backoff_seconds=%.1f",
+            correlation_id,
+            target_task_id,
+            code,
+            state.consecutive_count,
+            delay,
+        )
+
     async def _send_attempt(self, held: HeldGuidanceRecord) -> _Attempt:
         target = await asyncio.to_thread(self._requests.get, held.target_correlation_id)
         if target is None or target.run_state != RUN_STATE_RUNNING:
             return _Attempt(GuidanceDelivery.REQUEST_FINISHED)
         if not target.active_task_id:
             return _Attempt(GuidanceDelivery.NOT_STARTED)
+        if self._in_refusal_backoff(held.correlation_id):
+            return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
 
         session = await asyncio.to_thread(self._sessions.get_session, held.session_key)
         if session is None:
@@ -483,26 +603,18 @@ class GatewayThreadGuidance:
                 attempts=1,
             )
         except TeamCommandRefused as exc:
-            if exc.code in _PERMANENT_STEER_REFUSAL_CODES:
-                self._logger.warning(
-                    "Guidance permanently refused by team services; settling as refused. "
-                    "event=gateway_held_guidance_refused correlation_id=%s code=%s",
+            if exc.code in TRANSIENT_REFUSAL_CODES:
+                self._record_transient_refusal(
                     held.correlation_id,
-                    exc.code,
-                )
-                return _Attempt(
-                    GuidanceDelivery.REFUSED,
                     target_task_id=target.active_task_id,
-                    message=str(exc),
-                    status_value=TaskSteeringStatus.REJECTED.value,
+                    code=exc.code,
                 )
-            self._logger.warning(
-                "Guidance could not be confirmed by team services; it stays held. "
-                "event=gateway_held_guidance_send_failed correlation_id=%s error_type=%s code=%s",
-                held.correlation_id,
-                type(exc).__name__,
-                exc.code,
-            )
+            else:
+                self._record_unsigned_refusal(
+                    held.correlation_id,
+                    target_task_id=target.active_task_id,
+                    code=exc.code,
+                )
             return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
         except (ValidationError, ValueError) as exc:
             self._logger.warning(
@@ -539,11 +651,19 @@ class GatewayThreadGuidance:
             )
             return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
 
+        self._refusal_state.pop(held.correlation_id, None)
+        self._transient_refusal_counts.pop(held.correlation_id, None)
         return _classify_steer_reply(reply, target_task_id=target.active_task_id)
 
     # Settling ---------------------------------------------------------------
 
-    async def _settle(self, held: HeldGuidanceRecord, attempt: _Attempt, *, notify: bool) -> None:
+    async def _settle(
+        self,
+        held: HeldGuidanceRecord,
+        attempt: _Attempt,
+        *,
+        notify: bool,
+    ) -> None:
         status = _released_status(attempt)
         if status is None:
             self._logger.info(
@@ -557,6 +677,10 @@ class GatewayThreadGuidance:
         released = await asyncio.to_thread(
             self._requests.release_guidance, held.correlation_id, status=status
         )
+        self._refusal_state.pop(held.correlation_id, None)
+        self._transient_refusal_counts.pop(held.correlation_id, None)
+        was_stuck_notified = held.correlation_id in self._stuck_notified
+        self._stuck_notified.discard(held.correlation_id)
         if not released:
             return
         self._logger.info(
@@ -567,17 +691,36 @@ class GatewayThreadGuidance:
             attempt.outcome.value,
             status,
         )
-        if notify and attempt.outcome != GuidanceDelivery.ACCEPTED:
-            await self._notify(held, self._unused_notice(held, attempt))
+        if notify:
+            if attempt.outcome != GuidanceDelivery.ACCEPTED:
+                await self._notify(held, self._unused_notice(held, attempt))
+            elif was_stuck_notified:
+                await self._notify(held, self._delivered_after_stuck_notice(held))
+
+    def _stuck_notice(self, held: HeldGuidanceRecord) -> str:
+        quoted = _quoted_guidance(held)
+        if quoted:
+            return (
+                f"Your message “{quoted}” hasn't reached your running request yet. "
+                "We'll keep trying; any later messages in this thread will wait until it goes through "
+                "or the request finishes."
+            )
+        return (
+            "Your earlier message hasn't reached your running request yet. "
+            "We'll keep trying; any later messages in this thread will wait until it goes through "
+            "or the request finishes."
+        )
+
+    def _delivered_after_stuck_notice(self, held: HeldGuidanceRecord) -> str:
+        quoted = _quoted_guidance(held)
+        if quoted:
+            return f"Your message “{quoted}” has now reached your request."
+        return "Your earlier message has now reached your request."
 
     def _unused_notice(self, held: HeldGuidanceRecord, attempt: _Attempt) -> str:
         # COR-3: Guard malformed steering_json so settling corrupt rows still notifies cleanly
         # without aborting deliver() or retry_held().
-        quoted: str | None = None
-        try:
-            quoted = _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
-        except (ValidationError, ValueError):
-            quoted = None
+        quoted = _quoted_guidance(held)
         if attempt.outcome == GuidanceDelivery.REQUEST_FINISHED:
             if quoted:
                 return (
@@ -737,6 +880,13 @@ def _released_status(attempt: _Attempt) -> str | None:
 def _excerpt(text: str | None, limit: int = 80) -> str:
     value = " ".join(str(text or "").split())
     return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def _quoted_guidance(held: HeldGuidanceRecord) -> str | None:
+    try:
+        return _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
+    except (ValidationError, ValueError):
+        return None
 
 
 __all__ = [

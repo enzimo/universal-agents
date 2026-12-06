@@ -28,7 +28,7 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 
 
 EnvelopeHandler = Callable[[MessageEnvelope], Awaitable[None]]
@@ -328,8 +328,6 @@ class GatewayManagerClient:
         task_id = None
         if isinstance(content, Task):
             task_id = content.task_id
-        elif isinstance(content, TaskSteering):
-            task_id = content.target_task_id
         elif isinstance(content, (TaskQuery, SecureCredentialCollectionRequest, ToolSetupRequestV1)):
             task_id = content.parent_task_id
         elif isinstance(content, UserNotification):

@@ -18,10 +18,16 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from strands import tool
 
 from custom_tools.broker_web_requests import BrokerWebRequestError, send_web_request
+from custom_tools.call_arg_rules import (
+    EXA_API_BASE_URL,
+    EXA_CONTENTS_PATH,
+    EXA_SEARCH_PATH,
+    exa_search_input_error,
+    normalize_exa_urls,
+)
 
 logger = logging.getLogger(__name__)
 
-EXA_API_BASE_URL = "https://api.exa.ai"
 EXA_TIMEOUT_SECONDS = 60
 # Exa may return full page text for many results; allow larger answers than
 # the broker's 1 MB default.
@@ -162,10 +168,9 @@ def exa_search(
         Exa's JSON answer: each result's title, URL, date and the content asked for.
     """
 
-    if not str(query or "").strip():
-        return _result("error", "query must not be empty.")
-    if num_results is not None and not 1 <= num_results <= 100:
-        return _result("error", "num_results must be between 1 and 100.")
+    input_error = exa_search_input_error(query, num_results)
+    if input_error is not None:
+        return _result("error", input_error)
     payload = _without_empty(
         {
             "query": query,
@@ -198,7 +203,7 @@ def exa_search(
     )
     if contents:
         payload["contents"] = contents
-    return _call_exa("/search", payload, reason="Exa web search")
+    return _call_exa(EXA_SEARCH_PATH, payload, reason="Exa web search")
 
 
 @tool
@@ -237,7 +242,7 @@ def exa_get_contents(
         Exa's JSON answer with each page's content and a status per URL.
     """
 
-    cleaned = [str(url).strip() for url in urls or [] if str(url).strip()]
+    cleaned = normalize_exa_urls(urls)
     if not cleaned:
         return _result("error", "Give at least one URL.")
     payload = {
@@ -256,7 +261,7 @@ def exa_get_contents(
     }
     if context is not None:
         payload["context"] = context
-    return _call_exa("/contents", payload, reason="Exa page contents")
+    return _call_exa(EXA_CONTENTS_PATH, payload, reason="Exa page contents")
 
 
 __all__ = ["exa_get_contents", "exa_search"]

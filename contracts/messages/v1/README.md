@@ -469,10 +469,10 @@ An authority token (`authority` in the frame) proves that work acts for a person
   cannot hold those existing ids. The request id is the id of today's signed task
   context (`AgentPrincipal.work_id`), in whichever form the code that issues it makes
   today, and signers reuse that code rather than make ids of their own:
-  `message_context_<sha256>` for a message that can bring a person's files, which is
-  every new chat request, guidance and answer the gateway sends
-  (`access_control.ownership`: `request_context_id`, `steering_context_id`,
-  `answer_context_id`); `schedule_run_<hex>` for a vouched scheduled run (both a run
+  `message_context_<sha256>` for a message that can bring a person's files via
+  `sent_files_access`, which is every new chat request and question answer the
+  gateway sends (`access_control.ownership`: `request_context_id`,
+  `answer_context_id`; guidance files arrive via signed protocol 1 `task.steer`); `schedule_run_<hex>` for a vouched scheduled run (both a run
   started from its schedule's standing permit in `custom_agents.schedule_permits` and
   a per-run token signed by `team_services.scheduler` via `run_context.sign`);
   `unvouched_run_<hex>` for a scheduled run of an unvouched person's schedule signed by

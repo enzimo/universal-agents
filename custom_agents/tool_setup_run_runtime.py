@@ -146,7 +146,7 @@ from custom_messages.enums import (
     TaskSteeringType,
 )
 from id_generation import new_id
-from storage.tool_setup_run_repository import ToolSetupRunRepository
+from storage.tool_setup_run_repository import run_repository
 
 logger = logging.getLogger(__name__)
 # The UserNotification reason of the setup workflow's notice (audit and delivery routing).
@@ -158,17 +158,8 @@ _SETUP_WAIT_LOG = WaitLogSpec(
 
 
 # -- storage and locking ------------------------------------------------------------------
-
-
-def run_repository(agent: Any) -> ToolSetupRunRepository:
-    """The agent's run store over its task storage (cached on the agent)."""
-
-    existing = getattr(agent, "_tool_setup_run_repository", None)
-    if isinstance(existing, ToolSetupRunRepository):
-        return existing
-    repository = ToolSetupRunRepository(agent.task_manager.storage_settings)
-    agent._tool_setup_run_repository = repository
-    return repository
+# ``run_repository`` lives in ``storage.tool_setup_run_repository`` and is re-exported here
+# so both the setup runtime and the pre-tool access planner share one cached run store.
 
 
 def _lock(agent: Any, run_id: str) -> asyncio.Lock:

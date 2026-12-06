@@ -16,7 +16,7 @@ call pauses keeps its pause too; its resumed turn checks the required skills.
 Real pieces: the turn owner (``LLMTurnExecutor``), a Strands agent on the
 locked SDK with the production executor (``ChangesFirstToolExecutor``) and the
 real ``RuntimeSteeringPlugin``, the real guidance acceptance
-(``handle_task_steering_message``), the real ``send_interrupt_request_for_result``
+(``apply_person_task_steer``), the real ``send_interrupt_request_for_result``
 and resume (``_run_resumed_turn``), the real work-session coordinator and plan,
 and a real ``TaskManager``. The model is scripted
 (``tests.test_resumed_tool_call_guidance.StepsModel``), and these turn parts
@@ -167,7 +167,7 @@ def _host(manager: Any) -> Any:
     """The team lead's runtime state the turn and the steering code read, around ``manager``."""
 
     return SimpleNamespace(
-        id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect", task_manager=manager,
+        id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect", paused=True, task_manager=manager,
         mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
         _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
         _interrupted_turn_sessions={}, _logger=logging.getLogger(__name__),

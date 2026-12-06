@@ -118,4 +118,15 @@ class ToolSetupRunRepository:
         return changed
 
 
-__all__ = ["RUN_TABLE", "ToolSetupRunConflict", "ToolSetupRunRepository"]
+def run_repository(agent: Any) -> ToolSetupRunRepository:
+    """The agent's run store over its task storage (cached on the agent)."""
+
+    existing = getattr(agent, "_tool_setup_run_repository", None)
+    if isinstance(existing, ToolSetupRunRepository):
+        return existing
+    repository = ToolSetupRunRepository(agent.task_manager.storage_settings)
+    agent._tool_setup_run_repository = repository
+    return repository
+
+
+__all__ = ["RUN_TABLE", "ToolSetupRunConflict", "ToolSetupRunRepository", "run_repository"]

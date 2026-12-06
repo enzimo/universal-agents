@@ -38,7 +38,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from storage.access_repository import AccessRepository
+from storage.access_repository import AccessRepository, GrantUseScope, HeldUseMatch
 from storage.config import resolve_storage_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1013,3 +1013,257 @@ def test_decide_all_skips_held_lookup_and_reuses_loaded_grants_for_lasting_calls
     )
     assert single.allowed
     assert held_calls == 0
+
+
+def test_held_use_match_criteria_and_repository_roundtrip(world):
+    service, clock = world
+    grant = service.store.create(
+        spec(
+            BOA_TYPE,
+            TargetRefV1(kind=TargetKind.TOOL, id="http:exa"),
+            READ,
+            grant_id="grant-held-match",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-match",
+            uses_remaining=2,
+            for_person_id="alice",
+        )
+    )
+    scope = GrantUseScope(
+        team_id=TEAM,
+        agent_id=BOA.agent_id,
+        task_id="task-match",
+        person_id="alice",
+        tool_id="http:exa",
+        operation="route:search",
+    )
+    op_id = "tool_call:held-match-1"
+    assert service.store.consume(
+        grant.grant_id,
+        at=clock(),
+        operation_id=op_id,
+        held_match=HeldUseMatch.for_scope(scope),
+    )
+    assert service.store.get(grant.grant_id).uses_remaining == 1
+
+    exact_broker = HeldUseMatch.for_scope(scope, broker_claim=True, allowed_operations=("route:search",))
+    assert service.store.held_grant_ids(op_id, held_match=exact_broker) == frozenset({grant.grant_id})
+    assert service.store.use_held(grant.grant_id, op_id, held_match=exact_broker)
+
+    # Wrong tool, operation, task, person, agent, or team never matches a broker claim.
+    mismatches = (
+        replace(scope, team_id="team_other"),
+        replace(scope, agent_id="agent_other"),
+        replace(scope, task_id="task-other"),
+        replace(scope, person_id="bob"),
+        replace(scope, tool_id="http:brave-search"),
+        replace(scope, operation="route:contents"),
+    )
+    for bad in mismatches:
+        bad_match = HeldUseMatch.for_scope(bad, broker_claim=True, allowed_operations=(bad.operation,))
+        assert not service.store.use_held(grant.grant_id, op_id, held_match=bad_match)
+
+    # First broker claim keeps the use without decrementing and stamps broker_claimed_at.
+    assert not service.store.consume(grant.grant_id, at=clock(), operation_id=op_id, held_match=exact_broker)
+    assert service.store.get(grant.grant_id).uses_remaining == 1
+    assert not service.store.use_held(grant.grant_id, op_id, held_match=exact_broker)
+
+    # In-process reuse (broker_claim=False) still recognizes the held row even after broker claim.
+    in_process_match = HeldUseMatch.for_scope(
+        GrantUseScope(team_id=TEAM, agent_id=BOA.agent_id, task_id="task-match", person_id="alice")
+    )
+    assert service.store.use_held(grant.grant_id, op_id, held_match=in_process_match)
+    assert not service.store.consume(grant.grant_id, at=clock(), operation_id=op_id, held_match=in_process_match)
+    assert service.store.get(grant.grant_id).uses_remaining == 1
+
+    # A second broker claim with the same op_id spends fresh and does not overwrite the claimed row.
+    with service.store._connect() as conn:
+        claimed_before = conn.execute(
+            "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (grant.grant_id, op_id),
+        ).fetchone()["broker_claimed_at"]
+    assert claimed_before is not None
+    clock.now = clock.now + timedelta(seconds=5)
+    assert service.store.consume(grant.grant_id, at=clock(), operation_id=op_id, held_match=exact_broker)
+    assert service.store.get(grant.grant_id).uses_remaining == 0
+    with service.store._connect() as conn:
+        claimed_after = conn.execute(
+            "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (grant.grant_id, op_id),
+        ).fetchone()["broker_claimed_at"]
+    assert claimed_after == claimed_before
+
+
+def test_decide_all_broker_claimable_prefers_backing_scope_for_tool_set_and_mixed_grants(world, monkeypatch):
+    from access_catalog.http_routes import classify_http_request
+    from access_control.standard_grants import INTERNET_SET, standard_grants as real_standard_grants
+
+    service, clock = world
+    monkeypatch.setattr(
+        "access_control.decisions.standard_grants",
+        lambda team_id: [
+            g
+            for g in real_standard_grants(team_id)
+            if not (g.target.kind is TargetKind.TOOL_SET and g.target.id == INTERNET_SET)
+        ],
+    )
+    fn_res = service.catalog.resolve_function("exa_search")
+    exa_res = classify_http_request(service.catalog.tools["http:exa"], "POST", "/search")
+
+    # (a) Single 2-use tool_set:internet grant covering both fn:web_research and broker_claimable http:exa.
+    g_internet = service.store.create(
+        spec(
+            BOA_TYPE,
+            TargetRefV1(kind=TargetKind.TOOL_SET, id=INTERNET_SET),
+            READ,
+            grant_id="grant-internet-2x",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-exa-1",
+            uses_remaining=2,
+            for_person_id="alice",
+        )
+    )
+    op_id = "tool_call:exa-set-1"
+    hook_decisions = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(
+            OperationCheck(fn_res, hand_on_for_task=True),
+            OperationCheck(exa_res, hand_on_for_task=True, broker_claimable=True),
+        ),
+        task_id="task-exa-1",
+        operation_id=op_id,
+    )
+    assert len(hook_decisions) == 2 and all(d.allowed for d in hook_decisions)
+    assert service.store.get(g_internet.grant_id).uses_remaining == 1
+
+    with service.store._connect() as conn:
+        row = conn.execute(
+            "SELECT tool_id, operation, broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (g_internet.grant_id, op_id),
+        ).fetchone()
+    assert row is not None
+    assert (row["tool_id"], row["operation"], row["broker_claimed_at"]) == ("http:exa", "route:search", None)
+
+    # Broker claims the held use once without decrementing a second time.
+    broker_first = service.decide(
+        agent=BOA,
+        person=ALICE,
+        resolution=exa_res,
+        task_id="task-exa-1",
+        operation_id=op_id,
+        claim_broker_use=True,
+    )
+    assert broker_first.allowed
+    assert service.store.get(g_internet.grant_id).uses_remaining == 1
+    with service.store._connect() as conn:
+        claimed_ts = conn.execute(
+            "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (g_internet.grant_id, op_id),
+        ).fetchone()["broker_claimed_at"]
+    assert claimed_ts is not None
+
+    # A second broker call reusing the already-claimed op_id spends fresh instead of reusing it.
+    clock.now = clock.now + timedelta(seconds=10)
+    broker_replay = service.decide(
+        agent=BOA,
+        person=ALICE,
+        resolution=exa_res,
+        task_id="task-exa-1",
+        operation_id=op_id,
+        claim_broker_use=True,
+    )
+    assert broker_replay.allowed
+    assert service.store.get(g_internet.grant_id).uses_remaining == 0
+    with service.store._connect() as conn:
+        claimed_ts_after = conn.execute(
+            "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (g_internet.grant_id, op_id),
+        ).fetchone()["broker_claimed_at"]
+    assert claimed_ts_after == claimed_ts
+
+    # In-process replay (e.g. Strands resume) still sees the held row after broker claim.
+    resumed = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(
+            OperationCheck(fn_res, hand_on_for_task=True),
+            OperationCheck(exa_res, hand_on_for_task=True, broker_claimable=True),
+        ),
+        task_id="task-exa-1",
+        operation_id=op_id,
+    )
+    assert len(resumed) == 2 and all(d.allowed for d in resumed)
+    assert service.store.get(g_internet.grant_id).uses_remaining == 0
+
+    # (b) Mixed grants (narrower fn:web_research 1-use + broader tool_set:internet 2-use):
+    #     minimization picks tool_set:internet alone and preserves broker_claimable through _assign_item_cover.
+    g_fn_only = service.store.create(
+        spec(
+            BOA_TYPE,
+            TargetRefV1(kind=TargetKind.TOOL, id="fn:web_research"),
+            READ,
+            grant_id="grant-fn-only",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-exa-2",
+            uses_remaining=1,
+            for_person_id="alice",
+        )
+    )
+    g_set_mixed = service.store.create(
+        spec(
+            BOA_TYPE,
+            TargetRefV1(kind=TargetKind.TOOL_SET, id=INTERNET_SET),
+            READ,
+            grant_id="grant-internet-mixed",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-exa-2",
+            uses_remaining=2,
+            for_person_id="alice",
+        )
+    )
+    op_mixed = "tool_call:exa-mixed"
+    mixed_decisions = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(
+            OperationCheck(fn_res, hand_on_for_task=True),
+            OperationCheck(exa_res, hand_on_for_task=True, broker_claimable=True),
+        ),
+        task_id="task-exa-2",
+        operation_id=op_mixed,
+    )
+    assert len(mixed_decisions) == 2 and all(d.allowed for d in mixed_decisions)
+    assert service.store.get(g_fn_only.grant_id).uses_remaining == 1
+    assert service.store.get(g_set_mixed.grant_id).uses_remaining == 1
+    with service.store._connect() as conn:
+        mixed_row = conn.execute(
+            "SELECT tool_id, operation FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (g_set_mixed.grant_id, op_mixed),
+        ).fetchone()
+    assert (mixed_row["tool_id"], mixed_row["operation"]) == ("http:exa", "route:search")
+
+    # (c) Backing check refused (block on http:exa) leaves fn:web_research one-time grant unspent.
+    service.store.create(
+        spec(
+            BOA_TYPE,
+            TargetRefV1(kind=TargetKind.TOOL, id="http:exa"),
+            READ,
+            grant_id="block-exa",
+            kind=GrantKind.BLOCK,
+        )
+    )
+    refused = service.decide_all(
+        agent=BOA,
+        person=ALICE,
+        checks=(
+            OperationCheck(fn_res, hand_on_for_task=True),
+            OperationCheck(exa_res, hand_on_for_task=True, broker_claimable=True),
+        ),
+        task_id="task-exa-2",
+        operation_id="tool_call:exa-blocked",
+    )
+    assert len(refused) == 1 and not refused[0].allowed
+    assert refused[0].tool_id == "http:exa"
+    assert service.store.get(g_fn_only.grant_id).uses_remaining == 1
+    assert service.store.get(g_set_mixed.grant_id).uses_remaining == 1

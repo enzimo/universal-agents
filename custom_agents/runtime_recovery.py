@@ -12,7 +12,6 @@ gone-lead inbox drains remain strictly for:
 from __future__ import annotations
 
 import asyncio
-import inspect
 from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
@@ -484,24 +483,6 @@ def pending_takeover_source_owners(agent: Any) -> frozenset[str]:
     return frozenset()
 
 
-def buffer_message_for_pending_takeover(
-    agent: Any,
-    task_id: Optional[str],
-    *,
-    kind: str,
-    replay: Callable[[], Any],
-) -> bool:
-    """Buffer an incoming result/answer/steer while ``task_id`` has a pending pre-adoption takeover (C35)."""
-
-    if not task_id:
-        return False
-    coordinator = _custody_coordinator(agent)
-    buffer_fn = getattr(coordinator, "buffer_pre_adoption_message", None)
-    if callable(buffer_fn):
-        return bool(buffer_fn(task_id, kind=kind, replay=replay))
-    return False
-
-
 _REPORT_RESTORED_WORK_HOOK: Optional[Callable[[Any], Any]] = None
 
 
@@ -862,7 +843,7 @@ async def _adopt_remaining_untracked_owner_tasks(
 
 
 async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
-    """Replay any non-durable guidance or early control frames buffered before ``task_id`` was adopted (C35, C41, C43)."""
+    """Replay any early protocol 1 ``task.steer`` frames buffered before ``task_id`` was adopted (C41, C43)."""
 
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     control_coord = getattr(bridge, "control_coordinator", None)
@@ -913,28 +894,6 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
                             getattr(buffered_steer, "steer_id", "-"),
                             exc,
                         )
-
-    coordinator = _custody_coordinator(agent)
-    consume = getattr(coordinator, "consume_pre_adoption_messages", None)
-    if not callable(consume):
-        return
-    buffered = consume(task_id)
-    for kind, replay in buffered:
-        try:
-            res = replay()
-            if inspect.isawaitable(res):
-                await res
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - one bad message must not block remaining replays
-            agent._logger.warning(
-                "Failed replaying message buffered during pre-adoption takeover. "
-                "event=protocol1_takeover_message_replay_failed agent_id=%s task_id=%s kind=%s error=%s",
-                agent.id,
-                task_id,
-                kind,
-                exc,
-            )
 
 
 async def handle_takeover_settled(agent: Any, takeover: Any, outcome: str) -> None:

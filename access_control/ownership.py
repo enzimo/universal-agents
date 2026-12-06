@@ -41,9 +41,14 @@ Which files become a task's and its conversation's in the first place is
 decided by ``sent_files_access``: only files the gateway vouches it sent for
 that task, in that conversation, for that person, with a signed context
 bound to that one message and its files (``request_context_id``,
-``steering_context_id``, ``answer_context_id``; see its docstring for why a
-context another agent process holds or overheard cannot pass). For a new
-top-level request, ``request_context_id`` covers the task id, text
+``answer_context_id``; see its docstring for why a context another agent
+process holds or overheard cannot pass; guidance and interrupt-answer files
+arrive only via signed protocol 1 ``task.steer``, where team services check
+each file against the person in ``team_services.tasks.TaskOperations._attachments_owned``
+/ ``team_services.blobs.BlobService.attachment_owned_by`` before signing
+``task.steer``, and the agent then verifies blob integrity in
+``custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments``).
+For a new top-level request, ``request_context_id`` covers the task id, text
 (``problem_statement``), canonical ``replied_message``
 (``custom_messages.contracts.replied_message_v1``), ``conversation_id``, and
 file records; top-level admission enforces ``task_request_access`` (exact
@@ -91,7 +96,7 @@ from custom_messages.contracts.replied_message_v1 import (
     decode_replied_message,
     encode_replied_message,
 )
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.wire.authority_bindings import (
     GATEWAY_ISSUER_ROLE,
     SCHEDULER_ISSUER_ROLE,
@@ -130,7 +135,6 @@ _CREATABLE = frozenset(
 # The kinds of message a signed context can be bound to (``task_request_access``,
 # ``sent_files_access``); an id of one kind never equals an id of another.
 _REQUEST_MESSAGE = "request"
-_STEERING_MESSAGE = "steering"
 _ANSWER_MESSAGE = "question_answer"
 # Reason when a non-permit signed context names no ``root_task_id``
 # (``task_request_access``, ``scheduler_request_access``).
@@ -282,8 +286,8 @@ def sent_files_access(
     ``root_task_id`` to ``task_id``, match the task's admitted conversation
     (``message_conversation_id == conversation_id`` since protocol 1 authority
     tokens carry no conversation field, C05), and have ``context_id`` equal to
-    the digest derived from the message and its files (``request_context_id``,
-    ``steering_context_id`` or ``answer_context_id``).
+    the digest derived from the message and its files (``request_context_id``
+    or ``answer_context_id``).
     """
 
     sender_is_gateway = (
@@ -512,17 +516,6 @@ def request_context_id(task: Task, *, conversation_id: str | None = None) -> str
             "conversation_id": _optional_id(conversation_id),
         },
     )
-
-
-def steering_context_id(steering: TaskSteering) -> str:
-    """The id of the signed context the gateway issues for one guidance or answer (``sent_files_access``).
-
-    It names the message by the key the lead deduplicates it on
-    (``idempotency_key``, else ``steering_id``); the gateway keeps both
-    across resends of the same held message, so every resend gets the same id.
-    """
-
-    return _message_context_id(_STEERING_MESSAGE, steering.idempotency_key or steering.steering_id, steering.attachments)
 
 
 def answer_context_id(answer: TaskQuery) -> str:
@@ -769,7 +762,6 @@ __all__ = [
     "request_files_access",
     "scheduler_request_access",
     "sent_files_access",
-    "steering_context_id",
     "system_work_schedule_access",
     "task_request_access",
 ]

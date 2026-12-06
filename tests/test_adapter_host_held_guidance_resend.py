@@ -28,7 +28,8 @@ import pytest
 from custom_agents.conversation_attachments import TaskAttachments
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import TaskSteering
-from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
+from custom_messages.enums import TaskSteeringType
+from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from tests.test_adapter_host_files_upgrade import (  # noqa: F401
     CONTENT,
     _held_copy,
@@ -40,14 +41,14 @@ from tests.test_adapter_host_files_upgrade import (  # noqa: F401
 )
 from tests.test_conversation_attachments_regression import CONVERSATION as LEAD_CONVERSATION
 from tests.test_conversation_attachments_regression import _admit, _lead
-from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures and statuses)
+from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
+    _TEST_BLOBS,
     TASK,
     _messages,
     _no_background_work,
     _send,
     _upload,
     _verify_keys,
-    statuses,
 )
 
 pytestmark = pytest.mark.integration
@@ -70,20 +71,20 @@ def _hold_as_the_gateway_does(instance: _Instance) -> None:
     _hold(instance, HELD, raw=json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
 
-async def _send_the_held_copy(tmp_path: Path, instance: _Instance, steering: TaskSteering) -> list[str]:
-    """The gateway sends the stored copy to the lead's request; the files the task keeps are returned."""
+async def _send_the_held_copy(tmp_path: Path, instance: _Instance, steering: TaskSteering) -> tuple[str, list[str]]:
+    """The gateway sends the stored copy to the lead's request; returns ``(outcome, kept_ids)``."""
 
     lead = _lead(tmp_path / "lead", instance.layout)
     await _admit(lead, task_id=TASK, text="Read this.", attachments=[_upload(instance.layout, "page one.png")])
-    await _send(lead, steering.model_copy(update={"target_task_id": TASK}))
+    outcome = await _send(lead, steering.model_copy(update={"target_task_id": TASK}))
     kept = TaskAttachments.load(lead.task_manager.get_task_info(TASK), None)
-    return [attachment.attachment_id for attachment in kept.own]
+    return outcome, [attachment.attachment_id for attachment in kept.own]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("instance", ["sqlite"], indirect=True)
 async def test_held_guidance_sent_after_the_step_keeps_its_moved_file(
-    tmp_path: Path, instance: _Instance, statuses, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, instance: _Instance, caplog: pytest.LogCaptureFixture
 ) -> None:
     (tmp_path / "lead").mkdir()
     _hold_as_the_gateway_does(instance)
@@ -104,6 +105,7 @@ async def test_held_guidance_sent_after_the_step_keeps_its_moved_file(
         size_bytes=moved_dict["size_bytes"],
         sha256=moved_dict["sha256"],
     ).to_blob_attachment()
+    _TEST_BLOBS.register(blob_attachment, instance.photo_destination.read_bytes())
     steering = TaskSteering(
         steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
         conversation_id=LEAD_CONVERSATION,
@@ -112,19 +114,19 @@ async def test_held_guidance_sent_after_the_step_keeps_its_moved_file(
         attachments=[blob_attachment],
     )
     with caplog.at_level(logging.INFO):
-        own = await _send_the_held_copy(tmp_path, instance, steering)
+        outcome, own = await _send_the_held_copy(tmp_path, instance, steering)
 
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
+    assert outcome == "guidance_applied"
     assert "att_photo" in own
-    assert _messages(caplog, "attachment_missing_blob_ref") == []
+    assert _messages(caplog, "task_steer_blob_refused") == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("instance", ["sqlite"], indirect=True)
 async def test_held_guidance_sent_without_blob_ref_loses_its_file(
-    tmp_path: Path, instance: _Instance, statuses, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, instance: _Instance, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Guidance carrying an attachment without a UA1_BLOBS ref is accepted, but the file is not kept."""
+    """Guidance carrying an attachment without a UA1_BLOBS ref is refused before keeping any file."""
 
     (tmp_path / "lead").mkdir()
     photo_dict = _turn_record(instance, "att_photo")
@@ -145,9 +147,9 @@ async def test_held_guidance_sent_without_blob_ref_loses_its_file(
         attachments=[unbacked],
     )
 
-    with caplog.at_level(logging.INFO):
-        own = await _send_the_held_copy(tmp_path, instance, steering)
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(DeliveryRefused) as exc_info:
+            await _send_the_held_copy(tmp_path, instance, steering)
 
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
-    assert "att_photo" not in own
-    assert _messages(caplog, "attachment_missing_blob_ref")
+    assert exc_info.value.reason == "task_unknown"
+    assert _messages(caplog, "task_steer_blob_refused")
