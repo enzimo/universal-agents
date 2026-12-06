@@ -92,6 +92,18 @@ logger = logging.getLogger(__name__)
 REASON_IDENTITY_REJECTED = "access_identity_rejected"
 REASON_UNLISTED_HOST = "access_unlisted_host"
 _EXECUTION_CONTROL_TOOL_ID = "fn:execution_control"
+# Backing broker tools whose agent-side function tools bundle the broker check
+# into the pre-tool hook's decide_all batch and forward the active call's
+# call_operation_id so the broker claims the hook-held one-time use once.
+_BROKER_HOOK_HANDOFF_TOOL_IDS = frozenset(
+    {
+        _EXECUTION_CONTROL_TOOL_ID,
+        "http:exa",
+        "http:brave-search",
+        "http:crawl4ai",
+        "procedure:tool_setup",
+    }
+)
 _MAX_CALL_OPERATION_ID_LEN = 256
 # Hook operations whose held one-time use may be claimed by a broker action
 # executed inside that same tool call (in addition to exact operation matches).
@@ -137,9 +149,9 @@ def _text(context: Mapping[str, Any], key: str) -> str | None:
 def _broker_call_operation_id(
     resolution: OperationResolutionV1, context: Mapping[str, Any]
 ) -> str | None:
-    """Return the hook's call operation id for brokered ``fn:execution_control`` actions, or None."""
+    """Return the hook's call operation id for allowlisted broker-backed tools, or None."""
 
-    if resolution.tool_id != _EXECUTION_CONTROL_TOOL_ID:
+    if resolution.tool_id not in _BROKER_HOOK_HANDOFF_TOOL_IDS:
         return None
     raw = context.get("call_operation_id")
     if not isinstance(raw, str):

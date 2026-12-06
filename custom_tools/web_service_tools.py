@@ -20,7 +20,6 @@ import base64
 import binascii
 import json
 import logging
-import math
 import os
 import struct
 from datetime import datetime, timezone
@@ -41,6 +40,13 @@ from custom_tools.broker_web_requests import (
     is_missing_key,
     send_web_request,
 )
+from custom_tools.call_arg_rules import (
+    CRAWL4AI_CRAWL_PATH,
+    MAX_SCREENSHOT_VIEWPORT_PX,
+    MIN_SCREENSHOT_VIEWPORT_PX,
+    parse_screenshot_wait_seconds,
+    strict_screenshot_viewport_dimension,
+)
 from custom_tools.research_identity import ResearchIdentity, research_identity, result_folder_name
 from runtime_settings.services import CRAWL4AI_URL_SETTING, crawl4ai_base_url
 
@@ -52,8 +58,6 @@ REDACTED = "[REDACTED]"
 DEFAULT_INLINE_CHARS = 4000
 DEFAULT_SEARCH_RESULTS = 8
 HARD_SEARCH_RESULTS = 30
-MIN_SCREENSHOT_VIEWPORT_PX = 1
-MAX_SCREENSHOT_VIEWPORT_PX = 4000
 SEARXNG_SEARCH_OPTION_KEYS = {
     "disabled_engines",
     "disabled_plugins",
@@ -327,14 +331,7 @@ def _decode_binary(value: Any) -> Optional[bytes]:
 
 
 def _strict_viewport_dimension(value: Any, *, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{field_name} must be an integer number of pixels")
-    if not MIN_SCREENSHOT_VIEWPORT_PX <= value <= MAX_SCREENSHOT_VIEWPORT_PX:
-        raise ValueError(
-            f"{field_name} must be between {MIN_SCREENSHOT_VIEWPORT_PX} and "
-            f"{MAX_SCREENSHOT_VIEWPORT_PX} pixels"
-        )
-    return value
+    return strict_screenshot_viewport_dimension(value, field_name=field_name)
 
 
 def _png_dimensions(value: bytes) -> tuple[int, int]:
@@ -542,17 +539,9 @@ def capture_web_screenshot(
             ],
         )
 
-    if isinstance(wait_seconds, bool):
-        parsed_wait_seconds = math.nan
-    else:
-        try:
-            parsed_wait_seconds = float(wait_seconds)
-        except (TypeError, ValueError):
-            parsed_wait_seconds = math.nan
-    if (
-        not math.isfinite(parsed_wait_seconds)
-        or not 0.0 <= parsed_wait_seconds <= 60.0
-    ):
+    try:
+        parsed_wait_seconds = parse_screenshot_wait_seconds(wait_seconds)
+    except ValueError:
         return _failure(
             artifact_dir=artifact_dir,
             artifact_id=artifact_id,
@@ -604,7 +593,7 @@ def capture_web_screenshot(
     _record_file(manifest, request_path, "service_request")
 
     try:
-        data = _crawl4ai_post("/crawl", request_payload, settings)
+        data = _crawl4ai_post(CRAWL4AI_CRAWL_PATH, request_payload, settings)
         results = data.get("results") if isinstance(data, dict) else None
         if not isinstance(results, list) or len(results) != 1:
             raise ValueError("Crawl4AI screenshot response did not contain one result")

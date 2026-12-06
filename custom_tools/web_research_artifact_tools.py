@@ -42,6 +42,10 @@ from custom_tools.broker_web_requests import (
     is_missing_key,
     send_web_request,
 )
+from custom_tools.call_arg_rules import (
+    BRAVE_CONTEXT_THRESHOLD_MODES,
+    BRAVE_SAFESEARCH_VALUES,
+)
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.research_identity import ResearchIdentity, research_identity, result_folder_name
 from custom_tools.runtime_context import get_agent_ref
@@ -464,7 +468,7 @@ def brave_web_search_artifact(
             mitigation_hints=["provide a non-empty search query"],
             manifest=manifest,
         )
-    if safesearch not in {"off", "moderate", "strict"}:
+    if safesearch not in BRAVE_SAFESEARCH_VALUES:
         return _brave_failure(
             artifact_id=artifact_id,
             artifact_dir=artifact_dir,
@@ -641,7 +645,7 @@ def brave_llm_context_artifact(
             mitigation_hints=["provide a non-empty search query"],
             manifest=manifest,
         )
-    if context_threshold_mode not in {"disabled", "strict", "balanced", "lenient"}:
+    if context_threshold_mode not in BRAVE_CONTEXT_THRESHOLD_MODES:
         return _brave_failure(
             artifact_id=artifact_id,
             artifact_dir=artifact_dir,

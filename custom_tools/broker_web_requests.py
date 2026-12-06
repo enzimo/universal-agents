@@ -132,7 +132,7 @@ def _broker_connection() -> tuple[str, str]:
 
 
 def _task_context() -> dict[str, Any]:
-    from custom_tools.secure_cli_tool import trusted_broker_context
+    from custom_tools.secure_cli_tool import attach_active_call_operation_id, trusted_broker_context
 
     context = trusted_broker_context(allow_system_work=True)
     if context is None or not ({"task_context", "schedule_run"} & context.keys()):
@@ -141,7 +141,7 @@ def _task_context() -> dict[str, Any]:
             "for. This is a runtime problem, not a missing key.",
             reason_code=REASON_NO_TASK_CONTEXT,
         )
-    return context
+    return attach_active_call_operation_id(context)
 
 
 def _post(url: str, body: Mapping[str, Any], token: str, timeout: float) -> dict[str, Any]:

@@ -50,6 +50,11 @@ from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_TEAM_SIGN_IN_APP,
 )
 from access_control.tool_setup_states import SOURCE_SETUP_CHECK, STEP_ACCESS, ToolSetupStates, safely
+from custom_tools.call_arg_rules import (
+    TOOL_SETUP_MAX_TOOLS,
+    normalize_tool_setup_ids,
+    parse_tool_setup_level,
+)
 from custom_tools.runtime_context import get_agent_ref
 from id_generation import new_id
 from secure_tools.auth_methods import tool_sign_in
@@ -58,7 +63,7 @@ from storage.access_repository import AccessRepository
 
 logger = logging.getLogger(__name__)
 
-MAX_TOOLS = 12
+MAX_TOOLS = TOOL_SETUP_MAX_TOOLS
 BROKER_PROVIDER = "tool_setup"
 BROKER_ACTION = "status"
 BROKER_TIMEOUT_SECONDS = 45
@@ -85,10 +90,7 @@ def _json(payload: dict[str, Any]) -> str:
 
 
 def _level(level: str) -> AccessLevel:
-    try:
-        return AccessLevel(str(level or "read").strip().lower())
-    except ValueError as exc:
-        raise ValueError("level is read, write or full.") from exc
+    return parse_tool_setup_level(level)
 
 
 # -- access (authorization on) ---------------------------------------------------------
@@ -168,12 +170,13 @@ def _access_steps(access: dict[str, Any], tool_id: str, name: str, level: Access
 def _broker_status(tool_ids: list[str]) -> tuple[dict[str, dict[str, Any]], str]:
     """The broker's per-tool account states, and a problem note when it could not answer."""
 
-    from custom_tools.secure_cli_tool import trusted_broker_context
+    from custom_tools.secure_cli_tool import attach_active_call_operation_id, trusted_broker_context
 
     base_url = str(os.getenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL") or "").rstrip("/")
     context = trusted_broker_context()
     if not base_url or context is None:
         return {}, "The secure tool broker cannot be reached from this task, so sign-ins and links are unknown."
+    context = attach_active_call_operation_id(context)
     body = {
         "provider": BROKER_PROVIDER,
         "action": BROKER_ACTION,
@@ -461,7 +464,7 @@ def _tool_report(context: dict[str, Any], tool_id: str, broker: dict[str, Any], 
 def check_tools(tool_ids: list[str], level: str, agent_type: str) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """The check of each tool (in the given order), its context, and a note when the broker did not answer."""
 
-    wanted = list(dict.fromkeys(str(item or "").strip() for item in (tool_ids or []) if str(item or "").strip()))
+    wanted = normalize_tool_setup_ids(tool_ids)
     if not wanted:
         raise ValueError("Name at least one tool id, for example tool_ids=['cli:github'].")
     if len(wanted) > MAX_TOOLS:

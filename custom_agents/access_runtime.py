@@ -718,6 +718,7 @@ def _decide_call_outcome(
         agent=agent,
         person_id=person_id,
         context_id=principal.work_id,
+        task_id=task_id,
     )
     folder_plan_box: list[PlannedFolderChecks] = []
     invalid_path_reason_code: list[str | None] = []

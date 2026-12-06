@@ -15,6 +15,7 @@ This module intentionally has zero imports from ``custom_agents`` or other
 from __future__ import annotations
 
 import json
+import math
 import re
 import shlex
 from collections.abc import Iterable, Mapping
@@ -29,6 +30,7 @@ from access_control.sensitive_paths import (
     SENSITIVE_SUFFIXES,
     is_sensitive_path,
 )
+from custom_messages.contracts.access_v2 import AccessLevel
 from custom_messages.enums import AfterActionReportReviewStatus
 from python_env_lifecycle import request_environment_name
 
@@ -124,6 +126,14 @@ SAFE_SHELL_DEVICE_PATHS = frozenset({Path("/dev/null")})
 # ``<object>.env`` in code, not a file: process.env (Node), import.meta.env
 # (Vite), Deno.env, Bun.env.
 _CODE_ENV_OBJECTS = frozenset({"process", "import.meta", "deno", "bun"})
+
+# Shared broker-reachability constants for fn:web_research and fn:tool_setup.
+CRAWL4AI_CRAWL_PATH = "/crawl"
+BRAVE_SAFESEARCH_VALUES = frozenset({"off", "moderate", "strict"})
+BRAVE_CONTEXT_THRESHOLD_MODES = frozenset({"disabled", "strict", "balanced", "lenient"})
+MIN_SCREENSHOT_VIEWPORT_PX = 1
+MAX_SCREENSHOT_VIEWPORT_PX = 4000
+TOOL_SETUP_MAX_TOOLS = 12
 
 
 def parse_bool_arg(value: Any, *, default: bool = False) -> bool:
@@ -533,13 +543,130 @@ def parse_json_string_list(value: Any, *, field_name: str = "paths_json") -> tup
     return tuple(parsed)
 
 
+def exa_search_input_error(query: Any, num_results: Any) -> str | None:
+    """Return the input-validation error preventing ``exa_search`` from reaching the broker, or None."""
+
+    if not str(query or "").strip():
+        return "query must not be empty."
+    if num_results is not None:
+        try:
+            in_range = 1 <= num_results <= 100
+        except TypeError:
+            return "num_results must be between 1 and 100."
+        if not in_range:
+            return "num_results must be between 1 and 100."
+    return None
+
+
+def normalize_exa_urls(urls: Any) -> list[str]:
+    """Return non-empty trimmed URLs for ``exa_get_contents`` (empty stops before the broker)."""
+
+    if not urls or isinstance(urls, (str, bytes, Mapping)):
+        return []
+    try:
+        return [str(url).strip() for url in urls if str(url).strip()]
+    except TypeError:
+        return []
+
+
+def brave_web_search_reaches_broker(query: Any, safesearch: Any = "moderate") -> bool:
+    """Whether ``brave_web_search_artifact`` arguments pass input checks and reach the broker."""
+
+    return bool(str(query or "").strip()) and safesearch in BRAVE_SAFESEARCH_VALUES
+
+
+def brave_llm_context_reaches_broker(query: Any, context_threshold_mode: Any = "balanced") -> bool:
+    """Whether ``brave_llm_context_artifact`` arguments pass input checks and reach the broker."""
+
+    return bool(str(query or "").strip()) and context_threshold_mode in BRAVE_CONTEXT_THRESHOLD_MODES
+
+
+def strict_screenshot_viewport_dimension(value: Any, *, field_name: str) -> int:
+    """Validate an integer Crawl4AI screenshot viewport dimension in pixels."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} must be an integer number of pixels")
+    if not MIN_SCREENSHOT_VIEWPORT_PX <= value <= MAX_SCREENSHOT_VIEWPORT_PX:
+        raise ValueError(
+            f"{field_name} must be between {MIN_SCREENSHOT_VIEWPORT_PX} and "
+            f"{MAX_SCREENSHOT_VIEWPORT_PX} pixels"
+        )
+    return value
+
+
+def parse_screenshot_wait_seconds(wait_seconds: Any) -> float:
+    """Validate ``capture_web_screenshot(wait_seconds=...)`` and return the finite delay in seconds."""
+
+    if isinstance(wait_seconds, bool):
+        raise ValueError("wait_seconds must be a finite number between 0 and 60")
+    try:
+        parsed = float(wait_seconds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("wait_seconds must be a finite number between 0 and 60") from exc
+    if not math.isfinite(parsed) or not 0.0 <= parsed <= 60.0:
+        raise ValueError("wait_seconds must be a finite number between 0 and 60")
+    return parsed
+
+
+def screenshot_reaches_broker(
+    *,
+    url: Any,
+    width_px: Any = 1280,
+    height_px: Any = 720,
+    wait_seconds: Any = 2.0,
+    wait_for_images: Any = False,
+) -> bool:
+    """Whether ``capture_web_screenshot`` arguments pass input checks and reach the broker."""
+
+    parsed_url = urlparse(str(url or "").strip())
+    if (
+        parsed_url.scheme not in {"http", "https"}
+        or not parsed_url.netloc
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+    ):
+        return False
+    try:
+        strict_screenshot_viewport_dimension(width_px, field_name="width_px")
+        strict_screenshot_viewport_dimension(height_px, field_name="height_px")
+        parse_screenshot_wait_seconds(wait_seconds)
+    except ValueError:
+        return False
+    return isinstance(wait_for_images, bool)
+
+
+def normalize_tool_setup_ids(tool_ids: Any) -> list[str]:
+    """Deduplicate and trim ``set_up_tools(tool_ids=...)`` entries, returning ``[]`` if unusable."""
+
+    if not tool_ids or isinstance(tool_ids, (str, bytes, Mapping)):
+        return []
+    try:
+        return list(dict.fromkeys(str(item or "").strip() for item in tool_ids if str(item or "").strip()))
+    except TypeError:
+        return []
+
+
+def parse_tool_setup_level(level: Any) -> AccessLevel:
+    """Validate ``set_up_tools(level=...)`` (empty/None defaults to ``read``)."""
+
+    try:
+        return AccessLevel(str(level or "read").strip().lower())
+    except ValueError as exc:
+        raise ValueError("level is read, write or full.") from exc
+
+
 __all__ = [
     "ANY_URL_RE",
     "BLOCKED_CREDENTIAL_COMMANDS",
+    "BRAVE_CONTEXT_THRESHOLD_MODES",
+    "BRAVE_SAFESEARCH_VALUES",
+    "CRAWL4AI_CRAWL_PATH",
     "DEFAULT_PYTHON_CODE_PATH",
     "KnowledgeLesson",
     "LOOPBACK_HOSTS",
     "LOOPBACK_NETWORK_COMMANDS",
+    "MAX_SCREENSHOT_VIEWPORT_PX",
+    "MIN_SCREENSHOT_VIEWPORT_PX",
     "PYTHON_COMMAND_NAMES",
     "PYTHON_ENV_ACTIONS",
     "PYTHON_ENV_UNCONFINED_ACTIONS",
@@ -549,28 +676,38 @@ __all__ = [
     "RISKY_IMPORTS",
     "SAFE_SHELL_DEVICE_PATHS",
     "SECRET_LITERAL_PATTERNS",
+    "TOOL_SETUP_MAX_TOOLS",
     "URL_TOKEN_RE",
     "aar_review_matches_person",
     "bare_credential_file_name",
     "blocked_credential_command",
+    "brave_llm_context_reaches_broker",
+    "brave_web_search_reaches_broker",
+    "exa_search_input_error",
     "is_python_command_name",
     "is_report_site_kind",
     "lesson_problem",
     "lookup_pending_aar_review_for_lesson",
     "looks_like_shell_path_token",
     "loopback_target",
+    "normalize_exa_urls",
     "normalize_python_env_action",
     "normalize_python_env_args",
     "normalize_python_env_packages",
     "normalize_shell_commands",
     "normalize_site_kind",
+    "normalize_tool_setup_ids",
     "parse_after_action_report_review_status",
     "parse_bool_arg",
     "parse_json_string_list",
     "parse_python_env_command",
+    "parse_screenshot_wait_seconds",
+    "parse_tool_setup_level",
     "resolve_python_env_slug",
     "safe_python_env_slug",
+    "screenshot_reaches_broker",
     "shell_command_program",
+    "strict_screenshot_viewport_dimension",
     "strip_redirection_prefix",
     "validate_shell_command",
 ]

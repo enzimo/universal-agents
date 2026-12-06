@@ -1531,3 +1531,59 @@ def test_f2_broker_ssh_decides_fresh_and_rejects_forged_replayed_or_mismatched_o
     finally:
         cedar.close()
         forget_task_context_keys()
+
+
+def test_broker_call_operation_id_allowlist_and_exact_operation_matching() -> None:
+    """Only allowlisted broker-backed tools accept call_operation_id, with exact operation matching outside SSH probe."""
+
+    from custom_messages.contracts.access_v2 import ClassificationSource, OperationResolutionV1
+    from secure_tool_broker.access_gate import _allowed_hook_operations, _broker_call_operation_id
+
+    ctx = {"call_operation_id": "  tool_call:op-123  "}
+
+    for tool_id, op in (
+        ("fn:execution_control", "open_execution_ssh_session"),
+        ("http:exa", "route:search"),
+        ("http:exa", "route:contents"),
+        ("http:brave-search", "get"),
+        ("http:crawl4ai", "route:crawl"),
+        ("http:crawl4ai", "post"),
+        ("procedure:tool_setup", "status"),
+    ):
+        res = OperationResolutionV1(
+            tool_id=tool_id, operation=op, level=AccessLevel.READ, source=ClassificationSource.TRUSTED
+        )
+        assert _broker_call_operation_id(res, ctx) == "tool_call:op-123"
+        assert _allowed_hook_operations(res) == (op,)
+
+    # SSH host-key probe keeps its plan_execution_ssh_target alias.
+    probe_res = OperationResolutionV1(
+        tool_id="fn:execution_control",
+        operation="probe_execution_ssh_host_key",
+        level=AccessLevel.READ,
+        source=ClassificationSource.TRUSTED,
+    )
+    assert _allowed_hook_operations(probe_res) == (
+        "probe_execution_ssh_host_key",
+        "plan_execution_ssh_target",
+    )
+
+    # Non-allowlisted tools ignore call_operation_id so secure_cli / MCP / other HTTP tools never claim hook rows.
+    for tool_id, op in (
+        ("cli:github", "issue.list"),
+        ("http:github", "get"),
+        ("procedure:credentials", "credential.get_metadata"),
+        ("mcp:demo", "read"),
+    ):
+        res = OperationResolutionV1(
+            tool_id=tool_id, operation=op, level=AccessLevel.READ, source=ClassificationSource.TRUSTED
+        )
+        assert _broker_call_operation_id(res, ctx) is None
+
+    # Blank, non-string, and overlong ids are ignored.
+    exa_res = OperationResolutionV1(
+        tool_id="http:exa", operation="route:search", level=AccessLevel.READ, source=ClassificationSource.TRUSTED
+    )
+    assert _broker_call_operation_id(exa_res, {"call_operation_id": "   "}) is None
+    assert _broker_call_operation_id(exa_res, {"call_operation_id": 123}) is None
+    assert _broker_call_operation_id(exa_res, {"call_operation_id": "x" * 257}) is None

@@ -39,6 +39,7 @@ from strands.types.tools import ToolContext
 from access_control.identity import IdentityRejected
 from access_control.people import is_administrator
 from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, TargetKind, TargetRefV1
+from custom_tools.call_arg_rules import normalize_tool_setup_ids, parse_tool_setup_level
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 
@@ -330,10 +331,7 @@ def _team_lead() -> Any:
 
 
 def _level(level: str) -> str:
-    try:
-        return AccessLevel(str(level or "read").strip().lower()).value
-    except ValueError as exc:
-        raise ValueError("level is read, write or full.") from exc
+    return parse_tool_setup_level(level).value
 
 
 def _wait(agent: Any, run: Any, tool_context: ToolContext) -> Any:
@@ -364,7 +362,7 @@ def _set_up(
 
     agent = _team_lead()
     start = _Start(agent, tool_context, level=_level(level), worker=str(agent_type or "").strip(), purpose=str(purpose or "").strip())
-    wanted = list(dict.fromkeys(str(item or "").strip() for item in (tool_ids or []) if str(item or "").strip()))
+    wanted = normalize_tool_setup_ids(tool_ids)
     person, task_id = task_person(agent, start.access)
     if person is None or not task_id:
         raise IdentityRejected("This task works for no person, so there is nobody to set tools up for.")

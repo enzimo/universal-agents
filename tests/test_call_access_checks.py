@@ -1984,9 +1984,13 @@ def test_structural_folder_planners_and_c12_c13_invariants() -> None:
     }
     assert expected_file_tools <= set(_FOLDER_CHECK_PLANNERS)
 
-    # C12: OperationCheck has no lasting_only / allow_one_time / task_id_override flags.
+    # C12: OperationCheck carries no flags that change allow/deny decisions
+    # (lasting_only, allow_one_time, task_id_override). broker_claimable is
+    # allowed because it only chooses which (tool_id, operation) is recorded on
+    # the access_grant_uses row for broker handoff and never changes allow/deny.
     op_check_fields = {f.name for f in dataclasses.fields(OperationCheck)}
-    assert op_check_fields == {"resolution", "hand_on_for_task"}
+    assert op_check_fields == {"resolution", "hand_on_for_task", "broker_claimable"}
+    assert op_check_fields.isdisjoint({"lasting_only", "allow_one_time", "task_id_override"})
 
     # C13: No module-level execution repository cache in call_access_checks.
     assert not hasattr(call_access_checks, "_EXECUTION_REPO_CACHE")
@@ -3457,7 +3461,8 @@ async def test_f2_e2e_strands_ssh_tools_through_real_broker_http_spend_one_time_
         assert len([e for e in repo.events(TEAM, grant_id=g_up_exec.grant_id) if e.kind == "grant_consumed"]) == 1
         assert len([e for e in repo.events(TEAM, grant_id=g_up_folder.grant_id) if e.kind == "grant_consumed"]) == 1
 
-        # 5. Non-SSH broker context builders (trusted_broker_context / broker_web_requests) do not attach call_operation_id.
+        # 5. Outside an active ToolCallScope, broker context builders omit call_operation_id;
+        #    trusted_broker_context itself never attaches it.
         with task_work(worker.task_manager.current_task_id):
             set_agent_ref(worker)
             try:
@@ -3476,3 +3481,270 @@ async def test_f2_e2e_strands_ssh_tools_through_real_broker_http_spend_one_time_
             cedar.close()
         access_runtime._runtime_access.cache_clear()
         forget_task_context_keys()
+
+
+def test_web_research_and_tool_setup_extra_operation_checks_and_parity(
+    env: _HookTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Backing broker predictions for fn:web_research / fn:tool_setup, C03 path-prefixed Crawl4AI, and C04 parity."""
+
+    from access_catalog.http_routes import classify_http_request
+    from custom_tools import exa_tools, tool_setup_check, web_research_artifact_tools, web_service_tools
+    from custom_tools.providers.tool_setup import set_up_tools
+
+    catalog = env.service.catalog
+    lead = env.make_agent(agent_type=LEAD_TYPE, lead=True, task_id="task-lead")
+    worker = env.make_agent(agent_type=WORKER_TYPE, lead=False, task_id="task-worker")
+
+    # 1. Valid calls predict exact broker_claimable backing checks.
+    monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
+    expected_valid = [
+        ("exa_search", {"query": "strands agents", "num_results": 5}, worker, "http:exa", "route:search", AccessLevel.READ),
+        ("exa_get_contents", {"urls": ["https://example.com"]}, worker, "http:exa", "route:contents", AccessLevel.READ),
+        ("brave_web_search_artifact", {"query": "strands agents"}, worker, "http:brave-search", "get", AccessLevel.READ),
+        ("brave_llm_context_artifact", {"query": "strands agents"}, worker, "http:brave-search", "get", AccessLevel.READ),
+        ("capture_web_screenshot", {"url": "https://example.com"}, worker, "http:crawl4ai", "route:crawl", AccessLevel.READ),
+        ("set_up_tools", {"tool_ids": ["cli:github"], "level": "read"}, lead, "procedure:tool_setup", "status", AccessLevel.READ),
+    ]
+    for fn_name, args, agent, exp_tool, exp_op, exp_level in expected_valid:
+        checks = extra_operation_checks(
+            catalog,
+            fn_name,
+            args,
+            agent=agent,
+            person_id=OWNER.person_id,
+            context_id=agent.work_id,
+            task_id=agent.task_manager.current_task_id,
+        )
+        assert len(checks) == 1, fn_name
+        check = checks[0]
+        assert check.hand_on_for_task is True
+        assert check.broker_claimable is True
+        assert check.resolution.tool_id == exp_tool
+        assert check.resolution.operation == exp_op
+        assert check.resolution.level is exp_level
+
+    # 2. C03: Path-prefixed CRAWL4AI_BASE_URL matches the broker's full-URL classification (post / WRITE).
+    monkeypatch.setenv("CRAWL4AI_BASE_URL", "http://crawl4ai:11235/api")
+    prefixed_checks = extra_operation_checks(
+        catalog,
+        "capture_web_screenshot",
+        {"url": "https://example.com"},
+        agent=worker,
+        person_id=OWNER.person_id,
+        context_id=worker.work_id,
+        task_id=worker.task_manager.current_task_id,
+    )
+    assert len(prefixed_checks) == 1
+    broker_resolution = classify_http_request(
+        catalog.tools["http:crawl4ai"], "POST", "http://crawl4ai:11235/api/crawl"
+    )
+    assert prefixed_checks[0].resolution == broker_resolution
+    assert prefixed_checks[0].resolution.operation == "post"
+    assert prefixed_checks[0].resolution.level is AccessLevel.WRITE
+    assert prefixed_checks[0].broker_claimable is True
+
+    # Malformed CRAWL4AI_BASE_URL fails before send_web_request -> planner skips backing check.
+    monkeypatch.setenv("CRAWL4AI_BASE_URL", "not-a-valid-url")
+    assert (
+        extra_operation_checks(
+            catalog,
+            "capture_web_screenshot",
+            {"url": "https://example.com"},
+            agent=worker,
+            person_id=OWNER.person_id,
+            context_id=worker.work_id,
+            task_id=worker.task_manager.current_task_id,
+        )
+        == ()
+    )
+    monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
+
+    # 3. C04: Planner/tool parity on invalid inputs — neither plans a broker check nor calls the broker.
+    def _forbid_broker(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Broker must not be called for invalid input.")
+
+    monkeypatch.setattr(exa_tools, "send_web_request", _forbid_broker)
+    monkeypatch.setattr(web_research_artifact_tools, "send_web_request", _forbid_broker)
+    monkeypatch.setattr(web_service_tools, "send_web_request", _forbid_broker)
+    monkeypatch.setattr(tool_setup_check, "_broker_status", _forbid_broker)
+
+    # Artifact tools write failure manifests locally, so run them with authorization disabled on the test agent.
+    open_worker = env.make_agent(agent_type=WORKER_TYPE, lead=False, task_id="task-parity")
+    open_worker.authorization_config = {"enabled": False}
+    set_agent_ref(open_worker)
+
+    for invalid_args in (
+        {"query": "   "},
+        {"query": "ok", "num_results": 0},
+        {"query": "ok", "num_results": 101},
+    ):
+        assert extra_operation_checks(catalog, "exa_search", invalid_args, agent=worker) == ()
+        result = exa_tools.exa_search(**invalid_args)
+        assert result["status"] == "error"
+
+    for invalid_args in ({"urls": []}, {"urls": ["   "]}):
+        assert extra_operation_checks(catalog, "exa_get_contents", invalid_args, agent=worker) == ()
+        result = exa_tools.exa_get_contents(**invalid_args)
+        assert result["status"] == "error"
+
+    for invalid_args in ({"query": "  "}, {"query": "ok", "safesearch": "bogus"}):
+        assert extra_operation_checks(catalog, "brave_web_search_artifact", invalid_args, agent=worker) == ()
+        result = web_research_artifact_tools.brave_web_search_artifact(**invalid_args)
+        assert result["status"] == "error"
+
+    for invalid_args in ({"query": ""}, {"query": "ok", "context_threshold_mode": "bogus"}):
+        assert extra_operation_checks(catalog, "brave_llm_context_artifact", invalid_args, agent=worker) == ()
+        result = web_research_artifact_tools.brave_llm_context_artifact(**invalid_args)
+        assert result["status"] == "error"
+
+    for invalid_args in (
+        {"url": "ftp://example.com"},
+        {"url": "https://user:pass@example.com"},
+        {"url": "https://example.com", "width_px": 0},
+        {"url": "https://example.com", "height_px": 4001},
+        {"url": "https://example.com", "width_px": True},
+        {"url": "https://example.com", "wait_seconds": -1.0},
+        {"url": "https://example.com", "wait_seconds": 61.0},
+        {"url": "https://example.com", "wait_seconds": True},
+        {"url": "https://example.com", "wait_for_images": "yes"},
+    ):
+        assert extra_operation_checks(catalog, "capture_web_screenshot", invalid_args, agent=worker) == ()
+        result = web_service_tools.capture_web_screenshot(**invalid_args)
+        assert result["status"] == "error"
+
+    # set_up_tools parity across role, identity, level, empty, and >12 tools.
+    fake_ctx = SimpleNamespace(tool_use={"toolUseId": "tu-parity-1"})
+    too_many_tools = [f"cli:tool-{idx}" for idx in range(13)]
+    for agent, person_id, task_id, invalid_args in (
+        (worker, OWNER.person_id, worker.task_manager.current_task_id, {"tool_ids": ["cli:github"]}),
+        (lead, None, lead.task_manager.current_task_id, {"tool_ids": ["cli:github"]}),
+        (lead, OWNER.person_id, None, {"tool_ids": ["cli:github"]}),
+        (lead, OWNER.person_id, lead.task_manager.current_task_id, {"tool_ids": ["cli:github"], "level": "admin"}),
+        (lead, OWNER.person_id, lead.task_manager.current_task_id, {"tool_ids": []}),
+        (lead, OWNER.person_id, lead.task_manager.current_task_id, {"tool_ids": too_many_tools}),
+    ):
+        assert (
+            extra_operation_checks(
+                catalog,
+                "set_up_tools",
+                invalid_args,
+                agent=agent,
+                person_id=person_id,
+                context_id=agent.work_id,
+                task_id=task_id,
+            )
+            == ()
+        )
+        if person_id is not None and task_id is not None:
+            set_agent_ref(agent)
+            payload = json.loads(set_up_tools(tool_context=fake_ctx, **invalid_args))
+            assert payload["status"] == "refused"
+
+
+def test_blocked_backing_broker_tool_refuses_in_hook_upfront(env: _HookTestEnv) -> None:
+    """C02: blocking procedure:tool_setup or http:* refuses set_up_tools / web research upfront in the hook."""
+
+    lead = env.make_agent(agent_type=LEAD_TYPE, lead=True, task_id="task-lead-blk")
+    worker = env.make_agent(agent_type=WORKER_TYPE, lead=False, task_id="task-worker-blk")
+
+    env.block_target(lead, kind=TargetKind.TOOL, target_id="procedure:tool_setup", level=AccessLevel.READ)
+    decision = access_runtime.decide_call(
+        lead,
+        "set_up_tools",
+        {"tool_ids": ["cli:github"], "level": "read"},
+        operation_id="tool_call:lead-blocked-setup",
+    )
+    assert decision is not None and not decision.allowed
+    assert decision.tool_id == "procedure:tool_setup"
+
+    for fn_name, args, backing_tool in (
+        ("exa_search", {"query": "test"}, "http:exa"),
+        ("exa_get_contents", {"urls": ["https://example.com"]}, "http:exa"),
+        ("brave_web_search_artifact", {"query": "test"}, "http:brave-search"),
+        ("brave_llm_context_artifact", {"query": "test"}, "http:brave-search"),
+        ("capture_web_screenshot", {"url": "https://example.com"}, "http:crawl4ai"),
+    ):
+        env.block_target(worker, kind=TargetKind.TOOL, target_id=backing_tool, level=AccessLevel.READ)
+        res = access_runtime.decide_call(
+            worker,
+            fn_name,
+            args,
+            operation_id=f"tool_call:blk-{fn_name}",
+        )
+        assert res is not None and not res.allowed
+        assert res.tool_id == backing_tool
+
+
+def test_attach_active_call_operation_id_for_ssh_web_and_tool_setup_only(
+    env: _HookTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Active tool-call frame attaches call_operation_id to SSH, web, and tool_setup requests, never trusted_broker_context."""
+
+    from custom_tools import broker_execution_ssh, broker_web_requests, tool_setup_check
+    from custom_tools.runtime_context import (
+        ActiveToolCall,
+        begin_active_tool_call,
+        end_active_tool_call,
+        task_work,
+    )
+    from custom_tools.secure_cli_tool import trusted_broker_context
+
+    lead = env.make_agent(agent_type=LEAD_TYPE, lead=True, task_id="task-ctx-1")
+    # Set canonical_user_id on gateway_context so trusted_broker_context(allow_system_work=False) succeeds.
+    lead.task_manager.get_task_info("task-ctx-1").meta.gateway_context.canonical_user_id = OWNER.person_id
+    access = access_runtime.runtime_access(lead)
+    principal, person, task_id = access_runtime.task_access(lead, access)
+    identity_key = access_runtime.tool_call_identity_key(
+        team_id=access.team_id,
+        principal=principal,
+        person=person,
+    )
+    captured_bodies: list[dict[str, Any]] = []
+
+    class _FakeResponse:
+        def __enter__(self) -> "_FakeResponse":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"status": "success", "content": {"tools": []}}).encode("utf-8")
+
+    def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResponse:
+        del timeout
+        captured_bodies.append(json.loads(req.data.decode("utf-8")))
+        return _FakeResponse()
+
+    monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", "http://127.0.0.1:9999")
+    monkeypatch.setattr(tool_setup_check, "urlopen", _fake_urlopen)
+
+    with task_work(task_id):
+        set_agent_ref(lead)
+        # Outside active tool call -> no call_operation_id anywhere.
+        assert "call_operation_id" not in (trusted_broker_context(allow_system_work=True) or {})
+        assert "call_operation_id" not in broker_execution_ssh._trusted_context()
+        assert "call_operation_id" not in broker_web_requests._task_context()
+        tool_setup_check._broker_status(["cli:github"])
+        assert "call_operation_id" not in captured_bodies[-1]["context"]
+
+        # Inside active tool call -> SSH, web, and tool_setup attach it; trusted_broker_context does not.
+        op_id = "tool_call:ctx-attach-1"
+        begin_active_tool_call(
+            ActiveToolCall(
+                task_id=task_id,
+                identity_key=identity_key,
+                operation_id=op_id,
+                call_key="use:ctx-1",
+                function_name="exa_search",
+            )
+        )
+        try:
+            assert "call_operation_id" not in (trusted_broker_context(allow_system_work=True) or {})
+            assert broker_execution_ssh._trusted_context()["call_operation_id"] == op_id
+            assert broker_web_requests._task_context()["call_operation_id"] == op_id
+            tool_setup_check._broker_status(["cli:github"])
+            assert captured_bodies[-1]["context"]["call_operation_id"] == op_id
+        finally:
+            end_active_tool_call("use:ctx-1")

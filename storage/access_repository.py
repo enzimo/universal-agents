@@ -88,7 +88,7 @@ import threading
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Protocol, TypeVar
 
@@ -292,9 +292,19 @@ _GRANT_USE_SCOPE_COLUMNS: tuple[tuple[str, str], ...] = (
 class HeldUseMatch:
     """Criteria for matching a recorded ``access_grant_uses`` row across decisions in one call.
 
-    Shared by in-process re-evaluations (``broker_claim=False``) and single-claim
-    broker handoffs (``broker_claim=True``), without assumptions about whether
-    the held one-time grant belongs to an agent or a person.
+    - With ``broker_claim=True``: requires an unclaimed row
+      (``broker_claimed_at is None``) with a non-null ``scope`` and exact
+      matches on ``team_id``, non-null ``agent_id``, non-null ``task_id``,
+      ``person_id``, non-null ``tool_id``, and non-null ``operation`` (matching
+      ``allowed_operations`` when set, otherwise ``scope.operation``).
+    - With ``broker_claim=False`` (in-process reuse): matches any row when
+      ``scope`` is ``None``; otherwise checks ``team_id`` when
+      ``scope.team_id`` is set, and checks ``agent_id``, ``task_id``, and
+      ``person_id`` only on rows that carry a non-null ``agent_id`` (a row with
+      ``agent_id IS NULL`` matches any scope in the same team).
+
+    Person-side one-time grant consumption must define how person-only rows
+    (``agent_id IS NULL``) match before recording them.
     """
 
     scope: GrantUseScope | None = None
@@ -311,13 +321,6 @@ class HeldUseMatch:
     ) -> "HeldUseMatch":
         ops = frozenset(allowed_operations) if allowed_operations is not None else None
         return cls(scope=scope, broker_claim=broker_claim, allowed_operations=ops)
-
-    def with_scope(self, scope: GrantUseScope | None) -> "HeldUseMatch":
-        return HeldUseMatch(
-            scope=scope,
-            broker_claim=self.broker_claim,
-            allowed_operations=self.allowed_operations,
-        )
 
     def matches_row(self, row: Any) -> bool:
         """Whether an ``access_grant_uses`` row matches these criteria."""
@@ -1668,7 +1671,7 @@ class AccessRepository:
                 raise AccessStoreConflict(f"Grant {grant_id} is no longer active.", grant_id=grant_id)
             if use_scopes is not None:
                 scope = use_scopes.get(grant_id)
-                grant_match = held_match.with_scope(scope) if held_match is not None else HeldUseMatch(scope=scope)
+                grant_match = replace(held_match, scope=scope) if held_match is not None else HeldUseMatch(scope=scope)
             else:
                 grant_match = held_match
             if operation_id is not None and self._use_held_in(
