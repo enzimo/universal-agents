@@ -380,43 +380,25 @@ def test_work_for_no_person_matches_only_a_context_for_no_person() -> None:
     assert nobody.allowed
 
 
-def test_a_message_context_id_names_one_message_and_its_files_exactly() -> None:
-    """A context overheard on one message vouches for no other message and no other file."""
-
-    request = _request([_file()])
-    ids = {
-        ANSWER_CONTEXT_ID,
-        answer_context_id(_answer(task_query_id="task_query_other")),  # another message
-        answer_context_id(_answer(files=[])),  # its files left out
-        answer_context_id(_answer(files=[_file(), _file("att_2")])),  # a file added
-        answer_context_id(_answer(files=[_file("att_bob")])),  # another file id
-        answer_context_id(_answer(files=[_file(sha256="b" * 64)])),  # same id, other bytes
-        answer_context_id(_answer(files=[_file().model_copy(update={"filename": "other.png"})])),
-        request_context_id(request),
-        # A request whose task id is the answer's query id: the kinds still differ.
-        request_context_id(request.model_copy(update={"task_id": "task_query_1"})),
-    }
-    assert len(ids) == 9
-    assert all(value.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(value) <= 120 for value in ids)
-    # Every resend of the same answer, and the message as the lead parses it, gets the same id.
-    resent = TaskQuery.model_validate_json(_answer().model_dump_json())
-    assert answer_context_id(resent) == ANSWER_CONTEXT_ID
-
-
 def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactly() -> None:
     """An answer's id differs from any request's, and from another answer's or files'."""
 
+    request = _request([_file()])
     answer_id = answer_context_id(_answer())
     ids = {
         answer_id,
         answer_context_id(_answer("task_query_2")),  # an answer to another question
         answer_context_id(_answer(files=[])),  # its files left out
-        answer_context_id(_answer(files=[_file("att_bob")])),  # another file
+        answer_context_id(_answer(files=[_file(), _file("att_2")])),  # a file added
+        answer_context_id(_answer(files=[_file("att_bob")])),  # another file id
+        answer_context_id(_answer(files=[_file(sha256="b" * 64)])),  # same id, other bytes
+        answer_context_id(_answer(files=[_file().model_copy(update={"filename": "other.png"})])),  # renamed file
+        request_context_id(request),
         # A request keyed on the question's id: the kinds still differ.
-        request_context_id(_request([_file()], task_id="task_query_1")),
+        request_context_id(request.model_copy(update={"task_id": "task_query_1"})),
     }
-    assert len(ids) == 5
-    assert answer_id.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(answer_id) <= 120
+    assert len(ids) == 9
+    assert all(value.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(value) <= 120 for value in ids)
     # The answer's text is not part of it; the answer as the lead parses it gets the same id.
     assert answer_context_id(_answer().model_copy(update={"message": "Another text."})) == answer_id
     assert answer_context_id(TaskQuery.model_validate_json(_answer().model_dump_json())) == answer_id
