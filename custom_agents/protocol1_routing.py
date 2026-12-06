@@ -887,11 +887,28 @@ async def _gateway_worker_given_by_person(
             res = lookup(task_id, refresh=True)
             tv_task = await res if inspect.isawaitable(res) else res
         if tv_task is not None:
-            is_root = str(getattr(tv_task, "task_id", "")) == str(getattr(tv_task, "request_id", ""))
             is_holder = str(getattr(tv_task, "holder", "") or "") == sender_agent_id
             requester = str(getattr(tv_task, "requester", "") or "").strip()
             requester_is_agent = _read_roster_entry(team_view_tasks, requester) is not None
+            edge_id = str(getattr(getattr(verified.frame, "audience", None), "id", "") or "").strip()
+            requester_is_edge_or_scheduler = bool(
+                requester and (requester == edge_id or requester in {"scheduler", "gateway"})
+            )
+            # A real team_services custody task carries the authority token's request_id (distinct
+            # from task_id) with number=1 and requester=<edge_id|scheduler|gateway>, whereas a
+            # delegated subtask carries requester=<delegating_agent_id> and (when carrying an
+            # authority token) bound_to.id == root_task_id != task_id.
+            is_root = str(getattr(tv_task, "task_id", "")) == str(getattr(tv_task, "request_id", "")) or (
+                int(getattr(tv_task, "number", 0) or 0) == 1 and requester_is_edge_or_scheduler
+            )
+            if bound_id and bound_id != task_id:
+                is_root = False
             return bool(is_root and is_holder and not requester_is_agent)
+        # If the frame already carries a verified authority token without a schedule_id (e.g. a
+        # gateway interactive root_task token) or bound to a different root task, it is definitely
+        # not a worker's direct scheduled run — refuse immediately instead of deferring on cache miss.
+        if verified.authority is not None and (not has_schedule_id or (bound_id and bound_id != task_id)):
+            return False
         if has_schedule_id or targets_registered_schedule:
             # C02: fast schedule run finished before UA1_TEAM_VIEW task entry caught up — defer cleanly!
             # (Note: task.result to edge carries no authority token on the wire, so a registered

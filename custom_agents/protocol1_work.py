@@ -3090,6 +3090,32 @@ class AgentProtocol1WorkBridge:
         if not reply_edge or not reply_edge.strip():
             raise ValueError("send_person_notify requires a non-empty reply_edge")
         identity = self._identity_provider()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "edge",
+            "id": reply_edge.strip(),
+        }
+        # Enforce Layer 2 topology before uploading attachments or validating delivery_ref:
+        # delegated worker tasks carry no delivery_ref, so checking topology first guarantees
+        # notify_user receives TopologyEdgeNotAllowedError instead of a wire delivery_ref ValueError
+        # and avoids uploading unused attachment blobs on refused sends.
+        precheck_body: dict[str, Any] = {}
+        if notification.source_task_id:
+            precheck_body["task_id"] = notification.source_task_id
+        if for_administrators:
+            precheck_body["recipient"] = {"type": "administrators"}
+        await self._enforce_outbound_before_publish_async(
+            kind="person.notify",
+            body=precheck_body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "task_id": notification.source_task_id,
+                "agent_id": self.agent_id,
+                "reply_edge": reply_edge.strip(),
+            },
+        )
         wire_attachments: Sequence[Mapping[str, Any]] = attachments
         if not wire_attachments and notification.attachments:
             wire_attachments = await self._upload_notify_attachments(
@@ -3107,12 +3133,6 @@ class AgentProtocol1WorkBridge:
             attachments=wire_attachments,
             notice_id=notice_id,
         )
-        audience = {
-            "installation": identity.installation,
-            "team": self.team_id,
-            "target": "edge",
-            "id": reply_edge.strip(),
-        }
         return await self._enqueue_and_publish_checked(
             kind="person.notify",
             team=self.team_id,
