@@ -68,7 +68,7 @@ from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessReques
 from custom_agents.task_custody import (
     authoritatively_holds_custody,
     custody_allows_archived_task_request_cleanup,
-    custody_row_allows_finished_task_recovery,
+    custody_row_allows_archived_task_request_cleanup,
     holds_task_custody,
 )
 from custom_agents.task_human_interaction_blockers import (
@@ -1600,16 +1600,7 @@ def _clean_up_archived_task(agent: Any, task_id: str, status_label: str) -> None
     try:
         requests = runtime_requests(agent)
         store = requests.service.store
-        waiting_by_task = getattr(store, "waiting_for_task_id", None)
-        if not callable(waiting_by_task):
-            _withdraw_waiting_requests(
-                agent,
-                task_id,
-                why=f"The task ended ({status_label}) first.",
-                expected_requester_agent_id=agent.id,
-            )
-            return
-        waiting = waiting_by_task(agent.team_id, task_id)
+        waiting = store.waiting_for_task_id(agent.team_id, task_id)
     except AuthorizationOff:
         return
     except Exception:  # noqa: BLE001 - archive already committed; finished-task recovery retries
@@ -1932,6 +1923,55 @@ def _withdraw_outlived_request(
         return False
 
 
+def _foreign_recovery_allowed(
+    custody_states: Mapping[str, Any] | None,
+    *,
+    request: Any,
+    task_id: str,
+    archived_owner_agent_id: str | None,
+) -> bool:
+    """Whether finished-task recovery may withdraw another agent's waiting request on ``task_id``.
+
+    Uses the same ``custody_row_allows_archived_task_request_cleanup`` predicate
+    as archive-time cleanup (fail closed when no custody row exists or when the
+    custody store could not be read), logging missing custody rows as warnings
+    so real leftovers stay visible.
+    """
+
+    if custody_states is None:
+        return False
+    row = custody_states.get(task_id)
+    if row is None:
+        logger.warning(
+            "Skipped finished-task recovery for another agent's waiting request because no custody row exists. "
+            "event=finished_task_request_no_custody_row request_id=%s task_id=%s requester_agent_id=%s "
+            "archived_owner_agent_id=%s",
+            request.request_id,
+            task_id,
+            request.requester_agent_id,
+            archived_owner_agent_id,
+        )
+        return False
+    return custody_row_allows_archived_task_request_cleanup(
+        row,
+        archiving_agent_id=archived_owner_agent_id,
+    )
+
+
+def _foreign_archived_task_ids(archived_by_task: Mapping[str, Any], waiting: Sequence[Any]) -> list[str]:
+    """Return archived task ids that have at least one waiting request owned by another agent."""
+
+    task_ids: set[str] = set()
+    for request in waiting:
+        task_id = str(request.task_id or "")
+        record = archived_by_task.get(task_id)
+        if record is None or not request.requester_agent_id:
+            continue
+        if request.requester_agent_id != getattr(record, "owner_agent_id", None):
+            task_ids.add(task_id)
+    return sorted(task_ids)
+
+
 def withdraw_requests_of_finished_tasks(
     requests: AccessRequests,
     archive: Any,
@@ -1943,10 +1983,14 @@ def withdraw_requests_of_finished_tasks(
     Paired with ``end_grants_of_finished_tasks``: the archive callback
     (``_clean_up_archived_task``) normally withdraws waiting requests when a
     task is archived, and this catches what a crash or transient store error
-    missed. Fails closed when a live custody row shows another agent still
-    holds the task (or the task is still queued/handed back without
-    ``stop_requested``), guards every withdrawal with
-    ``expected_requester_agent_id``, and logs each caught leftover as a warning.
+    missed. Matches ``_clean_up_archived_task``'s ownership rule: requests owned
+    by the agent that archived the task (``record.owner_agent_id``) recover
+    directly (covering local non-protocol-1 tasks without a custody row), while
+    another agent's request requires ``custody_row_allows_archived_task_request_cleanup``
+    (failing closed on missing custody rows with
+    ``event=finished_task_request_no_custody_row``, custody store errors, or
+    live foreign holders). Guards every withdrawal with
+    ``expected_requester_agent_id`` and logs each caught leftover as a warning.
     """
 
     team_id = requests.service.team_id
@@ -1956,18 +2000,25 @@ def withdraw_requests_of_finished_tasks(
     archived_by_task = _archived_tasks_for_waiting_requests(archive, team_id, waiting)
     if not archived_by_task:
         return []
-    custody_states = _load_custody_states_for_recovery(runtime_state_store, team_id, list(archived_by_task))
-    if custody_states is None:
-        return []
+    foreign_task_ids = _foreign_archived_task_ids(archived_by_task, waiting)
+    custody_states: Mapping[str, Any] | None = (
+        _load_custody_states_for_recovery(runtime_state_store, team_id, foreign_task_ids)
+        if foreign_task_ids
+        else {}
+    )
     withdrawn: list[str] = []
     for request in waiting:
         task_id = str(request.task_id or "")
         record = archived_by_task.get(task_id)
         if record is None or not request.requester_agent_id:
             continue
-        if not custody_row_allows_finished_task_recovery(
-            custody_states.get(task_id),
-            archived_owner_agent_id=getattr(record, "owner_agent_id", None),
+        archived_owner = getattr(record, "owner_agent_id", None)
+        is_own = bool(archived_owner) and request.requester_agent_id == archived_owner
+        if not is_own and not _foreign_recovery_allowed(
+            custody_states,
+            request=request,
+            task_id=task_id,
+            archived_owner_agent_id=archived_owner,
         ):
             continue
         status_label = str(getattr(record, "status", None) or "ended")

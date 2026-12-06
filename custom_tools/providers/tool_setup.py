@@ -13,9 +13,13 @@ are where the person agrees. Trusted code does the whole routine:
 3. publishes one access workflow when there are two or more pieces (or an
    external step the person marks done), with TeamLead's own extra steps and
    a final work step;
-4. asks for TeamLead's missing access (``AccessRequests.submit``, one request
-   per tool, found again by the tool call's id), stores the run, and pauses
-   the task with a local Strands interrupt. ``custom_agents.tool_setup_run_runtime``
+4. pre-checks every unsubmitted access piece for a denied covering step,
+   asks for TeamLead's missing access (``AccessRequests.submit``, one request
+   per tool, found again by the tool call's id), stores the run only after
+   workflow publish/attach and access submission succeed (rolling back newly
+   submitted requests and cancelling a newly published workflow on failure so
+   refusals leave no waiting setup run, access request, or open workflow), and
+   pauses the task with a local Strands interrupt. ``custom_agents.tool_setup_run_runtime``
    then opens the setup pages, hands the worker its access, offers expired
    pages again, and resumes the task when everything is done or the person
    closed a page or denied a request;

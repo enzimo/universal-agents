@@ -4107,11 +4107,25 @@ person which command to run or asking whether to start:
    where a new TeamLead starts a fresh `set_up_tools` call), the run re-links
    each `PIECE_ACCESS` piece to its matching open unblocked `capability` step
    (a single-piece run attaches only when a piece links to a step, and
-   attaching to an already-announced workflow skips repeating the chat notice);
+   attaching to an already-announced workflow skips repeating the chat notice;
+   replaying a call after a crash between workflow publish and run storage
+   matches its own `{task_id}:set_up_tools:{run_id}` idempotency key and
+   re-runs `_publish` so sign-in, account-link, and app pieces keep their
+   workflow step links);
    otherwise the call publishes one access
    workflow for two or more pieces (or any outside step, which the person marks
    done on the workflow page), with TeamLead's `extra_steps` and a final work
-   step; asks for TeamLead's missing access (found again by the call's id); and
+   step (`access_workflows_v2` enforces at most one *open* workflow per
+   `(team_id, owner_id, source_task_id)` via partial unique index
+   `access_workflow_v2_one_open_per_task`, so an earlier completed or cancelled
+   workflow does not block publishing a fresh workflow); pre-checks every
+   unsubmitted access piece for denied covering steps; asks for TeamLead's
+   missing access (found again by the call's id); stores the `ToolSetupRunV1`
+   row only after workflow attach/publish and access submission succeed (if
+   anything raises after publish or after a request is submitted, rollback
+   withdraws the call's waiting requests and cancels the newly published
+   workflow via `AccessWorkflowService.cancel_aborted` so refusals leave no
+   waiting setup run, waiting request, or open workflow); and
    pauses the turn with a local Strands interrupt (`tool_setup_run`), which
    `task_steering_runtime` keeps local like access requests and records as the
    task's blocker. `custom_agents/tool_setup_run_runtime.py` then opens every
@@ -9127,7 +9141,11 @@ request is stored, through the `RequestWatcher` port of
 `access_control.requests`, so the access model never imports workflow code; a
 delegated worker's request reaches its parent's step only through the shared,
 verified authority token. `storage.access_workflow_repository` persists
-plans with versions and events. The gateway's workflow page
+plans with versions and events, enforcing at most one open workflow
+(`phase NOT IN ('complete','cancelled')`) per `(team_id, owner_id, source_task_id)`
+through partial unique index `access_workflow_v2_one_open_per_task` (upgraded in
+place from earlier releases' unconditional table-level unique constraint). The
+gateway's workflow page
 (`assistant_gateway.access_workflows_page`) reads each request's current status
 from the access store and decides through the access Inbox. A denied request
 closes its step, and a new request that only that step covers is refused.
@@ -9172,6 +9190,26 @@ apply on `release/0.10`:
   When a task-moved withdrawal completes after a replacement was already
   approved, `complete_open_access_steps_for_task` retries settled
   `set_up_tools` access steps.
+- **Task archive and finished-task recovery (`TaskManagerTerminalizationMixin._save_completed_task`
+  -> `add_task_archive_callback` -> `custom_agents.access_runtime._clean_up_archived_task`,
+  paired with `withdraw_requests_of_finished_tasks` on team lead startup and
+  periodic `access_request_runtime.resume_decided_access_waits` passes):** after a
+  task commits to `completed_tasks`, `_clean_up_archived_task` reads
+  `store.waiting_for_task_id` first (skipping custody queries when no foreign
+  waiting requests exist), withdraws the archiving agent's own waiting requests,
+  and withdraws another agent's waiting requests with task-ended wording
+  (`The task ended (<status>) first.`), guarded per request by
+  `expected_requester_agent_id`, whenever the shared fail-closed predicate
+  `custom_agents.task_custody.custody_row_allows_archived_task_request_cleanup`
+  authorizes it (`stop_requested` is true, custody state is terminal, or
+  `STATE_CLAIMED` is held by the archiving agent; missing custody rows, store
+  errors, and live foreign holders fail closed). If a crash or transient store
+  error skips the archive callback, `withdraw_requests_of_finished_tasks` catches
+  and withdraws those leftovers using the exact same own-request rule and
+  `custody_row_allows_archived_task_request_cleanup` predicate (logging
+  `event=task_request_outlived_task` on recovery and
+  `event=finished_task_request_no_custody_row` when a foreign request on an
+  archived task has no custody row).
 In `custom_agents.access_workflows`, an owned custody-move withdrawal reads as
 `OUTCOME_TASK_MOVED` and does not block its step: the new holder's replacement
 request links onto the same open step and is the only live request, approving

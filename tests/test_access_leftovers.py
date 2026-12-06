@@ -18,11 +18,14 @@ without foreign waiting requests skip the custody lookup.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 import pytest
@@ -1008,9 +1011,12 @@ async def test_gap2_archiving_stop_requested_task_withdraws_foreign_waiting_requ
     ],
 )
 def test_gap2_c04_archive_cleanup_fail_closed_negative_cases(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
 ) -> None:
-    """C04: fail-closed custody branches leave another agent's waiting request untouched on archive."""
+    """C04 + C10: fail-closed custody branches leave another agent's waiting request untouched on archive AND recovery."""
 
     db_path = tmp_path / f"gap2_neg_{case}.db"
     task_id = f"task-neg-{case}"
@@ -1054,6 +1060,27 @@ def test_gap2_c04_archive_cleanup_fail_closed_negative_cases(
     assert after is not None
     assert after.status is AccessRequestStatus.WAITING
     assert after.requester_agent_id == "worker-live"
+
+    # C10: finished-task recovery uses the exact same fail-closed custody rule as archive cleanup,
+    # so the next team lead startup or periodic pass also keeps the foreign request WAITING.
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        withdrawn = access_runtime.withdraw_requests_of_finished_tasks(
+            access_runtime.runtime_requests(worker),
+            tm.task_archive_repository,
+            runtime_state_store=tm.runtime_state_store,
+        )
+    assert withdrawn == []
+    after_recovery = _store(worker).get_request(foreign_req.request_id)
+    assert after_recovery is not None
+    assert after_recovery.status is AccessRequestStatus.WAITING
+    assert after_recovery.requester_agent_id == "worker-live"
+    if case in ("no_custody_row", "empty_team_id"):
+        assert any(
+            "event=finished_task_request_no_custody_row" in rec.getMessage()
+            and foreign_req.request_id in rec.getMessage()
+            and task_id in rec.getMessage()
+            for rec in caplog.records
+        )
 
 
 def test_gap2_c04_archive_cleanup_cas_race_rebound_request_stays_waiting(
@@ -1147,6 +1174,44 @@ async def test_gap2_c03_recovery_withdraws_finished_task_requests_when_archive_c
     )
     assert stale_tm.cancel_task(live_task_id, "stale_archive", GAP2_NOW.isoformat()) is True
 
+    # Also seed a third task archived with no custody row:
+    # - another agent's request on it must stay WAITING and log event=finished_task_request_no_custody_row (C10);
+    # - the archiving agent's own missed request on a local task with no custody row still recovers cleanly.
+    no_row_foreign_task_id = "task-gap2-c03-no-row-foreign"
+    no_row_worker, no_row_tm, no_row_token = _make_custody_agent(
+        db_path,
+        agent_id="worker-no-row-archiver",
+        task_id=no_row_foreign_task_id,
+        awaiting_custody=False,
+    )
+    no_row_foreign_req = _submit_waiting_request(
+        no_row_worker,
+        requester_agent_id="worker-no-row-other",
+        task_id=no_row_foreign_task_id,
+        work_id=no_row_token.bound_to.id,
+        reason="foreign request with missing custody row must survive recovery",
+    )
+    assert no_row_tm.cancel_task(no_row_foreign_task_id, "stale_no_row", GAP2_NOW.isoformat()) is True
+
+    no_row_own_task_id = "task-gap2-c03-no-row-own"
+    own_worker, own_tm, own_token = _make_custody_agent(
+        db_path,
+        agent_id="worker-local-own",
+        task_id=no_row_own_task_id,
+        awaiting_custody=False,
+    )
+    no_row_own_req = _submit_waiting_request(
+        own_worker,
+        requester_agent_id="worker-local-own",
+        task_id=no_row_own_task_id,
+        work_id=own_token.bound_to.id,
+        reason="own request missed by failing archive callback without custody row",
+    )
+    own_tm._task_terminal_callbacks[:] = [lambda *_args: (_ for _ in ()).throw(RuntimeError("store glitch"))]
+    own_tm._task_archive_callbacks[:] = [lambda *_args: (_ for _ in ()).throw(RuntimeError("store glitch"))]
+    assert own_tm.cancel_task(no_row_own_task_id, "local_cancel", GAP2_NOW.isoformat()) is True
+    assert _store(own_worker).get_request(no_row_own_req.request_id).status is AccessRequestStatus.WAITING
+
     # Simulate an archive callback failure on the stop_requested task.
     tm._task_archive_callbacks[:] = [lambda *_args: (_ for _ in ()).throw(RuntimeError("transient access store error"))]
     assert tm.fail_task(task_id, "Stopped by person.", GAP2_NOW.isoformat()) is True
@@ -1155,22 +1220,37 @@ async def test_gap2_c03_recovery_withdraws_finished_task_requests_when_archive_c
     assert still_waiting is not None and still_waiting.status is AccessRequestStatus.WAITING
 
     # Periodic team-lead recovery (and startup recovery) withdraws the missed stop_requested leftover
-    # and logs event=task_request_outlived_task as a warning while keeping live_req WAITING.
-    lead, _lead_tm, _lead_token = _make_custody_agent(
-        db_path,
-        agent_id="lead-recovery",
-        agent_type="TeamArchitect",
-        lead=True,
-        task_id=None,
-    )
+    # and the archiving agent's own missed request, while keeping live_req and no_row_foreign_req WAITING.
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        lead, _lead_tm, _lead_token = _make_custody_agent(
+            db_path,
+            agent_id="lead-recovery",
+            agent_type="TeamArchitect",
+            lead=True,
+            task_id=None,
+        )
     # _make_custody_agent ran register_task_access_cleanup (team lead startup recovery) right above.
     after_startup = _store(worker).get_request(foreign_req.request_id)
     assert after_startup is not None
     assert after_startup.status is AccessRequestStatus.WITHDRAWN
     assert after_startup.decision_note == "The task ended (failed) first."
     assert is_custody_move_withdrawal(after_startup) is False
+    own_after_startup = _store(worker).get_request(no_row_own_req.request_id)
+    assert own_after_startup is not None
+    assert own_after_startup.status is AccessRequestStatus.WITHDRAWN
+    assert own_after_startup.decision_note == "The task ended (cancelled) first."
     live_after_startup = _store(worker).get_request(live_req.request_id)
     assert live_after_startup is not None and live_after_startup.status is AccessRequestStatus.WAITING
+    no_row_foreign_after_startup = _store(worker).get_request(no_row_foreign_req.request_id)
+    assert (
+        no_row_foreign_after_startup is not None
+        and no_row_foreign_after_startup.status is AccessRequestStatus.WAITING
+    )
+    assert any(
+        "event=finished_task_request_no_custody_row" in rec.getMessage()
+        and no_row_foreign_req.request_id in rec.getMessage()
+        for rec in caplog.records
+    )
 
     # Also verify the periodic scheduler pass (resume_decided_access_waits) recovers a newly missed archive.
     task_id_2 = "task-gap2-c03-periodic"
@@ -1206,6 +1286,11 @@ async def test_gap2_c03_recovery_withdraws_finished_task_requests_when_archive_c
     )
     live_after_periodic = _store(worker).get_request(live_req.request_id)
     assert live_after_periodic is not None and live_after_periodic.status is AccessRequestStatus.WAITING
+    no_row_foreign_after_periodic = _store(worker).get_request(no_row_foreign_req.request_id)
+    assert (
+        no_row_foreign_after_periodic is not None
+        and no_row_foreign_after_periodic.status is AccessRequestStatus.WAITING
+    )
 
 
 def test_gap2_c06_archive_with_no_foreign_waiting_requests_skips_custody_lookup(
@@ -1232,3 +1317,264 @@ def test_gap2_c06_archive_with_no_foreign_waiting_requests_skips_custody_lookup(
     assert tm.cancel_task(task_id, "clean_archive", GAP2_NOW.isoformat()) is True
     assert tm.get_task_info(task_id) is None
     assert custody_calls == []
+
+
+# -- PostgreSQL store & upgrade tests (Gap 1 partial unique index) -------------------------
+
+
+@contextmanager
+def _postgres_schema_settings(prefix: str) -> Iterator[tuple[Any, str]]:
+    from psycopg.conninfo import make_conninfo
+
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is required for PostgreSQL workflow upgrade tests")
+    schema = f"{prefix}_{uuid4().hex}"
+    with connect_postgres(dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.commit()
+    try:
+        yield (
+            resolve_storage_settings(
+                {"backend": "postgres", "postgres": {"dsn": make_conninfo(dsn, options=f"-csearch_path={schema}")}}
+            ),
+            schema,
+        )
+    finally:
+        with connect_postgres(dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            conn.commit()
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.integration
+def test_gap1_postgres_upgrade_concurrent_matches_fresh_and_enforces_one_open_per_task(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C05 on PostgreSQL: concurrent upgrade drops legacy per-task UNIQUE, matches fresh schema, preserves rows, and no-ops on reopen."""
+
+    from access_catalog.catalog import load_catalog
+    from custom_agents.access_workflows import AccessWorkflowService
+    from storage.access_workflow_repository import OPEN_PER_TASK_INDEX
+    from storage.postgres_connection import connect_postgres
+
+    with _postgres_schema_settings("wf_fresh") as (fresh_settings, fresh_schema):
+        with _postgres_schema_settings("wf_upg") as (upgraded_settings, upgraded_schema):
+            AccessWorkflowRepository(fresh_settings)
+
+            # Seed legacy access_workflows_v2 with a custom-named unconditional UNIQUE(team_id, owner_id, source_task_id)
+            # and an existing completed workflow with non-zero event_sequence.
+            with connect_postgres(upgraded_settings.postgres_dsn or "") as conn:
+                conn.execute(
+                    f"""CREATE TABLE {WORKFLOW_TABLE} (
+                        workflow_id TEXT PRIMARY KEY,
+                        owner_id TEXT NOT NULL,
+                        team_id TEXT NOT NULL,
+                        idempotency_key TEXT NOT NULL,
+                        proposal_digest TEXT NOT NULL,
+                        source_task_id TEXT NOT NULL,
+                        source_context_id TEXT,
+                        version INTEGER NOT NULL,
+                        record_digest TEXT NOT NULL,
+                        phase TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        event_sequence INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE(team_id, owner_id, idempotency_key),
+                        CONSTRAINT custom_legacy_per_task_uniq UNIQUE(team_id, owner_id, source_task_id)
+                    )"""
+                )
+                conn.execute(
+                    f"""INSERT INTO {WORKFLOW_TABLE} (
+                        workflow_id, owner_id, team_id, idempotency_key, proposal_digest,
+                        source_task_id, source_context_id, version, record_digest, phase,
+                        updated_at, payload_json, event_sequence
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (
+                        "wf-pg-old-complete",
+                        OWNER.person_id,
+                        TEAM,
+                        "task-pg-1:old-key",
+                        "digest-old",
+                        "task-pg-1",
+                        "ctx-pg-1",
+                        3,
+                        "rec-digest-old",
+                        WorkflowPhase.COMPLETE.value,
+                        "2026-01-01T00:00:00+00:00",
+                        "{}",
+                        7,
+                    ),
+                )
+                conn.commit()
+
+            # Concurrent openers take turns under begin_schema_setup; upgrade runs cleanly and logs once.
+            openers = 4
+            barrier = threading.Barrier(openers)
+            errors: list[str] = []
+
+            def _open_once() -> None:
+                barrier.wait(timeout=30)
+                try:
+                    AccessWorkflowRepository(upgraded_settings)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{type(exc).__name__}: {exc}")
+
+            with caplog.at_level(logging.INFO, logger="storage.access_workflow_repository"):
+                threads = [threading.Thread(target=_open_once) for _ in range(openers)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=60)
+            assert errors == []
+            upgrade_logs = [
+                rec.getMessage()
+                for rec in caplog.records
+                if "event=access_workflow_v2_partial_unique_upgraded" in rec.getMessage()
+            ]
+            assert len(upgrade_logs) == 1
+
+            def _pg_schema_signature(dsn: str, schema: str) -> tuple[list[tuple[str, tuple[str, ...]]], list[tuple[str, str]]]:
+                with connect_postgres(dsn) as conn:
+                    constraints = conn.execute(
+                        """
+                        SELECT c.contype::text,
+                               (
+                                   SELECT array_agg(a.attname::text ORDER BY a.attname)
+                                   FROM unnest(c.conkey) AS u(attnum)
+                                   JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+                               )
+                        FROM pg_constraint c
+                        WHERE c.conrelid = to_regclass(%s)
+                          AND c.contype IN ('p', 'u')
+                        ORDER BY 1, 2
+                        """,
+                        (WORKFLOW_TABLE,),
+                    ).fetchall()
+                    indexes = conn.execute(
+                        """
+                        SELECT indexname, replace(indexdef, %s || '.', '')
+                        FROM pg_indexes
+                        WHERE schemaname = %s AND tablename = %s
+                        ORDER BY indexname
+                        """,
+                        (schema, schema, WORKFLOW_TABLE),
+                    ).fetchall()
+                return (
+                    [(str(row[0]), tuple(row[1])) for row in constraints],
+                    [(str(row[0]), " ".join(str(row[1]).split())) for row in indexes],
+                )
+
+            upgraded_sig = _pg_schema_signature(upgraded_settings.postgres_dsn or "", upgraded_schema)
+            fresh_sig = _pg_schema_signature(fresh_settings.postgres_dsn or "", fresh_schema)
+            assert upgraded_sig == fresh_sig
+            assert any(name == OPEN_PER_TASK_INDEX for name, _ in upgraded_sig[1])
+
+            # Pre-upgrade row + event_sequence survived.
+            with connect_postgres(upgraded_settings.postgres_dsn or "") as conn:
+                survived = conn.execute(
+                    f"SELECT workflow_id, phase, event_sequence FROM {WORKFLOW_TABLE} WHERE workflow_id = %s",
+                    ("wf-pg-old-complete",),
+                ).fetchone()
+                assert survived is not None
+                assert (survived[0], survived[1], survived[2]) == (
+                    "wf-pg-old-complete",
+                    WorkflowPhase.COMPLETE.value,
+                    7,
+                )
+
+            # A new open workflow for the same completed task succeeds, and a second open workflow fails with WorkflowConflict.
+            repo = AccessWorkflowRepository(upgraded_settings)
+            service = AccessWorkflowService(repo)
+            catalog = load_catalog(instance_root=None)
+            requester = WorkflowRequester(
+                agent_id="lead-pg",
+                agent_type="TeamArchitect",
+                team_id=TEAM,
+                person_id=OWNER.person_id,
+                context_id="ctx-pg-1",
+            )
+            proposal = WorkflowProposalV2.model_validate(
+                {
+                    "title": "PG fresh workflow",
+                    "goal": "Set up GitHub after earlier workflow completed.",
+                    "target_agent_type": "TeamArchitect",
+                    "steps": [
+                        {
+                            "step_id": "access_github",
+                            "title": "Access to GitHub",
+                            "reason": "Need GitHub access.",
+                            "kind": "capability",
+                            "tool_access": [{"tool_id": GITHUB, "level": "read"}],
+                            "success_criterion": "GitHub approved.",
+                        }
+                    ],
+                }
+            )
+            new_wf = service.submit(
+                proposal,
+                requester=requester,
+                task_id="task-pg-1",
+                idempotency_key="task-pg-1:new-open",
+                catalog=catalog,
+            )
+            assert new_wf.phase is WorkflowPhase.READY
+
+            with pytest.raises(WorkflowConflict):
+                service.submit(
+                    proposal,
+                    requester=requester,
+                    task_id="task-pg-1",
+                    idempotency_key="task-pg-1:second-open",
+                    catalog=catalog,
+                )
+
+            # Direct repository.create also trips the partial unique index and raises WorkflowConflict.
+            second_open_record = new_wf.model_copy(
+                update={
+                    "workflow_id": "wf-pg-direct-conflict",
+                    "idempotency_key": "task-pg-1:direct-conflict",
+                }
+            )
+            dummy_event = repo.events(new_wf.workflow_id)[0].model_copy(
+                update={"workflow_id": second_open_record.workflow_id, "event_id": str(uuid4())}
+            )
+            with pytest.raises(WorkflowConflict):
+                repo.create(second_open_record, dummy_event)
+
+            # Re-opening issues no DROP CONSTRAINT / ALTER TABLE and logs no upgrade.
+            caplog.clear()
+            executed_sql: list[str] = []
+            orig_connect = AccessWorkflowRepository._connect
+
+            class _TracingConn:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self.dialect = inner.dialect
+
+                def __enter__(self) -> "_TracingConn":
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *args: Any) -> Any:
+                    return self._inner.__exit__(*args)
+
+                def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                    executed_sql.append(sql)
+                    return self._inner.execute(sql, *args, **kwargs)
+
+                def commit(self) -> None:
+                    self._inner.commit()
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(AccessWorkflowRepository, "_connect", lambda self: _TracingConn(orig_connect(self)))
+                with caplog.at_level(logging.INFO, logger="storage.access_workflow_repository"):
+                    AccessWorkflowRepository(upgraded_settings)
+            assert not any("DROP CONSTRAINT" in sql or "ALTER TABLE" in sql for sql in executed_sql)
+            assert not any(
+                "event=access_workflow_v2_partial_unique_upgraded" in rec.getMessage()
+                for rec in caplog.records
+            )

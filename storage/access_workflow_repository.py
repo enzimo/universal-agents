@@ -7,6 +7,11 @@ Each connection owns its lifetime; no SQLite handle is shared across workers.
 
 The tables carry a ``_v2`` suffix: schema version 2 names what each step needs
 in the access model (``custom_messages.contracts.access_workflow_v2``).
+At most one open workflow (``phase NOT IN ('complete','cancelled')``) may exist
+per ``(team_id, owner_id, source_task_id)``, enforced by the partial unique
+index ``access_workflow_v2_one_open_per_task`` (upgraded in place from earlier
+releases' unconditional table-level unique constraint so a completed or
+cancelled workflow never blocks a fresh workflow for the same task).
 Version 1 workflows stay in the old ``access_workflows`` tables, are never
 read, and a request for one reads as "not found or saved by an older release".
 """

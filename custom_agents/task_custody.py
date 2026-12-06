@@ -147,15 +147,44 @@ def authoritatively_holds_custody(agent: Any, task_id: str) -> bool:
     )
 
 
+def custody_row_allows_archived_task_request_cleanup(
+    row: Any,
+    *,
+    archiving_agent_id: Optional[str],
+) -> bool:
+    """Whether ``row`` from ``team_services_task_custody`` authorizes withdrawing foreign waiting requests for an archived task.
+
+    Shared by archive-time cleanup (``_clean_up_archived_task``) and finished-task
+    recovery (``withdraw_requests_of_finished_tasks``) so both paths enforce one
+    rule. Fails closed (returns ``False``) when ``row`` is ``None``: an archived
+    copy without a custody row cannot prove another agent does not still own the
+    task, so neither archive cleanup nor recovery may withdraw another agent's
+    waiting request without authoritative custody proof (an agent's own requests
+    on the task it archived do not consult this predicate). Returns ``True`` only
+    when ``row.stop_requested`` is True, ``row.state`` is already in
+    ``TERMINAL_CUSTODY_STATES``, or ``row`` is ``STATE_CLAIMED`` by
+    ``archiving_agent_id``.
+    """
+
+    if row is None:
+        return False
+    return (
+        bool(row.stop_requested)
+        or row.state in TERMINAL_CUSTODY_STATES
+        or (
+            row.state == STATE_CLAIMED
+            and bool(archiving_agent_id)
+            and row.holder_agent_id == archiving_agent_id
+        )
+    )
+
+
 def custody_allows_archived_task_request_cleanup(agent: Any, task_id: str) -> bool:
     """Whether ``team_services_task_custody`` allows withdrawing foreign waiting requests when archiving ``task_id``.
 
     Fails closed (returns ``False``) when ``team_id`` is empty, the custody store
-    is unavailable or raises, or no custody row exists. Returns ``True`` only when
-    the task has been marked ``stop_requested``, its custody row is already in a
-    terminal state, or this agent is the recorded ``STATE_CLAIMED`` holder. Never
-    allows a stale copy to withdraw requests while another live agent holds
-    custody or while the task is still queued/handed back without a stop request.
+    is unavailable or raises, or ``custody_row_allows_archived_task_request_cleanup``
+    rejects the custody row (including when no custody row exists).
     """
 
     team_id = str(getattr(agent, "team_id", "") or "")
@@ -177,39 +206,9 @@ def custody_allows_archived_task_request_cleanup(agent: Any, task_id: str) -> bo
             exc_info=exc,
         )
         return False
-    row = states.get(task_id)
-    if row is None:
-        return False
-    return (
-        bool(row.stop_requested)
-        or row.state in TERMINAL_CUSTODY_STATES
-        or (row.state == STATE_CLAIMED and row.holder_agent_id == agent.id)
-    )
-
-
-def custody_row_allows_finished_task_recovery(
-    row: Any, *, archived_owner_agent_id: Optional[str]
-) -> bool:
-    """Whether an archived task's custody row permits recovery withdrawal of waiting requests.
-
-    When no custody row exists (non-protocol-1 local task), the archive row alone
-    is authoritative. When a custody row exists, recovery withdraws waiting
-    requests only if the task is marked ``stop_requested``, already in a terminal
-    custody state, or still ``STATE_CLAIMED`` by the same agent that archived it.
-    A stale copy archived while another live agent holds custody (or while the
-    task is still queued or handed back without a stop request) fails closed.
-    """
-
-    if row is None:
-        return True
-    return (
-        bool(row.stop_requested)
-        or row.state in TERMINAL_CUSTODY_STATES
-        or (
-            row.state == STATE_CLAIMED
-            and bool(archived_owner_agent_id)
-            and row.holder_agent_id == archived_owner_agent_id
-        )
+    return custody_row_allows_archived_task_request_cleanup(
+        states.get(task_id),
+        archiving_agent_id=agent.id,
     )
 
 
@@ -273,7 +272,7 @@ __all__ = [
     "authoritatively_holds_custody",
     "check_admission",
     "custody_allows_archived_task_request_cleanup",
-    "custody_row_allows_finished_task_recovery",
+    "custody_row_allows_archived_task_request_cleanup",
     "decide_admission",
     "holder_gone",
     "holds_task_custody",
