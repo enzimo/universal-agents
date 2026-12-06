@@ -1469,12 +1469,10 @@ async def _execute_turn_action_record(
         ),
         route_response_to_self=False,
         agent_id=self.id,
-        agent_name=self.name,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     parsed_comms_snapshot = self._parsed_comms_routing_snapshot(comms_message, header)
     if (
@@ -1493,7 +1491,6 @@ async def _execute_turn_action_record(
         incoming_meta=incoming_meta,
         content=content,
         from_agent_name=self.name,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     self._validate_outbound_request_routing(
         content=content,
@@ -1832,7 +1829,9 @@ async def _execute_turn_action_record(
         # The model's schedule schema leaves routing to trusted runtime code.
         # Supplying it here is normal construction, not a malformed-message repair.
         if content.payload_header is None:
-            content.payload_header = incoming_header.model_copy(deep=True)
+            content.payload_header = incoming_header.model_copy(
+                deep=True, update={"verified_issuer_kind": None}
+            )
         if content.payload_meta is None:
             content.payload_meta = incoming_meta.model_copy(deep=True)
         # A model's action only creates a schedule; changes to existing ones go
@@ -1861,12 +1860,8 @@ async def _execute_turn_action_record(
         header=header,
         incoming_header=incoming_header,
         incoming_meta=incoming_meta,
-        agent_id_by_name=self._agent_id_by_name,
-        named_agent_type_queue_map=self.named_agent_type_queue_map,
-        team_id=self.team_id,
         logger=self._logger,
         agent_id=self.id,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record,

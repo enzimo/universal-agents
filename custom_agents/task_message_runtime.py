@@ -430,7 +430,6 @@ async def _publish_task_response(
         incoming_meta=incoming_meta,
         content=response_task,
         from_agent_name=self.name,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     header = await construct_header(
         comms_message=CommsMessage(
@@ -440,24 +439,18 @@ async def _publish_task_response(
         explicit_to_path=None,
         route_response_to_self=False,
         agent_id=self.id,
-        agent_name=self.name,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     routing_key = await resolve_outgoing_routing(
         content=response_task,
         header=header,
         incoming_header=incoming_header,
         incoming_meta=incoming_meta,
-        agent_id_by_name=self._agent_id_by_name,
-        named_agent_type_queue_map=self.named_agent_type_queue_map,
-        team_id=self.team_id,
         logger=self._logger,
         agent_id=self.id,
-        repair_recorder=getattr(self, "_record_runtime_repair_anomaly", None),
     )
     out_envelope = MessageEnvelope(
         msg_content=response_task,
@@ -1286,9 +1279,6 @@ async def _handle_task_query_for_parent(
                     incoming_meta=incoming_msg_meta,
                     content=clarification,
                     from_agent_name=self.name,
-                    repair_recorder=getattr(
-                        self, "_record_runtime_repair_anomaly", None
-                    ),
                 )
                 header = await construct_header(
                     comms_message=CommsMessage(
@@ -1297,28 +1287,18 @@ async def _handle_task_query_for_parent(
                     explicit_to_path=None,
                     route_response_to_self=False,
                     agent_id=self.id,
-                    agent_name=self.name,
                     team_id=self.team_id,
                     named_agent_type_queue_map=self.named_agent_type_queue_map,
                     agent_id_by_name=self._agent_id_by_name,
                     logger=self._logger,
-                    repair_recorder=getattr(
-                        self, "_record_runtime_repair_anomaly", None
-                    ),
                 )
                 routing_key = await resolve_outgoing_routing(
                     content=clarification,
                     header=header,
                     incoming_header=parent_task_info.header,
                     incoming_meta=parent_task_info.meta,
-                    agent_id_by_name=self._agent_id_by_name,
-                    named_agent_type_queue_map=self.named_agent_type_queue_map,
-                    team_id=self.team_id,
                     logger=self._logger,
                     agent_id=self.id,
-                    repair_recorder=getattr(
-                        self, "_record_runtime_repair_anomaly", None
-                    ),
                 )
                 out_envelope = MessageEnvelope(
                     msg_content=clarification,

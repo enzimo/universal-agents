@@ -5,24 +5,19 @@ Helpers for synthesizing message metadata, headers, and routing keys.
 from __future__ import annotations
 
 import logging
-from typing import Awaitable, Callable, Dict, Optional, Union
+from typing import Dict, Optional, Union
 
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
     ToolSetupRequestV1,
-    ToolSetupResultV1,
     SignupAutomationRequest,
-    SignupAutomationResult,
 )
 from custom_messages.contracts.envelope_v1 import CommsMessage, ContentType
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskQuery
+from custom_messages.contracts.task_v1 import AfterActionReport, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType, RoutingType
 
 logger = logging.getLogger(__name__)
-
-RepairRecorder = Callable[..., Awaitable[None]]
 
 
 class OutgoingRoutingError(RuntimeError):
@@ -57,28 +52,6 @@ def _content_id(content: Optional[ContentType]) -> Optional[str]:
         except Exception:
             return None
     return getattr(content, "task_id", None)
-
-
-def _related_task_id(content: Optional[ContentType]) -> Optional[str]:
-    if isinstance(content, Task):
-        return content.task_id
-    if isinstance(content, TaskQuery):
-        return content.parent_task_id
-    if isinstance(
-        content,
-        (
-            SecureCredentialCollectionRequest,
-            SecureCredentialCollectionResult,
-            ToolSetupRequestV1,
-            ToolSetupResultV1,
-        ),
-    ):
-        return content.parent_task_id
-    if isinstance(content, (SignupAutomationRequest, SignupAutomationResult)):
-        return content.parent_task_id
-    if isinstance(content, AfterActionReport):
-        return content.parent_task_id or content.source_task_id
-    return None
 
 
 def _is_requester_bound_request(content: ContentType) -> bool:
@@ -206,7 +179,6 @@ async def build_outgoing_meta(
     incoming_meta: Optional[MessageMeta],
     content: Optional[ContentType],
     from_agent_name: str,
-    repair_recorder: Optional[RepairRecorder] = None,
 ) -> MessageMeta:
     """
     Build response metadata for an outgoing LLM-generated message.
@@ -265,7 +237,6 @@ async def build_outgoing_meta(
         outgoing_meta.gateway_context = incoming_meta.gateway_context.model_copy(
             deep=True
         )
-    _ = repair_recorder
 
     if is_response_content(content):
         if (
@@ -285,32 +256,14 @@ async def build_outgoing_meta(
 async def resolve_requester_routing_key(
     *,
     incoming_header: MessageHeader,
-    incoming_meta: Optional[MessageMeta],
-    agent_id_by_name: Dict[str, str],
-    named_agent_type_queue_map: Dict[str, str],
-    team_id: Optional[str],
-    logger: logging.Logger,
-    agent_id: str,
-    repair_recorder: Optional[RepairRecorder] = None,
-    related_task_id: Optional[str] = None,
 ) -> Optional[str]:
     """
-    Resolve the original requester's reply route strictly from verified header facts (C06).
+    Resolve the original requester's reply route strictly from verified header facts (C06, C26).
 
     Never guesses a reply route from unverified ``incoming_meta.from_agent_name``, queue maps,
     or team-scoped name heuristics; when headers carry neither ``response_routing_key`` nor
     ``from_agent_id``, returns ``None`` so callers fail explicitly with ``OutgoingRoutingError``.
     """
-    _ = (
-        incoming_meta,
-        agent_id_by_name,
-        named_agent_type_queue_map,
-        team_id,
-        logger,
-        agent_id,
-        repair_recorder,
-        related_task_id,
-    )
     if incoming_header.response_routing_key:
         return incoming_header.response_routing_key
 
@@ -326,12 +279,8 @@ async def resolve_outgoing_routing(
     header: MessageHeader,
     incoming_header: MessageHeader,
     incoming_meta: Optional[MessageMeta],
-    agent_id_by_name: Dict[str, str],
-    named_agent_type_queue_map: Dict[str, str],
-    team_id: Optional[str],
     logger: logging.Logger,
     agent_id: str,
-    repair_recorder: Optional[RepairRecorder] = None,
 ) -> str:
     """
     Resolve the routing key for an outgoing message.
@@ -348,14 +297,6 @@ async def resolve_outgoing_routing(
     if is_response_content(content):
         requester_routing_key = await resolve_requester_routing_key(
             incoming_header=incoming_header,
-            incoming_meta=incoming_meta,
-            agent_id_by_name=agent_id_by_name,
-            named_agent_type_queue_map=named_agent_type_queue_map,
-            team_id=team_id,
-            logger=logger,
-            agent_id=agent_id,
-            repair_recorder=repair_recorder,
-            related_task_id=_related_task_id(content),
         )
         routing_key = _require_response_route(
             requester_routing_key,
@@ -373,14 +314,6 @@ async def resolve_outgoing_routing(
     ):
         requester_routing_key = await resolve_requester_routing_key(
             incoming_header=incoming_header,
-            incoming_meta=incoming_meta,
-            agent_id_by_name=agent_id_by_name,
-            named_agent_type_queue_map=named_agent_type_queue_map,
-            team_id=team_id,
-            logger=logger,
-            agent_id=agent_id,
-            repair_recorder=repair_recorder,
-            related_task_id=_related_task_id(content),
         )
         routing_key = _require_response_route(
             requester_routing_key,
@@ -400,12 +333,10 @@ async def construct_header(
     explicit_to_path: Optional[Union[str, RoutingType]],
     route_response_to_self: bool,
     agent_id: str,
-    agent_name: str,
     team_id: Optional[str],
     named_agent_type_queue_map: Dict[str, str],
     agent_id_by_name: Dict[str, str],
     logger: logging.Logger,
-    repair_recorder: Optional[RepairRecorder] = None,
 ) -> MessageHeader:
     """
     Construct a MessageHeader for an outgoing message.
@@ -416,7 +347,6 @@ async def construct_header(
     3. `to_agent_name` (non-response requests only; raises OutgoingRoutingError if unresolved)
     4. Deferred to `resolve_outgoing_routing` for responses and requester-bound requests
     """
-    _ = (agent_name, repair_recorder)
     target_routing_path: Optional[str] = None
     content = comms_message.msg_content if comms_message is not None else None
     requester_routed = is_response_content(content) or (

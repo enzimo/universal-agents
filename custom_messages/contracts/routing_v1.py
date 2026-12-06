@@ -94,9 +94,10 @@ class MessageHeader(BaseModel):
     )
     verified_issuer_kind: SkipJsonSchema[Optional[Literal["gateway", "agent", "scheduler"]]] = Field(
         default=None,
+        exclude=True,
         description=(
-            "Runtime-populated verified issuer kind derived from the Protocol 1 certificate/frame "
-            "or local schedule dispatcher ('gateway', 'agent', or 'scheduler'); never model-supplied."
+            "Transient runtime-only verified issuer kind derived from the Protocol 1 certificate/frame "
+            "or local schedule dispatcher ('gateway', 'agent', or 'scheduler'); never persisted or model-supplied."
         ),
     )
 

@@ -479,9 +479,11 @@ def decode_task_request_envelope(
         canonical_user_id=canonical_user_id,
         scheduled_job_id=scheduled_job_id,
     )
+    from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+
     sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
-    if origin in {"schedule_run", "system_work"}:
+    if is_top_level_scheduled_or_system_work(origin, parent_task_id):
         verified_issuer_kind = "scheduler"
     elif sender_is_gateway:
         verified_issuer_kind = "gateway"

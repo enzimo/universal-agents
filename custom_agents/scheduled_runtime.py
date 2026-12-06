@@ -667,11 +667,14 @@ async def _prepared_heartbeat_run(
         problem_statement=item.instruction,
     )
     internal_header = (
-        scheduled_message.payload_header.model_copy(deep=True)
+        scheduled_message.payload_header.model_copy(
+            deep=True, update={"verified_issuer_kind": "scheduler"}
+        )
         if scheduled_message.payload_header is not None
         else MessageHeader(
             from_agent_id=agent.id,
             to_routing_path=RoutingType.SELF_ROUTE.value,
+            verified_issuer_kind="scheduler",
         )
     )
     internal_meta = _heartbeat_item_meta(agent, scheduled_message, item)
@@ -1285,11 +1288,14 @@ def _fired_header_and_meta(
     agent: Any, scheduled_message: ScheduledMessage, task: Task
 ) -> tuple[MessageHeader, MessageMeta]:
     internal_header = (
-        scheduled_message.payload_header.model_copy(deep=True)
+        scheduled_message.payload_header.model_copy(
+            deep=True, update={"verified_issuer_kind": "scheduler"}
+        )
         if scheduled_message.payload_header is not None
         else MessageHeader(
             from_agent_id=agent.id,
             to_routing_path=RoutingType.SELF_ROUTE.value,
+            verified_issuer_kind="scheduler",
         )
     )
     internal_meta = (

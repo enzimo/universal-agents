@@ -2669,31 +2669,24 @@ class UniversalAgent(BaseModel):
             incoming_meta=msg_meta,
             content=error_task,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         header = await construct_header(
             comms_message=CommsMessage(msg_content=error_task, msg_meta=error_meta),
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=error_task,
             header=header,
             incoming_header=msg_header,
             incoming_meta=msg_meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         # Admission failures have no saved task custody. Announce the worker
         # reporting the rejection before its result; a failed send leaves the
@@ -2901,31 +2894,24 @@ class UniversalAgent(BaseModel):
             incoming_meta=task_info.meta,
             content=query,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         header = await construct_header(
             comms_message=CommsMessage(msg_content=query, msg_meta=outgoing_meta),
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=query,
             header=header,
             incoming_header=task_info.header,
             incoming_meta=task_info.meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         out_envelope = MessageEnvelope(
             msg_content=query, msg_meta=outgoing_meta, msg_header=header
@@ -2983,31 +2969,24 @@ class UniversalAgent(BaseModel):
             incoming_meta=msg_meta,
             content=paused_task,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         header = await construct_header(
             comms_message=CommsMessage(msg_content=paused_task, msg_meta=outgoing_meta),
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=paused_task,
             header=header,
             incoming_header=msg_header,
             incoming_meta=msg_meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         from custom_agents.protocol1_work import send_agent_outbound
 
@@ -3070,31 +3049,24 @@ class UniversalAgent(BaseModel):
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         meta = await build_outgoing_meta(
             llm_meta=report_comms.msg_meta,
             incoming_meta=incoming_meta,
             content=report,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=report,
             header=header,
             incoming_header=incoming_header,
             incoming_meta=incoming_meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         if not routing_key or routing_key == RoutingType.NULL_ROUTE.value:
             self._logger.warning(
@@ -3653,12 +3625,10 @@ class UniversalAgent(BaseModel):
             explicit_to_path=explicit_to_path,
             route_response_to_self=route_response_to_self,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
 
     def _build_conversation_prompt_context(

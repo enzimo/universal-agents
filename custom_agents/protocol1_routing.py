@@ -231,6 +231,18 @@ def _extract_question_id_from_body(
     return None
 
 
+def is_top_level_scheduled_or_system_work(
+    origin: Optional[str],
+    parent_task_id: Optional[str],
+) -> bool:
+    """Return True only for top-level scheduled or system runs, never delegated subtasks (C25)."""
+
+    return parent_task_id is None and str(origin or "").strip().lower() in {
+        "schedule_run",
+        "system_work",
+    }
+
+
 def _is_direct_person_given_record(
     record: Optional[TaskThreadRecord | TaskThreadRecordRow],
     *,
@@ -244,11 +256,11 @@ def _is_direct_person_given_record(
     if record is not None:
         if isinstance(record, TaskThreadRecord):
             return record.is_direct_person_given_work
-        return record.parent_task_id is None and record.origin in {"schedule_run", "system_work"}
+        return is_top_level_scheduled_or_system_work(record.origin, record.parent_task_id)
     if task_info is not None:
         origin = str(getattr(task_info, "protocol1_origin", "") or "").strip()
         parent_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
-        if parent_id is None and origin in {"schedule_run", "system_work"}:
+        if is_top_level_scheduled_or_system_work(origin, parent_id):
             return True
     return False
 
@@ -943,6 +955,7 @@ __all__ = [
     "enforce_inbound_topology_on_agent",
     "enforce_inbound_topology_on_gateway",
     "enforce_outbound_topology",
+    "is_top_level_scheduled_or_system_work",
     "load_routing_context_async",
     "load_topology_contact_texts",
     "render_topology_contact_paragraph",

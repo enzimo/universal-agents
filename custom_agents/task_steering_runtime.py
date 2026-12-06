@@ -461,13 +461,6 @@ async def _send_steering_status_response(
         return
     routing_key = await resolve_requester_routing_key(
         incoming_header=incoming_header,
-        incoming_meta=incoming_meta,
-        agent_id_by_name=agent._agent_id_by_name,
-        named_agent_type_queue_map=agent.named_agent_type_queue_map,
-        team_id=agent.team_id,
-        logger=agent._logger,
-        agent_id=agent.id,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     if not routing_key:
         return
@@ -1835,13 +1828,6 @@ async def send_interrupt_request_for_result(
     if upstream_interrupts:
         routing_key = await resolve_requester_routing_key(
             incoming_header=msg_header,
-            incoming_meta=msg_meta,
-            agent_id_by_name=agent._agent_id_by_name,
-            named_agent_type_queue_map=agent.named_agent_type_queue_map,
-            team_id=agent.team_id,
-            logger=agent._logger,
-            agent_id=agent.id,
-            repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
         )
         # Scheduler supervision is self-authored. Sending its interrupt back to the
         # same agent is acknowledged and discarded by the control receiver, not a

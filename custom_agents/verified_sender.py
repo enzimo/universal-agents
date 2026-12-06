@@ -24,7 +24,10 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from custom_agents.protocol1_routing import render_topology_contact_paragraph
+from custom_agents.protocol1_routing import (
+    is_top_level_scheduled_or_system_work,
+    render_topology_contact_paragraph,
+)
 from custom_agents.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     TaskThreadDelegationRow,
@@ -526,13 +529,12 @@ def resolve_verified_sender(
     )
 
     # 1. Top-level durable thread record for scheduled / system runs: always wins over header.from_agent_id
-    #    (which on real Protocol 1 sends is the issuing agent host's id, e.g. the lead or IIA).
+    #    and any stale copied header issuer kind (which on real Protocol 1 sends is the issuing agent host's id,
+    #    or on a stored schedule may reflect the turn that created the schedule, C23/C25).
     if (
         thread_record is not None
-        and thread_record.parent_task_id is None
-        and origin in {"schedule_run", "system_work"}
+        and is_top_level_scheduled_or_system_work(origin, thread_record.parent_task_id)
         and is_initial_request
-        and verified_issuer_kind != "agent"
     ):
         return _format_scheduled_or_system_sender(
             origin=origin,
@@ -548,13 +550,15 @@ def resolve_verified_sender(
             logger=logger,
         )
 
-    # 2. Explicit scheduler issuer (Protocol 1 schedule_run/system_work or local timer dispatch)
-    #    or timer/schedule request when no thread record exists yet.
-    if verified_issuer_kind == "scheduler" or (
-        thread_record is None
-        and is_initial_request
-        and verified_issuer_kind != "agent"
-        and (is_timer_requester or has_schedule_context)
+    # 2. Explicit scheduler issuer (Protocol 1 top-level schedule_run/system_work or local timer dispatch)
+    #    or timer/schedule request when no thread record exists yet — strictly top-level only (C25).
+    if parent_task_id is None and is_initial_request and (
+        verified_issuer_kind == "scheduler"
+        or (
+            thread_record is None
+            and verified_issuer_kind != "agent"
+            and (is_timer_requester or has_schedule_context)
+        )
     ):
         return _format_scheduled_or_system_sender(
             origin="schedule_run" if (has_schedule_context or verified_person_id or person_ref) else origin,

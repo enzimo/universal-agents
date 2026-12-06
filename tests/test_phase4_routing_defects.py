@@ -352,7 +352,6 @@ async def test_a7_full_lifecycle_records_zero_repair_anomalies() -> None:
             incoming_meta=incoming_meta,
             from_agent_name=agent_name,
             content=comms.msg_content,
-            repair_recorder=capture_repair,
         )
         assert out_meta.gateway_context is not None
         assert out_meta.gateway_context.delivery_ref == "dr_1234567890abcdef"
@@ -361,24 +360,18 @@ async def test_a7_full_lifecycle_records_zero_repair_anomalies() -> None:
             explicit_to_path=None,
             route_response_to_self=route_self,
             agent_id=agent_id,
-            agent_name=agent_name,
             team_id="team_1",
             named_agent_type_queue_map=qmap,
             agent_id_by_name={},
             logger=logger,
-            repair_recorder=capture_repair,
         )
         route = await resolve_outgoing_routing(
             content=comms.msg_content,
             header=hdr,
             incoming_header=incoming_header,
             incoming_meta=incoming_meta,
-            agent_id_by_name={},
-            named_agent_type_queue_map=qmap,
-            team_id="team_1",
             logger=logger,
             agent_id=agent_id,
-            repair_recorder=capture_repair,
         )
         return comms, route
 
@@ -573,16 +566,8 @@ async def test_c06_dead_legacy_routing_fallbacks_deleted_and_fail_explicitly() -
     empty_header = MessageHeader(from_agent_id=None, response_routing_key=None, to_routing_path=RoutingType.NULL_ROUTE.value)
     spoofed_meta = MessageMeta(from_agent_name="TeamLead")
 
-    # 1. resolve_requester_routing_key never guesses from from_agent_name / agent_id_by_name / queue maps.
-    resolved = await resolve_requester_routing_key(
-        incoming_header=empty_header,
-        incoming_meta=spoofed_meta,
-        agent_id_by_name={"TeamLead": "lead_1"},
-        named_agent_type_queue_map={"TeamLead": "q_lead", "team_1_TeamLead": "q_team_lead"},
-        team_id="team_1",
-        logger=logger,
-        agent_id="worker_1",
-    )
+    # 1. resolve_requester_routing_key reads only verified header fields (dead name/map params deleted in C26).
+    resolved = await resolve_requester_routing_key(incoming_header=empty_header)
     assert resolved is None
 
     # 2. Both Task(RESPONSE) and requester-bound TaskQuery(REQUEST) raise OutgoingRoutingError when header has no route.
@@ -596,9 +581,6 @@ async def test_c06_dead_legacy_routing_fallbacks_deleted_and_fail_explicitly() -
                 header=MessageHeader(from_agent_id="worker_1", to_routing_path=RoutingType.NULL_ROUTE.value),
                 incoming_header=empty_header,
                 incoming_meta=spoofed_meta,
-                agent_id_by_name={"TeamLead": "lead_1"},
-                named_agent_type_queue_map={"TeamLead": "q_lead", "team_1_TeamLead": "q_team_lead"},
-                team_id="team_1",
                 logger=logger,
                 agent_id="worker_1",
             )
@@ -613,7 +595,6 @@ async def test_c06_dead_legacy_routing_fallbacks_deleted_and_fail_explicitly() -
             explicit_to_path=None,
             route_response_to_self=True,
             agent_id="lead_1",
-            agent_name="TeamLead",
             team_id="team_1",
             named_agent_type_queue_map={},
             agent_id_by_name={},
@@ -629,7 +610,6 @@ async def test_c06_dead_legacy_routing_fallbacks_deleted_and_fail_explicitly() -
         explicit_to_path=None,
         route_response_to_self=False,
         agent_id="worker_1",
-        agent_name="Researcher",
         team_id="team_1",
         named_agent_type_queue_map={"Researcher": "team_1_Researcher"},
         agent_id_by_name={},

@@ -1146,3 +1146,179 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
         resolved_lead = AgentProtocol1WorkBridge._current_team_lead_id(fake_bridge)  # type: ignore[arg-type]
     assert resolved_lead is None
     assert sum(1 for rec in caplog.records if "protocol1_team_lead_id_lookup_failed" in rec.getMessage()) == 2
+
+
+def test_c25_system_work_subtask_names_lead_and_stored_schedule_fires_as_scheduled_run() -> None:
+    """C25: Delegated system_work subtasks name the issuing lead (never 'System scheduler'),
+    verified_issuer_kind never persists into stored schedules, and schedules created from
+    agent-sourced headers fire cleanly as scheduled runs."""
+
+    from custom_agents.protocol1_work import decode_task_request_envelope
+    from custom_agents.scheduled_runtime import _fired_header_and_meta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.wire.frame import VerifiedFrame
+
+    roster_reader = SimpleNamespace(
+        roster_agent=lambda aid: {
+            "lead_1": SimpleNamespace(agent="lead_1", display_name="Lead", agent_type="TeamArchitect", role="lead"),
+            "worker_1": SimpleNamespace(agent="worker_1", display_name="Coder", agent_type="CodingSpecialist", role="worker"),
+        }.get(aid)
+    )
+    people_dir = SimpleNamespace(
+        team_person=lambda tid, pid: SimpleNamespace(display_name="Alice") if (tid == TEAM and pid == "alice") else None,
+        team_person_by_ref=lambda tid, pref: SimpleNamespace(display_name="Alice")
+        if (tid == TEAM and pref == "p-alice")
+        else None,
+    )
+
+    # 1. Delegated subtask in system_work issued by lead_1 (origin='system_work' WITH parent_task_id='root_sys').
+    sub_body = {
+        "task_id": "sub_sys_1",
+        "instructions": "Audit memory entries.",
+        "work": {
+            "root_task_id": "root_sys",
+            "parent_task_id": "root_sys",
+            "origin": "system_work",
+            "delivery_mode": "memory_review",
+            "reply_to": {"target": "agent", "id": "lead_1"},
+        },
+    }
+    sub_frame = SimpleNamespace(
+        message_id="msg_sub_sys_1",
+        idempotency_key="ik_sub_sys_1",
+        issuer=SimpleNamespace(agent="lead_1", runtime="host-lead-1"),
+        body=sub_body,
+    )
+    sub_verified = VerifiedFrame(
+        frame=sub_frame,  # type: ignore[arg-type]
+        body=sub_body,
+        certificate=SimpleNamespace(roles=("lead_host",)),  # type: ignore[arg-type]
+        session=SimpleNamespace(),  # type: ignore[arg-type]
+        authority=None,
+        replay_key="rk_sub_sys_1",
+        frame_digest="dig_sub_sys_1",
+        raw={"body": sub_body},  # type: ignore[arg-type]
+    )
+    decoded_sub = decode_task_request_envelope(sub_verified, receiver_agent_id="worker_1")
+    assert decoded_sub.envelope.msg_header.from_agent_id == "lead_1"
+    assert decoded_sub.envelope.msg_header.verified_issuer_kind == "agent"
+
+    # Both without a thread record and with the worker's thread record, the line MUST name lead_1 (not System scheduler).
+    worker_sub_record = TaskThreadRecordRow(
+        team_id=TEAM,
+        owner_agent_id="worker_1",
+        task_id="sub_sys_1",
+        requester_target="agent",
+        requester_id="lead_1",
+        requester_role="lead",
+        person_ref=None,
+        delivery_ref=None,
+        delivery_edge=None,
+        root_task_id="root_sys",
+        parent_task_id="root_sys",
+        origin="system_work",
+        authority_token_id=None,
+        authority_bound_type=None,
+        authority_bound_id=None,
+        authority_schedule_id=None,
+        topology=DEFAULT_THREAD_TOPOLOGY,
+        intent_version=1,
+        conversation_id=None,
+        status="open",
+        created_at=NOW_ISO,
+        updated_at=NOW_ISO,
+    )
+    for rec in (None, worker_sub_record):
+        sub_line = render_verified_sender_line(
+            resolve_verified_sender(
+                content=decoded_sub.envelope.msg_content,
+                header=decoded_sub.envelope.msg_header,
+                meta=decoded_sub.envelope.msg_meta,
+                thread_record=rec,
+                team_view_reader=roster_reader,
+                team_id=TEAM,
+                receiver_agent_id="worker_1",
+                receiver_is_lead=False,
+                task_id="sub_sys_1",
+            )
+        )
+        assert "Lead (type=TeamArchitect, id=lead_1)" in sub_line
+        assert "Relation: your team lead" in sub_line
+        assert "System scheduler" not in sub_line
+
+    # 2. MessageHeader.verified_issuer_kind is excluded from serialization (never stored in schedules or digests).
+    worker_header = MessageHeader(
+        from_agent_id="worker_1",
+        to_routing_path="lead_1",
+        verified_issuer_kind="agent",
+    )
+    dumped = worker_header.model_dump()
+    assert "verified_issuer_kind" not in dumped
+    assert "verified_issuer_kind" not in worker_header.model_dump_json()
+
+    # 3. Schedule created from an agent-sourced incoming header and fired via _fired_header_and_meta
+    #    must ALWAYS render as 'Scheduled run for Alice', never as worker_1 / Coder.
+    sched_msg = ScheduledMessage(
+        schedule_id="sched_c25_1",
+        schedule_name="Daily summary",
+        payload=Task(task_id="t_sched_c25", task_type=MessageMetaType.REQUEST, problem_statement="Send daily summary"),
+        payload_header=worker_header,  # even if an in-memory caller carried stale verified_issuer_kind='agent'
+        payload_meta=MessageMeta(
+            from_agent_name="worker_1",
+            requester_type=RequesterType.AGENT_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="alice"),
+        ),
+        interval_ms=3_600_000,
+    )
+    fake_lead = SimpleNamespace(
+        id="lead_1",
+        name="Lead",
+        _ensure_request_timezone=lambda m, **_kw: m,
+    )
+    fired_header, fired_meta = _fired_header_and_meta(fake_lead, sched_msg, sched_msg.payload)
+    assert fired_header.verified_issuer_kind == "scheduler"
+
+    sched_record = TaskThreadRecordRow(
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        task_id="t_sched_c25",
+        requester_target="edge",
+        requester_id="gw-1",
+        requester_role="scheduler",
+        person_ref="p-alice",
+        delivery_ref="dr_sched_c25",
+        delivery_edge="gw-1",
+        root_task_id="t_sched_c25",
+        parent_task_id=None,
+        origin="schedule_run",
+        authority_token_id=None,
+        authority_bound_type=None,
+        authority_bound_id=None,
+        authority_schedule_id="sched_c25_1",
+        topology=DEFAULT_THREAD_TOPOLOGY,
+        intent_version=1,
+        conversation_id=None,
+        status="open",
+        created_at=NOW_ISO,
+        updated_at=NOW_ISO,
+    )
+    # Test BOTH fired_header (verified_issuer_kind='scheduler', no record) AND raw stale worker_header with sched_record.
+    for hdr, rec in ((fired_header, None), (fired_header, sched_record), (worker_header, sched_record)):
+        fired_line = render_verified_sender_line(
+            resolve_verified_sender(
+                content=sched_msg.payload,
+                header=hdr,
+                meta=fired_meta,
+                thread_record=rec,
+                team_view_reader=roster_reader,
+                people_directory=people_dir,
+                team_id=TEAM,
+                receiver_agent_id="lead_1",
+                receiver_is_lead=True,
+                verified_person_id="alice",
+                task_id="t_sched_c25",
+            )
+        )
+        assert "Scheduled run for Alice (id=alice)" in fired_line
+        assert "Coder" not in fired_line
+        assert "worker_1" not in fired_line
