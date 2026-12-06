@@ -84,6 +84,28 @@ from .thread_record_sql import (
     list_thread_records_on_conn,
     transfer_thread_records_on_conn,
 )
+from .work_ledger_sql import (
+    WorkLedgerApplyResult as WorkLedgerApplyResult,
+    WorkLedgerChanges as WorkLedgerChanges,
+    WorkLedgerEventRow as WorkLedgerEventRow,
+    WorkLedgerLabelRow as WorkLedgerLabelRow,
+    WorkLedgerTaskRow as WorkLedgerTaskRow,
+    WorkLedgerWaitRow as WorkLedgerWaitRow,
+    apply_work_ledger_changes_on_conn,
+    close_work_ledger_tasks_on_conn,
+    delete_work_ledger_for_owners_on_conn,
+    ensure_work_ledger_schema,
+    get_ledger_label_by_idempotency_on_conn,
+    get_ledger_label_by_record_id_on_conn,
+    get_ledger_label_on_conn,
+    get_ledger_task_by_number_on_conn,
+    get_ledger_task_on_conn,
+    list_ledger_events_since_on_conn,
+    list_ledger_labels_on_conn,
+    list_ledger_tasks_on_conn,
+    list_ledger_waits_on_conn,
+    transfer_work_ledger_on_conn,
+)
 
 _CLOSED_TEAM_CUSTODY_STATES = TERMINAL_CUSTODY_STATES | frozenset({STATE_HANDED_BACK})
 
@@ -255,6 +277,7 @@ class RuntimeStateRepository(Protocol):
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
         terminalization_record: Optional[TaskTerminalizationRecord] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> None: ...
 
     def commit_task_runtime_recovery(
@@ -288,6 +311,7 @@ class RuntimeStateRepository(Protocol):
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> None: ...
 
     def admit_protocol1_task_runtime(
@@ -304,6 +328,7 @@ class RuntimeStateRepository(Protocol):
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus: ...
 
     def commit_protocol1_replay_with_thread_changes(
@@ -312,8 +337,88 @@ class RuntimeStateRepository(Protocol):
         team_id: str,
         owner_agent_id: str,
         replay_admission: ReplayAdmission,
-        thread_changes: ThreadRecordChanges,
+        thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus: ...
+
+    def apply_work_ledger_changes(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        changes: WorkLedgerChanges,
+        durable: bool = False,
+    ) -> WorkLedgerApplyResult: ...
+
+    def get_work_ledger_task(
+        self, *, team_id: str, owner_agent_id: str, task_id: str
+    ) -> Optional[WorkLedgerTaskRow]: ...
+
+    def get_work_ledger_task_by_number(
+        self, *, team_id: str, owner_agent_id: str, task_number: int
+    ) -> Optional[WorkLedgerTaskRow]: ...
+
+    def list_work_ledger_tasks(
+        self, *, team_id: str, owner_agent_id: str, open_only: bool = False
+    ) -> list[WorkLedgerTaskRow]: ...
+
+    def get_work_ledger_label(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        label_kind: str,
+        label_number: int,
+    ) -> Optional[WorkLedgerLabelRow]: ...
+
+    def get_work_ledger_label_by_record_id(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        label_kind: str,
+        record_id: str,
+        task_id: Optional[str] = None,
+    ) -> Optional[WorkLedgerLabelRow]: ...
+
+    def get_work_ledger_label_by_idempotency(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        label_kind: str,
+        idempotency_key: str,
+    ) -> Optional[WorkLedgerLabelRow]: ...
+
+    def list_work_ledger_labels(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        label_kind: Optional[str] = None,
+        open_only: bool = False,
+    ) -> list[WorkLedgerLabelRow]: ...
+
+    def list_work_ledger_waits(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        open_only: bool = False,
+    ) -> list[WorkLedgerWaitRow]: ...
+
+    def list_work_ledger_events_since(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        after_seq: int = 0,
+        limit: int = 50,
+    ) -> list[WorkLedgerEventRow]: ...
 
     def clear_task_runtime(self, owner_agent_id: str) -> None: ...
 
@@ -750,9 +855,23 @@ class _RelationalRuntimeStateRepository:
                         team_id=replacement.team_id,
                         task_ids=adopted_ids,
                     )
+                    if replacement.team_id:
+                        transfer_work_ledger_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=replacement.team_id,
+                            source_owner_agent_ids=(source.owner_agent_id,),
+                            target_owner_agent_id=replacement.owner_agent_id,
+                            task_ids=adopted_ids,
+                        )
                 # F4: Clean up thread records left behind for retired/excluded tasks or emptied source snapshots.
                 if remaining_source is None or remaining_parts is None:
                     delete_thread_records_for_owners_on_conn(
+                        conn,
+                        self._dialect,
+                        [source.owner_agent_id],
+                    )
+                    delete_work_ledger_for_owners_on_conn(
                         conn,
                         self._dialect,
                         [source.owner_agent_id],
@@ -861,9 +980,19 @@ class _RelationalRuntimeStateRepository:
                         replacement_agent_id=replacement.owner_agent_id, team_id=replacement.team_id,
                         task_ids=tuple(key for section, key in parts.records if section == "tasks"),
                     )
+                    if replacement.team_id:
+                        transfer_work_ledger_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=replacement.team_id,
+                            source_owner_agent_ids=tuple(expected),
+                            target_owner_agent_id=replacement.owner_agent_id,
+                            task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                        )
                     retired_sources = [owner for owner in expected if owner != replacement.owner_agent_id]
                     if retired_sources:
                         delete_thread_records_for_owners_on_conn(conn, self._dialect, retired_sources)
+                        delete_work_ledger_for_owners_on_conn(conn, self._dialect, retired_sources)
                 conn.commit()
         except Exception:
             self._logger.exception(
@@ -1092,6 +1221,7 @@ class _RelationalRuntimeStateRepository:
                     """
                 )
                 ensure_thread_record_schema(conn)
+                ensure_work_ledger_schema(conn)
                 conn.commit()
             self._logger.info(f"{backend_name} runtime-state repository initialized at {storage_target}")
         except Exception as exc:
@@ -1176,6 +1306,34 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 task_ids=sorted(removed_task_ids),
             )
+            # C08: Close ledger entries for archived/removed tasks in the same snapshot transaction.
+            close_work_ledger_tasks_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_ids=sorted(removed_task_ids),
+                terminal_state="completed",
+            )
+        if team_id:
+            # C08: Close ledger entries for any task whose saved runtime state is terminal.
+            terminal_by_state: dict[str, list[str]] = {}
+            for section, record_key in parts.records:
+                if section != "tasks":
+                    continue
+                task_state, rec_state = _snapshot_terminal_states_from_records(parts.records, record_key)
+                effective_state = rec_state or task_state
+                if effective_state in TERMINALIZED_TASK_STATES:
+                    terminal_by_state.setdefault(effective_state.value, []).append(record_key)
+            for term_state, tids in terminal_by_state.items():
+                close_work_ledger_tasks_on_conn(
+                    conn,
+                    self._dialect,
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    task_ids=tids,
+                    terminal_state=term_state,
+                )
         if schedule_admission is not None:
             ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
 
@@ -1193,6 +1351,7 @@ class _RelationalRuntimeStateRepository:
         consume_deferred_message: bool,
         replay_admission: Optional[ReplayAdmission] = None,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
         if consume_deferred_message and deferred_message_id is None:
             raise ValueError("Consuming a deferred message requires its message id")
@@ -1230,6 +1389,13 @@ class _RelationalRuntimeStateRepository:
                         owner_agent_id=owner_agent_id,
                         changes=thread_changes,
                     )
+                    apply_work_ledger_changes_on_conn(
+                        tx_conn,
+                        self._dialect,
+                        team_id=team_id,
+                        owner_agent_id=owner_agent_id,
+                        changes=work_ledger_changes,
+                    )
 
                 if replay_admission is not None:
                     status = admit_once(conn, self._dialect, replay_admission, _apply)
@@ -1255,6 +1421,7 @@ class _RelationalRuntimeStateRepository:
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> None:
         """Save an owner's whole snapshot; ``expect_existing`` when it already saved one.
 
@@ -1284,6 +1451,7 @@ class _RelationalRuntimeStateRepository:
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
             thread_changes=thread_changes,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def admit_protocol1_task_runtime(
@@ -1300,8 +1468,9 @@ class _RelationalRuntimeStateRepository:
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
-        """Atomically record a protocol 1 replay entry, runtime snapshot, and thread-record changes in one transaction."""
+        """Atomically record a protocol 1 replay entry, runtime snapshot, thread-record, and work-ledger changes."""
 
         return self._validate_and_save_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -1315,6 +1484,7 @@ class _RelationalRuntimeStateRepository:
             consume_deferred_message=consume_deferred_message,
             replay_admission=replay_admission,
             thread_changes=thread_changes,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def commit_protocol1_replay_with_thread_changes(
@@ -1323,9 +1493,10 @@ class _RelationalRuntimeStateRepository:
         team_id: str,
         owner_agent_id: str,
         replay_admission: ReplayAdmission,
-        thread_changes: ThreadRecordChanges,
+        thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
-        """Atomically commit a protocol 1 control replay entry and its thread-record updates in one transaction (C12)."""
+        """Atomically commit a protocol 1 replay entry with thread-record and/or work-ledger changes."""
 
         with self._connect() as conn:
             self._begin_recovery(conn)
@@ -1337,6 +1508,13 @@ class _RelationalRuntimeStateRepository:
                     team_id=team_id,
                     owner_agent_id=owner_agent_id,
                     changes=thread_changes,
+                )
+                apply_work_ledger_changes_on_conn(
+                    tx_conn,
+                    self._dialect,
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    changes=work_ledger_changes,
                 )
 
             status = admit_once(conn, self._dialect, replay_admission, _apply)
@@ -1358,6 +1536,7 @@ class _RelationalRuntimeStateRepository:
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
         terminalization_record: Optional[TaskTerminalizationRecord] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> None:
         """Commit one admitted task and links resolved while writing its history.
 
@@ -1425,6 +1604,29 @@ class _RelationalRuntimeStateRepository:
                         consume=False, logger=self._logger,
                     )
                 self._write_task_records(conn, owner_agent_id, records, replace_all=False, team_id=row[1])
+                if row[1]:
+                    effective_term = (
+                        terminalization_record.terminal_state
+                        if terminalization_record is not None
+                        else task.state
+                    )
+                    if effective_term in TERMINALIZED_TASK_STATES:
+                        close_work_ledger_tasks_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=str(row[1]),
+                            owner_agent_id=owner_agent_id,
+                            task_ids=(task.task_id,),
+                            terminal_state=effective_term.value,
+                        )
+                    if work_ledger_changes is not None and not work_ledger_changes.is_empty:
+                        apply_work_ledger_changes_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=str(row[1]),
+                            owner_agent_id=owner_agent_id,
+                            changes=work_ledger_changes,
+                        )
                 conn.execute(f"UPDATE active_task_runtime SET updated_at = {bind} WHERE owner_agent_id = {bind}",
                              (datetime.now(timezone.utc).isoformat(), owner_agent_id))
                 conn.commit()
@@ -2362,6 +2564,7 @@ class _RelationalRuntimeStateRepository:
                 self._delete_rows_with_connection(conn, table, unique_owner_ids)
                 if table == "active_task_runtime":
                     delete_thread_records_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
+                    delete_work_ledger_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
                 conn.commit()
         except Exception:
             self._logger.exception("Failed to delete runtime state", extra={"state_kind": description})
@@ -2863,6 +3066,181 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 task_id=task_id,
                 status=status,
+            )
+
+    # -- Durable WorkLedger operations (11A.7, 11A.8) ---------------------------------
+
+    def apply_work_ledger_changes(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        changes: WorkLedgerChanges,
+        durable: bool = False,
+    ) -> WorkLedgerApplyResult:
+        """Apply ``WorkLedgerChanges`` atomically; ``durable=True`` commits with synchronous=FULL."""
+
+        if changes.is_empty:
+            return WorkLedgerApplyResult()
+        connect = self._connect_durable if durable else self._connect
+        with connect() as conn:
+            self._begin_recovery(conn)
+            result = apply_work_ledger_changes_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                changes=changes,
+            )
+            conn.commit()
+            return result
+
+    def get_work_ledger_task(
+        self, *, team_id: str, owner_agent_id: str, task_id: str
+    ) -> Optional[WorkLedgerTaskRow]:
+        with self._connect() as conn:
+            return get_ledger_task_on_conn(
+                conn, self._dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_id=task_id
+            )
+
+    def get_work_ledger_task_by_number(
+        self, *, team_id: str, owner_agent_id: str, task_number: int
+    ) -> Optional[WorkLedgerTaskRow]:
+        with self._connect() as conn:
+            return get_ledger_task_by_number_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_number=task_number,
+            )
+
+    def list_work_ledger_tasks(
+        self, *, team_id: str, owner_agent_id: str, open_only: bool = False
+    ) -> list[WorkLedgerTaskRow]:
+        with self._connect() as conn:
+            return list_ledger_tasks_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                open_only=open_only,
+            )
+
+    def get_work_ledger_label(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        label_kind: str,
+        label_number: int,
+    ) -> Optional[WorkLedgerLabelRow]:
+        with self._connect() as conn:
+            return get_ledger_label_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                label_kind=label_kind,
+                label_number=label_number,
+            )
+
+    def get_work_ledger_label_by_record_id(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        label_kind: str,
+        record_id: str,
+        task_id: Optional[str] = None,
+    ) -> Optional[WorkLedgerLabelRow]:
+        with self._connect() as conn:
+            return get_ledger_label_by_record_id_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                label_kind=label_kind,
+                record_id=record_id,
+                task_id=task_id,
+            )
+
+    def get_work_ledger_label_by_idempotency(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        label_kind: str,
+        idempotency_key: str,
+    ) -> Optional[WorkLedgerLabelRow]:
+        with self._connect() as conn:
+            return get_ledger_label_by_idempotency_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                label_kind=label_kind,
+                idempotency_key=idempotency_key,
+            )
+
+    def list_work_ledger_labels(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        label_kind: Optional[str] = None,
+        open_only: bool = False,
+    ) -> list[WorkLedgerLabelRow]:
+        with self._connect() as conn:
+            return list_ledger_labels_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                label_kind=label_kind,
+                open_only=open_only,
+            )
+
+    def list_work_ledger_waits(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        open_only: bool = False,
+    ) -> list[WorkLedgerWaitRow]:
+        with self._connect() as conn:
+            return list_ledger_waits_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                open_only=open_only,
+            )
+
+    def list_work_ledger_events_since(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        after_seq: int = 0,
+        limit: int = 50,
+    ) -> list[WorkLedgerEventRow]:
+        with self._connect() as conn:
+            return list_ledger_events_since_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                after_seq=after_seq,
+                limit=limit,
             )
 
 

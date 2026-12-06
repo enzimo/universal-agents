@@ -624,6 +624,7 @@ async def _record_and_close_unhandled_handback(
             ),
             schedule_id=schedule_id,
             dispatched_actions=tuple(decoded.actions),
+            ledger_snapshot=dict(decoded.ledger) if isinstance(decoded.ledger, dict) else None,
         ),
     )
     storage_settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
@@ -809,6 +810,7 @@ async def handle_protocol1_task_handback(
         meta=meta_obj,
         schedule_id=schedule_id,
         dispatched_actions=tuple(decoded.actions),
+        ledger_snapshot=dict(decoded.ledger) if isinstance(decoded.ledger, dict) else None,
     )
     record = WorkerHandbackRecord(
         handback_id=decoded.handback_id,
@@ -1183,6 +1185,7 @@ async def _publish_redispatch(
         interruption_count=interruptions,
         interrupted_at_utc=handback.evidence.lease_lost_at_utc,
         dispatched_actions=handed_back.dispatched_actions,
+        ledger_snapshot=handed_back.ledger_snapshot,
     )
     envelope = MessageEnvelope(
         msg_content=handed_back.task,

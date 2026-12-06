@@ -254,6 +254,11 @@ def build_reassignment_body(notice: TaskRedispatchNoticeV1) -> dict[str, Any]:
         "interrupted_at": format_timestamp(notice.interrupted_at_utc.astimezone(timezone.utc)),
         "actions": actions,
     }
+    if isinstance(notice.ledger_snapshot, Mapping) and notice.ledger_snapshot:
+        from custom_messages.wire.models import LedgerSnapshot
+
+        validated = LedgerSnapshot.model_validate(dict(notice.ledger_snapshot))
+        body["ledger"] = validated.model_dump(mode="json", exclude_none=True)
     return body
 
 
@@ -294,6 +299,14 @@ def decode_reassignment_notice(raw: Mapping[str, Any]) -> TaskRedispatchNoticeV1
     prior_disposition_lit: Literal["not_started", "interrupted"] = (
         "interrupted" if prior_disposition == "interrupted" else "not_started"
     )
+    raw_ledger = raw.get("ledger")
+    ledger_snapshot: Optional[dict[str, Any]] = None
+    if isinstance(raw_ledger, Mapping):
+        from custom_messages.wire.models import LedgerSnapshot
+
+        ledger_snapshot = LedgerSnapshot.model_validate(dict(raw_ledger)).model_dump(
+            mode="json", exclude_none=True
+        )
     return TaskRedispatchNoticeV1(
         handback_id=handback_id,
         prior_disposition=prior_disposition_lit,
@@ -301,6 +314,7 @@ def decode_reassignment_notice(raw: Mapping[str, Any]) -> TaskRedispatchNoticeV1
         interruption_count=max(0, int(raw.get("interruption_count", 0))),
         interrupted_at_utc=interrupted_at,
         dispatched_actions=tuple(actions),
+        ledger_snapshot=ledger_snapshot,
     )
 
 
@@ -531,6 +545,7 @@ def build_task_handback_body(
     interrupted_at: Optional[datetime] = None,
     scheduler_errors: Sequence[str] = (),
     actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]] = (),
+    ledger: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid ``task.handback`` body (omitting ``custody_token`` only for unconfirmed ``not_started``)."""
 
@@ -571,6 +586,11 @@ def build_task_handback_body(
     cleaned_errors = [str(err).strip()[:SHORT_TEXT_MAX] for err in scheduler_errors if str(err).strip()]
     if cleaned_errors:
         body["scheduler_errors"] = cleaned_errors[:MAX_SCHEDULER_ERRORS]
+    if isinstance(ledger, Mapping) and ledger:
+        from custom_messages.wire.models import LedgerSnapshot
+
+        validated_ledger = LedgerSnapshot.model_validate(dict(ledger))
+        body["ledger"] = validated_ledger.model_dump(mode="json", exclude_none=True)
     return body
 
 
@@ -588,6 +608,7 @@ class DecodedTaskHandback:
     sender_agent_id: str
     sender_runtime_id: str
     sender_agent_type: Optional[str] = None
+    ledger: Optional[dict[str, Any]] = None
 
 
 def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
@@ -630,6 +651,14 @@ def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
                 )
             )
     sender_agent_type = verified.session.agent_type if verified.session is not None else None
+    raw_ledger = body.get("ledger")
+    decoded_ledger: Optional[dict[str, Any]] = None
+    if isinstance(raw_ledger, Mapping):
+        from custom_messages.wire.models import LedgerSnapshot
+
+        decoded_ledger = LedgerSnapshot.model_validate(dict(raw_ledger)).model_dump(
+            mode="json", exclude_none=True
+        )
     return DecodedTaskHandback(
         handback_id=str(body["handback_id"]),
         task_id=str(body["task_id"]),
@@ -643,6 +672,7 @@ def decode_task_handback(verified: VerifiedFrame) -> DecodedTaskHandback:
         sender_agent_id=issuer_agent.strip(),
         sender_runtime_id=verified.frame.issuer.runtime,
         sender_agent_type=sender_agent_type,
+        ledger=decoded_ledger,
     )
 
 

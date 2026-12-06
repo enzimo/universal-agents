@@ -14,7 +14,7 @@ reference it without an import cycle.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -46,6 +46,7 @@ class TaskRedispatchNoticeV1(RedispatchContract):
     dispatched_actions: tuple[DispatchedActionNoteV1, ...] = Field(
         default=(), max_length=MAX_REDISPATCH_ACTION_NOTES
     )
+    ledger_snapshot: Optional[dict[str, Any]] = None
 
 
 def render_redispatch_directive(notice: TaskRedispatchNoticeV1) -> str | None:

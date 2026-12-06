@@ -42,6 +42,7 @@ from storage.runtime_state_repository import (
     allows_unarchived_terminal_recovery,
 )
 from storage.thread_record_sql import ThreadRecordChanges
+from storage.work_ledger_sql import WorkLedgerChanges
 from custom_messages.enums import ProgressState, TaskActivityStage, TaskActivityType
 
 import json
@@ -231,6 +232,7 @@ class RuntimeSnapshotCoordinator:
         replay_admission: Optional[ReplayAdmission] = None,
         task_id: Optional[str] = None,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
         if not owner_agent_id:
@@ -253,6 +255,7 @@ class RuntimeSnapshotCoordinator:
                 deferred_admission_task_id,
                 replay_admission=replay_admission,
                 thread_changes=thread_changes,
+                work_ledger_changes=work_ledger_changes,
             )
         except RuntimeCustodyLost as lost:
             if lost.store is CustodyStore.TASK_RUNTIME and lost.lost_task_ids:
@@ -269,6 +272,7 @@ class RuntimeSnapshotCoordinator:
                             deferred_admission_task_id,
                             replay_admission=replay_admission,
                             thread_changes=thread_changes,
+                            work_ledger_changes=work_ledger_changes,
                         )
                     except Exception as retry_error:
                         self._note_failed_save(retry_error, handoff)
@@ -288,6 +292,7 @@ class RuntimeSnapshotCoordinator:
         *,
         replay_admission: Optional[ReplayAdmission] = None,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> Optional[ReplayStatus]:
         if not self.task_state.tasks:
             self.runtime_state_store.clear_task_runtime(owner_agent_id)
@@ -298,11 +303,26 @@ class RuntimeSnapshotCoordinator:
             handoff is not None and deferred_admission_task_id is not None
             and deferred_admission_task_id == handoff.admission_task_id
         )
+        effective_ledger_changes = work_ledger_changes
+        if (
+            effective_ledger_changes is None
+            and deferred_admission_task_id is not None
+            and deferred_admission_task_id in self.task_state.tasks
+            and deferred_admission_task_id not in self._saved_task_ids
+        ):
+            from custom_agents.work_ledger import build_admission_work_ledger_changes
+
+            effective_ledger_changes = build_admission_work_ledger_changes(
+                self.task_state.tasks[deferred_admission_task_id],
+                thread_changes=thread_changes,
+            )
         extra_kwargs: dict[str, Any] = {}
         if schedule_admission is not None:
             extra_kwargs["schedule_admission"] = schedule_admission
         if thread_changes is not None and not thread_changes.is_empty():
             extra_kwargs["thread_changes"] = thread_changes
+        if effective_ledger_changes is not None and not effective_ledger_changes.is_empty:
+            extra_kwargs["work_ledger_changes"] = effective_ledger_changes
         if replay_admission is not None:
             status: ReplayStatus = self.runtime_state_store.admit_protocol1_task_runtime(
                 owner_agent_id=owner_agent_id,

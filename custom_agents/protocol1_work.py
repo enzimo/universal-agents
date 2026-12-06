@@ -1856,6 +1856,20 @@ class AgentProtocol1WorkBridge:
             owner_agent_id=self.agent_id,
         )
 
+    def _work_ledger(self) -> Any:
+        if self._runtime_state_store is None or not hasattr(
+            self._runtime_state_store, "apply_work_ledger_changes"
+        ):
+            return None
+        from custom_agents.work_ledger import WorkLedger
+
+        return WorkLedger(
+            repository=self._runtime_state_store,
+            team_id=self.team_id,
+            owner_agent_id=self.agent_id,
+            logger=self._logger,
+        )
+
     def _self_topology_role(self) -> str:
         """Resolve this bridge's own verified topology role ('lead' or 'worker', fail-closed to 'worker')."""
 
@@ -3732,6 +3746,7 @@ class AgentProtocol1WorkBridge:
         interrupted_at: Optional[datetime] = None,
         actions: Sequence[Any] = (),
         scheduler_errors: Sequence[str] = (),
+        ledger: Optional[Mapping[str, Any]] = None,
         deduplicate_unsent: bool = False,
     ) -> PublishAttemptResult:
         """Send ``task.handback`` copy-first to ``work.team`` (plus ``work.control.<requester>`` for agent delegations)."""
@@ -3739,6 +3754,11 @@ class AgentProtocol1WorkBridge:
         identity = self._identity_provider()
         resolved_handback_id = str(handback_id or new_id("handback")).strip()
         resolved_launch_id = str(launch_id or identity.runtime).strip()
+        resolved_ledger: Optional[Mapping[str, Any]] = ledger
+        if resolved_ledger is None:
+            work_ledger = self._work_ledger()
+            if work_ledger is not None:
+                resolved_ledger = await asyncio.to_thread(work_ledger.export_ledger_snapshot, task_id)
         body = build_task_handback_body(
             handback_id=resolved_handback_id,
             task_id=task_id,
@@ -3749,6 +3769,7 @@ class AgentProtocol1WorkBridge:
             interrupted_at=interrupted_at,
             actions=actions,
             scheduler_errors=scheduler_errors,
+            ledger=resolved_ledger,
         )
         if reply_target == "agent" and reply_id.strip():
             audience = {
