@@ -207,9 +207,11 @@ and the next step:
    get no notice: TeamLead's access is what you already agreed to. Otherwise
    the agent calls `request_access` with a reason.
 2. Otherwise the request waits in the **Inbox**, and the agent's task pauses.
-   If the person the task works for holds the access, only that person
-   decides. If they do not hold it, or the task works for nobody, an
-   administrator decides, and approving gives the person the access as well.
+   If the person the task works for holds reusable access (a lasting or
+   task-wide grant, not a one-time grant), only that person decides. If they do
+   not hold reusable access (or lose it while the request waits), or the task
+   works for nobody, an administrator decides, and approving gives the person
+   the access as well.
 3. The request is announced once in the task's conversation when the person
    there can decide it; otherwise in the chat that receives proactive
    messages, when its owner can decide it. Decide in the Inbox
@@ -265,39 +267,45 @@ words. On an access request:
   also says what approving does to access the agent already has on the tool,
   for example "TeamArchitect now has read access to Schedules until someone
   removes it. Approving replaces it."
-- **One-time approvals** cover one allowed tool call during this task. When a
-  single tool call needs more than one access decision (such as `code:unconfined`,
-  saving a review lesson to `fn:knowledge`, a web research call and its backing
-  web service `http:exa`, `http:brave-search`, or `http:crawl4ai`, a
-  `set_up_tools` call and its `procedure:tool_setup` check (when the call
-  reaches the broker), execution or SSH
-  access checks, or opening folders), all required checks are decided together
-  so one-time grants are used in one all-or-nothing step. A refused call (including
-  when a backing web service or `procedure:tool_setup` is blocked or denied), or
-  a check that only looks at access without running the tool, uses nothing, and
-  an agent that already holds lasting or standard access for the call keeps its
-  one-time grant untouched. Once a call's access checks pass,
-  the one-time grants for that call stay used even if the tool fails later for
-  a non-access reason (such as a command exiting with an error, a missing or
-  expired linked account, an unlisted host, or the task being stopped). One use
-  covers one tool call: a one-time `code:unconfined` grant covers one `shell` or
-  `python_env` call (including all commands in that call), a one-time
-  `fn:web_research`, `http:exa`, `http:brave-search`, `http:crawl4ai`, or
-  `internet` grant covers one allowed web research call across both the agent
+- **One-time approvals** cover one allowed tool call during this task for both
+  the agent and the person the task works for. When an administrator approves a
+  one-time request because the person lacks access, the person's one-time grant
+  is tied to the requesting agent type so another agent working on the same
+  request cannot spend that approval first. When a single tool call needs
+  more than one access decision (such as `code:unconfined`, saving a review
+  lesson to `fn:knowledge`, a web research call and its backing web service
+  `http:exa`, `http:brave-search`, or `http:crawl4ai`, a `set_up_tools` call
+  and its `procedure:tool_setup` check when the call reaches the broker,
+  execution or SSH access checks, or opening folders), all required checks on
+  both sides are decided together so one-time grants are used in one
+  all-or-nothing step. A refused call (including when a backing web service or
+  `procedure:tool_setup` is blocked or denied), or a check that only looks at
+  access without running the tool, uses nothing on either side. Whenever the
+  agent side or the person side already holds lasting or standard access for the
+  call, that side keeps its one-time grant untouched. Once a call's access
+  checks pass, the one-time grants for that call stay used even if the tool
+  fails later for a non-access reason (such as a command exiting with an error,
+  a missing or expired linked account, an unlisted host, or the task being
+  stopped). One use covers one tool call: a one-time `code:unconfined` grant
+  covers one `shell` or `python_env` call (including all commands in that call),
+  a one-time `fn:web_research`, `http:exa`, `http:brave-search`, `http:crawl4ai`,
+  or `internet` grant covers one allowed web research call across both the agent
   check and the broker check, a one-time `fn:tool_setup` or
   `procedure:tool_setup` grant covers one allowed `set_up_tools` call (when a
   paused `set_up_tools` call resumes and finds its stored setup run, it makes no
   broker request, so it is decided on `fn:tool_setup` alone, uses no
   `procedure:tool_setup` grant, and is not affected by a `procedure:tool_setup`
-  block), a one-time `fn:execution_control` grant
-  covers one allowed broker-backed SSH tool call across both the agent check and
-  the broker check, and a one-time folder grant covers one tool call that may
-  check or open several files in the folder, after which the next tool call is
+  block), a one-time `fn:execution_control` grant covers one allowed
+  broker-backed SSH tool call across both the agent check and the broker check,
+  and a one-time folder or file-share grant covers one tool call that may check
+  or open several files in the folder, after which the next tool call is
   refused. A block or a removal still takes effect at once on every check that
-  the call actually runs. Execution jobs and SSH sessions that rely on held access (including
-  polling a running command with `get_execution_ssh_command`) require lasting access
-  rather than one-time approvals, so give lasting access (`Until I remove it`
-  or a time limit) for those tools instead.
+  the call actually runs. Execution jobs and SSH sessions that rely on held
+  access (including polling a running command with `get_execution_ssh_command`)
+  require lasting access on both the agent and the person rather than one-time
+  approvals — if either side holds only a one-time grant, the call is refused
+  before anything is used, so give lasting access (`Until I remove it` or a time
+  limit) for those tools instead.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 

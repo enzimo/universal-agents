@@ -1074,6 +1074,185 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
         )
 
 
+def test_person_only_recorded_use_scope_isolation_and_both_sides_race_under_postgres(settings: StorageSettings) -> None:
+    """C03e/A2: Under PostgreSQL, person-only recorded uses bind strictly to scope, and both-sides consume_all is atomic under race."""
+
+    from storage.access_repository import GrantUseScope, HeldUseMatch
+
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    person_subject = SubjectRefV1(kind=SubjectKind.USER, id=PERSON)
+    agent_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent")
+
+    # 1. Person-only recorded use with agent_id=None and task_id + person_id set:
+    #    must only match exact (team_id, agent_id=None, task_id, person_id) scope.
+    g_person_task = first.create(
+        GrantV1(
+            grant_id="grant_pg_person_only_task",
+            team_id=TEAM,
+            subject=person_subject,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/inbox"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="work_pg_person",
+            uses_remaining=1,
+            granted_by=OWNER,
+            created_at_utc=NOW,
+        )
+    )
+    person_scope = GrantUseScope(
+        team_id=TEAM,
+        agent_id=None,
+        task_id="work_pg_person",
+        person_id=PERSON,
+        tool_id="folder:data/inbox",
+        operation="read",
+    )
+    assert first.consume_all(
+        (g_person_task.grant_id,),
+        at=NOW,
+        operation_id="op-person-pg-1",
+        use_scopes={g_person_task.grant_id: person_scope},
+    ) == ((g_person_task.grant_id,), ())
+
+    assert first.use_held(g_person_task.grant_id, "op-person-pg-1", held_match=HeldUseMatch.for_scope(person_scope))
+    assert first.held_grant_ids("op-person-pg-1", held_match=HeldUseMatch.for_scope(person_scope)) == frozenset(
+        {g_person_task.grant_id}
+    )
+    assert first.consume_all(
+        (g_person_task.grant_id,),
+        at=NOW,
+        operation_id="op-person-pg-1",
+        use_scopes={g_person_task.grant_id: person_scope},
+    ) == ((), (g_person_task.grant_id,))
+
+    for bad_scope in (
+        GrantUseScope(team_id=TEAM, agent_id="agent-1", task_id="work_pg_person", person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
+        GrantUseScope(team_id=TEAM, agent_id=None, task_id="work_pg_other", person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
+        GrantUseScope(team_id=TEAM, agent_id=None, task_id=None, person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
+        GrantUseScope(team_id=TEAM, agent_id=None, task_id="work_pg_person", person_id="other_person", tool_id="folder:data/inbox", operation="read"),
+        GrantUseScope(team_id="team_other", agent_id=None, task_id="work_pg_person", person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
+    ):
+        assert not first.use_held(g_person_task.grant_id, "op-person-pg-1", held_match=HeldUseMatch.for_scope(bad_scope))
+        assert first.held_grant_ids("op-person-pg-1", held_match=HeldUseMatch.for_scope(bad_scope)) == frozenset()
+        with pytest.raises(AccessStoreConflict):
+            first.consume_all(
+                (g_person_task.grant_id,),
+                at=NOW,
+                operation_id="op-person-pg-1",
+                use_scopes={g_person_task.grant_id: bad_scope},
+            )
+
+    # 2. Person-only recorded use with agent_id=None, task_id=None, person_id=PERSON:
+    #    must still bind strictly to person_id and reject non-None agent_id or task_id.
+    g_person_only = first.create(
+        GrantV1(
+            grant_id="grant_pg_person_only_notask",
+            team_id=TEAM,
+            subject=person_subject,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/inbox"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="work_pg_person",
+            uses_remaining=1,
+            granted_by=OWNER,
+            created_at_utc=NOW,
+        )
+    )
+    notask_scope = GrantUseScope(
+        team_id=TEAM,
+        agent_id=None,
+        task_id=None,
+        person_id=PERSON,
+        tool_id="folder:data/inbox",
+        operation="read",
+    )
+    assert first.consume_all(
+        (g_person_only.grant_id,),
+        at=NOW,
+        operation_id="op-person-pg-2",
+        use_scopes={g_person_only.grant_id: notask_scope},
+    ) == ((g_person_only.grant_id,), ())
+    assert first.use_held(g_person_only.grant_id, "op-person-pg-2", held_match=HeldUseMatch.for_scope(notask_scope))
+    for bad_scope in (
+        GrantUseScope(team_id=TEAM, agent_id="agent-1", task_id=None, person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
+        GrantUseScope(team_id=TEAM, agent_id=None, task_id="work_pg_person", person_id=PERSON, tool_id="folder:data/inbox", operation="read"),
+        GrantUseScope(team_id=TEAM, agent_id=None, task_id=None, person_id="other_person", tool_id="folder:data/inbox", operation="read"),
+    ):
+        assert not first.use_held(g_person_only.grant_id, "op-person-pg-2", held_match=HeldUseMatch.for_scope(bad_scope))
+
+    # 3. Concurrent race on an agent + person one-time pair: one writer wins both, the other conflicts and leaves nothing half-spent.
+    g_agent = first.create(
+        GrantV1(
+            grant_id="grant_pg_race_agent",
+            team_id=TEAM,
+            subject=agent_subject,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="work_pg_race",
+            uses_remaining=1,
+            for_person_id=PERSON,
+            granted_by=OWNER,
+            created_at_utc=NOW,
+        )
+    )
+    g_person = first.create(
+        GrantV1(
+            grant_id="grant_pg_race_person",
+            team_id=TEAM,
+            subject=person_subject,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="work_pg_race",
+            uses_remaining=1,
+            granted_by=OWNER,
+            created_at_utc=NOW,
+        )
+    )
+    pair_scope = GrantUseScope(
+        team_id=TEAM,
+        agent_id="agent-worker-1",
+        task_id="work_pg_race",
+        person_id=PERSON,
+        tool_id="fn:execution_control",
+        operation="open_execution_ssh_session",
+    )
+    outcomes = _race(
+        first,
+        "FROM access_grants WHERE grant_id",
+        lambda: first.consume_all(
+            (g_agent.grant_id, g_person.grant_id),
+            at=NOW,
+            operation_id="op-race-pair-1",
+            use_scopes={g_agent.grant_id: pair_scope, g_person.grant_id: pair_scope},
+        ),
+        lambda: second.consume_all(
+            (g_person.grant_id,),
+            at=NOW,
+            operation_id="op-race-pair-2",
+            use_scopes={g_person.grant_id: pair_scope},
+        ),
+    )
+    if isinstance(outcomes[1], AccessStoreConflict):
+        assert outcomes[0] == ((g_agent.grant_id, g_person.grant_id), ())
+        assert first.get(g_agent.grant_id).uses_remaining == 0
+        assert first.get(g_person.grant_id).uses_remaining == 0
+        assert first.held_grant_ids("op-race-pair-1", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset(
+            {g_agent.grant_id, g_person.grant_id}
+        )
+        assert first.held_grant_ids("op-race-pair-2", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset()
+    else:
+        assert outcomes[1] == ((g_person.grant_id,), ())
+        assert isinstance(outcomes[0], AccessStoreConflict)
+        assert first.get(g_agent.grant_id).uses_remaining == 1
+        assert first.get(g_person.grant_id).uses_remaining == 0
+        assert first.held_grant_ids("op-race-pair-1", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset()
+        assert first.held_grant_ids("op-race-pair-2", held_match=HeldUseMatch.for_scope(pair_scope)) == frozenset(
+            {g_person.grant_id}
+        )
+
+
 def test_decide_all_backing_check_row_selection_and_broker_claim_under_postgres(
     settings: StorageSettings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
