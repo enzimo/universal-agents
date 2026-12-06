@@ -45,6 +45,7 @@ from storage.team_steering_sql import (
 from team_services.custody import TeamCustodyService
 from team_services.decisions_ahead import serialize_decisions_ahead
 from team_services.person_steering import PersonSteeringService, hold_steer_id
+from team_services.steering_decisions import SteeringDecisionService
 from team_services.tasks import TaskOperations
 from tests.test_pinned_memory_stale_edits import BACKENDS
 from tests.test_pinned_memory_stale_edits import _storage as backend_storage
@@ -139,6 +140,15 @@ def _build_service_stack(
         )
     )
 
+    steering_decisions = SteeringDecisionService(
+        team_id=TEAM,
+        repository=env["custody_repo"],
+        custody_service=custody_service,
+        person_steering=steering,
+        team_view=fake_view,
+        clock=lambda: clock.now,
+    )
+
     ops = TaskOperations(
         team_id=TEAM,
         custody_repository=env["custody_repo"],
@@ -147,6 +157,7 @@ def _build_service_stack(
         people=env["people"],
         activity=cast(Any, activity_stub),
         steering=steering,
+        steering_decisions=steering_decisions,
         team_view=cast(Any, fake_view),
         clock=lambda: clock.now,
     )
@@ -728,3 +739,76 @@ async def test_c18_task_account_copy_is_atomic_with_steering_and_recovers_on_red
         dup_status = await stack["custody"].handle_task_account_copy(delivery)
         assert dup_status is ReplayStatus.DUPLICATE
         assert len(stack["js"].published) == 1
+
+
+@pytest.mark.asyncio
+async def test_c22_scanner_backs_off_on_persistent_error_and_unready_outbox(
+    tmp_path: Path,
+) -> None:
+    """C22: overdue scanner errors or unready outbox back off to poll_interval instead of spinning at 50 ms."""
+
+    import asyncio
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(
+            repo,
+            task_id="root_c22",
+            root_task_id="root_c22",
+            parent_task_id=None,
+            person_ref=env["alice_ref"],
+            now=now,
+            target_id="lead_1",
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="sub_c22",
+            root_task_id="root_c22",
+            parent_task_id="root_c22",
+            person_ref=env["alice_ref"],
+            now=now,
+            target_id="worker_1",
+            claim_by=("worker_1", "Worker", "worker"),
+        )
+        stack = _build_service_stack(env, account_wait_seconds=15, hold_seconds=300)
+        await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_c22", "task_id": "root_c22", "text": "Hold check"},
+                person_ref=env["alice_ref"],
+                command_id="ps_c22",
+            )
+        )
+
+        # Advance past hold_until so the deadline is overdue.
+        env["clock"].now = now + timedelta(seconds=310)
+        steering: PersonSteeringService = stack["steering"]
+        steering._poll_interval_seconds = 0.25
+
+        # 1. Persistent exception in expire_due_steering_holds must back off to poll_interval (0.25s),
+        #    NOT spin every 50 ms (which would hit >= 8 calls in 0.45s).
+        attempts = 0
+
+        def _failing_expire(**_kwargs: Any) -> Any:
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("simulated persistent DB failure")
+
+        orig_expire = repo.expire_due_steering_holds
+        repo.expire_due_steering_holds = _failing_expire  # type: ignore[method-assign]
+        stop = asyncio.Event()
+        runner = asyncio.create_task(steering.run(stop))
+        await asyncio.sleep(0.40)
+        stop.set()
+        await runner
+        repo.expire_due_steering_holds = orig_expire  # type: ignore[method-assign]
+        assert 1 <= attempts <= 3, f"Expected backoff (<=3 attempts in 0.40s), got {attempts}"
+
+        # 2. Unready outbox (scan returns (0, 0) while overdue) must also back off to poll_interval!
+        steering._outbox_fn = lambda: None
+        assert await steering.scan_due_sessions() == (0, 0)
+        assert await steering._next_sleep_seconds(made_progress=False) == pytest.approx(0.25)

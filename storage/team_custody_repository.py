@@ -5111,45 +5111,6 @@ class TeamCustodyRepository:
             conn.commit()
             return reply, committed_entries, row.request_id
 
-    def record_task_account_for_steering(
-        self,
-        *,
-        team_id: str,
-        task_id: str,
-        steer_id: str,
-        stage_type: str,
-        account_body: Mapping[str, Any],
-        now: datetime,
-        build_lead_steer_outbox: Callable[[SteeringSessionRecord], NewDurableOutboxEntry],
-    ) -> SteeringAccountIngestResult:
-        """Persist a verified ``task.account`` copy and wake the lead if all reachable held targets reported."""
-
-        def _is_open(conn: Any, tid: str) -> bool:
-            rec = self._select_one(conn, team_id, tid)
-            return rec is not None and rec.is_open and not rec.stop_requested
-
-        with self._connect() as conn:
-            conn.begin_write()
-            try:
-                result = record_steering_account_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=team_id,
-                    task_id=task_id,
-                    steer_id=steer_id,
-                    stage_type=stage_type,
-                    account_body=account_body,
-                    now=now,
-                    is_task_open=_is_open,
-                    build_lead_steer_outbox=build_lead_steer_outbox,
-                    record_person_steer_message=self._update_person_steer_message_on_conn,
-                )
-            except BaseException:
-                conn.rollback()
-                raise
-            conn.commit()
-            return result
-
     def trigger_due_steering_account_waits(
         self,
         *,

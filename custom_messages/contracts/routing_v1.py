@@ -273,6 +273,14 @@ class MessageMeta(BaseModel):
         default=None,
         description="Decoded read-only root request text for delegated workers (CG-4), rendered inside content fences.",
     )
+    request_intent_version: Optional[int] = Field(
+        default=None,
+        description="Version of Protocol 1 work.intent received on task.request (Phase 4 Step 5).",
+    )
+    request_intent_text: Optional[str] = Field(
+        default=None,
+        description="Current request intent text from Protocol 1 work.intent (<= 2000 chars, Phase 4 Step 5).",
+    )
     decisions_ahead: Optional[List[Dict[str, str]]] = Field(
         default=None,
         description=(

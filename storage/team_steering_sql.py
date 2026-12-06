@@ -509,16 +509,19 @@ def purge_expired_steering_state_in_tx(
     *,
     team_id: str,
     older_than: datetime,
+    open_custody_states: Sequence[str],
     custody_table: str = "team_services_task_custody",
-    open_custody_states: Sequence[str] = ("queued", "claimed", "handed_back"),
 ) -> tuple[int, int]:
-    """Purge terminal steering sessions/targets and terminal request intents past retention (C15, C19).
+    """Purge terminal steering sessions/targets and terminal request intents past retention (C15, C19, C23).
 
     Open steering sessions (``collecting`` / ``with_lead``) and intents for open root tasks
     are never purged. Uses ``FOR UPDATE SKIP LOCKED`` on PostgreSQL so pruning never blocks
     or deadlocks against active transactions.
     """
 
+    open_states = tuple(str(state) for state in open_custody_states if str(state))
+    if not open_states:
+        raise ValueError("open_custody_states must be non-empty (pass OPEN_CUSTODY_STATES)")
     p = dialect.bind
     cutoff = _iso_utc(older_than)
     skip_lock = " FOR UPDATE SKIP LOCKED" if dialect == POSTGRES else ""
@@ -543,9 +546,6 @@ def purge_expired_steering_state_in_tx(
         )
         purged_sessions += 1
 
-    open_states = tuple(str(state) for state in open_custody_states if str(state))
-    if not open_states:
-        open_states = ("queued", "claimed", "handed_back")
     open_placeholders = ", ".join(p for _ in open_states)
     stale_intents = conn.execute(
         f"""SELECT i.root_task_id FROM {TEAM_REQUEST_INTENTS_TABLE} i
@@ -1213,9 +1213,16 @@ def extend_steering_hold_in_tx(
         raise SteeringDecisionRefused("extension_used", "This steering hold has already been extended once.")
     if requested_until <= now:
         raise SteeringDecisionRefused("hold_expired", "The requested hold extension deadline is already in the past.")
+    if requested_until <= session.hold_until:
+        # C20: Never shorten an active hold or spend the single extension on an earlier/equal deadline.
+        raise SteeringDecisionRefused(
+            "not_own_request",
+            "The requested hold extension deadline must be later than the current hold deadline.",
+        )
 
-    # C03: Clamp strictly to <= now + steering_hold_seconds using the exact same `now` as fresh hold frames.
-    effective_until = requested_until if requested_until <= max_hold_until else max_hold_until
+    # C03 / C20: Clamp upper bound to <= now + steering_hold_seconds and never move earlier than hold_until.
+    clamped_upper = requested_until if requested_until <= max_hold_until else max_hold_until
+    effective_until = clamped_upper if clamped_upper >= session.hold_until else session.hold_until
     targets = select_steering_targets(conn, dialect, team_id, person_steering_id, for_update=True)
     sent: list[dict[str, str]] = []
     unreachable: list[str] = []

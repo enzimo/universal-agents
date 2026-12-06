@@ -129,6 +129,7 @@ from custom_agents.protocol1_delegation import (
     build_lessons_report_body,
     build_question_closed_body,
     build_setup_task_question_body,
+    build_task_account_body,
     build_task_answer_body,
     build_task_claimed_body,
     build_task_handback_body,
@@ -197,6 +198,7 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.team_custody_repository import TeamCustodyRepository
+from storage.team_steering_sql import normalize_intent_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -278,6 +280,8 @@ class DecodedProtocol1TaskRequest:
     from_pool: bool = False
     reassignment_notice: Optional[TaskRedispatchNoticeV1] = None
     thread_record: Optional[Any] = None
+    intent_version: Optional[int] = None
+    intent_text: Optional[str] = None
 
     @property
     def reply_edge(self) -> Optional[str]:
@@ -504,6 +508,19 @@ def decode_task_request_envelope(
         if isinstance(raw_reassignment, Mapping)
         else None
     )
+    raw_intent = work.get("intent")
+    decoded_intent_version: Optional[int] = None
+    decoded_intent_text: Optional[str] = None
+    if isinstance(raw_intent, Mapping):
+        raw_i_text = str(raw_intent.get("text") or "").strip()
+        if raw_i_text:
+            decoded_intent_text = normalize_intent_text(raw_i_text, max_chars=_NOTE_TEXT_MAX)
+            raw_i_ver = raw_intent.get("version")
+            decoded_intent_version = (
+                max(0, int(raw_i_ver))
+                if isinstance(raw_i_ver, int) and not isinstance(raw_i_ver, bool)
+                else 0
+            )
 
     task = Task(
         task_id=task_id,
@@ -566,6 +583,8 @@ def decode_task_request_envelope(
             redispatch_notice=reassignment_notice,
             root_request_blob_ref=effective_root_blob_ref,
             root_request_context_text=effective_root_context,
+            request_intent_version=decoded_intent_version,
+            request_intent_text=decoded_intent_text,
         ),
     )
     return DecodedProtocol1TaskRequest(
@@ -587,6 +606,8 @@ def decode_task_request_envelope(
         objective_id=objective_id,
         from_pool=from_pool,
         reassignment_notice=reassignment_notice,
+        intent_version=decoded_intent_version,
+        intent_text=decoded_intent_text,
     )
 
 
@@ -796,6 +817,8 @@ def build_task_result_body(
     pause_detail: Optional[str] = None,
     failure_category: str = "error",
     require_delivery_ref: bool = True,
+    intent_version: Optional[int] = None,
+    steering_seen: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a contract-valid protocol 1 ``task.result`` body from an agent's terminal ``Task``.
 
@@ -831,6 +854,10 @@ def build_task_result_body(
         body["conversation_id"] = conversation_id.strip()
     if summary and summary.strip():
         body["summary"] = summary.strip()[:_SHORT_TEXT_MAX]
+    if intent_version is not None and not isinstance(intent_version, bool) and int(intent_version) >= 0:
+        body["intent_version"] = int(intent_version)
+    if steering_seen and steering_seen.strip():
+        body["steering_seen"] = steering_seen.strip()
     return body
 
 
@@ -3530,6 +3557,8 @@ class AgentProtocol1WorkBridge:
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
+        intent_version: Optional[int] = None,
+        steering_seen: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue (copy-first to ``work.team``), and publish ``task.result``."""
 
@@ -3590,6 +3619,8 @@ class AgentProtocol1WorkBridge:
                 pause_detail=pause_detail,
                 failure_category=failure_category,
                 require_delivery_ref=True,
+                intent_version=intent_version,
+                steering_seen=steering_seen,
             )
             audience = {
                 "installation": identity.installation,
@@ -4019,6 +4050,8 @@ class AgentProtocol1WorkBridge:
         attachments: Sequence[Mapping[str, Any]] = (),
         root_request_blob_ref: Optional[Mapping[str, Any]] = None,
         decisions_ahead: Sequence[Mapping[str, Any]] = (),
+        intent_version: Optional[int] = None,
+        intent_text: Optional[str] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
@@ -4109,6 +4142,8 @@ class AgentProtocol1WorkBridge:
             attachments=resolved_attachments,
             reassignment=reassignment_notice,
             decisions_ahead=decisions_ahead,
+            intent_version=intent_version,
+            intent_text=intent_text,
         )
         identity = self._identity_provider()
         audience = {
@@ -4160,6 +4195,8 @@ class AgentProtocol1WorkBridge:
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
+        intent_version: Optional[int] = None,
+        steering_seen: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once and enqueue (copy-first to ``work.team``) a delegated ``task.result`` to ``requester_agent_id``."""
 
@@ -4219,6 +4256,8 @@ class AgentProtocol1WorkBridge:
                 pause_detail=pause_detail,
                 failure_category=failure_category,
                 require_delivery_ref=False,
+                intent_version=intent_version,
+                steering_seen=steering_seen,
             )
             audience = {
                 "installation": identity.installation,
@@ -4736,6 +4775,7 @@ class AgentProtocol1WorkBridge:
         reply_target: str,
         reply_id: str,
         summary: Optional[str] = None,
+        steering_seen: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Send ``task.progress`` copy-first to ``work.team`` (plus ``work.control.<requester>`` for agent delegations)."""
 
@@ -4746,6 +4786,7 @@ class AgentProtocol1WorkBridge:
             sequence=sequence,
             status=(summary or state or "working").strip(),
             state=state,
+            steering_seen=steering_seen,
         )
         if reply_target == "agent" and reply_id.strip():
             audience = {
@@ -4771,6 +4812,76 @@ class AgentProtocol1WorkBridge:
                 "task_id": task_id,
                 "agent_id": self.agent_id,
             },
+        )
+
+    async def send_task_account(
+        self,
+        *,
+        task_id: str,
+        steer_id: str,
+        sequence: int,
+        stage_type: str,
+        reply_target: str,
+        reply_id: str,
+        current_step: Optional[str] = None,
+        checkpoint: Optional[Mapping[str, Any]] = None,
+        tools_in_progress: Sequence[str] = (),
+        held_actions: Sequence[Any] = (),
+        assumptions: Sequence[Mapping[str, Any]] = (),
+        note: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Send ``task.account`` (``immediate`` or ``safe_point``) copy-first to ``work.team`` and ``work.control.<requester>``."""
+
+        identity = self._identity_provider()
+        if stage_type not in {"immediate", "safe_point"}:
+            raise ValueError(f"Unsupported task.account stage_type {stage_type!r}")
+        stage_lit: Any = stage_type
+        body = build_task_account_body(
+            task_id=task_id,
+            steer_id=steer_id,
+            sequence=sequence,
+            stage_type=stage_lit,
+            current_step=current_step,
+            checkpoint=checkpoint,
+            tools_in_progress=tools_in_progress,
+            held_actions=held_actions,
+            assumptions=assumptions,
+            note=note,
+        )
+        if reply_target == "agent" and reply_id.strip():
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "agent",
+                "id": reply_id.strip(),
+            }
+        else:
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "team_services",
+                "id": self.team_id,
+            }
+        idem_key = idempotency_key("task.account", body["task_id"], body["steer_id"], stage_type)
+
+        async def _build_entry() -> IdempotentOutboxEntry:
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=body,
+                audience=audience,
+                agent=self.agent_id,
+                correlation={
+                    "task_id": body["task_id"],
+                    "steer_id": body["steer_id"],
+                    "stage_type": stage_type,
+                    "agent_id": self.agent_id,
+                },
+            )
+
+        return await self._publish_or_enqueue_idempotent_checked(
+            kind="task.account",
+            idempotency_key=idem_key,
+            build_entry=_build_entry,
         )
 
     async def send_task_stop(

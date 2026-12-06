@@ -42,6 +42,7 @@ from custom_messages.wire.values import parse_timestamp
 from storage.team_custody_repository import STATE_WITHDRAWN, TeamCustodyRepository
 from storage.team_steering_sql import STEERING_STATE_DECIDED, STEERING_STATE_PASSED_ON
 from team_services.decisions_ahead import serialize_decisions_ahead
+from team_services.steering_decisions import SteeringDecisionService
 from team_services.tasks import TASK_KINDS, TaskOperations
 from tests.test_phase4_steering_hold_service import (
     _build_service_stack,
@@ -215,6 +216,15 @@ async def test_steering_decide_auth_errors_coverage_and_all_four_actions(
             }
 
         stack = _build_service_stack(env, offline_agents={"worker_offline"})
+        steering_decisions = SteeringDecisionService(
+            team_id=TEAM,
+            repository=repo,
+            custody_service=stack["custody"],
+            person_steering=stack["steering"],
+            team_view=stack["view"],
+            attachment_owned_by=_attachment_owned,
+            clock=lambda: env["clock"].now,
+        )
         ops = TaskOperations(
             team_id=TEAM,
             custody_repository=repo,
@@ -222,6 +232,7 @@ async def test_steering_decide_auth_errors_coverage_and_all_four_actions(
             stopper=env["stopper"],
             people=env["people"],
             steering=stack["steering"],
+            steering_decisions=steering_decisions,
             team_view=cast(Any, stack["view"]),
             attachment_owned_by=_attachment_owned,
             clock=lambda: env["clock"].now,
@@ -314,6 +325,37 @@ async def test_steering_decide_auth_errors_coverage_and_all_four_actions(
         )
         _validate_request_and_reply("steering.decide", bad_att_req, bad_att_reply)
         assert bad_att_reply["outcome"] == "not_own_request"
+
+        # 4b. C21: Without an attachment ownership checker configured, guidance with attachments fails closed!
+        unchecked_decisions = SteeringDecisionService(
+            team_id=TEAM,
+            repository=repo,
+            custody_service=stack["custody"],
+            person_steering=stack["steering"],
+            team_view=stack["view"],
+            attachment_owned_by=None,
+            clock=lambda: env["clock"].now,
+        )
+        unchecked_req = {
+            "request_id": "req_unchecked_att",
+            "person_steering_id": "ps_decide_1",
+            "root_task_id": "root_1",
+            "decision": {
+                "type": "decided",
+                "actions": [
+                    {"task_id": "sub_1", "action": {"type": "guidance", "source": "lead", "text": "Use file", "attachments": [lead_att]}},
+                    {"task_id": "sub_2", "action": {"type": "release"}},
+                    {"task_id": "sub_3", "action": {"type": "release"}},
+                    {"task_id": "sub_4", "action": {"type": "release"}},
+                ],
+            },
+        }
+        unchecked_reply = await unchecked_decisions.handle_steering_decide(
+            _lead_frame(kind="steering.decide", body=unchecked_req, token_root_task_id="root_1", person_ref=env["alice_ref"])
+        )
+        _validate_request_and_reply("steering.decide", unchecked_req, unchecked_reply)
+        assert unchecked_reply["outcome"] == "not_own_request"
+        assert len(stack["js"].published) == 0
 
         # 5. Naming another request's subtask -> not_own_request (session remains open).
         cross_req = {
@@ -457,6 +499,30 @@ async def test_cg1_extend_hold_clamps_sends_fresh_hold_frame_once_and_accepts_la
         assert steer_reply["holds_sent"] == 2
         initial_hold_ids = {msg["body"]["task_id"]: msg["body"]["steer_id"] for _s, msg in stack["js"].published}
         stack["js"].published.clear()
+
+        # C20: extend_hold with a deadline earlier than current hold_until (T0+30s < T0+300s) MUST be refused
+        # without shortening the hold or consuming the single extension!
+        t_early = now + timedelta(seconds=10)
+        env["clock"].now = t_early
+        shorten_req = {
+            "request_id": "req_ext_shorten",
+            "person_steering_id": "ps_ext",
+            "root_task_id": "root_1",
+            "decision": {
+                "type": "extend_hold",
+                "until": format_timestamp(now + timedelta(seconds=30)),
+            },
+        }
+        shorten_reply = await ops.handle(
+            _lead_frame(kind="steering.decide", body=shorten_req, token_root_task_id="root_1", person_ref=env["alice_ref"])
+        )
+        _validate_request_and_reply("steering.decide", shorten_req, shorten_reply)
+        assert shorten_reply["outcome"] == "not_own_request"
+        sess_after_shorten = repo.get_steering_session(TEAM, "ps_ext")
+        assert sess_after_shorten is not None
+        assert sess_after_shorten.hold_until == now + timedelta(seconds=300)
+        assert sess_after_shorten.extension_used is False
+        assert len(stack["js"].published) == 0
 
         # Advance 100s and ask for an oversized extension (+900s from now -> must clamp to now + 300s!).
         t_ext = now + timedelta(seconds=100)

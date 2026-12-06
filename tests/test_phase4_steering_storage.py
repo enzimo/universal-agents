@@ -46,6 +46,7 @@ BACKENDS = [
 ]
 
 TEAM = "team_steer"
+OWNER_SCOPE = f"team_services:{TEAM}"
 T0 = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
 
 
@@ -101,6 +102,29 @@ def _make_outbox_entry(
         expires_at_utc=T0 + timedelta(hours=1),
         effective_expires_at_utc=T0 + timedelta(hours=1),
         task_id=task_id,
+    )
+
+
+def _make_replay_admission(
+    key: str,
+    *,
+    now: datetime,
+    kind: str = "task.account",
+    runtime: str = "rt_worker_1",
+) -> Any:
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    return ReplayAdmission(
+        receiver_scope=OWNER_SCOPE,
+        installation="inst_steer",
+        runtime=runtime,
+        membership_epoch=1,
+        message_id=f"msg_{uuid4().hex[:12]}",
+        kind=kind,
+        frame_digest=f"sha256:{key}",
+        idempotency_key=key,
+        admitted_at_utc=now,
+        keep_until_utc=now + timedelta(days=7),
     )
 
 
@@ -353,21 +377,30 @@ def test_account_collection_early_wake_and_pre_extension_id_matching(tmp_path: P
         )
     assert exc_info.value.outcome == "extension_used"
 
-    # Late safe_point account carrying the PRE-extension hold_1_orig still matches and wakes lead immediately!
-    res = repo.record_task_account_for_steering(
+    # Late safe_point account carrying the PRE-extension hold_1_orig still matches via production path and wakes lead!
+    acct_res = repo.record_task_progress_or_account_copy(
         team_id=TEAM,
         task_id="sub_1",
-        steer_id="hold_1_orig",
-        stage_type="safe_point",
-        account_body={"task_id": "sub_1", "steer_id": "hold_1_orig", "stage": {"type": "safe_point", "note": "60% done"}},
+        sender_agent_id="worker_1",
+        custody_token=None,
+        progress_state="paused",
         now=t_ext + timedelta(seconds=2),
+        replay_admission=_make_replay_admission(
+            "task.account:sub_1:hold_1_orig:safe_point",
+            now=t_ext + timedelta(seconds=2),
+        ),
+        account_steer_id="hold_1_orig",
+        account_stage_type="safe_point",
+        account_body={"task_id": "sub_1", "steer_id": "hold_1_orig", "sequence": 1, "stage": {"type": "safe_point", "note": "60% done"}},
         build_lead_steer_outbox=lambda s: _make_outbox_entry(
             f"lead_wake_{s.person_steering_id}", task_id=s.root_task_id, subject=f"work.control.{s.lead_agent_id}"
         ),
     )
-    assert res.matched is True
-    assert res.lead_triggered is True
-    assert res.lead_outbox_entry is not None
+    assert acct_res.applied is True
+    assert acct_res.steering_account_result is not None
+    assert acct_res.steering_account_result.matched is True
+    assert acct_res.steering_account_result.lead_triggered is True
+    assert acct_res.steering_account_result.lead_outbox_entry is not None
     session = repo.get_steering_session(TEAM, "ps_acc")
     assert session is not None
     assert session.state == STEERING_STATE_WITH_LEAD
@@ -895,16 +928,27 @@ def test_concurrent_decide_vs_account_and_expiry_no_deadlock_single_dispatch(
         def _run_account() -> None:
             try:
                 barrier1.wait(timeout=5.0)
-                res = repo_b.record_task_account_for_steering(
+                res = repo_b.record_task_progress_or_account_copy(
                     team_id=TEAM,
                     task_id="sub_1",
-                    steer_id="hold_r1",
-                    stage_type="safe_point",
-                    account_body={"stage": {"type": "safe_point", "note": "late"}},
+                    sender_agent_id="worker_1",
+                    custody_token=None,
+                    progress_state="paused",
                     now=T0 + timedelta(seconds=5),
+                    replay_admission=_make_replay_admission(
+                        "task.account:sub_1:hold_r1:safe_point",
+                        now=T0 + timedelta(seconds=5),
+                    ),
+                    account_steer_id="hold_r1",
+                    account_stage_type="safe_point",
+                    account_body={"task_id": "sub_1", "steer_id": "hold_r1", "sequence": 1, "stage": {"type": "safe_point", "note": "late"}},
                     build_lead_steer_outbox=lambda s: _make_outbox_entry("msg_lead_r1", task_id=s.root_task_id),
                 )
-                race1_outcomes["account"] = res.lead_triggered
+                race1_outcomes["account"] = (
+                    res.steering_account_result.lead_triggered
+                    if res.steering_account_result is not None
+                    else False
+                )
             except BaseException as exc:
                 errors1.append(exc)
 

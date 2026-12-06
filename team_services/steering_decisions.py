@@ -52,6 +52,7 @@ from team_services.outcomes import AnswerUnknown, CommandOnce
 from team_services.person_steering import (
     PERSON_GUIDANCE_SOURCE,
     PersonSteeringService,
+    verify_attachments_owned_by_person,
 )
 from team_services.wire_helpers import (
     message_reply as _message_reply,
@@ -173,25 +174,18 @@ class SteeringDecisionService:
                         attachments.append(att)
         if not attachments:
             return True
-        if self._attachment_owned_by is None:
-            return True
         root_row = await asyncio.to_thread(self._repository.get, self._team_id, root_task_id)
-        if root_row is None or not root_row.person_ref:
-            return False
-        for att in attachments:
-            blob = att.get("blob")
-            if not isinstance(blob, Mapping) or not await self._attachment_owned_by(
-                blob, person_ref=root_row.person_ref
-            ):
-                self._logger.warning(
-                    "Refused steering.decide guidance attachment not owned by request person. "
-                    "event=team_steering_decide_attachment_refused team=%s root_task_id=%s attachment_id=%s",
-                    self._team_id,
-                    root_task_id,
-                    att.get("attachment_id"),
-                )
-                return False
-        return True
+        person_ref = root_row.person_ref if root_row is not None else None
+        return await verify_attachments_owned_by_person(
+            attachments,
+            person_ref=person_ref,
+            attachment_owned_by=self._attachment_owned_by,
+            team_id=self._team_id,
+            task_id=root_task_id,
+            unchecked_event="team_steering_decide_files_unchecked",
+            refused_event="team_steering_decide_attachment_refused",
+            logger=self._logger,
+        )
 
     # -- steering.decide --------------------------------------------------------------
 

@@ -151,6 +151,51 @@ def _hold_lifetime_seconds(now: datetime, hold_until: datetime) -> int:
     return max(1, int(math.ceil(delta)))
 
 
+async def verify_attachments_owned_by_person(
+    attachments: Sequence[Mapping[str, Any]],
+    *,
+    person_ref: Optional[str],
+    attachment_owned_by: Optional[Callable[..., Any]],
+    team_id: str,
+    task_id: str,
+    unchecked_event: str,
+    refused_event: str,
+    logger: logging.Logger = _LOGGER,
+) -> bool:
+    """Fail-closed check that every steering attachment belongs to the request's person (C21).
+
+    Shared by both ``tasks.steer`` and ``steering.decide`` so person-data boundaries never drift:
+    when attachments are present and no ownership checker or ``person_ref`` is configured, refuses
+    with a warning rather than failing open.
+    """
+
+    items = [item for item in attachments if isinstance(item, Mapping)]
+    if not items:
+        return True
+    if attachment_owned_by is None or not person_ref:
+        logger.warning(
+            "Refused steering attachments because ownership cannot be verified here. "
+            "event=%s team=%s task_id=%s",
+            unchecked_event,
+            team_id,
+            task_id,
+        )
+        return False
+    for item in items:
+        blob = item.get("blob")
+        if not isinstance(blob, Mapping) or not await attachment_owned_by(blob, person_ref=person_ref):
+            logger.warning(
+                "Refused steering attachment that does not belong to the request's person or is gone. "
+                "event=%s team=%s task_id=%s attachment_id=%s",
+                refused_event,
+                team_id,
+                task_id,
+                item.get("attachment_id"),
+            )
+            return False
+    return True
+
+
 class PersonSteeringService:
     """Manages person steering acceptance, subtask hold fan-out, account collection, and timeout expiry."""
 
@@ -660,42 +705,6 @@ class PersonSteeringService:
                 exc_info=True,
             )
 
-    # -- task.account ingestion ---------------------------------------------------------
-
-    async def handle_task_account(
-        self,
-        *,
-        task_id: str,
-        steer_id: str,
-        stage_type: str,
-        body: Mapping[str, Any],
-    ) -> bool:
-        """Record a verified ``task.account`` copy and wake the lead if all reachable held targets answered."""
-
-        if not task_id or not steer_id:
-            return False
-        now = self._clock()
-        result = await asyncio.to_thread(
-            self._repository.record_task_account_for_steering,
-            team_id=self._team_id,
-            task_id=task_id,
-            steer_id=steer_id,
-            stage_type=stage_type,
-            account_body=body,
-            now=now,
-            build_lead_steer_outbox=self._build_lead_guidance_for_session,
-        )
-        if result.lead_triggered and result.lead_outbox_entry is not None:
-            await self.publish(result.lead_outbox_entry)
-            self._logger.info(
-                "All reachable held workers submitted safe_point accounts; triggered lead steering turn. "
-                "event=team_steering_lead_woken_early team=%s person_steering_id=%s root_task_id=%s",
-                self._team_id,
-                result.person_steering_id or "-",
-                result.root_task_id or "-",
-            )
-        return result.matched
-
     # -- durable timer scanner (account wait + hold expiry) -----------------------------
 
     async def scan_due_sessions(self) -> tuple[int, int]:
@@ -785,8 +794,8 @@ class PersonSteeringService:
             expired_count = len(batch.expired_sessions)
         return len(woken_entries), expired_count
 
-    async def _next_sleep_seconds(self) -> float:
-        """Compute sleep interval until the earliest pending steering deadline, capped at poll_interval (C17)."""
+    async def _next_sleep_seconds(self, *, made_progress: bool = True) -> float:
+        """Compute sleep interval until the earliest pending steering deadline, backing off if overdue without progress (C17, C22)."""
 
         try:
             next_wait, next_hold = await asyncio.to_thread(
@@ -800,6 +809,10 @@ class PersonSteeringService:
             return self._poll_interval_seconds
         earliest = min(deadlines)
         remaining = (earliest - self._clock()).total_seconds()
+        if remaining <= 0 and not made_progress:
+            # C22: Overdue deadline made no progress (e.g., outbox not ready or failed write);
+            # back off to the full poll interval instead of spinning every 50 ms.
+            return self._poll_interval_seconds
         return min(self._poll_interval_seconds, max(0.05, remaining))
 
     async def prepare(self) -> None:
@@ -826,27 +839,36 @@ class PersonSteeringService:
         )
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Background durable timer scanner until ``stop`` is set; sleeps to next deadline without idle writes (C17)."""
+        """Background durable timer scanner until ``stop`` is set; backs off on errors/overdue no-ops (C17, C22)."""
 
         wake = asyncio.Event()
         self._wake_event = wake
         try:
             while not stop.is_set():
                 wake.clear()
+                had_error = False
+                made_progress = False
                 try:
-                    await self.scan_due_sessions()
+                    woken, expired = await self.scan_due_sessions()
+                    made_progress = (woken + expired) > 0
                 except asyncio.CancelledError:
                     raise
                 except Exception:
+                    had_error = True
                     self._logger.warning(
-                        "Steering timer scanner pass failed; retrying on next tick. "
-                        "event=team_steering_scanner_failed team=%s",
+                        "Steering timer scanner pass failed; backing off before retry. "
+                        "event=team_steering_scanner_failed team=%s backoff_seconds=%.2f",
                         self._team_id,
+                        self._poll_interval_seconds,
                         exc_info=True,
                     )
                 if wake.is_set() or stop.is_set():
                     continue
-                timeout_seconds = await self._next_sleep_seconds()
+                timeout_seconds = (
+                    self._poll_interval_seconds
+                    if had_error
+                    else await self._next_sleep_seconds(made_progress=made_progress)
+                )
                 stop_wait = asyncio.create_task(stop.wait())
                 wake_wait = asyncio.create_task(wake.wait())
                 try:

@@ -108,7 +108,10 @@ from team_services.access_decisions import (
 from team_services.custody import TeamCustodyService
 from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, command_person
-from team_services.person_steering import PersonSteeringService
+from team_services.person_steering import (
+    PersonSteeringService,
+    verify_attachments_owned_by_person,
+)
 from team_services.service import OperationFamily
 from team_services.steering_decisions import (
     SteeringDecisionService,
@@ -847,20 +850,7 @@ class TaskOperations:
         self._plan_repository = plan_repository
         self._activity = activity or TaskActivityReader(team_id=team_id, clock=clock, logger=logger)
         self._steering = steering
-        self._steering_decisions = steering_decisions or (
-            SteeringDecisionService(
-                team_id=team_id,
-                repository=custody_repository,
-                custody_service=custody_service,
-                person_steering=steering,
-                team_view=team_view,
-                attachment_owned_by=attachment_owned_by,
-                clock=clock,
-                logger=logger,
-            )
-            if steering is not None
-            else None
-        )
+        self._steering_decisions = steering_decisions
         self._mid_turn_steering_for = mid_turn_steering_for
         self._attachment_owned_by = attachment_owned_by
         self._lead_agent_type = lead_agent_type
@@ -1520,29 +1510,16 @@ class TaskOperations:
         return activity.waits_on_requester
 
     async def _attachments_owned(self, row: TeamTaskCustodyRecord, body: Mapping[str, Any]) -> bool:
-        attachments = [item for item in body.get("attachments") or [] if isinstance(item, Mapping)]
-        if not attachments:
-            return True
-        if self._attachment_owned_by is None or not row.person_ref:
-            self._logger.warning(
-                "Refused a person's guidance with files that cannot be checked here. "
-                "event=team_tasks_steer_files_unchecked team=%s task_id=%s",
-                self._team_id,
-                row.task_id,
-            )
-            return False
-        for item in attachments:
-            blob = item.get("blob")
-            if not isinstance(blob, Mapping) or not await self._attachment_owned_by(blob, person_ref=row.person_ref):
-                self._logger.warning(
-                    "Refused a person's guidance with a file that is not theirs or is gone. "
-                    "event=team_tasks_steer_file_refused team=%s task_id=%s attachment_id=%s",
-                    self._team_id,
-                    row.task_id,
-                    item.get("attachment_id"),
-                )
-                return False
-        return True
+        return await verify_attachments_owned_by_person(
+            body.get("attachments") or (),
+            person_ref=row.person_ref,
+            attachment_owned_by=self._attachment_owned_by,
+            team_id=self._team_id,
+            task_id=row.task_id,
+            unchecked_event="team_tasks_steer_files_unchecked",
+            refused_event="team_tasks_steer_file_refused",
+            logger=self._logger,
+        )
 
     def _steer_refusal(self, error: Exception, body: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(error, PersonSteerRefused):
