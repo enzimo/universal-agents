@@ -25,9 +25,9 @@ from assistant_gateway.domain.request_state import RequestRecord
 from assistant_gateway.interactive_apps.website_handlers.workflows import WebsiteWorkflowHandlers
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
+from custom_messages.contracts.task_v1 import TaskQuery
 from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1
-from custom_messages.enums import TaskSteeringType
+from custom_messages.enums import MessageMetaType
 from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
@@ -147,27 +147,22 @@ async def test_resumed_setup_page_delivered_through_authenticated_polling(
     handoff, caplog, monkeypatch
 ):
     gateway, envelope, create, transport = handoff
-    # A steering interrupt has closed this queue before the request arrives.
-    interrupt = envelope.model_copy(deep=True)
-    interrupt.msg_content = TaskSteering(
-        steering_type=TaskSteeringType.INTERRUPT_REQUEST,
-        target_task_id="task_binding",
-        status_reason="The task is waiting.",
-        interrupts=[
-            TaskSteeringInterruptRecord(
-                interrupt_id="steering_interrupt",
-                reason={"kind": "question"},
-            )
-        ],
+    # A waiting question has closed this queue before the setup request arrives.
+    question = envelope.model_copy(deep=True)
+    question.msg_content = TaskQuery(
+        query_type=MessageMetaType.REQUEST,
+        task_query_id="query_binding",
+        parent_task_id="task_binding",
+        query="The task is waiting.",
     )
     async with gateway._manager_client.response_channel("correlation_binding"):
-        await gateway._manager_client.handle_response(interrupt)
-        steering = await gateway._response_coordinator.await_terminal_response(
+        await gateway._manager_client.handle_response(question)
+        waiting = await gateway._response_coordinator.await_terminal_response(
             correlation_id="correlation_binding",
             session_key="session_binding",
             query_handler=None,
         )
-        assert steering.message_type == "task_steering"
+        assert waiting.message_type == "task_query"
     await gateway._manager_client.handle_response(envelope)
     with pytest.raises(RuntimeError, match="not registered"):
         gateway._manager_client.get_response_channel("correlation_binding")

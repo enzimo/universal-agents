@@ -1289,6 +1289,44 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
     assert "will be passed" not in off_reply.text.lower()
     assert gw_off._request_service.get_held_guidance("corr_steer_off") is None
 
+    # C07: transient unsigned handler_failed stays on the plain retry path (no refusal count,
+    # no mismatch backoff, no gateway_held_guidance_repeated_refusal ERROR alert).
+    held_transient = tg.held_record(
+        correlation_id="corr_steer_handler_failed",
+        running=running,
+        text="Transient handler fault test",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_handler_failed",
+        session_key=session.session_key,
+        request_text="Transient handler fault test",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_transient,
+    )
+    transient_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "handler_failed"))
+    w["adapter"].command = transient_cmd  # type: ignore[method-assign]
+    caplog.clear()
+    try:
+        with caplog.at_level(logging.WARNING):
+            r_transient = await tg.deliver("corr_steer_handler_failed")
+            assert "will be passed" in r_transient.text.lower()
+            for _ in range(4):
+                await tg.retry_held()
+            assert transient_cmd.await_count == 5
+            assert tg._in_refusal_backoff("corr_steer_handler_failed") is False
+            assert "corr_steer_handler_failed" not in tg._refusal_state
+            assert not any(
+                "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
+                for rec in caplog.records
+            )
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is None
+
 
 @pytest.mark.asyncio
 async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_recovers(
@@ -1432,3 +1470,27 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     assert tg._refusal_state == {}
     steer_texts = [call[1]["text"] for call in w["adapter"].calls if call[0] == "tasks.steer"]
     assert steer_texts == ["First recovered", "Second recovered"]
+
+
+def test_gateway_delivery_presentation_rejects_legacy_task_steering() -> None:
+    """Feature 2: legacy TaskSteering envelopes are no longer supported by GatewayDeliveryPresentation."""
+
+    from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="task_legacy",
+        guidance_text="Legacy guidance",
+    )
+    assert GatewayDeliveryPresentation.supports_user_delivery(steering) is False
+    envelope = MessageEnvelope(
+        msg_content=steering,
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw", agent_signature=""),
+        msg_meta=MessageMeta(),
+    )
+    with pytest.raises(ValueError, match="Unsupported gateway delivery content type: TaskSteering"):
+        GatewayDeliveryPresentation.render_envelope(envelope)

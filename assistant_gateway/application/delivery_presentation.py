@@ -7,7 +7,6 @@ from typing import Protocol
 
 from assistant_gateway.domain.message_types import (
     SYSTEM_NOTIFICATION_MESSAGE_TYPE,
-    TASK_STEERING_MESSAGE_TYPE,
     TOOL_SETUP_MESSAGE_TYPE,
 )
 from custom_messages.contracts.notification_v1 import (
@@ -29,13 +28,11 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.presentation.task_query import render_task_query_text
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
-    TaskSteeringStatus,
-    TaskSteeringType,
 )
 
 
@@ -132,7 +129,6 @@ class GatewayDeliveryPresentation:
             (
                 Task,
                 TaskQuery,
-                TaskSteering,
                 UserNotification,
                 AgentStatus,
                 SystemStatusMessage,
@@ -149,8 +145,6 @@ class GatewayDeliveryPresentation:
             return "task"
         if isinstance(content, TaskQuery):
             return "task_query"
-        if isinstance(content, TaskSteering):
-            return TASK_STEERING_MESSAGE_TYPE
         if isinstance(content, UserNotification):
             if content.reason in SYSTEM_NOTIFICATION_REASONS:
                 return SYSTEM_NOTIFICATION_MESSAGE_TYPE
@@ -208,8 +202,6 @@ class GatewayDeliveryPresentation:
         if isinstance(content, AgentStatus):
             shown = content.model_dump(mode="json", exclude=set(AGENT_STATUS_RUNTIME_ONLY_FIELDS))
             return json.dumps(shown, indent=2)
-        if isinstance(content, TaskSteering):
-            return GatewayDeliveryPresentation._render_task_steering(content)
         if isinstance(content, UserNotification):
             return content.text
         if isinstance(content, SystemStatusMessage):
@@ -217,25 +209,6 @@ class GatewayDeliveryPresentation:
         raise ValueError(
             f"Unsupported gateway delivery content type: {type(content).__name__}."
         )
-
-    @staticmethod
-    def _render_task_steering(content: TaskSteering) -> str:
-        reason = (content.status_reason or "").strip()
-        if content.steering_type == TaskSteeringType.INTERRUPT_REQUEST:
-            return GatewayDeliveryPresentation._render_interrupt_request(
-                content,
-                reason=reason,
-            )
-        if content.steering_type == TaskSteeringType.STATUS:
-            return GatewayDeliveryPresentation._render_steering_status(
-                content,
-                reason=reason,
-            )
-        if content.steering_type == TaskSteeringType.PROACTIVE_GUIDANCE:
-            return "Mid-turn guidance received."
-        if content.steering_type == TaskSteeringType.INTERRUPT_RESPONSE:
-            return "Interrupt response received."
-        return reason or "Task steering update received."
 
     @staticmethod
     def _task_attention(content: Task) -> bool:
@@ -304,29 +277,3 @@ class GatewayDeliveryPresentation:
         if content.answer is not None:
             return str(content.answer)
         return None
-
-    @staticmethod
-    def _render_interrupt_request(content: TaskSteering, *, reason: str) -> str:
-        if reason:
-            return reason
-        if content.interrupts:
-            details = "\n".join(
-                f"- {item.reason or item.name or item.interrupt_id}"
-                for item in content.interrupts
-            )
-            return f"The task needs input before it can continue:\n{details}"
-        return "The task needs input before it can continue."
-
-    @staticmethod
-    def _render_steering_status(content: TaskSteering, *, reason: str) -> str:
-        if content.status == TaskSteeringStatus.ACCEPTED:
-            return "👍"
-        if content.status == TaskSteeringStatus.STALE:
-            return (
-                reason
-                or "Mid-turn guidance arrived after the target task was no longer active."
-            )
-        if content.status == TaskSteeringStatus.REJECTED:
-            return reason or "Mid-turn guidance was not applied."
-        status = getattr(content.status, "value", content.status)
-        return reason or f"Mid-turn guidance status: {status}."

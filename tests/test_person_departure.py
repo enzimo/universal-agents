@@ -1760,10 +1760,11 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     world: World,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C13 + C03: GatewayTeamData maps signed not_allowed replies to REFUSED_BACKOFF (ERROR),
-    unsigned TeamCommandRefused headers (including invalid_body/not_allowed/handler_failed) to
-    UNCONFIRMED_BACKOFF (WARNING, never refused), and TeamServicesUnavailable to RETRY (WARNING),
-    and person_lifecycle backs off on unsigned invalid_body without hammering every 60s."""
+    """C13 + C03 + C07: GatewayTeamData maps signed not_allowed replies to REFUSED_BACKOFF (ERROR),
+    unsigned mismatch TeamCommandRefused headers (invalid_body/not_allowed/wrong_sender/unsupported)
+    to UNCONFIRMED_BACKOFF (WARNING, never refused), transient unsigned codes (handler_failed) and
+    TeamServicesUnavailable to RETRY (WARNING), and person_lifecycle backs off on unsigned
+    invalid_body without hammering every 60s."""
 
     from assistant_gateway.application.person_lifecycle import PersonTeamDataRetryDisposition
     from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
@@ -1816,11 +1817,18 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
             "event=person_team_data_delete_unconfirmed",
         ),
         (
-            "exc_handler_failed",
-            TeamCommandRefused("team.delete_person_data", "handler_failed"),
+            "exc_unsupported",
+            TeamCommandRefused("team.delete_person_data", "unsupported"),
             PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
             logging.WARNING,
             "event=person_team_data_delete_unconfirmed",
+        ),
+        (
+            "exc_handler_failed",
+            TeamCommandRefused("team.delete_person_data", "handler_failed"),
+            PersonTeamDataRetryDisposition.RETRY,
+            logging.WARNING,
+            "event=person_team_data_delete_unavailable",
         ),
         (
             "exc_unavailable",

@@ -30,10 +30,14 @@ held copy:
   validation failures also settle the held copy as rejected before sending;
 - unsigned ``UA-Refused`` transport headers (``TeamCommandRefused``, per
   ``contracts/messages/v1/README.md`` "Refused requests"): never treated as a
-  final decision. The copy stays held (``GuidanceDelivery.UNCONFIRMED``), logs
-  a warning below ``refusal_alert_after``, and at or above ``refusal_alert_after``
-  logs an ``ERROR`` alert and enters per-message monotonic exponential backoff
-  so a persistent schema/version mismatch cannot wedge or hammer the retry loop.
+  final decision. Transient codes (such as ``handler_failed``) stay on the
+  plain retry cadence with a warning. Mismatch codes
+  (``UNCONFIRMED_MISMATCH_REFUSAL_CODES``: ``invalid_body``, ``not_allowed``,
+  ``wrong_sender``, ``unsupported``) keep the copy held
+  (``GuidanceDelivery.UNCONFIRMED``), log a warning below
+  ``refusal_alert_after``, and at or above ``refusal_alert_after`` log an
+  ``ERROR`` alert and enter per-message monotonic exponential backoff so a
+  persistent schema/version mismatch cannot wedge or hammer the retry loop.
   Because held guidance for a running request is delivered in write order
   (``_earlier_held``), later messages for that same running request wait behind
   an earlier held message until it is accepted or the running request finishes
@@ -67,6 +71,7 @@ from assistant_gateway.application.request_context import (
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
 from assistant_gateway.application.team_commands import (
+    UNCONFIRMED_MISMATCH_REFUSAL_CODES,
     GatewayTeamCommandService,
     TeamCommandRefused,
     TeamServicesUnavailable,
@@ -564,11 +569,21 @@ class GatewayThreadGuidance:
                 attempts=1,
             )
         except TeamCommandRefused as exc:
-            self._record_unsigned_refusal(
-                held.correlation_id,
-                target_task_id=target.active_task_id,
-                code=exc.code,
-            )
+            if exc.code in UNCONFIRMED_MISMATCH_REFUSAL_CODES:
+                self._record_unsigned_refusal(
+                    held.correlation_id,
+                    target_task_id=target.active_task_id,
+                    code=exc.code,
+                )
+            else:
+                self._logger.warning(
+                    "Guidance received a transient unsigned refusal header; keeping it held. "
+                    "event=gateway_held_guidance_send_failed correlation_id=%s target_task_id=%s "
+                    "error_type=TeamCommandRefused code=%s",
+                    held.correlation_id,
+                    target.active_task_id,
+                    exc.code,
+                )
             return _Attempt(GuidanceDelivery.UNCONFIRMED, target_task_id=target.active_task_id)
         except (ValidationError, ValueError) as exc:
             self._logger.warning(

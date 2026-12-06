@@ -59,6 +59,7 @@ from assistant_gateway.application.person_lifecycle import (
 )
 from assistant_gateway.application.ports import GatewayClock, GatewayPersonSchedules, GatewaySecureBroker
 from assistant_gateway.application.team_commands import (
+    UNCONFIRMED_MISMATCH_REFUSAL_CODES,
     GatewayPersonReferences,
     GatewayTeamCommandService,
     PersonCopyNotCurrent,
@@ -472,10 +473,24 @@ class GatewayTeamData:
                 PersonTeamDataRetryDisposition.RETRY,
             )
         except TeamCommandRefused as exc:
+            if exc.code in UNCONFIRMED_MISMATCH_REFUSAL_CODES:
+                self._logger.warning(
+                    "Deleting a departed person's team data received an unsigned refusal header; "
+                    "not treating it as a decision and retrying with backoff. "
+                    "event=person_team_data_delete_unconfirmed person_id=%s code=%s error=%s",
+                    person_id,
+                    exc.code,
+                    exc,
+                )
+                return (
+                    None,
+                    f"Their temporary blob storage and set-aside message copies could not be cleared yet ({exc}).",
+                    PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
+                )
             self._logger.warning(
-                "Deleting a departed person's team data received an unsigned refusal header; "
-                "not treating it as a decision and retrying with backoff. "
-                "event=person_team_data_delete_unconfirmed person_id=%s code=%s error=%s",
+                "Deleting a departed person's team data received a transient unsigned refusal header; "
+                "upkeep will retry. "
+                "event=person_team_data_delete_unavailable person_id=%s code=%s error=%s",
                 person_id,
                 exc.code,
                 exc,
@@ -483,7 +498,7 @@ class GatewayTeamData:
             return (
                 None,
                 f"Their temporary blob storage and set-aside message copies could not be cleared yet ({exc}).",
-                PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
+                PersonTeamDataRetryDisposition.RETRY,
             )
         outcome = reply.get("outcome")
         if outcome not in {"ok", "retry_later"}:

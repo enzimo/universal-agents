@@ -79,6 +79,15 @@ _REFUSALS = {
                       "happening, an administrator can find the reason in the team services' log.",
 }
 
+# Unsigned ``UA-Refused`` codes that are unconfirmed, possibly a version,
+# schema, or sender mismatch rather than a transient receiver fault. Callers
+# never treat these codes as final decisions (``UA-Refused`` is unsigned); they
+# use this set only to choose bounded backoff and alerting instead of the fast
+# transient-retry path used for ``handler_failed`` or temporary outages.
+UNCONFIRMED_MISMATCH_REFUSAL_CODES: frozenset[str] = frozenset(
+    {"invalid_body", "not_allowed", "wrong_sender", "unsupported"}
+)
+
 
 class GatewayTeamServices(Protocol):
     async def command(self, kind: str, body: dict[str, Any], *, person_ref: str,
