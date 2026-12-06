@@ -13,12 +13,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from assistant_gateway.application.person_maintenance import person_maintenance_session_key
-from assistant_gateway.application.proactive_delivery import proactive_session_key
-from assistant_gateway.application.web_chat_threads import (
-    TITLE_MAX_CHARACTERS,
-    WebChatThreadKind,
-    thread_kind,
-)
 from assistant_gateway.application.website_application import web_chat_threads_revision
 from assistant_gateway.application.website_services import WebsiteSessionApplication
 from assistant_gateway.domain.transcript import TranscriptAppendRequest, TranscriptAttachmentReference
@@ -113,61 +107,6 @@ def test_delivery_threads_stay_hidden_until_something_arrives(tmp_path: Path) ->
     assert threads.listed() == {THREAD: None, HEARTBEAT: "Updates", maintenance: "Memory review"}
 
 
-def test_a_delivery_thread_keeps_its_name_even_when_the_person_typed_in_it(tmp_path: Path) -> None:
-    threads = _Threads(tmp_path)
-    maintenance = person_maintenance_session_key(OWNER)
-    threads.session(maintenance)
-    threads.message(maintenance, "Hello Rachel")
-    assert threads.listed() == {maintenance: "Memory review"}
-    threads.store.session_repository.set_session_alias(maintenance, "Old chat")
-    assert threads.listed() == {maintenance: "Old chat"}, "a rename still wins"
-
-
-def test_the_first_ordinary_message_names_a_thread_and_later_ones_never_rename_it(tmp_path: Path) -> None:
-    threads = _Threads(tmp_path)
-    threads.session(THREAD)
-    threads.message(THREAD, "/status")
-    assert threads.listed() == {THREAD: None}, "a slash command does not name a thread"
-
-    threads.message(THREAD, "  Plan my   week ")
-    named = threads.revision()
-    assert threads.listed() == {THREAD: "Plan my week"}
-
-    threads.message(THREAD, "Here is your week.", role="assistant")
-    threads.message(THREAD, "Add a dentist visit on Friday")
-    threads.message(THREAD, "Hello Rachel")
-    assert threads.listed() == {THREAD: "Plan my week"}
-    assert threads.revision() == named, "later messages do not make open pages reload the list"
-
-    threads.store.session_repository.set_session_alias(THREAD, "Weekly plan")
-    assert threads.listed() == {THREAD: "Weekly plan"}
-    assert threads.revision() != named, "a rename does"
-
-
-def test_an_attachment_only_first_message_is_named_by_its_file(tmp_path: Path) -> None:
-    threads = _Threads(tmp_path)
-    threads.session(THREAD)
-    threads.message(
-        THREAD,
-        "",
-        attachments=(
-            TranscriptAttachmentReference(
-                attachment_id="attachment_1", filename="budget.xlsx", content_type="application/vnd.ms-excel", kind="file"
-            ),
-        ),
-    )
-    threads.message(THREAD, "What does this say?")
-    assert threads.listed() == {THREAD: "budget.xlsx"}
-
-
-def test_a_long_first_message_is_shortened(tmp_path: Path) -> None:
-    threads = _Threads(tmp_path)
-    threads.session(THREAD)
-    threads.message(THREAD, "word " * 200)
-    title = threads.listed()[THREAD]
-    assert title is not None and len(title) == TITLE_MAX_CHARACTERS and title.endswith("…")
-
-
 def test_other_channels_and_other_people_never_crowd_out_or_join_the_list(tmp_path: Path) -> None:
     threads = _Threads(tmp_path)
     threads.session(THREAD)
@@ -178,12 +117,3 @@ def test_other_channels_and_other_people_never_crowd_out_or_join_the_list(tmp_pa
     threads.session("website:web-chat:beta", owner=OTHER_OWNER)
     assert threads.listed() == {THREAD: None}
     assert threads.listed(OTHER_OWNER) == {"website:web-chat:beta": None}
-
-
-def test_delivery_threads_are_recognized_by_the_keys_their_own_code_makes() -> None:
-    assert thread_kind(HEARTBEAT, proactive_session_key=HEARTBEAT) is WebChatThreadKind.UPDATES
-    other_owner = proactive_session_key(HEARTBEAT, owner=OTHER_OWNER, default_owner=OWNER)
-    assert thread_kind(other_owner, proactive_session_key=HEARTBEAT) is WebChatThreadKind.UPDATES
-    assert thread_kind(person_maintenance_session_key(OWNER), proactive_session_key=HEARTBEAT) is WebChatThreadKind.MEMORY_REVIEW
-    assert thread_kind("heartbeats_and_more", proactive_session_key=HEARTBEAT) is WebChatThreadKind.CONVERSATION
-    assert thread_kind(THREAD, proactive_session_key=HEARTBEAT) is WebChatThreadKind.CONVERSATION

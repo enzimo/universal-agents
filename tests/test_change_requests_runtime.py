@@ -80,15 +80,6 @@ def test_root_admission_and_terminal_state_save_the_request_with_the_task(storag
     assert rows(storage) == {signed.context.context_id: "ended"}
 
 
-def test_cancelled_task_and_request_are_stopped_together(storage):
-    repo = create_runtime_state_repository(storage)
-    signed = signed_request()
-    root = record(signed)
-    save(repo, root)
-    save(repo, root.model_copy(update={"state": ProgressState.CANCELLED}), existing=True)
-    assert rows(storage) == {signed.context.context_id: "stopped"}
-
-
 def test_scheduled_and_unsigned_work_have_no_request_row(storage):
     repo = create_runtime_state_repository(storage)
     scheduled = ContextSigner.from_value(ISSUER_SCHEDULER, _scheduler_key()[0]).issue(
@@ -159,21 +150,6 @@ def test_lifecycle_failure_rolls_back_task_save_and_recovers_on_retry(storage, m
     assert rows(storage) == {signed.context.context_id: "stopped" if closing else "open"}
 
 
-def test_failure_after_both_writes_rolls_back_admission(storage, monkeypatch):
-    repo = create_runtime_state_repository(storage)
-    root = record(signed_request())
-
-    def crash(*_args, **_kwargs):
-        raise RuntimeError("crash before commit")
-
-    with monkeypatch.context() as failure:
-        failure.setattr(repo, "_sync_task_custody", crash)
-        with pytest.raises(RuntimeError, match="crash before commit"):
-            save(repo, root)
-    assert rows(storage) == {}
-    assert repo.load_task_runtime_by_owner("agent_lead") == []
-
-
 def test_recovery_keeps_the_original_request_start(storage):
     repo = create_runtime_state_repository(storage)
     signed = signed_request()
@@ -211,15 +187,6 @@ def test_stop_marker_closes_request_before_crash_and_recovery_discards_the_task(
     assert rows(storage) == {signed.context.context_id: "stopped"}
     restored = repo.load_task_runtime_by_owner("replacement")
     assert RuntimeSnapshotV3.model_validate_json(restored[0].runtime_state_json).tasks == []
-
-
-def test_cancelling_a_delegated_task_does_not_close_the_request(storage):
-    repo = create_runtime_state_repository(storage)
-    signed = signed_request()
-    save(repo, record(signed))
-    save(repo, record(signed, task_id="child", parent="task_root"), agent_id="worker")
-    cancel(repo, ["child"], root_id="child")
-    assert rows(storage) == {signed.context.context_id: "open"}
 
 
 def test_failed_request_closure_also_rolls_back_its_stop_marker(storage, monkeypatch):

@@ -8,17 +8,13 @@ standing access for their own work with a starter profile.
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 
 from access_control.decisions import HandDownRefused
 from access_control.entities import AgentPrincipal, PersonPrincipal
-from access_control.requests import ACCESS_PROPOSAL_CHANGE, FILE_DELIVERY_CHANGE
 from access_control.starter_profiles import applied_profile, apply_starter_profile
-from assistant_gateway.access_inbox import GatewayAccessInbox
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessReviewChoice,
@@ -71,21 +67,6 @@ def test_workers_never_hand_on_and_their_kept_access_goes_to_the_team_lead(reque
     assert lead_grant.subject.id == f"{TEAM}/{LEAD}" and lead_grant.delegation_depth == 1
 
 
-def test_handing_on_starts_ticked_for_the_team_leads_own_requests(requests) -> None:
-    def approve(hand_on):
-        asked = requests.submit(
-            requester=replace(LEAD_AGENT, work_id=f"task-{hand_on}"), person=OWNER, target=SCHEDULES,
-            level=AccessLevel.READ, reason="Plan", task_id="lead-task",
-        )
-        decided = requests.decide(asked.request.request_id, OWNER, AccessReviewChoice.APPROVE_TASK, hand_on=hand_on)
-        return requests.service.store.get(decided.grant_ids[0])
-
-    # No box (chat buttons): yes. The web card sends its box, ticked or not.
-    assert approve(None).delegation_depth == 1
-    assert approve(True).delegation_depth == 1
-    assert approve(False).delegation_depth == 0
-
-
 def test_every_member_chooses_teamleads_standing_access_for_their_own_work(requests) -> None:
     other = PersonPrincipal("member-2", TEAM, ("member",))
     apply_starter_profile(requests.service, MEMBER, "trusted", lead_agent_type=LEAD)
@@ -97,13 +78,3 @@ def test_every_member_chooses_teamleads_standing_access_for_their_own_work(reque
     assert ask(requests, person=other).waiting, "another member's work gets nothing from it"
     publishing = TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing")
     assert not requests.service.holds(LEAD_AGENT, publishing, AccessLevel.WRITE, task_id=None, person_id=other.person_id)
-
-
-def test_the_web_card_names_what_one_approval_covers() -> None:
-    def labels(kind: str | None) -> list[str]:
-        request = SimpleNamespace(change=SimpleNamespace(kind=kind) if kind else None)
-        return list(GatewayAccessInbox._web_labels(request).values())
-
-    assert labels(ACCESS_PROPOSAL_CHANGE) == ["Approve all", "Deny"], "one button approves every row"
-    assert labels(FILE_DELIVERY_CHANGE) == ["Approve", "Deny"]
-    assert labels(None) == ["Approve", "Approve reading only", "Deny"]

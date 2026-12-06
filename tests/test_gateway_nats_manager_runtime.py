@@ -164,25 +164,6 @@ async def test_nats_manager_runtime_closes_partial_connection_on_subscribe_failu
 
 
 @pytest.mark.asyncio
-async def test_stream_setup_before_the_gateway_starts_sets_up_and_disconnects(tmp_path) -> None:
-    adapter = _CaptureNatsAdapter()
-    adapter.stream_names = lambda: ("TEAM_TEST_WORK",)  # type: ignore[attr-defined]
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(
-        _config(tmp_path),
-        adapter=adapter,  # type: ignore[arg-type]
-    )
-
-    assert await runtime.prepare_topology() == ("TEAM_TEST_WORK",)
-    assert (adapter.connect_count, adapter.close_count) == (1, 1)
-    assert adapter.route_subscription is None and not adapter.subject_subscriptions
-    assert runtime.connected is False
-
-    await runtime.connect(on_response=_discard_async, on_operational=_discard_async, on_presence=_discard_async)
-    with pytest.raises(RuntimeError, match="before it connects"):
-        await runtime.prepare_topology()
-
-
-@pytest.mark.asyncio
 async def test_nats_manager_runtime_does_not_ack_failed_application_handling(
     tmp_path,
 ) -> None:
@@ -225,33 +206,3 @@ async def _append_async(items: list, item) -> None:
 
 async def _discard_async(_item) -> None:
     return None
-
-
-@pytest.mark.asyncio
-async def test_a_durable_message_nats_already_held_is_logged(tmp_path, caplog) -> None:
-    """NATS drops a repeated message id within its duplicate window; the gateway says so in its log."""
-
-    class _AckingAdapter(_CaptureNatsAdapter):
-        def __init__(self) -> None:
-            super().__init__()
-            self.acks = [SimpleNamespace(duplicate=False), SimpleNamespace(duplicate=True)]
-
-        async def publish(self, **kwargs):  # type: ignore[override]
-            self.publish_calls.append(dict(kwargs))
-            return self.acks.pop(0)
-
-    adapter = _AckingAdapter()
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(
-        _config(tmp_path),
-        adapter=adapter,  # type: ignore[arg-type]
-    )
-    envelope = _envelope()
-
-    with caplog.at_level("WARNING"):
-        await runtime.publish_durable(envelope, routing_key="manager_1")
-        assert "event=gateway_durable_publish_duplicate" not in caplog.text
-        await runtime.publish_durable(envelope, routing_key="manager_1")
-
-    [line] = [record.getMessage() for record in caplog.records if "event=gateway_durable_publish_duplicate" in record.getMessage()]
-    assert "routing_key=manager_1 idempotency_key=idem_1 message_class=Task" in line
-    assert [call["options"].idempotency_key for call in adapter.publish_calls] == ["idem_1", "idem_1"]

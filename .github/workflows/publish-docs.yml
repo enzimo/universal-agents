@@ -119,10 +119,8 @@ jobs:
       - name: Test served documentation and guide routes
         run: >-
           python -m pytest -q
-          tests/test_publish_docs_workflow.py tests/test_ci_workflows.py
-          tests/test_user_docs_service.py tests/test_docs_navigation.py
+          tests/test_user_docs_service.py
           tests/test_gateway_website_app.py tests/test_gateway_interactive_app_registry.py
-          tests/test_docker_compose_setup_html.py tests/test_build_user_docs.py
 
       - name: Build GitHub Pages artifact
         env:

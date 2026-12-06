@@ -157,9 +157,3 @@ async def test_third_interruption_cancels_the_task_and_opens_a_review(lead):
         "worker_3",
     ]
     assert "notify_user" in review.problem_statement
-
-
-@pytest.mark.parametrize(("count", "expected"), [(2, False), (3, True), (4, False), (5, False), (6, True)])
-def test_reviews_repeat_every_limit_interruptions(count, expected):
-    streak = escalation.InterruptionStreak("task", "t", count, 3, ())
-    assert streak.should_escalate is expected

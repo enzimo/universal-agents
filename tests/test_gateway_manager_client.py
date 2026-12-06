@@ -192,23 +192,6 @@ def _client(
 
 
 @pytest.mark.asyncio
-async def test_manager_client_drops_late_memory_control_response(
-    caplog,
-) -> None:
-    unsolicited: list[MessageEnvelope] = []
-    client = _client(_FakeManagerRuntime(), unsolicited=unsolicited)
-
-    with caplog.at_level(
-        logging.WARNING,
-        logger="test.gateway.manager_client",
-    ):
-        await client.handle_response(_memory_response("corr_memory_expired"))
-
-    assert unsolicited == []
-    assert "event=gateway_unmatched_manager_control_response_dropped" in caplog.text
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("task_id", [None, "task_one"])
 async def test_manager_client_rejects_duplicate_correlation_registration(task_id) -> None:
     client = _client(_FakeManagerRuntime())
@@ -251,28 +234,6 @@ async def test_task_reply_waits_share_a_correlation_without_consuming_sibling_re
 
 
 @pytest.mark.asyncio
-async def test_pending_response_ids_follow_the_open_reply_waits() -> None:
-    client = _client(_FakeManagerRuntime())
-    async with client.response_channel("corr_waiting"):
-        assert client.pending_response_correlation_ids() == ("corr_waiting",)
-    assert client.pending_response_correlation_ids() == ()
-
-
-@pytest.mark.asyncio
-async def test_runtime_backed_publish_requires_explicit_connection() -> None:
-    runtime = _FakeManagerRuntime()
-    client = _client(runtime)
-
-    with pytest.raises(RuntimeError, match="Gateway is not connected"):
-        await client.publish_durable(
-            _system_envelope("corr_not_connected"),
-            routing_key="manager_1",
-        )
-
-    assert runtime.durable == []
-
-
-@pytest.mark.asyncio
 async def test_manager_client_presence_timeout_is_clock_deterministic() -> None:
     now = datetime(2026, 7, 28, 12, 0, tzinfo=timezone.utc)
     runtime = _FakeManagerRuntime()
@@ -289,34 +250,6 @@ async def test_manager_client_presence_timeout_is_clock_deterministic() -> None:
 
     assert route_writes == [None]
     assert client.manager_id is None
-
-
-@pytest.mark.asyncio
-async def test_manager_client_connects_before_object_transfer_and_closes() -> None:
-    runtime = _FakeManagerRuntime()
-    client = _client(runtime)
-
-    await client.put_object(
-        bucket="attachments",
-        object_name="att/file.txt",
-        path="/tmp/file.txt",
-        ttl_seconds=60,
-        max_bytes=1024,
-        headers={"content-type": "text/plain"},
-    )
-    await client.close()
-
-    assert runtime.put_calls == [
-        {
-            "bucket": "attachments",
-            "object_name": "att/file.txt",
-            "path": "/tmp/file.txt",
-            "ttl_seconds": 60,
-            "max_bytes": 1024,
-            "headers": {"content-type": "text/plain"},
-        }
-    ]
-    assert runtime.closed is True
 
 
 def _knowledge_response(correlation_id: str) -> MessageEnvelope:

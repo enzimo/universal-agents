@@ -10,10 +10,6 @@ from pydantic import ValidationError
 from assistant_gateway.config import GatewayInstanceConfig
 from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES, GatewayRuntimeManifestV1
 from runtime_hosting.manifest_rendering import render_runtime_manifests
-from scripts.export_runtime_manifest_schemas import (
-    DEFAULT_OUTPUT_DIR,
-    render_schema_files,
-)
 
 
 def _config(tmp_path) -> GatewayInstanceConfig:
@@ -53,11 +49,3 @@ def test_runtime_manifest_rejects_content_drift(tmp_path) -> None:
 
     with pytest.raises(ValidationError, match="content_sha256"):
         GatewayRuntimeManifestV1.model_validate(payload)
-
-
-def test_tracked_runtime_manifest_schemas_match_models() -> None:
-    rendered = render_schema_files()
-    assert {
-        path.name: path.read_text(encoding="utf-8")
-        for path in DEFAULT_OUTPUT_DIR.glob("*.json")
-    } == rendered

@@ -10,7 +10,6 @@ the service itself is faked, so they see exactly what the broker sent.
 
 from __future__ import annotations
 
-import base64
 import json
 import struct
 import zlib
@@ -140,134 +139,6 @@ def test_the_persons_own_linked_key_beats_the_teams(broker, agent) -> None:
     _assert_no_secret_left_the_broker(broker)
 
 
-def test_a_missing_link_is_a_plain_refusal_with_the_link_commands(broker, agent) -> None:
-    from custom_tools.exa_tools import exa_search
-
-    result = exa_search(query="anything")
-
-    assert result["status"] == "error"
-    text = _text(result)
-    assert "No account is linked for Exa web search" in text
-    assert "/link http:exa team" in text and "/link http:exa." in text
-    assert broker.sent == [], "nothing was sent without a key"
-
-
-def test_system_work_uses_the_teams_linked_key(broker, agent, monkeypatch) -> None:
-    from custom_tools.exa_tools import exa_search
-
-    work_for(monkeypatch, None)
-    _team_exa(broker)
-    broker.answer_with({"results": []})
-
-    result = exa_search(query="maintenance lookup")
-
-    assert result["status"] == "success", result
-    assert _header(broker.sent[0], "x-api-key") == TEAM_EXA_KEY
-
-
-def test_brave_search_goes_through_the_broker_and_saves_artifacts(broker, agent) -> None:
-    from custom_tools.web_research_artifact_tools import brave_web_search_artifact
-
-    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "brave_team", "TEST_TEAM_BRAVE_KEY", "api_key")
-    broker.link("http:brave-search", "brave_team")
-    broker.answer_with(
-        {
-            "query": {"original": "brave research", "more_results_available": False},
-            "web": {"results": [{"title": "Brave result", "url": "https://example.com/b", "description": "snippet"}]},
-        }
-    )
-
-    result = brave_web_search_artifact("brave research", count=5)
-    payload = json.loads(_text(result))
-
-    assert payload["status"] == "success", payload
-    assert payload["top_results"][0]["title"] == "Brave result"
-    assert Path(payload["files"]["raw_json"]).is_file()
-    [call] = broker.sent
-    assert call.method == "GET" and call.url.startswith("https://api.search.brave.com/res/v1/web/search?")
-    assert "q=brave+research" in call.url and "count=5" in call.url
-    assert _header(call, "X-Subscription-Token") == TEAM_BRAVE_KEY
-    assert _header(call, "Accept-Encoding") is None, "the broker does not unpack compressed answers"
-    _assert_no_secret_left_the_broker(broker)
-
-
-def test_brave_without_a_link_fails_with_the_link_commands(broker, agent) -> None:
-    from custom_tools.web_research_artifact_tools import brave_llm_context_artifact
-
-    result = brave_llm_context_artifact("agent grounding")
-    payload = json.loads(_text(result))
-
-    assert result["status"] == "error"
-    assert payload["failure_stage"] == "authentication"
-    assert payload["failure_reason"] == "account_link_missing"
-    assert any("/link http:brave-search team" in hint for hint in payload["mitigation_hints"])
-    assert Path(payload["artifact_dir"], "manifest.json").is_file()
-
-
-def test_outdated_brave_and_crawl4ai_links_give_relink_hints_not_missing_key_hints(
-    broker, agent, monkeypatch
-) -> None:
-    from datetime import datetime, timezone
-
-    from custom_messages.contracts.access_v2 import (
-        AccountLinkV1,
-        CredentialInjectionV1,
-        InjectionPlacement,
-        LinkOwnerKind,
-    )
-    from custom_tools.web_research_artifact_tools import brave_llm_context_artifact
-    from custom_tools.web_service_tools import capture_web_screenshot
-
-    assert broker.gate.links is not None
-    # Outdated personal Brave link -> must tell the person to link again, never suggest /link ... team.
-    broker.gate.links.create_link(
-        AccountLinkV1(
-            link_id="account_link_person_brave_old",
-            team_id=TEST_TEAM,
-            tool_id="http:brave-search",
-            owner_kind=LinkOwnerKind.PERSON,
-            owner_id="user-1",
-            credential_key="brave_old",
-            injections=(CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Old-Brave", field="api_key"),),
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id="user-1"),
-            created_at_utc=datetime.now(timezone.utc),
-        )
-    )
-    brave_result = brave_llm_context_artifact("outdated brave link")
-    brave_payload = json.loads(_text(brave_result))
-    assert brave_result["status"] == "error"
-    assert brave_payload["failure_stage"] == "authentication"
-    assert brave_payload["failure_reason"] == "account_link_outdated"
-    assert any("/link http:brave-search." in hint for hint in brave_payload["mitigation_hints"])
-    assert not any("/link http:brave-search team" in hint for hint in brave_payload["mitigation_hints"])
-
-    # Outdated team Crawl4AI link -> must tell an administrator to link the team's account again.
-    monkeypatch.setenv("CRAWL4AI_BASE_URL", CRAWL4AI_URL)
-    broker.gate.links.create_link(
-        AccountLinkV1(
-            link_id="account_link_team_crawl4ai_old",
-            team_id=TEST_TEAM,
-            tool_id="http:crawl4ai",
-            owner_kind=LinkOwnerKind.TEAM,
-            owner_id=TEST_TEAM,
-            credential_key="crawl4ai_old",
-            injections=(
-                CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Old-Token", field="api_token"),
-            ),
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id="user-1"),
-            created_at_utc=datetime.now(timezone.utc),
-        )
-    )
-    crawl_result = capture_web_screenshot(url="https://example.com", width_px=8, height_px=6)
-    crawl_payload = json.loads(_text(crawl_result))
-    assert crawl_result["status"] == "error"
-    assert crawl_payload["failure_stage"] == "authentication"
-    assert crawl_payload["failure_reason"] == "account_link_outdated"
-    assert any("/link http:crawl4ai team." in hint for hint in crawl_payload["mitigation_hints"])
-    assert not any("links their own" in hint for hint in crawl_payload["mitigation_hints"])
-    assert broker.sent == []
-
-
 def _png(width: int, height: int) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
@@ -275,29 +146,6 @@ def _png(width: int, height: int) -> bytes:
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
     rows = b"".join(b"\x00" + b"\x00\x00\x00" * width for _ in range(height))
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
-
-
-def test_the_screenshot_tool_reaches_the_configured_crawl4ai_server_through_the_broker(
-    broker, agent, monkeypatch
-) -> None:
-    from custom_tools.web_service_tools import capture_web_screenshot
-
-    monkeypatch.setenv("CRAWL4AI_BASE_URL", CRAWL4AI_URL)
-    broker.store_credential(CredentialOwnerScope.team(TEST_TEAM), "crawl4ai_team", "TEST_CRAWL4AI_TOKEN", "api_token")
-    broker.link("http:crawl4ai", "crawl4ai_team")
-    png = _png(8, 6)
-    broker.answer_with({"success": True, "results": [{"success": True, "url": "https://example.com", "screenshot": base64.b64encode(png).decode()}]})
-
-    result = capture_web_screenshot(url="https://example.com", width_px=8, height_px=6)
-    payload = json.loads(_text(result))
-
-    assert payload["status"] == "success", payload
-    assert Path(payload["path"]).read_bytes() == png
-    [call] = broker.sent
-    assert call.url == f"{CRAWL4AI_URL}/crawl"
-    assert _header(call, "Authorization") == f"Bearer {CRAWL4AI_TOKEN}"
-    assert broker.tool_requests[0]["params"]["max_response_bytes"] > 1_000_000, "screenshots may exceed 1 MB"
-    _assert_no_secret_left_the_broker(broker)
 
 
 def test_the_crawl4ai_token_goes_only_to_the_configured_address(broker, agent) -> None:

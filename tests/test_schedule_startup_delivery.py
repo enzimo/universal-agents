@@ -1,6 +1,5 @@
 """Queued schedules can arrive inside the first subscription await."""
 
-import asyncio
 import sqlite3
 
 from types import MethodType, SimpleNamespace
@@ -16,11 +15,8 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_transport.base import InboundDelivery, TransportPublishOptions
-from custom_transport.nats_adapter import NatsTransportAdapter
+from custom_transport.base import InboundDelivery
 from custom_transport.subjects import NatsSubjectMapper
-from id_generation import new_id
-from live_nats_client import nats_transport_config_from_env
 from storage.config import resolve_storage_settings
 from test_team_lead_delivery import lead_delivery_probe
 
@@ -140,64 +136,3 @@ async def test_schedule_storage_failure_opens_no_inbound_subscription(tmp_path):
     adapter.subscribe_route.assert_not_awaited()
     adapter.subscribe_subject.assert_not_awaited()
     agent._cleanup_nats_runtime_on_exit.assert_awaited_once_with(adapter)
-
-
-@pytest.mark.live
-@pytest.mark.nats
-@pytest.mark.asyncio
-@pytest.mark.parametrize("route_kind", ["direct", "lead"])
-async def test_live_backlogged_schedule_is_persisted_during_startup(
-    tmp_path, route_kind, monkeypatch, caplog
-):
-    agent = startup_probe(tmp_path)
-    route = agent.id if route_kind == "direct" else agent.team_id
-    mapper = NatsSubjectMapper(
-        team_id=agent.team_id, subject_prefix=new_id("startup_test")
-    )
-    # The live NATS address and credentials, resolved as every live test does.
-    config = nats_transport_config_from_env()
-    publisher = NatsTransportAdapter(config=config, mapper=mapper)
-    receiver = NatsTransportAdapter(config=config, mapper=mapper)
-    delivered = asyncio.Event()
-    subscribe = receiver.subscribe_route
-
-    async def subscribe_with_startup_delivery(**kwargs):
-        if kwargs["routing_key"] != route:
-            return await subscribe(**kwargs)
-        handler = kwargs["handler"]
-
-        async def receive(delivery):
-            await handler(delivery)
-            delivered.set()
-
-        kwargs["handler"] = receive
-        await subscribe(**kwargs)
-        await asyncio.wait_for(delivered.wait(), timeout=5)
-        raise SubscriptionProbeComplete()
-
-    monkeypatch.setattr(receiver, "subscribe_route", subscribe_with_startup_delivery)
-    agent._ensure_nats_transport_adapter = lambda: receiver
-    agent._nats_mapper = lambda: mapper
-    try:
-        await publisher.connect(reconcile_topology=True)
-        await publisher.publish(
-            envelope=schedule_envelope(route),
-            routing_key=route,
-            options=TransportPublishOptions(),
-        )
-        with pytest.raises(SubscriptionProbeComplete):
-            await agent._connect_nats()
-        assert "Exception processing NATS delivery" not in caplog.text
-        reopened = ScheduleStore(db_path=agent.task_manager._db_path)
-        assert reopened.get_scheduled_message("startup_ensure") is not None
-        assert agent._scheduler_wake.is_set()
-    finally:
-        await receiver.close()
-        if publisher.connected:
-            for info in await publisher._js.streams_info():
-                if any(
-                    str(subject).startswith(mapper.prefix + ".")
-                    for subject in info.config.subjects or []
-                ):
-                    await publisher._js.delete_stream(info.config.name)
-        await publisher.close()

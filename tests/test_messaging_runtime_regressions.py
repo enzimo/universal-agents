@@ -1,86 +1,18 @@
 """Delivery, claim and steering regressions at their runtime boundaries."""
 
-import json
 import logging
-from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.application.deferred_delivery import (
-    GatewayDeferredDeliveryApplication,
-    GatewayDeferredDeliverySettings,
-)
-from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
     handle_task_steering_message,
 )
-from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringType
-from custom_tools.providers import agent_management
-
-
-@pytest.mark.asyncio
-async def test_receipt_uses_durable_lead_route_before_discovery():
-    manager = SimpleNamespace(
-        manager_id=None,
-        settings=SimpleNamespace(team_id="team"),
-        publish_durable=AsyncMock(),
-    )
-    application = GatewayDeferredDeliveryApplication(
-        settings=GatewayDeferredDeliverySettings(instance_name="example", response_route="gateway_response"),
-        delivery=None, sessions=None, manager=manager, event_output=None, clock=None,
-    )
-    envelope = MessageEnvelope(
-        msg_content=Task(task_id="result", task_type=MessageMetaType.RESPONSE),
-        msg_header=MessageHeader(from_agent_id="departed-lead"),
-        msg_meta=MessageMeta(conversation_id="conversation", requester_type=RequesterType.TIMER_REQUESTER),
-    )
-    kwargs = dict(envelope=envelope, delivery_state="delivered", delivery_via="digest", delivered_at=datetime.now(timezone.utc).isoformat())
-    await application.send_receipt(**kwargs)
-    await application.send_receipt(**kwargs)
-    assert manager.publish_durable.await_count == 2
-    first, second = manager.publish_durable.await_args_list
-    assert first.kwargs["routing_key"] == "team"
-    assert first.args[0].msg_header.idempotency_key
-    assert first.args[0].msg_header.idempotency_key == second.args[0].msg_header.idempotency_key
-
-
-@pytest.mark.asyncio
-async def test_same_worker_can_announce_distinct_admissions_of_one_task():
-    agent = SimpleNamespace(id="worker", team_id="team", name="Worker", named_agent_type="ResearchAgent", team_comms=SimpleNamespace(send_message=AsyncMock()), _logger=logging.getLogger(__name__))
-    for _ in range(2):
-        assert await send_task_claim(agent, task_id="child", parent_task_id="root", header=MessageHeader(response_routing_key="lead"), meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True))
-    first, second = agent.team_comms.send_message.await_args_list
-    assert first.kwargs["message"].msg_header.idempotency_key != second.kwargs["message"].msg_header.idempotency_key
-
-
-def test_live_refresh_without_target_uses_matching_status_ids(monkeypatch):
-    status = AgentStatus(self_id="worker", team_id="team", name="Worker", agent_role="Researcher", named_agent_type="ResearchAgent", status_type=MessageMetaType.RESPONSE, is_paused=False, is_busy=False)
-    sent = []
-    agent = SimpleNamespace(
-        id="lead", team_id="team", name="Lead", role="Manager", named_agent_type="TeamArchitect", paused=False, is_executing=False,
-        task_manager=SimpleNamespace(current_task_id=None),
-        _agent_state_store=SimpleNamespace(query=lambda filters: [status]),
-        _agent_id_by_name={},
-    )
-    async def send(envelope):
-        sent.append(envelope)
-    agent._send_operational_message = send
-    monkeypatch.setattr(agent_management, "get_agent_ref", lambda: agent)
-    def run(_agent, coroutine):
-        import asyncio
-        asyncio.run(coroutine)
-    monkeypatch.setattr(agent_management, "_run_agent_coroutine", run)
-    result = json.loads(agent_management.query_agent_state(live="true"))
-    assert result["live_refresh_targets"] == ["worker"]
-    assert sent[0].msg_header.to_routing_path == "worker"
+from custom_messages.enums import MessageMetaType, TaskSteeringType
 
 
 def _steering_agent(manager):

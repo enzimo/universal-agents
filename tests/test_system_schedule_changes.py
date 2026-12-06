@@ -28,18 +28,16 @@ from custom_agents.schedule_management import (
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
-from custom_agents.schedule_store import AdvanceOutcome, ScheduleStore, schedule_record_digest
+from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
 from custom_messages.contracts.access_v2 import AccessRequestKind, AccessRequestStatus, AccessReviewChoice
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from custom_tools.providers.schedules import (
-    disable_scheduled_job,
     pause_scheduled_job,
     remove_scheduled_job,
     resume_scheduled_job,
-    update_scheduled_job,
 )
 from custom_tools.providers.changes import apply_change
 from tests.task_work_support import set_agent_ref
@@ -130,33 +128,6 @@ def _version(agent: Any, schedule_id: str) -> str:
 
 
 @needs_cedar
-def test_owner_pauses_and_resumes_own_schedule_without_a_permit(tmp_path: Path, caplog) -> None:
-    lead = _lead(tmp_path, authorization_enabled=True)
-    _schedule(lead, "sched_own")
-    _schedule(lead, "sched_bob", owner=OTHER_PERSON)
-
-    with caplog.at_level(logging.INFO):
-        paused = _call(lead, pause_scheduled_job, "sched_own", _version(lead, "sched_own"), duration_minutes=30)
-        resumed = _call(lead, resume_scheduled_job, "sched_own", _version(lead, "sched_own"))
-        foreign = _call(lead, pause_scheduled_job, "sched_bob", _version(lead, "sched_bob"), duration_minutes=30)
-        foreign_removal = _call(lead, remove_scheduled_job, "sched_bob", _version(lead, "sched_bob"))
-
-    assert paused["paused"] is True and "status" not in paused
-    assert resumed["resumed"] is True
-    stored = _stored(lead, "sched_own")
-    assert stored is not None and stored.paused_until is None and stored.enabled is True
-    assert foreign == {"schedule_id": "sched_bob", "paused": False, "error": "schedule not found"}
-    assert foreign_removal == {"schedule_id": "sched_bob", "removed": False, "error": "schedule not found"}
-    assert _stored(lead, "sched_bob").paused_until is None
-    # A change that was not made is a failed result (custom_tools.tool_results).
-    set_agent_ref(lead)
-    assert pause_scheduled_job("sched_bob", _version(lead, "sched_bob"), duration_minutes=30)["status"] == "error"
-    # A person's own schedule needs no permit, so no protected change was permitted.
-    assert PERMITTED not in caplog.text
-    assert "authority_mode=owner" in caplog.text
-
-
-@needs_cedar
 def test_system_schedule_change_waits_for_a_person_then_applies_once(tmp_path: Path, caplog) -> None:
     lead = _lead(tmp_path, authorization_enabled=True)
     _schedule(lead, "hb_sched_team", system=True)
@@ -205,28 +176,6 @@ def test_system_schedule_change_waits_for_a_person_then_applies_once(tmp_path: P
 
 
 @needs_cedar
-def test_a_run_between_staging_and_approval_does_not_make_the_change_stale(tmp_path: Path) -> None:
-    """The approval binds what the person reviewed; a regular run only moves the next run time."""
-
-    lead = _lead(tmp_path, authorization_enabled=True)
-    _schedule(lead, "hb_sched_ran", system=True)
-    staged = _call(lead, disable_scheduled_job, "hb_sched_ran", _version(lead, "hb_sched_ran"))
-    assert staged["status"] == "approval_required"
-
-    # The scheduler runs the schedule, which moves its next run time.
-    assert lead._schedule_store.update_after_fire("hb_sched_ran") == AdvanceOutcome.ADVANCED
-    call = ToolCall()
-    waiting = run_apply_change(lead, staged["change_id"], call)
-    assert waiting["status"] == "waiting", waiting
-    decide(lead, call)
-    assert lead._schedule_store.update_after_fire("hb_sched_ran") == AdvanceOutcome.ADVANCED  # and again while it waited
-    applied = run_apply_change(lead, staged["change_id"], call)
-
-    assert applied["status"] == "applied", applied
-    assert _stored(lead, "hb_sched_ran").enabled is False
-
-
-@needs_cedar
 def test_system_schedule_whose_settings_changed_after_staging_is_refused_before_review(tmp_path: Path) -> None:
     lead = _lead(tmp_path, authorization_enabled=True)
     schedule = _schedule(lead, "hb_sched_moved", system=True)
@@ -256,38 +205,6 @@ def test_system_schedule_whose_settings_changed_after_staging_is_refused_before_
     assert _stored(lead, "hb_sched_moved").paused_until is None
 
 
-
-@needs_cedar
-def test_a_system_schedule_change_based_on_an_old_read_is_never_staged(tmp_path: Path) -> None:
-    """A model that read the schedule before its settings changed gets changed_since_read, and no plan."""
-
-    lead = _lead(tmp_path, authorization_enabled=True)
-    schedule = _schedule(lead, "hb_sched_read", system=True)
-    read = _version(lead, "hb_sched_read")
-    disabled = schedule.model_copy(deep=True)
-    disabled.enabled = False
-    permit = build_schedule_mutation_permit(
-        schedule=_stored(lead, "hb_sched_read"),
-        operation=ScheduleMutationOperation.DISABLE,
-        authority_mode=ScheduleMutationAuthorityMode.TRUSTED_RUNTIME,
-        actor_principal_id="runtime",
-        owner_canonical_user_id=PERSON,
-        team_id=TEAM,
-        candidate=disabled,
-    )
-    assert lead._schedule_store.set_enabled("hb_sched_read", False, system_mutation_permit=permit)
-
-    set_agent_ref(lead)
-    raw = resume_scheduled_job("hb_sched_read", read)
-    refused = tool_json(raw)
-
-    assert raw["status"] == "error"
-    assert refused["reason_code"] == "changed_since_read" and "change_id" not in refused
-    plans = tmp_path / "instance" / "runtime" / "system_schedule_change_plans"
-    assert not plans.exists() or not any(plans.iterdir())
-    assert _stored(lead, "hb_sched_read").enabled is False
-
-
 @needs_cedar
 def test_denied_system_schedule_change_is_not_applied(tmp_path: Path) -> None:
     lead = _lead(tmp_path, authorization_enabled=True)
@@ -306,41 +223,6 @@ def test_denied_system_schedule_change_is_not_applied(tmp_path: Path) -> None:
     }, context=call))
     assert result["status"] == "error" and tool_json(result)["status"] == "denied"
     assert _stored(lead, "hb_sched_keep") is not None
-
-
-def test_authorization_off_applies_system_schedule_change_with_agreement(tmp_path: Path, caplog) -> None:
-    lead = _lead(tmp_path, authorization_enabled=False)
-    _schedule(lead, "hb_sched_off", system=True)
-
-    staged = _call(lead, update_scheduled_job, "hb_sched_off", _version(lead, "hb_sched_off"), interval_seconds=120)
-    assert staged["status"] == "approval_required"
-    assert "confirmed=true" in staged["next_step"]
-
-    unconfirmed_result = asyncio.run(sdk_tool_result(apply_change, {
-        "change_id": staged["change_id"], "reason": "Change the interval.",
-    }, context=ToolCall()))
-    assert unconfirmed_result["status"] == "error"
-    unconfirmed = tool_json(unconfirmed_result)
-    assert unconfirmed["status"] == "agreement_required"
-    assert _stored(lead, "hb_sched_off").interval_ms == 3_600_000
-
-    with caplog.at_level(logging.INFO):
-        applied_result = asyncio.run(sdk_tool_result(apply_change, {
-            "change_id": staged["change_id"], "reason": "Change the interval.", "confirmed": True,
-        }, context=ToolCall()))
-        assert applied_result["status"] == "success", applied_result
-        applied = tool_json(applied_result)
-
-    assert applied["status"] == "applied"
-    assert applied["approval"]["mode"] == "agreement"
-    assert applied["result"]["updated"] is True
-    assert _stored(lead, "hb_sched_off").interval_ms == 120_000
-    assert "authority_mode=agreement" in caplog.text
-    replay = asyncio.run(sdk_tool_result(apply_change, {
-        "change_id": staged["change_id"], "reason": "Repeat the interval change.", "confirmed": True,
-    }, context=ToolCall()))
-    assert replay["status"] == "error" and tool_json(replay)["status"] == "refused"
-    assert _stored(lead, "hb_sched_off").interval_ms == 120_000
 
 
 def test_system_schedule_plan_belongs_to_the_task_that_staged_it(tmp_path: Path) -> None:

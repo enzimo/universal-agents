@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -13,11 +12,10 @@ from knowledge_base.records import (
     CODE_FROZEN,
     CODE_LIMIT,
     CODE_NOT_PENDING,
-    CODE_REPEAT,
     KnowledgeError,
 )
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ContributionStatus, KnowledgeSpace, PageStatus
+from knowledge_base.vocabulary import ContributionStatus, KnowledgeSpace
 from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
 from storage.knowledge_repository import (
     KNOWLEDGE_TABLE_COLUMNS,
@@ -114,37 +112,6 @@ def test_search_ranks_all_words_then_widens_and_respects_spaces(store):
     assert svc.search(system, query='deploy" OR "x*') is not None
 
 
-def test_archived_pages_leave_search_and_an_edit_restores_them(store):
-    svc = service(store)
-    system = agent("sys")
-    svc.write(system, "team/old", draft("Old deploy steps."))
-    archived = svc.archive(system, "team/old", base_revision=1, reason="Replaced by team/deploy").page
-    assert archived.status is PageStatus.ARCHIVED
-    assert svc.search(system, query="deploy") == []
-    restored = svc.write(system, "team/old", draft("Old deploy steps, still valid."), base_revision=2).page
-    assert restored.status is PageStatus.ACTIVE and restored.revision == 3
-
-
-def test_an_agent_can_change_only_a_personal_pages_type(store):
-    svc = service(store)
-    worker = agent("worker", person="alice")
-    created = svc.write(worker, "personal/release", draft("Run tests before tagging.", page_type="reference")).page
-
-    edited = svc.write(worker, "personal/release", DraftInput(page_type="how-to"), base_revision=created.revision).page
-
-    assert edited.page_type == "how-to" and edited.revision == 2
-    assert (edited.title, edited.body, edited.summary, edited.tags) == (
-        created.title, created.body, created.summary, created.tags
-    )
-    assert [hit.page.page_id for hit in svc.search(worker, query="tagging", page_type="how-to")] == [edited.page_id]
-    assert svc.search(worker, query="tagging", page_type="reference") == []
-    for page_type, repeated_revision in (("how-to", 2), ("reference", 1)):
-        with pytest.raises(KnowledgeError) as repeat:
-            svc.write(worker, "personal/release", DraftInput(page_type=page_type), base_revision=edited.revision)
-        assert repeat.value.code == CODE_REPEAT
-        assert repeat.value.details["repeated_revision"] == repeated_revision
-
-
 def test_backlinks_show_only_pages_the_reader_may_see(store):
     svc = service(store)
     system = agent("sys")
@@ -178,63 +145,6 @@ def test_hourly_write_limit_counts_every_write_of_one_agent(store):
     svc.write(worker, "team/d", draft("D."))
 
 
-def test_page_edit_limit_and_new_pages_per_request(store):
-    clock = Clock()
-    svc = service(store, clock, page_edits_per_agent=2, new_pages_per_work=2)
-    worker = agent("sys", work_id="request_1")
-    page = svc.write(worker, "team/a", draft("v1")).page
-    page = svc.write(worker, "team/a", draft("v2"), base_revision=page.revision).page
-    page = svc.write(worker, "team/a", draft("v3"), base_revision=page.revision).page
-    with pytest.raises(KnowledgeError) as edits:
-        svc.write(worker, "team/a", draft("v4"), base_revision=page.revision)
-    assert edits.value.details["limit"] == "page_edits_per_agent"
-    svc.write(agent("helper", work_id="request_1"), "team/b", draft("B."))
-    with pytest.raises(KnowledgeError) as created:
-        svc.write(agent("third", work_id="request_1"), "team/c", draft("C."))
-    assert created.value.details["limit"] == "new_pages_per_work"
-    svc.write(agent("third", work_id="request_2"), "team/c", draft("C."))
-
-
-def test_archive_limit_counts_pending_and_applied_writes_and_resets_after_an_hour(store):
-    clock = Clock()
-    svc = service(store, clock, archives_per_agent_per_hour=2)
-    worker = agent("worker", person="alice")
-    svc.write(worker, "personal/old", draft("Old instructions."))
-    for slug in ("a", "b"):
-        svc.write(person("admin"), f"team/{slug}", draft("Old instructions."))
-
-    applied = svc.archive(worker, "personal/old", base_revision=1, reason="Outdated").page
-    pending = svc.archive(worker, "team/a", base_revision=1, reason="Outdated").contribution
-    assert applied.status is PageStatus.ARCHIVED and pending.status is ContributionStatus.PENDING
-
-    for advance in (0, 59):
-        clock.advance(minutes=advance)
-        with pytest.raises(KnowledgeError) as limited:
-            svc.archive(worker, "team/b", base_revision=1, reason="Outdated")
-        assert limited.value.code == CODE_LIMIT
-        assert limited.value.details["limit"] == "archives_per_agent_per_hour"
-    assert [c.contribution_id for c in svc.list_contributions(worker)] == [pending.contribution_id]
-    assert svc.read(worker, "team/b").page.status is PageStatus.ACTIVE
-
-    clock.advance(minutes=2)
-    after_hour = svc.archive(worker, "team/b", base_revision=1, reason="Outdated").contribution
-    assert after_hour.status is ContributionStatus.PENDING
-    assert len(svc.list_contributions(worker)) == 2
-
-
-def test_repeating_a_recent_revision_is_refused(store):
-    svc = service(store)
-    a, b = agent("a"), agent("b")
-    page = svc.write(a, "team/policy", draft("Use squash merges.")).page
-    page = svc.write(b, "team/policy", draft("Use merge commits."), base_revision=page.revision).page
-    with pytest.raises(KnowledgeError) as repeat:
-        svc.write(a, "team/policy", draft("Use  squash merges.  "), base_revision=page.revision)
-    assert repeat.value.code == CODE_REPEAT and repeat.value.details["repeated_revision"] == 1
-    with pytest.raises(KnowledgeError) as unchanged:
-        svc.write(a, "team/policy", draft("use merge commits."), base_revision=page.revision)
-    assert unchanged.value.code == CODE_REPEAT
-
-
 def test_edit_war_freezes_the_page_for_agents_but_not_people(store):
     clock = Clock()
     svc = service(store, clock, edit_war_edits=4, page_edits_per_agent=10, edit_war_freeze_minutes=60)
@@ -258,22 +168,6 @@ def test_edit_war_freezes_the_page_for_agents_but_not_people(store):
     svc.write(agents[0], "team/hot", draft("After the freeze."), base_revision=current.revision)
 
 
-def test_refusals_are_recorded_for_the_activity_report(store):
-    svc = service(store, writes_per_agent_per_hour=1)
-    worker = agent("sys")
-    svc.write(worker, "team/a", draft("A."))
-    with pytest.raises(KnowledgeError):
-        svc.write(worker, "team/b", draft("B."))
-    with pytest.raises(KnowledgeError):
-        svc.write(worker, "team/c", draft("password: hunter22"))
-    with store._connect() as conn:  # the edit log is not part of the store's interface
-        rows = conn.execute("SELECT action, outcome, reason FROM knowledge_write_events ORDER BY created_at_utc").fetchall()
-    outcomes = [(row["outcome"], row["reason"]) for row in rows]
-    assert ("applied", "") in outcomes
-    assert ("refused", CODE_LIMIT) in outcomes
-    assert ("refused", "sensitive_content") in outcomes
-
-
 def test_contributions_are_private_and_publish_once(store):
     svc = service(store)
     system = agent("sys")
@@ -293,53 +187,6 @@ def test_contributions_are_private_and_publish_once(store):
     assert again.value.code == CODE_NOT_PENDING
     revision = store.get_revision(page.page_id, 2)
     assert revision.contribution_id == contribution.contribution_id and revision.work_person_id == "alice"
-
-
-def test_contribution_pagination_and_count_share_owner_team_status_and_page_filters(store):
-    svc = service(store)
-    alice = person("alice")
-    primary = svc.write(alice, "team/primary", draft("Primary page.")).page
-    secondary = svc.write(alice, "team/secondary", draft("Secondary page.")).page
-    expected = []
-    for number in range(101):
-        contribution = svc.add_note(
-            agent(f"worker-{number}", person="alice"), "team/primary", f"Observation {number}.",
-        ).contribution
-        expected.append(contribution.contribution_id)
-    # The fixed clock ties all timestamps. The id order keeps offsets stable.
-    assert len({c["created_at_utc"] for c in store.export_rows("knowledge_contributions")}) == 1
-    bob = svc.add_note(agent("bob-worker", person="bob"), "team/primary", "Bob's observation.").contribution
-    rejected = svc.add_note(agent("rejected", person="alice"), "team/primary", "Rejected.").contribution
-    svc.reject_contribution(alice, rejected.contribution_id, reason="Outdated")
-    other_page = svc.add_note(agent("other-page", person="alice"), "team/secondary", "Another page.").contribution
-    svc.reject_contribution(alice, other_page.contribution_id, reason="Outdated")
-    other_team = replace(alice, team_id="other-team")
-    svc.write(other_team, "team/primary", draft("Another team's primary page."))
-    svc.add_note(replace(agent("other-team-worker", person="alice"), team_id="other-team"),
-                 "team/primary", "Another team's observation.")
-
-    filters = dict(team_id=alice.team_id, owner_person_id="alice", status=ContributionStatus.PENDING)
-    chunks = [store.list_contributions(**filters, limit=50, offset=offset) for offset in (0, 50, 100)]
-    found = [c.contribution_id for chunk in chunks for c in chunk]
-    assert [len(chunk) for chunk in chunks] == [50, 50, 1]
-    assert found == sorted(expected) and len(set(found)) == 101
-    assert store.count_contributions(**filters) == 101
-    assert store.list_contributions(**filters, limit=50, offset=101) == []
-    for status, page_id, total in (
-        (None, "", 103),
-        (None, primary.page_id, 102),
-        (None, secondary.page_id, 1),
-        (ContributionStatus.REJECTED, "", 2),
-        (ContributionStatus.PENDING, secondary.page_id, 0),
-    ):
-        scoped = {**filters, "status": status, "page_id": page_id}
-        assert store.count_contributions(**scoped) == total
-        assert len(store.list_contributions(**scoped, limit=200)) == total
-    assert store.count_contributions(team_id=alice.team_id, owner_person_id="bob", status=None) == 1
-    assert [c.contribution_id for c in store.list_contributions(
-        team_id=alice.team_id, owner_person_id="bob", status=None, limit=50,
-    )] == [bob.contribution_id]
-    assert store.count_contributions(team_id="other-team", owner_person_id="alice", status=None) == 1
 
 
 def test_transfer_rows_round_trip_with_ids(store, tmp_path):

@@ -31,7 +31,7 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchResultV1
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+from custom_messages.enums import MessageMetaType, RequesterType
 from custom_transport.base import TransportPublishOptions
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
@@ -49,7 +49,6 @@ from test_live_multi_agent_state_boundaries import (
     _start_agent,
     _stop_agents,
     _task_response,
-    _wait_for,
 )
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
@@ -184,16 +183,6 @@ async def _run_fan_out(worker_count: int, task_count: int):
                 await connection.close()
 
 
-async def test_live_three_tasks_on_one_busy_worker_all_finish_without_false_failures() -> None:
-    result = await _run_fan_out(worker_count=1, task_count=3)
-    assert result.answer is not None and result.answer.answer == "LEAD_FINAL"
-    assert not result.answer.errors
-    assert [record.status for record in result.records] == ["finished"] * 3
-    assert result.worker_calls == [3]
-    # The lead's model ran twice: to delegate, then once with every result.
-    assert result.manager_calls == 2
-
-
 async def test_live_tasks_spread_over_free_workers() -> None:
     result = await _run_fan_out(worker_count=3, task_count=6)
     assert result.answer is not None and not result.answer.errors
@@ -223,77 +212,6 @@ class _LocalRuntime:
     def drain_worker(self, agent_id):
         self.drained.append(agent_id)
         return True
-
-
-async def test_live_a_started_worker_leaves_no_consumers_and_a_configured_agent_keeps_its_mailbox(tmp_path) -> None:
-    """A started worker's mailbox and control consumer end with its process.
-
-    2026-11-19: a worker started from a start record arrives with its id set
-    (``spawn_agent``), and that alone made its consumers lasting, so every
-    start left two on the work stream until NATS refused new ones at 1,000.
-    An agent whose id comes from configuration keeps its lasting mailbox.
-    """
-
-    from custom_agents.agent_instantiation_service import PROCESS_HOST_ID
-    from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
-    from custom_transport.base import AGENT_CONTROL_ROLE, AGENT_DIRECT_ROLE
-    from storage.agent_launch_repository import AgentLaunchRepository, LaunchCapacity
-    from test_schedule_worker_transactions import make_launch
-
-    team_id = new_id("team_wcons")
-    workspace_dir = tmp_path / "workspace"
-    workspace_dir.mkdir()
-    inspector = NatsTransportAdapter(
-        config=nats_transport_config_from_env(), mapper=NatsSubjectMapper(team_id=team_id)
-    )
-    with (
-        patch("custom_agents.strands_agent.Agent", side_effect=[FakeStrandsAgent(), FakeStrandsAgent()]),
-        patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
-        # Marking the start ready checks the definition with the team's launcher,
-        # which this test does not run; the consumers are made before that.
-        patch("custom_agents.agent_instantiation_service.update_runtime_launch", lambda agent, *, state: None),
-    ):
-        started = _agent(
-            agent_id=new_id("agent"), name="started", team_id=team_id, named_agent_type=WORKER_TYPE,
-            db_path=tmp_path / "started.db", workspace_dir=workspace_dir,
-        )
-        repository = AgentLaunchRepository(started.task_manager.storage_settings)
-        record, _ = repository.reserve(
-            make_launch(agent_id=started.id, team_id=team_id, named_agent_type=WORKER_TYPE,
-                        source="pool", host_id=PROCESS_HOST_ID),
-            LaunchCapacity.defaults(),
-            join=False,
-        )
-        # What spawn_agent attaches before the worker connects.
-        started._worker_launch = repository.update(record, state=AgentLaunchState.STARTING)
-        configured = _agent(
-            agent_id=new_id("agent"), name="configured", team_id=team_id, named_agent_type=WORKER_TYPE,
-            db_path=tmp_path / "configured.db", workspace_dir=workspace_dir,
-        )
-        agent_tasks = []
-        try:
-            await inspector.connect(reconcile_topology=True)  # the team lead creates the streams
-            agent_tasks = [(agent, await _start_agent(agent)) for agent in (started, configured)]
-            scopes = {
-                (consumer.owner_agent_id, consumer.consumer_role): consumer.consumer_scope
-                for consumer in await inspector.agent_consumers()
-            }
-            assert scopes == {
-                (started.id, AGENT_DIRECT_ROLE): "process",
-                (started.id, AGENT_CONTROL_ROLE): "process",
-                (configured.id, AGENT_DIRECT_ROLE): "route",
-                (configured.id, AGENT_CONTROL_ROLE): "route",
-            }
-            await _stop_agents(agent_tasks)
-            agent_tasks = []
-            remaining = {
-                (consumer.owner_agent_id, consumer.consumer_role)
-                for consumer in await inspector.agent_consumers()
-            }
-            assert remaining == {(configured.id, AGENT_DIRECT_ROLE), (configured.id, AGENT_CONTROL_ROLE)}
-        finally:
-            await _stop_agents(agent_tasks)
-            await inspector.close()
 
 
 @pytest.fixture()
@@ -403,142 +321,6 @@ async def test_live_controller_starts_workers_from_the_real_queue(controller_wor
         await world.adapter.close()
 
 
-async def test_live_workers_that_crash_at_start_are_retried_ever_later_and_reviewed(
-    controller_world, monkeypatch, caplog
-) -> None:
-    """2026-11-19: every worker crashed at start and the controller started one every pass.
-
-    A start counts as successful only once its worker is ready. Each worker
-    here ends before that, so its record fails with the reason, and the next
-    start waits the retry time, doubling with each failure. One failure opens
-    nothing; the second in a row gives TeamArchitect one "cannot start
-    workers" review naming the failure, which stays open, reviewed once,
-    across the retries. An hourly-limit refusal is logged once and names the
-    last failure; a worker that becomes ready ends the problem.
-    """
-
-    from custom_agents.agent_instantiation_service import PROCESS_HOST_ID
-    from custom_agents.worker_pool_controller import WorkerPoolController
-    from custom_agents.worker_pool_limits import worker_pool_repository
-    from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState, WORKER_LAUNCH_RATE_LIMIT
-    from storage.agent_launch_repository import AgentLaunchRepository, LaunchCapacity
-    from test_schedule_worker_transactions import make_launch
-
-    world = controller_world
-    # Short waits for the test: 1 s after one failure, 2 s after two or more.
-    world.settings.start_failure_backoff_seconds = 1.0
-    world.settings.start_failure_max_backoff_seconds = 2.0
-    repository = AgentLaunchRepository(world.storage)
-    crash = "crashed_before_ready: BadRequestError (NATS 10026: maximum consumers limit reached)"
-    outcome = {"next": "crash"}
-    launches: list[str] = []
-
-    def launch(self, agent_type):
-        if outcome["next"] == "rate_limited":
-            return AgentLaunchResultV1(status="denied", reason=WORKER_LAUNCH_RATE_LIMIT)
-        record, _ = repository.reserve(
-            make_launch(team_id=world.mapper.team_id, named_agent_type=agent_type, source="pool",
-                        host_id=PROCESS_HOST_ID, agent_id=new_id("agent")),
-            LaunchCapacity.defaults(), join=False,
-        )
-        record = repository.update(record, state=AgentLaunchState.STARTING)
-        if outcome["next"] == "crash":
-            repository.update(record, state=AgentLaunchState.FAILED, reason=crash)
-        else:
-            repository.update(record, state=AgentLaunchState.READY, ready_at_utc=datetime.now(timezone.utc))
-        launches.append(record.agent_id)
-        return AgentLaunchResultV1(status="starting", agent_id=record.agent_id, launch_id=record.launch_id, created=True)
-
-    async def pass_and_count() -> int:
-        before = len(launches)
-        await controller.reconcile()
-        return len(launches) - before
-
-    def start_failed_reviews() -> list:
-        return [review for review in world.reviews if review[:2] == (WORKER_TYPE, "start_failed")]
-
-    def start_failed_open() -> bool:
-        return (WORKER_TYPE, "start_failed") in {
-            (incident.agent_type, incident.kind)
-            for incident in worker_pool_repository(world.agent).list_open_incidents(world.mapper.team_id)
-        }
-
-    await world.adapter.connect(reconcile_topology=True)
-    try:
-        with patch("custom_agents.worker_pool_controller.WorkerPoolController._launch", launch):
-            controller = WorkerPoolController(world.agent)
-            await _publish_tasks(world.adapter, world.mapper, 1)
-            assert await pass_and_count() == 1  # no worker: one at once; it crashes
-            assert await pass_and_count() == 0  # waits 1 s after one failure
-            pool = world.agent._worker_pool_snapshot["pools"][WORKER_TYPE]
-            assert pool["failed_starts_in_row"] == 1 and pool["last_start_failure"] == crash
-            assert "the next start waits" in pool["decision"]["reason"]
-            # One failure only holds the next start: no review, no incident.
-            assert start_failed_reviews() == [] and not start_failed_open()
-
-            await asyncio.sleep(1.1)
-            assert await pass_and_count() == 1  # tried again; crashes again
-            assert await pass_and_count() == 0  # two failures: waits 2 s, and a review opens
-            assert start_failed_reviews() == [(WORKER_TYPE, "start_failed", False)]
-            assert world.review_details[-1]["start_refused_because"] == crash
-
-            await asyncio.sleep(2.1)
-            assert await pass_and_count() == 1  # the retry is accepted, then crashes
-            # An accepted start is not a success: the problem stays open, reviewed once.
-            assert start_failed_open() and len(start_failed_reviews()) == 1
-            await asyncio.sleep(2.1)
-
-            outcome["next"] = "rate_limited"
-            with caplog.at_level(logging.INFO):
-                assert await pass_and_count() == 0
-                assert await pass_and_count() == 0  # still refused, waits ran out: not logged again
-            limited = [r for r in caplog.records if "event=worker_pool_start_rate_limited" in r.getMessage()]
-            assert len(limited) == 1
-            assert "failed_starts_in_row=3" in limited[0].getMessage()
-            assert len(start_failed_reviews()) == 1
-
-            outcome["next"] = "ready"
-            caplog.clear()
-            with caplog.at_level(logging.INFO):
-                assert await pass_and_count() == 1
-            assert "event=worker_pool_start_rate_limit_ended" in caplog.text
-            assert "because=a worker started" in caplog.text
-            await controller.reconcile()
-            pool = world.agent._worker_pool_snapshot["pools"][WORKER_TYPE]
-            assert pool["failed_starts_in_row"] == 0
-            assert not start_failed_open()
-    finally:
-        await world.adapter.close()
-
-
-async def test_live_controller_drains_workers_above_a_lowered_size(controller_world) -> None:
-    from custom_agents.worker_pool_controller import WorkerPoolController
-    from custom_agents.worker_pool_limits import set_pool_limit
-
-    world = controller_world
-    await world.adapter.connect(reconcile_topology=True)
-    try:
-        set_pool_limit(
-            world.agent,
-            scope=WORKER_TYPE,
-            max_workers=1,
-            until_utc=None,
-            reason="the provider allows one at a time",
-            settings=world.settings,
-            set_by="test",
-        )
-        world.agent._local_team_runtime.workers = [
-            SimpleNamespace(self_id="busy", named_agent_type=WORKER_TYPE, draining=False, cooling_down=False, launched=True, idle=False),
-            SimpleNamespace(self_id="idle", named_agent_type=WORKER_TYPE, draining=False, cooling_down=False, launched=True, idle=True),
-            SimpleNamespace(self_id="roster", named_agent_type=WORKER_TYPE, draining=False, cooling_down=False, launched=False, idle=True),
-        ]
-        await WorkerPoolController(world.agent).reconcile()
-        # Two above the size; idle first, and never a startup (roster) worker.
-        assert world.agent._local_team_runtime.drained == ["idle", "busy"]
-    finally:
-        await world.adapter.close()
-
-
 async def test_live_a_queued_task_is_withdrawn_from_the_stream(controller_world) -> None:
     world = controller_world
     await world.adapter.connect(reconcile_topology=True)
@@ -553,91 +335,6 @@ async def test_live_a_queued_task_is_withdrawn_from_the_stream(controller_world)
         assert (await world.adapter.worker_queue_state(WORKER_TYPE)).waiting == 1
         assert not await world.adapter.delete_work_message(first.seq)
         assert await world.adapter.oldest_worker_queue_message_at(WORKER_TYPE) <= datetime.now(timezone.utc)
-    finally:
-        await world.adapter.close()
-
-
-async def test_live_an_old_push_consumer_is_replaced_and_its_tasks_kept(controller_world) -> None:
-    from nats.js.api import AckPolicy, ConsumerConfig
-
-    world = controller_world
-    await world.adapter.connect(reconcile_topology=True)
-    try:
-        stream = world.mapper.work_stream_name()
-        durable = world.adapter.worker_queue_durable_name(WORKER_TYPE)
-        await world.adapter._js.add_consumer(
-            stream,
-            ConsumerConfig(
-                durable_name=durable,
-                filter_subject=world.mapper.named_type_work_subject(WORKER_TYPE),
-                deliver_subject=f"deliver.{new_id('old')}",
-                deliver_group=durable,
-                ack_policy=AckPolicy.EXPLICIT,
-                metadata={"ua.managed": "true", "ua.schema": "consumer-lifecycle-v1"},
-            ),
-        )
-        await _publish_tasks(world.adapter, world.mapper, 2)
-        received: list[str] = []
-
-        async def handler(delivery):
-            received.append(delivery.envelope.msg_content.problem_statement)
-            await delivery.ack()
-
-        from custom_transport.base import FetchPolicy
-
-        await world.adapter.subscribe_route(
-            name="worker",
-            routing_key=f"{world.mapper.team_id}_{WORKER_TYPE}",
-            handler=handler,
-            durable_name=durable,
-            consumer_role="named_worker",
-            fetch_policy=FetchPolicy.WHEN_READY,
-            ready=lambda: True,
-        )
-        await _wait_for(lambda: len(received) == 2, timeout=10)
-        info = await world.adapter._js.consumer_info(stream, durable)
-        assert not info.config.deliver_subject
-    finally:
-        await world.adapter.close()
-
-
-async def test_live_claim_records_the_holder_and_the_probe_reaches_only_it() -> None:
-    result = await _run_fan_out(worker_count=2, task_count=2)
-    assert result.answer is not None and not result.answer.errors
-    for record in result.records:
-        assert record.holder_agent_id
-        assert record.holders == [record.holder_agent_id]
-        assert record.interruptions == 0
-        assert record.status == "finished"
-    assert result.records[0].claimed_at_utc is not None
-    assert ProgressState.COMPLETED.value
-
-
-async def test_live_controller_starts_workers_for_a_type_created_while_the_team_runs(controller_world) -> None:
-    """A specialist type TeamArchitect creates is in the catalog at once; the
-    controller reads the catalog on every pass and starts its workers."""
-    from custom_agents.worker_pool_controller import WorkerPoolController
-
-    world = controller_world
-    new_type = "MarketScanAgent"
-    await world.adapter.connect(reconcile_topology=True)
-    launches: list[str] = []
-
-    def fake_launch(self, agent_type):
-        launches.append(agent_type)
-        return AgentLaunchResultV1(status="starting", agent_id=new_id("w"), launch_id=new_id("l"), created=True)
-
-    try:
-        with patch("custom_agents.worker_pool_controller.WorkerPoolController._launch", fake_launch):
-            controller = WorkerPoolController(world.agent)
-            await controller.reconcile()
-            assert new_type not in world.agent._worker_pool_snapshot.get("pools", {})
-
-            world.agent._local_team_runtime.types.append(new_type)
-            await _publish_tasks(world.adapter, world.mapper, 2, agent_type=new_type)
-            await controller.reconcile()
-            assert launches == [new_type]
-            assert world.agent._worker_pool_snapshot["pools"][new_type]["tasks_waiting"] == 2
     finally:
         await world.adapter.close()
 

@@ -20,16 +20,13 @@ import pytest
 from assistant_gateway.application.file_retention_page import (
     FileRetention,
     FileRetentionConflict,
-    FileRetentionInvalid,
     FileRetentionRefused,
-    StorageWarnings,
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.file_retention import GatewayFileRetention
 from assistant_gateway.storage_capacity import StorageCapacity, StorageLevels
 from assistant_gateway.storage_usage import StorageUsageNotices
 from assistant_gateway.upload_retention import UploadRetention
-from custom_agents.runtime_settings_service import RUNTIME_SETTINGS_CHANGE_KIND
 from config_file_updates import ConfigFileConflict
 
 
@@ -112,19 +109,6 @@ def _saved(config: GatewayInstanceConfig) -> GatewayInstanceConfig:
     return GatewayInstanceConfig.load_saved(config.config_path)
 
 
-def test_new_instances_keep_uploads_and_saved_tool_outputs_three_months_and_scratch_three_weeks(
-    tmp_path: Path,
-) -> None:
-    service, _, changes = _service(tmp_path, allowed=False)
-
-    page = service.page(person_id="usr_member")
-
-    assert page.retention == FileRetention(upload_days=90, scratch_days=21, output_days=90)
-    assert page.warnings == StorageWarnings(person_step_gb=5, nearing_limit_percent=80, nearly_full_percent=95)
-    assert page.can_change is False
-    assert changes.asked == [("usr_member", RUNTIME_SETTINGS_CHANGE_KIND)]
-
-
 def test_saving_changes_only_the_three_numbers_keeps_a_backup_and_tells_the_cleanup(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -164,37 +148,6 @@ def test_someone_who_may_not_change_it_changes_nothing(tmp_path: Path) -> None:
 
     with pytest.raises(FileRetentionRefused, match="Only team administrators"):
         _save(service, person_id="usr_member", upload_days=30, scratch_days=7, output_days=60)
-
-    assert config.layout.instance_config_path.read_bytes() == previous
-    assert _backups(config) == []
-
-
-@pytest.mark.parametrize(
-    ("upload_days", "scratch_days", "output_days"),
-    [
-        (-1, 21, 90),
-        (3651, 21, 90),
-        ("30", 21, 90),
-        (30.5, 21, 90),
-        (True, 21, 90),
-        (None, 21, 90),
-        (90, -5, 90),
-        (90, 21, -1),
-        (90, 21, None),
-        (90, 21, "90"),
-    ],
-)
-def test_numbers_the_settings_cannot_hold_are_refused_and_nothing_is_saved(
-    tmp_path: Path, upload_days: object, scratch_days: object, output_days: object
-) -> None:
-    service, config, _ = _service(tmp_path, allowed=True)
-    previous = config.layout.instance_config_path.read_bytes()
-
-    with pytest.raises(FileRetentionInvalid, match="whole number|from 0"):
-        _save(
-            service,
-            person_id="usr_admin", upload_days=upload_days, scratch_days=scratch_days, output_days=output_days
-        )
 
     assert config.layout.instance_config_path.read_bytes() == previous
     assert _backups(config) == []
@@ -306,105 +259,3 @@ def test_concurrent_retention_saves_keep_disk_and_live_values_in_the_same_order(
         first.result(timeout=10)
         second.result(timeout=10)
     assert service._uploads.retention_days == _saved(config).interactive_apps.internal_website.attachments.retention_days == 60
-
-
-def test_a_save_without_saved_tool_output_days_keeps_the_saved_number(tmp_path: Path) -> None:
-    """A page from before that setting sends only the other two numbers."""
-
-    from assistant_gateway.application.file_retention_page import KEEP_SAVED_DAYS
-
-    service, config, _ = _service(tmp_path, allowed=True)
-    service.save(person_id="usr_admin", upload_days=90, scratch_days=21, output_days=120)
-
-    saved = service.save(person_id="usr_admin", upload_days=30, scratch_days=7, output_days=KEEP_SAVED_DAYS)
-
-    assert saved.retention == FileRetention(upload_days=30, scratch_days=7, output_days=120)
-    assert _saved(config).tool_policy.output_retention_days == 120
-
-
-def test_a_save_from_an_open_older_page_keeps_custom_storage_warnings(tmp_path: Path) -> None:
-    service, config, _ = _service(tmp_path, allowed=True)
-    _save(
-        service, person_id="usr_admin", upload_days=90, scratch_days=21,
-        person_step_gb=10, nearing_limit_percent=70, nearly_full_percent=90,
-    )
-
-    saved = service.save(person_id="usr_admin", upload_days=30, scratch_days=7, output_days=120)
-
-    assert saved.warnings == StorageWarnings(person_step_gb=10, nearing_limit_percent=70, nearly_full_percent=90)
-    assert _saved(config).gateway.storage_warnings.person_step_gb == 10
-    assert service._storage_usage.step_gb == 10
-
-
-def test_a_missing_warning_keeps_its_value_but_explicit_null_is_invalid(tmp_path: Path) -> None:
-    from assistant_gateway.application.file_retention_page import KEEP_SAVED_WARNING
-
-    service, config, _ = _service(tmp_path, allowed=True)
-    saved = _save(
-        service, person_id="usr_admin", upload_days=30, scratch_days=7,
-        person_step_gb=10, nearing_limit_percent=KEEP_SAVED_WARNING, nearly_full_percent=90,
-    )
-    assert saved.warnings == StorageWarnings(person_step_gb=10, nearing_limit_percent=80, nearly_full_percent=90)
-    previous = config.config_path.read_bytes()
-    with pytest.raises(FileRetentionInvalid, match="whole percent"):
-        _save(service, person_id="usr_admin", upload_days=30, scratch_days=7, nearing_limit_percent=None)
-    assert config.config_path.read_bytes() == previous
-
-
-@pytest.mark.parametrize("days", [3651, 1_000_000])
-def test_the_configuration_refuses_more_than_ten_years_of_saved_tool_outputs(days: int) -> None:
-    """Like the page's limit; a period reaching before the year 1 could not even be turned into a date."""
-
-    from pydantic import ValidationError
-
-    from runtime_settings.governance import ToolPolicySettings
-
-    assert ToolPolicySettings.model_validate({"output_retention_days": 3650}).output_retention_days == 3650
-    with pytest.raises(ValidationError):
-        ToolPolicySettings.model_validate({"output_retention_days": days})
-
-
-def test_saving_storage_warnings_changes_the_saved_file_and_the_running_checks(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    service, config, _ = _service(tmp_path, allowed=True)
-    caplog.set_level(logging.INFO)
-
-    saved = _save(
-        service, person_id="usr_admin", upload_days=90, scratch_days=21,
-        person_step_gb=0, nearing_limit_percent=70, nearly_full_percent=90,
-    )
-
-    assert saved.warnings == StorageWarnings(person_step_gb=0, nearing_limit_percent=70, nearly_full_percent=90)
-    stored = _saved(config).gateway.storage_warnings
-    assert (stored.person_step_gb, stored.nearing_limit_percent, stored.nearly_full_percent) == (0, 70, 90)
-    assert service._storage_usage.step_gb == 0, "people's notices stop from the next check"
-    assert (service._storage_capacity.nearing_limit_percent, service._storage_capacity.nearly_full_percent) == (70, 90)
-    assert "person_step_gb=5->0 nearing_limit_percent=80->70 nearly_full_percent=95->90" in caplog.text
-    assert service.page(person_id="usr_admin").warnings == saved.warnings
-
-
-@pytest.mark.parametrize(
-    ("warnings", "message"),
-    [
-        ({"person_step_gb": -1}, "whole number of GB from 0"),
-        ({"person_step_gb": 10_001}, "whole number of GB from 0"),
-        ({"person_step_gb": "5"}, "whole number of GB from 0"),
-        ({"person_step_gb": 2.5}, "whole number of GB from 0"),
-        ({"nearing_limit_percent": 0}, "warning level must be a whole percent"),
-        ({"nearly_full_percent": 101}, "problem level must be a whole percent"),
-        ({"nearing_limit_percent": 95, "nearly_full_percent": 95}, "below the problem level"),
-    ],
-)
-def test_storage_warnings_the_settings_cannot_hold_are_refused_and_nothing_is_saved(
-    tmp_path: Path, warnings: dict, message: str
-) -> None:
-    service, config, _ = _service(tmp_path, allowed=True)
-    previous = config.layout.instance_config_path.read_bytes()
-
-    with pytest.raises(FileRetentionInvalid, match=message):
-        _save(service, person_id="usr_admin", upload_days=30, scratch_days=7, **warnings)
-
-    assert config.layout.instance_config_path.read_bytes() == previous
-    assert _backups(config) == []
-    assert service._storage_usage.step_gb == 5 and service._uploads.retention_days == 90

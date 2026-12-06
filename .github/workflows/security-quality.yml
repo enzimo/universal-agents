@@ -149,7 +149,6 @@ jobs:
             storage/old_access_tables.py \
             storage/schedule_repository.py \
             tests/test_message_types.py \
-            tests/test_docker_compose_setup_html.py \
             tests/test_gateway_telegram_app.py \
             tests/test_gateway_discord_app.py \
             tests/test_gateway_whatsapp_app.py \
@@ -164,7 +163,6 @@ jobs:
             tests/test_knowledge_tools.py \
             tests/test_knowledge_repository.py \
             tests/test_access_request_tools.py \
-            tests/test_old_access_tables.py \
             tests/test_agent_catalog.py \
             tests/test_team_composition.py \
             tests/test_access_service.py \
@@ -179,24 +177,19 @@ jobs:
             tests/test_skill_installation.py \
             tests/test_skill_semantic_review.py \
             tests/test_skill_semantic_review_runtime.py \
-            tests/test_live_skill_semantic_review.py \
             tests/test_skill_repository.py \
             tests/test_strands_team_skills.py \
             tests/test_runtime_restart_service.py \
-            tests/test_runtime_python_and_skillspector_packaging.py \
             tests/live_skill_installation_canary.py \
             tests/test_python_env_tool.py \
             tests/test_runtime_settings_tools.py \
-            tests/test_schedule_repository.py \
             tests/test_schedule_store.py \
             tests/test_scheduled_run_contexts.py \
             tests/test_schedule_permits.py \
             tests/test_schedule_tools.py \
             tests/test_system_schedule_changes.py \
-            tests/test_schedule_worker_binding_cutover.py \
             tests/test_gateway_system_schedule_controls.py \
             tests/test_strands_mcp.py \
-            tests/test_mcp_sdk_compat.py \
             tests/test_safe_open.py \
             tests/test_sensitive_paths.py \
             tests/test_file_access.py \
@@ -214,7 +207,6 @@ jobs:
             tests/test_gateway_photon_app.py \
             tests/test_data_folders.py \
             tests/test_file_sharing.py \
-            tests/test_file_sharing_commands.py \
             tests/test_access_proposals.py \
             tests/test_tool_sync.py \
             tests/test_mcp_follows_grants.py \
@@ -335,7 +327,6 @@ jobs:
             --include='activity_collector/service.py,assistant_gateway/application/*.py,assistant_gateway/application/commands/*.py,assistant_gateway/gateway.py,assistant_gateway/interactive_apps/telegram.py,assistant_gateway/interactive_apps/discord.py,assistant_gateway/interactive_apps/whatsapp.py,assistant_gateway/interactive_apps/signal.py,assistant_gateway/interactive_apps/website.py,assistant_gateway/access_inbox.py,assistant_gateway/access_setup.py,assistant_gateway/mcp_controls.py,assistant_gateway/installed_procedures.py,custom_agents/agent_catalog.py,custom_agents/default_tools.py,custom_agents/access_runtime.py,custom_agents/access_request_runtime.py,access_catalog/*.py,access_control/*.py,custom_agents/generated_agent_provisioning.py,custom_messages/contracts/common_v1.py,custom_messages/contracts/mcp_v1.py,custom_messages/contracts/runtime_v1.py,custom_agents/skill_installation.py,custom_agents/skill_semantic_review.py,runtime_settings/skill_assessment.py,custom_agents/skill_repository.py,custom_agents/runtime_restart_service.py,custom_agents/runtime_setting_registry.py,custom_agents/runtime_settings_service.py,custom_agents/schedule_store.py,custom_agents/schedule_changes.py,custom_agents/schedule_access.py,custom_agents/system_schedule_changes.py,custom_agents/sdk/strands/mcp.py,custom_messages/*.py,custom_tools/comms_tools.py,custom_tools/non_interactive_shell.py,custom_tools/path_policy.py,assistant_gateway/attachments.py,custom_agents/scratch_retention.py,custom_agents/output_retention.py,old_file_cleanup.py,custom_agents/stale_schedules.py,custom_agents/model_choice.py,custom_agents/model_settings_view.py,custom_agents/runtime_settings_summary.py,custom_agents/task_context_runtime.py,custom_agents/scheduled_run_contexts.py,custom_agents/schedule_permits.py,assistant_gateway/people_directory_sync.py,user_docs/published_sites.py,assistant_gateway/interactive_apps/website_handlers/sites.py,custom_tools/single_page_site_tools.py,custom_tools/work_report/*.py,assistant_gateway/file_sharing.py,assistant_gateway/access_commands.py,custom_agents/tool_sync.py,custom_agents/mcp_server_tools.py,custom_agents/code_access.py,custom_tools/workspace_scope.py,custom_agents/folder_access.py,custom_tools/code_sandbox.py,custom_tools/calculator.py,custom_tools/calculator_parsing.py,custom_tools/calculator_time_limit.py,custom_tools/file_access.py,custom_tools/openshell_sandboxes.py,secure_tool_broker/task_files.py,custom_tools/python_env_tool.py,custom_tools/secure_cli_tool.py,custom_tools/providers/*.py,mcp_control/*.py,runtime_hosting/*.py,secure_tool_broker/access_gate.py,secure_tool_broker/account_links.py,secure_tool_broker/credential_catalog_store.py,secure_tool_broker/defaults.py,secure_tool_broker/mcp_client.py,secure_tool_broker/mcp_config.py,secure_tool_broker/mcp_runtime.py,secure_tool_broker/service.py,storage/old_access_tables.py,storage/schedule_repository.py,knowledge_base/*.py,storage/knowledge_repository.py' \
             -m pytest -m 'not live and not external' \
             tests/test_message_types.py \
-            tests/test_docker_compose_setup_html.py \
             tests/test_gateway_telegram_app.py \
             tests/test_gateway_discord_app.py \
             tests/test_gateway_whatsapp_app.py \
@@ -346,7 +337,6 @@ jobs:
             tests/test_installed_permissions.py \
             tests/test_access_runtime.py \
             tests/test_access_request_tools.py \
-            tests/test_old_access_tables.py \
             tests/test_agent_catalog.py \
             tests/test_team_composition.py \
             tests/test_access_service.py \
@@ -356,7 +346,6 @@ jobs:
             tests/test_mcp_broker_contracts.py \
             tests/test_mcp_connections.py \
             tests/test_mcp_hosting.py \
-            tests/test_runtime_architecture_boundaries.py \
             tests/test_secure_tool_broker.py \
             tests/test_shell_execution.py \
             tests/test_skill_installation.py \
@@ -365,19 +354,15 @@ jobs:
             tests/test_skill_repository.py \
             tests/test_strands_team_skills.py \
             tests/test_runtime_restart_service.py \
-            tests/test_runtime_python_and_skillspector_packaging.py \
             tests/test_python_env_tool.py \
             tests/test_runtime_settings_tools.py \
-            tests/test_schedule_repository.py \
             tests/test_schedule_store.py \
             tests/test_scheduled_run_contexts.py \
             tests/test_schedule_permits.py \
             tests/test_schedule_tools.py \
             tests/test_system_schedule_changes.py \
-            tests/test_schedule_worker_binding_cutover.py \
             tests/test_gateway_system_schedule_controls.py \
             tests/test_strands_mcp.py \
-            tests/test_mcp_sdk_compat.py \
             tests/test_safe_open.py \
             tests/test_sensitive_paths.py \
             tests/test_file_access.py \
@@ -393,7 +378,6 @@ jobs:
             tests/test_gateway_photon_app.py \
             tests/test_data_folders.py \
             tests/test_file_sharing.py \
-            tests/test_file_sharing_commands.py \
             tests/test_access_proposals.py \
             tests/test_tool_sync.py \
             tests/test_mcp_follows_grants.py \

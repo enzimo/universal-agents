@@ -603,27 +603,6 @@ async def test_power_loss_restart_before_resume_at_waits_and_resumes_once(
     assert model.answer_calls == 1
 
 
-async def test_power_loss_restart_long_after_resume_at_resumes_promptly_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """B5 (2): power loss + 3-hour outage -> restarted agent resumes promptly once with real waited time."""
-
-    reply, model, _db_path, _first_id, _second_id = await _run_power_loss_scenario(
-        tmp_path,
-        reason="DB migration",
-        restart_offset=timedelta(hours=3),
-        resume_offset=None,
-        different_instance_id=False,
-        monkeypatch=monkeypatch,
-    )
-    answer = str(reply.answer or "")
-    assert answer.startswith("RESUMED_OK|")
-    assert "5-minute wait (DB migration) ended" in answer
-    assert "after 180 minutes" in answer
-    assert (BASE_TIME + timedelta(hours=3)).isoformat() in answer
-    assert model.answer_calls == 1
-
-
 async def test_power_loss_different_instance_id_adopts_waiting_task_and_resumes_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

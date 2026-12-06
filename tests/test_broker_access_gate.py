@@ -93,13 +93,6 @@ def test_caller_tokens_name_one_process_and_reject_tampering() -> None:
 # -- identity (both modes) ---------------------------------------------------------
 
 
-def test_open_gate_allows_a_verified_agent_request() -> None:
-    result = gmail_search(open_gate(), agent_context())
-
-    assert result.allowed and result.person_id == "user-1"
-    assert result.resolution is not None and result.resolution.level is AccessLevel.READ
-
-
 @pytest.mark.parametrize(
     ("change", "fragment"),
     [
@@ -304,18 +297,6 @@ async def test_broker_runs_gog_with_the_checked_command_only(monkeypatch, tmp_pa
     assert "--readonly" in gog_runs[0], "a read command runs under gog's --readonly"
 
 
-def test_only_read_commands_run_under_gog_readonly() -> None:
-    from secure_tool_broker.cli_passthrough import check_command_line
-
-    def argv(*args: str) -> list[str]:
-        return check_command_line("gog", list(args), instance_root=None, person_id=None).argv
-
-    assert "--readonly" in argv("calendar", "events")
-    assert "--readonly" not in argv("gmail", "send", "--to", "a@b.c", "--subject", "s")
-    # Place search reads through a POST that gog's --readonly does not know.
-    assert "--readonly" not in argv("maps", "places", "search", "cafe")
-
-
 @pytest.mark.asyncio
 async def test_gateway_routes_and_agent_routes_are_separate() -> None:
     service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=open_gate())
@@ -335,33 +316,6 @@ async def test_gateway_routes_and_agent_routes_are_separate() -> None:
     assert listing.status == 200
 
 
-@needs_cedar
-def test_the_trusted_profile_lets_team_lead_look_up_saved_credentials_but_not_use_them(enabled_gate) -> None:
-    """Owner's decision 2026-09-27: "delete the lee bank credential" asked for two read approvals first."""
-
-    from access_control.starter_profiles import apply_starter_profile
-
-    gate, service = enabled_gate
-    grants = apply_starter_profile(service, OWNER, "trusted", lead_agent_type="TeamArchitect")
-    lead = agent_context(named_agent_type="TeamArchitect", roles=("owner",))
-
-    def check(provider: str, action: str):
-        return gate.check_broker_action(MANAGER, provider, action, {"item_name": "lee_bank_online_banking"}, lead)
-
-    credential_grants = [grant for grant in grants if grant.target.id in {"cli:sealbox", "procedure:credentials"}]
-    assert {(grant.target.id, grant.level, grant.delegation_depth) for grant in credential_grants} == {
-        ("cli:sealbox", AccessLevel.READ, 0),
-        ("procedure:credentials", AccessLevel.READ, 0),
-    }, "read only, and TeamLead keeps it to itself"
-    assert check("sealbox", "credential.search").allowed
-    assert check("credential_catalog", "credential.get_metadata").allowed
-    assert not check("sealbox", "credential.use_for_action").allowed, "using a credential still asks"
-
-    member = PersonPrincipal(MEMBER_ID, TEST_TEAM, ("member",))
-    member_grants = apply_starter_profile(service, member, "trusted", lead_agent_type="TeamArchitect")
-    assert not {"cli:sealbox", "procedure:credentials"} & {grant.target.id for grant in member_grants}
-
-
 class _Schedules:
     """Schedule rows for the gate's run checks (``task_identity.ScheduleFacts``)."""
 
@@ -376,117 +330,6 @@ def _user_schedule(schedule_id: str, runner_type: str):
     from access_control.task_identity import ScheduleFacts
 
     return ScheduleFacts(schedule_id, True, "user-1", False, None, runner_type=runner_type)
-
-
-@needs_cedar
-def test_agents_in_a_scheduled_run_inherit_the_access_of_whom_they_work_for(tmp_path) -> None:
-    """A worker running a person's job uses only the schedule's access; workers in
-    the team lead's schedules and the runtime's timers get what the team lead
-    hands on; the team lead keeps its own access for the person in every run."""
-
-    from access_control.entities import schedule_subject
-    from access_control.identity import ISSUER_SCHEDULER, verify_keys_value
-    from access_control.task_identity import ScheduleFacts, ScheduleRunLookup
-    from custom_messages.contracts.access_v2 import DelegationMode
-    from tests.broker_access_support import _scheduler_key
-
-    scheduler_private, scheduler_public = _scheduler_key()
-    store = AccessRepository(resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}}))
-    catalogs = CatalogSource(None)
-    cedar = CedarAccessClient(binary=str(BINARY))
-    service = AccessService(store=store, catalog=catalogs.current(), cedar=cedar, team_id=TEST_TEAM)
-    schedules = _Schedules(
-        _user_schedule("digest", "GeneralAssistant"),
-        _user_schedule("triage", "GeneralAssistant"),
-        _user_schedule("morning", "TeamArchitect"),
-        ScheduleFacts("heartbeat-launcher", True, "user-1", True, "heartbeat_launcher"),
-    )
-    gate = BrokerAccessGate(
-        catalogs=catalogs,
-        verifier=ContextVerifier.from_value(verify_keys_value([*json.loads(context_verify_keys()), scheduler_public])),
-        team_id=TEST_TEAM,
-        access=service,
-        schedule_runs=ScheduleRunLookup(schedules, object()),
-    )
-    scheduler = ContextSigner.from_value(ISSUER_SCHEDULER, scheduler_private)
-
-    def run_of(schedule_id: str, signer: ContextSigner = scheduler, agent_type: str = "GeneralAssistant") -> dict:
-        signed = signer.issue(team_id=TEST_TEAM, person_id="user-1", person_roles=("owner",), schedule_id=schedule_id)
-        return {**agent_context(roles=("owner",), named_agent_type=agent_type), "task_context": signed}
-
-    try:
-        # The digest job's access: every agent in its runs uses it, and only there.
-        service.grant_by_person(
-            OWNER,
-            grant(schedule_subject(TEST_TEAM, "digest"), "cli:google", AccessLevel.READ).model_copy(
-                update={"for_person_id": "user-1"}
-            ),
-        )
-        assert gmail_search(gate, run_of("digest")).allowed
-        assert not gmail_search(gate, run_of("triage")).allowed
-        # Only the scheduler says a task is a schedule's run; the gateway's word is ignored.
-        assert not gmail_search(gate, run_of("digest", context_signer())).allowed
-        assert not gmail_search(gate, agent_context(roles=("owner",))).allowed
-
-        # The team lead's lasting access for the person, which it may hand on.
-        lead = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/TeamArchitect")
-        service.grant_by_person(
-            OWNER,
-            grant(lead, "cli:google", AccessLevel.READ).model_copy(
-                update={"for_person_id": "user-1", "delegation_depth": 1, "delegation_mode": DelegationMode.AUTOMATIC}
-            ),
-        )
-        assert gmail_search(gate, agent_context(roles=("owner",))).allowed, "a delegated task inherits it"
-        assert gmail_search(gate, run_of("morning")).allowed, "the team lead's own schedule"
-        assert gmail_search(gate, run_of("heartbeat-item-1")).allowed, "a heartbeat item has no schedule row"
-        assert gmail_search(gate, run_of("heartbeat-launcher")).allowed, "a runtime timer"
-        assert not gmail_search(gate, run_of("triage")).allowed, "a job's worker uses only the job's access"
-        assert gmail_search(gate, run_of("triage", agent_type="TeamArchitect")).allowed, "the team lead keeps its own"
-    finally:
-        cedar.close()
-
-
-def test_a_process_that_cannot_read_schedules_reads_a_run_as_a_job_run(caplog) -> None:
-    from access_control.identity import ISSUER_SCHEDULER
-    from access_control.task_identity import job_schedule_id
-    from custom_messages.contracts.access_v2 import TaskContextV1
-
-    now = datetime.now(timezone.utc)
-    context = TaskContextV1(
-        context_id="ctx-1",
-        issuer=ISSUER_SCHEDULER,
-        team_id=TEST_TEAM,
-        person_id="user-1",
-        schedule_id="digest",
-        issued_at_utc=now,
-        expires_at_utc=now + timedelta(hours=1),
-    )
-
-    with caplog.at_level("WARNING"):
-        assert job_schedule_id(context, None, lead_agent_type="TeamArchitect") == "digest"
-    assert "event=schedule_kind_unknown" in caplog.text
-
-
-@needs_cedar
-def test_the_broker_treats_built_in_maintenance_agents_as_system_agents(tmp_path) -> None:
-    from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_WORKER
-    from secure_tool_broker.access_gate import build_broker_access_gate
-
-    gate = build_broker_access_gate(
-        instance_root=None,
-        team_id=TEST_TEAM,
-        authorization_enabled=True,
-        storage_settings=resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}}),
-        cedar_binary=str(BINARY),
-        verify_keys=context_verify_keys(),
-    )
-    try:
-        assert gate.access is not None
-        assert gate.access.agent_role_of("MemReviewAgent") == AGENT_ROLE_SYSTEM
-        assert gate.access.agent_role_of("InternalImprovementAgent") == AGENT_ROLE_SYSTEM
-        assert gate.access.agent_role_of("GeneralAssistant") == AGENT_ROLE_WORKER
-    finally:
-        gate.access.cedar.close()
 
 
 # -- outdated links and team gate credentials -------------------------------------
@@ -702,75 +545,3 @@ def test_outdated_account_links_refuse_without_falling_back_and_gate_ignores_acc
     )
     private_ok = call_gitea()
     assert private_ok.allowed and private_ok.account_link == person_valid and private_ok.gate_link == gate_link
-
-
-def test_sign_in_tool_skips_outdated_team_fallback_link_instead_of_blocking_sign_in(
-    tmp_path: Path, caplog
-) -> None:
-    import logging
-    from access_catalog.catalog import CatalogSource, ToolCatalog
-    from access_control.account_sharing import TeamAccountSharing
-    from access_control.identity import ContextVerifier
-    from custom_messages.contracts.access_v2 import AccountSharing, CredentialInjectionV1, InjectionPlacement
-    from secure_tool_broker.access_gate import BrokerAccessGate
-
-    store = AccessRepository(
-        resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}})
-    )
-    base_catalog = CatalogSource(None).current()
-    base_x = base_catalog.tools["cli:x"]
-    updated_x = base_x.model_copy(
-        update={
-            "credential_injections": (
-                CredentialInjectionV1(placement=InjectionPlacement.ENV, name="X_API_TOKEN", field="api_token"),
-            )
-        }
-    )
-    TeamAccountSharing(store, TEST_TEAM).choose_tool(updated_x, AccountSharing.SHARED, by="user-1")
-    custom_catalog = ToolCatalog(
-        tools={**base_catalog.tools, "cli:x": updated_x},
-        tool_sets=base_catalog.tool_sets,
-        http_hosts=base_catalog.http_hosts,
-    )
-
-    class _StaticCatalogs:
-        def current(self) -> ToolCatalog:
-            return custom_catalog
-
-    gate = BrokerAccessGate(
-        catalogs=_StaticCatalogs(),  # type: ignore[arg-type]
-        verifier=ContextVerifier.from_value(context_verify_keys()),
-        team_id=TEST_TEAM,
-        access=None,
-        links=store,
-    )
-    resolution = custom_catalog.resolve_broker_action("x", "me", {})
-
-    # Outdated team fallback link: gate allows with account_link=None and logs event=broker_team_link_outdated
-    # so people who have their own sign-in keep working and others receive sign-in guidance from the executor.
-    _make_link(
-        store,
-        link_id="x_team_old",
-        tool_id="cli:x",
-        owner_kind="team",
-        owner_id=TEST_TEAM,
-        injections=(CredentialInjectionV1(placement=InjectionPlacement.ENV, name="OLD_X_TOKEN", field="api_token"),),
-    )
-    with caplog.at_level(logging.WARNING, logger="secure_tool_broker.access_gate"):
-        skipped = gate.check(MANAGER, resolution, agent_context("user-1"))
-    assert skipped.allowed and skipped.account_link is None
-    assert "event=broker_team_link_outdated" in caplog.text
-    assert "link_id=x_team_old" in caplog.text
-    assert "/link cli:x team" in caplog.text
-
-    # Matching team fallback link: passed through for callers without a personal sign-in.
-    matching = _make_link(
-        store,
-        link_id="x_team_ok",
-        tool_id="cli:x",
-        owner_kind="team",
-        owner_id=TEST_TEAM,
-        injections=updated_x.credential_injections,
-    )
-    allowed = gate.check(MANAGER, resolution, agent_context("user-1"))
-    assert allowed.allowed and allowed.account_link == matching

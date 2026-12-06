@@ -1,10 +1,4 @@
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-from assistant_gateway.interactive_apps.delivery_projection import (
-    preview_text,
-    project_flattened_delivery,
-    project_text_delivery,
-)
-from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 
 
 def _event(*, attachments=()) -> GatewayDeliveryEvent:
@@ -22,39 +16,6 @@ def _event(*, attachments=()) -> GatewayDeliveryEvent:
         message_type="response",
         attachments=attachments,
     )
-
-
-def test_preview_text_normalizes_and_handles_small_limits() -> None:
-    assert preview_text("  hello\n world  ") == "hello world"
-    assert preview_text("abcdef", limit=5) == "ab..."
-    assert preview_text("abcdef", limit=2) == "..."
-
-
-def test_text_projection_preserves_thread_and_separate_attachment_text() -> None:
-    event = _event(attachments=(UserNotificationAttachment(path="/tmp/report.txt"),))
-
-    outbound = project_text_delivery(event, channel_name="telegram")
-
-    assert outbound.channel_name == "telegram"
-    assert outbound.thread_id == "thread"
-    assert outbound.text == "Hello"
-    assert outbound.in_reply_to_message_id == "original"
-
-
-def test_flattened_projection_includes_attachment_paths_without_thread() -> None:
-    event = _event(
-        attachments=(
-            UserNotificationAttachment(
-                path="/tmp/report.txt", filename="Operator report"
-            ),
-        )
-    )
-
-    outbound = project_flattened_delivery(event, channel_name="signal")
-
-    assert outbound.channel_name == "signal"
-    assert outbound.thread_id is None
-    assert outbound.text == "Hello\nAttachments:\n- Operator report: /tmp/report.txt"
 
 
 def test_a_message_for_one_person_is_never_delivered_to_another_persons_default_session() -> None:

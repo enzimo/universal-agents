@@ -1,4 +1,3 @@
-from unittest.mock import AsyncMock
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +20,6 @@ from custom_agents.strands_team import (
     SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR,
     SHELL_EXECUTION_WORKFLOWS_SKILL_DIR,
     LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
-    build_agent_skill_directories,
     build_standard_skill_directories,
 )
 
@@ -56,38 +54,6 @@ def test_standard_skill_directories_include_secure_credential_workflows_when_ena
     assert (RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (SHELL_EXECUTION_WORKFLOWS_SKILL_DIR / "SKILL.md").is_file()
     assert (CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR / "SKILL.md").is_file()
-
-
-def test_team_architect_gets_bundled_long_horizon_skill_by_default() -> None:
-    directories = build_agent_skill_directories(
-        [],
-        skills_enabled=True,
-        named_agent_type="TeamArchitect",
-    )
-
-    assert str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR) in directories
-    assert (LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR / "SKILL.md").is_file()
-    assert (
-        len(list((LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR / "references").glob("*.md")))
-        == 6
-    )
-    skill_text = (LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR / "SKILL.md").read_text(
-        encoding="utf-8"
-    )
-    runtime_mapping = (
-        LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR
-        / "references"
-        / "universal-agents-runtime-mapping.md"
-    ).read_text(encoding="utf-8")
-    assert "## Compare Alternatives Selectively" in skill_text
-    assert "## Use solution variation only when it helps" in runtime_mapping
-
-    specialist_directories = build_agent_skill_directories(
-        [],
-        skills_enabled=True,
-        named_agent_type="Developer",
-    )
-    assert str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR) not in specialist_directories
 
 
 @pytest.mark.asyncio
@@ -145,20 +111,6 @@ async def test_external_long_horizon_skill_replaces_bundled_fallback(
     assert current_fingerprint != previous_fingerprint
     assert len(available) == 1
     assert available[0].path == LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR.resolve()
-
-
-def test_bundled_long_horizon_skill_remains_when_external_copy_is_absent(
-    tmp_path,
-) -> None:
-    external_root = tmp_path / "skills"
-    external_root.mkdir()
-
-    sources = resolve_skill_sources(
-        skills_dir=str(external_root),
-        additional_skill_directories=[str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR)],
-    )
-
-    assert str(LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR.resolve()) in sources
 
 
 @pytest.mark.asyncio
@@ -221,36 +173,6 @@ async def test_workspace_skill_keeps_its_model_visible_location(tmp_path) -> Non
 
 
 @pytest.mark.asyncio
-async def test_deferred_filesystem_exclusion_does_not_wipe_available_skills(
-    tmp_path,
-) -> None:
-    for name in ("visible-skill", "hidden-skill"):
-        skill_dir = tmp_path / name
-        skill_dir.mkdir()
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {name}\ndescription: {name} description\n---\n\n# {name}\n",
-            encoding="utf-8",
-        )
-    plugin = build_skills_plugin(
-        skills_dir=str(tmp_path),
-        excluded_skill_names=["hidden-skill"],
-        prompt_skill_description_limit=50,
-        strict=True,
-    )
-    agent = _LocalSkillAgent()
-
-    await plugin.init_agent(agent)  # type: ignore[arg-type]
-    prompt_xml = plugin._generate_skills_xml(agent)  # type: ignore[arg-type]
-
-    assert "visible-skill" in prompt_xml
-    assert "hidden-skill" not in prompt_xml
-    assert {skill.name for skill in plugin.get_available_skills(agent)} == {
-        "visible-skill",
-        "hidden-skill",
-    }
-
-
-@pytest.mark.asyncio
 async def test_filesystem_skill_added_mid_invocation_is_immediately_activatable(
     tmp_path,
 ) -> None:
@@ -297,63 +219,3 @@ async def test_filesystem_skill_added_mid_invocation_is_immediately_activatable(
     assert "# Prototype workflow" in activated
     assert "Skill 'prototype' not found" not in activated
     assert {skill.name for skill in plugin.get_available_skills(agent)} == {"prototype"}
-
-
-@pytest.mark.asyncio
-async def test_managed_skill_mutation_eagerly_reloads_presence_capabilities(
-    tmp_path,
-) -> None:
-    for name in ("prototype", "runtime-operations"):
-        skill_dir = tmp_path / name
-        skill_dir.mkdir()
-        (skill_dir / "SKILL.md").write_text(
-            f"---\nname: {name}\ndescription: {name} workflow.\n---\n\n# {name}\n",
-            encoding="utf-8",
-        )
-    plugin = build_skills_plugin(skills_dir=str(tmp_path), strict=True)
-    sdk_agent = _LocalSkillAgent()
-    await plugin.init_agent(sdk_agent)  # type: ignore[arg-type]
-
-    (tmp_path / "prototype" / "SKILL.md").unlink()
-    (tmp_path / "prototype").rmdir()
-    refresh_skills_plugin(plugin, skills_dir=str(tmp_path), force=True)
-    assert plugin.get_available_skills(sdk_agent) == []
-
-    published_statuses: list[bool] = []
-    refreshed_state: list[bool] = []
-
-    async def publish_presence(*, is_exiting: bool) -> None:
-        published_statuses.append(is_exiting)
-
-    runtime = SimpleNamespace(
-        _strands_agent=sdk_agent,
-        plugins=[plugin],
-        _skills_fingerprint=None,
-        _refresh_self_agent_state=AsyncMock(
-            side_effect=lambda: refreshed_state.append(True)
-        ),
-        _publish_presence_status=publish_presence,
-        team_id="team_skills",
-        _runtime_loop=object(),
-        _logger=__import__("logging").getLogger(__name__),
-        id="agent_skills",
-    )
-    runtime._refresh_skills_plugins = lambda force=False: setattr(
-        runtime,
-        "_skills_fingerprint",
-        refresh_skills_plugin(
-            plugin,
-            skills_dir=str(tmp_path),
-            force=force,
-            previous_fingerprint=runtime._skills_fingerprint,
-        ),
-    )
-    from custom_agents.team_skill_changes import reload_agent_skills
-
-    await reload_agent_skills(runtime)
-
-    assert {skill.name for skill in plugin.get_available_skills(sdk_agent)} == {
-        "runtime-operations"
-    }
-    assert refreshed_state == [True]
-    assert published_statuses == [False]

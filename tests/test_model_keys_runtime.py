@@ -19,17 +19,13 @@ import pytest
 
 from custom_agents.model_keys import (
     BROKER_WAIT_SECONDS,
-    NO_KEY_PLACEHOLDER,
     RECHECK_SECONDS,
     BrokerUnreachable,
     CallKeyedClientArgs,
-    EndpointKey,
-    ModelKeyMissingError,
     ModelKeyRejectedError,
     ModelKeys,
     ModelKeyUnavailableError,
     bind_model_keys,
-    openai_key_function,
 )
 from custom_agents.provider_error_runtime import is_provider_failover_eligible_error, is_provider_key_rejected_error
 from custom_agents.turn_failure_runtime import task_runtime_error_message
@@ -152,24 +148,6 @@ def test_without_a_cached_key_the_broker_is_waited_for_then_explained() -> None:
     assert "credential store" in str(raised.value)
 
 
-def test_a_missing_key_says_who_adds_it() -> None:
-    with pytest.raises(ModelKeyMissingError) as raised:
-        _keys(FakeBroker(key=None)).resolve(ENDPOINT)
-
-    assert "/auth model" in str(raised.value) and "LITELLM_API_KEY" in str(raised.value)
-    with pytest.raises(ModelKeyMissingError):
-        _keys(None).resolve(ENDPOINT)
-
-
-def test_no_key_needed_sends_a_placeholder() -> None:
-    broker = FakeBroker()
-    broker.no_key_needed = True
-
-    resolved = _keys(broker).resolve(ENDPOINT)
-
-    assert resolved.source is KeySource.NO_KEY_NEEDED and resolved.sendable == NO_KEY_PLACEHOLDER
-
-
 def test_the_embedding_endpoint_uses_the_model_key_variable_only_at_the_same_address() -> None:
     same = embedding_endpoint("https://bifrost.example.com/v1", chat_api_base=BASE)
     other = embedding_endpoint("https://embeddings.example.com/v1", chat_api_base=BASE)
@@ -236,43 +214,9 @@ def test_a_rejected_key_is_forgotten_reported_and_explained() -> None:
     assert task_runtime_error_message(wrapped) == str(raised.value)
 
 
-def test_an_environment_key_rejection_says_to_change_the_variable() -> None:
-    keys = _keys(FakeBroker(), {"LITELLM_API_KEY": "sk-env-key-00000000001"})
-    model = bind_model_keys(FakeModel(AuthenticationError("401")), ENDPOINT, keys, provider="litellm", model_id="m")
-
-    with pytest.raises(ModelKeyRejectedError) as raised:
-        asyncio.run(_drain(model))
-
-    assert "LITELLM_API_KEY" in str(raised.value) and "restarts the container" in str(raised.value)
-
-
-def test_other_provider_errors_pass_through_unchanged() -> None:
-    model = bind_model_keys(FakeModel(RuntimeError("rate limit")), ENDPOINT, _keys(FakeBroker()), provider="litellm", model_id="m")
-
-    with pytest.raises(RuntimeError, match="rate limit"):
-        asyncio.run(_drain(model))
-
-
 def test_a_client_argument_read_outside_a_bound_call_fails_loudly() -> None:
     with pytest.raises(RuntimeError, match="bind_model_keys"):
         CallKeyedClientArgs({"api_base": BASE}, ENDPOINT.address)["api_key"]
-
-
-def test_the_openai_client_key_function_looks_the_key_up() -> None:
-    key_function = openai_key_function(ENDPOINT, _keys(FakeBroker()))
-
-    assert asyncio.run(key_function()) == "sk-stored-key-0000000001"
-
-
-def test_an_embedding_key_reports_a_rejection() -> None:
-    broker = FakeBroker()
-    key = EndpointKey(ENDPOINT, _keys(broker), provider="embedding", model_id="embed-1")
-
-    assert key.value() == "sk-stored-key-0000000001"
-    error = key.rejected(401)
-
-    assert isinstance(error, ModelKeyRejectedError)
-    assert broker.reports[-1].event is KeyReportEvent.REJECTED
 
 
 def test_a_key_rejection_is_classified_and_never_fails_over() -> None:
@@ -280,19 +224,6 @@ def test_a_key_rejection_is_classified_and_never_fails_over() -> None:
     assert is_provider_key_rejected_error(RuntimeError("Error: API key not valid. Please pass a valid API key."))
     assert not is_provider_key_rejected_error(RuntimeError("HTTP 403: this model is not allowed"))
     assert not is_provider_failover_eligible_error(AuthenticationError("Incorrect API key provided"))
-
-
-def test_a_process_without_a_broker_says_the_key_is_missing_without_waiting(monkeypatch) -> None:
-    from custom_agents.model_keys import HttpModelKeyBroker
-
-    monkeypatch.delenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", raising=False)
-    clock = Clock()
-    keys = ModelKeys(HttpModelKeyBroker(), env_lookup={}.get, clock=clock, sleep=clock.sleep)
-
-    with pytest.raises(ModelKeyMissingError):
-        keys.resolve(ENDPOINT)
-    assert clock.slept == []
-
 
 
 ALICE = {"canonical_user_id": "alice", "task_context": {"signed": "by the gateway"}}

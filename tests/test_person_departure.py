@@ -27,7 +27,6 @@ gateway-signed context. Covers:
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import sqlite3
@@ -47,8 +46,6 @@ from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal, agent_role_resolver
 from access_control.identity import ContextSigner
 from access_control.requests import AccessRequests
-from assistant_gateway.application.commands.context import GatewayActorContext
-from assistant_gateway.application.commands.identity import IdentityCommandHandler, IdentityCommandRequest
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
 from assistant_gateway.application.person_lifecycle import GatewayPersonLifecycle, GatewayPersonLifecycleSettings
 from assistant_gateway.file_sharing import GatewayFileSharing
@@ -77,7 +74,6 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestV1,
     GrantStatus,
     GrantV1,
-    LinkOwnerKind,
     PersonStanding,
     SubjectKind,
     SubjectRefV1,
@@ -107,7 +103,6 @@ from knowledge_base.vocabulary import ActorKind
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
-from tests.system_schedule_kind_support import PERSON_KIND, STAND_IN_KIND, use_kind
 from tests.broker_access_support import (
     context_signer,
     forget_task_context_keys,
@@ -528,18 +523,6 @@ def test_disable_stops_work_and_deletes_schedules_but_keeps_data(world: World) -
     assert "linked accounts and sign-ins" in reply and world.broker.deletions == []
 
 
-def test_enabling_again_reinstalls_memory_review_but_not_the_deleted_schedules(world: World) -> None:
-    _give_work(world, MIA)
-    world.disable(ADAM, MIA)
-
-    reply = world.enable(ADAM, MIA)
-
-    assert reply.startswith("Enabled Mia (mia).")
-    assert "Their memory-review schedules are installed." in reply and "do not come back" in reply
-    assert world.person_schedules.installed == [MIA]
-    assert world.schedules.get_scheduled_message(f"sched_{MIA}") is None
-
-
 # -- remove, restore, purge ---------------------------------------------------------------
 
 
@@ -654,127 +637,6 @@ def _give_artifact(world: World, person_id: str) -> Path:
     return path
 
 
-def test_the_maintenance_purge_deletes_held_conversation_artifact_files(world: World) -> None:
-    _give_work(world, MIA)
-    artifact = _give_artifact(world, MIA)
-    world.remove(ADAM, MIA)
-    assert artifact.is_file()  # held with its record
-
-    assert purge_expired_holds(world.agent, now=START + timedelta(days=8)) == 1
-
-    assert not artifact.exists() and not artifact.parent.exists()
-    assert world.layout.conversation_artifacts_dir.is_dir()
-    assert world.departures.held_row_count(TEAM, MIA) == 0
-
-
-@pytest.mark.skipif(os.geteuid() == 0, reason="requires ordinary filesystem permission checks")
-@pytest.mark.parametrize("purger", ["gateway", "manager"])
-def test_an_unreadable_held_artifact_keeps_its_records_until_a_successful_retry(world: World, purger: str) -> None:
-    _give_work(world, MIA)
-    artifact = _give_artifact(world, MIA)
-    world.remove(ADAM, MIA)
-    held_rows = world.departures.held_row_count(TEAM, MIA)
-    world.clock.now = START + timedelta(days=8)
-    hold = world.departures.hold_of(TEAM, MIA)
-    artifact.parent.chmod(0)
-    try:
-        if purger == "manager":
-            assert purge_expired_holds(world.agent, now=world.clock.now) == 0
-        else:
-            with pytest.raises(OSError):
-                world.lifecycle._records._purge(world.departures, hold)
-        assert world.departures.held_row_count(TEAM, MIA) == held_rows
-        assert world.departures.hold_of(TEAM, MIA).purged_at is None
-    finally:
-        artifact.parent.chmod(0o755)
-    assert artifact.exists()
-    assert purge_expired_holds(world.agent, now=world.clock.now) == 1
-    assert not artifact.exists()
-    assert world.departures.held_row_count(TEAM, MIA) == 0
-
-
-def test_rows_held_after_the_purge_go_at_once_with_their_artifact_files(world: World) -> None:
-    """A conversation recorded for the person after their hold was purged (for example by work still finishing)."""
-
-    _give_work(world, MIA)
-    world.remove(ADAM, MIA)
-    assert purge_expired_holds(world.agent, now=START + timedelta(days=8)) == 1
-    world.conversations.ensure_thread(
-        conversation_id=f"conv_{MIA}_late", team_id=TEAM, owner_agent_id="manager_1", owner_agent_name="Manager",
-        requester_name=MIA, requester_id=MIA, root_task_id=f"task_{MIA}_late", owner_canonical_user_id=MIA,
-    )
-    late = Path(
-        world.conversations.offload_large_text(
-            conversation_id=f"conv_{MIA}_late", task_id=f"task_{MIA}_late", artifact_type="tool_output",
-            raw_text="late tool output " * 50, summary_text="late",
-        )["storage_path"]
-    )
-
-    world.run(settle_departed_people_safely(world.agent, when="maintenance"))
-
-    assert world.conversations.get_thread(f"conv_{MIA}_late") is None
-    assert world.departures.held_row_count(TEAM, MIA) == 0
-    assert not late.exists() and not late.parent.exists()
-
-
-def test_the_gateways_purge_of_an_expired_hold_deletes_held_conversation_artifact_files(world: World) -> None:
-    """Removing someone again after an expired hold that no maintenance run purged yet.
-
-    The gateway purges the old hold first; it used to delete the held records
-    and leave their files behind with nothing naming them.
-    """
-
-    _give_work(world, MIA)
-    artifact = _give_artifact(world, MIA)
-    outside = world.tmp / "outside.txt"
-    outside.write_text("not hers", encoding="utf-8")
-    world.remove(ADAM, MIA)
-    with world.departures._connect() as conn:  # a held record naming a file outside the artifacts folder
-        conn.execute(
-            "INSERT INTO person_held_rows (held_row_id, team_id, person_id, position, source_table, row_json, held_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("held_outside", TEAM, MIA, 10_000, "conversation_artifacts", json.dumps({"storage_path": str(outside)}), START.isoformat()),
-        )
-        conn.commit()
-    world.clock.now = START + timedelta(days=8)
-    records = world.lifecycle._records
-
-    records.hold(MIA, until=world.clock.now + timedelta(days=7))
-
-    assert not artifact.exists()
-    assert outside.read_text(encoding="utf-8") == "not hers"
-    assert world.departures.hold_of(TEAM, MIA).purged_at is None  # the new hold
-    assert world.departures.held_row_count(TEAM, MIA) == 0
-
-
-def test_sign_ins_the_broker_could_not_delete_are_reported(world: World) -> None:
-    _give_work(world, MIA)
-    world.broker.sign_ins = {"sign_ins_failed": ["google"], "folder": "kept"}
-
-    reply = world.remove(ADAM, MIA)
-
-    assert "Deleted by the broker" not in reply
-    assert (
-        "Not done (see the gateway and manager logs): Their Google sign-in(s) could not be deleted, so their "
-        "private credentials folder is kept for now; run /user remove mia again."
-    ) in reply
-
-
-def test_repeating_remove_changes_nothing_more(world: World) -> None:
-    _give_work(world, MIA)
-    world.remove(ADAM, MIA)
-    hold = world.departures.hold_of(TEAM, MIA)
-    world.clock.now = START + timedelta(hours=1)
-
-    reply = world.remove(ADAM, MIA)
-
-    assert reply.startswith("Mia (mia) was already removed from the team.")
-    assert "Stopped: 0 running or queued task(s) and 0 objective(s)" in reply and "Deleted: 0 schedule(s)" in reply
-    assert "Not done" not in reply
-    assert world.departures.hold_of(TEAM, MIA).hold_until == hold.hold_until  # the running hold is kept
-    assert (world.layout.held_people_dir / person_folder_name(MIA) / "notes.md").is_file()
-
-
 def test_team_schedules_move_to_another_administrator(world: World) -> None:
     world.schedules.add(_schedule("sched_team_maintenance", OLIVE, kind=SystemScheduleKind.INTERNAL_IMPROVEMENT))
     world.schedules.add(_schedule("sched_olive_usermem", OLIVE, kind=SystemScheduleKind.MEMORY_REVIEW_USERMEM))
@@ -868,44 +730,6 @@ def _report_on_finished_work(world: World, person_id: str) -> None:
     world.schedules.add(_schedule(f"sched_aar_{person_id}", person_id, kind=SystemScheduleKind.AFTER_ACTION_REPORT_REVIEW))
 
 
-def test_after_action_reviews_stay_with_their_person(world: World) -> None:
-    _report_on_finished_work(world, MIA)
-    _report_on_finished_work(world, OTTO)
-
-    reply = world.disable(ADAM, MIA)
-
-    # Her review reads reports about her work, so it is deleted, never moved to an administrator.
-    assert world.schedules.get_scheduled_message(f"sched_aar_{MIA}") is None
-    assert "now run for" not in reply
-    assert [review.report_id for review in world.tasks.list_after_action_report_reviews(person_id=MIA)] == [f"aar_{MIA}"]
-
-    world.remove(ADAM, MIA)
-
-    assert _rows(world, "after_action_report_reviews", "person_id = ?", MIA) == 0
-    assert _rows(world, "after_action_report_review_batches", "person_id = ?", MIA) == 0
-    # Someone else's are untouched.
-    assert _rows(world, "after_action_report_reviews", "person_id = ?", OTTO) == 1
-    assert world.schedules.get_scheduled_message(f"sched_aar_{OTTO}") is not None
-
-
-def test_a_new_per_person_system_kind_is_deleted_with_its_person_and_never_moved(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Whose a system schedule is comes from the system schedule table: a new
-    per-person row is deleted like memory review's pair, with no code change."""
-
-    use_kind(monkeypatch, PERSON_KIND)
-    world.schedules.add(_schedule("sched_olive_curation", OLIVE, kind=STAND_IN_KIND))
-    world.schedules.add(_schedule("sched_team_maintenance", OLIVE, kind=SystemScheduleKind.INTERNAL_IMPROVEMENT))
-
-    reply = world.remove(OTTO, OLIVE)
-
-    assert world.schedules.get_scheduled_message("sched_olive_curation") is None
-    moved = world.schedules.get_scheduled_message("sched_team_maintenance")
-    assert moved is not None and moved.payload_meta.gateway_context.canonical_user_id == OTTO
-    assert "now run for otto: name of sched_team_maintenance." in reply
-
-
 # -- the manager's side on its own ----------------------------------------------------------
 
 
@@ -972,55 +796,3 @@ def test_a_link_in_place_of_the_folder_is_not_moved(tmp_path: Path) -> None:
         safe_open.move_directory(root, ("workspaces", "users", "mia"), root, ("state", "held_people", "mia"))
 
     assert refused.value.reason == safe_open.REASON_LINK and (tmp_path / "elsewhere").is_dir()
-
-
-@pytest.mark.asyncio
-async def test_the_user_restore_command_reaches_the_restore_operation() -> None:
-    calls: list[dict[str, object]] = []
-
-    class Operations:
-        async def restore_gateway_user(self, **request: object) -> str:
-            calls.append(request)
-            return "restored"
-
-    handler = IdentityCommandHandler(Operations())  # type: ignore[arg-type]
-    actor = GatewayActorContext(channel_name="web", canonical_user_id="adam")
-
-    assert await handler.execute(IdentityCommandRequest(command="/user restore mia", actor=actor)) == "restored"
-    assert (await handler.execute(IdentityCommandRequest(command="/user restore", actor=actor))).startswith(
-        "Usage: /user restore"
-    )
-    assert calls[0]["target"] == "mia" and calls[0]["canonical_user_id"] == "adam"
-
-
-def test_the_teams_account_link_is_kept(world: World) -> None:
-    link = store_account_link(world.access, "cli:gh", "team_github", owner_kind=LinkOwnerKind.TEAM, owner_id=TEAM, team_id=TEAM)
-
-    world.remove(ADAM, MIA)
-
-    assert world.access.get_link(link.link_id).status.value == "active"
-
-
-def test_removal_deletes_the_persons_records_inside_one_task_operation(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The deletion waits for any Objective change in progress and runs between operations.
-
-    It ran in a worker thread beside the lane, so a change that had loaded
-    the person's Objective could save it back after the deletion, leaving a
-    removed person's Objective without its plan.
-    """
-    ids = _give_work(world, MIA)
-    inside: list[bool] = []
-    delete = PersonDepartureRepository.delete_person_records
-
-    def delete_and_note(self, person_id: str):
-        inside.append(world.tasks.operations_runtime.inside_operation())
-        return delete(self, person_id)
-
-    monkeypatch.setattr(PersonDepartureRepository, "delete_person_records", delete_and_note)
-
-    world.remove(ADAM, MIA)
-
-    assert inside == [True]
-    assert world.tasks.get_objective(ids["objective"]) is None

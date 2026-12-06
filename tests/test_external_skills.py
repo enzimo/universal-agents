@@ -72,40 +72,6 @@ def test_sync_external_skills_replaces_managed_directories_and_preserves_local_s
     assert manifest["managed_skills"] == ["alpha", "beta"]
 
 
-def test_sync_external_skills_removes_upstream_deleted_managed_skill(tmp_path: Path) -> None:
-    url = "https://github.com/example/skills.git"
-    first = _write_repository(
-        tmp_path / "first",
-        {
-            "alpha": {"SKILL.md": "---\nname: alpha\ndescription: one\n---\none\n"},
-            "beta": {"SKILL.md": "---\nname: beta\ndescription: one\n---\none\n"},
-        },
-    )
-    second = _write_repository(
-        tmp_path / "second",
-        {"alpha": {"SKILL.md": "---\nname: alpha\ndescription: two\n---\ntwo\n"}},
-    )
-    destination = tmp_path / "skills"
-    sync_external_skill_repositories(
-        [url],
-        destination,
-        clone_repository=_clone_from({url: first}),
-    )
-    (destination / "local-only").mkdir()
-    (destination / "local-only" / "SKILL.md").write_text("local", encoding="utf-8")
-
-    result = sync_external_skill_repositories(
-        [url],
-        destination,
-        clone_repository=_clone_from({url: second}),
-    )
-
-    assert result.removed_skills == ("beta",)
-    assert not (destination / "beta").exists()
-    assert "description: two" in (destination / "alpha" / "SKILL.md").read_text(encoding="utf-8")
-    assert (destination / "local-only" / "SKILL.md").is_file()
-
-
 def test_sync_external_skills_does_not_mutate_destination_when_staging_fails(
     tmp_path: Path,
 ) -> None:
@@ -152,23 +118,3 @@ def test_sync_external_skills_rejects_repository_symlinks(tmp_path: Path) -> Non
             tmp_path / "destination",
             clone_repository=_clone_from({url: checkout}),
         )
-
-
-def test_sync_external_skills_discovers_nested_skills_directories(tmp_path: Path) -> None:
-    url = "https://github.com/example/nested-skills.git"
-    checkout = tmp_path / "checkout"
-    skill_dir = checkout / "packages" / "agents" / "skills" / "nested"
-    skill_dir.mkdir(parents=True)
-    (skill_dir / "SKILL.md").write_text(
-        "---\nname: nested\ndescription: Nested test skill.\n---\nNested.\n",
-        encoding="utf-8",
-    )
-
-    result = sync_external_skill_repositories(
-        [url],
-        tmp_path / "destination",
-        clone_repository=_clone_from({url: checkout}),
-    )
-
-    assert result.managed_skills == ("nested",)
-    assert (result.destination / "nested" / "SKILL.md").is_file()

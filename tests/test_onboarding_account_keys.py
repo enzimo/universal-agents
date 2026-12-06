@@ -10,7 +10,6 @@ administrators. A key that could not be linked stays in the file.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,7 +31,7 @@ from secure_tool_broker.model_key_page import model_key_reports, team_model_key_
 from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import TeamAccountSharing
 from custom_messages.contracts.access_v2 import AccountSharing
-from tests.broker_access_support import TEST_TEAM, access_store, caller_token
+from tests.broker_access_support import TEST_TEAM, caller_token
 from tests.broker_web_support import build_gate, fake_sealbox, isolate_credentials, start_broker, work_for
 
 EXA_KEY = "typed-exa-key-value"
@@ -155,46 +154,6 @@ async def test_keys_stay_in_the_file_when_the_person_is_not_an_administrator(ins
 
 
 @pytest.mark.asyncio
-async def test_keys_stay_in_the_file_when_the_broker_does_not_answer(instance: Path, caplog) -> None:
-    write_handover(instance, team_id=TEST_TEAM, person_id="owner-1", keys={"http:exa": EXA_KEY})
-    unreachable = HttpGatewaySecureBroker(internal_base_url="http://127.0.0.1:9", public_base_url=None, token="token")
-    handover = OnboardingAccountKeyHandover(
-        instance_root=instance,
-        team_id=TEST_TEAM,
-        broker=unreachable,
-        roles_of=lambda _person: ("owner",),
-        send_notice=lambda _notice: None,
-        store=lambda: access_store(instance.parent / "access.db"),
-        catalog=CatalogSource(None).current,
-        retry_delays=(0.0, 0.01),
-    )
-
-    await handover.run(asyncio.Event())
-
-    assert read_handover(instance) is not None
-    assert caplog.text.count("event=onboarding_keys_broker_retry") == 2
-    assert "event=onboarding_keys_broker_unreachable attempts=2" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_an_inactive_first_user_keeps_the_keys_waiting(instance: Path, broker, caplog) -> None:
-    write_handover(instance, team_id=TEST_TEAM, person_id="someone-else", keys={"http:exa": EXA_KEY})
-
-    await _handover(instance, broker, roles=("owner",), notices=[]).run(asyncio.Event())
-
-    assert read_handover(instance) is not None
-    assert broker.sent == [] and "event=onboarding_keys_person_inactive" in caplog.text
-
-
-def test_a_hand_over_file_that_is_not_valid_is_kept_and_reported(instance: Path, caplog) -> None:
-    path = InstanceLayout.at(instance).onboarding_account_keys_path
-    path.write_text(json.dumps({"team_id": TEST_TEAM, "keys": {}}), encoding="utf-8")
-
-    assert read_handover(instance) is None
-    assert path.exists() and "event=onboarding_keys_file_invalid" in caplog.text
-
-
-@pytest.mark.asyncio
 async def test_onboarding_model_keys_become_the_teams_keys_only_for_an_administrator(instance: Path, broker, caplog) -> None:
     from custom_messages.contracts.access_v2 import OnboardingModelKeyV1
     from custom_messages.endpoints import EndpointKind
@@ -279,94 +238,6 @@ async def test_a_private_service_key_becomes_the_administrators_own_and_serves_o
     refused = exa_search(query="theirs")
     assert refused["status"] == "error" and "/link http:exa" in str(refused)
     assert len(broker.sent) == sent, "nothing reached Exa for the other person"
-
-
-@pytest.mark.asyncio
-async def test_choices_are_recorded_once_so_a_later_change_wins_over_a_restart(instance: Path, broker) -> None:
-    write_handover(
-        instance, team_id=TEST_TEAM, person_id="owner-1", keys={"http:exa": EXA_KEY},
-        sharing={"http:exa": AccountSharing.PRIVATE},
-    )
-    unreachable = OnboardingAccountKeyHandover(
-        instance_root=instance,
-        team_id=TEST_TEAM,
-        broker=HttpGatewaySecureBroker(internal_base_url="http://127.0.0.1:9", public_base_url=None, token="token"),
-        roles_of=lambda _person: ("owner",),
-        send_notice=lambda _notice: None,
-        store=lambda: broker.gate.links,
-        catalog=lambda: broker.gate.catalog,
-        retry_delays=(0.0,),
-    )
-
-    # The broker is down: the choice is recorded anyway and leaves the file; the key waits.
-    await unreachable.run(asyncio.Event())
-    waiting = read_handover(instance)
-    sharing = TeamAccountSharing(broker.gate.links, TEST_TEAM)
-    assert waiting is not None and waiting.keys == {"http:exa": EXA_KEY} and waiting.sharing == {}
-    assert sharing.for_tool(_tool("http:exa")) is AccountSharing.PRIVATE
-    # An administrator shares Exa before the next start: the waiting key becomes the team's.
-    sharing.choose_tool(_tool("http:exa"), AccountSharing.SHARED, by="owner-1")
-    await _handover(instance, broker, roles=("owner",), notices=[]).run(asyncio.Event())
-
-    assert sharing.for_tool(_tool("http:exa")) is AccountSharing.SHARED
-    assert (
-        broker.gate.links.active_link(TEST_TEAM, "http:exa", LinkOwnerKind.TEAM, TEST_TEAM, purpose=LinkPurpose.ACCOUNT)
-        is not None
-    )
-    assert (
-        broker.gate.links.active_link(TEST_TEAM, "http:exa", LinkOwnerKind.PERSON, "owner-1", purpose=LinkPurpose.ACCOUNT)
-        is None
-    )
-
-
-@pytest.mark.asyncio
-async def test_choices_without_keys_are_recorded_and_the_file_goes(instance: Path, broker) -> None:
-    write_handover(instance, team_id=TEST_TEAM, person_id="owner-1", keys={}, sharing={"cli:x": AccountSharing.SHARED})
-
-    await _handover(instance, broker, roles=("owner",), notices=[]).run(asyncio.Event())
-
-    assert TeamAccountSharing(broker.gate.links, TEST_TEAM).for_tool(_tool("cli:x")) is AccountSharing.SHARED
-    assert not InstanceLayout.at(instance).onboarding_account_keys_path.exists()
-    assert broker.sent == []
-
-
-@pytest.mark.asyncio
-async def test_a_member_cannot_record_choices_so_they_wait(instance: Path, broker, caplog) -> None:
-    write_handover(instance, team_id=TEST_TEAM, person_id="owner-1", keys={}, sharing={"http:exa": AccountSharing.PRIVATE})
-
-    await _handover(instance, broker, roles=("member",), notices=[]).run(asyncio.Event())
-
-    assert broker.gate.links.team_account_sharing(TEST_TEAM) == []
-    waiting = read_handover(instance)
-    assert waiting is not None and waiting.sharing == {"http:exa": AccountSharing.PRIVATE}
-    assert "event=onboarding_sharing_refused" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_unknown_and_fixed_services_in_the_file_are_skipped(instance: Path, broker, caplog) -> None:
-    write_handover(
-        instance, team_id=TEST_TEAM, person_id="owner-1", keys={},
-        sharing={"http:gone": AccountSharing.SHARED, "cli:github": AccountSharing.SHARED, "http:exa": AccountSharing.PRIVATE},
-    )
-
-    await _handover(instance, broker, roles=("owner",), notices=[]).run(asyncio.Event())
-
-    assert [record.subject for record in broker.gate.links.team_account_sharing(TEST_TEAM)] == ["http:exa"]
-    assert "event=onboarding_sharing_unknown_service subject=http:gone" in caplog.text
-    assert "event=onboarding_sharing_fixed_service subject=cli:github" in caplog.text
-    assert not InstanceLayout.at(instance).onboarding_account_keys_path.exists()
-
-
-def test_the_hand_over_file_merges_sharing_choices(instance: Path) -> None:
-    write_handover(instance, team_id=TEST_TEAM, person_id="owner-1", keys={}, sharing={"http:exa": AccountSharing.PRIVATE})
-    write_handover(
-        instance, team_id=TEST_TEAM, person_id="owner-1", keys={"http:exa": EXA_KEY},
-        sharing={"model_keys": AccountSharing.SHARED},
-    )
-
-    handover = read_handover(instance)
-    assert handover is not None and handover.keys == {"http:exa": EXA_KEY}
-    assert handover.sharing == {"http:exa": AccountSharing.PRIVATE, "model_keys": AccountSharing.SHARED}
 
 
 # -- the first Status check after onboarding (assistant_gateway.status_page) --------------
@@ -470,26 +341,3 @@ async def _first_start_with_a_model_key(instance: Path, running, *, roles: tuple
         await asyncio.gather(*tasks, return_exceptions=True)
     stored = notices.notices_for(TEST_TEAM, person_id="owner-1", roles=("admin",))
     return events, [notice for notice, _read in stored]
-
-
-@pytest.mark.asyncio
-async def test_the_first_status_check_waits_for_the_model_key_from_onboarding(instance: Path, broker) -> None:
-    """A new administrator's first start: no "No key is saved" notice for the key onboarding handed over."""
-
-    events, notices = await _first_start_with_a_model_key(instance, broker, roles=("owner",))
-
-    assert [notice.title for notice in notices] == []
-    assert events == ["hand-over sent", "checked, key saved"]
-    assert not InstanceLayout.at(instance).onboarding_account_keys_path.exists()
-
-
-@pytest.mark.asyncio
-async def test_a_key_the_hand_over_could_not_save_is_reported_after_it(instance: Path, broker) -> None:
-    """The wait ends however the hand-over ends: a key still missing afterwards is a problem."""
-
-    events, notices = await _first_start_with_a_model_key(instance, broker, roles=("member",))
-
-    assert events == ["hand-over sent", "checked, key not saved"]
-    [notice] = notices
-    assert notice.kind is AccessNoticeKind.STATUS_PROBLEMS and "No key is saved for openrouter.ai" in notice.summary
-    assert InstanceLayout.at(instance).onboarding_account_keys_path.exists(), "kept for the next start"

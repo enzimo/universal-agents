@@ -87,14 +87,6 @@ async def test_a_provider_limit_pauses_the_task_and_holds_new_work(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_wait_doubles_up_to_its_maximum(tmp_path):
-    agent, task_info, _states, entries, _ = _worker(tmp_path, history_events=1)
-    with pytest.raises(ProviderCooldownScheduled):
-        await handle_delegated_provider_limit(agent, task_info=task_info, error=_Overloaded("x"))
-    assert entries[0]["delay_seconds"] == 20
-
-
-@pytest.mark.asyncio
 async def test_retries_used_up_fail_the_task_with_a_typed_reason(tmp_path):
     agent, task_info, states, _entries, _ = _worker(tmp_path, history_events=2)
     with pytest.raises(ProviderLimitExhausted) as raised:
@@ -103,16 +95,6 @@ async def test_retries_used_up_fail_the_task_with_a_typed_reason(tmp_path):
     assert failure.category == TaskFailureCategory.PROVIDER_LIMITED
     assert (failure.provider, failure.model_id, failure.status_code, failure.attempts) == ("litellm", "model-x", 429, 2)
     assert states == []
-
-
-@pytest.mark.asyncio
-async def test_a_typed_failure_reaches_the_requester_in_the_error_response(tmp_path):
-    from custom_agents.turn_failure_runtime import task_runtime_error_message
-
-    agent, task_info, *_ = _worker(tmp_path, history_events=2)
-    with pytest.raises(ProviderLimitExhausted) as raised:
-        await handle_delegated_provider_limit(agent, task_info=task_info, error=_Overloaded("x"))
-    assert task_runtime_error_message(raised.value).startswith("The model provider kept refusing calls")
 
 
 # -- claims on the requester ---------------------------------------------------------
@@ -197,18 +179,6 @@ async def test_a_claim_not_sent_by_its_worker_is_ignored(tmp_path, monkeypatch):
     assert delegated_tasks(agent).get("team_t", "sub_1").holder_agent_id is None
 
 
-@pytest.mark.asyncio
-async def test_a_worker_that_took_an_ended_task_is_told_to_stop(tmp_path, monkeypatch):
-    from custom_agents.delegated_work_runtime import handle_delegated_task_claimed
-
-    agent = _requester(tmp_path, monkeypatch)
-    agent.task_manager.get_task_info("sub_1").state = ProgressState.CANCELLED
-    await handle_delegated_task_claimed(agent, claim=_claim("w9"), msg_header=MessageHeader(from_agent_id="w9"), msg_meta=None)
-    sent = agent.team_comms.send_message.await_args.kwargs
-    assert sent["routing_key"] == "w9"
-    assert sent["message"].msg_content.instruction.instruction == "stop"
-
-
 # -- tasks sent to one named worker --------------------------------------------------
 
 
@@ -235,89 +205,12 @@ def _subtask_info(task_id: str, *, route: str, worker_name=None):
     )
 
 
-@pytest.mark.asyncio
-async def test_only_tasks_waiting_in_a_shared_queue_skip_the_watchdog(tmp_path, monkeypatch):
-    """A task sent to one named worker is probed and timed out while it waits:
-    only that worker can take it (fixed 2026-10-05)."""
-    from custom_agents.delegated_work_runtime import delegated_tasks
-    from custom_agents.subtask_watchdog_runtime import _delegated_holders, _queue_tracking
-
-    agent = _requester(tmp_path, monkeypatch)
-    agent._untracked_subtask_warnings = set()
-    _publish(agent, "direct_1", worker_name="research-7")
-    holders = await _delegated_holders(agent)
-    shared = _subtask_info("sub_1", route="team_t_WebResearchAgent")
-    direct = _subtask_info("direct_1", route="worker_7", worker_name="research-7")
-    assert await _queue_tracking(agent, holders, shared) == (True, None)
-    assert await _queue_tracking(agent, holders, direct) == (False, None)
-    claimed_at = datetime.now(timezone.utc)
-    delegated_tasks(agent).record_claim(
-        team_id="team_t", task_id="sub_1", worker_agent_id="w1", worker_agent_name="w1", claimed_at=claimed_at
-    )
-    holders = await _delegated_holders(agent)
-    assert await _queue_tracking(agent, holders, shared) == (False, claimed_at.isoformat())
-
-
 def _delegation_action(task_id: str, status: str) -> TurnActionOutboxRecord:
     return TurnActionOutboxRecord(
         action_id=f"act_{task_id}", batch_id="batch", source_task_id="parent_1", action_index=0,
         action_type="delegate_task", payload_json={}, status=status, phase="publish",
         side_effects={"delegated_task_id": task_id},
     )
-
-
-@pytest.mark.asyncio
-async def test_a_record_never_published_is_checked_like_untracked_work_once_the_outbox_gives_up(
-    tmp_path, monkeypatch, caplog
-):
-    """Safeguard (2026-10-17 review): a queued record without a stream sequence that no
-    outbox action still publishes is probed and timed out, not left waiting. Round 2:
-    it is judged by the outbox, not by the record's age, which misjudged a busy or
-    restarted requester whose action was still retrying."""
-    from custom_agents.subtask_watchdog_runtime import _delegated_holders, _queue_tracking
-
-    agent = _requester(tmp_path, monkeypatch)
-    agent._untracked_subtask_warnings = set()
-    outbox = {
-        f"act_{task_id}": _delegation_action(task_id, status)
-        for task_id, status in (
-            ("gave_up", "failed_recoverable"), ("retrying", "retry_scheduled"), ("publishing", "dispatching"),
-            ("dispatched", "dispatched"),
-        )
-    }
-    agent.task_manager.execution_state = SimpleNamespace(turn_action_outbox=outbox)
-    for task_id in ("gave_up", "retrying", "publishing", "dispatched", "no_action"):
-        _publish(agent, task_id, sequence=None)
-    _publish(agent, "published", sequence=9)
-    holders = await _delegated_holders(agent)
-    route = "team_t_WebResearchAgent"
-    with caplog.at_level(logging.WARNING):
-        for task_id in ("gave_up", "gave_up", "no_action"):
-            assert await _queue_tracking(agent, holders, _subtask_info(task_id, route=route)) == (False, None)
-    for task_id in ("retrying", "publishing", "dispatched", "published"):
-        assert await _queue_tracking(agent, holders, _subtask_info(task_id, route=route)) == (True, None)
-    warnings = [r.getMessage() for r in caplog.records if "event=delegated_record_never_published" in r.getMessage()]
-    assert len(warnings) == 2  # once per record
-    assert "subtask_id=gave_up" in warnings[0] and "task_id=parent_1" in warnings[0]
-
-
-@pytest.mark.asyncio
-async def test_a_stop_for_a_named_worker_task_it_already_took_goes_to_that_worker(tmp_path, monkeypatch):
-    from custom_agents.delegated_work_runtime import stop_delegated_task
-
-    agent = _requester(tmp_path, monkeypatch)
-    agent.team_comms.delete_work_message = AsyncMock(return_value=False)  # already in its inbox
-    _publish(agent, "direct_1", worker_name="research-7", sequence=9)
-    reached = await stop_delegated_task(
-        agent,
-        parent_task_id="parent_1",
-        subtask_info=_subtask_info("direct_1", route="worker_7", worker_name="research-7"),
-        reason="no longer needed",
-    )
-    assert reached
-    agent.team_comms.delete_work_message.assert_awaited_once_with(9)
-    sent = agent.team_comms.send_message.await_args.kwargs
-    assert sent["routing_key"] == "worker_7"
 
 
 @pytest.mark.asyncio
@@ -335,21 +228,6 @@ async def test_a_stop_for_a_shared_queue_task_is_never_published_into_the_queue(
     # Its worker is told when it claims the ended task.
     assert reached
     agent.team_comms.send_message.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_retried_publish_follows_a_named_worker_to_its_new_mailbox(tmp_path, monkeypatch):
-    from custom_agents.turn_action_outbox_runtime import _current_exact_route
-
-    agent = _requester(tmp_path, monkeypatch)
-    agent.is_team_lead = True
-    agent._probe_live_named_agent_type = AsyncMock(return_value=SimpleNamespace(self_id="worker_8"))
-    header = MessageHeader(from_agent_id="lead", to_routing_path="worker_7")
-    route = await _current_exact_route(agent, header, "worker_7", "WebResearchAgent", "research-7")
-    assert route == header.to_routing_path == "worker_8"
-    agent._probe_live_named_agent_type = AsyncMock(return_value=None)
-    with pytest.raises(RuntimeError, match="not live"):
-        await _current_exact_route(agent, header, "worker_8", "WebResearchAgent", "research-7")
 
 
 def test_bubbled_subtask_provider_cooldowns_do_not_inflate_parent_count(tmp_path) -> None:

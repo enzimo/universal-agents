@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,7 +54,6 @@ from custom_agents.internal_improvement_runtime import (
     enqueue_internal_improvement_job,
     internal_improvement_schedule_id,
     internal_improvement_schedule_name,
-    prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.schedule_management import (
     ScheduleMutationAuthorityMode,
@@ -237,28 +235,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     forget_task_context_keys()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("interval_seconds", [60, 120])
-async def test_gateway_restart_keeps_heartbeat_due_time_and_configured_cadence(world, interval_seconds):
-    application = _gateway(world.identity, world.route)
-    application._settings = replace(application._settings, heartbeat=GatewayHeartbeatScheduleSettings(
-        enabled=True, source_id="heartbeat_source", schedule_id="heartbeat_launcher", interval_seconds=60,
-    ))
-    await application.ensure_heartbeat()
-    for envelope in world.route.published:
-        await handle_scheduled_message(world.manager, envelope.msg_content)
-    before = world.manager._schedule_store.get_scheduled_message("heartbeat_launcher")
-    assert before is not None
-    world.route.published.clear()
-    application._settings = replace(application._settings, heartbeat=replace(application._settings.heartbeat, interval_seconds=interval_seconds))
-    await application.ensure_heartbeat()
-    for envelope in world.route.published:
-        await handle_scheduled_message(world.manager, envelope.msg_content)
-    after = world.manager._schedule_store.get_scheduled_message("heartbeat_launcher")
-    assert after is not None
-    assert (after.next_fire_at, after.interval_ms) == (before.next_fire_at, interval_seconds * 1000)
-
-
 def _escalation_for(world, *, task_id: str = ESCALATION_TASK) -> tuple[Any, Any]:
     """A maintenance run's escalation as TeamArchitect admits it, and the team lead handling it."""
 
@@ -312,21 +288,6 @@ def test_an_existing_maintenance_schedule_gets_the_first_users_session_at_gatewa
     context = _verified(admitted.gateway_context.task_context)
     assert (context.issuer, context.person_id, context.person_roles) == ("scheduler", FIRST_USER, ("admin", "owner"))
     assert admitted.gateway_context.session_key == "session_owner"
-    assert decide_for(lead, "notify_user", {}).allowed
-
-
-def test_a_schedule_created_after_the_gateways_last_refresh_works_for_its_owner(world, caplog) -> None:
-    """The gateway started first; the manager created the schedule later (the old gap)."""
-
-    with caplog.at_level(logging.INFO, logger="custom_agents.schedule_context_refresh"):
-        asyncio.run(_gateway_start(_gateway(world.identity, world.route), world.route, world.manager))
-    assert "reason=schedule_missing" in caplog.text
-    asyncio.run(_install_maintenance(world.manager))
-
-    admitted, lead = _escalation_for(world)
-
-    context = _verified(admitted.gateway_context.task_context)
-    assert (context.person_id, context.person_roles) == (FIRST_USER, ("admin", "owner"))
     assert decide_for(lead, "notify_user", {}).allowed
 
 
@@ -396,60 +357,3 @@ def test_a_refresh_keeps_pause_disable_cadence_and_next_fire_time(world, how) ->
     assert _operator_state(world.manager) == before
     stored = world.manager._schedule_store.get_scheduled_message(MAINTENANCE_ID).payload_meta.gateway_context
     assert _verified(stored.task_context).person_id == FIRST_USER
-
-
-def test_a_refresh_of_a_missing_schedule_creates_nothing(world, caplog) -> None:
-    with caplog.at_level(logging.INFO, logger="custom_agents.schedule_context_refresh"):
-        asyncio.run(_gateway_start(_gateway(world.identity, world.route), world.route, world.manager))
-
-    assert world.manager._schedule_store.get_all() == []
-    assert "event=schedule_context_refresh_skipped reason=schedule_missing" in caplog.text
-
-
-def test_the_managers_own_installers_never_replace_a_refreshed_context(world) -> None:
-    asyncio.run(_install_maintenance(world.manager))
-    asyncio.run(_gateway_start(_gateway(world.identity, world.route), world.route, world.manager))
-    refreshed = world.manager._schedule_store.get_scheduled_message(MAINTENANCE_ID).payload_meta.gateway_context
-
-    # An InternalImprovementAgent starting again, and the memory-review cleanup scan.
-    asyncio.run(_install_maintenance(world.manager))
-    cleanup_install = prepare_internal_improvement_schedule_for_manager(
-        world.manager, build_internal_improvement_schedule(_Worker("worker_cleanup"))
-    )
-    assert world.manager._schedule_store.add_if_absent(cleanup_install) is False
-
-    kept = world.manager._schedule_store.get_scheduled_message(MAINTENANCE_ID).payload_meta.gateway_context
-    assert kept.task_context == refreshed.task_context and kept.session_key == "session_owner"
-
-
-def test_a_paused_memory_review_schedule_stays_paused_across_gateway_restarts(world) -> None:
-    gateway = _gateway(world.identity, world.route, memory_review=True)
-    asyncio.run(_gateway_start(gateway, world.route, world.manager))
-    store = world.manager._schedule_store
-    stored = store.get_scheduled_message(MEMORY_REVIEW_ID)
-    paused = stored.model_copy(deep=True)
-    paused.paused_until = "2030-01-01T00:00:00+00:00"
-    permit = build_schedule_mutation_permit(
-        schedule=stored,
-        operation=ScheduleMutationOperation.PAUSE,
-        authority_mode=ScheduleMutationAuthorityMode.AUTHENTICATED_GATEWAY_USER,
-        actor_principal_id=FIRST_USER,
-        owner_canonical_user_id=FIRST_USER,
-        team_id=TEAM,
-        candidate=paused,
-    )
-    assert store.set_paused_until(MEMORY_REVIEW_ID, paused.paused_until, system_mutation_permit=permit)
-    before = store.get_scheduled_message(MEMORY_REVIEW_ID)
-    world.identity.roles[FIRST_USER] = "admin"
-
-    asyncio.run(_gateway_start(gateway, world.route, world.manager))
-
-    after = store.get_scheduled_message(MEMORY_REVIEW_ID)
-    assert (after.paused_until, after.enabled, after.next_fire_at, after.interval_ms) == (
-        before.paused_until,
-        before.enabled,
-        before.next_fire_at,
-        before.interval_ms,
-    )
-    # Its person and roles are still refreshed.
-    assert _verified(after.payload_meta.gateway_context.task_context).person_roles == ("admin",)

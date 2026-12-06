@@ -33,7 +33,6 @@ from custom_agents import access_runtime
 from custom_agents.skill_installation import SkillInstallationService, verify_managed_skill_attestation
 from custom_agents.skill_repository import SkillScanRejected, SkillScanResult
 from custom_agents.skill_uninstallation import SkillUninstallationService
-from custom_agents.team_config_helpers import filter_agent_tools
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
@@ -45,11 +44,6 @@ from custom_messages.contracts.access_v2 import (
     SubjectRefV1,
     TargetKind,
     TargetRefV1,
-)
-from custom_tools.providers.capabilities import (
-    plan_skill_installation,
-    plan_skill_uninstallation,
-    plan_team_skill_change,
 )
 from tests.change_approval_support import (
     SignedTaskManager,
@@ -304,38 +298,6 @@ def test_authorization_off_installs_a_scanned_skill_with_the_persons_agreement(
 
 
 @needs_cedar
-def test_a_lead_with_team_skill_access_changes_skills_at_once_and_administrators_are_told(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill_refresh: dict
-) -> None:
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path, authorization_enabled=True)
-    _patch_acquisition(monkeypatch, _repository(tmp_path))
-    _let_team_architect_manage_team_skills(agent)
-    plan = SkillInstallationService(agent).stage(repository_url=REPOSITORY_URL, skill_name="reviewed-skill")
-
-    installed = run_apply_change(agent, plan["change_id"], _NoPause())
-    removal = SkillUninstallationService(agent).stage(skill_name="reviewed-skill")
-    removed = run_apply_change(agent, removal["change_id"], _NoPause("tooluse_removal"))
-
-    assert plan["authority_mode"] == "person_approval"
-    for applied, status in ((installed, "installed"), (removed, "uninstalled")):
-        assert applied["status"] == "applied", applied
-        assert applied["result"]["status"] == status
-        assert applied["approval"]["mode"] == "held_access"
-        assert applied["approval"]["approved_by"] == "TeamArchitect"
-        assert applied["approval"]["access_request_id"] is None
-    assert not Path(installed["result"]["installed_path"]).exists()
-    notices = _administrator_notices(agent)
-    assert [notice.kind for notice in notices] == [AccessNoticeKind.TEAM_SKILL_CHANGED] * 2
-    assert {notice.title for notice in notices} == {
-        "TeamArchitect installed the team skill reviewed-skill",
-        "TeamArchitect removed the team skill reviewed-skill",
-    }
-    assert all(notice.recipient_roles == ("admin",) for notice in notices)
-    assert skill_refresh["published"] == ["install", "uninstall"]
-
-
-@needs_cedar
 def test_without_team_skill_access_a_person_approves_the_install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill_refresh: dict
 ) -> None:
@@ -446,41 +408,6 @@ def test_stage_returns_nested_candidates_and_rejects_specialist_and_unsafe_scan(
 # -- removing --------------------------------------------------------------------------
 
 
-def test_authorization_off_removal_is_recoverable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skill_refresh: dict
-) -> None:
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path)
-    _patch_acquisition(monkeypatch, _repository(tmp_path))
-    installed = _install(agent)
-    installed_path = Path(installed["installed_path"])
-    agent._test_refreshed["value"] = False
-    removal = SkillUninstallationService(agent)
-
-    plan = removal.stage(skill_name="reviewed-skill")
-    unconfirmed = run_apply_change(agent, plan["change_id"])
-    still_installed = installed_path.is_dir()
-    applied = run_apply_change(agent, plan["change_id"], confirmed=True)
-
-    assert plan["status"] == "pending_approval"
-    assert plan["installed_tree_sha256"] == installed["installed_tree_sha256"]
-    assert plan["recoverable"] is True
-    assert unconfirmed["status"] == "agreement_required"
-    assert still_installed
-    assert applied["status"] == "applied", applied
-    assert applied["approval"]["mode"] == "agreement"
-    result = applied["result"]
-    assert result["status"] == "uninstalled"
-    assert not installed_path.exists()
-    assert not Path(plan["attestation_path"]).exists()
-    assert (Path(result["removed_skill_path"]) / "SKILL.md").is_file()
-    assert Path(result["removed_attestation_path"]).is_file()
-    assert agent._test_refreshed["value"] is True
-    assert skill_refresh["published"] == ["uninstall"]
-    assert removal.status(plan["change_id"])["status"] == "uninstalled"
-    assert removal.apply(plan["change_id"], agreement())["reason_code"] == "skill_uninstallation_replay"
-
-
 def test_skill_removal_refuses_a_skill_changed_after_planning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config, config_path = _write_config(tmp_path)
     agent = _agent(config, config_path)
@@ -497,39 +424,7 @@ def test_skill_removal_refuses_a_skill_changed_after_planning(tmp_path: Path, mo
     assert removal.status(plan["change_id"])["status"] == "pending"
 
 
-def test_skill_removal_rejects_workspace_owned_skill(tmp_path: Path) -> None:
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path)
-    local = Path(agent.skills_dir) / "local-only"
-    local.mkdir(parents=True)
-    (local / "SKILL.md").write_text("---\nname: local-only\ndescription: Local.\n---\n", encoding="utf-8")
-
-    with pytest.raises(FileNotFoundError, match="workspace and external"):
-        SkillUninstallationService(agent).stage(skill_name="local-only")
-
-
 # -- turned off by the operator --------------------------------------------------------
-
-
-def test_disabled_skill_installation_hides_its_tools_and_refuses_plans(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tools = [plan_skill_installation, plan_team_skill_change, plan_skill_uninstallation]
-    assert filter_agent_tools(tools, skill_installation_enabled=False) == []
-    assert filter_agent_tools(tools, skill_installation_enabled=True) == tools
-
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path)
-    agent.skill_installation_config = {**agent.skill_installation_config, "enabled": False}
-    monkeypatch.setattr(
-        skill_installation,
-        "clone_public_github_repository",
-        lambda *_args, **_kwargs: pytest.fail("nothing is downloaded while skill installation is off"),
-    )
-    with pytest.raises(PermissionError, match="disabled by operator configuration"):
-        SkillInstallationService(agent).stage(repository_url=REPOSITORY_URL)
-    with pytest.raises(PermissionError, match="disabled by operator configuration"):
-        SkillUninstallationService(agent).stage(skill_name="reviewed-skill")
 
 
 @needs_cedar

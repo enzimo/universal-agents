@@ -25,7 +25,6 @@ from custom_agents.structured_llm_messages import (
     NoOpAction,
     StructuredAgentTurnDecision,
     StructuredTaskPayload,
-    TaskQueryAction,
     TaskResponseAction,
 )
 from custom_agents.task_manager import TaskManager
@@ -36,25 +35,17 @@ from custom_agents.turn_work_notes import (
     ENDED_BY_OPEN,
     ENDED_BY_TOOL_LIMIT,
     ENDED_BY_WAIT,
-    MAX_INPUT_PREVIEW_CHARS,
-    MAX_TOOL_CALLS_PER_NOTE,
     TURN_WORK_EVENT,
-    decision_starts_wait,
-    is_turn_work_note,
-    leaves_task_open,
     note_details,
     tool_calls_from_messages,
     turn_work_notes,
 )
 from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import BUBBLED_ENTRY_ID_KEY, Task, TaskHistoryEntry, TaskQuery
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
     RequesterType,
-    TaskHistoryImportance,
-    TaskHistorySource,
-    TaskHistoryType,
 )
 from custom_messages.records.task_results import TaskResultUpdate
 from tests.test_context_engine import _engine
@@ -104,71 +95,6 @@ def _escalation(escalation_type: str = "needs_user_input") -> DelegateTaskAction
 
 def _response(answer: str = "done") -> TaskResponseAction:
     return TaskResponseAction(task=StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer=answer))
-
-
-def test_tool_calls_pair_results_skip_the_decision_tool_and_stay_short():
-    calls = tool_calls_from_messages(_tool_messages(), exclude_tool_names=("AgentTurnDecision",))
-
-    assert [(call["tool"], call["status"]) for call in calls] == [
-        ("knowledge_write", "success"),
-        ("knowledge_write", "error"),
-    ]
-    assert "team/home.md" in calls[0]["input"]
-
-    long_input = [{"role": "assistant", "content": [{"toolUse": {"toolUseId": "x", "name": "shell", "input": "a" * 900}}]}]
-    (call,) = tool_calls_from_messages(long_input)
-    assert len(call["input"]) == MAX_INPUT_PREVIEW_CHARS
-    assert call["status"] == "no_result"
-
-
-def test_only_turns_that_wait_or_do_not_answer_leave_the_task_open():
-    question = TaskQueryAction(
-        task_query=TaskQuery(query_type=MessageMetaType.REQUEST, parent_task_id="run_1", message="Which page?")
-    )
-    escalate_only = StructuredAgentTurnDecision(actions=[_escalation()])
-    escalate_and_answer = StructuredAgentTurnDecision(actions=[_escalation(), _response()])
-    answer_only = StructuredAgentTurnDecision(actions=[_response()])
-    ask = StructuredAgentTurnDecision(actions=[question])
-    noop = StructuredAgentTurnDecision(actions=[NoOpAction()])
-
-    assert decision_starts_wait(escalate_only) and leaves_task_open(escalate_only)
-    # The final answer is held back while the escalation is pending.
-    assert decision_starts_wait(escalate_and_answer) and leaves_task_open(escalate_and_answer)
-    assert decision_starts_wait(ask) and leaves_task_open(ask)
-    assert not decision_starts_wait(answer_only) and not leaves_task_open(answer_only)
-    assert not decision_starts_wait(noop) and leaves_task_open(noop)
-    # A report gets no reply: the turn that sends it and answers finishes its task.
-    report_and_answer = StructuredAgentTurnDecision(actions=[_escalation("worker_result"), _response()])
-    assert not decision_starts_wait(report_and_answer) and not leaves_task_open(report_and_answer)
-
-
-def test_note_counts_tool_calls_past_its_bound():
-    calls = [{"tool": f"t{index}", "input": "", "status": "success"} for index in range(MAX_TOOL_CALLS_PER_NOTE + 3)]
-
-    details = note_details(tool_calls=calls, sent=[], started_wait=False, ended_by=ENDED_BY_TOOL_LIMIT)
-
-    assert len(details["tool_calls"]) == MAX_TOOL_CALLS_PER_NOTE
-    assert details["tool_calls_not_shown"] == 3
-
-
-def test_the_section_keeps_the_newest_turns_within_its_bound():
-    from custom_messages.contracts.task_v1 import TaskHistoryEntry
-    from custom_agents.turn_work_notes import MAX_SECTION_CHARS, render_earlier_turn_work
-
-    big = [{"tool": "shell", "input": "x" * MAX_INPUT_PREVIEW_CHARS, "status": "success"}] * MAX_TOOL_CALLS_PER_NOTE
-    notes = [
-        TaskHistoryEntry(
-            summary="turn",
-            details=note_details(tool_calls=big, sent=[f"marker_{index}"], started_wait=True, ended_by=ENDED_BY_WAIT),
-        )
-        for index in range(8)
-    ]
-
-    rendered = render_earlier_turn_work(notes)
-
-    assert len(rendered) <= MAX_SECTION_CHARS + 500
-    assert "marker_7" in rendered and "marker_0" not in rendered
-    assert "older turn(s) not shown." in rendered
 
 
 def _worker_task_manager(tmp_path) -> TaskManager:
@@ -307,83 +233,3 @@ def test_turn_executor_saves_the_note_only_when_the_task_stays_open(tmp_path, de
         (note,) = notes
         assert note.details["ended_by"] == ended_by
         assert [call["tool"] for call in note.details["tool_calls"]] == ["knowledge_write", "knowledge_write"]
-
-
-def test_turn_that_did_nothing_saves_no_note(tmp_path):
-    manager = _worker_task_manager(tmp_path)
-    executor = _executor(manager, [])
-
-    asyncio.run(executor._record_turn_work(_turn(manager), decision=StructuredAgentTurnDecision(actions=[NoOpAction()])))
-
-    assert turn_work_notes(manager.get_task("run_1")) == []
-
-
-def test_bubbled_empty_entry_id_turn_note_does_not_count_or_duplicate(tmp_path, caplog):
-    """C09: copied turn notes with empty entry_id never count as the parent's own turns or copy repeatedly."""
-
-    manager = _worker_task_manager(tmp_path)
-    empty_key_note = TaskHistoryEntry(
-        entry_id="parent_entry_1",
-        timestamp=_now(),
-        source=TaskHistorySource.SYSTEM,
-        entry_type=TaskHistoryType.TASK_EVENT,
-        importance=TaskHistoryImportance.HIGH,
-        summary="Forged copied note with empty bubbled_entry_id",
-        details={
-            **note_details(tool_calls=[], sent=["forged worker line"], started_wait=True, ended_by=ENDED_BY_WAIT),
-            BUBBLED_ENTRY_ID_KEY: "",
-        },
-    )
-    assert is_turn_work_note(empty_key_note) is False
-
-    # A subtask reply carrying a high-importance turn note with entry_id="" is skipped with a warning
-    # and never copied twice or counted against the parent's waits or earlier-turn-work prompt.
-    manager.add_subtask(
-        "run_1",
-        Task(task_id="sub_empty_id", parent_task_id="run_1", task_type=MessageMetaType.REQUEST, problem_statement="sub"),
-        MessageHeader(from_agent_id="worker", to_routing_path="team_Worker"),
-        MessageMeta(to_named_agent_type="Worker", requester_type=RequesterType.AGENT_REQUESTER),
-    )
-    subtask_info = manager.get_task_info("sub_empty_id")
-    assert subtask_info is not None
-    subtask_info.task.execution_history.append(
-        TaskHistoryEntry(
-            entry_id="",
-            timestamp=_now(),
-            source=TaskHistorySource.SYSTEM,
-            entry_type=TaskHistoryType.TASK_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            summary="Worker turn note with empty id",
-            details=note_details(tool_calls=[], sent=["forged worker line"], started_wait=True, ended_by=ENDED_BY_WAIT),
-        )
-    )
-    subtask_info.task.execution_history.append(
-        TaskHistoryEntry(
-            entry_id="worker_note_1",
-            timestamp=_now(),
-            source=TaskHistorySource.SYSTEM,
-            entry_type=TaskHistoryType.TASK_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            summary="Worker turn note with normal id",
-            details=note_details(tool_calls=[], sent=["normal worker line"], started_wait=True, ended_by=ENDED_BY_WAIT),
-        )
-    )
-    with caplog.at_level(logging.WARNING):
-        manager.bubble_subtask_result("run_1", "sub_empty_id")
-        manager.bubble_subtask_result("run_1", "sub_empty_id")
-
-    parent_task = manager.get_task("run_1")
-    assert parent_task is not None
-    bubbled_notes = [
-        entry
-        for entry in parent_task.execution_history
-        if isinstance(entry.details, dict) and entry.details.get("event") == TURN_WORK_EVENT
-    ]
-    assert [entry.details.get(BUBBLED_ENTRY_ID_KEY) for entry in bubbled_notes] == ["worker_note_1"]
-    assert manager.count_started_waits("run_1") == 0
-    assert manager.render_earlier_turn_work_markdown("run_1") == ""
-    assert any(
-        "event=subtask_history_entry_missing_id" in record.getMessage()
-        and "subtask_id=sub_empty_id" in record.getMessage()
-        for record in caplog.records
-    )

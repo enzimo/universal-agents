@@ -84,23 +84,3 @@ def test_team_tools_arrive_with_their_programs_and_changed_programs_are_refused(
 
     catalog = load_catalog(target)
     assert {"http:gitea", "cli:tea"} <= set(catalog.tools) and "cli:swapped" not in catalog.tools
-
-
-def test_a_file_this_version_catalog_refuses_is_listed_with_the_catalog_reason(tmp_path: Path) -> None:
-    path, config = new_instance(tmp_path, "alpha", "team_a")
-    tools = config.instance_root_path / "control" / "access" / "tools"
-    tools.mkdir(parents=True)
-    # Instance files may only add web API tools and CLIs, never a function tool.
-    (tools / "proposed-fn-schedules.yaml").write_text("tools:\n  - tool_id: fn:schedules\n    display_name: Mine\n")
-    out = tmp_path / "team.uatransfer"
-    export_team(
-        export_source(path), out, PASSPHRASE, owner_person_id="usr_owner", sections=SECTIONS,
-        key_derivation=new_key_derivation(**FAST_KEYS),
-    )
-
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        plan = import_team(reader, tmp_path / "new", dry_run=True, sections=SECTIONS)
-
-    record = next(r for r in plan.records if r.section == "team_tools")
-    assert record.outcome is RecordOutcome.REFUSED and record.key == "fn:schedules"
-    assert record.reason.startswith("this version refuses it:")

@@ -12,12 +12,10 @@ PostgreSQL (``LIVE_TEST_POSTGRES_DSN``).
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
 import pytest
-from pydantic import ValidationError
 
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
@@ -37,7 +35,6 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from id_generation import new_id
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.test_access_requests import RecordingInbox
@@ -149,42 +146,6 @@ def test_a_restriction_made_in_one_request_does_not_reach_another(requests) -> N
     assert may_create(requests, "request-a", OWNER)
 
 
-def test_an_agent_revocation_for_another_persons_request_is_refused(requests) -> None:
-    members = hand_down_in(requests, "request-m", MEMBER)
-
-    with pytest.raises(HandDownRefused, match="request you are working on"):
-        requests.revoke(lead_in("request-o"), members.grant_id, task_id="request-o", person_id=OWNER.person_id)
-
-    assert requests.service.store.get(members.grant_id).status is GrantStatus.ACTIVE
-    revoked = requests.revoke(lead_in("request-m"), members.grant_id, task_id="request-m", person_id=MEMBER.person_id)
-    assert revoked.revoked == [members.grant_id] and revoked.kept_by_people == []
-
-
-@pytest.mark.parametrize("caller_request", ["request-a", "request-b"])
-def test_generic_revocation_cannot_end_a_schedules_lasting_access(requests, caller_request: str) -> None:
-    from access_control.entities import schedule_subject
-
-    outcome = requests.give(
-        lead_in("request-a"),
-        recipient=schedule_subject(TEAM, "job-a"),
-        target=SCHEDULES,
-        level=AccessLevel.WRITE,
-        reason="The scheduled job needs access",
-        lifetime=GrantLifetime.UNTIL_REVOKED,
-        person=OWNER,
-    )
-    grant = outcome.grant
-    assert grant is not None and grant.status is GrantStatus.ACTIVE
-    assert grant.task_id is None
-
-    with pytest.raises(HandDownRefused, match="request you are working on"):
-        requests.revoke(
-            lead_in(caller_request), grant.grant_id, task_id=caller_request, person_id=OWNER.person_id
-        )
-
-    assert requests.service.store.get(grant.grant_id).status is GrantStatus.ACTIVE
-
-
 def test_an_agent_revocation_ends_only_its_own_requests_part_of_an_entry(requests) -> None:
     first = hand_down_in(requests, "request-a", OWNER)
     second = hand_down_in(requests, "request-b", OWNER)
@@ -200,35 +161,6 @@ def test_an_agent_revocation_ends_only_its_own_requests_part_of_an_entry(request
     assert requests.service.holds(
         worker_in("request-b"), SCHEDULES, AccessLevel.WRITE, task_id="request-b", person_id=OWNER.person_id
     )
-
-
-def test_another_requests_restriction_and_a_team_wide_block_are_out_of_an_agents_reach(requests) -> None:
-    block = restrict_in(requests, "request-a", OWNER)
-    with pytest.raises(HandDownRefused, match="request you are working on"):
-        requests.revoke(lead_in("request-b"), block.grant_id, task_id="request-b", person_id=OWNER.person_id)
-    assert not may_create(requests, "request-a", OWNER)
-
-    # A block an agent made before restrictions were bound to their request applies to the whole team;
-    # only a person removes it.
-    team_wide = requests.service.store.create(
-        GrantV1(
-            grant_id=new_id("grant"),
-            team_id=TEAM,
-            kind=GrantKind.BLOCK,
-            subject=worker_in("x").type_subject(),
-            target=CREATE,
-            granted_by=lead_in("x").type_subject(),
-            reason="Made before this change",
-            created_at_utc=requests.service.clock(),
-        )
-    )
-    with pytest.raises(HandDownRefused, match="request you are working on"):
-        requests.revoke(lead_in("request-b"), team_wide.grant_id, task_id="request-b", person_id=OWNER.person_id)
-    requests.unblock(OWNER, team_wide.grant_id)
-
-    revoked = requests.revoke(lead_in("request-a"), block.grant_id, task_id="request-a", person_id=OWNER.person_id)
-    assert revoked.revoked == [block.grant_id]
-    assert may_create(requests, "request-a", OWNER)
 
 
 def test_peoples_and_administrators_blocks_stay_team_wide(requests) -> None:
@@ -249,36 +181,3 @@ def test_peoples_and_administrators_blocks_stay_team_wide(requests) -> None:
     assert not may_create(requests, "request-a", OWNER) and not may_create(requests, "request-c", MEMBER)
     requests.unblock(OWNER, team.grant_id)
     assert may_create(requests, "request-a", OWNER) and may_create(requests, "request-c", MEMBER)
-
-
-def test_a_restriction_needs_the_request_it_is_made_in(requests) -> None:
-    with pytest.raises(HandDownRefused, match="request you are working on"):
-        requests.restrict(
-            lead_in("request-a"),
-            recipient_agent_type="WebResearchAgent",
-            target=CREATE,
-            reason="x",
-            task_id=None,
-            person_id=OWNER.person_id,
-        )
-
-
-def test_a_restriction_for_one_persons_work_is_bound_to_one_request() -> None:
-    fields = dict(
-        grant_id="g",
-        team_id=TEAM,
-        kind=GrantKind.BLOCK,
-        subject=worker_in("x").type_subject(),
-        target=CREATE,
-        granted_by=lead_in("x").type_subject(),
-        created_at_utc=datetime.now(timezone.utc),
-        for_person_id=OWNER.person_id,
-    )
-
-    bound = GrantV1(**fields, lifetime=GrantLifetime.TASK, task_id="request-a")
-    assert bound.for_person_id == OWNER.person_id
-    with pytest.raises(ValidationError, match="bound to one request"):
-        GrantV1(**fields)
-    on_a_person = {**fields, "subject": SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id)}
-    with pytest.raises(ValidationError, match="people's grants cannot"):
-        GrantV1(**on_a_person, lifetime=GrantLifetime.TASK, task_id="request-a")

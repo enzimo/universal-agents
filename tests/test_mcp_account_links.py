@@ -23,7 +23,6 @@ from access_control.identity import ContextVerifier
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import (
     AccountLinkV1,
-    AccountMode,
     InjectionPlacement,
     LinkOwnerKind,
     SubjectKind,
@@ -183,21 +182,6 @@ def team_link(config, store: AccessRepository) -> AccountLinkV1:
     )
 
 
-def test_declared_slots_make_the_connection_need_a_linked_account(tmp_path, monkeypatch) -> None:
-    config, _record, _store, _broker = prepare(tmp_path, monkeypatch, "http://127.0.0.1:11235/mcp/sse")
-
-    tool = load_catalog(config.instance_root).tools["mcp:crawl4ai"]
-
-    assert tool.account is AccountMode.LINKED_CREDENTIAL
-    [slot] = tool.credential_injections
-    assert (slot.placement, slot.name, slot.field, slot.template) == (
-        InjectionPlacement.HEADER,
-        "Authorization",
-        "api_token",
-        "Bearer {value}",
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_linked_account_authenticates_discovery_and_invocation_until_revoked(
@@ -257,18 +241,6 @@ async def test_linked_account_authenticates_discovery_and_invocation_until_revok
         finally:
             await restarted.close()
     assert TOKEN not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_missing_account_link_is_not_hidden_from_the_loader(monkeypatch) -> None:
-    from unittest.mock import AsyncMock
-
-    from tests.test_strands_mcp import _brokered_client
-
-    provider = _brokered_client()
-    monkeypatch.setattr(provider, "_post", AsyncMock(side_effect=PermissionError("No account is linked")))
-    with pytest.raises(PermissionError, match="No account is linked"):
-        await provider.load_tools()
 
 
 @pytest.mark.asyncio

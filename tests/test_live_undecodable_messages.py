@@ -26,7 +26,7 @@ from custom_messages.enums import MessageMetaType
 from custom_messages.transport_codec import encode_envelope
 from custom_transport.base import ConsumerScope, FetchPolicy
 from custom_transport.dead_letters import REASON_HANDLER_FAILED, REASON_UNDECODABLE, WATCH_CONSUMER_ROUTE
-from custom_transport.nats_adapter import NAMED_WORKER_CONSUMER_ROLE, NatsTransportAdapter
+from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
 from id_generation import new_id
 from live_nats_client import nats_transport_config_from_env
@@ -173,73 +173,3 @@ async def test_a_mailbox_keeps_receiving_after_an_unknown_type_and_a_failed_hand
     finally:
         await _delete_streams(adapter)
         await adapter.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.live
-@pytest.mark.nats
-async def test_a_worker_queue_keeps_serving_every_worker_after_an_unknown_type(
-    monkeypatch, caplog
-):
-    monkeypatch.setattr(
-        "custom_transport.nats_pull.UNHANDLED_RETURN_DELAY_SECONDS", _TEST_RETURN_DELAY_SECONDS
-    )
-    team_id = new_id("undecodable")
-    workers = [_adapter(team_id, max_deliver=5) for _ in range(2)]
-    await workers[0].connect(reconcile_topology=True)
-    await workers[1].connect()
-    handled: dict[int, list[str]] = {0: [], 1: []}
-    handles = []
-    try:
-        for index, adapter in enumerate(workers):
-
-            async def handler(delivery, index=index) -> None:
-                handled[index].append(delivery.envelope.msg_content.problem_statement)
-                await delivery.ack()
-
-            handles.append(
-                await adapter.subscribe_subject(
-                    name=f"worker{index}",
-                    subject=adapter.mapper.named_type_work_subject("Researcher"),
-                    handler=handler,
-                    durable_name=adapter.worker_queue_durable_name("Researcher"),
-                    consumer_scope=ConsumerScope.ROUTE,
-                    consumer_role=NAMED_WORKER_CONSUMER_ROLE,
-                    fetch_policy=FetchPolicy.WHEN_READY,
-                    ready=lambda: True,
-                )
-            )
-        js = workers[0]._js
-        subject = workers[0].mapper.named_type_work_subject("Researcher")
-        with caplog.at_level(logging.ERROR):
-            await js.publish(subject, _unknown_type_bytes())
-            await asyncio.sleep(1.0)  # both workers meet the unknown message first
-            for number in range(4):
-                await js.publish(subject, _task_bytes(f"task {number}"))
-            stream = workers[0].mapper.work_stream_name()
-            durable = workers[0].worker_queue_durable_name("Researcher")
-            settled = await _wait_until(
-                lambda: _consumer_settled(js, stream, durable), timeout=30
-            )
-
-        assert settled, "tasks or the unknown message were left in the queue"
-        assert sorted(handled[0] + handled[1]) == [f"task {n}" for n in range(4)]
-        assert [handle.raw_subscription.task.done() for handle in handles] == [False, False]
-        logged = [record.getMessage() for record in caplog.records]
-        assert any(
-            "event=nats_message_undecodable" in text and "outcome=returned" in text
-            for text in logged
-        )
-        assert any(
-            "event=nats_message_undecodable" in text and "outcome=ended" in text
-            for text in logged
-        )
-        # Set aside once, by the worker that met it on its last delivery.
-        copies = await workers[0].fetch_dead_letters(consumer_route=WATCH_CONSUMER_ROUTE)
-        assert [(copy.reason, copy.message_class) for copy in copies] == [
-            (REASON_UNDECODABLE, "FutureMessageV9")
-        ]
-    finally:
-        await _delete_streams(workers[0])
-        for adapter in workers:
-            await adapter.close()

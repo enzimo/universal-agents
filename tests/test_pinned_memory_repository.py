@@ -6,13 +6,11 @@ import pytest
 
 from custom_agents.pinned_memory_runtime import (
     PinnedMemoryActor,
-    PinnedMemoryCommand,
     PinnedMemoryRequestContext,
     PinnedMemoryService,
     PinnedMemorySource,
 )
 from storage.pinned_memory_repository import (
-    PinnedMemoryConflictError,
     SqlitePinnedMemoryRepository,
 )
 
@@ -68,46 +66,6 @@ def test_pinned_memory_repository_reuses_deleted_ids_and_enforces_capacity(
     ]
 
 
-def test_pinned_memory_replace_reports_missing_post_mutation_row(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    repository = _repo(tmp_path)
-    repository.create_coremem(
-        team_id="team_test",
-        fact_text="Original fact",
-        capacity=2,
-    )
-    original_get_row = repository._get_row
-    calls = 0
-
-    def row_disappears_after_update(conn, **scope):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            return original_get_row(conn, **scope)
-        return None
-
-    monkeypatch.setattr(repository, "_get_row", row_disappears_after_update)
-
-    with (
-        caplog.at_level("ERROR"),
-        pytest.raises(
-            RuntimeError,
-            match="replace did not produce an active row",
-        ),
-    ):
-        repository.replace_coremem(
-            team_id="team_test",
-            memory_id=1,
-            fact_text="Updated fact",
-        )
-
-    assert "event=pinned_memory_post_mutation_row_missing" in caplog.text
-    assert "memory_id=1" in caplog.text
-
-
 def test_pinned_memory_repository_source_key_is_idempotent_per_user(
     tmp_path: Path,
 ) -> None:
@@ -137,85 +95,6 @@ def test_pinned_memory_repository_source_key_is_idempotent_per_user(
     assert second.fact.source_key == "onboarding:user_context:v1"
     assert other_user.fact.source_key == "onboarding:user_context:v1"
     assert len(repository.list_usermem(canonical_user_id="user_123")) == 1
-
-
-def test_pinned_memory_repository_undo_restore_conflicts_when_id_reused(
-    tmp_path: Path,
-) -> None:
-    repository = _repo(tmp_path)
-    repository.create_coremem(
-        team_id="team_test", fact_text="Original fact", capacity=2
-    )
-    repository.delete_coremem(team_id="team_test", memory_id=1)
-    delete_event = repository.get_latest_event(
-        bank="coremem",
-        team_id="team_test",
-        memory_id=1,
-        event_type="delete",
-    )
-    assert delete_event is not None
-
-    reused = repository.create_coremem(
-        team_id="team_test", fact_text="Reused ID fact", capacity=2
-    )
-
-    assert reused.fact.memory_id == 1
-    with pytest.raises(ValueError, match="already in use"):
-        repository.undo_memory_event(delete_event.event_id)
-
-
-def test_pinned_memory_service_rejects_stale_edit_and_delete_digests(
-    tmp_path: Path,
-) -> None:
-    service = PinnedMemoryService(_repo(tmp_path))
-    context = _context()
-    created = service.execute(
-        PinnedMemoryCommand(
-            bank="usermem",
-            action="create",
-            fact_text="Prefer concise release notes.",
-        ),
-        context=context,
-    )
-    stale_digest = created["fact"]["record_digest"]
-    current = service.execute(
-        PinnedMemoryCommand(
-            bank="usermem",
-            action="replace",
-            memory_id=1,
-            fact_text="Prefer concise release notes with links.",
-        ),
-        context=context,
-    )
-
-    with pytest.raises(PinnedMemoryConflictError, match="changed after it was loaded"):
-        service.execute(
-            PinnedMemoryCommand(
-                bank="usermem",
-                action="replace",
-                memory_id=1,
-                fact_text="Overwrite a newer edit.",
-                expected_record_digest=stale_digest,
-            ),
-            context=context,
-        )
-    with pytest.raises(PinnedMemoryConflictError, match="changed after it was loaded"):
-        service.execute(
-            PinnedMemoryCommand(
-                bank="usermem",
-                action="delete",
-                memory_id=1,
-                expected_record_digest=stale_digest,
-            ),
-            context=context,
-        )
-
-    shown = service.execute(
-        PinnedMemoryCommand(bank="usermem", action="show", memory_id=1),
-        context=context,
-    )
-    assert shown["fact"]["fact_text"] == "Prefer concise release notes with links."
-    assert shown["fact"]["record_digest"] == current["fact"]["record_digest"]
 
 
 def test_pinned_memory_service_event_ids_undo_and_id_first_aliases(

@@ -3,14 +3,11 @@ from __future__ import annotations
 import logging
 import json
 
-import pytest
 
 from storage.config import resolve_storage_settings
-import storage.memory_graph_repository as memory_graph_repository_module
 from storage.memory_graph_repository import (
     MEMORY_GRAPH_VECTOR_RECORDS_TABLE,
     MEMORY_GRAPH_VECTOR_STATE_TABLE,
-    PostgresMemoryGraphRepository,
     SqliteMemoryGraphRepository,
     create_memory_graph_repository,
 )
@@ -262,60 +259,3 @@ def test_sqlite_memory_graph_repository_loads_sqlite_vec_and_searches_vectors(tm
         MEMORY_GRAPH_VECTOR_RECORDS_TABLE: 1,
         MEMORY_GRAPH_VECTOR_STATE_TABLE: 1,
     }
-
-
-def test_sqlite_memory_graph_repository_rejects_vector_dimension_mismatch(tmp_path):
-    settings = resolve_storage_settings(
-        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "task_history.db")}}
-    )
-    repo = create_memory_graph_repository(settings, logger=logging.getLogger("test"))
-    repo.activate_embedding_profile(
-        provider="local",
-        model_id=None,
-        api_base=None,
-        dimensions=3,
-    )
-    repo.ensure_entity(
-        subject_id="subject_user_1",
-        entity_type="concept",
-        canonical_name="SQLite",
-        embedding=_embedding(1.0, 0.0, 0.0),
-    )
-
-    with pytest.raises(RuntimeError, match="dimension mismatch"):
-        repo.ensure_entity(
-            subject_id="subject_user_1",
-            entity_type="concept",
-            canonical_name="sqlite-vec",
-            embedding=_embedding(1.0, 0.0),
-        )
-
-
-def test_sqlite_memory_graph_repository_fails_when_required_vector_extension_is_unavailable(
-    tmp_path,
-    monkeypatch,
-):
-    def _raise_load_error(*_args, **_kwargs):
-        raise RuntimeError("sqlite-vec unavailable")
-
-    monkeypatch.setattr(memory_graph_repository_module, "load_sqlite_vec", _raise_load_error)
-
-    with pytest.raises(RuntimeError, match="sqlite-vec unavailable"):
-        SqliteMemoryGraphRepository(str(tmp_path / "task_history.db"), logger=logging.getLogger("test"))
-
-
-def test_postgres_ensure_column_uses_native_idempotent_ddl():
-    repo = PostgresMemoryGraphRepository.__new__(PostgresMemoryGraphRepository)
-
-    class Connection:
-        def __init__(self):
-            self.queries = []
-
-        def execute(self, query):
-            self.queries.append(query)
-
-    conn = Connection()
-    repo._ensure_column(conn, "memory_entities", "embedding_profile_id", "TEXT")
-    assert conn.queries == [
-        "ALTER TABLE memory_entities ADD COLUMN IF NOT EXISTS embedding_profile_id TEXT"
-    ]

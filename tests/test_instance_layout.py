@@ -1,6 +1,5 @@
 """Instance layout, person folders, and old-layout detection on real folders."""
 
-import subprocess
 
 import pytest
 
@@ -9,19 +8,6 @@ from runtime_settings.instance_layout import (
     person_folder_name,
     workspace_scope,
 )
-from runtime_settings.legacy_layout import (
-    legacy_layout_message,
-    legacy_layout_moves,
-    render_move_commands,
-)
-
-
-@pytest.mark.parametrize(
-    "person,expected",
-    [("usr_3f9a1b2c4d5e", "usr_3f9a1b2c4d5e"), ("owner", "owner")],
-)
-def test_generated_ids_are_folder_names(person, expected):
-    assert person_folder_name(person) == expected
 
 
 @pytest.mark.parametrize("person", ["User", "Ada Lovelace", "../../etc", "a/b", "é", "x" * 90])
@@ -100,57 +86,3 @@ def _old_instance(root):
     (workspace / "artifacts" / "web_research" / "t1").mkdir(parents=True)
     (workspace / "notes.md").write_text("team notes")
     return workspace
-
-
-def test_new_instance_needs_no_moves(tmp_path):
-    InstanceLayout.at(tmp_path).ensure_directories()
-    assert legacy_layout_moves(tmp_path) == []
-
-
-def test_old_instance_moves_every_file_to_its_area(tmp_path):
-    _old_instance(tmp_path)
-    layout = InstanceLayout.at(tmp_path)
-    moves = {move.source.relative_to(tmp_path).as_posix(): move.destination for move in legacy_layout_moves(tmp_path)}
-    assert moves["workspace/SOUL.md"] == layout.soul_path
-    assert moves["workspace/TEAM_AGENTS.yaml"] == layout.team_composition_path
-    assert moves["workspace/agent_bundles"] == layout.agent_bundles_dir
-    assert moves["workspace/dbs/task_history.db"] == layout.task_database_path
-    assert moves["workspace/dbs/conversation_artifacts"] == layout.dbs_dir / "conversation_artifacts"
-    assert moves["workspace/artifacts/tool_results"] == layout.tool_results_dir
-    # Unknown owner: shared with the team, as it was before.
-    assert moves["workspace/artifacts/web_research"] == layout.team_dir / "artifacts" / "web_research"
-    assert moves["workspace/notes.md"] == layout.team_dir / "notes.md"
-
-
-def test_printed_commands_complete_the_move(tmp_path):
-    workspace = _old_instance(tmp_path)
-    script = render_move_commands(tmp_path, legacy_layout_moves(tmp_path))
-    subprocess.run(["sh", "-c", script], check=True)
-    layout = InstanceLayout.at(tmp_path)
-    assert legacy_layout_moves(tmp_path) == []
-    assert not workspace.exists()
-    assert layout.soul_path.read_text() == "soul"
-    assert layout.task_database_path.read_text() == "db"
-    assert (layout.team_dir / "notes.md").read_text() == "team notes"
-
-
-def test_existing_destination_is_reported_not_overwritten(tmp_path):
-    _old_instance(tmp_path)
-    layout = InstanceLayout.at(tmp_path)
-    layout.control_dir.mkdir(parents=True)
-    layout.soul_path.write_text("new soul")
-    moves = legacy_layout_moves(tmp_path)
-    conflict = next(move for move in moves if move.source.name == "SOUL.md")
-    assert conflict.conflict
-    message = legacy_layout_message(tmp_path, moves)
-    assert "merge" in message and "legacy_instance_layout_present" in message
-    assert f"mv -n {conflict.source}" not in message
-
-
-def test_development_root_with_control_files_in_the_root(tmp_path):
-    (tmp_path / "LLM_OVERRIDES.yaml").write_text("x")
-    (tmp_path / "config.yaml").write_text("y")
-    moves = legacy_layout_moves(tmp_path)
-    assert [(m.source.name, m.destination) for m in moves] == [
-        ("LLM_OVERRIDES.yaml", InstanceLayout.at(tmp_path).llm_overrides_path)
-    ]

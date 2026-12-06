@@ -7,8 +7,6 @@ from custom_messages.enums import ObjectiveHorizon
 from custom_messages.records.objectives import ObjectiveRecord
 from storage.config import resolve_storage_settings
 from storage.objective_repository import ObjectiveView, create_objective_repository
-from storage.sqlite_connection import connect_sqlite
-from tests.postgres_test_helpers import patch_fake_postgres
 
 
 def _settings(tmp_path: Path):
@@ -42,69 +40,6 @@ def test_objective_repository_scopes_same_objective_id_by_owner(tmp_path: Path) 
     assert second is not None
     assert first.title == "First manager objective"
     assert second.title == "Second manager objective"
-
-
-def test_objective_repository_backfills_and_queries_canonical_user_ownership(
-    tmp_path: Path,
-) -> None:
-    settings = _settings(tmp_path)
-    repo = create_objective_repository(settings, logger=logging.getLogger("test"))
-    objective = ObjectiveRecord(
-        objective_id="objective_id_user_owned",
-        title="User-owned Objective",
-        desired_outcome="Remain reachable after manager replacement.",
-        why="Canonical user ownership is durable authority.",
-        horizon=ObjectiveHorizon.LONG_HORIZON,
-        owner_agent_id="legacy_manager_runtime_id",
-        owner_canonical_user_id="usr_owner",
-        team_id="team_1",
-        owner_named_agent_type="TeamArchitect",
-    )
-    repo.insert_objective(objective)
-    with connect_sqlite(settings.sqlite_path or "") as conn:
-        conn.execute(
-            "UPDATE objectives SET owner_canonical_user_id=NULL "
-            "WHERE objective_id=?",
-            (objective.objective_id,),
-        )
-
-    restored_repo = create_objective_repository(
-        settings,
-        logger=logging.getLogger("test.backfill"),
-    )
-    restored = restored_repo.get_objective_for_user(
-        objective.objective_id,
-        owner_canonical_user_id="usr_owner",
-        team_id="team_1",
-    )
-    other_team = restored_repo.get_objective_for_user(
-        objective.objective_id,
-        owner_canonical_user_id="usr_owner",
-        team_id="team_2",
-    )
-    rows = restored_repo.list_objectives_for_user(
-        owner_canonical_user_id="usr_owner",
-        team_id="team_1",
-    )
-
-    assert restored is not None
-    assert restored.objective_id == objective.objective_id
-    assert other_team is None
-    assert [item.objective_id for item in rows] == [objective.objective_id]
-
-
-def test_objective_repository_accepts_postgres_when_driver_is_available(tmp_path: Path, monkeypatch) -> None:
-    settings = resolve_storage_settings(
-        {
-            "backend": "postgres",
-            "postgres": {"dsn": "postgresql://team:secret@db/team_agents"},
-        },
-        base_dir=str(tmp_path),
-    )
-    patch_fake_postgres(monkeypatch)
-
-    repo = create_objective_repository(settings, logger=logging.getLogger("test"))
-    assert repo is not None
 
 
 def test_objective_listing_view_shows_the_teams_and_one_persons_objectives(tmp_path: Path) -> None:

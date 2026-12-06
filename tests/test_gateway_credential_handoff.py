@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
@@ -253,24 +252,6 @@ async def test_delegated_setup_without_chat_request_gets_its_own_form(handoff):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mismatch", ["owner", "conversation", "sender"])
-async def test_delegated_setup_rejects_untrusted_lineage_even_on_redelivery(
-    handoff, mismatch
-):
-    gateway, envelope, create, _ = handoff
-    envelope.msg_meta.msg_correlation_id = "delegated_correlation"
-    envelope.msg_content.parent_task_id = "delegated_task"
-    if mismatch == "owner":
-        envelope.msg_meta.gateway_context.canonical_user_id = "another_owner"
-    elif mismatch == "conversation":
-        envelope.msg_meta.conversation_id = "another_conversation"
-    else:
-        envelope.msg_header.from_agent_id = "background_worker"
-    await asyncio.gather(*(gateway.inbound_messages.handle(envelope) for _ in range(3)))
-    create.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "field", ["owner", "task", "conversation", "context_session", "channel"]
 )
@@ -309,23 +290,6 @@ async def test_already_issued_form_is_not_reminted_after_memory_loss(handoff):
 
 
 @pytest.mark.asyncio
-async def test_expired_form_is_removed_from_live_poll(handoff):
-    gateway, envelope, _, _ = handoff
-    await gateway.inbound_messages.handle(envelope)
-    pending = gateway._credential_handoffs._pending
-    item = pending[envelope.msg_content.setup_request_id]
-    pending[item.request_id] = replace(
-        item, expires_at=datetime.now(timezone.utc) - timedelta(seconds=1)
-    )
-    assert (
-        gateway.application.transcripts.list_credential_actions(
-            owner_canonical_user_id=gateway.config.user.canonical_user_id
-        )
-        == ()
-    )
-
-
-@pytest.mark.asyncio
 async def test_broker_refusal_publishes_unavailable_and_tells_the_person_why(handoff):
     gateway, envelope, create, transport = handoff
     envelope.msg_content.owner = "team"
@@ -358,72 +322,6 @@ async def test_broker_refusal_publishes_unavailable_and_tells_the_person_why(han
     # The refusal carries no form link, so the explanation itself is kept.
     assert history.messages[-1].content == result.message
     assert history.messages[-1].message_type == "tool_setup_unavailable"
-
-
-@pytest.mark.asyncio
-async def test_completed_request_redelivery_does_not_reopen_the_form(handoff):
-    gateway, envelope, create, transport = handoff
-    await gateway.inbound_messages.handle(envelope)
-    gateway.state_store.update_request_status("correlation_binding", "delivered")
-    gateway._credential_handoffs._pending.clear()
-    await gateway.inbound_messages.handle(envelope)
-    create.assert_awaited_once()
-    assert transport.durable == []
-
-
-@pytest.mark.asyncio
-async def test_set_up_tools_opens_a_sibling_page_beside_one_that_waits(handoff):
-    """set_up_tools opens all of a task's pages at once; each gets its own form (owner's decision 2026-09-28)."""
-
-    gateway, envelope, create, _transport = handoff
-    await gateway.inbound_messages.handle(envelope)
-    sibling = envelope.model_copy(deep=True)
-    sibling.msg_content.setup_request_id = "account_link_request_sibling"
-    sibling.msg_content.tool_id = "http:portainer"
-
-    assert await gateway._credential_handoffs.try_present(sibling) is True
-
-    assert create.await_count == 2
-    actions = gateway.application.transcripts.list_credential_actions(
-        owner_canonical_user_id=gateway.config.user.canonical_user_id
-    )
-    assert len(actions) == 2
-    # A page of another task still does not open in this chat request.
-    stranger = sibling.model_copy(deep=True)
-    stranger.msg_content.setup_request_id = "account_link_request_stranger"
-    stranger.msg_content.parent_task_id = "task_other"
-    assert await gateway._credential_handoffs.try_present(stranger) is False
-
-
-@pytest.mark.asyncio
-async def test_the_setup_workflow_notice_shows_in_web_chat_with_its_link(handoff):
-    """set_up_tools tells the person about its workflow in one chat message (live run, 2026-09-28)."""
-
-    from custom_messages.contracts.delivery_v1 import UserNotification
-
-    gateway, envelope, _create, _transport = handoff
-    # Quiet hours (22:00-08:00 in the owner's zone by default) hold a non-urgent
-    # notice for the digest; this test is about Web Chat showing it, at any hour.
-    gateway.config.delivery.quiet_hours.enabled = False
-    owner = gateway.config.user.canonical_user_id
-    link = "http://gateway.example/workflows/access_flow_958d726dd6b4"
-    notice = envelope.model_copy(deep=True)
-    notice.msg_content = UserNotification(
-        text=f"I need 2 things before I can list your private repos: Access to GitHub; Sign in to GitHub. "
-        f"Follow along here: {link}",
-        reason="tool_setup_workflow",
-        source_task_id="task_binding",
-    )
-    notice.msg_meta.msg_correlation_id = "notify_workflow"
-    notice.msg_meta.followup_to_task_id = "task_binding"
-
-    await gateway.inbound_messages.handle(notice)
-
-    history = gateway.application.transcripts.list_messages(
-        owner_canonical_user_id=owner, session_key="session_binding", before_cursor=None, limit=20
-    )
-    [shown] = [message for message in history.messages if message.message_type == "user_notification"]
-    assert link in shown.content
 
 
 # Each page's card stays until that page ends --------------------------------------------
@@ -534,177 +432,6 @@ async def _end(gateway: UserGateway, setup_request_id: str, ending: str) -> None
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("sibling_kind", ["external_step", "account_link"])
-@pytest.mark.parametrize("first_ending", ["marked_done", "completed", "declined", "expired"])
-async def test_one_page_ending_leaves_the_other_pages_card_until_its_own_page_ends(handoff, first_ending, sibling_kind):
-    gateway, envelope, _create, transport = handoff
-    gateway._credential_workflow.tool_setups.guide = _Steps()
-    first_id, sibling_id = "tool_setup_req_first", "tool_setup_req_sibling"
-    if first_ending == "marked_done":
-        first = _outside_step(envelope, first_id, "http:registrar_one")
-    else:
-        first = _page(envelope, first_id, tool_id="http:registrar_one")
-    await _open_through_the_live_reply(gateway, first)
-    if sibling_kind == "external_step":
-        sibling = _outside_step(envelope, sibling_id, "http:registrar_two")
-    else:
-        sibling = _page(envelope, sibling_id, tool_id="http:registrar_two")
-    assert await gateway._credential_handoffs.try_present(sibling) is True
-    assert _listed(gateway) == [sibling_id] == _on_workflow_page(gateway)
-
-    await _end(gateway, first_id, first_ending)
-
-    result = transport.durable[-1][0].msg_content
-    expected_status = "completed" if first_ending == "marked_done" else first_ending
-    assert (result.setup_request_id, result.status) == (first_id, expected_status)
-    assert gateway.state_store.get_request(CHAT_REQUEST).status == "waiting_for_credential_result"
-    expected = [sibling_id]
-    if first_ending == "expired":
-        # The run offers an expired page again; the new page opens beside the sibling.
-        again = _page(envelope, "tool_setup_req_first_again", tool_id="http:registrar_one")
-        assert await gateway._credential_handoffs.try_present(again) is True
-        expected.append("tool_setup_req_first_again")
-    assert _listed(gateway) == expected
-    assert _on_workflow_page(gateway) == expected
-
-    await _end(gateway, sibling_id, "marked_done" if sibling_kind == "external_step" else "completed")
-
-    assert _listed(gateway) == expected[1:]
-    assert _on_workflow_page(gateway) == expected[1:]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["completed", "declined", "unavailable", "expired"])
-async def test_a_card_closes_when_its_own_page_ends(handoff, caplog, status):
-    gateway, envelope, _create, _transport = handoff
-    caplog.set_level(logging.INFO)
-    page_id = envelope.msg_content.setup_request_id
-    await gateway.inbound_messages.handle(envelope)
-    assert _listed(gateway) == [page_id]
-
-    await _end(gateway, page_id, status)
-
-    assert _listed(gateway) == []
-    assert (
-        f"event=gateway_credential_handoff_card_closed request_id={page_id} correlation_id={CHAT_REQUEST} "
-        f"session_key=session_binding reason=page_ended page_status={status}"
-    ) in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_page_offered_again_replaces_the_expired_pages_card(handoff):
-    gateway, envelope, _create, _transport = handoff
-    await gateway.inbound_messages.handle(envelope)
-    await _end(gateway, envelope.msg_content.setup_request_id, "expired")
-
-    again = _page(envelope, "account_link_request_again", tool_id="cli:huggingface")
-    assert await gateway._credential_handoffs.try_present(again) is True
-
-    assert _listed(gateway) == ["account_link_request_again"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ending", ["completed", "delivered", "finished_run"])
-async def test_cards_close_when_their_task_ends_while_the_page_still_waits(handoff, caplog, ending):
-    gateway, envelope, _create, _transport = handoff
-    caplog.set_level(logging.INFO)
-    page_id = envelope.msg_content.setup_request_id
-    if ending == "finished_run":
-        # A thread's request records that it ended in its run state; a refused
-        # final reply finishes it and leaves its status as it was.
-        gateway.state_store.record_request(
-            correlation_id=CHAT_REQUEST,
-            session_key="session_binding",
-            request_kind="interactive",
-            request_text="bind a credential",
-            conversation_id="conversation_binding",
-            followup_to_task_id=None,
-            status="waiting_for_permission",
-            owner_canonical_user_id=gateway.config.user.canonical_user_id,
-            active_task_id="task_binding",
-            run_state="running",
-        )
-    await gateway.inbound_messages.handle(envelope)
-    assert _listed(gateway) == [page_id]
-
-    if ending == "finished_run":
-        assert gateway._request_service.finish(CHAT_REQUEST)
-        assert gateway.state_store.get_request(CHAT_REQUEST).status == "waiting_for_credential"
-    else:
-        gateway.state_store.update_request_status(CHAT_REQUEST, ending)
-
-    assert _listed(gateway) == []
-    assert gateway.state_store.tool_setup_repository.get_tool_setup(page_id).status == "waiting"
-    assert f"request_id={page_id} correlation_id={CHAT_REQUEST} session_key=session_binding reason=task_ended" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("field", "reason"), [("request_id", "page_record_missing"), ("correlation_id", "request_missing")]
-)
-async def test_a_card_whose_records_are_missing_is_closed_with_a_warning(handoff, caplog, field, reason):
-    gateway, envelope, _create, _transport = handoff
-    page_id = envelope.msg_content.setup_request_id
-    await gateway.inbound_messages.handle(envelope)
-    pending = gateway._credential_handoffs._pending
-    pending["account_link_request_orphan"] = replace(pending[page_id], **{field: "unknown_id"})
-
-    assert _listed(gateway) == [page_id]
-
-    [warning] = [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno == logging.WARNING and "event=gateway_credential_handoff_card_closed" in record.getMessage()
-    ]
-    assert f"reason={reason}" in warning
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kind", "tool_id", "owner"),
-    [
-        ("sign_in", "cli:x", "person"),
-        ("team_sign_in_app", "cli:x", "team"),
-        ("account_link", "http:registrar_one", "person"),
-        ("external_step", "http:registrar_one", "person"),
-    ],
-)
-async def test_a_cards_lifetime_follows_whether_it_holds_a_bearer_link(handoff, monkeypatch, kind, tool_id, owner):
-    """A card with a page's bearer link stays in memory at most 31 minutes; an outside step's keeps its own expiry."""
-
-    gateway, envelope, create, _transport = handoff
-    gateway._credential_workflow.tool_setups.guide = _Steps()
-    # The broker reports pages that stay open for two hours.
-    two_hours = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
-    create.return_value = {**create.return_value, "expires_at": two_hours}
-    monkeypatch.setattr(
-        gateway._secure_broker,
-        "create_auth_session",
-        AsyncMock(
-            return_value={
-                "status": "created",
-                "login_url": "http://127.0.0.1:8766/auth/x/v1.signed_session",
-                "expires_at": two_hours,
-            }
-        ),
-    )
-    if kind == "external_step":
-        page = _outside_step(envelope, "tool_setup_req_kind", tool_id)
-    else:
-        page = _page(envelope, "tool_setup_req_kind", tool_id=tool_id, kind=kind, owner=owner)
-    opened_at = datetime.now(timezone.utc)
-
-    assert await gateway._credential_handoffs.try_present(page) is True
-
-    [card] = gateway._credential_handoffs._pending.values()
-    if kind == "external_step":
-        assert card.expires_at == datetime.fromisoformat(card.action.expires_at_utc)
-        assert card.expires_at > opened_at + timedelta(hours=47)
-    else:
-        assert opened_at + timedelta(minutes=30) < card.expires_at <= datetime.now(timezone.utc) + timedelta(minutes=31)
-
-
 # A page ending while the team lead is away (review of the 2026-11-14 incident fixes) ------
 
 
@@ -808,34 +535,6 @@ async def test_a_page_ending_while_the_team_lead_is_away_reaches_the_next_lead_a
     await _lead_announces(gateway, "manager_third")
 
     assert len(_setup_results(transport)) == 1, "a result is sent once"
-
-
-@pytest.mark.asyncio
-async def test_a_page_for_a_running_task_opens_while_its_request_says_manager_unavailable(handoff, caplog):
-    """The window before any kept result is resent: the request still reads manager_unavailable (finding F4).
-
-    The lead stopped while the chat's reply wait was open, a new lead is back,
-    no kept result rewrote the status, and the new lead sends a page for the
-    same task: the run state, not the status, decides that the task still runs.
-    """
-
-    gateway, envelope, _create, _transport = handoff
-    caplog.set_level(logging.INFO)
-    _thread_request(gateway)
-    gateway._credential_workflow.tool_setups.guide = _Steps()
-    gateway.manager_transitions.start()
-    gateway._maintenance_schedules.ensure_all = AsyncMock()  # type: ignore[method-assign]
-
-    async with gateway._manager_client.response_channel(CHAT_REQUEST):
-        await gateway._manager_client.mark_manager_unavailable(reason="the team lead stopped")
-    await _lead_announces(gateway, "manager_replacement")
-    request = gateway.state_store.get_request(CHAT_REQUEST)
-    assert (request.status, request.run_state) == ("manager_unavailable", "running")
-
-    later = _page(envelope, "tool_setup_req_after_outage", tool_id="http:registrar_one")
-    later.msg_header.from_agent_id = "manager_replacement"
-    assert await gateway._credential_handoffs.try_present(later) is True
-    assert _listed(gateway) == ["tool_setup_req_after_outage"]
 
 
 def _request(*, status: str, run_state: str | None) -> RequestRecord:

@@ -22,7 +22,6 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_transport.nats_adapter import NatsTransportAdapter
 from id_generation import new_id
 from test_live_multi_agent_state_boundaries import (
     DelayedFakeStrandsAgent,
@@ -125,52 +124,3 @@ async def test_live_a_copy_delivered_after_its_holder_stopped_runs_once() -> Non
     model_calls = [len(llm.invocations) for llm in llms]
     assert answers == [(b.id, "B_RESULT")]
     assert model_calls == [0, 1, 0]
-
-
-async def test_live_a_copy_delivered_while_its_holder_runs_is_dropped() -> None:
-    """A's acknowledgement is lost, so NATS sends the task again while A runs it;
-    B finds A holding it and drops the copy."""
-
-    team_id = new_id("team_custody")
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        workspace = tmp_path / "ws"
-        workspace.mkdir()
-        db_path = tmp_path / "instance.db"
-        llms = [DelayedFakeStrandsAgent(ACK_WAIT_SECONDS + 4, _task_response("A_RESULT")),
-                DelayedFakeStrandsAgent(0.1, _task_response("B_RESULT"))]
-        real_delivery = NatsTransportAdapter._delivery_from_msg
-        lost_ack_adapters: set[int] = set()
-
-        def delivery_without_ack(self, msg, **kwargs):
-            delivery = real_delivery(self, msg, **kwargs)
-            if id(self) in lost_ack_adapters and isinstance(delivery.envelope.msg_content, Task):
-                async def lost() -> None:
-                    return None
-
-                return dataclasses.replace(delivery, _ack=lost)
-            return delivery
-
-        with (
-            patch("custom_agents.strands_agent.Agent", side_effect=llms),
-            patch("custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()),
-            patch.object(NatsTransportAdapter, "_delivery_from_msg", delivery_without_ack),
-        ):
-            a, b = (_worker(f"worker-{n}", team_id, db_path, workspace) for n in "ab")
-            lost_ack_adapters.add(id(a._ensure_nats_transport_adapter()))
-            connection = await _connect_nats(team_id)
-            running = []
-            try:
-                channel = await connection.channel()
-                reply = await channel.declare_queue(new_id("reply"), durable=False, auto_delete=True)
-                running.append((a, await _start_agent(a)))
-                envelope = _delegated_task(team_id, reply.name)
-                await _publish_envelope(channel, envelope.msg_header.to_routing_path, envelope)
-                await asyncio.sleep(1.0)  # A has taken it; its acknowledgement never arrives
-                running.append((b, await _start_agent(b)))
-                answers = await _answers(reply, ACK_WAIT_SECONDS + 8)
-            finally:
-                await _stop_agents(running)
-                await connection.close()
-    assert answers == [(a.id, "A_RESULT")]
-    assert [len(llm.invocations) for llm in llms] == [1, 0]

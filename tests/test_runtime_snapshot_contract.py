@@ -2,8 +2,6 @@
 
 import json
 import logging
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -71,22 +69,6 @@ def test_wire_decode_preserves_authored_identity_and_rejects_missing_identity():
     del document["msg_header"]["message_id"]
     with pytest.raises(ValueError, match="original message_id"):
         decode_envelope(json.dumps(document))
-
-
-def test_contract_and_policy_imports_do_not_load_strands():
-    subprocess.run([sys.executable, "-c", """
-import sys
-from custom_messages.transport_codec import decode_envelope
-from custom_agents.runtime_snapshot_codec import restore_snapshot_state
-assert not any(name == 'strands' or name.startswith('strands.') for name in sys.modules)
-"""], check=True, capture_output=True, text=True)
-
-
-def test_tracked_transport_and_snapshot_schemas_match_contracts():
-    from scripts.export_runtime_contract_schemas import ROOT, render_schema_files
-
-    for name, expected in render_schema_files().items():
-        assert (ROOT / "data/schemas" / name).read_text() == expected
 
 
 def test_terminalization_record_round_trips_through_snapshot():

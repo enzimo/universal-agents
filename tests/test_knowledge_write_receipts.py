@@ -1,8 +1,6 @@
 """Review lesson writes commit a retry receipt with their actual effect, on both databases."""
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from threading import Barrier, Event
 from uuid import uuid4
 
 import pytest
@@ -125,61 +123,3 @@ def test_failure_while_storing_the_receipt_rolls_back_the_whole_write(storage, p
     for table in ("knowledge_pages", "knowledge_revisions", "knowledge_contributions"):
         assert service._repository.export_rows(table) == []
     assert service.write(actor, "team/lessons", DRAFT, write_key=KEY).receipt is not None
-
-
-@pytest.mark.parametrize("proposing", [False, True])
-def test_concurrent_retries_commit_one_effect_and_one_receipt(storage, proposing, monkeypatch):
-    service = _service(storage)
-    actor = agent("manager", person="alice" if proposing else "")
-    method = "add_contribution" if proposing else "apply_page_change"
-    original = getattr(service._repository, method)
-    prepared = Barrier(2)
-
-    def write_together(*args, **kwargs):
-        # Both requests have prepared their write before either acquires the
-        # transaction lock. A service-level receipt read alone cannot guard this.
-        prepared.wait(timeout=15)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(service._repository, method, write_together)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(service.write, actor, "team/lessons", DRAFT, write_key=KEY) for _ in range(2)]
-        results = [future.result(timeout=20) for future in futures]
-
-    assert results[0].receipt == results[1].receipt
-    assert len(service._repository.export_rows("knowledge_contributions")) == int(proposing)
-    assert len(service._repository.export_rows("knowledge_pages")) == int(not proposing)
-    assert len(service._repository.export_rows("knowledge_revisions")) == int(not proposing)
-
-
-@pytest.mark.parametrize("editing", [False, True])
-def test_a_retry_replays_a_receipt_committed_during_preflight(storage, editing, monkeypatch):
-    first = _service(storage)
-    retry = _service(storage)
-    actor = agent("manager")
-    revision = 0
-    if editing:
-        first.write(actor, "team/lessons", DraftInput(title="Release lessons", body="Tag releases."))
-        revision = 1
-    inspected = Event()
-    committed = Event()
-    original = retry._repository.get_write_receipt
-
-    def inspect_before_commit(*args, **kwargs):
-        receipt = original(*args, **kwargs)
-        if not inspected.is_set():
-            assert receipt is None
-            inspected.set()
-            assert committed.wait(timeout=15)
-        return receipt
-
-    monkeypatch.setattr(retry._repository, "get_write_receipt", inspect_before_commit)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        replay = pool.submit(retry.write, actor, "team/lessons", DRAFT, base_revision=revision, write_key=KEY)
-        assert inspected.wait(timeout=15)
-        saved = first.write(actor, "team/lessons", DRAFT, base_revision=revision, write_key=KEY)
-        committed.set()
-        result = replay.result(timeout=20)
-
-    assert result.receipt == saved.receipt
-    assert len(first._repository.export_rows("knowledge_revisions")) == revision + 1

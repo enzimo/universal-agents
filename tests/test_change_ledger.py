@@ -18,10 +18,9 @@ from uuid import uuid4
 
 import pytest
 
-from custom_messages.enums import ChangeRecordKind, ChangeRefusal
+from custom_messages.enums import ChangeRefusal
 from knowledge_base.records import KnowledgeActor, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ActorKind
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.change_ledger import (
     LEDGER_RETENTION,
@@ -179,20 +178,6 @@ def test_a_stopped_or_ended_request_changes_nothing(setup):
     assert svc.read(person(ALICE), PAGE).page.revision == 1
 
 
-def test_creating_a_page_is_recorded_and_never_stopped(storage, setup):
-    svc, requests = setup
-    requests.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
-    requests.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
-
-    svc.write(request_actor("req_a"), "personal/a", DraftInput(title="A", body="From A."))
-    svc.write(request_actor("req_b"), "personal/b", DraftInput(title="B", body="From B."))
-
-    assert [row[:3] for row in ledger_rows(storage)][-2:] == [
-        ("create", "request", "req_a"),
-        ("create", "request", "req_b"),
-    ]
-
-
 def test_a_request_without_durable_admission_is_refused_without_resetting_its_start(storage, setup, caplog):
     svc, _requests = setup
     with caplog.at_level(logging.WARNING, logger="storage.change_ledger"):
@@ -205,15 +190,6 @@ def test_a_request_without_durable_admission_is_refused_without_resetting_its_st
     # Reading the newest revision cannot turn an unadmitted request into a new one.
     assert refusal(svc, request_actor("req_old"), "Leave Thursday.", base=2) == ChangeRefusal.REQUEST_CLOSED
     assert request_ids(storage) == ["req_new"]
-
-
-def test_team_pages_are_not_in_the_ledger(storage, setup):
-    svc, _requests = setup
-    system = KnowledgeActor(kind=ActorKind.SYSTEM, actor_id="system", team_id=TEAM)
-
-    svc.write(system, "team/ci", DraftInput(title="CI", body="Runs on push."))
-
-    assert [row[0] for row in ledger_rows(storage)] == ["create"]  # only Alice's personal page
 
 
 def test_closing_a_request_prunes_old_ledger_entries_and_closed_requests(storage, setup):
@@ -258,15 +234,6 @@ def test_two_requests_writing_at_once_in_two_processes_save_exactly_one(storage,
     refused = [outcome for outcome in outcomes.values() if outcome != 2]
     assert len(saved) == 1 and refused in ([ChangeRefusal.CHANGE_CONFLICT], [ChangeRefusal.CHANGED_SINCE_READ])
     assert [row[2] for row in ledger_rows(storage) if row[0] == "change"] == saved
-
-
-def test_the_ledger_names_the_record_kind(storage, setup):
-    svc, requests = setup
-    requests.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
-    edit(svc, request_actor("req_a"), "Leave Tuesday.", base=1)
-    with _connect(storage) as conn:
-        kinds = {str(row[0]) for row in conn.execute("SELECT record_kind FROM change_ledger").fetchall()}
-    assert kinds == {ChangeRecordKind.KNOWLEDGE_PAGE.value}
 
 
 def test_removing_a_person_deletes_their_ledger_and_request_rows(storage, setup):

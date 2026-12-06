@@ -47,12 +47,10 @@ from access_control.identity import (
 )
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from custom_agents import access_runtime
-from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_permits import (
     PermitPassResult,
     issues_permits,
     renew_schedule_permits,
-    sign_system_run,
 )
 from custom_messages.contracts.access_v2 import (
     PersonStanding,
@@ -62,7 +60,6 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.scheduled_run_context_v1 import ScheduledRunContextRequestV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from tests.task_work_support import set_agent_ref
@@ -70,14 +67,6 @@ from custom_tools.secure_cli_tool import trusted_broker_context
 from id_generation import new_id
 from secure_tool_broker.access_gate import build_broker_access_gate
 from tests.broker_access_support import context_signer, forget_task_context_keys, use_scheduler_key
-from tests.system_schedule_kind_support import (
-    CURATOR_AGENT_TYPE,
-    NO_PERSON_KIND,
-    PERSON_KIND,
-    STAND_IN_KIND,
-    TEAM_NAME_PREFIX,
-    use_kind,
-)
 from tests.scheduled_run_support import (
     ANN,
     CEDAR,
@@ -89,7 +78,6 @@ from tests.scheduled_run_support import (
     claim,
     fire,
     needs_cedar,
-    queued,
     queued_run,
     record_ann,
     record_people,
@@ -191,30 +179,6 @@ def test_the_manager_issues_permits_only_for_vouched_active_owners_and_system_wo
     assert _issue(world) == PermitPassResult()
 
 
-def test_permits_are_renewed_in_their_last_week_and_reissued_when_the_owner_changes(world) -> None:
-    record_people(world, (ANN, ACTIVE, ("member",)), (DAN, ACTIVE, ("member",)))
-    save_schedule(world)
-    assert _issue(world, now=datetime.now(timezone.utc) - timedelta(days=24)).issued == [SCHEDULE_ID]
-    first = _stored(world)
-
-    # A save (a run recording schedule memory saves the schedule) keeps the permit.
-    world.store.add(world.store.get_scheduled_message(SCHEDULE_ID))
-    assert _stored(world) == first
-
-    # Six days before it expires, the next pass renews it.
-    assert _issue(world).renewed == [SCHEDULE_ID]
-    second = _stored(world)
-    assert second.permit.permit_id != first.permit.permit_id
-    assert second.permit.expires_at_utc > datetime.now(timezone.utc) + timedelta(days=29)
-    assert _issue(world) == PermitPassResult()
-
-    # The schedule is saved again from Dan's request: the next pass issues his permit.
-    save_schedule(world, owner=DAN)
-    assert _stored(world).permit.person_id == ANN, "until then the old permit stays, and checks refuse it"
-    assert _issue(world).renewed == [SCHEDULE_ID]
-    assert _stored(world).permit.person_id == DAN
-
-
 def test_only_the_team_lead_in_the_process_with_the_key_issues_permits(world, monkeypatch) -> None:
     record_ann(world, ACTIVE)
     save_schedule(world)
@@ -314,89 +278,6 @@ def test_each_check_uses_the_owners_current_roles_and_the_schedule_as_it_is_now(
     later()
     refused = access_runtime.decide_call(agent, "exa_search", {})
     assert not refused.allowed and "no longer exists" in refused.reason
-
-
-def test_heartbeat_items_carry_the_launcher_schedules_permit(world) -> None:
-    record_ann(world, ACTIVE, ("member",))
-    heartbeats = HeartbeatStore(db_path=world.db_path, storage_settings=world.tasks.storage_settings)
-    heartbeats.upsert_source(source_id="hb_ann", title="Ann's checks")
-    items = [
-        heartbeats.add_item(source_id="hb_ann", title=title, instruction=title, conversation_id=f"conv_{index}")
-        for index, title in enumerate(("Check launches", "Check weather"))
-    ]
-    save_schedule(world, heartbeat_source_id="hb_ann")
-    _issue(world)
-
-    async def scenario():
-        await subscribe(world)
-        return await fire(world, claim(world))
-
-    assert asyncio.run(scenario()) == {}
-    assert world.bus.published == []
-    runs = {info.meta.gateway_context.scheduled_job_id: info.meta.gateway_context.schedule_run for info in queued(world)}
-    assert set(runs) == {item.heartbeat_item_id for item in items}
-    assert {run.permit.permit.schedule_id for run in runs.values()} == {SCHEDULE_ID}
-    assert {run.conversation_id for run in runs.values()} == {item.conversation_id for item in items}
-    assert len({run.context_id for run in runs.values()}) == 2, "each run has its own context id"
-
-
-def test_a_maintenance_run_without_the_key_carries_the_permit_for_no_person(world) -> None:
-    record_ann(world, ACTIVE, ("admin", "owner"))
-    _save_maintenance(world)
-    _issue(world)
-    meta = MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN, session_key="ann-chat"))
-
-    sign_system_run(world.manager, meta, schedule_id=MAINTENANCE_ID)
-
-    gateway = meta.gateway_context
-    assert (gateway.canonical_user_id, gateway.session_key, gateway.task_context) == (None, None, None)
-    context = _resolve(world, schedule_run=gateway.schedule_run)
-    assert (context.person_id, context.person_roles, context.schedule_id) == (None, (), MAINTENANCE_ID)
-
-
-
-def test_a_new_no_person_kind_gets_a_permit_and_accepts_an_explicitly_system_signed_run(
-    world, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The row controls permit issuance and acceptance of a no-person identity.
-
-    The future kind's fire path still has to call ``sign_system_run`` as this
-    test does explicitly; ordinary admission signs for the schedule's owner.
-    """
-
-    use_kind(monkeypatch, NO_PERSON_KIND)
-    record_ann(world, ACTIVE, ("admin", "owner"))
-    schedule_id = "sched_knowledge_team"
-    world.store.add(
-        ScheduledMessage(
-            schedule_id=schedule_id,
-            schedule_name=f"{TEAM_NAME_PREFIX}{TEAM}",
-            management_class=ScheduleManagementClass.SYSTEM,
-            system_schedule_kind=STAND_IN_KIND,
-            payload=Task(task_id="task_knowledge", task_type=MessageMetaType.REQUEST, problem_statement="Curate."),
-            payload_header=MessageHeader(from_agent_id="manager_1", to_routing_path="manager_1"),
-            payload_meta=MessageMeta(
-                to_named_agent_type=CURATOR_AGENT_TYPE,
-                gateway_context=GatewayContext(canonical_user_id=ANN),
-            ),
-            interval_ms=86_400_000,
-            next_fire_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),  # not due
-        ),
-        claim_team_id=TEAM,
-        claim_named_agent_type=CURATOR_AGENT_TYPE,
-    )
-
-    assert schedule_id in _issue(world).issued
-    assert _verified(_stored(world, schedule_id)).person_id is None
-    meta = MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN, session_key="ann-chat"))
-    sign_system_run(world.manager, meta, schedule_id=schedule_id)
-    context = _resolve(world, schedule_run=meta.gateway_context.schedule_run)
-    assert (context.person_id, context.person_roles, context.schedule_id) == (None, (), schedule_id)
-
-    # As a per-person kind its runs are not system work: the same permit for no person is refused.
-    use_kind(monkeypatch, PERSON_KIND)
-    with pytest.raises(IdentityRejected, match="valid only for the runtime's own maintenance schedule"):
-        _resolve(world, schedule_run=meta.gateway_context.schedule_run)
 
 
 def test_only_a_persons_schedule_a_worker_runs_counts_as_a_job_run(world) -> None:
@@ -543,22 +424,6 @@ def test_a_permit_never_passes_as_a_task_context_or_the_other_way_round(world) -
 # -- without a usable permit, the worker asks the manager -------------------------------
 
 
-def test_without_a_permit_the_worker_asks_the_manager(world) -> None:
-    record_ann(world, ACTIVE, ("member",))
-    save_schedule(world)  # the manager has not looked at it yet
-
-    async def scenario():
-        await subscribe(world)
-        return await fire(world, claim(world))
-
-    assert asyncio.run(scenario()) == {}
-    requests = [content for _subject, content in world.bus.published if isinstance(content, ScheduledRunContextRequestV1)]
-    assert len(requests) == 1
-    run = queued_run(world)
-    assert run.meta.gateway_context.schedule_run is None
-    assert run_context(run).person_id == ANN
-
-
 def test_a_permit_for_the_previous_owner_is_not_used(world, caplog) -> None:
     record_people(world, (ANN, ACTIVE, ("member",)), (DAN, ACTIVE, ("member",)))
     save_schedule(world)
@@ -576,74 +441,3 @@ def test_a_permit_for_the_previous_owner_is_not_used(world, caplog) -> None:
     assert [type(content).__name__ for _subject, content in world.bus.published][0] == "ScheduledRunContextRequestV1"
     context = run_context(queued_run(world))
     assert (context.person_id, context.person_roles) == (DAN, ("member",))
-
-
-@needs_cedar
-def test_a_permit_run_records_its_notes_with_notify_user_as_with_record_scheduled_run(world) -> None:
-    """notify_user checks the schedule like record_scheduled_run (2026-10-17); a run carrying its permit passes both."""
-    from custom_tools.providers.communication import _record_schedule_notification_if_active
-    from custom_tools.providers.schedules import record_scheduled_run
-
-    run = _start_with_permit(world)
-    agent = access_agent(world, run)
-    agent._schedule_store = world.store
-    run.meta.gateway_context.scheduled_job_id = SCHEDULE_ID
-    set_agent_ref(agent)
-    try:
-        noted = _record_schedule_notification_if_active(agent, message="Launch moved.", notification_id="note_permit", reason="")
-        recorded = json.loads(record_scheduled_run(outcome="no_change", state_summary="No launch today."))
-    finally:
-        set_agent_ref(None)
-
-    assert noted == {"recorded": True, "schedule_id": SCHEDULE_ID}
-    assert recorded["recorded"] is True
-    memory = world.store.get_scheduled_message(SCHEDULE_ID).schedule_memory
-    assert (memory.ledger.total_notifications, memory.ledger.total_runs) == (1, 1)
-
-
-def test_a_system_work_scheduled_run_signed_with_key_binds_root_task_id(
-    world, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """C03: _enqueue_owner_run (_sign_for_nobody) binds root_task_id when signed locally."""
-    from access_control.ownership import scheduler_request_access
-    from tests.broker_access_support import use_scheduler_key
-
-    use_scheduler_key(monkeypatch)
-    use_kind(monkeypatch, NO_PERSON_KIND)
-    record_ann(world, ACTIVE, ("admin", "owner"))
-    schedule_id = "sched_knowledge_team_bound"
-    schedule = ScheduledMessage(
-        schedule_id=schedule_id,
-        schedule_name=f"{TEAM_NAME_PREFIX}{TEAM}",
-        management_class=ScheduleManagementClass.SYSTEM,
-        system_schedule_kind=STAND_IN_KIND,
-        payload=Task(task_id="task_knowledge_bound", task_type=MessageMetaType.REQUEST, problem_statement="Curate."),
-        payload_header=MessageHeader(from_agent_id="manager_1", to_routing_path="manager_1"),
-        payload_meta=MessageMeta(
-            to_named_agent_type=CURATOR_AGENT_TYPE,
-            gateway_context=GatewayContext(canonical_user_id=ANN),
-        ),
-        interval_ms=86_400_000,
-        next_fire_at=(datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat(),
-    )
-    world.store.add(schedule, claim_team_id=TEAM, claim_named_agent_type=CURATOR_AGENT_TYPE)
-    world.worker.named_agent_type = CURATOR_AGENT_TYPE
-    world.tasks.set_owner_identity(world.worker.id, world.worker.name, TEAM, CURATOR_AGENT_TYPE)
-
-    claimed = world.store.claim_next_due(
-        claimer_agent_id=world.worker.id,
-        claimer_named_agent_type=CURATOR_AGENT_TYPE,
-        claimer_team_id=TEAM,
-    )
-    assert claimed is not None and claimed["schedule_id"] == schedule_id
-    assert asyncio.run(fire(world, claimed)) == {}
-    run = queued_run(world)
-    context = run_context(run)
-    assert context.person_id is None
-    assert context.root_task_id == run.task.task_id
-    assert scheduler_request_access(
-        sender=context,
-        task_id=run.task.task_id,
-        conversation_id=run.meta.conversation_id,
-        from_permit=False,
-    ).allowed

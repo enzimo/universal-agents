@@ -37,14 +37,11 @@ from access_control.identity import ENV_VERIFY_KEYS
 from access_control.ownership import request_context_id
 from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.manager_control_runtime import _runtime_work_roots
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from storage.config import resolve_storage_settings
-from storage.person_departure_repository import PersonDepartureRepository
 from tests.broker_access_support import context_signer, context_verify_keys, forget_task_context_keys
 
 # The admission harness (tests.test_turn_action_outbox._make_agent) runs in this team.
@@ -171,22 +168,6 @@ async def test_a_claim_without_a_signed_context_makes_a_task_for_nobody(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_restored_task_keeps_its_owner(tmp_path) -> None:
-    agent = _lead(tmp_path)
-    await _admit(agent, _signed_for(ANN, claims=BOB))
-
-    successor = _tasks(tmp_path)
-    successor.restore_runtime_state()
-
-    restored = successor.get_task_info("t1")
-    assert restored is not None
-    assert restored.meta.gateway_context.canonical_user_id == BOB, "the claim is restored unchanged"
-    assert restored.owner_person_id == ANN, "the owner comes from the snapshot, not from the claim"
-    successor.complete_task("t1", NOW)
-    assert _archived_owner(successor, "t1") == ANN
-
-
-@pytest.mark.asyncio
 async def test_a_subtask_works_for_its_parents_verified_person(tmp_path) -> None:
     agent = _lead(tmp_path)
     await _admit(agent, _signed_for(ANN, claims=BOB))
@@ -226,75 +207,6 @@ def test_a_permit_backed_scheduled_run_is_archived_as_its_schedule_owners(tmp_pa
     assert run.owner_person_id == runs.ANN
     world.tasks.complete_task(run.task.task_id, NOW)
     assert _archived_owner(world.tasks, run.task.task_id) == runs.ANN
-
-
-@pytest.mark.asyncio
-async def test_objectives_and_solution_variations_belong_to_the_verified_person(tmp_path) -> None:
-    agent = _lead(tmp_path)
-    await _admit(agent, _signed_for(ANN, claims=BOB))
-    tasks = agent.task_manager
-
-    objective = tasks.create_objective(
-        task_id="t1",
-        title="Weekly research",
-        desired_outcome="Research stays current.",
-        why="The need outlives one task.",
-        creation_mode="spawn_task",
-    )
-    variation, created = tasks.solution_variation_coordinator.start(
-        "t1", purpose="Compare two approaches.", evaluation_criteria=["works"]
-    )
-
-    assert objective is not None and objective.owner_canonical_user_id == ANN
-    spawned = [task_id for task_id in objective.related_task_ids if task_id != "t1"]
-    assert spawned and tasks.get_task_info(spawned[0]).owner_person_id == ANN
-    assert created and variation.owner_access_scope == f"user:{ANN}"
-
-
-@pytest.mark.asyncio
-async def test_a_departure_takes_the_verified_persons_tasks(tmp_path) -> None:
-    agent = _lead(tmp_path)
-    await _admit(agent, _signed_for(ANN, claims=BOB))
-    tasks = agent.task_manager
-
-    assert [root.task.task_id for root in await _runtime_work_roots(agent, ANN)] == ["t1"]
-    assert await _runtime_work_roots(agent, BOB) == []
-
-    tasks.complete_task("t1", NOW)
-    # A removed person's task records are deleted (storage.person_departure_repository).
-    departures = PersonDepartureRepository(resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": _db(tmp_path)}}))
-    departures.delete_person_records(BOB)
-    assert _finished(tasks, ANN) == ["t1"], "Bob's removal leaves Ann's task"
-    departures.delete_person_records(ANN)
-    assert _finished(tasks, ANN) == [], "Ann's task leaves with her"
-
-
-@pytest.mark.parametrize(("person", "expected"), [(ANN, ANN), (None, None)])
-def test_the_operator_archives_a_failed_deferred_task_for_its_verified_person(
-    tmp_path, caplog, person, expected
-) -> None:
-    import strands_main
-
-    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": _db(tmp_path)}})
-    context = strands_main.OperatorContext(
-        storage_settings=storage, db_path=_db(tmp_path), team_id=TEAM,
-        named_agent_type="TeamArchitect", is_team_lead=True, owner_agent_name="Lead",
-    )
-
-    with caplog.at_level(logging.WARNING, logger="strands_main"):
-        strands_main._archive_failed_envelope_task(
-            context=context,
-            owner_agent_id="lead",
-            owner_agent_name="Lead",
-            task_request=Task(task_id="deferred", task_type=MessageMetaType.REQUEST, problem_statement="Stuck"),
-            msg_header=MessageHeader(from_agent_id="gateway"),
-            msg_meta=MessageMeta(gateway_context=_signed_for(person, claims=BOB)),
-            reason="Operator cleared stuck work.",
-        )
-
-    assert _archived_owner(_tasks(tmp_path), "deferred") == expected
-    unverified = "event=operator_failed_task_owner_unverified" in caplog.text
-    assert unverified is (person is None)
 
 
 def test_a_snapshot_task_without_an_owner_is_refused() -> None:

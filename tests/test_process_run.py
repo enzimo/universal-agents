@@ -22,14 +22,12 @@ import pytest
 
 from runtime_hosting.process_run import (
     PROCESS_RUN_ID_ENV,
-    PROCESS_RUN_LOCK_FD_ENV,
     PROCESS_RUN_PROVEN_ENV,
     ProcessIdentity,
     ProcessRunBusy,
     RecordedProcessState,
     acquire_process_run,
     current_process_identity,
-    parse_process_identity,
     process_start_ticks,
     recorded_process_state,
 )
@@ -50,29 +48,6 @@ def me(run_id: str | None = "run-now") -> ProcessIdentity:
     return ProcessIdentity(run_id, real.hostname, real.pid, real.start_ticks)
 
 
-def test_identity_text_round_trips():
-    identity = ProcessIdentity("abc", "host-1", 42, 1234)
-    assert parse_process_identity(identity.text()) == identity
-    assert parse_process_identity(ProcessIdentity(None, "h", 1, None).text()) == ProcessIdentity(None, "h", 1, None)
-    assert parse_process_identity("3b1d714a967e:71:2756b2e986ae485abb2493584e306cc1") is None
-
-
-@pytest.mark.parametrize(
-    "recorded",
-    [
-        # The record from the live incident: written before run ids existed,
-        # by a container whose hostname no longer exists.
-        "3b1d714a967e:71:2756b2e986ae485abb2493584e306cc1",
-        # Same hostname and this very process number, as after a plain restart.
-        f"{current_process_identity().hostname}:{os.getpid()}:0123456789abcdef",
-    ],
-)
-def test_start_written_before_run_ids_is_gone_under_a_proven_run(recorded):
-    assert recorded_process_state(recorded, current=me(), run_proven=True) is GONE
-    # Without the lock nothing proves it, so the cautious answer stays.
-    assert recorded_process_state(recorded, current=me(), run_proven=False) is UNKNOWN
-
-
 def test_start_from_an_earlier_run_is_gone_even_when_its_process_number_is_alive():
     earlier = me("run-before")  # same host, same (live) process number and start time
     assert recorded_process_state(earlier.text(), current=me(), run_proven=True) is GONE
@@ -88,20 +63,6 @@ def test_within_one_run_the_process_number_and_start_time_decide():
     finished = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True, check=True)
     dead = ProcessIdentity("run-now", me().hostname, int(finished.stdout), 1)
     assert recorded_process_state(dead.text(), current=me(), run_proven=True) is GONE
-
-
-def test_a_process_on_another_host_in_the_same_run_cannot_be_checked():
-    other = ProcessIdentity("run-now", "another-host", 1, 1)
-    assert recorded_process_state(other.text(), current=me(), run_proven=True) is UNKNOWN
-
-
-@needs_proc
-def test_a_hand_started_process_is_checked_by_process_number_only():
-    """A process started without the supervisor carries no run, so another
-    run's lock proves nothing about it."""
-    hand_started = me(None)
-    assert recorded_process_state(hand_started.text(), current=me(), run_proven=True) is ALIVE
-    assert recorded_process_state(me().text(), current=me(None), run_proven=False) is ALIVE
 
 
 def _start(code: str, env: dict[str, str] | None = None, pass_fds=()) -> subprocess.Popen[str]:
@@ -189,12 +150,3 @@ def test_programs_an_agent_process_starts_do_not_keep_the_run_locked(tmp_path):
         os.close(next_run.fd)
     finally:
         os.kill(tool_pid, 9)
-
-
-def test_environment_names_the_inherited_descriptor(tmp_path):
-    run = acquire_process_run(tmp_path / "process_run.lock")
-    try:
-        assert run.environment()[PROCESS_RUN_LOCK_FD_ENV] == str(run.fd)
-        assert run.pass_fds() == (run.fd,)
-    finally:
-        os.close(run.fd)

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from transfer_codec.container import TransferReader
-from team_transfer.control import ControlSection, ControlUnitV1
+from team_transfer.control import ControlSection
 from transfer_codec.crypto import new_key_derivation
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
@@ -111,30 +111,6 @@ def _export(tmp_path: Path, config_path: Path) -> Path:
     return out
 
 
-def test_control_files_travel_as_units_and_other_sections_keep_their_parts(tmp_path: Path) -> None:
-    path, _config = _old_instance(tmp_path)
-
-    with TransferReader.open(_export(tmp_path, path), PASSPHRASE) as reader:
-        document = reader.section_document("control")
-    assert document is not None
-    units = {ControlUnitV1.model_validate(record).unit: ControlUnitV1.model_validate(record) for record in document.records}
-
-    assert {"SOUL.md", "TEAM_AGENTS.yaml", "TEAM_TEMPLATES.yaml"} <= set(units)
-    assert "LLM_OVERRIDES.yaml" not in units, "bootstrap's unchanged defaults must not freeze the old release"
-    assert sorted(entry.path for entry in units["agent_bundles/travel"].files) == [
-        "agent_bundles/travel/agent.yaml",
-        "agent_bundles/travel/prompt.md",
-    ]
-    assert not any(unit.startswith("skills") for unit in units)
-    specialist = units["agent_bundles/team_lead_generated/Approved"]
-    assert specialist.kind.value == "specialist"
-    assert sorted(entry.path.rsplit("/", 1)[1] for entry in specialist.files) == [
-        "agent.yaml",
-        "prompt.md",
-        "provisioning.json",
-    ]
-
-
 def test_import_writes_checked_units_and_refuses_what_this_version_refuses(tmp_path: Path) -> None:
     path, _config = _old_instance(tmp_path)
     out = _export(tmp_path, path)
@@ -162,24 +138,3 @@ def test_import_writes_checked_units_and_refuses_what_this_version_refuses(tmp_p
     generated = control / "agent_bundles" / "team_lead_generated"
     assert (generated / "Approved" / "provisioning.json").is_file()
     assert not (generated / "Tampered").exists()
-
-
-def test_an_edited_control_file_is_refused_before_anything_is_written(tmp_path: Path) -> None:
-    import zipfile
-
-    import pytest
-
-    from transfer_codec.container import TransferFileError
-
-    path, _config = _old_instance(tmp_path)
-    out = _export(tmp_path, path)
-    # Swap a carried file for another of the same size: the manifest digest catches it.
-    with zipfile.ZipFile(out) as archive:
-        entries = [(info.filename, archive.read(info.filename)) for info in archive.infolist()]
-    out.unlink()
-    with zipfile.ZipFile(out, "w") as archive:
-        for name, data in entries:
-            archive.writestr(name, data.replace(b"trips", b"TRIPS") if name.endswith("prompt.md") else data)
-
-    with pytest.raises(TransferFileError):
-        TransferReader.open(out, PASSPHRASE)

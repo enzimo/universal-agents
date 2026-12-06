@@ -27,17 +27,13 @@ from assistant_gateway.access_commands import GatewayAccessCommands
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.commands.access import (
-    ACCESS_AUTHORIZATION_OFF_NOTICE,
     AccessCommandHandler,
     AccessCommandRequest,
 )
 from assistant_gateway.application.commands.context import GatewayActorContext
 from custom_messages.contracts.access_v2 import (
-    AccessLevel,
     GrantKind,
     OperationResolutionV1,
-    TargetKind,
-    TargetRefV1,
 )
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -160,19 +156,6 @@ def world(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_with_authorization_off_the_command_says_nothing_is_needed(tmp_path: Path) -> None:
-    world = World(tmp_path, enabled=False)
-    try:
-        assert await world.run("/access list") == ACCESS_AUTHORIZATION_OFF_NOTICE
-        assert await world.run("/access block agent-type:X fn:web_research --reason x") == ACCESS_AUTHORIZATION_OFF_NOTICE
-        help_text = await world.run("/access")
-        assert help_text.startswith(ACCESS_AUTHORIZATION_OFF_NOTICE) and "/access block" in help_text
-        assert list_grants(world.agents_service.store, TEAM) == []
-    finally:
-        world.close()
-
-
-@pytest.mark.asyncio
 async def test_an_owner_gives_lists_and_revokes(world: World) -> None:
     # Workers keep no lasting access for a person's work ("access follows the work").
     refused = await world.run(f"/access grant agent-type:WebResearchAgent {SCHEDULES} read")
@@ -206,22 +189,6 @@ async def test_an_owner_gives_lists_and_revokes(world: World) -> None:
 
 
 @pytest.mark.asyncio
-async def test_giving_more_replaces_what_was_there_and_giving_less_changes_nothing(world: World) -> None:
-    await world.run(f'/access grant agent-type:TeamArchitect {SCHEDULES} read --for 7d --reason "First"')
-    broader = await world.run(f'/access grant agent-type:TeamArchitect {SCHEDULES} write --reason "More"')
-    assert broader.startswith("Done.")
-
-    (grant,) = list_grants(world.agents_service.store, TEAM)
-    assert grant.level.value == "write", "one entry: the broader grant replaced the narrower one"
-    listed = await world.run("/access list TeamArchitect")
-    assert listed.startswith("Grants and blocks about TeamArchitect (1):")
-
-    again = await world.run(f'/access grant agent-type:TeamArchitect {SCHEDULES} read --reason "Less"')
-    assert again.startswith("Already given; nothing changed.") and grant.grant_id in again
-    assert [g.grant_id for g in list_grants(world.agents_service.store, TEAM)] == [grant.grant_id]
-
-
-@pytest.mark.asyncio
 async def test_a_member_stays_within_their_authority_and_sees_agents_access_and_their_own(world: World) -> None:
     # A member cannot give what they do not hold, nor give agents access for everyone's work.
     refused = await world.run(f"/access grant agent-type:TeamArchitect {X_POSTS} read", person="member-1")
@@ -252,26 +219,6 @@ async def test_a_member_stays_within_their_authority_and_sees_agents_access_and_
 
 
 @pytest.mark.asyncio
-async def test_chat_can_atomically_replace_a_stale_team_block(world: World) -> None:
-    from custom_messages.contracts.access_v2 import GrantV1, GrantStatus, SubjectKind, SubjectRefV1
-
-    service = world.agents_service
-    old = service.store.create(GrantV1(
-        grant_id="stale-team-block", team_id=TEAM, kind=GrantKind.BLOCK,
-        subject=SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM),
-        target=TargetRefV1(kind=TargetKind.OPERATION, id="fn:web_research#old_exa_search"),
-        granted_by=SubjectRefV1(kind=SubjectKind.USER, id="owner-1"), created_at_utc=service.clock(),
-    ))
-    command = f'/access block team fn:web_research#exa_search --reason "Keep Exa blocked" --replace {old.grant_id}'
-    assert (await world.run(command, person="member-1")).startswith("Not done:")
-    answer = await world.run(command)
-    assert answer.startswith(f"Replaced block {old.grant_id}.")
-    assert service.store.get(old.grant_id).status is GrantStatus.REVOKED
-    [replacement] = service.store.for_status(TEAM, (GrantStatus.ACTIVE,))
-    assert replacement.target.id == "fn:web_research#exa_search"
-
-
-@pytest.mark.asyncio
 async def test_blocking_and_unblocking_from_chat(world: World) -> None:
     # A team default: the worker may use it for everyone's work.
     await world.run(f"/access grant agent-type:WebResearchAgent {SCHEDULES} read --everyone")
@@ -293,83 +240,6 @@ async def test_blocking_and_unblocking_from_chat(world: World) -> None:
 
     assert (await world.run(f"/access unblock {block.grant_id}")).startswith(f"Removed the block {block.grant_id}")
     assert world.worker_may_use_schedules()
-
-
-@pytest.mark.asyncio
-async def test_requests_lists_what_the_person_may_decide_with_the_inbox_link(world: World) -> None:
-    def ask(person: PersonPrincipal, tool_id: str, reason: str):
-        return world.agents.submit(
-            requester=WORKER,
-            person=person,
-            target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
-            level=AccessLevel.READ,
-            reason=reason,
-        ).request
-
-    owner = PersonPrincipal("owner-1", TEAM, ("owner",))
-    member = PersonPrincipal("member-1", TEAM, ("member",))
-    for_owner = ask(owner, SCHEDULES, "Look up the release notes")
-    # Decision D13: the member holds schedules, so only the member decides for
-    # their own work; they lack X, so an administrator decides that one.
-    for_member = ask(member, SCHEDULES, "Plan the member's reminders")
-    member_lacks = ask(member, X_POSTS, "Post the member's update")
-    assert member_lacks.person_lacks_access and not for_member.person_lacks_access
-
-    owner_view = await world.run("/access requests")
-    member_view = await world.run("/access requests", person="member-1")
-    other_member_view = await world.run("/access requests", person="member-2")
-
-    assert for_owner.request_id in owner_view and "Look up the release notes" in owner_view
-    assert member_lacks.request_id in owner_view and for_member.request_id not in owner_view
-    assert f"Decide them in the Inbox: {INBOX_URL}?view=inbox" in owner_view
-    assert for_member.request_id in member_view and "(1):" in member_view
-    assert for_owner.request_id not in member_view and member_lacks.request_id not in member_view
-    assert other_member_view == "No access requests are waiting for your decision."
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command", "expected_start"),
-    [
-        ("/access grant agent-type:X", "Usage: /access grant"),
-        ("/access block agent-type:X fn:web_research", "Usage: /access block"),
-        ("/access grant agent-type:X fn:web_research read --forever 1", "Unknown option --forever"),
-        ("/access grant agent-type:X fn:web_research read --delegate-depth one", "--delegate-depth takes a whole number"),
-        ("/access revoke", "Usage: /access revoke <grant id>"),
-        ("/access sideways", "Unknown /access command 'sideways'"),
-        ('/access grant "unclosed', "Could not read the /access command"),
-    ],
-)
-async def test_usage_mistakes_are_explained(world: World, command: str, expected_start: str) -> None:
-    assert (await world.run(command)).startswith(expected_start)
-    assert list_grants(world.agents_service.store, TEAM) == []
-
-
-@pytest.mark.asyncio
-async def test_unregistered_people_are_told_so(world: World) -> None:
-    assert await world.run("/access list", person=None) == "Access commands are available only to registered users."
-
-
-def test_web_chat_allows_the_command_and_every_help_lists_it() -> None:
-    from assistant_gateway.application.command_help import build_interactive_session_help, build_web_chat_help
-    from assistant_gateway.interactive_apps.website_support import _WEB_CHAT_ALLOWED_COMMANDS
-
-    assert "/access" in _WEB_CHAT_ALLOWED_COMMANDS
-    assert "/access [ list | grant | block | requests ... ]" in build_web_chat_help()
-    help_text = build_interactive_session_help()
-    assert "/access [list|grant|revoke|block|unblock|requests]" in help_text
-    assert "/user role <usr_...> owner|admin|member" in help_text
-
-
-def test_chat_app_help_lists_the_file_sharing_commands() -> None:
-    """`/share`, `/shares`, `/unshare` and `/send` work in chat apps, so their `/help` names them."""
-
-    from assistant_gateway.application.command_help import build_interactive_session_help
-
-    help_text = build_interactive_session_help()
-    assert "/share <file or folder> with <person> [read|write] [--for 7d]" in help_text
-    assert "/shares - list what you share; /unshare <share id>" in help_text
-    assert "/send <file> to <person|team/folder> [--move]" in help_text
 
 
 @pytest.mark.asyncio

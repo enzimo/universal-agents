@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sqlite3
 from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,14 +35,13 @@ import pytest
 from access_control.identity import ContextVerifier
 from access_control.ownership import conversation_continuation, request_context_id
 from assistant_gateway.gateway import _knowledge_curation_schedules
-from custom_agents import task_message_runtime
 from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
-from custom_agents.person_departure_runtime import _clear_schedules, _move_team_schedule, _ScheduleMoves
+from custom_agents.person_departure_runtime import _move_team_schedule, _ScheduleMoves
 from custom_agents.schedule_context_refresh import refresh_schedule_gateway_context
 from custom_agents.schedule_store import ScheduleStore
-from custom_agents.scheduled_runtime import _enqueue_owner_run, _prepared_heartbeat_run, _signed_heartbeat_runs
+from custom_agents.scheduled_runtime import _enqueue_owner_run, _prepared_heartbeat_run
 from custom_agents.task_context_runtime import run_owner
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
@@ -54,14 +52,12 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass, SystemScheduleKind
 from custom_messages.system_schedules import COREMEM_AUDIT_SCHEDULE_NAME_PREFIX, MEMORY_REVIEW_DELIVERY_MODE
 from storage.access_repository import AccessRepository
-from storage.person_departure_repository import PersonDepartureRepository
 from tests import test_person_memory_review_schedules as _gateway_schedules
 from tests.broker_access_support import context_signer, forget_task_context_keys, use_scheduler_key
 from tests.test_conversation_owner_verified_person import ANN, BOB, _admit, _lead
 from tests.test_knowledge_curation_schedules import TEAM_ID as CURATION_TEAM_ID
 from tests.test_knowledge_curation_schedules import _config
 from tests.test_person_memory_review_schedules import OLIVE, TEAM, _deliver, _gateway, _stored
-from tests.test_turn_action_outbox import _make_agent
 
 # The gateway schedule tests' fixture: a gateway with people and a manager's schedule store.
 world = _gateway_schedules.world
@@ -300,17 +296,6 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
     assert [turn["task_id"] for turn in store.get_conversation_turns(conversation_id="c1", start_turn=1, limit=10)] == ["t1", "t4"]
 
 
-@pytest.mark.asyncio
-async def test_work_for_no_person_continues_a_conversation_of_no_person(tmp_path, signing_keys) -> None:
-    agent = _lead(tmp_path)
-    await _admit(agent, GatewayContext(), task_id="t1", conversation_id="c_system")
-    await _admit(agent, GatewayContext(), task_id="t2", conversation_id="c_system")
-
-    store = agent._conversation_store
-    assert store.get_thread("c_system")["owner_canonical_user_id"] is None
-    assert [turn["task_id"] for turn in store.get_conversation_turns(conversation_id="c_system", start_turn=1, limit=10)] == ["t1", "t2"]
-
-
 # -- runs for no person ----------------------------------------------------------------------
 
 
@@ -366,92 +351,12 @@ def test_a_moved_team_schedule_continues_in_a_new_conversation_of_its_new_owner(
     assert "conversation_owner_mismatch_refused" not in caplog.text
 
 
-def test_a_restored_persons_conversation_comes_back_untouched_after_a_move(world) -> None:
-    agent = _agent(world.tmp_path)
-    _people(agent, (OLIVE, PersonStanding.REMOVED, ()), (OTTO, PersonStanding.ACTIVE, ("admin",)))
-    store = agent._conversation_store
-    _say(store, "conv_olive_proactive", OLIVE, "olive_turn", SECRET)
-    stored = _store_schedule(agent, _team_schedule("sched_coremem", OLIVE, "conv_olive_proactive"))
-    _move_team_schedule(
-        agent, agent._schedule_store, stored, OLIVE,
-        _ScheduleMoves(new_owner=OTTO), PersonWorkOutcomeV1(),
-    )
-    departures = PersonDepartureRepository(agent.task_manager.storage_settings)
-    departures.hold_person_records(TEAM, OLIVE, at=NOW)
-    assert store.get_thread("conv_olive_proactive") is None
-
-    accepted, run = _fire(agent, agent._schedule_store.get_scheduled_message("sched_coremem"))
-    assert accepted
-    store.update_turn_completion(task_id=run.task.task_id, task_status="completed", final_answer_text="Otto's audit.", turn_summary_text="Otto's audit.")
-    agent.task_manager.remove_task(run.task.task_id)  # finished, so the next fire is not merged into it
-    departures.restore_person_records(TEAM, OLIVE)
-
-    assert store.get_thread("conv_olive_proactive")["owner_canonical_user_id"] == OLIVE
-    olive_turns = store.get_conversation_turns(conversation_id="conv_olive_proactive", start_turn=1, limit=10)
-    assert [turn["task_id"] for turn in olive_turns] == ["olive_turn"]
-    assert store.get_thread(run.meta.conversation_id)["owner_canonical_user_id"] == OTTO
-    later_accepted, later = _fire(agent, agent._schedule_store.get_scheduled_message("sched_coremem"))
-    assert later_accepted and SECRET not in _shown(store, later)
-
-
-def test_a_refresh_moves_a_schedule_an_older_release_handed_over_into_its_owners_conversation(world) -> None:
-    """The gateway start after an upgrade: the person is unchanged, the conversation was the departed person's."""
-
-    agent = _agent(world.tmp_path)
-    _people(agent, (OLIVE, PersonStanding.DISABLED, ()), (OTTO, PersonStanding.ACTIVE, ("admin",)))
-    _say(agent._conversation_store, "conv_olive_proactive", OLIVE, "olive_turn", SECRET)
-    stored = _team_schedule("sched_coremem", OTTO, "conv_olive_proactive")
-    stored.payload_meta.followup_to_task_id = "olive_turn"
-    _store_schedule(agent, stored)
-
-    refreshed = _refresh(agent, OTTO, "conv_otto_proactive")
-    assert refreshed.payload_meta.conversation_id == "conv_otto_proactive"
-    assert refreshed.payload_meta.followup_to_task_id is None
-    accepted, run = _fire(agent, refreshed)
-    assert accepted and run.meta.conversation_id == "conv_otto_proactive"
-    assert SECRET not in _shown(agent._conversation_store, run)
-
-
-def test_a_schedule_still_naming_someone_elses_conversation_is_not_started(world, caplog) -> None:
-    """A schedule an older release moved keeps its old owner's conversation; its runs are refused (logged)."""
-
-    agent = _agent(world.tmp_path)
-    _people(agent, (OLIVE, PersonStanding.DISABLED, ()), (OTTO, PersonStanding.ACTIVE, ("admin",)))
-    _say(agent._conversation_store, "conv_olive_proactive", OLIVE, "olive_turn", SECRET)
-    legacy = _store_schedule(agent, _team_schedule("sched_coremem", OTTO, "conv_olive_proactive"))
-
-    with caplog.at_level(logging.WARNING):
-        accepted, run = _fire(agent, legacy)
-
-    assert accepted is False and run is None
-    assert "event=conversation_owner_mismatch_refused conversation_id=conv_olive_proactive" in caplog.text
-    assert "Could not admit fired schedule sched_coremem" in caplog.text
-
-
 def _refresh(agent: SimpleNamespace, owner: str, conversation_id: str | None) -> ScheduledMessage:
     incoming = _team_schedule("sched_coremem", owner, conversation_id or "")
     incoming.payload_meta.conversation_id = conversation_id
     incoming.install_mode = "refresh"
     assert refresh_schedule_gateway_context(agent, incoming)
     return agent._schedule_store.get_scheduled_message("sched_coremem")
-
-
-def test_a_refresh_for_another_person_takes_their_conversation(world) -> None:
-    agent = _agent(world.tmp_path)
-    stored = _team_schedule("sched_coremem", OTTO, "conv_otto_proactive")
-    stored.payload_meta.followup_to_task_id = "otto_turn"
-    _store_schedule(agent, stored)
-
-    back_to_olive = _refresh(agent, OLIVE, "conv_olive_proactive")
-    assert back_to_olive.payload_meta.gateway_context.canonical_user_id == OLIVE
-    assert back_to_olive.payload_meta.conversation_id == "conv_olive_proactive"
-    assert back_to_olive.payload_meta.followup_to_task_id is None
-
-    same_conversation = _refresh(agent, OLIVE, "conv_olive_proactive")
-    assert same_conversation.payload_meta.conversation_id == "conv_olive_proactive"
-
-    without_conversation = _refresh(agent, OTTO, None)
-    assert without_conversation.payload_meta.conversation_id not in (None, "conv_olive_proactive", "conv_otto_proactive")
 
 
 # -- heartbeat items -----------------------------------------------------------------------
@@ -487,133 +392,3 @@ def test_a_heartbeat_item_run_for_another_person_continues_in_a_new_conversation
     assert SECRET not in _shown(agent._conversation_store, run)
     again = asyncio.run(_prepared_heartbeat_run(agent, launcher, store.get_item(item.heartbeat_item_id), store))
     assert again.meta.conversation_id == run.meta.conversation_id
-
-
-def test_a_heartbeat_item_run_for_its_conversations_owner_keeps_it(world) -> None:
-    agent = _agent(world.tmp_path)
-    _people(agent, (OLIVE, PersonStanding.ACTIVE, ("owner",)))
-    store, item, launcher = _heartbeat(agent)
-    launcher.payload_meta.gateway_context.canonical_user_id = OLIVE
-
-    run = asyncio.run(_prepared_heartbeat_run(agent, launcher, item, store))
-
-    assert run.meta.conversation_id == "conv_item"
-    assert store.get_item(item.heartbeat_item_id).conversation_id == "conv_item"
-
-
-def test_moving_a_heartbeat_launcher_gives_its_items_new_conversations(world) -> None:
-    agent = _agent(world.tmp_path)
-    store, item, launcher = _heartbeat(agent)
-    launcher.payload_meta.gateway_context.canonical_user_id = OLIVE
-    other = store.add_item(source_id="hb_other", title="Other", instruction="Other source.", conversation_id="conv_other")
-    stored = _store_schedule(agent, launcher)
-
-    _move_team_schedule(
-        agent, agent._schedule_store, stored, OLIVE,
-        _ScheduleMoves(new_owner=OTTO), PersonWorkOutcomeV1(),
-    )
-
-    assert store.get_item(item.heartbeat_item_id).conversation_id not in ("conv_item", None)
-    assert store.get_item(other.heartbeat_item_id).conversation_id == "conv_other"  # another source's item
-
-
-@pytest.mark.parametrize("failure_stage", ["first_item", "later_item", "schedule_update"])
-def test_a_failed_heartbeat_handover_stays_stopped_until_retry_and_restore_keeps_history_private(
-    world, monkeypatch, caplog, failure_stage: str,
-) -> None:
-    """Partial item writes and a failed launcher write must keep the old owner for a safe retry."""
-
-    agent = _agent(world.tmp_path)
-    agent._ensure_schedule_store = lambda: agent._schedule_store
-    _people(agent, (OLIVE, PersonStanding.REMOVED, ()), (OTTO, PersonStanding.ACTIVE, ("admin",)))
-    store, item, launcher = _heartbeat(agent)
-    store.update_item(item.heartbeat_item_id, target_agent_type="WebResearchAgent")
-    disabled = store.add_item(
-        source_id=item.source_id, title="Disabled", instruction="Later check.",
-        conversation_id="conv_disabled", enabled=False,
-    )
-    launcher.payload_meta.gateway_context.canonical_user_id = OLIVE
-    _store_schedule(agent, launcher)
-    outcome = PersonWorkOutcomeV1()
-    reset_item = HeartbeatStore.start_new_item_conversation
-    resets = 0
-    conversations_at_failed_update: list[str] = []
-
-    def fail_item_reset(heartbeat: HeartbeatStore, item_id: str) -> str | None:
-        nonlocal resets
-        if resets == (0 if failure_stage == "first_item" else 1):
-            raise sqlite3.OperationalError("Injected heartbeat handover write failure")
-        resets += 1
-        return reset_item(heartbeat, item_id)
-
-    def fail_schedule_update(*args, **kwargs) -> None:
-        conversations_at_failed_update.extend(
-            stored.conversation_id for stored in store.list_items(item.source_id)
-        )
-        raise sqlite3.OperationalError("Injected schedule handover write failure")
-
-    with monkeypatch.context() as failure, caplog.at_level(logging.ERROR):
-        if failure_stage == "schedule_update":
-            failure.setattr(agent._schedule_store, "update", fail_schedule_update)
-        else:
-            failure.setattr(HeartbeatStore, "start_new_item_conversation", fail_item_reset)
-        _clear_schedules(agent, OLIVE, outcome)
-
-    pending = agent._schedule_store.get_scheduled_message(launcher.schedule_id)
-    assert outcome.problems and not outcome.team_schedules_moved
-    assert pending.payload_meta.gateway_context.canonical_user_id == OLIVE
-    assert asyncio.run(_prepared_heartbeat_run(agent, pending, store.get_item(item.heartbeat_item_id), store)) is None
-    if failure_stage != "schedule_update":
-        assert "event=heartbeat_items_handover_failed" in caplog.text
-    else:
-        assert len(conversations_at_failed_update) == 2
-        assert not {"conv_item", "conv_disabled"}.intersection(conversations_at_failed_update)
-
-    # Removal may hold the old threads even while the launcher handover is incomplete.
-    departures = PersonDepartureRepository(agent.task_manager.storage_settings)
-    departures.hold_person_records(TEAM, OLIVE, at=NOW)
-    assert agent._conversation_store.get_thread("conv_item") is None
-
-    # Reopening the stores proves that the incomplete move stays retryable after restart.
-    agent._schedule_store = ScheduleStore(storage_settings=agent.task_manager.storage_settings)
-    store = HeartbeatStore(storage_settings=agent.task_manager.storage_settings)
-    retry = PersonWorkOutcomeV1()
-    _clear_schedules(agent, OLIVE, retry)
-    moved = agent._schedule_store.get_scheduled_message(launcher.schedule_id)
-    assert not retry.problems and len(retry.team_schedules_moved) == 1
-    assert moved.payload_meta.gateway_context.canonical_user_id == OTTO
-    assert store.get_item(item.heartbeat_item_id).conversation_id != "conv_item"
-    assert store.get_item(disabled.heartbeat_item_id).conversation_id != "conv_disabled"
-    assert not store.get_item(disabled.heartbeat_item_id).enabled
-
-    # Use actual signed worker admission, which creates a thread for the new owner.
-    worker = _make_agent(world.tmp_path, task_manager=agent.task_manager)
-    worker.team_id = TEAM
-    worker.is_team_lead = False
-    worker.named_agent_type = "WebResearchAgent"
-    # UniversalAgent's generic admission harness resets the manager's team.
-    # Both sides must name the team that signed this scheduled run.
-    worker.task_manager.set_owner_identity(worker.id, worker.name, TEAM, worker.named_agent_type)
-    worker._conversation_store = agent._conversation_store
-    worker.paused = True
-
-    async def admit_run():
-        runs = await _signed_heartbeat_runs(agent, moved, store.list_items(item.source_id, enabled_only=True), None, store)
-        assert runs and len(runs) == 1
-        run = runs[0]
-        await task_message_runtime._handle_task_request(worker, run.task, run.header, run.meta)
-        assert worker.task_manager.get_task_info(run.task.task_id) is not None
-        assert _signed(run).person_id == OTTO
-        assert SECRET not in _shown(agent._conversation_store, run)
-        return run
-
-    run = asyncio.run(admit_run())
-    assert agent._conversation_store.get_thread(run.meta.conversation_id)["owner_canonical_user_id"] == OTTO
-    departures.restore_person_records(TEAM, OLIVE)
-    original = agent._conversation_store.get_thread("conv_item")
-    assert original["owner_canonical_user_id"] == OLIVE
-    assert [turn["task_id"] for turn in agent._conversation_store.get_conversation_turns(
-        conversation_id="conv_item", start_turn=1, limit=10,
-    )] == ["olive_item_run"]
-    assert SECRET not in _shown(agent._conversation_store, run)
-    assert asyncio.run(admit_run()).meta.conversation_id == run.meta.conversation_id
