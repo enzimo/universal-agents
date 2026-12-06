@@ -451,6 +451,18 @@ class TaskQuery(BaseModel):
         default=None,
         description="Lead-only: short worker question label (e.g. Q1) to relay verbatim to the person in one turn.",
     )
+    target_question_label: Optional[str] = Field(
+        default=None,
+        description="Lead-only: short worker question label (e.g. Q1) being answered or wait-linked.",
+    )
+    answer_from_subtask: Optional[str] = Field(
+        default=None,
+        description="Lead-only: completed subtask label (e.g. S1) whose result answers a worker coordination question.",
+    )
+    wait_for_subtask: Optional[str] = Field(
+        default=None,
+        description="Lead-only: running subtask label (e.g. S2) to link a durable coordination dependency wait.",
+    )
 
     def get_id(self) -> str:
         return self.task_query_id

@@ -812,13 +812,35 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
         default=None,
         description="Worker question label (e.g. Q1) to relay to the person in one turn.",
     )
+    target_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) for coordination answer/wait.",
+    )
+    answer_from_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) answering a coordination question.",
+    )
+    wait_for_subtask: Optional[str] = Field(
+        default=None,
+        description="Running subtask label (e.g. S2) to wait on for coordination.",
+    )
 
     @model_validator(mode="after")
     def validate_message_or_relay(self) -> "ModelTaskQueryPayload":
         has_relay = bool(self.relay_question_label)
+        has_coord_answer = bool(self.answer_from_subtask)
+        has_coord_wait = bool(self.wait_for_subtask)
+        if sum((has_relay, has_coord_answer, has_coord_wait)) > 1:
+            raise ValueError(
+                "Set at most one of relay_question_label, answer_from_subtask, or wait_for_subtask."
+            )
         if has_relay and self.query_type != MessageMetaType.REQUEST:
             raise ValueError("relay_question_label may only be set when query_type is 'request'.")
-        if not has_relay and not self.message:
+        if (has_coord_answer or has_coord_wait) and self.query_type != MessageMetaType.RESPONSE:
+            raise ValueError(
+                "answer_from_subtask and wait_for_subtask may only be set when query_type is 'response'."
+            )
+        if not (has_relay or has_coord_answer or has_coord_wait) and not self.message:
             raise ValueError("task_query.message must be non-empty.")
         return self
 
@@ -1230,13 +1252,35 @@ class FireworksModelTaskQueryPayload(_ModelTurnSchemaBase):
         default=None,
         description="Worker question label (e.g. Q1) to relay to the person in one turn.",
     )
+    target_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) for coordination answer/wait.",
+    )
+    answer_from_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) answering a coordination question.",
+    )
+    wait_for_subtask: Optional[str] = Field(
+        default=None,
+        description="Running subtask label (e.g. S2) to wait on for coordination.",
+    )
 
     @model_validator(mode="after")
     def validate_message(self) -> "FireworksModelTaskQueryPayload":
         has_relay = bool(self.relay_question_label)
+        has_coord_answer = bool(self.answer_from_subtask)
+        has_coord_wait = bool(self.wait_for_subtask)
+        if sum((has_relay, has_coord_answer, has_coord_wait)) > 1:
+            raise ValueError(
+                "Set at most one of relay_question_label, answer_from_subtask, or wait_for_subtask."
+            )
         if has_relay and self.query_type != "request":
             raise ValueError("relay_question_label may only be set when query_type is 'request'.")
-        if not has_relay and not self.message:
+        if (has_coord_answer or has_coord_wait) and self.query_type != "response":
+            raise ValueError(
+                "answer_from_subtask and wait_for_subtask may only be set when query_type is 'response'."
+            )
+        if not (has_relay or has_coord_answer or has_coord_wait) and not self.message:
             raise ValueError("task_query.message must be non-empty.")
         return self
 

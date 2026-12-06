@@ -80,6 +80,7 @@ class LedgerEffectContext:
     now: Optional[str] = None
     direction: str = "inbound"
     sender_agent_id: Optional[str] = None
+    message_id: Optional[str] = None
 
 
 EffectHandler = Callable[[LedgerEffectContext], WorkLedgerChanges]
@@ -588,13 +589,27 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if child_task_id:
+        metadata_patch: dict[str, Any] = {"outcome_state": outcome_state}
+        if ctx.message_id:
+            metadata_patch["result_message_id"] = ctx.message_id
+        raw_answer = outcome.get("answer")
+        if isinstance(raw_answer, Mapping):
+            metadata_patch["result_answer"] = dict(raw_answer)
+        raw_artifacts = outcome.get("artifacts")
+        if isinstance(raw_artifacts, list):
+            artifacts_list = [dict(item) for item in raw_artifacts if isinstance(item, Mapping)]
+            if artifacts_list:
+                metadata_patch["result_artifacts"] = artifacts_list
+        raw_missing = _str_opt(outcome.get("missing"))
+        if raw_missing:
+            metadata_patch["result_missing"] = raw_missing
         label_updates = (
             WorkLedgerLabelStateUpdate(
                 task_id=parent_task_id,
                 label_kind=LABEL_KIND_SUBTASK,
                 record_id=child_task_id,
                 state=label_state,
-                metadata_patch={"outcome_state": outcome_state},
+                metadata_patch=metadata_patch,
                 now=ctx.now,
             ),
         )
@@ -745,6 +760,7 @@ def build_ledger_effect_changes(
     now: Optional[str] = None,
     direction: str = "inbound",
     sender_agent_id: Optional[str] = None,
+    message_id: Optional[str] = None,
 ) -> WorkLedgerChanges:
     """Build ``WorkLedgerChanges`` for any Protocol 1 kind via ``KINDS[kind].ledger``."""
 
@@ -767,6 +783,7 @@ def build_ledger_effect_changes(
         now=now,
         direction=direction,
         sender_agent_id=sender_agent_id,
+        message_id=message_id,
     )
     return handler(ctx)
 

@@ -1840,6 +1840,51 @@ async def _execute_turn_action_record(
                 phase="complete",
             )
             return content
+        if (content.answer_from_subtask and content.answer_from_subtask.strip()) or (
+            content.wait_for_subtask and content.wait_for_subtask.strip()
+        ):
+            from custom_agents.worker_mediation import (
+                answer_coordination_from_subtask,
+                link_coordination_wait_to_subtask,
+            )
+
+            esc_meta = getattr(incoming_meta, "manager_escalation", None)
+            current_tid = (
+                getattr(esc_meta, "root_task_id", None)
+                or getattr(incoming_meta, "root_task_id", None)
+                or content.parent_task_id
+                or getattr(incoming_content, "parent_task_id", None)
+                or getattr(incoming_content, "task_id", None)
+            )
+            question_ref = (
+                str(content.target_question_label or "").strip()
+                or str(getattr(esc_meta, "reply_question_id", "") or "").strip()
+                or str(content.task_query_id or "").strip()
+            )
+            note = str(content.message or "").strip() or None
+            if content.answer_from_subtask and content.answer_from_subtask.strip():
+                await answer_coordination_from_subtask(
+                    self,
+                    question_ref=question_ref,
+                    source_subtask_label=content.answer_from_subtask.strip(),
+                    current_task_id=current_tid,
+                    note=note,
+                )
+            else:
+                await link_coordination_wait_to_subtask(
+                    self,
+                    question_ref=question_ref,
+                    dependency_subtask_label=str(content.wait_for_subtask or "").strip(),
+                    current_task_id=current_tid,
+                    note=note,
+                )
+            await self.task_manager.operations_runtime.run(
+                self.task_manager.mark_turn_action_record,
+                record_id,
+                status="completed",
+                phase="complete",
+            )
+            return content
         if content.query_type == MessageMetaType.REQUEST:
             parent_task_id = content.parent_task_id
             if parent_task_id:

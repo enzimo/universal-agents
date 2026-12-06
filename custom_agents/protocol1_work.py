@@ -2776,6 +2776,7 @@ class AgentProtocol1WorkBridge:
             task_id=resolved_tid,
             direction="inbound",
             sender_agent_id=sender_agent_id,
+            message_id=getattr(getattr(verified, "frame", None), "message_id", None),
         )
         if not changes.is_empty:
             await asyncio.to_thread(work_ledger.apply_changes, changes)
@@ -2971,7 +2972,7 @@ class AgentProtocol1WorkBridge:
         if await try_forward_relayed_task_answer(
             bridge=self,
             verified=delivery.verified,
-            custody_repo=self.team_custody_repo,
+            custody_repo=getattr(self, "team_custody_repo", None),
             sender_is_gateway=sender_is_gateway,
         ):
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
@@ -3057,7 +3058,7 @@ class AgentProtocol1WorkBridge:
         if await try_propagate_relayed_question_closed(
             bridge=self,
             decoded_closed=decoded,
-            custody_repo=self.team_custody_repo,
+            custody_repo=getattr(self, "team_custody_repo", None),
         ):
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if self._on_question_closed is not None:
@@ -7012,7 +7013,7 @@ async def dispatch_agent_protocol1_outbound(
 
             resolved_holder = await asyncio.to_thread(
                 resolve_current_subtask_holder,
-                team_id=bridge.team_id,
+                team_id=str(getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""),
                 subtask_id=str(reply_worker_task),
                 root_task_id=getattr(esc_meta, "root_task_id", None) or getattr(meta, "root_task_id", None),
                 fallback_agent_id=str(reply_worker_id),
@@ -8285,12 +8286,22 @@ def build_agent_protocol1_work_bridge(
                 event_id=f"task.result:{decoded.task_id}:{verified.frame.message_id}",
                 task_id=parent_task_id,
             )
-            from custom_agents.worker_mediation import close_open_relays_for_subtask
+            from custom_agents.worker_mediation import (
+                close_open_relays_for_subtask,
+                deliver_coordination_waits_for_subtask,
+            )
 
             await close_open_relays_for_subtask(
                 bridge=bridge_holder[0],
                 subtask_id=decoded.task_id,
                 reason="request_ended",
+            )
+            await deliver_coordination_waits_for_subtask(
+                bridge=bridge_holder[0],
+                subtask_id=decoded.task_id,
+                outcome_state=decoded.outcome_state,
+                verified=verified,
+                custody_repo=team_custody_repo,
             )
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             if parent_task_id:

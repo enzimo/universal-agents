@@ -1002,3 +1002,342 @@ async def test_relayed_question_closed_propagates_both_directions_and_on_subtask
     assert bridge3.sent_closes[0]["reason"] == "request_ended"
     assert ledger3.list_waits(open_only=True) == []
 
+
+# ---------------------------------------------------------------------------
+# Sub-unit A1.4: coordination mediation (answer_from_subtask + wait_for_subtask)
+# ---------------------------------------------------------------------------
+
+
+def test_model_task_query_payload_supports_coordination_fields() -> None:
+    from pydantic import ValidationError
+
+    from custom_agents.structured_llm_messages import (
+        FireworksModelTaskQueryPayload,
+        ModelTaskQueryPayload,
+    )
+    from custom_messages.enums import MessageMetaType
+
+    ans = ModelTaskQueryPayload(
+        query_type=MessageMetaType.RESPONSE,
+        target_question_label="Q1",
+        answer_from_subtask="S1",
+    )
+    assert ans.to_task_query().answer_from_subtask == "S1"
+
+    wait = FireworksModelTaskQueryPayload(
+        query_type="response",
+        target_question_label="Q1",
+        wait_for_subtask="S2",
+    )
+    assert wait.wait_for_subtask == "S2"
+
+    with pytest.raises(ValidationError, match="response"):
+        ModelTaskQueryPayload(query_type=MessageMetaType.REQUEST, answer_from_subtask="S1")
+
+    with pytest.raises(ValidationError, match="at most one"):
+        ModelTaskQueryPayload(
+            query_type=MessageMetaType.RESPONSE,
+            answer_from_subtask="S1",
+            wait_for_subtask="S2",
+        )
+
+
+def _seed_two_subtask_coordination_ledger(
+    db_path: Path,
+    *,
+    root_tid: str = "task-root-coord-1",
+    dep_sub_tid: str = "task-sub-s1",
+    asker_sub_tid: str = "task-sub-s2",
+    worker_qid: str = "q-coord-1",
+    person_ref: str = "person:alice",
+) -> Any:
+    from custom_agents.work_ledger import (
+        LABEL_KIND_SUBTASK,
+        WorkLedgerChanges,
+        WorkLedgerLabelAllocation,
+        WorkLedgerTaskUpsert,
+    )
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+
+    ledger = _open_work_ledger(db_path, team_id="team-main", owner_agent_id="lead-1")
+    now = datetime.now(timezone.utc).isoformat()
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id=root_tid,
+                    root_task_id=root_tid,
+                    person_ref=person_ref,
+                    state="open",
+                    now=now,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id=root_tid,
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=dep_sub_tid,
+                    state="open",
+                    summary="Extract quarterly metrics",
+                    now=now,
+                ),
+                WorkLedgerLabelAllocation(
+                    task_id=root_tid,
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=asker_sub_tid,
+                    state="open",
+                    summary="Draft board memo",
+                    now=now,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    q_changes = build_ledger_effect_changes(
+        "task.question",
+        {
+            "question_id": worker_qid,
+            "task_id": asker_sub_tid,
+            "sequence": 1,
+            "text": "Need the extracted Q4 numbers from S1 before writing section 2.",
+            "can_answer": "lead",
+            "purpose": {"type": "coordination", "needs_task_id": dep_sub_tid},
+        },
+        event_id=f"task.question:{worker_qid}",
+        task_id=root_tid,
+        root_task_id=root_tid,
+        person_ref=person_ref,
+        now=now,
+        direction="inbound",
+        sender_agent_id="worker-asker-1",
+    )
+    ledger.apply_changes(q_changes, durable=True)
+    return ledger
+
+
+@pytest.mark.asyncio
+async def test_coordination_answer_from_completed_subtask_forwards_artifacts_to_live_holder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+    from custom_agents.worker_mediation import answer_coordination_from_subtask
+    from storage.team_custody_repository import STATE_CLAIMED
+
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+    db_path = tmp_path / "coord_immediate.db"
+    root_tid = "task-root-coord-1"
+    dep_sub_tid = "task-sub-s1"
+    asker_sub_tid = "task-sub-s2"
+    ledger = _seed_two_subtask_coordination_ledger(db_path)
+
+    custody = _FakeCustodyRepo(
+        {("team-main", asker_sub_tid): SimpleNamespace(state=STATE_CLAIMED, holder_agent_id="worker-asker-2")}
+    )
+    thread_store = _FakeThreadStore({root_tid: _root_person_thread(root_tid)})
+    bridge = _RecordingRelayBridge(ledger=ledger, thread_store=thread_store, team_custody_repo=custody)
+    lead = _fake_lead_for_mediation(ledger, bridge)
+
+    # While S1 is still open, answer_coordination_from_subtask refuses and directs lead to wait_for_subtask.
+    with pytest.raises(ValueError, match="wait_for_subtask"):
+        await answer_coordination_from_subtask(
+            lead,
+            question_ref="Q1",
+            source_subtask_label="S1",
+            current_task_id=root_tid,
+        )
+
+    # S1 finishes with answer + artifact blob ref.
+    artifact_ref = {
+        "attachment_id": "att_metrics_1",
+        "kind": "document",
+        "blob": {
+            "blob_id": "blob_metrics_1",
+            "bucket": "UA1_BLOBS",
+            "sha256": "a" * 64,
+            "size_bytes": 128,
+            "media_type": "text/csv",
+            "name": "q4.csv",
+        },
+    }
+    res_changes = build_ledger_effect_changes(
+        "task.result",
+        {
+            "task_id": dep_sub_tid,
+            "sequence": 2,
+            "intent_version": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Revenue: $12.4M (+18% YoY)"},
+                "artifacts": [artifact_ref],
+            },
+        },
+        event_id=f"task.result:{dep_sub_tid}:msg-s1-done",
+        task_id=root_tid,
+        root_task_id=root_tid,
+        person_ref="person:alice",
+        direction="inbound",
+        message_id="msg-s1-done",
+    )
+    ledger.apply_changes(res_changes, durable=True)
+
+    out = await answer_coordination_from_subtask(
+        lead,
+        question_ref="Q1",
+        source_subtask_label="S1",
+        current_task_id=root_tid,
+        note="Here are S1's verified Q4 numbers.",
+    )
+    assert out["delivered"] is True
+    assert out["recipient_agent_id"] == "worker-asker-2"
+    assert len(bridge.sent_answers) == 1
+    sent = bridge.sent_answers[0]
+    assert sent["recipient_agent_id"] == "worker-asker-2"
+    assert sent["question_id"] == "q-coord-1"
+    assert sent["task_id"] == asker_sub_tid
+    assert "Revenue: $12.4M (+18% YoY)" in sent["text"]
+    assert "S1's verified Q4 numbers" in sent["text"]
+    assert sent["wire_attachments"] == (artifact_ref,)
+    assert sent["passed_on_from"] == "lead"
+    assert sent["passed_on_message_id"] == "msg-s1-done"
+    assert ledger.list_waits(open_only=True) == []
+
+
+@pytest.mark.asyncio
+async def test_coordination_wait_link_delivers_on_subtask_arrival_survives_restart_and_closes_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_agents.worker_mediation import (
+        COORDINATION_WAIT_KIND,
+        deliver_coordination_waits_for_subtask,
+        link_coordination_wait_to_subtask,
+    )
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+    db_path = tmp_path / "coord_wait.db"
+    root_tid = "task-root-coord-1"
+    dep_sub_tid = "task-sub-s1"
+    asker_sub_tid = "task-sub-s2"
+    ledger = _seed_two_subtask_coordination_ledger(db_path)
+    thread_store = _FakeThreadStore({root_tid: _root_person_thread(root_tid)})
+    bridge = _RecordingRelayBridge(ledger=ledger, thread_store=thread_store)
+    lead = _fake_lead_for_mediation(ledger, bridge)
+
+    linked = await link_coordination_wait_to_subtask(
+        lead,
+        question_ref="Q1",
+        dependency_subtask_label="S1",
+        current_task_id=root_tid,
+    )
+    assert linked["linked"] is True
+
+    # Simulate lead restart by opening a fresh WorkLedger on the same SQLite DB.
+    reopened_ledger = _open_work_ledger(db_path, team_id="team-main", owner_agent_id="lead-1")
+    coord_waits = [
+        w for w in reopened_ledger.list_waits(open_only=True) if w.wait_kind == COORDINATION_WAIT_KIND
+    ]
+    assert len(coord_waits) == 1
+    assert coord_waits[0].target_id == dep_sub_tid
+
+    text_file_ref = {
+        "blob_id": "blob_long_s1",
+        "bucket": "UA1_BLOBS",
+        "sha256": "b" * 64,
+        "size_bytes": 90000,
+        "media_type": "text/plain",
+        "name": "s1_answer.txt",
+    }
+    verified_s1_done = SimpleNamespace(
+        frame=SimpleNamespace(message_id="msg-s1-file-done"),
+        raw={
+            "body": {
+                "task_id": dep_sub_tid,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": 1,
+                    "answer": {"form": "file", "text_file": text_file_ref},
+                },
+            }
+        },
+    )
+
+    # While asking subtask S2 is handed_back, defer delivery instead of sending to stale worker.
+    bridge_handed_back = _RecordingRelayBridge(
+        ledger=reopened_ledger,
+        thread_store=thread_store,
+        team_custody_repo=_FakeCustodyRepo(
+            {("team-main", asker_sub_tid): SimpleNamespace(state=STATE_HANDED_BACK, holder_agent_id=None)}
+        ),
+    )
+    with pytest.raises(DeferDelivery):
+        await deliver_coordination_waits_for_subtask(
+            bridge=bridge_handed_back,
+            subtask_id=dep_sub_tid,
+            outcome_state="completed",
+            verified=verified_s1_done,
+        )
+    assert bridge_handed_back.sent_answers == []
+
+    # Once worker-asker-3 claims S2, S1's file-form answer is forwarded by reference with 0 lead turns.
+    bridge_claimed = _RecordingRelayBridge(
+        ledger=reopened_ledger,
+        thread_store=thread_store,
+        team_custody_repo=_FakeCustodyRepo(
+            {("team-main", asker_sub_tid): SimpleNamespace(state=STATE_CLAIMED, holder_agent_id="worker-asker-3")}
+        ),
+    )
+    count = await deliver_coordination_waits_for_subtask(
+        bridge=bridge_claimed,
+        subtask_id=dep_sub_tid,
+        outcome_state="completed",
+        verified=verified_s1_done,
+    )
+    assert count == 1
+    assert len(bridge_claimed.sent_answers) == 1
+    fwd = bridge_claimed.sent_answers[0]
+    assert fwd["recipient_agent_id"] == "worker-asker-3"
+    assert fwd["wire_text_file"] == text_file_ref
+    assert fwd["passed_on_from"] == "lead"
+    assert fwd["passed_on_message_id"] == "msg-s1-file-done"
+    assert reopened_ledger.list_waits(open_only=True) == []
+
+    # Failure path: when dependency subtask S1 fails, linked coordination waiter receives question.closed.
+    db_fail = tmp_path / "coord_wait_fail.db"
+    ledger_fail = _seed_two_subtask_coordination_ledger(db_fail)
+    bridge_fail = _RecordingRelayBridge(
+        ledger=ledger_fail,
+        thread_store=thread_store,
+        team_custody_repo=_FakeCustodyRepo(
+            {("team-main", asker_sub_tid): SimpleNamespace(state=STATE_CLAIMED, holder_agent_id="worker-asker-1")}
+        ),
+    )
+    lead_fail = _fake_lead_for_mediation(ledger_fail, bridge_fail)
+    await link_coordination_wait_to_subtask(
+        lead_fail,
+        question_ref="Q1",
+        dependency_subtask_label="S1",
+        current_task_id=root_tid,
+    )
+    verified_s1_failed = SimpleNamespace(
+        frame=SimpleNamespace(message_id="msg-s1-failed"),
+        raw={"body": {"task_id": dep_sub_tid, "outcome": {"state": "failed", "custody_token": 1}}},
+    )
+    closed_count = await deliver_coordination_waits_for_subtask(
+        bridge=bridge_fail,
+        subtask_id=dep_sub_tid,
+        outcome_state="failed",
+        verified=verified_s1_failed,
+    )
+    assert closed_count == 1
+    assert len(bridge_fail.sent_closes) == 1
+    assert bridge_fail.sent_closes[0]["recipient_target"] == "agent"
+    assert bridge_fail.sent_closes[0]["recipient_id"] == "worker-asker-1"
+    assert bridge_fail.sent_closes[0]["question_id"] == "q-coord-1"
+    assert bridge_fail.sent_closes[0]["reason"] == "request_ended"
+    assert ledger_fail.list_waits(open_only=True) == []
+
+

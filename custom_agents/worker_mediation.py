@@ -680,14 +680,16 @@ async def try_forward_relayed_task_answer(
 
     raw_text = str(body.get("text") or "")
     raw_text_file = body.get("text_file") if isinstance(body.get("text_file"), Mapping) else None
+    body_attachments = body.get("attachments")
     raw_attachments = (
-        tuple(dict(item) for item in body.get("attachments") if isinstance(item, Mapping))
-        if isinstance(body.get("attachments"), list)
+        tuple(dict(item) for item in body_attachments if isinstance(item, Mapping))
+        if isinstance(body_attachments, list)
         else ()
     )
+    body_choices = body.get("selected_choice_ids")
     selected_choice_ids = (
-        tuple(str(cid) for cid in body.get("selected_choice_ids") if isinstance(cid, str))
-        if isinstance(body.get("selected_choice_ids"), list)
+        tuple(str(cid) for cid in body_choices if isinstance(cid, str))
+        if isinstance(body_choices, list)
         else ()
     )
     decision = str(body.get("decision") or "").strip() or None
@@ -915,7 +917,487 @@ async def close_open_relays_for_subtask(
             durable=True,
         )
         closed_count += 1
+    # Also close any open coordination waits filed by this ending subtask so nothing dangles.
+    orphan_coord_closes = [
+        WorkLedgerWaitClose(wait_id=w.wait_id, state="closed", now=now_iso)
+        for w in open_waits
+        if w.wait_kind == COORDINATION_WAIT_KIND
+        and str((w.metadata or {}).get("worker_task_id") or "") == subtask_id
+    ]
+    if orphan_coord_closes:
+        await asyncio.to_thread(
+            ledger.apply_changes,
+            WorkLedgerChanges(wait_closes=tuple(orphan_coord_closes)),
+            durable=True,
+        )
     return closed_count
+
+
+def _extract_answer_payload_for_forwarding(
+    result_answer: Optional[Mapping[str, Any]],
+    *,
+    note: Optional[str] = None,
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """Extract ``(text, wire_text_file)`` from a stored ``common.$defs.answer`` mapping."""
+
+    cleaned_note = str(note or "").strip()
+    if not isinstance(result_answer, Mapping):
+        return cleaned_note, None
+    form = str(result_answer.get("form") or "").strip()
+    if form == "file" and isinstance(result_answer.get("text_file"), Mapping):
+        return "", dict(result_answer["text_file"])
+    raw_text = str(result_answer.get("text") or "").strip()
+    if cleaned_note and raw_text:
+        return f"{cleaned_note}\n\n{raw_text}", None
+    return raw_text or cleaned_note, None
+
+
+async def answer_coordination_from_subtask(
+    agent: Any,
+    *,
+    question_ref: str,
+    source_subtask_label: str,
+    current_task_id: Optional[str] = None,
+    note: Optional[str] = None,
+    bridge: Any = None,
+    custody_repo: Any = None,
+) -> dict[str, Any]:
+    """Answer a worker's coordination question immediately using a completed sibling ``S<n>`` (11A.3)."""
+
+    from custom_agents.label_intent import resolve_target_reference, work_ledger_for_agent
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        LABEL_KIND_SUBTASK,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+    )
+
+    if not bool(getattr(agent, "is_team_lead", False)):
+        raise PermissionError("Only the team lead may mediate worker coordination questions.")
+    ledger = work_ledger_for_agent(agent)
+    if ledger is None:
+        raise ValueError("WorkLedger is unavailable on the lead; cannot mediate coordination by label.")
+    active_bridge = bridge or getattr(agent, "_protocol1_work_bridge", None)
+    if active_bridge is None:
+        raise RuntimeError("Protocol 1 work bridge is unavailable; cannot send coordination answer.")
+    effective_custody = custody_repo if custody_repo is not None else getattr(active_bridge, "team_custody_repo", None)
+
+    worker_question_id = resolve_target_reference(
+        agent,
+        question_ref,
+        expected_kind=LABEL_KIND_QUESTION,
+        current_task_id=current_task_id,
+        require_open=True,
+        require_own_request=True,
+        allow_raw_record_id=True,
+    )
+    q_row = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION,
+        record_id=worker_question_id,
+        task_id=None,
+    )
+    if q_row is None:
+        raise ValueError(f"Worker question {worker_question_id!r} was not found in the lead's work ledger.")
+    root_task_id = q_row.task_id
+    q_meta = dict(q_row.metadata or {})
+    worker_task_id = str(q_meta.get("child_task_id") or "").strip()
+    if not worker_task_id:
+        raise ValueError(f"Worker question {q_row.label} has no owning worker subtask id.")
+    fallback_worker_agent_id = str(q_meta.get("sender_agent_id") or "").strip() or None
+
+    source_subtask_id = resolve_target_reference(
+        agent,
+        source_subtask_label,
+        expected_kind=LABEL_KIND_SUBTASK,
+        current_task_id=root_task_id,
+        require_open=False,
+        require_own_request=True,
+    )
+    s_row = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id=source_subtask_id,
+        task_id=root_task_id,
+    )
+    if s_row is None:
+        raise ValueError(f"Subtask {source_subtask_label!r} was not found in request {root_task_id!r}.")
+    if s_row.is_open:
+        raise ValueError(
+            f"Subtask {s_row.label} is still open (state={s_row.state}); "
+            "use wait_for_subtask to link a dependency wait until it finishes."
+        )
+    s_meta = dict(s_row.metadata or {})
+    outcome_state = str(s_meta.get("outcome_state") or s_row.state or "").strip()
+    if outcome_state not in {"completed", "partial", "resolved"}:
+        raise ValueError(
+            f"Subtask {s_row.label} did not produce a deliverable result (outcome_state={outcome_state!r})."
+        )
+    result_answer = s_meta.get("result_answer")
+    raw_meta_artifacts = s_meta.get("result_artifacts")
+    result_artifacts = (
+        tuple(dict(item) for item in raw_meta_artifacts if isinstance(item, Mapping))
+        if isinstance(raw_meta_artifacts, list)
+        else ()
+    )
+    result_message_id = str(s_meta.get("result_message_id") or "").strip() or None
+    text, wire_text_file = _extract_answer_payload_for_forwarding(result_answer, note=note)
+    if not text and wire_text_file is None and not result_artifacts:
+        text = str(s_row.summary or f"Subtask {s_row.label} completed.").strip()
+
+    holder = await asyncio.to_thread(
+        resolve_current_subtask_holder,
+        team_id=active_bridge.team_id,
+        subtask_id=worker_task_id,
+        root_task_id=root_task_id,
+        fallback_agent_id=fallback_worker_agent_id,
+        custody_repo=effective_custody,
+        thread_store=getattr(active_bridge, "thread_store", None),
+    )
+    if holder.status == "unclaimed":
+        raise RuntimeError(
+            f"Asking subtask {worker_task_id!r} is currently unclaimed ({holder.reason}); retry when claimed."
+        )
+    if holder.status in {"terminal", "unknown"} or not holder.holder_agent_id:
+        raise ValueError(f"Asking subtask {worker_task_id!r} has no active holder (status={holder.status}).")
+
+    await active_bridge.send_task_answer(
+        recipient_agent_id=holder.holder_agent_id,
+        question_id=worker_question_id,
+        task_id=worker_task_id,
+        text=text,
+        wire_text_file=wire_text_file,
+        wire_attachments=result_artifacts,
+        passed_on_from="lead" if result_message_id else None,
+        passed_on_message_id=result_message_id,
+    )
+    now_iso = _utc_now_iso()
+    await asyncio.to_thread(
+        ledger.apply_changes,
+        WorkLedgerChanges(
+            wait_closes=(
+                WorkLedgerWaitClose(wait_id=f"owed_question:{worker_question_id}", state="resolved", now=now_iso),
+                WorkLedgerWaitClose(wait_id=coordination_wait_id(worker_question_id), state="resolved", now=now_iso),
+            ),
+            label_updates=(
+                WorkLedgerLabelStateUpdate(
+                    task_id=root_task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=worker_question_id,
+                    state="answered",
+                    now=now_iso,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    return {
+        "worker_question_id": worker_question_id,
+        "worker_task_id": worker_task_id,
+        "source_subtask_id": source_subtask_id,
+        "source_subtask_label": s_row.label,
+        "recipient_agent_id": holder.holder_agent_id,
+        "delivered": True,
+    }
+
+
+async def link_coordination_wait_to_subtask(
+    agent: Any,
+    *,
+    question_ref: str,
+    dependency_subtask_label: str,
+    current_task_id: Optional[str] = None,
+    note: Optional[str] = None,
+    bridge: Any = None,
+    custody_repo: Any = None,
+) -> dict[str, Any]:
+    """Link a worker's coordination question to a still-running sibling ``S<n>`` (11A.3, C06).
+
+    If ``S<n>`` already completed before the link is recorded, delivers its result immediately.
+    If ``S<n>`` already failed/cancelled, closes the worker question with ``request_ended``.
+    Otherwise commits a durable ``coordination_subtask`` wait in ``WorkLedger`` so code
+    automatically forwards ``S<n>``'s result on arrival with 0 extra lead turns.
+    """
+
+    from custom_agents.label_intent import resolve_target_reference, work_ledger_for_agent
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        LABEL_KIND_SUBTASK,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+        WorkLedgerWaitUpsert,
+    )
+
+    if not bool(getattr(agent, "is_team_lead", False)):
+        raise PermissionError("Only the team lead may link worker coordination waits.")
+    ledger = work_ledger_for_agent(agent)
+    if ledger is None:
+        raise ValueError("WorkLedger is unavailable on the lead; cannot link coordination wait.")
+    active_bridge = bridge or getattr(agent, "_protocol1_work_bridge", None)
+    if active_bridge is None:
+        raise RuntimeError("Protocol 1 work bridge is unavailable; cannot link coordination wait.")
+    effective_custody = custody_repo if custody_repo is not None else getattr(active_bridge, "team_custody_repo", None)
+
+    worker_question_id = resolve_target_reference(
+        agent,
+        question_ref,
+        expected_kind=LABEL_KIND_QUESTION,
+        current_task_id=current_task_id,
+        require_open=True,
+        require_own_request=True,
+        allow_raw_record_id=True,
+    )
+    q_row = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION,
+        record_id=worker_question_id,
+        task_id=None,
+    )
+    if q_row is None:
+        raise ValueError(f"Worker question {worker_question_id!r} was not found in the lead's work ledger.")
+    root_task_id = q_row.task_id
+    q_meta = dict(q_row.metadata or {})
+    worker_task_id = str(q_meta.get("child_task_id") or "").strip()
+    if not worker_task_id:
+        raise ValueError(f"Worker question {q_row.label} has no owning worker subtask id.")
+    fallback_worker_agent_id = str(q_meta.get("sender_agent_id") or "").strip() or None
+
+    dep_subtask_id = resolve_target_reference(
+        agent,
+        dependency_subtask_label,
+        expected_kind=LABEL_KIND_SUBTASK,
+        current_task_id=root_task_id,
+        require_open=False,
+        require_own_request=True,
+    )
+    if dep_subtask_id == worker_task_id:
+        raise ValueError("A subtask cannot wait on itself for coordination.")
+    s_row = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id=dep_subtask_id,
+        task_id=root_task_id,
+    )
+    if s_row is None:
+        raise ValueError(f"Dependency subtask {dependency_subtask_label!r} was not found in request {root_task_id!r}.")
+
+    if not s_row.is_open:
+        outcome_state = str((s_row.metadata or {}).get("outcome_state") or s_row.state or "").strip()
+        if outcome_state in {"completed", "partial", "resolved"}:
+            return await answer_coordination_from_subtask(
+                agent,
+                question_ref=worker_question_id,
+                source_subtask_label=s_row.label,
+                current_task_id=root_task_id,
+                note=note,
+                bridge=active_bridge,
+                custody_repo=effective_custody,
+            )
+        holder = await asyncio.to_thread(
+            resolve_current_subtask_holder,
+            team_id=active_bridge.team_id,
+            subtask_id=worker_task_id,
+            root_task_id=root_task_id,
+            fallback_agent_id=fallback_worker_agent_id,
+            custody_repo=effective_custody,
+            thread_store=getattr(active_bridge, "thread_store", None),
+        )
+        if holder.status == "claimed" and holder.holder_agent_id:
+            await active_bridge.send_question_closed(
+                question_id=worker_question_id,
+                task_id=worker_task_id,
+                reason="request_ended",
+                recipient_target="agent",
+                recipient_id=holder.holder_agent_id,
+                deduplicate_unsent=True,
+            )
+        now_iso = _utc_now_iso()
+        await asyncio.to_thread(
+            ledger.apply_changes,
+            WorkLedgerChanges(
+                wait_closes=(
+                    WorkLedgerWaitClose(wait_id=f"owed_question:{worker_question_id}", state="closed", now=now_iso),
+                ),
+                label_updates=(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=root_task_id,
+                        label_kind=LABEL_KIND_QUESTION,
+                        record_id=worker_question_id,
+                        state="closed",
+                        now=now_iso,
+                    ),
+                ),
+            ),
+            durable=True,
+        )
+        return {
+            "worker_question_id": worker_question_id,
+            "worker_task_id": worker_task_id,
+            "dependency_subtask_id": dep_subtask_id,
+            "dependency_label": s_row.label,
+            "closed_immediately": True,
+        }
+
+    now_iso = _utc_now_iso()
+    wait_row_id = coordination_wait_id(worker_question_id)
+    cleaned_note = str(note or "").strip() or None
+    await asyncio.to_thread(
+        ledger.apply_changes,
+        WorkLedgerChanges(
+            wait_upserts=(
+                WorkLedgerWaitUpsert(
+                    wait_id=wait_row_id,
+                    task_id=root_task_id,
+                    wait_kind=COORDINATION_WAIT_KIND,
+                    target_id=dep_subtask_id,
+                    state="open",
+                    summary=f"Waiting on {s_row.label} to answer {q_row.label}",
+                    metadata={
+                        "worker_question_id": worker_question_id,
+                        "worker_question_label": q_row.label,
+                        "worker_task_id": worker_task_id,
+                        "fallback_worker_agent_id": fallback_worker_agent_id,
+                        "root_task_id": root_task_id,
+                        "dependency_subtask_id": dep_subtask_id,
+                        "dependency_label": s_row.label,
+                        "note": cleaned_note,
+                    },
+                    now=now_iso,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    return {
+        "wait_id": wait_row_id,
+        "worker_question_id": worker_question_id,
+        "worker_task_id": worker_task_id,
+        "dependency_subtask_id": dep_subtask_id,
+        "dependency_label": s_row.label,
+        "linked": True,
+    }
+
+
+async def deliver_coordination_waits_for_subtask(
+    *,
+    bridge: Any,
+    subtask_id: str,
+    outcome_state: str,
+    verified: Any,
+    custody_repo: Any = None,
+) -> int:
+    """Auto-deliver a finished subtask's result (or ``question.closed``) to linked coordination waiters (11A.3, C06)."""
+
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+    )
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+    ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+    if ledger is None or not subtask_id:
+        return 0
+    open_waits = await asyncio.to_thread(ledger.list_waits, open_only=True)
+    matching = [
+        w
+        for w in open_waits
+        if w.wait_kind == COORDINATION_WAIT_KIND and str(w.target_id or "") == subtask_id
+    ]
+    if not matching:
+        return 0
+
+    raw_body = verified.raw.get("body") if hasattr(verified, "raw") else None
+    raw_outcome = raw_body.get("outcome") if isinstance(raw_body, Mapping) else None
+    outcome: Mapping[str, Any] = raw_outcome if isinstance(raw_outcome, Mapping) else {}
+    raw_answer = outcome.get("answer")
+    result_answer = raw_answer if isinstance(raw_answer, Mapping) else None
+    raw_artifacts = outcome.get("artifacts")
+    result_artifacts = (
+        tuple(dict(item) for item in raw_artifacts if isinstance(item, Mapping))
+        if isinstance(raw_artifacts, list)
+        else ()
+    )
+    result_message_id = str(getattr(getattr(verified, "frame", None), "message_id", "") or "").strip() or None
+    effective_custody = custody_repo if custody_repo is not None else getattr(bridge, "team_custody_repo", None)
+
+    delivered = 0
+    now_iso = _utc_now_iso()
+    for wait_row in matching:
+        meta = dict(wait_row.metadata or {})
+        worker_qid = str(meta.get("worker_question_id") or "").strip()
+        worker_tid = str(meta.get("worker_task_id") or "").strip()
+        root_tid = str(meta.get("root_task_id") or wait_row.task_id or "").strip()
+        fallback_agent_id = str(meta.get("fallback_worker_agent_id") or "").strip() or None
+        note = str(meta.get("note") or "").strip() or None
+        dep_label = str(meta.get("dependency_label") or subtask_id).strip()
+
+        holder = await asyncio.to_thread(
+            resolve_current_subtask_holder,
+            team_id=bridge.team_id,
+            subtask_id=worker_tid,
+            root_task_id=root_tid,
+            fallback_agent_id=fallback_agent_id,
+            custody_repo=effective_custody,
+            thread_store=getattr(bridge, "thread_store", None),
+        )
+        if holder.status == "unclaimed":
+            raise DeferDelivery(delay_seconds=0.5, reason="coordination_holder_unclaimed")
+
+        if holder.status == "claimed" and holder.holder_agent_id and worker_qid:
+            if outcome_state in {"completed", "partial"}:
+                text, wire_text_file = _extract_answer_payload_for_forwarding(result_answer, note=note)
+                if not text and wire_text_file is None and not result_artifacts:
+                    text = f"Subtask {dep_label} finished ({outcome_state})."
+                await bridge.send_task_answer(
+                    recipient_agent_id=holder.holder_agent_id,
+                    question_id=worker_qid,
+                    task_id=worker_tid,
+                    text=text,
+                    wire_text_file=wire_text_file,
+                    wire_attachments=result_artifacts,
+                    passed_on_from="lead" if result_message_id else None,
+                    passed_on_message_id=result_message_id,
+                )
+                next_state = "answered"
+                wait_state = "resolved"
+            else:
+                await bridge.send_question_closed(
+                    question_id=worker_qid,
+                    task_id=worker_tid,
+                    reason="request_ended",
+                    recipient_target="agent",
+                    recipient_id=holder.holder_agent_id,
+                    deduplicate_unsent=True,
+                )
+                next_state = "closed"
+                wait_state = "closed"
+        else:
+            next_state = "closed"
+            wait_state = "closed"
+
+        await asyncio.to_thread(
+            ledger.apply_changes,
+            WorkLedgerChanges(
+                wait_closes=(
+                    WorkLedgerWaitClose(wait_id=wait_row.wait_id, state=wait_state, now=now_iso),
+                    WorkLedgerWaitClose(wait_id=f"owed_question:{worker_qid}", state=wait_state, now=now_iso),
+                ),
+                label_updates=(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=root_tid,
+                        label_kind=LABEL_KIND_QUESTION,
+                        record_id=worker_qid,
+                        state=next_state,
+                        now=now_iso,
+                    ),
+                )
+                if worker_qid and root_tid
+                else (),
+            ),
+            durable=True,
+        )
+        delivered += 1
+    return delivered
 
 
 __all__ = [
@@ -924,11 +1406,14 @@ __all__ = [
     "RELAY_QUESTION_WAIT_KIND",
     "SubtaskHolderResolution",
     "WORKER_NEED_QUESTION_PURPOSES",
+    "answer_coordination_from_subtask",
     "build_notice_report_body",
     "build_worker_need_question_body",
     "close_open_relays_for_subtask",
     "coordination_wait_id",
+    "deliver_coordination_waits_for_subtask",
     "is_direct_worker_credential_request_id",
+    "link_coordination_wait_to_subtask",
     "relay_wait_id",
     "relay_worker_question_to_person",
     "render_worker_need_context",
