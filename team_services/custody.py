@@ -79,6 +79,7 @@ from team_services.ledger_facts import (
     custody_confirmed_fact,
     decision_ahead_used_fact,
     normalize_fact_id,
+    steering_seen_fact,
 )
 from team_services.sessions import AGENT_SESSION, session_key
 from team_services.stream_withdrawal import StreamWithdrawalService
@@ -607,6 +608,12 @@ class TeamCustodyService:
         self._holder_window_checker: Optional[
             Callable[[TeamTaskCustodyRecord, datetime], Awaitable[Optional[datetime]]]
         ] = None
+        self._person_steering: Optional[Any] = None
+
+    def set_person_steering(self, service: Any) -> None:
+        """Attach ``PersonSteeringService`` so ``task.account`` copies update active steering holds."""
+
+        self._person_steering = service
 
     def set_holder_window_checker(
         self,
@@ -1751,10 +1758,42 @@ class TeamCustodyService:
         token = int(raw_token) if isinstance(raw_token, int) else None
         progress_state = str(body.get("state") or "")
         status_text = str(body.get("status") or "").strip()
+        raw_steering_seen = body.get("steering_seen")
+        steering_seen = (
+            str(raw_steering_seen).strip()
+            if isinstance(raw_steering_seen, str) and raw_steering_seen.strip()
+            else None
+        )
         raw_seq = body.get("sequence")
         progress_seq = int(raw_seq) if isinstance(raw_seq, int) and raw_seq >= 1 else 1
         sender_agent = str(verified.frame.issuer.agent or "").strip() or None
         now = self._clock()
+
+        def _build_steering_seen_fact(
+            subtask_rec: TeamTaskCustodyRecord,
+            root_rec: TeamTaskCustodyRecord,
+            seen_steer_id: str,
+            holder_id: str,
+        ) -> Optional[NewDurableOutboxEntry]:
+            lead_agent_id = root_rec.holder_agent_id
+            if not lead_agent_id:
+                return None
+            outbox, installation = self._require_outbox_and_installation()
+            ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+            return ledger_fact_pub.prepare_entry(
+                outbox,
+                installation=installation,
+                recipient_agent_id=lead_agent_id,
+                fact_id=normalize_fact_id(
+                    "steering_seen",
+                    root_rec.task_id,
+                    subtask_rec.task_id,
+                    seen_steer_id,
+                    holder_id,
+                ),
+                task_id=root_rec.task_id,
+                fact=steering_seen_fact(steer_id=seen_steer_id, holder=holder_id),
+            )
 
         def _build_forward_progress_outbox(
             subtask_rec: TeamTaskCustodyRecord,
@@ -1831,6 +1870,8 @@ class TeamCustodyService:
             replay_admission=delivery.admission,
             require_custody_token=True,
             build_decision_ahead_progress_outbox=_build_forward_progress_outbox,
+            steering_seen=steering_seen,
+            build_steering_seen_fact=_build_steering_seen_fact if steering_seen else None,
         )
         if result.refusal_code is not None:
             current_token = (
@@ -1882,6 +1923,17 @@ class TeamCustodyService:
             raise DeliveryRefused(result.refusal_code)
         if result.applied and result.record is not None:
             await self._sync_view_best_effort(result.record, now)
+            if self._person_steering is not None:
+                steer_id = str(body.get("steer_id") or "").strip()
+                raw_stage = body.get("stage")
+                stage_type = str(raw_stage.get("type") or "").strip() if isinstance(raw_stage, Mapping) else ""
+                if steer_id and stage_type:
+                    await self._person_steering.handle_task_account(
+                        task_id=task_id,
+                        steer_id=steer_id,
+                        stage_type=stage_type,
+                        body=body,
+                    )
         return result.replay_status
 
     async def handle_delivery_receipt_cleanup(self, task_id: str, *, now: Optional[datetime] = None) -> None:

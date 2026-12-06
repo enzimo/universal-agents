@@ -1,42 +1,43 @@
-"""A person's guidance for a running request, sent by the team services (Step 8 A3, C03).
+"""Durable person-steering hold state machine for ``team_services`` (Phase 4 Step 5, 11A.4, A6, B4).
 
-``tasks.steer`` (``team_services.tasks``) decides whether a person's guidance can go to
-the task's holder; this module sends it and follows up a refusal:
+Coordinates the full lifecycle of a person's ``tasks.steer`` command without wire changes:
 
-- ``send_guidance``: one database transaction (``TeamCustodyRepository.accept_person_steer``)
-  stores the command's ``ok`` outcome, a record of the guidance (with a short excerpt of
-  its text) and the signed ``task.steer`` frame for ``work.control.<holder>`` in the
-  shared outbox, and only then publishes the frame. The frame carries
-  ``person_steering_id`` (the command's ``steer_id``), source ``person_as_is``, the
-  person's text, their ``UA1_BLOBS`` attachments and the message they replied to,
-  unchanged from the command. A crash after the commit loses nothing: the outbox
-  drainer sends the stored frame, and a repeat of the command is answered from the
-  stored outcome.
-- ``notify_refused``: a holder that refuses an accepted guidance (the task finished
-  between acceptance and delivery, mid-turn steering was turned off, an attachment
-  failed its check, another agent took the task over) answers ``delivery.refused``,
-  which reaches the team services on ``work.team`` because the frame names no agent
-  (``custom_transport.protocol1.durable_receiver``). The work inbox passes it here: the
-  guidance's record names the task, and the request's root custody row names the
-  person's chat (``delivery_ref``) and the gateway edge it came from, so the person gets
-  one ``person.notify`` with the excerpt, telling them the guidance was not used.
-  The notice is stored with the record marked in one transaction, so a repeated
-  refusal sends nothing more.
-
-Records are kept ``PERSON_STEER_RETENTION`` (longer than a ``task.steer`` frame lives)
-and are deleted with the person's tasks when they leave
-(``TeamCustodyRepository.depart_person_tasks``).
+- **Waiting-question passthrough (C01):** When the root request is waiting on a person's
+  answer (``waits_on_requester=True``), stores the command and forwards ``task.steer``
+  straight to the lead with ``holds_sent=0`` and no hold session/timer, leaving any open
+  hold session intact (for example when the lead asked a question during an extension).
+- **Direct-subtask hold fan-out (11A.4, C08, C13):** For normal steering, atomically
+  persists the steering session + targets + outbox entries before returning ``accepted``
+  with accurate ``holds_sent`` (surviving both lead and ``team_services`` restarts — B4).
+  Fans out ``task.steer(action={"type": "hold"})`` ONLY to active reachable direct
+  subtasks (``parent_task_id == root_task_id``) of THAT request, setting envelope
+  ``lifetime_seconds`` so ``frame.expires_at`` carries ``hold_until`` (C13). Offline
+  workers are tracked as ``unreachable`` without a hold frame.
+- **``decisions_ahead.forward_steering_to_holders``:** When set on a subtask (or root),
+  skips holding that subtask, sends ``task.steer(guidance, source="person_as_is")``
+  directly to its holder, and emits ``ledger.fact(decision_ahead_used)`` to the lead.
+- **Account collection & early wake:** Ingests ``task.account`` (``immediate`` and
+  ``safe_point``) copies from ``work.team``; starts the lead steering turn as soon as all
+  reachable held targets report ``safe_point`` OR after ``steering_account_wait_seconds``.
+- **Hold expiry scanner:** Durable background loop + startup ``prepare()`` sweep that
+  triggers due account waits and releases expired holds with
+  ``task.steer(guidance, source="person_after_timeout")`` + ``ledger.fact(hold_timed_out)``.
+- **Refusals (C02):** ``notify_refused`` tells the person ONLY when the root holder itself
+  refuses its own ``tasks.steer`` delivery, never on worker subtask frames.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import logging
-from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Optional
+import math
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from default_values import AGENT_DEFAULTS
 from storage.operation_outcomes import CommandOutcome
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
 from storage.team_custody_repository import (
@@ -44,15 +45,41 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
+from storage.team_steering_sql import (
+    STEERING_STATE_COLLECTING,
+    STEERING_STATE_PASSED_ON,
+    STEERING_STATE_WITH_LEAD,
+    SteeringSessionPlan,
+    SteeringSessionRecord,
+    SteeringTargetInsert,
+    SteeringTargetRecord,
+    TARGET_MODE_DIRECT_DECISION_AHEAD,
+    TARGET_MODE_HELD,
+    TARGET_MODE_UNREACHABLE,
+)
+from team_services.decisions_ahead import (
+    DECISION_FORWARD_STEERING,
+    find_decision_ahead,
+    parse_decisions_ahead,
+)
+from team_services.ledger_facts import (
+    TeamLedgerFactPublisher,
+    decision_ahead_used_fact,
+    hold_timed_out_fact,
+    normalize_fact_id,
+)
+from team_services.service import OperationFamily
 
 _LOGGER = logging.getLogger(__name__)
 
 STEER_KIND = "task.steer"
 NOTIFY_KIND = "person.notify"
 PERSON_GUIDANCE_SOURCE = "person_as_is"
+TIMEOUT_GUIDANCE_SOURCE = "person_after_timeout"
 GUIDANCE_ACTION = "guidance"
-# How much of a person's guidance its record keeps for a refusal notice.
+HOLD_ACTION = "hold"
 EXCERPT_MAX_CHARS = 300
+DEFAULT_SCAN_INTERVAL_SECONDS = 0.5
 
 _REFUSAL_TEXT = {
     "task_closed": (
@@ -98,8 +125,33 @@ def refusal_notice_text(reason: str, excerpt: str) -> str:
     return f"{lead} {_RESEND_TEXT}\n\nYour message: \u201c{excerpt}\u201d"
 
 
+def hold_steer_id(person_steering_id: str, task_id: str) -> str:
+    """Deterministic contract-valid ``steer_id`` for an initial subtask ``task.steer(hold)``."""
+
+    return normalize_fact_id("hold", person_steering_id, task_id)
+
+
+def direct_forward_steer_id(person_steering_id: str, task_id: str) -> str:
+    """Deterministic contract-valid ``steer_id`` for ``decisions_ahead`` direct forwarding."""
+
+    return normalize_fact_id("direct", person_steering_id, task_id)
+
+
+def timeout_release_steer_id(person_steering_id: str, task_id: str) -> str:
+    """Deterministic contract-valid ``steer_id`` for ``person_after_timeout`` release."""
+
+    return normalize_fact_id("timeout", person_steering_id, task_id)
+
+
+def _hold_lifetime_seconds(now: datetime, hold_until: datetime) -> int:
+    """Envelope ``lifetime_seconds`` so ``frame.expires_at`` mirrors ``hold_until`` (C13)."""
+
+    delta = (hold_until - now).total_seconds()
+    return max(1, int(math.ceil(delta)))
+
+
 class PersonSteeringService:
-    """Sends accepted person guidance to holders and tells the person when a holder refuses it."""
+    """Manages person steering acceptance, subtask hold fan-out, account collection, and timeout expiry."""
 
     def __init__(
         self,
@@ -108,6 +160,11 @@ class PersonSteeringService:
         repository: TeamCustodyRepository,
         outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
         installation_fn: Callable[[], Optional[str]],
+        steering_account_wait_seconds: int = AGENT_DEFAULTS.steering_account_wait_seconds.value,
+        steering_hold_seconds: int = AGENT_DEFAULTS.steering_hold_seconds.value,
+        is_agent_reachable: Optional[Callable[[str], bool]] = None,
+        team_view: Optional[Any] = None,
+        poll_interval_seconds: float = DEFAULT_SCAN_INTERVAL_SECONDS,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -115,8 +172,45 @@ class PersonSteeringService:
         self._repository = repository
         self._outbox_fn = outbox_fn
         self._installation_fn = installation_fn
+        self._steering_account_wait_seconds = max(1, int(steering_account_wait_seconds))
+        self._steering_hold_seconds = max(2, int(steering_hold_seconds))
+        self._is_agent_reachable = is_agent_reachable or (lambda _agent_id: True)
+        self._team_view = team_view
+        self._poll_interval_seconds = max(0.05, float(poll_interval_seconds))
         self._clock = clock
         self._logger = logger
+        self._ledger_facts = TeamLedgerFactPublisher(team_id=team_id, logger=logger)
+        self._wake_event: Optional[asyncio.Event] = None
+
+    @property
+    def steering_account_wait_seconds(self) -> int:
+        return self._steering_account_wait_seconds
+
+    @property
+    def steering_hold_seconds(self) -> int:
+        return self._steering_hold_seconds
+
+    def is_agent_reachable(self, agent_id: str) -> bool:
+        try:
+            return bool(self._is_agent_reachable(agent_id))
+        except Exception:
+            self._logger.warning(
+                "Reachability check failed for agent; treating as reachable. "
+                "event=team_steering_reachability_check_failed team=%s agent_id=%s",
+                self._team_id,
+                agent_id,
+                exc_info=True,
+            )
+            return True
+
+    def family(self) -> OperationFamily:
+        """Expose durable startup recovery, timer scanner loop, and upkeep pruning."""
+
+        return OperationFamily(handlers={}, prepare=self.prepare, run=self.run, upkeep=self.maintain)
+
+    def signal_scanner_wakeup(self) -> None:
+        if self._wake_event is not None:
+            self._wake_event.set()
 
     def _outbox_and_installation(self) -> tuple[Protocol1DurableOutbox, str]:
         outbox = self._outbox_fn()
@@ -125,7 +219,100 @@ class PersonSteeringService:
             raise RuntimeError("team_services outbox is not ready to send person guidance")
         return outbox, installation
 
-    # -- sending ------------------------------------------------------------------------
+    def _build_guidance_entry(
+        self,
+        *,
+        outbox: Protocol1DurableOutbox,
+        installation: str,
+        task_id: str,
+        holder_agent_id: str,
+        steer_id: str,
+        person_steering_id: str,
+        source: str,
+        text: str,
+        attachments: Sequence[Mapping[str, Any]] = (),
+        replied_message: Optional[Mapping[str, Any]] = None,
+    ) -> NewDurableOutboxEntry:
+        action: dict[str, Any] = {"type": GUIDANCE_ACTION, "source": source, "text": text}
+        if attachments:
+            action["attachments"] = [dict(item) for item in attachments]
+        if replied_message is not None:
+            action["replied_message"] = dict(replied_message)
+        return outbox.prepare_entry(
+            kind=STEER_KIND,
+            team=self._team_id,
+            body={
+                "task_id": task_id,
+                "steer_id": steer_id,
+                "person_steering_id": person_steering_id,
+                "action": action,
+            },
+            audience={
+                "installation": installation,
+                "team": self._team_id,
+                "target": "agent",
+                "id": holder_agent_id,
+            },
+            correlation={
+                "task_id": task_id,
+                "steer_id": steer_id,
+                "person_steering_id": person_steering_id,
+                "holder": holder_agent_id,
+            },
+        )
+
+    def _build_hold_entry(
+        self,
+        *,
+        outbox: Protocol1DurableOutbox,
+        installation: str,
+        task_id: str,
+        holder_agent_id: str,
+        steer_id: str,
+        person_steering_id: str,
+        now: datetime,
+        hold_until: datetime,
+    ) -> NewDurableOutboxEntry:
+        return outbox.prepare_entry(
+            kind=STEER_KIND,
+            team=self._team_id,
+            body={
+                "task_id": task_id,
+                "steer_id": steer_id,
+                "person_steering_id": person_steering_id,
+                "action": {"type": HOLD_ACTION},
+            },
+            audience={
+                "installation": installation,
+                "team": self._team_id,
+                "target": "agent",
+                "id": holder_agent_id,
+            },
+            lifetime_seconds=_hold_lifetime_seconds(now, hold_until),
+            correlation={
+                "task_id": task_id,
+                "steer_id": steer_id,
+                "person_steering_id": person_steering_id,
+                "holder": holder_agent_id,
+            },
+        )
+
+    def _build_lead_guidance_for_session(self, session: SteeringSessionRecord) -> NewDurableOutboxEntry:
+        outbox, installation = self._outbox_and_installation()
+        return self._build_guidance_entry(
+            outbox=outbox,
+            installation=installation,
+            task_id=session.root_task_id,
+            holder_agent_id=session.lead_agent_id,
+            steer_id=session.person_steering_id,
+            person_steering_id=session.person_steering_id,
+            source=PERSON_GUIDANCE_SOURCE,
+            text=session.text,
+            attachments=session.attachments,
+            replied_message=session.replied_message,
+        )
+
+    # -- accepting tasks.steer ----------------------------------------------------------
 
     def accept_guidance(
         self,
@@ -133,59 +320,206 @@ class PersonSteeringService:
         row: TeamTaskCustodyRecord,
         body: Mapping[str, Any],
         command_outcome: CommandOutcome,
-    ) -> tuple[dict[str, Any], DurableOutboxEntry]:
-        """Store the guidance's outcome, record and ``task.steer`` frame (sync; module docstring).
+        waits_on_requester: bool = False,
+    ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
+        """Atomically persist person steering, hold fan-out / decisions_ahead dispatches, and command outcome.
 
-        Raises ``PersonSteerRefused`` when ``row``'s holder no longer holds the open task and
-        ``OutcomeAlreadyStored`` for a repeat, as ``TeamCustodyRepository.accept_person_steer``.
+        Returns ``(reply, committed_outbox_entries, custody_request_id)``.
         """
 
         outbox, installation = self._outbox_and_installation()
         steer_id = str(body["steer_id"])
         text = str(body["text"])
+        attachments = [dict(item) for item in (body.get("attachments") or ()) if isinstance(item, Mapping)]
+        raw_replied = body.get("replied_message")
+        replied_message = dict(raw_replied) if isinstance(raw_replied, Mapping) else None
         assert row.holder_agent_id is not None  # tasks.steer checked the task is claimed
+        now = self._clock()
 
-        def _build(current: TeamTaskCustodyRecord) -> NewDurableOutboxEntry:
-            action: dict[str, Any] = {"type": GUIDANCE_ACTION, "source": PERSON_GUIDANCE_SOURCE, "text": text}
-            if body.get("attachments"):
-                action["attachments"] = [dict(item) for item in body["attachments"]]
-            if body.get("replied_message") is not None:
-                action["replied_message"] = dict(body["replied_message"])
-            assert current.holder_agent_id is not None
-            return outbox.prepare_entry(
-                kind=STEER_KIND,
-                team=self._team_id,
-                body={
-                    "task_id": current.task_id,
-                    "steer_id": steer_id,
-                    "person_steering_id": steer_id,
-                    "action": action,
-                },
-                audience={
-                    "installation": installation,
-                    "team": self._team_id,
-                    "target": "agent",
-                    "id": current.holder_agent_id,
-                },
-                correlation={
-                    "task_id": current.task_id,
-                    "steer_id": steer_id,
-                    "person_steering_id": steer_id,
-                    "holder": current.holder_agent_id,
-                },
+        def _plan(
+            current_root: TeamTaskCustodyRecord,
+            direct_subtasks: Sequence[TeamTaskCustodyRecord],
+        ) -> SteeringSessionPlan:
+            assert current_root.holder_agent_id is not None
+            lead_id = current_root.holder_agent_id
+
+            # C01: A message answering the root task's waiting question goes straight to the lead
+            # with no hold session and no timer, leaving any open hold session untouched.
+            if waits_on_requester:
+                lead_entry = self._build_guidance_entry(
+                    outbox=outbox,
+                    installation=installation,
+                    task_id=current_root.task_id,
+                    holder_agent_id=lead_id,
+                    steer_id=steer_id,
+                    person_steering_id=steer_id,
+                    source=PERSON_GUIDANCE_SOURCE,
+                    text=text,
+                    attachments=attachments,
+                    replied_message=replied_message,
+                )
+                return SteeringSessionPlan(
+                    create_session=False,
+                    state=STEERING_STATE_WITH_LEAD,
+                    holds_sent=0,
+                    direct_forwarded_count=0,
+                    account_wait_until=None,
+                    hold_until=None,
+                    lead_outbox=lead_entry,
+                    targets=(),
+                )
+
+            root_decisions = parse_decisions_ahead(current_root.decisions_ahead_json)
+            root_forward_decision = find_decision_ahead(root_decisions, DECISION_FORWARD_STEERING)
+            hold_until = now + timedelta(seconds=self._steering_hold_seconds)
+            account_wait_until = min(
+                now + timedelta(seconds=self._steering_account_wait_seconds),
+                hold_until,
             )
 
-        return self._repository.accept_person_steer(
+            targets: list[SteeringTargetInsert] = []
+            holds_sent = 0
+            direct_forwarded = 0
+
+            for sub in direct_subtasks:
+                holder = sub.holder_agent_id
+                if not holder:
+                    continue
+                sub_decisions = parse_decisions_ahead(sub.decisions_ahead_json)
+                forward_decision = (
+                    find_decision_ahead(sub_decisions, DECISION_FORWARD_STEERING)
+                    or root_forward_decision
+                )
+                reachable = self.is_agent_reachable(holder)
+                if forward_decision is not None:
+                    d_steer_id = direct_forward_steer_id(steer_id, sub.task_id)
+                    direct_entry = self._build_guidance_entry(
+                        outbox=outbox,
+                        installation=installation,
+                        task_id=sub.task_id,
+                        holder_agent_id=holder,
+                        steer_id=d_steer_id,
+                        person_steering_id=steer_id,
+                        source=PERSON_GUIDANCE_SOURCE,
+                        text=text,
+                        attachments=attachments,
+                        replied_message=replied_message,
+                    )
+                    fact_entry = self._ledger_facts.prepare_entry(
+                        outbox,
+                        installation=installation,
+                        recipient_agent_id=lead_id,
+                        fact_id=normalize_fact_id(
+                            "decision_ahead_used",
+                            current_root.task_id,
+                            forward_decision.decision_id,
+                            steer_id,
+                            sub.task_id,
+                        ),
+                        task_id=current_root.task_id,
+                        fact=decision_ahead_used_fact(
+                            decision_id=forward_decision.decision_id,
+                            produced_message_id=direct_entry.message_id,
+                        ),
+                    )
+                    extra = (fact_entry,) if fact_entry is not None else ()
+                    targets.append(
+                        SteeringTargetInsert(
+                            task_id=sub.task_id,
+                            holder_agent_id=holder,
+                            delivery_mode=TARGET_MODE_DIRECT_DECISION_AHEAD,
+                            reachable=reachable,
+                            direct_steer_id=d_steer_id,
+                            direct_outbox=direct_entry,
+                            extra_outbox=extra,
+                        )
+                    )
+                    direct_forwarded += 1
+                    continue
+
+                if reachable:
+                    h_steer_id = hold_steer_id(steer_id, sub.task_id)
+                    hold_entry = self._build_hold_entry(
+                        outbox=outbox,
+                        installation=installation,
+                        task_id=sub.task_id,
+                        holder_agent_id=holder,
+                        steer_id=h_steer_id,
+                        person_steering_id=steer_id,
+                        now=now,
+                        hold_until=hold_until,
+                    )
+                    targets.append(
+                        SteeringTargetInsert(
+                            task_id=sub.task_id,
+                            holder_agent_id=holder,
+                            delivery_mode=TARGET_MODE_HELD,
+                            reachable=True,
+                            hold_steer_id=h_steer_id,
+                            hold_outbox=hold_entry,
+                        )
+                    )
+                    holds_sent += 1
+                else:
+                    targets.append(
+                        SteeringTargetInsert(
+                            task_id=sub.task_id,
+                            holder_agent_id=holder,
+                            delivery_mode=TARGET_MODE_UNREACHABLE,
+                            reachable=False,
+                        )
+                    )
+
+            if holds_sent > 0:
+                return SteeringSessionPlan(
+                    create_session=True,
+                    state=STEERING_STATE_COLLECTING,
+                    holds_sent=holds_sent,
+                    direct_forwarded_count=direct_forwarded,
+                    account_wait_until=account_wait_until,
+                    hold_until=hold_until,
+                    lead_outbox=None,
+                    targets=tuple(targets),
+                )
+
+            lead_entry = self._build_guidance_entry(
+                outbox=outbox,
+                installation=installation,
+                task_id=current_root.task_id,
+                holder_agent_id=lead_id,
+                steer_id=steer_id,
+                person_steering_id=steer_id,
+                source=PERSON_GUIDANCE_SOURCE,
+                text=text,
+                attachments=attachments,
+                replied_message=replied_message,
+            )
+            return SteeringSessionPlan(
+                create_session=True,
+                state=STEERING_STATE_PASSED_ON if direct_forwarded > 0 else STEERING_STATE_WITH_LEAD,
+                holds_sent=0,
+                direct_forwarded_count=direct_forwarded,
+                account_wait_until=None,
+                hold_until=None,
+                lead_outbox=lead_entry,
+                targets=tuple(targets),
+            )
+
+        reply, entries, custody_req_id = self._repository.accept_person_steering_session(
             team_id=self._team_id,
             task_id=row.task_id,
             steer_id=steer_id,
             expected_holder_agent_id=row.holder_agent_id,
             person_ref=row.person_ref,
+            text=text,
             text_excerpt=guidance_excerpt(text),
+            attachments=attachments,
+            replied_message=replied_message,
             command_outcome=command_outcome,
-            now=self._clock(),
-            build_steer_outbox=_build,
+            now=now,
+            plan_builder=_plan,
         )
+        return reply, entries, custody_req_id
 
     async def publish(self, entry: DurableOutboxEntry) -> None:
         """Publish a stored frame now; on failure the outbox drainer sends it later (logged)."""
@@ -207,7 +541,202 @@ class PersonSteeringService:
                 exc_info=True,
             )
 
-    # -- refusals -----------------------------------------------------------------------
+    async def publish_all(self, entries: Sequence[DurableOutboxEntry]) -> None:
+        for entry in entries:
+            await self.publish(entry)
+
+    async def _sync_request_view_best_effort(self, request_id: Optional[str]) -> None:
+        if self._team_view is None or not request_id:
+            return
+        sync_fn = getattr(self._team_view, "sync_request", None)
+        if not callable(sync_fn):
+            return
+        try:
+            await sync_fn(request_id, now=self._clock(), force=True)
+        except Exception:
+            self._logger.warning(
+                "TeamView sync_request failed after steering state transition. "
+                "event=team_steering_view_sync_failed team=%s request_id=%s",
+                self._team_id,
+                request_id,
+                exc_info=True,
+            )
+
+    # -- task.account ingestion ---------------------------------------------------------
+
+    async def handle_task_account(
+        self,
+        *,
+        task_id: str,
+        steer_id: str,
+        stage_type: str,
+        body: Mapping[str, Any],
+    ) -> bool:
+        """Record a verified ``task.account`` copy and wake the lead if all reachable held targets answered."""
+
+        if not task_id or not steer_id:
+            return False
+        now = self._clock()
+        result = await asyncio.to_thread(
+            self._repository.record_task_account_for_steering,
+            team_id=self._team_id,
+            task_id=task_id,
+            steer_id=steer_id,
+            stage_type=stage_type,
+            account_body=body,
+            now=now,
+            build_lead_steer_outbox=self._build_lead_guidance_for_session,
+        )
+        if result.lead_triggered and result.lead_outbox_entry is not None:
+            await self.publish(result.lead_outbox_entry)
+            self._logger.info(
+                "All reachable held workers submitted safe_point accounts; triggered lead steering turn. "
+                "event=team_steering_lead_woken_early team=%s person_steering_id=%s root_task_id=%s",
+                self._team_id,
+                result.person_steering_id or "-",
+                result.root_task_id or "-",
+            )
+        return result.matched
+
+    # -- durable timer scanner (account wait + hold expiry) -----------------------------
+
+    async def scan_due_sessions(self) -> tuple[int, int]:
+        """Run one durable pass: trigger due account waits and expire due steering holds."""
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            return 0, 0
+        now = self._clock()
+
+        woken_entries = await asyncio.to_thread(
+            self._repository.trigger_due_steering_account_waits,
+            team_id=self._team_id,
+            now=now,
+            build_lead_steer_outbox=self._build_lead_guidance_for_session,
+        )
+        if woken_entries:
+            await self.publish_all(woken_entries)
+            self._logger.info(
+                "Steering account-wait elapsed; triggered lead steering turns. "
+                "event=team_steering_account_wait_elapsed team=%s count=%d",
+                self._team_id,
+                len(woken_entries),
+            )
+
+        def _build_timeout_release(
+            session: SteeringSessionRecord,
+            target: SteeringTargetRecord,
+            current_holder: str,
+        ) -> tuple[str, NewDurableOutboxEntry]:
+            t_steer_id = timeout_release_steer_id(session.person_steering_id, target.task_id)
+            entry = self._build_guidance_entry(
+                outbox=outbox,
+                installation=installation,
+                task_id=target.task_id,
+                holder_agent_id=current_holder,
+                steer_id=t_steer_id,
+                person_steering_id=session.person_steering_id,
+                source=TIMEOUT_GUIDANCE_SOURCE,
+                text=session.text,
+                attachments=session.attachments,
+                replied_message=session.replied_message,
+            )
+            return t_steer_id, entry
+
+        def _build_timed_out_fact(session: SteeringSessionRecord) -> Optional[NewDurableOutboxEntry]:
+            return self._ledger_facts.prepare_entry(
+                outbox,
+                installation=installation,
+                recipient_agent_id=session.lead_agent_id,
+                fact_id=normalize_fact_id("hold_timed_out", session.root_task_id, session.person_steering_id),
+                task_id=session.root_task_id,
+                fact=hold_timed_out_fact(person_steering_id=session.person_steering_id),
+            )
+
+        batch = await asyncio.to_thread(
+            self._repository.expire_due_steering_holds,
+            team_id=self._team_id,
+            now=now,
+            build_timeout_release_outbox=_build_timeout_release,
+            build_hold_timed_out_fact=_build_timed_out_fact,
+        )
+        if batch.outbox_entries:
+            await self.publish_all(batch.outbox_entries)
+        for expired in batch.expired_sessions:
+            self._logger.warning(
+                "Steering hold expired before lead decided; released held workers with person_after_timeout. "
+                "event=team_steering_hold_timed_out team=%s person_steering_id=%s root_task_id=%s",
+                self._team_id,
+                expired.person_steering_id,
+                expired.root_task_id,
+            )
+            await self._sync_request_view_best_effort(expired.request_id)
+        return len(woken_entries), len(batch.expired_sessions)
+
+    async def prepare(self) -> None:
+        """Recover any due steering account waits or expired holds immediately on startup (B4)."""
+
+        try:
+            await self.scan_due_sessions()
+        except Exception:
+            self._logger.warning(
+                "Startup steering scan failed; background scanner will retry. "
+                "event=team_steering_prepare_failed team=%s",
+                self._team_id,
+                exc_info=True,
+            )
+
+    async def maintain(self) -> None:
+        """Periodic upkeep: sweep due timers and purge expired terminal steering sessions/intents (C15)."""
+
+        await self.scan_due_sessions()
+        await asyncio.to_thread(
+            self._repository.purge_expired_steering_state,
+            team_id=self._team_id,
+            now=self._clock(),
+        )
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Background durable timer scanner until ``stop`` is set."""
+
+        wake = asyncio.Event()
+        self._wake_event = wake
+        try:
+            while not stop.is_set():
+                try:
+                    await self.scan_due_sessions()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self._logger.warning(
+                        "Steering timer scanner pass failed; retrying on next tick. "
+                        "event=team_steering_scanner_failed team=%s",
+                        self._team_id,
+                        exc_info=True,
+                    )
+                wake.clear()
+                stop_wait = asyncio.create_task(stop.wait())
+                wake_wait = asyncio.create_task(wake.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        (stop_wait, wake_wait),
+                        timeout=self._poll_interval_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                    _ = done
+                except asyncio.CancelledError:
+                    stop_wait.cancel()
+                    wake_wait.cancel()
+                    raise
+        finally:
+            self._wake_event = None
+
+    # -- refusals (C02: root holder tasks.steer delivery only) --------------------------
 
     async def notify_refused(
         self,
@@ -216,7 +745,7 @@ class PersonSteeringService:
         reason: str,
         sender_agent_id: Optional[str] = None,
     ) -> bool:
-        """Tell the person a holder refused their accepted guidance; False when it was not one, or told already."""
+        """Tell the person a root holder refused their accepted guidance; False for worker frames or repeats (C02)."""
 
         record = await asyncio.to_thread(
             self._repository.person_steer_for_message, self._team_id, refused_message_id
@@ -235,6 +764,10 @@ class PersonSteeringService:
                 sender_agent_id,
             )
             return False
+        root = await asyncio.to_thread(self._request_root, record.task_id)
+        # C02: Never notify the person for subtask/worker refusals; only root-holder deliveries.
+        if root is not None and record.task_id != root.task_id:
+            return False
         self._logger.warning(
             "A holder refused a person's accepted guidance; telling the person. "
             "event=team_person_steer_refused team=%s steer_id=%s task_id=%s holder=%s reason=%s",
@@ -244,7 +777,6 @@ class PersonSteeringService:
             record.holder_agent_id,
             reason,
         )
-        root = await asyncio.to_thread(self._request_root, record.task_id)
         entry = await asyncio.to_thread(
             self._repository.claim_person_steer_refusal_notice,
             team_id=self._team_id,
@@ -304,9 +836,18 @@ class PersonSteeringService:
 
 
 __all__ = [
+    "DEFAULT_SCAN_INTERVAL_SECONDS",
     "EXCERPT_MAX_CHARS",
+    "GUIDANCE_ACTION",
+    "HOLD_ACTION",
+    "PERSON_GUIDANCE_SOURCE",
     "PersonSteeringService",
+    "STEER_KIND",
+    "TIMEOUT_GUIDANCE_SOURCE",
+    "direct_forward_steer_id",
     "guidance_excerpt",
+    "hold_steer_id",
     "refusal_notice_id",
     "refusal_notice_text",
+    "timeout_release_steer_id",
 ]

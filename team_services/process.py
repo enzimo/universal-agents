@@ -659,9 +659,15 @@ def team_operations(
             repository=custody_repo,
             outbox_fn=lambda: shared_outbox,
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            steering_account_wait_seconds=config.agent.steering_account_wait_seconds,
+            steering_hold_seconds=config.agent.steering_hold_seconds,
+            is_agent_reachable=team_view_writer.is_agent_reachable,
+            team_view=team_view_writer,
             clock=clock,
             logger=_LOGGER,
         )
+        custody_service.set_person_steering(person_steering)
+        families.append(person_steering.family())
         access_decisions = TeamAccessDecisionService(
             team_id=team_id,
             access_repository=access_repo,

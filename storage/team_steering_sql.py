@@ -27,11 +27,18 @@ from storage.protocol1_durable_repository import (
     NewDurableOutboxEntry,
     insert_outbox_entry_in_tx,
 )
-from storage.sql_dialect import SqlDialect
+from storage.sql_dialect import POSTGRES, SqlDialect
 
 TEAM_STEERING_SESSIONS_TABLE = "team_services_steering_sessions"
 TEAM_STEERING_TARGETS_TABLE = "team_services_steering_targets"
 TEAM_REQUEST_INTENTS_TABLE = "team_services_request_intents"
+
+# Canonical PostgreSQL row-lock acquisition order across all steering transactions (C14):
+#   1. team_services_task_custody rows (ORDER BY task_id ASC)
+#   2. team_services_steering_sessions rows (ORDER BY person_steering_id ASC)
+#   3. team_services_steering_targets rows (ORDER BY task_id ASC)
+#   4. team_services_request_intents rows (ORDER BY root_task_id ASC)
+# Plain SELECTs take no row locks; every FOR UPDATE / UPDATE / DELETE follows this order.
 
 STEERING_STATE_COLLECTING = "collecting"
 STEERING_STATE_WITH_LEAD = "with_lead"
@@ -40,6 +47,11 @@ STEERING_STATE_PASSED_ON = "passed_on"
 STEERING_STATE_TIMED_OUT = "timed_out"
 
 ACTIVE_HOLD_SESSION_STATES = frozenset({STEERING_STATE_COLLECTING, STEERING_STATE_WITH_LEAD})
+TERMINAL_STEERING_SESSION_STATES = (
+    STEERING_STATE_DECIDED,
+    STEERING_STATE_PASSED_ON,
+    STEERING_STATE_TIMED_OUT,
+)
 
 TARGET_MODE_HELD = "held"
 TARGET_MODE_DIRECT_DECISION_AHEAD = "direct_decision_ahead"
@@ -105,7 +117,7 @@ def _json_loads(raw: Optional[str]) -> Any:
 
 
 def _lock_clause(dialect: SqlDialect) -> str:
-    return " FOR UPDATE" if dialect.name == "postgres" else ""
+    return " FOR UPDATE" if dialect == POSTGRES else ""
 
 
 def normalize_intent_text(text: str, *, max_chars: int = INTENT_TEXT_MAX_CHARS) -> str:
@@ -490,6 +502,69 @@ def delete_person_steering_state_in_tx(
     )
 
 
+def purge_expired_steering_state_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    older_than: datetime,
+    custody_table: str = "team_services_task_custody",
+) -> tuple[int, int]:
+    """Purge terminal steering sessions/targets and terminal request intents past retention (C15).
+
+    Open steering sessions (``collecting`` / ``with_lead``) and intents for open root tasks
+    are never purged. Uses ``FOR UPDATE SKIP LOCKED`` on PostgreSQL so pruning never blocks
+    or deadlocks against active transactions.
+    """
+
+    p = dialect.bind
+    cutoff = _iso_utc(older_than)
+    skip_lock = " FOR UPDATE SKIP LOCKED" if dialect == POSTGRES else ""
+    stale_sessions = conn.execute(
+        f"""SELECT person_steering_id FROM {TEAM_STEERING_SESSIONS_TABLE}
+            WHERE team_id = {p}
+              AND state IN ({p}, {p}, {p})
+              AND updated_at < {p}
+            ORDER BY person_steering_id ASC{skip_lock}""",
+        (team_id, *TERMINAL_STEERING_SESSION_STATES, cutoff),
+    ).fetchall()
+    purged_sessions = 0
+    for row in stale_sessions:
+        ps_id = str(row[0])
+        conn.execute(
+            f"DELETE FROM {TEAM_STEERING_TARGETS_TABLE} WHERE team_id = {p} AND person_steering_id = {p}",
+            (team_id, ps_id),
+        )
+        conn.execute(
+            f"DELETE FROM {TEAM_STEERING_SESSIONS_TABLE} WHERE team_id = {p} AND person_steering_id = {p}",
+            (team_id, ps_id),
+        )
+        purged_sessions += 1
+
+    stale_intents = conn.execute(
+        f"""SELECT i.root_task_id FROM {TEAM_REQUEST_INTENTS_TABLE} i
+            WHERE i.team_id = {p}
+              AND i.updated_at < {p}
+              AND NOT EXISTS (
+                  SELECT 1 FROM {custody_table} c
+                  WHERE c.team_id = i.team_id
+                    AND c.task_id = i.root_task_id
+                    AND c.state IN ('queued', 'claimed', 'handed_back')
+              )
+            ORDER BY i.root_task_id ASC{skip_lock}""",
+        (team_id, cutoff),
+    ).fetchall()
+    purged_intents = 0
+    for row in stale_intents:
+        root_tid = str(row[0])
+        conn.execute(
+            f"DELETE FROM {TEAM_REQUEST_INTENTS_TABLE} WHERE team_id = {p} AND root_task_id = {p}",
+            (team_id, root_tid),
+        )
+        purged_intents += 1
+    return purged_sessions, purged_intents
+
+
 # -- Queries ------------------------------------------------------------------------
 
 
@@ -737,34 +812,56 @@ def record_steering_account_in_tx(
     build_lead_steer_outbox: Callable[[SteeringSessionRecord], NewDurableOutboxEntry],
     record_person_steer_message: Optional[Callable[[Any, str, str, str], None]] = None,
 ) -> SteeringAccountIngestResult:
-    """Persist ``task.account`` (immediate or safe_point) and wake lead once all reachable held targets report."""
+    """Persist ``task.account`` (immediate or safe_point) and wake lead once all reachable held targets report.
+
+    Follows canonical lock order (C14): unlocked discovery -> lock session -> lock targets (ASC task_id).
+    """
 
     p = dialect.bind
-    lock = _lock_clause(dialect)
     now_text = _iso_utc(now)
+    # Step 1 (unlocked): discover candidate person_steering_id without locking target rows first.
     rows = conn.execute(
         f"SELECT {_TARGET_COLUMNS} FROM {TEAM_STEERING_TARGETS_TABLE} "
         f"WHERE team_id = {p} AND task_id = {p} "
-        f"ORDER BY updated_at DESC{lock}",
+        f"ORDER BY updated_at DESC",
         (team_id, task_id),
     ).fetchall()
-    matched_target: Optional[SteeringTargetRecord] = None
+    candidate_ps_id: Optional[str] = None
     for raw in rows:
         candidate = _row_to_target(raw)
         if steer_id in candidate.hold_steer_ids or steer_id == candidate.person_steering_id:
-            matched_target = candidate
+            candidate_ps_id = candidate.person_steering_id
             break
-    if matched_target is None:
+    if candidate_ps_id is None:
         return SteeringAccountIngestResult(matched=False)
 
+    # Step 2: lock session first, then lock all targets of that session in ASC task_id order (C14).
     session = select_steering_session(
         conn,
         dialect,
         team_id,
-        matched_target.person_steering_id,
+        candidate_ps_id,
         for_update=True,
     )
     if session is None:
+        return SteeringAccountIngestResult(matched=False)
+
+    locked_targets = select_steering_targets(
+        conn,
+        dialect,
+        team_id,
+        candidate_ps_id,
+        for_update=True,
+    )
+    matched_target = next(
+        (
+            t
+            for t in locked_targets
+            if t.task_id == task_id and (steer_id in t.hold_steer_ids or steer_id == t.person_steering_id)
+        ),
+        None,
+    )
+    if matched_target is None:
         return SteeringAccountIngestResult(matched=False)
 
     payload_json = _json_dumps(dict(account_body))
@@ -853,10 +950,13 @@ def record_steering_seen_in_tx(
     now: datetime,
     build_steering_seen_fact: Optional[Callable[[str, str], Optional[NewDurableOutboxEntry]]] = None,
 ) -> list[DurableOutboxEntry]:
-    """Mark ``steering_seen_at`` on matching target (or close 0-hold session per C07) and emit ``ledger.fact``."""
+    """Mark ``steering_seen_at`` on matching target (or close 0-hold session per C07) and emit ``ledger.fact``.
+
+    Caller already holds the custody lock on ``task_id``; this acquires locks strictly in
+    canonical order (C14): session (ASC person_steering_id) -> targets (ASC task_id).
+    """
 
     p = dialect.bind
-    lock = _lock_clause(dialect)
     now_text = _iso_utc(now)
     committed: list[DurableOutboxEntry] = []
 
@@ -879,27 +979,39 @@ def record_steering_seen_in_tx(
             )
         return committed
 
-    rows = conn.execute(
-        f"""SELECT {_TARGET_COLUMNS} FROM {TEAM_STEERING_TARGETS_TABLE}
+    # Unlocked discovery of candidate sessions, then lock session -> targets in canonical order (C14).
+    candidate_rows = conn.execute(
+        f"""SELECT DISTINCT person_steering_id FROM {TEAM_STEERING_TARGETS_TABLE}
             WHERE team_id = {p} AND task_id = {p}
               AND (decision_steer_id = {p} OR person_steering_id = {p})
-            ORDER BY updated_at DESC{lock}""",
+            ORDER BY person_steering_id ASC""",
         (team_id, task_id, steering_seen, steering_seen),
     ).fetchall()
+    candidate_ps_ids = [str(r[0]) for r in candidate_rows if r and r[0]]
     marked_any = False
-    for raw in rows:
-        target = _row_to_target(raw)
-        if target.steering_seen_at is not None:
+    found_any = False
+    for ps_id in candidate_ps_ids:
+        session = select_steering_session(conn, dialect, team_id, ps_id, for_update=True)
+        if session is None:
             continue
-        conn.execute(
-            f"""UPDATE {TEAM_STEERING_TARGETS_TABLE}
-                SET steering_seen_at = {p}, updated_at = {p}
-                WHERE team_id = {p} AND person_steering_id = {p} AND task_id = {p}""",
-            (now_text, now_text, team_id, target.person_steering_id, task_id),
-        )
-        marked_any = True
+        locked_targets = select_steering_targets(conn, dialect, team_id, ps_id, for_update=True)
+        for target in locked_targets:
+            if target.task_id != task_id:
+                continue
+            if target.decision_steer_id != steering_seen and target.person_steering_id != steering_seen:
+                continue
+            found_any = True
+            if target.steering_seen_at is not None:
+                continue
+            conn.execute(
+                f"""UPDATE {TEAM_STEERING_TARGETS_TABLE}
+                    SET steering_seen_at = {p}, updated_at = {p}
+                    WHERE team_id = {p} AND person_steering_id = {p} AND task_id = {p}""",
+                (now_text, now_text, team_id, ps_id, task_id),
+            )
+            marked_any = True
 
-    if build_steering_seen_fact is not None and (marked_any or not rows):
+    if build_steering_seen_fact is not None and (marked_any or not found_any):
         # Emit ledger.fact(steering_seen) to lead on every newly confirmed receipt (even if
         # steering came from direct lead guidance outside a team_services hold session).
         fact_spec = build_steering_seen_fact(steering_seen, sender_agent_id)
@@ -929,7 +1041,7 @@ def trigger_due_account_waits_in_tx(
               AND lead_notified_at IS NULL
               AND account_wait_until IS NOT NULL
               AND account_wait_until <= {p}
-            ORDER BY account_wait_until ASC, person_steering_id ASC{lock}""",
+            ORDER BY person_steering_id ASC{lock}""",
         (team_id, STEERING_STATE_COLLECTING, now_text),
     ).fetchall()
     committed: list[DurableOutboxEntry] = []
@@ -974,7 +1086,7 @@ def expire_due_steering_holds_in_tx(
               AND state IN ({p}, {p})
               AND hold_until IS NOT NULL
               AND hold_until <= {p}
-            ORDER BY hold_until ASC, person_steering_id ASC{lock}""",
+            ORDER BY person_steering_id ASC{lock}""",
         (team_id, STEERING_STATE_COLLECTING, STEERING_STATE_WITH_LEAD, now_text),
     ).fetchall()
     expired_sessions: list[SteeringSessionRecord] = []
@@ -1145,16 +1257,36 @@ def decide_steering_session_in_tx(
     note: Optional[str],
     now: datetime,
     command_outcome: CommandOutcome,
+    lock_custody_rows_in_order: Callable[[Any, Sequence[str]], None],
     is_open_claimed_direct_subtask: Callable[[Any, str], bool],
     validate_and_build_dispatch: Callable[
         [Any, SteeringSessionRecord, Mapping[str, Any]], SteeringDecisionDispatch
     ],
     apply_stop_in_tx: Callable[[Any, str, Optional[Callable[[Any], NewDurableOutboxEntry]]], Optional[DurableOutboxEntry]],
 ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
-    """Atomically validate coverage, dispatch per-target guidance/person_as_is/release/stop, and close hold."""
+    """Atomically validate coverage, dispatch per-target guidance/person_as_is/release/stop, and close hold.
+
+    Follows canonical lock order (C14): custody rows (ASC task_id) -> session -> targets (ASC task_id).
+    """
 
     p = dialect.bind
     now_text = _iso_utc(now)
+
+    seen_action_tasks: set[str] = set()
+    for item in actions:
+        tid = str(item.get("task_id") or "").strip()
+        if not tid or tid in seen_action_tasks:
+            raise SteeringDecisionRefused(
+                "not_own_request",
+                f"Duplicate or invalid task_id {tid!r} in steering decision actions.",
+            )
+        seen_action_tasks.add(tid)
+
+    # Step 1 (C14): lock all named custody rows in ASC task_id order BEFORE locking session/targets.
+    if seen_action_tasks:
+        lock_custody_rows_in_order(conn, sorted(seen_action_tasks))
+
+    # Step 2 (C14): lock steering session, then targets in ASC task_id order.
     session = select_steering_session(conn, dialect, team_id, person_steering_id, for_update=True)
     command_outcome.raise_if_stored(conn, dialect)
     if session is None:
@@ -1171,16 +1303,6 @@ def decide_steering_session_in_tx(
 
     targets = select_steering_targets(conn, dialect, team_id, person_steering_id, for_update=True)
     targets_by_task = {t.task_id: t for t in targets}
-
-    seen_action_tasks: set[str] = set()
-    for item in actions:
-        tid = str(item.get("task_id") or "").strip()
-        if not tid or tid in seen_action_tasks:
-            raise SteeringDecisionRefused(
-                "not_own_request",
-                f"Duplicate or invalid task_id {tid!r} in steering decision actions.",
-            )
-        seen_action_tasks.add(tid)
 
     # C08: Coverage required for every open claimed direct held subtask of this session.
     required_held = {
@@ -1398,6 +1520,7 @@ __all__ = [
     "TEAM_REQUEST_INTENTS_TABLE",
     "TEAM_STEERING_SESSIONS_TABLE",
     "TEAM_STEERING_TARGETS_TABLE",
+    "TERMINAL_STEERING_SESSION_STATES",
     "decide_steering_session_in_tx",
     "delete_person_steering_state_in_tx",
     "ensure_team_steering_schema",
@@ -1405,6 +1528,7 @@ __all__ = [
     "extend_steering_hold_in_tx",
     "insert_steering_session_in_tx",
     "normalize_intent_text",
+    "purge_expired_steering_state_in_tx",
     "record_steering_account_in_tx",
     "record_steering_seen_in_tx",
     "select_active_hold_roots",

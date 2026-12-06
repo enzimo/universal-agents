@@ -1330,7 +1330,12 @@ class TaskOperations:
             key_taken=lambda _error: _message_reply("not_allowed", STEER_KEY_TAKEN),
             not_stored=_message_reply("not_started", STEER_NOT_RECORDED),
             logger=self._logger,
-            reply_for=lambda _row: {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False},
+            reply_for=lambda payload: {
+                "outcome": "ok",
+                "state": "accepted",
+                "holds_sent": int(payload[1]) if isinstance(payload, tuple) and len(payload) >= 2 else 0,
+                "duplicate": False,
+            },
         )
         stored = await asyncio.to_thread(once.stored_reply)
         if stored is not None:
@@ -1347,21 +1352,38 @@ class TaskOperations:
             return _message_reply("not_started", STEER_NOT_RECORDED)
 
         sent: list[Any] = []
+        custody_req_holder: list[Optional[str]] = [None]
         steering = self._steering
+        waits_on_requester = await asyncio.to_thread(self._root_waits_on_requester, decision)
 
         def _attempt() -> dict[str, Any]:
-            reply, entry = steering.accept_guidance(row=decision, body=body, command_outcome=once.outcome)
-            sent.append(entry)
-            return reply
+            reply_val, entries, custody_req_id = steering.accept_guidance(
+                row=decision,
+                body=body,
+                command_outcome=once.outcome,
+                waits_on_requester=waits_on_requester,
+            )
+            sent.extend(entries)
+            custody_req_holder[0] = custody_req_id
+            return reply_val
 
         reply = await asyncio.to_thread(once.run, _attempt, lambda error: self._steer_refusal(error, body))
-        for entry in sent:
-            await steering.publish(entry)
+        if sent:
+            await steering.publish_all(sent)
+            steering.signal_scanner_wakeup()
+        if reply.get("outcome") == "ok" and int(reply.get("holds_sent") or 0) > 0:
+            await self._sync_request_view_if_configured(custody_req_holder[0])
         # COR-7 / DOC-8: when a concurrent retry loses to OutcomeAlreadyStored inside once.run,
         # sent is empty and the stored ok reply still has duplicate=False; return duplicate=True.
         if not sent and reply.get("outcome") == "ok":
             return {**reply, "duplicate": True}
         return reply
+
+    def _root_waits_on_requester(self, row: TeamTaskCustodyRecord) -> bool:
+        """Whether the root task currently waits for the person's answer (C01)."""
+
+        activity = self._activity.read_root(RootTree(root_task_id=row.task_id, root_row=row, rows=(row,)))
+        return bool(activity.waits_on_requester)
 
     def _check_steer(self, person: CommandPerson, body: Mapping[str, Any]) -> TeamTaskCustodyRecord | dict[str, Any]:
         """The claimed custody row the guidance goes to, or the command's answer (module docstring)."""

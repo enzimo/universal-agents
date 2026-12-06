@@ -1,0 +1,522 @@
+"""Phase 4 Step 5 (A1, B4): team_services steering-hold state machine tests.
+
+Covers:
+- tasks.steer persists steering + hold session before returning accepted with accurate holds_sent;
+- fans out task.steer(hold) ONLY to active reachable direct subtasks of that request
+  (excludes sibling requests, grandchildren per C08, and offline workers) and sets
+  envelope expires_at == hold_until (C13);
+- waiting-question passthrough (C01): sends straight to lead with holds_sent=0, no hold
+  session/timer, leaving any open hold session untouched;
+- honors Step 4 decisions_ahead.forward_steering_to_holders (subtask or root) sending
+  source='person_as_is' directly and emitting ledger.fact(decision_ahead_used);
+- ingests task.account (immediate + safe_point) and triggers lead steering turn early once
+  all reachable held workers report OR after steering_account_wait_seconds;
+- durable hold-expiry scanner releases timed-out holds with source='person_after_timeout'
+  and emits ledger.fact(hold_timed_out), surviving team_services restart (B4);
+- task.progress(steering_seen=...) records receipt and emits ledger.fact(steering_seen);
+- notify_refused only notifies the person on root-holder refusal, never worker frames (C02).
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Mapping, Optional, cast
+
+import pytest
+
+from custom_messages.wire.frame import body_model
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from custom_transport.protocol1.durable_receiver import DurableDelivery
+from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
+from storage.team_custody_repository import TeamCustodyRepository
+from storage.team_steering_sql import (
+    STEERING_STATE_COLLECTING,
+    STEERING_STATE_PASSED_ON,
+    STEERING_STATE_TIMED_OUT,
+    STEERING_STATE_WITH_LEAD,
+    TARGET_MODE_DIRECT_DECISION_AHEAD,
+    TARGET_MODE_HELD,
+    TARGET_MODE_UNREACHABLE,
+)
+from team_services.custody import TeamCustodyService
+from team_services.decisions_ahead import serialize_decisions_ahead
+from team_services.person_steering import PersonSteeringService, hold_steer_id
+from team_services.tasks import TaskOperations
+from tests.test_pinned_memory_stale_edits import BACKENDS
+from tests.test_pinned_memory_stale_edits import _storage as backend_storage
+from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
+from tests.test_step8_tasks_inventory_cancel import _seed_task, _setup_env
+from tests.test_step8_tasks_progress_probe_steer import _verify
+
+OWNER_SCOPE = f"team_services:{TEAM}"
+
+
+class _RecordingJetStream:
+    """In-memory JetStream double capturing every published signed Protocol 1 frame."""
+
+    def __init__(self) -> None:
+        self.published: list[tuple[str, dict[str, Any]]] = []
+
+    async def publish(
+        self,
+        subject: str,
+        payload: bytes,
+        headers: Optional[dict[str, str]] = None,
+        **_kwargs: Any,
+    ) -> Any:
+        _ = headers
+        self.published.append((subject, json.loads(payload.decode("utf-8"))))
+        return SimpleNamespace(stream="UA1_TEST", seq=len(self.published))
+
+
+class _FakeTeamView:
+    def __init__(self) -> None:
+        self.synced_requests: list[str] = []
+
+    async def sync_record(self, *_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    async def sync_request(self, request_id: str, **_kwargs: Any) -> bool:
+        self.synced_requests.append(request_id)
+        return True
+
+
+def _build_service_stack(
+    env: dict[str, Any],
+    *,
+    account_wait_seconds: int = 15,
+    hold_seconds: int = 300,
+    offline_agents: set[str] | None = None,
+    waits_on_requester: bool = False,
+) -> dict[str, Any]:
+    settings = env["storage"]
+    clock: _FakeClock = env["clock"]
+    js = _RecordingJetStream()
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=OWNER_SCOPE)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=OWNER_SCOPE,
+        identity_provider=lambda: env["services_id"],
+        clock=lambda: clock.now,
+    )
+    fake_view = _FakeTeamView()
+    offline = set(offline_agents or ())
+
+    steering = PersonSteeringService(
+        team_id=TEAM,
+        repository=env["custody_repo"],
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        steering_account_wait_seconds=account_wait_seconds,
+        steering_hold_seconds=hold_seconds,
+        is_agent_reachable=lambda aid: aid not in offline,
+        team_view=fake_view,
+        clock=lambda: clock.now,
+    )
+    custody_service = TeamCustodyService(
+        team_id=TEAM,
+        repository=env["custody_repo"],
+        team_view=cast(Any, fake_view),
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALLATION,
+        clock=lambda: clock.now,
+    )
+    custody_service.set_person_steering(steering)
+
+    activity_stub = SimpleNamespace(
+        read_root=lambda _tree, **_kw: SimpleNamespace(
+            state="waiting" if waits_on_requester else "working",
+            latest_activity_at=clock.now,
+            latest_activity="Working",
+            blocker="Waiting for person" if waits_on_requester else None,
+            waits_on_requester=waits_on_requester,
+        )
+    )
+
+    ops = TaskOperations(
+        team_id=TEAM,
+        custody_repository=env["custody_repo"],
+        custody_service=custody_service,
+        stopper=env["stopper"],
+        people=env["people"],
+        activity=cast(Any, activity_stub),
+        steering=steering,
+        team_view=cast(Any, fake_view),
+        clock=lambda: clock.now,
+    )
+    return {
+        "js": js,
+        "outbox": outbox,
+        "outbox_repo": outbox_repo,
+        "replay_ledger": replay_ledger,
+        "view": fake_view,
+        "steering": steering,
+        "custody": custody_service,
+        "ops": ops,
+        "offline": offline,
+    }
+
+
+def _signed_worker_delivery(
+    env: dict[str, Any],
+    *,
+    kind: str,
+    body: Mapping[str, Any],
+    worker_agent_id: str,
+    replay_key: str,
+) -> DurableDelivery:
+    clock: _FakeClock = env["clock"]
+    # Validate wire body against the real v1 contract schema before delivering!
+    body_model(kind)[0].validate_python(dict(body))
+    subject = f"ua.v1.{TEAM}.work.team"
+    msg_id = f"msg_{replay_key}"
+    verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            kind=kind,
+            message_id=msg_id,
+            issuer=SimpleNamespace(agent=worker_agent_id, runtime="worker-host"),
+        ),
+        raw={"kind": kind, "message_id": msg_id, "body": dict(body)},
+        certificate=SimpleNamespace(roles=("worker_host",)),
+        session=SimpleNamespace(agent_role="worker"),
+        authority=None,
+    )
+    return DurableDelivery(
+        verified=cast(Any, verified),
+        admission=ReplayAdmission(
+            receiver_scope=OWNER_SCOPE,
+            installation=INSTALLATION,
+            runtime="worker-host",
+            membership_epoch=1,
+            message_id=msg_id,
+            kind=kind,
+            frame_digest=f"dig_{replay_key}",
+            idempotency_key=replay_key,
+            admitted_at_utc=clock.now,
+            keep_until_utc=clock.now + timedelta(days=1),
+        ),
+        message=None,
+        stored_at=clock.now,
+        arrived_on=subject,
+    )
+
+
+def _set_decisions_ahead(repo: TeamCustodyRepository, task_id: str, entries: list[dict[str, str]]) -> None:
+    raw = serialize_decisions_ahead(entries)
+    p = repo.dialect.bind
+    with repo._connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            f"UPDATE team_services_task_custody SET decisions_ahead_json = {p} WHERE team_id = {p} AND task_id = {p}",
+            (raw, TEAM, task_id),
+        )
+        conn.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_tasks_steer_hold_fanout_scope_offline_c13_and_early_account_wake(
+    backend: str,
+    tmp_path: Path,
+) -> None:
+    """A1 + C08 + C13: Holds go only to reachable direct subtasks of that request, carry hold_until expiry, and wake lead on safe_point."""
+
+    with backend_storage(backend, tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        stack = _build_service_stack(
+            env,
+            account_wait_seconds=15,
+            hold_seconds=300,
+            offline_agents={"worker_offline"},
+        )
+        repo: TeamCustodyRepository = env["custody_repo"]
+
+        # Request 1: root + 2 online direct subtasks + 1 offline direct subtask + 1 grandchild (C08).
+        _seed_task(repo, task_id="root_1", root_task_id="root_1", parent_task_id=None, person_ref=env["alice_ref"], now=now, target_id="lead_1", claim_by=("lead_1", "TeamArchitect", "lead"))
+        _seed_task(repo, task_id="sub_1", root_task_id="root_1", parent_task_id="root_1", person_ref=env["alice_ref"], now=now, target_id="worker_1", claim_by=("worker_1", "Worker", "worker"))
+        _seed_task(repo, task_id="sub_2", root_task_id="root_1", parent_task_id="root_1", person_ref=env["alice_ref"], now=now, target_id="worker_2", claim_by=("worker_2", "Worker", "worker"))
+        _seed_task(repo, task_id="sub_off", root_task_id="root_1", parent_task_id="root_1", person_ref=env["alice_ref"], now=now, target_id="worker_offline", claim_by=("worker_offline", "Worker", "worker"))
+        _seed_task(repo, task_id="grand_1", root_task_id="root_1", parent_task_id="sub_1", person_ref=env["alice_ref"], now=now, target_id="worker_grand", claim_by=("worker_grand", "Worker", "worker"))
+        # Sibling Request 2: must NEVER receive holds.
+        _seed_task(repo, task_id="root_2", root_task_id="root_2", parent_task_id=None, person_ref=env["alice_ref"], now=now, target_id="lead_1", claim_by=("lead_1", "TeamArchitect", "lead"))
+        _seed_task(repo, task_id="sib_1", root_task_id="root_2", parent_task_id="root_2", person_ref=env["alice_ref"], now=now, target_id="worker_sib", claim_by=("worker_sib", "Worker", "worker"))
+
+        frame = _verify(
+            env,
+            "tasks.steer",
+            {"steer_id": "ps_1", "task_id": "root_1", "text": "Switch S1 to EU only"},
+            person_ref=env["alice_ref"],
+            command_id="ps_1",
+        )
+        reply = await stack["ops"].handle(frame)
+        assert reply == {"outcome": "ok", "state": "accepted", "holds_sent": 2, "duplicate": False}
+
+        # Verify published holds went ONLY to worker_1 and worker_2 (not lead yet, not worker_offline, not grand_1, not sib_1).
+        published = stack["js"].published
+        assert len(published) == 2
+        hold_targets = {msg["body"]["task_id"]: msg for _subj, msg in published}
+        assert set(hold_targets.keys()) == {"sub_1", "sub_2"}
+        for _tid, msg in hold_targets.items():
+            assert msg["kind"] == "task.steer"
+            assert msg["body"]["action"] == {"type": "hold"}
+            assert msg["body"]["person_steering_id"] == "ps_1"
+            # C13: envelope expires_at carries hold_until (now + 300s).
+            exp = datetime.fromisoformat(msg["expires_at"].replace("Z", "+00:00"))
+            assert exp == now + timedelta(seconds=300)
+
+        # Persisted targets record held + unreachable accurately; team_view synced.
+        targets = {t.task_id: t for t in repo.list_steering_targets(TEAM, "ps_1")}
+        assert targets["sub_1"].delivery_mode == TARGET_MODE_HELD
+        assert targets["sub_2"].delivery_mode == TARGET_MODE_HELD
+        assert targets["sub_off"].delivery_mode == TARGET_MODE_UNREACHABLE
+        assert targets["sub_off"].reachable is False
+        assert "grand_1" not in targets
+        assert "sib_1" not in targets
+        assert len(stack["view"].synced_requests) == 1
+
+        # Immediate account alone does NOT wake lead yet.
+        h1 = hold_steer_id("ps_1", "sub_1")
+        h2 = hold_steer_id("ps_1", "sub_2")
+        await stack["custody"].handle_task_account_copy(
+            _signed_worker_delivery(
+                env,
+                kind="task.account",
+                body={
+                    "task_id": "sub_1",
+                    "steer_id": h1,
+                    "sequence": 1,
+                    "stage": {"type": "immediate", "tools_in_progress": [], "held_actions": [], "assumptions": []},
+                },
+                worker_agent_id="worker_1",
+                replay_key="acc_1_imm",
+            )
+        )
+        assert len(stack["js"].published) == 2
+
+        # safe_point from sub_1 alone still waits for sub_2.
+        await stack["custody"].handle_task_account_copy(
+            _signed_worker_delivery(
+                env,
+                kind="task.account",
+                body={
+                    "task_id": "sub_1",
+                    "steer_id": h1,
+                    "sequence": 2,
+                    "stage": {"type": "safe_point", "note": "50% done"},
+                },
+                worker_agent_id="worker_1",
+                replay_key="acc_1_sp",
+            )
+        )
+        assert len(stack["js"].published) == 2
+
+        # safe_point from sub_2 completes all REACHABLE held workers -> wakes lead immediately (without waiting for sub_off)!
+        await stack["custody"].handle_task_account_copy(
+            _signed_worker_delivery(
+                env,
+                kind="task.account",
+                body={
+                    "task_id": "sub_2",
+                    "steer_id": h2,
+                    "sequence": 1,
+                    "stage": {"type": "safe_point", "note": "Paused cleanly"},
+                },
+                worker_agent_id="worker_2",
+                replay_key="acc_2_sp",
+            )
+        )
+        assert len(stack["js"].published) == 3
+        _subj, lead_msg = stack["js"].published[2]
+        assert lead_msg["kind"] == "task.steer"
+        assert lead_msg["body"]["task_id"] == "root_1"
+        assert lead_msg["body"]["action"]["type"] == "guidance"
+        assert lead_msg["body"]["action"]["source"] == "person_as_is"
+        assert lead_msg["body"]["action"]["text"] == "Switch S1 to EU only"
+        sess = repo.get_steering_session(TEAM, "ps_1")
+        assert sess is not None and sess.state == STEERING_STATE_WITH_LEAD
+
+
+@pytest.mark.asyncio
+async def test_waiting_question_passthrough_leaves_open_hold_untouched_c01(tmp_path: Path) -> None:
+    """C01: When root waits on requester, tasks.steer sends straight to lead with no holds/session and leaves open hold intact."""
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(repo, task_id="root_1", root_task_id="root_1", parent_task_id=None, person_ref=env["alice_ref"], now=now, target_id="lead_1", claim_by=("lead_1", "TeamArchitect", "lead"))
+        _seed_task(repo, task_id="sub_1", root_task_id="root_1", parent_task_id="root_1", person_ref=env["alice_ref"], now=now, target_id="worker_1", claim_by=("worker_1", "Worker", "worker"))
+
+        # First: normal steering opens a hold session.
+        stack_normal = _build_service_stack(env, account_wait_seconds=15, hold_seconds=300, waits_on_requester=False)
+        r1 = await stack_normal["ops"].handle(
+            _verify(env, "tasks.steer", {"steer_id": "ps_hold", "task_id": "root_1", "text": "Change scope"}, person_ref=env["alice_ref"], command_id="ps_hold")
+        )
+        assert r1["holds_sent"] == 1
+        assert repo.get_steering_session(TEAM, "ps_hold") is not None
+
+        # Now lead asks the person a clarifying question -> waits_on_requester=True.
+        # Person answers via tasks.steer: must NOT open a new hold session or hold sub_1!
+        stack_wait = _build_service_stack(env, account_wait_seconds=15, hold_seconds=300, waits_on_requester=True)
+        r2 = await stack_wait["ops"].handle(
+            _verify(env, "tasks.steer", {"steer_id": "ps_answer", "task_id": "root_1", "text": "Yes, EU only"}, person_ref=env["alice_ref"], command_id="ps_answer")
+        )
+        assert r2 == {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False}
+        assert repo.get_steering_session(TEAM, "ps_answer") is None
+        # Earlier hold session remains untouched!
+        orig = repo.get_steering_session(TEAM, "ps_hold")
+        assert orig is not None and orig.state == STEERING_STATE_COLLECTING
+        # Answer went straight to lead_1.
+        assert len(stack_wait["js"].published) == 1
+        _subj, ans_msg = stack_wait["js"].published[0]
+        assert ans_msg["body"]["task_id"] == "root_1"
+        assert ans_msg["body"]["action"]["text"] == "Yes, EU only"
+
+
+@pytest.mark.asyncio
+async def test_decisions_ahead_forward_steering_to_holders(tmp_path: Path) -> None:
+    """A1: Subtasks with forward_steering_to_holders skip holds, get direct person_as_is, and emit decision_ahead_used."""
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(repo, task_id="root_1", root_task_id="root_1", parent_task_id=None, person_ref=env["alice_ref"], now=now, target_id="lead_1", claim_by=("lead_1", "TeamArchitect", "lead"))
+        _seed_task(repo, task_id="sub_direct", root_task_id="root_1", parent_task_id="root_1", person_ref=env["alice_ref"], now=now, target_id="worker_1", claim_by=("worker_1", "Worker", "worker"))
+        _set_decisions_ahead(
+            repo,
+            "sub_direct",
+            [{"decision_id": "dec_steer_1", "kind": "forward_steering_to_holders"}],
+        )
+
+        stack = _build_service_stack(env)
+        reply = await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_da", "task_id": "root_1", "text": "Use metric units"},
+                person_ref=env["alice_ref"],
+                command_id="ps_da",
+            )
+        )
+        assert reply == {"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False}
+
+        kinds_and_targets = [
+            (
+                m["kind"],
+                m["body"].get("task_id"),
+                m["body"].get("action", {}).get("type")
+                if m["kind"] == "task.steer"
+                else m["body"].get("fact", {}).get("type"),
+            )
+            for _s, m in stack["js"].published
+        ]
+        assert ("task.steer", "sub_direct", "guidance") in kinds_and_targets
+        assert ("ledger.fact", "root_1", "decision_ahead_used") in kinds_and_targets
+        assert ("task.steer", "root_1", "guidance") in kinds_and_targets
+
+        sess = repo.get_steering_session(TEAM, "ps_da")
+        assert sess is not None and sess.state == STEERING_STATE_PASSED_ON
+        targets = repo.list_steering_targets(TEAM, "ps_da")
+        assert len(targets) == 1 and targets[0].delivery_mode == TARGET_MODE_DIRECT_DECISION_AHEAD
+
+
+@pytest.mark.asyncio
+async def test_account_wait_timeout_hold_expiry_restart_recovery_and_steering_seen(tmp_path: Path) -> None:
+    """A1 + B4 + C02: 15s wait triggers lead turn; restart mid-hold preserves session; 5m expiry releases person_after_timeout + hold_timed_out; steering_seen -> ledger.fact."""
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(repo, task_id="root_1", root_task_id="root_1", parent_task_id=None, person_ref=env["alice_ref"], now=now, target_id="lead_1", claim_by=("lead_1", "TeamArchitect", "lead"))
+        _seed_task(repo, task_id="sub_1", root_task_id="root_1", parent_task_id="root_1", person_ref=env["alice_ref"], now=now, target_id="worker_1", claim_by=("worker_1", "Worker", "worker"))
+
+        stack1 = _build_service_stack(env, account_wait_seconds=15, hold_seconds=300)
+        reply = await stack1["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_b4", "task_id": "root_1", "text": "Keep original scope"},
+                person_ref=env["alice_ref"],
+                command_id="ps_b4",
+            )
+        )
+        assert reply["holds_sent"] == 1
+        hold_msg_id = stack1["js"].published[0][1]["message_id"]
+
+        # C02: A worker refusing its hold frame must NOT notify the person!
+        notified_worker_refusal = await stack1["steering"].notify_refused(
+            refused_message_id=hold_msg_id,
+            reason="task_closed",
+            sender_agent_id="worker_1",
+        )
+        assert notified_worker_refusal is False
+
+        # Simulate team_services restart mid-hold (B4): close repository, reopen fresh service stack!
+        repo.close()
+        reopened_repo = TeamCustodyRepository(settings)
+        env["custody_repo"] = reopened_repo
+        stack2 = _build_service_stack(env, account_wait_seconds=15, hold_seconds=300)
+
+        # Advance clock past 15s account wait -> prepare() wakes lead steering turn!
+        env["clock"].now = now + timedelta(seconds=15)
+        await stack2["steering"].prepare()
+        assert len(stack2["js"].published) == 1
+        assert stack2["js"].published[0][1]["body"]["task_id"] == "root_1"
+        assert stack2["js"].published[0][1]["body"]["action"]["source"] == "person_as_is"
+
+        # Advance clock past 300s hold deadline -> scan_due_sessions() releases with person_after_timeout + hold_timed_out!
+        env["clock"].now = now + timedelta(seconds=300)
+        woken, expired = await stack2["steering"].scan_due_sessions()
+        assert woken == 0 and expired == 1
+        timeout_msgs = [m for _s, m in stack2["js"].published[1:]]
+        assert len(timeout_msgs) == 2
+        worker_timeout = next(m for m in timeout_msgs if m["kind"] == "task.steer")
+        lead_fact = next(m for m in timeout_msgs if m["kind"] == "ledger.fact")
+        assert worker_timeout["body"]["task_id"] == "sub_1"
+        assert worker_timeout["body"]["action"]["source"] == "person_after_timeout"
+        assert worker_timeout["body"]["action"]["text"] == "Keep original scope"
+        assert lead_fact["body"]["task_id"] == "root_1"
+        assert lead_fact["body"]["fact"] == {"type": "hold_timed_out", "person_steering_id": "ps_b4"}
+
+        sess = reopened_repo.get_steering_session(TEAM, "ps_b4")
+        assert sess is not None and sess.state == STEERING_STATE_TIMED_OUT
+
+        # Worker sends task.progress(steering_seen=timeout_steer_id) -> marks target + emits ledger.fact(steering_seen).
+        timeout_sid = worker_timeout["body"]["steer_id"]
+        before_count = len(stack2["js"].published)
+        await stack2["custody"].handle_task_progress_copy(
+            _signed_worker_delivery(
+                env,
+                kind="task.progress",
+                body={
+                    "task_id": "sub_1",
+                    "sequence": 1,
+                    "custody_token": 1,
+                    "status": "Received timeout steering",
+                    "state": "working",
+                    "steering_seen": timeout_sid,
+                },
+                worker_agent_id="worker_1",
+                replay_key="prog_seen_1",
+            )
+        )
+        assert len(stack2["js"].published) == before_count + 1
+        seen_fact_msg = stack2["js"].published[-1][1]
+        assert seen_fact_msg["kind"] == "ledger.fact"
+        assert seen_fact_msg["body"]["fact"] == {
+            "type": "steering_seen",
+            "steer_id": timeout_sid,
+            "holder": "worker_1",
+        }
+        targets = reopened_repo.list_steering_targets(TEAM, "ps_b4")
+        assert targets[0].steering_seen_at is not None
+        reopened_repo.close()

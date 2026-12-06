@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import os
+import threading
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+from uuid import uuid4
 
 import pytest
 
-from storage.config import SqliteStorageSettings, StorageSettings
+from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.operation_outcomes import CommandOutcome
 from storage.protocol1_durable_repository import NewDurableOutboxEntry, Protocol1DurableOutboxRepository
+from storage.sql_dialect import POSTGRES, SQLITE
 from storage.team_custody_repository import (
     NewTaskCustodyRequest,
+    PERSON_STEER_RETENTION,
     STATE_COMPLETED,
     TeamCustodyRepository,
 )
@@ -30,11 +36,48 @@ from storage.team_steering_sql import (
     SteeringTargetInsert,
     TARGET_MODE_HELD,
     TARGET_MODE_UNREACHABLE,
+    _lock_clause,
     normalize_intent_text,
 )
 
+BACKENDS = [
+    "sqlite",
+    pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres, pytest.mark.integration]),
+]
+
 TEAM = "team_steer"
 T0 = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+
+
+@contextmanager
+def _steering_storage(backend: str, tmp_path: Path) -> Iterator[StorageSettings]:
+    if backend == "sqlite":
+        yield StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "team.db")))
+        return
+    from psycopg.conninfo import make_conninfo
+
+    from storage.postgres_connection import connect_postgres
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is required for real PostgreSQL steering storage tests")
+    schema = f"test_steer_{uuid4().hex[:12]}"
+    admin = connect_postgres(dsn)
+    try:
+        admin.execute(f'CREATE SCHEMA "{schema}"')
+        admin.commit()
+    finally:
+        admin.close()
+    scoped_dsn = make_conninfo(dsn, options=f"-c search_path={schema},public")
+    try:
+        yield resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": scoped_dsn}})
+    finally:
+        cleanup = connect_postgres(dsn)
+        try:
+            cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            cleanup.commit()
+        finally:
+            cleanup.close()
 
 
 def _make_outbox_entry(
@@ -648,3 +691,324 @@ def test_zero_hold_session_closes_on_root_steering_seen_and_intent_v0_and_depart
             build_intent_fact_outbox=lambda r, t, v, txt: None,
         )
     assert closed_err.value.outcome == "request_closed"
+
+
+def test_postgres_lock_clause_and_retention_purge(tmp_path: Path) -> None:
+    """C14 + C15: _lock_clause uses dialect == POSTGRES and retention purges old terminal state only."""
+
+    assert _lock_clause(POSTGRES) == " FOR UPDATE"
+    assert _lock_clause(SQLITE) == ""
+
+    _settings, repo, _outbox = _setup_repo(tmp_path)
+    _seed_claimed_task(repo, task_id="root_done", root_task_id="root_done", parent_task_id=None, holder_agent_id="lead_1")
+    _seed_claimed_task(repo, task_id="sub_done", root_task_id="root_done", parent_task_id="root_done", holder_agent_id="worker_1")
+    _seed_claimed_task(repo, task_id="root_open", root_task_id="root_open", parent_task_id=None, holder_agent_id="lead_1", request_id="req_open")
+    _seed_claimed_task(repo, task_id="sub_open", root_task_id="root_open", parent_task_id="root_open", holder_agent_id="worker_2", request_id="req_open")
+
+    # Terminal session + terminal root intent at T0.
+    repo.accept_person_steering_session(
+        team_id=TEAM,
+        task_id="root_done",
+        steer_id="ps_old_terminal",
+        expected_holder_agent_id="lead_1",
+        person_ref="person_alice",
+        text="Old secret steering text",
+        text_excerpt="Old secret steering text",
+        attachments=(),
+        replied_message=None,
+        command_outcome=_outcome("ps_old_terminal"),
+        now=T0,
+        plan_builder=lambda _r, _d: SteeringSessionPlan(
+            create_session=True,
+            state=STEERING_STATE_DECIDED,
+            holds_sent=1,
+            direct_forwarded_count=0,
+            account_wait_until=T0 + timedelta(seconds=15),
+            hold_until=T0 + timedelta(seconds=60),
+            lead_outbox=None,
+            targets=(
+                SteeringTargetInsert(
+                    task_id="sub_done",
+                    holder_agent_id="worker_1",
+                    delivery_mode=TARGET_MODE_HELD,
+                    reachable=True,
+                    hold_steer_id="h_old",
+                    hold_outbox=_make_outbox_entry("msg_h_old", task_id="sub_done"),
+                ),
+            ),
+        ),
+    )
+    repo.set_request_intent(
+        team_id=TEAM,
+        root_task_id="root_done",
+        seen_version=0,
+        text="Old terminal intent",
+        updated_by_agent_id="lead_1",
+        now=T0,
+        command_outcome=_outcome("int_old", actor="lead_1", kind="intent.set"),
+        build_intent_fact_outbox=lambda r, t, v, txt: None,
+    )
+    repo.record_task_result_copy(
+        team_id=TEAM,
+        task_id="root_done",
+        sender_agent_id="lead_1",
+        sender_is_team_services=False,
+        outcome_state=STATE_COMPLETED,
+        outcome_custody_token=1,
+        now=T0 + timedelta(seconds=5),
+    )
+
+    # Open session + open root intent at T0 (must NOT be purged even after retention window).
+    repo.accept_person_steering_session(
+        team_id=TEAM,
+        task_id="root_open",
+        steer_id="ps_old_open",
+        expected_holder_agent_id="lead_1",
+        person_ref="person_alice",
+        text="Still open",
+        text_excerpt="Still open",
+        attachments=(),
+        replied_message=None,
+        command_outcome=_outcome("ps_old_open"),
+        now=T0,
+        plan_builder=lambda _r, _d: SteeringSessionPlan(
+            create_session=True,
+            state=STEERING_STATE_WITH_LEAD,
+            holds_sent=1,
+            direct_forwarded_count=0,
+            account_wait_until=T0 + timedelta(seconds=15),
+            hold_until=T0 + timedelta(days=30),
+            lead_outbox=None,
+            targets=(
+                SteeringTargetInsert(
+                    task_id="sub_open",
+                    holder_agent_id="worker_2",
+                    delivery_mode=TARGET_MODE_HELD,
+                    reachable=True,
+                    hold_steer_id="h_open",
+                    hold_outbox=_make_outbox_entry("msg_h_open", task_id="sub_open"),
+                ),
+            ),
+        ),
+    )
+    repo.set_request_intent(
+        team_id=TEAM,
+        root_task_id="root_open",
+        seen_version=0,
+        text="Still open intent",
+        updated_by_agent_id="lead_1",
+        now=T0,
+        command_outcome=_outcome("int_open", actor="lead_1", kind="intent.set"),
+        build_intent_fact_outbox=lambda r, t, v, txt: None,
+    )
+
+    purged_sessions, purged_intents = repo.purge_expired_steering_state(
+        team_id=TEAM,
+        now=T0 + PERSON_STEER_RETENTION + timedelta(seconds=1),
+    )
+    assert purged_sessions == 1
+    assert purged_intents == 1
+    assert repo.get_steering_session(TEAM, "ps_old_terminal") is None
+    assert repo.list_steering_targets(TEAM, "ps_old_terminal") == []
+    assert repo.get_request_intent(TEAM, "root_done") is None
+    # Open session and open root intent remain intact.
+    assert repo.get_steering_session(TEAM, "ps_old_open") is not None
+    assert len(repo.list_steering_targets(TEAM, "ps_old_open")) == 1
+    assert repo.get_request_intent(TEAM, "root_open") is not None
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_concurrent_decide_vs_account_and_expiry_no_deadlock_single_dispatch(
+    backend: str,
+    tmp_path: Path,
+) -> None:
+    """C14: Concurrent decide vs late account and expiry vs decide never deadlock and never double-dispatch."""
+
+    with _steering_storage(backend, tmp_path) as settings:
+        repo_a = TeamCustodyRepository(settings)
+        repo_b = TeamCustodyRepository(settings)
+        _seed_claimed_task(repo_a, task_id="root_1", root_task_id="root_1", parent_task_id=None, holder_agent_id="lead_1")
+        _seed_claimed_task(repo_a, task_id="sub_1", root_task_id="root_1", parent_task_id="root_1", holder_agent_id="worker_1")
+
+        # Race 1: decide_steering_session vs late safe_point task.account
+        repo_a.accept_person_steering_session(
+            team_id=TEAM,
+            task_id="root_1",
+            steer_id="ps_race_1",
+            expected_holder_agent_id="lead_1",
+            person_ref="person_alice",
+            text="Race 1",
+            text_excerpt="Race 1",
+            attachments=(),
+            replied_message=None,
+            command_outcome=_outcome("ps_race_1"),
+            now=T0,
+            plan_builder=lambda _r, _d: SteeringSessionPlan(
+                create_session=True,
+                state=STEERING_STATE_COLLECTING,
+                holds_sent=1,
+                direct_forwarded_count=0,
+                account_wait_until=T0 + timedelta(seconds=15),
+                hold_until=T0 + timedelta(seconds=300),
+                lead_outbox=None,
+                targets=(
+                    SteeringTargetInsert(
+                        task_id="sub_1",
+                        holder_agent_id="worker_1",
+                        delivery_mode=TARGET_MODE_HELD,
+                        reachable=True,
+                        hold_steer_id="hold_r1",
+                        hold_outbox=_make_outbox_entry("msg_hold_r1", task_id="sub_1"),
+                    ),
+                ),
+            ),
+        )
+
+        barrier1 = threading.Barrier(2)
+        errors1: list[BaseException] = []
+        race1_outcomes: dict[str, Any] = {}
+
+        def _run_decide() -> None:
+            try:
+                barrier1.wait(timeout=5.0)
+                reply, entries, _ = repo_a.decide_steering_session(
+                    team_id=TEAM,
+                    person_steering_id="ps_race_1",
+                    root_task_id="root_1",
+                    actions=[{"task_id": "sub_1", "action": {"type": "release"}}],
+                    note=None,
+                    now=T0 + timedelta(seconds=5),
+                    command_outcome=_outcome("dec_r1", actor="lead_1", kind="steering.decide"),
+                    validate_and_build_dispatch=lambda rec, _s, _item: SteeringDecisionDispatch(
+                        task_id=rec.task_id,
+                        action_type="release",
+                        holder_agent_id=rec.holder_agent_id,
+                        reachable=True,
+                        dispatch_steer_id="rel_r1",
+                        outbox_entry=_make_outbox_entry("msg_rel_r1", task_id=rec.task_id),
+                    ),
+                )
+                race1_outcomes["decide"] = (reply["outcome"], len(entries))
+            except BaseException as exc:
+                errors1.append(exc)
+
+        def _run_account() -> None:
+            try:
+                barrier1.wait(timeout=5.0)
+                res = repo_b.record_task_account_for_steering(
+                    team_id=TEAM,
+                    task_id="sub_1",
+                    steer_id="hold_r1",
+                    stage_type="safe_point",
+                    account_body={"stage": {"type": "safe_point", "note": "late"}},
+                    now=T0 + timedelta(seconds=5),
+                    build_lead_steer_outbox=lambda s: _make_outbox_entry("msg_lead_r1", task_id=s.root_task_id),
+                )
+                race1_outcomes["account"] = res.lead_triggered
+            except BaseException as exc:
+                errors1.append(exc)
+
+        t1 = threading.Thread(target=_run_decide)
+        t2 = threading.Thread(target=_run_account)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not errors1, f"Unexpected race1 errors: {errors1!r}"
+        s1 = repo_a.get_steering_session(TEAM, "ps_race_1")
+        assert s1 is not None and s1.state == STEERING_STATE_DECIDED
+
+        # Race 2: expire_due_steering_holds vs decide_steering_session at hold boundary
+        repo_a.accept_person_steering_session(
+            team_id=TEAM,
+            task_id="root_1",
+            steer_id="ps_race_2",
+            expected_holder_agent_id="lead_1",
+            person_ref="person_alice",
+            text="Race 2",
+            text_excerpt="Race 2",
+            attachments=(),
+            replied_message=None,
+            command_outcome=_outcome("ps_race_2"),
+            now=T0,
+            plan_builder=lambda _r, _d: SteeringSessionPlan(
+                create_session=True,
+                state=STEERING_STATE_WITH_LEAD,
+                holds_sent=1,
+                direct_forwarded_count=0,
+                account_wait_until=T0 + timedelta(seconds=5),
+                hold_until=T0 + timedelta(seconds=10),
+                lead_outbox=_make_outbox_entry("msg_lead_r2", task_id="root_1"),
+                targets=(
+                    SteeringTargetInsert(
+                        task_id="sub_1",
+                        holder_agent_id="worker_1",
+                        delivery_mode=TARGET_MODE_HELD,
+                        reachable=True,
+                        hold_steer_id="hold_r2",
+                        hold_outbox=_make_outbox_entry("msg_hold_r2", task_id="sub_1"),
+                    ),
+                ),
+            ),
+        )
+
+        barrier2 = threading.Barrier(2)
+        errors2: list[BaseException] = []
+        dispatches: list[str] = []
+
+        def _run_decide2() -> None:
+            try:
+                barrier2.wait(timeout=5.0)
+                repo_a.decide_steering_session(
+                    team_id=TEAM,
+                    person_steering_id="ps_race_2",
+                    root_task_id="root_1",
+                    actions=[{"task_id": "sub_1", "action": {"type": "guidance", "source": "lead", "text": "Go"}}],
+                    note=None,
+                    now=T0 + timedelta(seconds=9),
+                    command_outcome=_outcome("dec_r2", actor="lead_1", kind="steering.decide"),
+                    validate_and_build_dispatch=lambda rec, _s, _item: SteeringDecisionDispatch(
+                        task_id=rec.task_id,
+                        action_type="guidance",
+                        holder_agent_id=rec.holder_agent_id,
+                        reachable=True,
+                        dispatch_steer_id="guid_r2",
+                        outbox_entry=_make_outbox_entry("msg_guid_r2", task_id=rec.task_id),
+                    ),
+                )
+                dispatches.append("decided")
+            except SteeringDecisionRefused as exc:
+                assert exc.outcome == "hold_expired"
+            except BaseException as exc:
+                errors2.append(exc)
+
+        def _run_expire2() -> None:
+            try:
+                barrier2.wait(timeout=5.0)
+                batch = repo_b.expire_due_steering_holds(
+                    team_id=TEAM,
+                    now=T0 + timedelta(seconds=10),
+                    build_timeout_release_outbox=lambda s, t, h: (
+                        "to_r2",
+                        _make_outbox_entry("msg_to_r2", task_id=t.task_id),
+                    ),
+                    build_hold_timed_out_fact=lambda s: _make_outbox_entry("fact_to_r2", kind="ledger.fact", task_id=s.root_task_id),
+                )
+                if batch.expired_sessions:
+                    dispatches.append("timed_out")
+            except BaseException as exc:
+                errors2.append(exc)
+
+        t3 = threading.Thread(target=_run_decide2)
+        t4 = threading.Thread(target=_run_expire2)
+        t3.start()
+        t4.start()
+        t3.join(timeout=10.0)
+        t4.join(timeout=10.0)
+        assert not errors2, f"Unexpected race2 errors: {errors2!r}"
+        # Exactly one winner: either decided OR timed_out, never both!
+        assert len(dispatches) == 1
+        s2 = repo_a.get_steering_session(TEAM, "ps_race_2")
+        assert s2 is not None and s2.state == dispatches[0]
+        repo_a.close()
+        repo_b.close()

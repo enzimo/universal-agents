@@ -82,6 +82,7 @@ from storage.team_steering_sql import (
     expire_due_steering_holds_in_tx,
     extend_steering_hold_in_tx,
     insert_steering_session_in_tx,
+    purge_expired_steering_state_in_tx,
     record_steering_account_in_tx,
     record_steering_seen_in_tx,
     select_active_hold_roots,
@@ -3967,8 +3968,6 @@ class TeamCustodyRepository:
         holder is checked. Either refusal stores and sends nothing.
         """
 
-        p = self.dialect.bind
-        now_text = _iso_utc(now)
         with self._connect() as conn:
             conn.begin_write()
             try:
@@ -3987,23 +3986,16 @@ class TeamCustodyRepository:
                 ):
                     raise PersonSteerRefused("not_started", row)
                 entry = insert_outbox_entry_in_tx(conn, self.dialect, build_steer_outbox(row))
-                conn.execute(
-                    f"DELETE FROM {TEAM_PERSON_STEERS_TABLE} WHERE accepted_at < {p}",
-                    (_iso_utc(now - PERSON_STEER_RETENTION),),
-                )
-                conn.execute(
-                    f"""INSERT INTO {TEAM_PERSON_STEERS_TABLE} ({_PERSON_STEER_COLUMNS})
-                        VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, NULL)""",
-                    (
-                        team_id,
-                        steer_id,
-                        task_id,
-                        entry.message_id,
-                        person_ref,
-                        row.holder_agent_id,
-                        text_excerpt,
-                        now_text,
-                    ),
+                self._record_person_steer_row_on_conn(
+                    conn,
+                    team_id=team_id,
+                    steer_id=steer_id,
+                    task_id=task_id,
+                    message_id=entry.message_id,
+                    person_ref=person_ref,
+                    holder_agent_id=row.holder_agent_id,
+                    text_excerpt=text_excerpt,
+                    now=now,
                 )
                 reply = command_outcome.save(conn, self.dialect, row)
             except BaseException:
@@ -4973,30 +4965,43 @@ class TeamCustodyRepository:
 
     # -- Phase 4 Step 5: steering hold sessions, targets, and request intents --------
 
-    def _list_open_claimed_direct_subtasks_on_conn(
+    def _lock_root_and_open_claimed_direct_subtasks_on_conn(
         self,
         conn: Any,
         *,
         team_id: str,
         root_task_id: str,
-    ) -> list[TeamTaskCustodyRecord]:
-        """Return open claimed direct subtasks of ``root_task_id`` (C08: parent_task_id == root_task_id)."""
+    ) -> tuple[Optional[TeamTaskCustodyRecord], list[TeamTaskCustodyRecord]]:
+        """Lock root and open claimed direct subtasks in one sorted ASC task_id query (C08, C14)."""
 
         p = self.dialect.bind
         lock = self._lock_clause()
         rows = conn.execute(
             f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
                 WHERE team_id = {p}
-                  AND root_task_id = {p}
-                  AND parent_task_id = {p}
-                  AND task_id <> {p}
-                  AND state = {p}
-                  AND holder_agent_id IS NOT NULL
-                  AND stop_requested_at IS NULL
+                  AND (
+                      task_id = {p}
+                      OR (
+                          root_task_id = {p}
+                          AND parent_task_id = {p}
+                          AND task_id <> {p}
+                          AND state = {p}
+                          AND holder_agent_id IS NOT NULL
+                          AND stop_requested_at IS NULL
+                      )
+                  )
                 ORDER BY task_id ASC{lock}""",
-            (team_id, root_task_id, root_task_id, root_task_id, STATE_CLAIMED),
+            (team_id, root_task_id, root_task_id, root_task_id, root_task_id, STATE_CLAIMED),
         ).fetchall()
-        return [_row_to_record(r) for r in rows]
+        root_row: Optional[TeamTaskCustodyRecord] = None
+        direct_subtasks: list[TeamTaskCustodyRecord] = []
+        for raw in rows:
+            rec = _row_to_record(raw)
+            if rec.task_id == root_task_id:
+                root_row = rec
+            else:
+                direct_subtasks.append(rec)
+        return root_row, direct_subtasks
 
     def _record_person_steer_row_on_conn(
         self,
@@ -5068,7 +5073,10 @@ class TeamCustodyRepository:
         with self._connect() as conn:
             conn.begin_write()
             try:
-                row = self._select_one(conn, team_id, task_id, for_update=True)
+                # C14: lock root and direct subtasks together in ascending task_id order.
+                row, direct_subtasks = self._lock_root_and_open_claimed_direct_subtasks_on_conn(
+                    conn, team_id=team_id, root_task_id=task_id
+                )
                 command_outcome.raise_if_stored(conn, self.dialect)
                 if row is None:
                     raise PersonSteerRefused("not_started", None)
@@ -5081,9 +5089,6 @@ class TeamCustodyRepository:
                 ):
                     raise PersonSteerRefused("not_started", row)
 
-                direct_subtasks = self._list_open_claimed_direct_subtasks_on_conn(
-                    conn, team_id=team_id, root_task_id=row.task_id
-                )
                 plan = plan_builder(row, direct_subtasks)
                 lead_entry, committed_entries = insert_steering_session_in_tx(
                     conn,
@@ -5099,6 +5104,14 @@ class TeamCustodyRepository:
                     replied_message=replied_message,
                     plan=plan,
                     now=now,
+                )
+                # C15: Purge terminal steering sessions/targets and terminal intents past retention.
+                purge_expired_steering_state_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    older_than=now - PERSON_STEER_RETENTION,
+                    custody_table=TEAM_CUSTODY_TABLE,
                 )
                 # Track the root holder's steer delivery for notify_refused (C02: root holder only).
                 # When lead delivery is deferred until accounts arrive, message_id starts as a placeholder
@@ -5217,11 +5230,37 @@ class TeamCustodyRepository:
                     build_timeout_release_outbox=build_timeout_release_outbox,
                     build_hold_timed_out_fact=build_hold_timed_out_fact,
                 )
+                purge_expired_steering_state_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    older_than=now - PERSON_STEER_RETENTION,
+                    custody_table=TEAM_CUSTODY_TABLE,
+                )
             except BaseException:
                 conn.rollback()
                 raise
             conn.commit()
             return batch
+
+    def purge_expired_steering_state(self, *, team_id: str, now: datetime) -> tuple[int, int]:
+        """Purge terminal steering sessions/targets and terminal request intents older than retention (C15)."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                counts = purge_expired_steering_state_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    older_than=now - PERSON_STEER_RETENTION,
+                    custody_table=TEAM_CUSTODY_TABLE,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return counts
 
     def extend_steering_hold(
         self,
@@ -5298,13 +5337,18 @@ class TeamCustodyRepository:
                 and not rec.stop_requested
             )
 
+        def _lock_custody_rows(conn: Any, sorted_task_ids: Sequence[str]) -> None:
+            # C14: lock all named custody rows in ASC task_id order BEFORE locking session/targets.
+            for tid in sorted_task_ids:
+                self._select_one(conn, team_id, tid, for_update=True)
+
         def _validate_item(
             conn: Any,
             session: SteeringSessionRecord,
             item: Mapping[str, Any],
         ) -> SteeringDecisionDispatch:
             tid = str(item.get("task_id") or "").strip()
-            rec = self._select_one(conn, team_id, tid, for_update=True)
+            rec = self._select_one(conn, team_id, tid, for_update=False)
             if rec is None or rec.root_task_id != root_task_id or rec.task_id == root_task_id:
                 raise SteeringDecisionRefused(
                     "not_own_request",
@@ -5317,7 +5361,7 @@ class TeamCustodyRepository:
             tid: str,
             stop_builder: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]],
         ) -> Optional[DurableOutboxEntry]:
-            rec = self._select_one(conn, team_id, tid, for_update=True)
+            rec = self._select_one(conn, team_id, tid, for_update=False)
             if rec is None or not rec.is_open:
                 return None
             stop_res = self._apply_stop_transition_in_tx(
@@ -5343,6 +5387,7 @@ class TeamCustodyRepository:
                     note=note,
                     now=now,
                     command_outcome=command_outcome,
+                    lock_custody_rows_in_order=_lock_custody_rows,
                     is_open_claimed_direct_subtask=_is_open_direct,
                     validate_and_build_dispatch=_validate_item,
                     apply_stop_in_tx=_apply_stop,
