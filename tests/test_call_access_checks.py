@@ -3497,6 +3497,9 @@ def test_web_research_and_tool_setup_extra_operation_checks_and_parity(
     worker = env.make_agent(agent_type=WORKER_TYPE, lead=False, task_id="task-worker")
 
     # 1. Valid calls predict exact broker_claimable backing checks.
+    from config_loader import Config
+
+    monkeypatch.setattr("config_loader._config", Config({}))
     monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
     expected_valid = [
         ("exa_search", {"query": "strands agents", "num_results": 5}, worker, "http:exa", "route:search", AccessLevel.READ),
@@ -3889,6 +3892,9 @@ def test_web_research_and_tool_setup_strands_coercion_and_recorded_url_parity(
     monkeypatch.setattr(web_research_artifact_tools, "send_web_request", _recording_send_web_request)
     monkeypatch.setattr(web_service_tools, "send_web_request", _recording_send_web_request)
     monkeypatch.setattr(tool_setup_check, "urlopen", _recording_urlopen)
+    from config_loader import Config
+
+    monkeypatch.setattr("config_loader._config", Config({}))
     monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", "http://127.0.0.1:9999")
     monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
 
@@ -4041,6 +4047,9 @@ async def test_e2e_strands_web_research_through_real_broker_http_spend_one_time_
     folder_access.forget_kept_answers()
     _data_folder_cache.clear()
     drop_active_tool_calls()
+    from config_loader import Config
+
+    monkeypatch.setattr("config_loader._config", Config({}))
     monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
     monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
     monkeypatch.setattr(
