@@ -16,10 +16,7 @@ import re
 from typing import Any, Mapping, Optional, cast
 
 from custom_messages.wire.frame import body_model
-from custom_transport.protocol1.durable_outbox import (
-    Protocol1DurableOutbox,
-    PublishAttemptResult,
-)
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from team_services.wire_helpers import valid_agent_id, valid_record_id
 
@@ -229,44 +226,6 @@ class TeamLedgerFactPublisher:
             body=body,
             audience=audience,
             correlation=corr,
-        )
-
-    async def enqueue_and_publish(
-        self,
-        outbox: Protocol1DurableOutbox,
-        *,
-        installation: str,
-        recipient_agent_id: str,
-        fact_id: str,
-        fact: Mapping[str, Any],
-        task_id: Optional[str] = None,
-        correlation: Optional[Mapping[str, Any]] = None,
-    ) -> Optional[PublishAttemptResult]:
-        """Enqueue and publish a signed ``ledger.fact`` to ``work.control.<recipient>``."""
-
-        recipient = valid_agent_id(recipient_agent_id)
-        if recipient is None:
-            return None
-        body = build_ledger_fact_body(fact_id=fact_id, fact=fact, task_id=task_id)
-        audience = {
-            "installation": installation,
-            "team": self._team_id,
-            "target": "agent",
-            "id": recipient,
-        }
-        corr = dict(correlation) if correlation is not None else {}
-        corr.setdefault("fact_id", body["fact_id"])
-        corr.setdefault("fact_type", body["fact"]["type"])
-        corr.setdefault("recipient_agent_id", recipient)
-        if task_id:
-            corr.setdefault("task_id", task_id)
-        return await outbox.enqueue_and_publish(
-            kind=LEDGER_FACT_KIND,
-            team=self._team_id,
-            body=body,
-            audience=audience,
-            correlation=corr,
-            deduplicate_unsent=True,
         )
 
 

@@ -2681,21 +2681,25 @@ class _RelationalRuntimeStateRepository:
                 )
                 self._delete_rows_with_connection(conn, table, unique_owner_ids)
                 if table == "active_task_runtime":
-                    if (
-                        work_ledger_changes is not None
-                        and not work_ledger_changes.is_empty
-                        and resolved_team_id
-                        and len(unique_owner_ids) == 1
-                    ):
-                        # C20: Apply final-task ledger changes (e.g. R labels, explicit handed_back
-                        # closures, ledger.fact events) BEFORE blanket open-row closure.
-                        apply_work_ledger_changes_on_conn(
-                            conn,
-                            self._dialect,
-                            team_id=resolved_team_id,
-                            owner_agent_id=unique_owner_ids[0],
-                            changes=work_ledger_changes,
-                        )
+                    if work_ledger_changes is not None and not work_ledger_changes.is_empty:
+                        if resolved_team_id and len(unique_owner_ids) == 1:
+                            # C20: Apply final-task ledger changes (e.g. R labels, explicit handed_back
+                            # closures, ledger.fact events) BEFORE blanket open-row closure.
+                            apply_work_ledger_changes_on_conn(
+                                conn,
+                                self._dialect,
+                                team_id=resolved_team_id,
+                                owner_agent_id=unique_owner_ids[0],
+                                changes=work_ledger_changes,
+                            )
+                        else:
+                            self._logger.warning(
+                                "Dropped work_ledger_changes during clear_task_runtime because team_id was missing "
+                                "or multiple owners were cleared together. "
+                                "event=work_ledger_clear_changes_dropped owners=%s team_id=%s",
+                                unique_owner_ids,
+                                resolved_team_id or "-",
+                            )
                     delete_thread_records_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
                     delete_work_ledger_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
                 conn.commit()

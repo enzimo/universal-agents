@@ -1633,6 +1633,7 @@ QuestionClosedHandler = Callable[
     Awaitable[ReplayStatus],
 ]
 TaskAnswerAuthorizer = Callable[[VerifiedFrame, DecodedProtocol1TaskAnswer], Any]
+QuestionClosedValidator = Callable[[VerifiedFrame, DecodedQuestionClosed], Any]
 ControlDeliveryHandler = Callable[[DurableDelivery], Awaitable[ReplayStatus]]
 AgentLoopRunner = Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]]
 
@@ -1690,6 +1691,7 @@ class AgentProtocol1WorkBridge:
         on_access_decision: Optional[AccessDecisionHandler] = None,
         on_ledger_fact: Optional[LedgerFactHandler] = None,
         on_question_closed: Optional[QuestionClosedHandler] = None,
+        validate_question_closed: Optional[QuestionClosedValidator] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
         custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
@@ -1760,6 +1762,7 @@ class AgentProtocol1WorkBridge:
         self._on_access_decision = on_access_decision
         self._on_ledger_fact = on_ledger_fact
         self._on_question_closed = on_question_closed
+        self._validate_question_closed = validate_question_closed
         self._on_control_delivery = on_control_delivery
         self._on_terminal_result_task_closed = on_terminal_result_task_closed
         self._custody_decide_sender = custody_decide_sender
@@ -2401,9 +2404,17 @@ class AgentProtocol1WorkBridge:
             if self._on_task_report is None:
                 raise DeliveryRefused("task_unknown", task_id=decoded_report.task_id)
             report_handler = self._on_task_report
-            return await self._invoke_on_agent_loop(
+            status = await self._invoke_on_agent_loop(
                 lambda: report_handler(decoded_report, delivery.verified, delivery.admission)
             )
+            if status is ReplayStatus.NEW:
+                await self._apply_registry_ledger_effect(
+                    "task.report",
+                    delivery.verified,
+                    event_id=f"task.report:{decoded_report.report_id}",
+                    task_id=decoded_report.task_id,
+                )
+            return status
         if kind == "task.progress":
             decoded_progress = decode_task_progress(delivery.verified)
             if self._on_task_progress is not None:
@@ -2682,6 +2693,43 @@ class AgentProtocol1WorkBridge:
                 )
         return status
 
+    async def _apply_registry_ledger_effect(
+        self,
+        kind: str,
+        verified: VerifiedFrame,
+        *,
+        event_id: str,
+        task_id: Optional[str] = None,
+    ) -> None:
+        """Apply a Step 3 registry-driven WorkLedger effect from ``work_ledger_effects`` (C24)."""
+
+        from custom_agents.work_ledger_effects import build_ledger_effect_changes
+
+        work_ledger = self._work_ledger()
+        if work_ledger is None:
+            return
+        raw_body = verified.raw.get("body")
+        body_map = raw_body if isinstance(raw_body, Mapping) else {}
+        try:
+            changes = build_ledger_effect_changes(
+                kind,
+                body_map,
+                event_id=event_id,
+                task_id=task_id,
+            )
+            if not changes.is_empty:
+                await asyncio.to_thread(work_ledger.apply_changes, changes)
+        except Exception as exc:
+            self._logger.warning(
+                "WorkLedger registry effect update failed. "
+                "event=agent_work_ledger_effect_failed agent_id=%s kind=%s task_id=%s event_id=%s error=%s",
+                self.agent_id,
+                kind,
+                task_id or "-",
+                event_id,
+                exc,
+            )
+
     async def _handle_delegated_task_result(
         self,
         delivery: DurableDelivery,
@@ -2730,9 +2778,17 @@ class AgentProtocol1WorkBridge:
             answer_text_override=answer_text_override,
         )
         result_handler = self._on_task_result
-        return await self._invoke_on_agent_loop(
+        status = await self._invoke_on_agent_loop(
             lambda: result_handler(decoded, delivery.verified, delivery.admission)
         )
+        if status is ReplayStatus.NEW:
+            await self._apply_registry_ledger_effect(
+                "task.result",
+                delivery.verified,
+                event_id=f"task.result:{decoded.task_id}:{delivery.verified.frame.message_id}",
+                task_id=None,
+            )
+        return status
 
     async def _handle_agent_task_question(
         self,
@@ -2750,9 +2806,17 @@ class AgentProtocol1WorkBridge:
             receiver_agent_id=self.agent_id,
         )
         question_handler = self._on_task_question
-        return await self._invoke_on_agent_loop(
+        status = await self._invoke_on_agent_loop(
             lambda: question_handler(decoded, delivery.verified, delivery.admission)
         )
+        if status is ReplayStatus.NEW:
+            await self._apply_registry_ledger_effect(
+                "task.question",
+                delivery.verified,
+                event_id=f"task.question:{decoded.question_id}",
+                task_id=decoded.task_id,
+            )
+        return status
 
     async def _handle_task_answer(
         self,
@@ -2848,9 +2912,17 @@ class AgentProtocol1WorkBridge:
 
             await self._invoke_on_agent_loop(_run_validate)
         answer_handler = self._on_task_answer
-        return await self._invoke_on_agent_loop(
+        status = await self._invoke_on_agent_loop(
             lambda: answer_handler(decoded, delivery.admission)
         )
+        if status is ReplayStatus.NEW:
+            await self._apply_registry_ledger_effect(
+                "task.answer",
+                delivery.verified,
+                event_id=f"task.answer:{decoded.question_id}",
+                task_id=decoded.task_id,
+            )
+        return status
 
     async def _handle_question_closed(
         self,
@@ -2858,10 +2930,9 @@ class AgentProtocol1WorkBridge:
         *,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
-        """Handle inbound ``question.closed``: update WorkLedger and wake waiting asker (A2)."""
+        """Handle inbound ``question.closed``: validate against trusted state, update WorkLedger, and wake waiting asker (A2, C22)."""
 
         from custom_agents.work_ledger import LABEL_KIND_QUESTION
-        from custom_agents.work_ledger_effects import build_ledger_effect_changes
 
         verified = delivery.verified
         decoded = decode_question_closed(verified)
@@ -2875,6 +2946,18 @@ class AgentProtocol1WorkBridge:
                     taken_over_from_agent_id,
                 )
             )
+        should_wake = True
+        if self._validate_question_closed is not None:
+            validator = self._validate_question_closed
+
+            async def _run_validate() -> bool:
+                res = validator(verified, decoded)
+                if inspect.isawaitable(res):
+                    res = await res
+                return bool(res)
+
+            should_wake = await self._invoke_on_agent_loop(_run_validate)
+
         work_ledger = self._work_ledger()
         question_label: Optional[str] = None
         original_question: Optional[str] = None
@@ -2889,35 +2972,29 @@ class AgentProtocol1WorkBridge:
                 if q_row is not None:
                     question_label = q_row.label
                     original_question = q_row.summary or None
-                raw_body = verified.raw.get("body")
-                changes = build_ledger_effect_changes(
-                    "question.closed",
-                    raw_body if isinstance(raw_body, Mapping) else {
-                        "question_id": decoded.question_id,
-                        "task_id": decoded.task_id,
-                        "reason": decoded.reason,
-                    },
-                    event_id=f"question.closed:{decoded.question_id}",
-                    task_id=decoded.task_id,
-                )
-                await asyncio.to_thread(work_ledger.apply_changes, changes)
             except Exception as exc:
                 self._logger.warning(
-                    "WorkLedger update failed while handling question.closed. "
+                    "WorkLedger lookup failed while handling question.closed. "
                     "event=agent_question_closed_ledger_failed agent_id=%s task_id=%s question_id=%s error=%s",
                     self.agent_id,
                     decoded.task_id,
                     decoded.question_id,
                     exc,
                 )
+        await self._apply_registry_ledger_effect(
+            "question.closed",
+            verified,
+            event_id=f"question.closed:{decoded.question_id}",
+            task_id=decoded.task_id,
+        )
+        if not should_wake or self._on_task_answer is None:
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         fenced_summary = render_question_closed_summary(
             question_id=decoded.question_id,
             reason=decoded.reason,
             question_label=question_label,
             original_question=original_question,
         )
-        if self._on_task_answer is None:
-            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         sender_id = decoded.sender_agent_id or decoded.sender_runtime_id
         verified_issuer_kind = (
             "gateway"
@@ -5882,6 +5959,7 @@ def create_agent_protocol1_work_bridge(
     on_access_decision: Optional[AccessDecisionHandler] = None,
     on_ledger_fact: Optional[LedgerFactHandler] = None,
     on_question_closed: Optional[QuestionClosedHandler] = None,
+    validate_question_closed: Optional[QuestionClosedValidator] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
     custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
@@ -5976,6 +6054,7 @@ def create_agent_protocol1_work_bridge(
         on_access_decision=on_access_decision,
         on_ledger_fact=on_ledger_fact,
         on_question_closed=on_question_closed,
+        validate_question_closed=validate_question_closed,
         on_control_delivery=on_control_delivery,
         on_terminal_result_task_closed=on_terminal_result_task_closed,
         custody_decide_sender=custody_decide_sender,
@@ -7675,14 +7754,7 @@ def build_agent_protocol1_work_bridge(
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
         queries = list(agent.task_manager.get_task_queries(decoded.task_id))
-        open_request: Optional[TaskQuery] = None
-        for query in queries:
-            if query.task_query_id != decoded.question_id:
-                continue
-            if query.query_type == MessageMetaType.REQUEST:
-                open_request = query
-            elif query.query_type == MessageMetaType.RESPONSE:
-                open_request = None
+        open_request = _find_open_question_request(queries, decoded.question_id)
         asked_agent = str(getattr(parent_task_info.header, "from_agent_id", "") or "").strip()
         if (
             open_request is None
@@ -7702,6 +7774,165 @@ def build_agent_protocol1_work_bridge(
                 verified.frame.message_id,
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+    def _find_open_question_request(
+        queries: Sequence[TaskQuery],
+        question_id: str,
+    ) -> Optional[TaskQuery]:
+        open_request: Optional[TaskQuery] = None
+        for query in queries:
+            if query.task_query_id != question_id:
+                continue
+            if query.query_type == MessageMetaType.REQUEST:
+                open_request = query
+            elif query.query_type == MessageMetaType.RESPONSE:
+                open_request = None
+        return open_request
+
+    def _validate_question_closed(
+        verified: VerifiedFrame,
+        decoded: DecodedQuestionClosed,
+    ) -> bool:
+        """Validate ``question.closed`` against trusted open-question state before waking (C22).
+
+        Returns ``True`` when the question is still open and sender is authorized to close it;
+        returns ``False`` (without waking) when the question is unknown, already answered, or
+        already closed; raises ``DeliveryRefused('not_holder')`` on forged senders or attempts
+        to close a ``RECOVERABLE_RUNTIME_PAUSE`` wait.
+        """
+
+        parent_task_info = agent.task_manager.get_task_info(decoded.task_id)
+        if parent_task_info is None:
+            if custody_coordinator.has_pending_pre_adoption_takeover(decoded.task_id):
+                from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+            agent_logger.info(
+                "Ignored stale question.closed for absent task without waking. "
+                "event=agent_question_closed_stale agent_id=%s task_id=%s question_id=%s reason=%s detail=task_absent",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.reason,
+            )
+            return False
+
+        if agent.task_manager.is_terminal_state(parent_task_info.state):
+            agent_logger.info(
+                "Ignored stale question.closed for already-terminal task without waking. "
+                "event=agent_question_closed_stale agent_id=%s task_id=%s question_id=%s reason=%s detail=task_terminal",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.reason,
+            )
+            return False
+
+        pending_pause = agent.task_manager.get_pending_recoverable_pause(decoded.task_id)
+        queries = list(agent.task_manager.get_task_queries(decoded.task_id))
+        open_request = _find_open_question_request(queries, decoded.question_id)
+
+        # C22: Never allow question.closed to forge a resume of a RECOVERABLE_RUNTIME_PAUSE.
+        is_pause_target = (
+            (open_request is not None and open_request.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE)
+            or (
+                pending_pause is not None
+                and getattr(pending_pause, "query_id", None) == decoded.question_id
+            )
+            or (decoded.sender_kind == "lead_host" and pending_pause is not None)
+        )
+        if is_pause_target:
+            agent_logger.warning(
+                "Agent refused question.closed targeting or colliding with a recoverable runtime pause. "
+                "event=agent_question_closed_pause_forged agent_id=%s task_id=%s question_id=%s "
+                "sender_kind=%s sender_agent=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.sender_kind,
+                decoded.sender_agent_id or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+        escalation_sub = _open_blocking_escalation_subtask(decoded.task_id, decoded.question_id)
+        if escalation_sub is not None:
+            if decoded.sender_kind in ("lead_host", "team_services"):
+                return True
+            agent_logger.warning(
+                "Agent refused gateway question.closed targeting an agent-to-lead escalation. "
+                "event=agent_question_closed_escalation_sender_refused agent_id=%s task_id=%s "
+                "question_id=%s sender_kind=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.sender_kind,
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+        if _is_waiting_worker_setup_answer(parent_task_info, decoded.task_id, decoded.question_id):
+            if decoded.sender_kind in ("lead_host", "team_services"):
+                return True
+            agent_logger.warning(
+                "Agent refused gateway question.closed targeting a worker setup wait. "
+                "event=agent_question_closed_setup_sender_refused agent_id=%s task_id=%s "
+                "question_id=%s sender_kind=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.sender_kind,
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+        if open_request is None:
+            agent_logger.info(
+                "Ignored stale or already-answered question.closed without waking. "
+                "event=agent_question_closed_stale agent_id=%s task_id=%s question_id=%s reason=%s detail=not_open",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.reason,
+            )
+            return False
+
+        is_person_task = (
+            parent_task_info.meta.requester_type == RequesterType.USER_REQUESTER
+            or parent_task_info.task.parent_task_id is None
+        )
+        if is_person_task:
+            if decoded.sender_kind in ("gateway", "team_services"):
+                return True
+            agent_logger.warning(
+                "Agent refused lead_host question.closed on a top-level person task. "
+                "event=agent_question_closed_person_task_forged agent_id=%s task_id=%s "
+                "question_id=%s sender_agent=%s message_id=%s",
+                agent_id,
+                decoded.task_id,
+                decoded.question_id,
+                decoded.sender_agent_id or "-",
+                verified.frame.message_id,
+            )
+            raise DeliveryRefused("not_holder", task_id=decoded.task_id)
+
+        # Delegated agent task: question was addressed to the requesting agent / lead.
+        if decoded.sender_kind == "team_services":
+            return True
+        if decoded.sender_kind == "lead_host" and decoded.sender_agent_id and decoded.sender_agent_id != agent_id:
+            return True
+        agent_logger.warning(
+            "Agent refused question.closed from unauthorized sender for delegated agent question. "
+            "event=agent_question_closed_sender_refused agent_id=%s task_id=%s question_id=%s "
+            "sender_kind=%s sender_agent=%s message_id=%s",
+            agent_id,
+            decoded.task_id,
+            decoded.question_id,
+            decoded.sender_kind,
+            decoded.sender_agent_id or "-",
+            verified.frame.message_id,
+        )
+        raise DeliveryRefused("not_holder", task_id=decoded.task_id)
 
     async def _admit_answer(
         decoded: DecodedProtocol1TaskAnswer,
@@ -8384,44 +8615,88 @@ def build_agent_protocol1_work_bridge(
         )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
-    async def _close_open_incoming_questions_for_task(
-        task_id: str,
-        *,
-        reason: str = "request_ended",
-    ) -> int:
-        """Send ``question.closed`` to asking agents for open incoming questions tied to ``task_id`` (A2)."""
+    async def _read_open_inbound_questions_for_task(task_id: str) -> list[Any]:
+        """Load open inbound thread questions for ``task_id`` and its delegated children BEFORE stop closes rows (C21)."""
 
-        if not bridge_holder:
-            return 0
         store = getattr(agent.task_manager, "runtime_state_store", None)
         list_questions = getattr(store, "list_task_thread_questions", None)
         if not callable(list_questions):
-            return 0
-        try:
-            open_questions = await asyncio.to_thread(
-                list_questions,
-                team_id=team_id,
-                owner_agent_id=agent_id,
-                task_id=task_id,
-                status="open",
+            agent_logger.warning(
+                "Skipped question.closed lookup because runtime_state_store lacks list_task_thread_questions. "
+                "event=protocol1_question_closed_lookup_unavailable agent_id=%s task_id=%s",
+                agent_id,
+                task_id,
             )
-        except Exception:
+            return []
+        candidate_task_ids: list[str] = [task_id]
+        list_delegations = getattr(store, "list_task_thread_delegations", None)
+        if callable(list_delegations):
+            try:
+                delegations = await asyncio.to_thread(
+                    list_delegations,
+                    team_id=team_id,
+                    owner_agent_id=agent_id,
+                    parent_task_id=task_id,
+                )
+                for del_row in delegations or ():
+                    child_id = str(getattr(del_row, "child_task_id", "") or "").strip()
+                    if child_id and child_id not in candidate_task_ids:
+                        candidate_task_ids.append(child_id)
+            except Exception as exc:
+                agent_logger.warning(
+                    "Failed to list delegated subtasks when scanning inbound questions for question.closed. "
+                    "event=protocol1_question_closed_delegation_lookup_failed agent_id=%s task_id=%s error=%s",
+                    agent_id,
+                    task_id,
+                    exc,
+                )
+        matched: list[Any] = []
+        seen_qids: set[str] = set()
+        for tid in candidate_task_ids:
+            try:
+                open_questions = await asyncio.to_thread(
+                    list_questions,
+                    team_id=team_id,
+                    owner_agent_id=agent_id,
+                    task_id=tid,
+                    status="open",
+                )
+            except Exception as exc:
+                agent_logger.warning(
+                    "Failed to read open thread questions for question.closed trigger. "
+                    "event=protocol1_question_closed_lookup_failed agent_id=%s task_id=%s error=%s",
+                    agent_id,
+                    tid,
+                    exc,
+                )
+                continue
+            for q_row in open_questions or ():
+                if q_row.direction != "inbound":
+                    continue
+                if q_row.peer_target not in ("agent", "edge") or not q_row.peer_id:
+                    continue
+                if q_row.question_id in seen_qids:
+                    continue
+                seen_qids.add(q_row.question_id)
+                matched.append(q_row)
+        return matched
+
+    async def _emit_question_closed_for_rows(
+        rows: Sequence[Any],
+        *,
+        reason: str = "request_ended",
+    ) -> int:
+        if not bridge_holder or not is_lead or not rows:
             return 0
         closed_sent = 0
-        for q_row in open_questions or ():
-            if getattr(q_row, "direction", None) != "incoming":
-                continue
-            target_kind = getattr(q_row, "target_kind", None)
-            target_id = getattr(q_row, "target_id", None)
-            if target_kind not in ("agent", "edge") or not target_id:
-                continue
+        for q_row in rows:
             try:
                 await bridge_holder[0].send_question_closed(
                     question_id=str(q_row.question_id),
                     task_id=str(q_row.task_id),
                     reason=reason,
-                    recipient_target=str(target_kind),
-                    recipient_id=str(target_id),
+                    recipient_target=str(q_row.peer_target),
+                    recipient_id=str(q_row.peer_id),
                     deduplicate_unsent=True,
                 )
                 closed_sent += 1
@@ -8429,7 +8704,7 @@ def build_agent_protocol1_work_bridge(
                 agent_logger.warning(
                     "Failed to emit question.closed while closing task. "
                     "event=protocol1_question_closed_send_failed task_id=%s question_id=%s reason=%s error=%s",
-                    task_id,
+                    getattr(q_row, "task_id", "-"),
                     getattr(q_row, "question_id", "-"),
                     reason,
                     exc,
@@ -8441,6 +8716,11 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
+        # C21: Capture open inbound worker questions BEFORE handle_task_stop clears thread rows,
+        # and emit question.closed(request_ended) only when this agent is an allowed sender (lead).
+        open_inbound = (
+            await _read_open_inbound_questions_for_task(decoded.task_id) if is_lead else []
+        )
         await control_coordinator.handle_task_stop(
             decoded,
             verified,
@@ -8448,7 +8728,7 @@ def build_agent_protocol1_work_bridge(
             team_custody_repo=team_custody_repo,
             team_id=team_id,
         )
-        await _close_open_incoming_questions_for_task(decoded.task_id, reason="request_ended")
+        await _emit_question_closed_for_rows(open_inbound, reason="request_ended")
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _handle_task_steer(
@@ -8702,6 +8982,7 @@ def build_agent_protocol1_work_bridge(
         on_task_steer=_handle_task_steer,
         on_access_decision=_handle_access_decision,
         on_ledger_fact=_handle_ledger_fact,
+        validate_question_closed=_validate_question_closed,
         on_terminal_result_task_closed=_on_terminal_result_task_closed,
         custody_decide_sender=_send_custody_decide_body,
         custody_row_lookup=_lookup_custody_row,

@@ -285,9 +285,10 @@ class WorkLedgerLabelStateUpdate:
     task_id: Optional[str]
     label_kind: str
     record_id: str
-    state: str
+    state: Optional[str] = None
     summary: Optional[str] = None
     metadata_patch: Optional[Mapping[str, Any]] = None
+    monotonic_int_field: Optional[str] = None
     now: Optional[str] = None
 
 
@@ -1429,11 +1430,57 @@ def update_ledger_label_state_on_conn(
     )
     if existing is None:
         return None
+    # C23: Monotonic integer metadata guard (e.g. ignore stale custody_confirmed with older custody_token).
+    if spec.monotonic_int_field and spec.metadata_patch and spec.monotonic_int_field in spec.metadata_patch:
+        incoming_val = spec.metadata_patch.get(spec.monotonic_int_field)
+        stored_val = existing.metadata.get(spec.monotonic_int_field)
+        if (
+            isinstance(incoming_val, int)
+            and not isinstance(incoming_val, bool)
+            and isinstance(stored_val, int)
+            and not isinstance(stored_val, bool)
+            and incoming_val < stored_val
+        ):
+            _LOGGER.warning(
+                "Ignored stale WorkLedger label update with older %s (%d < %d). "
+                "event=work_ledger_stale_label_update_ignored team_id=%s owner_agent_id=%s "
+                "task_id=%s label=%s record_id=%s",
+                spec.monotonic_int_field,
+                incoming_val,
+                stored_val,
+                team_id,
+                owner_agent_id,
+                existing.task_id,
+                existing.label,
+                existing.record_id,
+            )
+            return existing
+    target_state = existing.state
+    if spec.state is not None and spec.state != existing.state:
+        # C23: Never transition a label out of LABEL_CLOSED_STATES (answered, resolved, closed,
+        # expired, cancelled, etc.) except through the explicit C14 re-admission reopen path.
+        if not existing.is_open:
+            _LOGGER.warning(
+                "Refused WorkLedger state transition on already-closed label (%s -> %s). "
+                "event=work_ledger_closed_label_transition_refused team_id=%s owner_agent_id=%s "
+                "task_id=%s label=%s record_id=%s",
+                existing.state,
+                spec.state,
+                team_id,
+                owner_agent_id,
+                existing.task_id,
+                existing.label,
+                existing.record_id,
+            )
+        else:
+            target_state = spec.state
     ts = _utc_now_iso(spec.now)
     merged_meta = dict(existing.metadata)
     if spec.metadata_patch:
         merged_meta.update(spec.metadata_patch)
     summary = existing.summary if spec.summary is None else spec.summary
+    if target_state == existing.state and summary == existing.summary and merged_meta == existing.metadata:
+        return existing
     b = dialect.bind
     conn.execute(
         f"""
@@ -1443,7 +1490,7 @@ def update_ledger_label_state_on_conn(
           AND label_kind = {b} AND label_number = {b}
         """,
         (
-            spec.state,
+            target_state,
             summary,
             _json_dumps(merged_meta),
             ts,

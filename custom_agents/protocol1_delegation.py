@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal, Mapping, Optional, Sequence
+from typing import Any, Literal, Mapping, Optional, Sequence, cast
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
@@ -1521,7 +1521,7 @@ def build_question_closed_body(
     }
     adapter, _ = body_model("question.closed")
     validated = adapter.validate_python(raw)
-    return validated.model_dump(mode="json", exclude_none=True)
+    return cast(dict[str, Any], validated.model_dump(mode="json", exclude_none=True))
 
 
 def decode_question_closed(verified: VerifiedFrame) -> DecodedQuestionClosed:

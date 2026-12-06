@@ -1,17 +1,21 @@
-"""Registry-driven WorkLedger effect applier across all 133 Protocol 1 message kinds (11A.7, A2).
+"""Registry-driven WorkLedger effect applier across all 133 Protocol 1 message kinds (11A.7, A2, C10, C23, C24).
 
 Every message kind in ``custom_messages.wire.kinds.KINDS`` declares a ``ledger`` effect.
 This module maps every non-``"none"`` effect to a deterministic handler producing
-``WorkLedgerChanges`` so ledger updates are driven from the wire contract registry rather
-than ad hoc per-handler string checks:
+``WorkLedgerChanges``:
 
 - All 108 ``ledger="none"`` kinds return an empty ``WorkLedgerChanges()``.
-- All 21 Step 3 active effects (including all 10 ``ledger.fact`` variants and all 6
-  ``question.closed`` reasons) produce concrete task/label/wait/event updates.
-- Effects whose wire producers belong to later Phase 4 steps (``access_wait_open`` in
-  Step 5, ``hold_account`` in Step 6, ``coordination_wait_open`` and
-  ``coordination_wait_closed`` in Step 8) route through one shared event-recording handler
-  that records the fact and owning step without executing out-of-scope behavior.
+- All 6 Step 3 production-wired effects (``fact_recorded``, ``question_closed``,
+  ``question_open``, ``question_answered``, ``delegated_resolved``, ``report_received``)
+  produce concrete label, wait, task-metadata, and event updates without ever emitting
+  competing task closures (task closure belongs exclusively to TaskManager terminalization, C08).
+- All Step 4–8-owned effects (``access_wait_open``, ``access_wait_closed``, ``form_wait_open``,
+  ``form_wait_closed``, ``setup_wait_open``, ``setup_wait_closed``, ``steering_received``,
+  ``standin_holder``, ``standin_progress``, ``standin_returned``, ``custody_confirmed``,
+  ``custody_lost``, ``hold_account``, ``coordination_wait_open``, ``coordination_wait_closed``)
+  and lifecycle-owned effects (``task_held``, ``task_stopped``, ``person_notified``,
+  ``send_refused``) route through one shared event-recording handler that names its owning
+  step (C10, C24) without executing out-of-scope behavior.
 """
 
 from __future__ import annotations
@@ -28,7 +32,6 @@ from storage.work_ledger_sql import (
     WorkLedgerEventAppend,
     WorkLedgerLabelAllocation,
     WorkLedgerLabelStateUpdate,
-    WorkLedgerTaskClosure,
     WorkLedgerTaskUpsert,
     WorkLedgerWaitClose,
     WorkLedgerWaitUpsert,
@@ -36,13 +39,30 @@ from storage.work_ledger_sql import (
 
 LEDGER_EFFECT_NONE = "none"
 
-# Effects whose wire runtime flows belong to later Phase 4 steps (recorded cleanly without
-# implementing out-of-scope Step 4-8 runtime behavior).
+# Effects whose full wire runtime flows belong to later Phase 4 steps or admission/terminalization (C10, C24).
 FUTURE_STEP_EFFECT_OWNERS: Mapping[str, str] = {
+    "access_wait_closed": "Phase 4 Step 4",
+    "form_wait_open": "Phase 4 Step 4",
+    "form_wait_closed": "Phase 4 Step 4",
+    "setup_wait_open": "Phase 4 Step 4",
+    "setup_wait_closed": "Phase 4 Step 4",
     "access_wait_open": "Phase 4 Step 5",
+    "steering_received": "Phase 4 Step 5",
+    "standin_holder": "Phase 4 Step 6",
+    "standin_progress": "Phase 4 Step 6",
+    "standin_returned": "Phase 4 Step 6",
+    "custody_confirmed": "Phase 4 Step 6",
+    "custody_lost": "Phase 4 Step 6",
     "hold_account": "Phase 4 Step 6",
     "coordination_wait_open": "Phase 4 Step 8",
     "coordination_wait_closed": "Phase 4 Step 8",
+}
+
+LIFECYCLE_EVENT_ONLY_OWNERS: Mapping[str, str] = {
+    "task_held": "task admission",
+    "task_stopped": "task terminalization (C08)",
+    "person_notified": "notification delivery",
+    "send_refused": "outbox refusal",
 }
 
 
@@ -102,7 +122,7 @@ def _event(
 
 
 def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    """Apply all 10 ``ledger.fact`` schema variants without waking the model (11A.7, A2)."""
+    """Apply all 10 ``ledger.fact`` schema variants without waking the model (11A.7, A2, C23)."""
 
     fact = ctx.body.get("fact")
     if not isinstance(fact, Mapping):
@@ -130,17 +150,20 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             f" (token {token})" if token is not None else ""
         )
         if task_id:
+            # C23: Metadata-only patch (state=None) with monotonic custody_token guard so a
+            # late custody_confirmed never reopens a closed S label or overwrites a newer holder.
             label_updates.append(
                 WorkLedgerLabelStateUpdate(
                     task_id=None,
                     label_kind=LABEL_KIND_SUBTASK,
                     record_id=task_id,
-                    state="open",
+                    state=None,
                     metadata_patch={
                         "holder": holder,
                         "custody_token": token,
                         "custody_window": dict(window) if isinstance(window, Mapping) else None,
                     },
+                    monotonic_int_field="custody_token",
                     now=ctx.now,
                 )
             )
@@ -333,7 +356,12 @@ def _handle_question_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
 def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     question_id = _str_opt(ctx.body.get("question_id")) or ""
     task_id = _resolve_task_id(ctx)
-    purpose = _str_opt(ctx.body.get("purpose")) or "input"
+    raw_purpose = ctx.body.get("purpose")
+    purpose = (
+        _str_opt(raw_purpose.get("type"))
+        if isinstance(raw_purpose, Mapping)
+        else _str_opt(raw_purpose)
+    ) or "input"
     wait_upserts: tuple[WorkLedgerWaitUpsert, ...] = ()
     if task_id and question_id:
         wait_upserts = (
@@ -430,171 +458,14 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     )
 
 
-def _handle_task_held(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    task_id = _resolve_task_id(ctx)
-    return WorkLedgerChanges(
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary="Task admitted into work ledger",
-                details={"task_id": task_id},
-            ),
-        )
-    )
-
-
-def _handle_task_stopped(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    task_id = _resolve_task_id(ctx)
-    reason = _str_opt(ctx.body.get("reason")) or "stopped"
-    closures: tuple[WorkLedgerTaskClosure, ...] = ()
-    if task_id:
-        closures = (
-            WorkLedgerTaskClosure(task_id=task_id, terminal_state="cancelled", now=ctx.now),
-        )
-    return WorkLedgerChanges(
-        task_closures=closures,
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary=f"Task stopped ({reason})",
-                details={"reason": reason},
-            ),
-        ),
-    )
-
-
-def _handle_custody_confirmed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    task_id = _resolve_task_id(ctx)
-    token = ctx.body.get("custody_token")
-    return WorkLedgerChanges(
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary=f"Custody confirmed (token {token})" if token is not None else "Custody confirmed",
-                details={"custody_token": token},
-            ),
-        )
-    )
-
-
-def _handle_custody_lost(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    task_id = _resolve_task_id(ctx)
-    reason = _str_opt(ctx.body.get("reason")) or "custody_moved"
-    closures: tuple[WorkLedgerTaskClosure, ...] = ()
-    if task_id:
-        closures = (
-            WorkLedgerTaskClosure(task_id=task_id, terminal_state="custody_lost", now=ctx.now),
-        )
-    return WorkLedgerChanges(
-        task_closures=closures,
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary=f"Custody moved away ({reason})",
-                details={"reason": reason},
-            ),
-        ),
-    )
-
-
-def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
-    holder = _str_opt(ctx.body.get("holder")) or _str_opt(ctx.body.get("agent_id"))
-    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
-    if child_task_id:
-        patch = {"holder": holder} if holder else {}
-        label_updates = (
-            WorkLedgerLabelStateUpdate(
-                task_id=ctx.task_id,
-                label_kind=LABEL_KIND_SUBTASK,
-                record_id=child_task_id,
-                state="open",
-                metadata_patch=patch,
-                now=ctx.now,
-            ),
-        )
-    return WorkLedgerChanges(
-        label_updates=label_updates,
-        events=(
-            _event(
-                ctx,
-                task_id=ctx.task_id or child_task_id,
-                summary="Delegated task claimed by worker",
-                details={"child_task_id": child_task_id, "holder": holder},
-            ),
-        ),
-    )
-
-
-def _handle_standin_progress(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
-    note = _str_opt(ctx.body.get("summary")) or _str_opt(ctx.body.get("state")) or "progress"
-    return WorkLedgerChanges(
-        events=(
-            _event(
-                ctx,
-                task_id=ctx.task_id or child_task_id,
-                summary=f"Worker progress: {note[:200]}",
-                details={"child_task_id": child_task_id},
-            ),
-        )
-    )
-
-
-def _handle_standin_returned(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
-    disposition = _str_opt(ctx.body.get("disposition")) or "returned"
-    reason = _str_opt(ctx.body.get("reason")) or ""
-    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
-    if child_task_id:
-        label_updates = (
-            WorkLedgerLabelStateUpdate(
-                task_id=ctx.task_id,
-                label_kind=LABEL_KIND_SUBTASK,
-                record_id=child_task_id,
-                state="standin",
-                metadata_patch={"handback_disposition": disposition, "handback_reason": reason},
-                now=ctx.now,
-            ),
-        )
-    return WorkLedgerChanges(
-        label_updates=label_updates,
-        events=(
-            _event(
-                ctx,
-                task_id=ctx.task_id or child_task_id,
-                summary=f"Delegated task handed back ({disposition})",
-                details={"child_task_id": child_task_id, "disposition": disposition, "reason": reason},
-            ),
-        ),
-    )
-
-
-def _handle_steering_received(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    task_id = _resolve_task_id(ctx)
-    raw_action = ctx.body.get("action")
-    action: Mapping[str, Any] = raw_action if isinstance(raw_action, Mapping) else {}
-    action_type = _str_opt(action.get("type")) or "guidance"
-    return WorkLedgerChanges(
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary=f"Steering received ({action_type})",
-                details={"steer_id": _str_opt(ctx.body.get("steer_id")), "action_type": action_type},
-            ),
-        )
-    )
-
-
 def _handle_report_received(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     task_id = _resolve_task_id(ctx)
     report_id = _str_opt(ctx.body.get("report_id")) or ctx.event_id
-    report_kind = _str_opt(ctx.body.get("kind")) or "report"
+    raw_kind = ctx.body.get("kind")
+    report_kind = (
+        _str_opt(raw_kind.get("type")) if isinstance(raw_kind, Mapping) else _str_opt(raw_kind)
+    ) or "report"
+    report_summary = _str_opt(ctx.body.get("summary")) or f"Report ({report_kind})"
     allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
     if task_id:
         allocations = (
@@ -604,7 +475,7 @@ def _handle_report_received(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 record_id=report_id,
                 idempotency_key=f"report:{report_id}",
                 state="open",
-                summary=f"Report ({report_kind})",
+                summary=report_summary[:200],
                 metadata={"report_kind": report_kind},
                 now=ctx.now,
             ),
@@ -622,139 +493,21 @@ def _handle_report_received(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     )
 
 
-def _handle_access_wait_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    req_id = _str_opt(ctx.body.get("request_id")) or ""
-    task_id = _resolve_task_id(ctx)
-    raw_status = ctx.body.get("status")
-    status: Mapping[str, Any] = raw_status if isinstance(raw_status, Mapping) else {}
-    state = _str_opt(status.get("state")) or "decided"
-    wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
-    if req_id:
-        wait_closes = (
-            WorkLedgerWaitClose(
-                wait_id=f"access:{req_id}",
-                state=state,
-                summary=f"Access decision: {state}",
-                now=ctx.now,
-            ),
-        )
-    return WorkLedgerChanges(
-        wait_closes=wait_closes,
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary=f"Access decision received ({state})",
-                details={"request_id": req_id, "state": state},
-            ),
-        ),
+def _record_event_only_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Shared event-only handler for Step 4–8 and lifecycle-owned effects (C08, C10, C24)."""
+
+    owner_step = (
+        FUTURE_STEP_EFFECT_OWNERS.get(ctx.effect)
+        or LIFECYCLE_EVENT_ONLY_OWNERS.get(ctx.effect)
+        or "later Phase 4 step"
     )
-
-
-def _handle_wait_open_generic(wait_kind: str, id_field: str) -> EffectHandler:
-    def _handler(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-        task_id = _resolve_task_id(ctx)
-        target_id = _str_opt(ctx.body.get(id_field)) or ctx.event_id
-        wait_upserts: tuple[WorkLedgerWaitUpsert, ...] = ()
-        if task_id:
-            wait_upserts = (
-                WorkLedgerWaitUpsert(
-                    wait_id=f"{wait_kind}:{target_id}",
-                    task_id=task_id,
-                    wait_kind=wait_kind,
-                    target_id=target_id,
-                    state="open",
-                    summary=f"Waiting on {wait_kind}",
-                    now=ctx.now,
-                ),
-            )
-        return WorkLedgerChanges(
-            wait_upserts=wait_upserts,
-            events=(
-                _event(
-                    ctx,
-                    task_id=task_id,
-                    summary=f"Opened {wait_kind} wait",
-                    details={id_field: target_id},
-                ),
-            ),
-        )
-
-    return _handler
-
-
-def _handle_wait_closed_generic(wait_kind: str, id_field: str) -> EffectHandler:
-    def _handler(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-        task_id = _resolve_task_id(ctx)
-        target_id = _str_opt(ctx.body.get(id_field)) or ""
-        status = _str_opt(ctx.body.get("status")) or "resolved"
-        wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
-        if target_id:
-            wait_closes = (
-                WorkLedgerWaitClose(
-                    wait_id=f"{wait_kind}:{target_id}",
-                    state=status,
-                    summary=f"{wait_kind} finished ({status})",
-                    now=ctx.now,
-                ),
-            )
-        return WorkLedgerChanges(
-            wait_closes=wait_closes,
-            events=(
-                _event(
-                    ctx,
-                    task_id=task_id,
-                    summary=f"Closed {wait_kind} wait ({status})",
-                    details={id_field: target_id, "status": status},
-                ),
-            ),
-        )
-
-    return _handler
-
-
-def _handle_person_notified(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    task_id = _resolve_task_id(ctx)
-    reason = _str_opt(ctx.body.get("reason")) or "update"
-    return WorkLedgerChanges(
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary=f"Person notified ({reason})",
-                details={"reason": reason},
-            ),
-        )
-    )
-
-
-def _handle_send_refused(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    task_id = _resolve_task_id(ctx)
-    refused_kind = _str_opt(ctx.body.get("refused_kind")) or ""
-    reason = _str_opt(ctx.body.get("reason")) or "refused"
-    return WorkLedgerChanges(
-        events=(
-            _event(
-                ctx,
-                task_id=task_id,
-                summary=f"Delivery of {refused_kind or 'frame'} refused ({reason})",
-                details={"refused_kind": refused_kind, "reason": reason},
-            ),
-        )
-    )
-
-
-def _record_future_step_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    """Shared handler for effects whose wire runtime belongs to Phase 4 Steps 4-8."""
-
-    owner_step = FUTURE_STEP_EFFECT_OWNERS.get(ctx.effect, "later Phase 4 step")
     task_id = _resolve_task_id(ctx)
     return WorkLedgerChanges(
         events=(
             _event(
                 ctx,
                 task_id=task_id,
-                summary=f"Recorded {ctx.effect} ({ctx.kind}; full flow owned by {owner_step})",
+                summary=f"Recorded {ctx.effect} ({ctx.kind}; owned by {owner_step})",
                 details={"owning_step": owner_step, "kind": ctx.kind},
             ),
         )
@@ -762,32 +515,34 @@ def _record_future_step_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
 
 
 LEDGER_EFFECT_HANDLERS: Mapping[str, EffectHandler] = {
+    # Step 3 production-wired concrete handlers
     "fact_recorded": _handle_ledger_fact,
     "question_closed": _handle_question_closed,
     "question_open": _handle_question_open,
     "question_answered": _handle_question_answered,
     "delegated_resolved": _handle_delegated_resolved,
-    "task_held": _handle_task_held,
-    "task_stopped": _handle_task_stopped,
-    "custody_confirmed": _handle_custody_confirmed,
-    "custody_lost": _handle_custody_lost,
-    "standin_holder": _handle_standin_holder,
-    "standin_progress": _handle_standin_progress,
-    "standin_returned": _handle_standin_returned,
-    "steering_received": _handle_steering_received,
     "report_received": _handle_report_received,
-    "access_wait_closed": _handle_access_wait_closed,
-    "form_wait_open": _handle_wait_open_generic("form", "request_id"),
-    "form_wait_closed": _handle_wait_closed_generic("form", "request_id"),
-    "setup_wait_open": _handle_wait_open_generic("setup", "request_id"),
-    "setup_wait_closed": _handle_wait_closed_generic("setup", "request_id"),
-    "person_notified": _handle_person_notified,
-    "send_refused": _handle_send_refused,
-    # Steps 4-8-owned effects mapped explicitly to the shared event-recording handler.
-    "access_wait_open": _record_future_step_effect,
-    "hold_account": _record_future_step_effect,
-    "coordination_wait_open": _record_future_step_effect,
-    "coordination_wait_closed": _record_future_step_effect,
+    # Lifecycle-owned effects (task state owned by admission/terminalization per C08)
+    "task_held": _record_event_only_effect,
+    "task_stopped": _record_event_only_effect,
+    "person_notified": _record_event_only_effect,
+    "send_refused": _record_event_only_effect,
+    # Step 4-8-owned effects mapped to shared event-only handler naming owning step (C10, C24)
+    "access_wait_closed": _record_event_only_effect,
+    "form_wait_open": _record_event_only_effect,
+    "form_wait_closed": _record_event_only_effect,
+    "setup_wait_open": _record_event_only_effect,
+    "setup_wait_closed": _record_event_only_effect,
+    "access_wait_open": _record_event_only_effect,
+    "steering_received": _record_event_only_effect,
+    "standin_holder": _record_event_only_effect,
+    "standin_progress": _record_event_only_effect,
+    "standin_returned": _record_event_only_effect,
+    "custody_confirmed": _record_event_only_effect,
+    "custody_lost": _record_event_only_effect,
+    "hold_account": _record_event_only_effect,
+    "coordination_wait_open": _record_event_only_effect,
+    "coordination_wait_closed": _record_event_only_effect,
 }
 
 
@@ -849,6 +604,7 @@ __all__ = [
     "FUTURE_STEP_EFFECT_OWNERS",
     "LEDGER_EFFECT_HANDLERS",
     "LEDGER_EFFECT_NONE",
+    "LIFECYCLE_EVENT_ONLY_OWNERS",
     "LedgerEffectContext",
     "build_ledger_effect_changes",
     "verify_ledger_effect_registry_coverage",

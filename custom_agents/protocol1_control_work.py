@@ -2035,7 +2035,6 @@ class Protocol1ControlCoordinator:
         """Apply one verified ``ledger.fact`` to this agent's ``WorkLedger`` without waking the model (A2)."""
 
         from custom_agents.work_ledger_effects import build_ledger_effect_changes
-        from storage.protocol1_replay_ledger import ReplayStatus
 
         team_id = str(getattr(agent, "team_id", "") or "").strip()
         expected_agent = (
@@ -2060,29 +2059,39 @@ class Protocol1ControlCoordinator:
         repo = getattr(manager, "runtime_state_store", None) or getattr(
             manager, "runtime_state_repository", None
         )
-        if repo is not None and callable(
+        if repo is None or not callable(
             getattr(repo, "commit_protocol1_replay_with_thread_changes", None)
         ):
-            status = await asyncio.to_thread(
-                repo.commit_protocol1_replay_with_thread_changes,
-                team_id=team_id,
-                owner_agent_id=self._agent_id,
-                replay_admission=replay_admission,
-                work_ledger_changes=changes,
-            )
-            self._logger.debug(
-                "Recorded ledger.fact into WorkLedger without waking model. "
-                "event=agent_ledger_fact_recorded team_id=%s agent_id=%s fact_id=%s "
-                "fact_type=%s task_id=%s status=%s",
+            self._logger.error(
+                "Cannot record ledger.fact because runtime_state_store lacks transactional replay commit. "
+                "event=agent_ledger_fact_store_unavailable team_id=%s agent_id=%s fact_id=%s fact_type=%s",
                 team_id,
                 self._agent_id,
                 decoded.fact_id,
                 decoded.fact_type,
-                decoded.task_id or "-",
-                getattr(status, "value", status),
             )
-            return status
-        return ReplayStatus.NEW
+            raise RuntimeError(
+                f"Agent {self._agent_id!r} cannot persist ledger.fact {decoded.fact_id!r} without runtime_state_store"
+            )
+        status = await asyncio.to_thread(
+            repo.commit_protocol1_replay_with_thread_changes,
+            team_id=team_id,
+            owner_agent_id=self._agent_id,
+            replay_admission=replay_admission,
+            work_ledger_changes=changes,
+        )
+        self._logger.debug(
+            "Recorded ledger.fact into WorkLedger without waking model. "
+            "event=agent_ledger_fact_recorded team_id=%s agent_id=%s fact_id=%s "
+            "fact_type=%s task_id=%s status=%s",
+            team_id,
+            self._agent_id,
+            decoded.fact_id,
+            decoded.fact_type,
+            decoded.task_id or "-",
+            getattr(status, "value", status),
+        )
+        return status
 
 
 # -- outbound agent helpers ---------------------------------------------------------
