@@ -503,6 +503,7 @@ def create_scheduled_job(
     target_agent_type: str = "",
     worker_policy_json: str = "",
     requirements_json: str = "",
+    action_type: str = "task",
 ) -> str | dict[str, Any]:
     """
     Create a new manager-owned ScheduledMessage tied to the current requester/session context.
@@ -524,6 +525,9 @@ def create_scheduled_job(
         return failed({"error": "Agent reference not set"})
     if not instruction.strip():
         return failed({"error": "instruction is required"})
+    normalized_action_type = str(action_type or "task").strip().lower()
+    if normalized_action_type not in {"task", "fixed_message"}:
+        return failed({"error": "action_type must be 'task' or 'fixed_message'."})
     current_owner, denial = _private_user_scope(agent, resource_name=_SCHEDULED_JOBS)
     if denial is not None:
         return failed(denial)
@@ -587,6 +591,8 @@ def create_scheduled_job(
             schedule_name=schedule_name.strip() or None,
             management_class=ScheduleManagementClass.USER,
             objective_id=resolved_objective_id,
+            action_type="fixed_message" if normalized_action_type == "fixed_message" else "task",
+            fixed_message_text=instruction.strip() if normalized_action_type == "fixed_message" else None,
             payload=Task(
                 task_type=MessageMetaType.REQUEST,
                 problem_statement=instruction.strip(),

@@ -218,6 +218,25 @@ class ScheduledMessage(BaseModel):
         default=None,
         description="Optional exact agent id that may claim this schedule when it fires. Prefer claim_named_agent_type for same-type failover.",
     )
+    action_type: Literal["task", "fixed_message"] = Field(
+        default="task",
+        description=(
+            "Whether firing runs a model task ('task', default) or delivers fixed_message_text "
+            "directly from team_services via person.notify(reason.code='fixed_reminder') without a model turn."
+        ),
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Exact reminder text sent directly from team_services when action_type == 'fixed_message'.",
+    )
+    fixed_message_attachments: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Optional wire attachment descriptors sent with a fixed_message reminder.",
+    )
+    fixed_message_edge_id: Optional[str] = Field(
+        default=None,
+        description="Optional gateway edge id recorded when a fixed_message schedule is installed.",
+    )
     install_mode: Literal["replace", "ensure", "refresh"] = Field(
         default="replace",
         description=(
@@ -306,6 +325,15 @@ class ScheduledMessage(BaseModel):
             raise ValueError(
                 "user-managed schedules cannot declare a system schedule kind"
             )
+        if self.action_type == "fixed_message":
+            if self.management_class == ScheduleManagementClass.SYSTEM:
+                raise ValueError(
+                    "system-managed schedules cannot use action_type='fixed_message'"
+                )
+            if not str(self.fixed_message_text or "").strip():
+                raise ValueError(
+                    "fixed_message schedules require non-empty fixed_message_text"
+                )
         return self
 
     @property

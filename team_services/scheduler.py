@@ -155,6 +155,12 @@ class SchedulerOperations:
         self._clock = clock
         self._logger = logger
         self._custody_repository = custody_repository
+        self._fixed_message_runner: Optional["FixedMessageScheduleRunner"] = None
+
+    def set_fixed_message_runner(self, runner: Optional["FixedMessageScheduleRunner"]) -> None:
+        """Attach the 0-turn fixed-message schedule runner executed on scheduler upkeep passes (A5, C07)."""
+
+        self._fixed_message_runner = runner
 
     def family(self) -> OperationFamily:
         return OperationFamily(
@@ -166,9 +172,11 @@ class SchedulerOperations:
         )
 
     async def maintain_permits(self) -> None:
-        """Issue or renew standing schedule permits for active schedules."""
+        """Issue or renew standing schedule permits and deliver due 0-turn fixed_message schedules."""
 
         await asyncio.to_thread(self.renew_permits)
+        if self._fixed_message_runner is not None:
+            await self._fixed_message_runner.run_due_pass()
 
     async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
         cancelled = Event()
@@ -709,7 +717,152 @@ class SchedulerOperations:
         )
 
 
+class FixedMessageScheduleRunner:
+    """Delivers due ``action_type='fixed_message'`` schedules directly from ``team_services`` (A5, C07).
+
+    Sends a signed durable ``person.notify`` (``reason={"source": "code", "code": "fixed_reminder"}``)
+    to the schedule's ``delivery_ref`` without issuing a ``task.request``, starting any agent,
+    or taking any model turn. Deterministic ``notice_id`` per ``(schedule_id, next_fire_at)``
+    makes retries idempotent at the outbox and gateway replay ledger.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: ScheduleStore,
+        team_id: str,
+        outbox_fn: Callable[[], Optional[Any]],
+        installation_fn: Callable[[], Optional[str]],
+        edges_fn: Callable[[], tuple[str, ...]],
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
+        self._store = store
+        self._team_id = team_id
+        self._outbox_fn = outbox_fn
+        self._installation_fn = installation_fn
+        self._edges_fn = edges_fn
+        self._clock = clock
+        self._logger = logger or logging.getLogger(__name__)
+
+    async def run_due_pass(self, *, max_batch: int = 50) -> list[str]:
+        """Claim, emit ``person.notify(fixed_reminder)``, and advance due ``fixed_message`` schedules."""
+
+        from custom_messages.wire.frame import body_model
+        from team_services.ledger_facts import normalize_fact_id
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            return []
+        claimer_id = f"team_services:{self._team_id}"
+        delivered: list[str] = []
+        for _ in range(max(1, int(max_batch))):
+            now = self._clock().astimezone(timezone.utc)
+            claimed = await asyncio.to_thread(
+                self._store.claim_next_due_fixed_message,
+                claimer_id=claimer_id,
+                team_id=self._team_id,
+                now=now,
+            )
+            if claimed is None:
+                break
+            schedule_id = str(claimed["schedule_id"])
+            claim_token = str(claimed.get("claim_token") or "")
+            due_at = str(claimed.get("next_fire_at") or now.isoformat())
+            schedule = await asyncio.to_thread(self._store.get_scheduled_message, schedule_id)
+            if schedule is None:
+                await asyncio.to_thread(
+                    self._store.release_claim,
+                    schedule_id,
+                    claim_token=claim_token,
+                    claimer_agent_id=claimer_id,
+                )
+                continue
+            delivery_ref = (
+                str(claimed.get("delivery_ref") or "").strip()
+                or str(getattr(getattr(schedule.payload_meta, "gateway_context", None), "delivery_ref", "") or "").strip()
+            )
+            edges = tuple(dict.fromkeys(str(e).strip() for e in self._edges_fn() if str(e).strip()))
+            edge_id = (schedule.fixed_message_edge_id or "").strip() or (edges[0] if edges else "")
+            if not delivery_ref or not edge_id:
+                self._logger.warning(
+                    "Skipping fixed_message schedule without delivery_ref or configured gateway edge. "
+                    "event=team_fixed_message_missing_route team=%s schedule_id=%s has_delivery_ref=%s has_edge=%s",
+                    self._team_id,
+                    schedule_id,
+                    bool(delivery_ref),
+                    bool(edge_id),
+                )
+                await asyncio.to_thread(
+                    self._store.release_claim,
+                    schedule_id,
+                    claim_token=claim_token,
+                    claimer_agent_id=claimer_id,
+                )
+                break
+            reminder_text = str(
+                schedule.fixed_message_text or getattr(schedule.payload, "problem_statement", "") or ""
+            ).strip()
+            if not reminder_text:
+                await asyncio.to_thread(
+                    self._store.update_after_fire,
+                    schedule_id,
+                    claim_token=claim_token,
+                    claimer_agent_id=claimer_id,
+                    due_at=due_at,
+                )
+                continue
+            notice_id = normalize_fact_id("fixed_reminder", schedule_id, due_at)
+            notify_body: dict[str, Any] = {
+                "notice_id": notice_id,
+                "recipient": {"type": "person", "delivery_ref": delivery_ref},
+                "text": reminder_text[:32768],
+                "urgency": "normal",
+                "reason": {"source": "code", "code": "fixed_reminder"},
+            }
+            conv_id = getattr(schedule.payload_meta, "conversation_id", None) if schedule.payload_meta else None
+            if isinstance(conv_id, str) and conv_id.strip():
+                notify_body["conversation_id"] = conv_id.strip()
+            if schedule.fixed_message_attachments:
+                notify_body["attachments"] = [dict(att) for att in schedule.fixed_message_attachments]
+            adapter, _ = body_model("person.notify")
+            validated = adapter.validate_python(notify_body).model_dump(mode="json", exclude_none=True)
+            await outbox.enqueue_and_publish(
+                kind="person.notify",
+                team=self._team_id,
+                body=validated,
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "edge",
+                    "id": edge_id,
+                },
+                agent=None,
+                authority=None,
+                correlation={"schedule_id": schedule_id, "notice_id": notice_id},
+            )
+            await asyncio.to_thread(
+                self._store.update_after_fire,
+                schedule_id,
+                claim_token=claim_token,
+                claimer_agent_id=claimer_id,
+                due_at=due_at,
+            )
+            delivered.append(schedule_id)
+            self._logger.info(
+                "Delivered 0-turn fixed_message schedule via person.notify(fixed_reminder). "
+                "event=team_fixed_message_schedule_delivered team=%s schedule_id=%s notice_id=%s edge_id=%s",
+                self._team_id,
+                schedule_id,
+                notice_id,
+                edge_id,
+            )
+        return delivered
+
+
 __all__ = [
+    "FixedMessageScheduleRunner",
     "PASS_LIMIT",
     "PermitPassResult",
     "RECHECK_REFUSED_AFTER",

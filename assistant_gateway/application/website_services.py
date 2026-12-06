@@ -1575,6 +1575,7 @@ class WebsiteOperationsApplication:
                     schedule_name=schedule.schedule_name,
                     objective_id=schedule.objective_id,
                     management_class=schedule.management_class.value,
+                    action_type=schedule.action_type,
                     system_schedule_kind=(
                         (schedule.system_schedule_kind or "unclassified")
                         if schedule.management_class == ScheduleManagementClass.SYSTEM

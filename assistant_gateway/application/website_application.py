@@ -595,6 +595,7 @@ class WebScheduleV1(WebsiteContractV1):
     schedule_name: str | None = None
     objective_id: str | None = None
     management_class: str
+    action_type: Literal["task", "fixed_message"] = "task"
     system_schedule_kind: str | None = None
     enabled: bool
     paused_until: datetime | None = None

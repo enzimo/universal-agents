@@ -707,6 +707,36 @@
     "ManagerEscalationContext": {
       "description": "Worker-origin metadata for manager-mediated escalation tasks.",
       "properties": {
+        "allow_free_text": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether free-text replies are allowed alongside choices on a task.question.",
+          "title": "Allow Free Text"
+        },
+        "can_answer": {
+          "anyOf": [
+            {
+              "enum": [
+                "lead",
+                "person"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Who the worker believes can answer a protocol 1 task.question ('lead' or 'person').",
+          "title": "Can Answer"
+        },
         "choice_mode": {
           "anyOf": [
             {
@@ -748,6 +778,36 @@
           "title": "Escalation Type",
           "type": "string"
         },
+        "for_person": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Whether a worker task.report requests telling the person something now.",
+          "title": "For Person"
+        },
+        "notice_urgency": {
+          "anyOf": [
+            {
+              "enum": [
+                "normal",
+                "urgent"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Urgency of a worker task.report(kind='notice').",
+          "title": "Notice Urgency"
+        },
         "original_requester": {
           "default": "worker_task",
           "description": "Origin class for work that did not necessarily start as a manager delegation.",
@@ -767,6 +827,25 @@
           },
           "title": "Proposed Config Changes",
           "type": "array"
+        },
+        "question_purpose_details": {
+          "additionalProperties": true,
+          "description": "Typed fields carried by the protocol 1 task.question purpose/deadline/assumption.",
+          "title": "Question Purpose Details",
+          "type": "object"
+        },
+        "question_purpose_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Protocol 1 task.question purpose.type (input, setup, scope, budget, coordination, help, outside_help).",
+          "title": "Question Purpose Type"
         },
         "reply_question_id": {
           "anyOf": [
@@ -1029,6 +1108,25 @@
           "description": "(optional) durable identifier for the conversation thread this message belongs to",
           "title": "Conversation Id"
         },
+        "decisions_ahead": {
+          "anyOf": [
+            {
+              "items": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional pre-approved team-lead decisions_ahead entries attached to a delegated Protocol 1 task.request (work.decisions_ahead).",
+          "title": "Decisions Ahead"
+        },
         "followup_to_task_id": {
           "anyOf": [
             {
@@ -1174,6 +1272,33 @@
           ],
           "default": null,
           "description": "Type of requester for task requests (user, agent, self, timer)"
+        },
+        "root_request_blob_ref": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Verified Protocol 1 work.root_request blob_ref propagated untouched across delegations.",
+          "title": "Root Request Blob Ref"
+        },
+        "root_request_context_text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Decoded read-only root request text for delegated workers (CG-4), rendered inside content fences.",
+          "title": "Root Request Context Text"
         },
         "to_agent_name": {
           "anyOf": [
@@ -1815,6 +1940,55 @@
           "title": "Attachments",
           "type": "array"
         },
+        "forward_note": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional short lead note (<=1000 chars) delivered alongside a forwarded subtask answer.",
+          "title": "Forward Note"
+        },
+        "forwarded_artifacts": {
+          "description": "Verified wire artifact attachment dicts copied verbatim from the forwarded subtask.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "title": "Forwarded Artifacts",
+          "type": "array"
+        },
+        "forwarded_from_task_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Subtask id whose result is passed on verbatim by code (0 rewrite turns).",
+          "title": "Forwarded From Task Id"
+        },
+        "forwarded_text_file": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Verified blob_ref of a file-form subtask answer forwarded without downloading or rewriting.",
+          "title": "Forwarded Text File"
+        },
         "message_class": {
           "const": "TaskAnswer",
           "default": "TaskAnswer",
@@ -2162,6 +2336,19 @@
           "title": "Interruption Count",
           "type": "integer"
         },
+        "ledger_snapshot": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ledger Snapshot"
+        },
         "prior_disposition": {
           "enum": [
             "not_started",
@@ -2376,6 +2563,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "A scheduled message that fires on this agent at a specified time, once or on a recurring basis.\n\nSchedules are persisted through the configured schedule repository backend\nso they survive agent restarts.\nWhen a schedule fires, its embedded Task payload is processed by the agent's LLM.\n\nScheduling modes (mutually exclusive):\n    - interval_ms: Fixed-interval repeat in milliseconds.\n    - cron_expression: Cron string (e.g. \"*/5 * * * *\") for complex schedules,\n      read in ``cron_timezone`` (\"0 9 * * *\" is 9:00 in that zone, across\n      daylight saving changes).\n\nAttributes:\n    schedule_id (str): Unique identifier for this schedule.\n    payload (Task): The Task to execute when the schedule fires.\n    interval_ms (Optional[int]): Fixed-interval repeat in milliseconds.\n    cron_expression (Optional[str]): Cron expression for complex scheduling.\n    repeat_count (Optional[int]): Number of times to fire. None = infinite, 1 = once.\n    next_fire_at (Optional[str]): ISO 8601 UTC timestamp of next scheduled fire.\n    created_at (str): ISO 8601 UTC timestamp of when this schedule was created.\n    enabled (bool): Whether this schedule is active. Can be paused without deleting.",
   "properties": {
+    "action_type": {
+      "default": "task",
+      "description": "Whether firing runs a model task ('task', default) or delivers fixed_message_text directly from team_services via person.notify(reason.code='fixed_reminder') without a model turn.",
+      "enum": [
+        "task",
+        "fixed_message"
+      ],
+      "title": "Action Type",
+      "type": "string"
+    },
     "claim_agent_id": {
       "anyOf": [
         {
@@ -2464,6 +2661,49 @@
       "default": null,
       "description": "Explicit ISO 8601 UTC expiration timestamp. Expired schedules are pruned and not fired.",
       "title": "Expires At Utc"
+    },
+    "fixed_message_attachments": {
+      "anyOf": [
+        {
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional wire attachment descriptors sent with a fixed_message reminder.",
+      "title": "Fixed Message Attachments"
+    },
+    "fixed_message_edge_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional gateway edge id recorded when a fixed_message schedule is installed.",
+      "title": "Fixed Message Edge Id"
+    },
+    "fixed_message_text": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Exact reminder text sent directly from team_services when action_type == 'fixed_message'.",
+      "title": "Fixed Message Text"
     },
     "install_mode": {
       "default": "replace",

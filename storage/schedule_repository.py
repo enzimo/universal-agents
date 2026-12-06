@@ -68,6 +68,7 @@ SCHEDULE_COLUMNS: tuple[str, ...] = (
     "owner_vouched",
     "owner_permit_json",
     "delivery_ref",
+    "action_type",
 )
 
 
@@ -99,6 +100,7 @@ SCHEDULE_ROW_FIELDS: tuple[str, ...] = (
     "owner_permit_json",
     "run_permit_refusal",
     "delivery_ref",
+    "action_type",
 )
 
 
@@ -199,6 +201,27 @@ class ScheduleRepository(Protocol):
         parallel_thread: Optional[bool] = None,
     ) -> Optional[dict]: ...
 
+    def _fixed_message_claim_eligibility_sql(self, *, filter_team: bool) -> str:
+        team_clause = (
+            f"AND (claim_team_id IS NULL OR claim_team_id = {self._dialect.bind})"
+            if filter_team
+            else ""
+        )
+        return f"""
+            enabled = 1
+            AND COALESCE(action_type, 'task') = 'fixed_message'
+            AND (remaining_count IS NULL OR remaining_count > 0)
+            AND (paused_until IS NULL OR paused_until <= {self._dialect.bind})
+            AND next_fire_at <= {self._dialect.bind}
+            AND (expires_at_utc IS NULL OR expires_at_utc > {self._dialect.bind})
+            AND (
+                claimed_by_agent_id IS NULL
+                OR claim_expires_at IS NULL
+                OR claim_expires_at <= {self._dialect.bind}
+            )
+            {team_clause}
+        """
+
     def release_claim(
         self,
         *,
@@ -264,6 +287,8 @@ _SCHEDULE_COLUMN_MIGRATIONS: dict[str, str] = {
     # Opaque protocol 1 delivery reference supplied by schedules.install
     # (used by schedules.list chat filtering alongside legacy session_key).
     "delivery_ref": "TEXT",
+    # Schedule action kind: 'task' (model turn, default) or 'fixed_message' (0-turn team_services reminder, A5).
+    "action_type": "TEXT NOT NULL DEFAULT 'task'",
 }
 
 
@@ -318,7 +343,8 @@ class _RelationalScheduleRepository:
                         parallel_thread INTEGER NOT NULL DEFAULT 0,
                         owner_vouched INTEGER NOT NULL DEFAULT 0,
                         owner_permit_json TEXT,
-                        delivery_ref TEXT
+                        delivery_ref TEXT,
+                        action_type TEXT NOT NULL DEFAULT 'task'
                     )
                     """
                 )
@@ -546,6 +572,7 @@ class _RelationalScheduleRepository:
     def _claim_eligibility_sql(self) -> str:
         return f"""
             enabled = 1
+            AND COALESCE(action_type, 'task') = 'task'
             AND (remaining_count IS NULL OR remaining_count > 0)
             AND (paused_until IS NULL OR paused_until <= {self._dialect.bind})
             AND next_fire_at <= {self._dialect.bind}
@@ -593,6 +620,27 @@ class _RelationalScheduleRepository:
             claimer_team_id,
         )
 
+
+    def _fixed_message_claim_eligibility_sql(self, *, filter_team: bool) -> str:
+        team_clause = (
+            f"AND (claim_team_id IS NULL OR claim_team_id = {self._dialect.bind})"
+            if filter_team
+            else ""
+        )
+        return f"""
+            enabled = 1
+            AND COALESCE(action_type, 'task') = 'fixed_message'
+            AND (remaining_count IS NULL OR remaining_count > 0)
+            AND (paused_until IS NULL OR paused_until <= {self._dialect.bind})
+            AND next_fire_at <= {self._dialect.bind}
+            AND (expires_at_utc IS NULL OR expires_at_utc > {self._dialect.bind})
+            AND (
+                claimed_by_agent_id IS NULL
+                OR claim_expires_at IS NULL
+                OR claim_expires_at <= {self._dialect.bind}
+            )
+            {team_clause}
+        """
 
     def release_claim(
         self,
@@ -923,6 +971,55 @@ class SqliteScheduleRepository(_RelationalScheduleRepository):
             conn.commit()
         return dict(claimed) if claimed else None
 
+    def claim_next_due_fixed_message(
+        self,
+        *,
+        now_iso: str,
+        claim_expires_at: str,
+        claimer_id: str,
+        claim_token: str,
+        team_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Atomically claim the earliest due ``fixed_message`` schedule for 0-turn delivery in team_services (A5, C07)."""
+
+        params: tuple[Any, ...] = (now_iso, now_iso, now_iso, now_iso)
+        if team_id is not None:
+            params = (*params, team_id)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                f"""
+                SELECT * FROM scheduled_messages
+                 WHERE {self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)}
+                 ORDER BY next_fire_at ASC LIMIT 1
+                """,
+                params,
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            schedule_id = str(row["schedule_id"])
+            cursor = conn.execute(
+                f"""
+                UPDATE scheduled_messages
+                   SET claimed_by_agent_id = {self._dialect.bind},
+                       claim_token = {self._dialect.bind},
+                       claim_expires_at = {self._dialect.bind},
+                       claimed_at = {self._dialect.bind}
+                 WHERE schedule_id = {self._dialect.bind}
+                """,
+                (claimer_id, claim_token, claim_expires_at, now_iso, schedule_id),
+            )
+            if cursor.rowcount <= 0:
+                conn.rollback()
+                return None
+            claimed = conn.execute(
+                f"SELECT * FROM scheduled_messages WHERE schedule_id = {self._dialect.bind}",
+                (schedule_id,),
+            ).fetchone()
+            conn.commit()
+        return dict(claimed) if claimed else None
+
 
 class PostgresScheduleRepository(_RelationalScheduleRepository):
     """Postgres implementation for scheduled-message persistence."""
@@ -1067,6 +1164,55 @@ class PostgresScheduleRepository(_RelationalScheduleRepository):
                     now_iso,
                     schedule_id,
                 ),
+            )
+            if cursor.rowcount <= 0:
+                conn.rollback()
+                return None
+            claimed = conn.execute(
+                f"SELECT * FROM scheduled_messages WHERE schedule_id = {self._dialect.bind}",
+                (schedule_id,),
+            ).fetchone()
+            conn.commit()
+        return dict(claimed) if claimed else None
+
+    def claim_next_due_fixed_message(
+        self,
+        *,
+        now_iso: str,
+        claim_expires_at: str,
+        claimer_id: str,
+        claim_token: str,
+        team_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Atomically claim the earliest due ``fixed_message`` schedule for 0-turn delivery in team_services (A5, C07)."""
+
+        params: tuple[Any, ...] = (now_iso, now_iso, now_iso, now_iso)
+        if team_id is not None:
+            params = (*params, team_id)
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM scheduled_messages
+                 WHERE {self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)}
+                 ORDER BY next_fire_at ASC LIMIT 1
+                 FOR UPDATE SKIP LOCKED
+                """,
+                params,
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return None
+            schedule_id = str(row["schedule_id"])
+            cursor = conn.execute(
+                f"""
+                UPDATE scheduled_messages
+                   SET claimed_by_agent_id = {self._dialect.bind},
+                       claim_token = {self._dialect.bind},
+                       claim_expires_at = {self._dialect.bind},
+                       claimed_at = {self._dialect.bind}
+                 WHERE schedule_id = {self._dialect.bind}
+                """,
+                (claimer_id, claim_token, claim_expires_at, now_iso, schedule_id),
             )
             if cursor.rowcount <= 0:
                 conn.rollback()

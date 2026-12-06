@@ -91,7 +91,7 @@ from team_services.memory import MemoryOperations
 from team_services.objectives import ObjectiveOperations
 from team_services.partitions import PartitionService
 from team_services.relays import Relays
-from team_services.scheduler import SCHEDULER_ADDRESS, SchedulerOperations
+from team_services.scheduler import FixedMessageScheduleRunner, SCHEDULER_ADDRESS, SchedulerOperations
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
 from team_services.person_standing import PersonStandingOperations
 from team_services.person_steering import PersonSteeringService
@@ -552,6 +552,18 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        if scheduler is not None:
+            scheduler.set_fixed_message_runner(
+                FixedMessageScheduleRunner(
+                    store=schedule_store,
+                    team_id=team_id,
+                    outbox_fn=lambda: shared_outbox,
+                    installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+                    edges_fn=_gateway_edges,
+                    clock=clock,
+                    logger=_LOGGER,
+                )
+            )
         objective_repository = create_objective_repository(storage_settings=storage, logger=_LOGGER)
         team_view_writer = TeamViewWriter(
             team_id=team_id,

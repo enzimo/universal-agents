@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 import logging
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 from assistant_gateway.application.delivery_service import GatewayDeliveryService
@@ -61,6 +61,7 @@ class GatewayScheduleCreateRequest:
     session_key: str | None = None
     interval_seconds: int | None = None
     cron_expression: str | None = None
+    action_type: Literal["task", "fixed_message"] = "task"
     route: GatewayRequestRoute = GatewayRequestRoute()
 
 
@@ -86,11 +87,18 @@ class GatewayScheduleView:
     seen_version: str
     worker: dict[str, Any]
     invalid_time_fields: tuple[str, ...] = ()
+    # 'task' (runs an agent turn) or 'fixed_message' (0-turn reminder from team_services, A5).
+    action_type: Literal["task", "fixed_message"] = "task"
     # The chat the list was asked for; None for a person's list across chats.
     session_key: str | None = None
 
     @classmethod
     def from_wire(cls, row: dict[str, Any], *, session_key: str | None = None) -> "GatewayScheduleView":
+        raw_action = row.get("action")
+        raw_type = str(raw_action.get("type") or "task") if isinstance(raw_action, dict) else "task"
+        action_type: Literal["task", "fixed_message"] = (
+            "fixed_message" if raw_type == "fixed_message" else "task"
+        )
         return cls(
             schedule_id=row["schedule_id"], schedule_name=row.get("name"),
             management_class=ScheduleManagementClass(row["management_class"]),
@@ -98,6 +106,7 @@ class GatewayScheduleView:
             enabled=bool(row["enabled"]), paused_until=row.get("paused_until"), next_fire_at=row.get("next_fire_at"),
             instruction_preview=str(row.get("instruction_preview") or ""), seen_version=row["seen_version"],
             worker=dict(row["worker"]), invalid_time_fields=tuple(row.get("invalid_time_fields", ())),
+            action_type=action_type,
             session_key=session_key,
         )
 
@@ -216,6 +225,11 @@ class GatewayScheduleApplication:
             timing = {"kind": "interval", "interval_ms": int(request.interval_seconds) * 1000}
         else:
             raise ScheduleControlRefused("invalid_request", "A schedule needs an interval or a cron expression.")
+        action_obj: dict[str, Any] = (
+            {"type": "fixed_message", "text": {"type": "inline", "text": request.instruction.strip()}}
+            if request.action_type == "fixed_message"
+            else {"type": "task", "instruction": {"type": "inline", "text": request.instruction.strip()}}
+        )
         body: dict[str, Any] = {
             "schedule_id": schedule_id,
             "mode": "create",
@@ -224,7 +238,7 @@ class GatewayScheduleApplication:
             "timing": timing,
             "repeat_count": 0,
             "enabled": True,
-            "action": {"type": "task", "instruction": {"type": "inline", "text": request.instruction.strip()}},
+            "action": action_obj,
             "run_notes": {"schedule_kind": "", "policy": {"notify": "on_change", "notify_on_failure": False}},
         }
         if self._delivery_refs is not None:

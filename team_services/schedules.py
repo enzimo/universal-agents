@@ -187,8 +187,13 @@ class ScheduleOperations:
         if verified.frame.kind == "schedules.install":
             body = verified.raw["body"]
             action_spec = body.get("action")
-            if isinstance(action_spec, dict) and action_spec.get("type") == "task":
-                instruction_content = action_spec.get("instruction")
+            if isinstance(action_spec, dict):
+                if action_spec.get("type") == "task":
+                    instruction_content = action_spec.get("instruction")
+                elif action_spec.get("type") == "fixed_message":
+                    instruction_content = action_spec.get("text")
+                else:
+                    instruction_content = None
                 if isinstance(instruction_content, dict) and instruction_content.get("type") == "blob":
                     try:
                         resolved_instruction = await self._decode_blob_instruction(instruction_content)
@@ -549,22 +554,43 @@ class ScheduleOperations:
             system_kind = SystemScheduleKind(body.get("system_schedule_kind") or "unclassified")
 
         action_spec = body["action"]
-        if action_spec["type"] == "fixed_message":
-            raise ScheduleInstallRefused(
-                "invalid_request",
-                "Fixed-message schedules without a model turn are not supported by this runtime yet.",
-            )
-        instruction_content = action_spec["instruction"]
-        if instruction_content["type"] == "inline":
-            instruction = str(instruction_content["text"])
-        else:
-            if resolved_instruction is None:
+        action_type = str(action_spec["type"])
+        fixed_message_text: Optional[str] = None
+        fixed_message_attachments: Optional[list[dict[str, Any]]] = None
+        if action_type == "fixed_message":
+            if management_class == ScheduleManagementClass.SYSTEM:
                 raise ScheduleInstallRefused(
-                    "invalid_request", "Blob-backed schedule instructions must be resolved before saving."
+                    "invalid_request",
+                    "System-managed schedules cannot use action.type='fixed_message'.",
                 )
-            instruction = resolved_instruction
-        if not instruction.strip():
-            raise ScheduleInstallRefused("invalid_request", "Schedule instruction must not be empty.")
+            text_content = action_spec["text"]
+            if text_content["type"] == "inline":
+                fixed_message_text = str(text_content["text"])
+            else:
+                if resolved_instruction is None:
+                    raise ScheduleInstallRefused(
+                        "invalid_request",
+                        "Blob-backed fixed_message text must be resolved before saving.",
+                    )
+                fixed_message_text = resolved_instruction
+            if not fixed_message_text.strip():
+                raise ScheduleInstallRefused("invalid_request", "Fixed reminder text must not be empty.")
+            raw_attachments = action_spec.get("attachments")
+            if isinstance(raw_attachments, list) and raw_attachments:
+                fixed_message_attachments = [dict(item) for item in raw_attachments if isinstance(item, dict)]
+            instruction = fixed_message_text.strip()
+        else:
+            instruction_content = action_spec["instruction"]
+            if instruction_content["type"] == "inline":
+                instruction = str(instruction_content["text"])
+            else:
+                if resolved_instruction is None:
+                    raise ScheduleInstallRefused(
+                        "invalid_request", "Blob-backed schedule instructions must be resolved before saving."
+                    )
+                instruction = resolved_instruction
+            if not instruction.strip():
+                raise ScheduleInstallRefused("invalid_request", "Schedule instruction must not be empty.")
 
         timing = body["timing"]
         timing_kind = timing["kind"]
@@ -706,12 +732,20 @@ class ScheduleOperations:
                 heartbeat_source_id=heartbeat_source_id,
             ),
         )
+        if action_type == "fixed_message" and not delivery_ref:
+            raise ScheduleInstallRefused(
+                "invalid_request",
+                "Fixed-message schedules require deliver_to.delivery_ref so team_services knows where to deliver the reminder.",
+            )
         schedule = ScheduledMessage(
             schedule_id=schedule_id,
             schedule_name=schedule_name,
             management_class=management_class,
             system_schedule_kind=system_kind,
             objective_id=body.get("objective_id"),
+            action_type="fixed_message" if action_type == "fixed_message" else "task",
+            fixed_message_text=fixed_message_text.strip() if fixed_message_text is not None else None,
+            fixed_message_attachments=fixed_message_attachments,
             payload=Task(
                 task_type=MessageMetaType.REQUEST,
                 problem_statement=instruction.strip(),
@@ -728,8 +762,8 @@ class ScheduleOperations:
             enabled=bool(body["enabled"]),
             schedule_memory=schedule_memory,
             claim_team_id=person.team_id,
-            claim_named_agent_type=agent_type,
-            claim_agent_id=agent_id,
+            claim_named_agent_type=None if action_type == "fixed_message" else agent_type,
+            claim_agent_id=None if action_type == "fixed_message" else agent_id,
         )
         return schedule, delivery_ref
 
@@ -930,12 +964,11 @@ class ScheduleOperations:
             worker["not_running_since"] = _timestamp(worker["not_running_since"])
         if "not_running_explanation" in worker:
             worker["not_running_explanation"] = {"type": "inline", "text": worker["not_running_explanation"]}
+        sched_action_type = getattr(schedule, "action_type", "task") or "task"
         row: dict[str, Any] = {
             "schedule_id": schedule.schedule_id,
             "management_class": schedule.management_class.value,
-            # A stored schedule's payload is always a task for a model turn (ScheduledMessage.payload);
-            # no stored schedule sends a fixed message.
-            "action": {"type": "task"},
+            "action": {"type": sched_action_type},
             "timing": _timing(schedule),
             "enabled": bool(schedule.enabled),
             "timing_revision": int(getattr(schedule, "timing_revision", 0) or 0),
@@ -948,7 +981,12 @@ class ScheduleOperations:
             row["name"] = self._bounded(schedule, "name", schedule.schedule_name)
         if schedule.objective_id:
             row["objective_id"] = schedule.objective_id
-        preview = " ".join(str(schedule.payload.problem_statement or "").split())
+        raw_preview = (
+            schedule.fixed_message_text
+            if sched_action_type == "fixed_message" and schedule.fixed_message_text
+            else schedule.payload.problem_statement
+        )
+        preview = " ".join(str(raw_preview or "").split())
         if preview:
             row["instruction_preview"] = preview[:_PREVIEW_MAX]
         self._wire_times(schedule, row, worker)

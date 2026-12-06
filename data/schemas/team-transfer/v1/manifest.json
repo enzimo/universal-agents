@@ -116,7 +116,7 @@
     {
       "filename": "GrantV1.schema.json",
       "model": "GrantV1",
-      "sha256": "3bf0130dade9a81755fc208bc3dc6364b82a9974e521cfd47a2e249bf4e58da6"
+      "sha256": "2babcb9dc80fe63226fed8d2cb74c185a23b8b8e0a649795d5ebd97c628fc1a5"
     },
     {
       "filename": "DataFolderRecordV1.schema.json",
@@ -156,7 +156,7 @@
     {
       "filename": "ScheduledMessage.schema.json",
       "model": "ScheduledMessage",
-      "sha256": "ea642de1921b8ac11d51178e36eb8c06c901a8b23f9b1a4cf10fb7dd230f8669"
+      "sha256": "3b2bcde7d064b37b8f2ca9d913eb1902f8b503f178ea406c2af4f8938eddbd8c"
     },
     {
       "filename": "ScheduleWorkerBindingV1.schema.json",
@@ -282,7 +282,7 @@
         "AccountSharingV1"
       ],
       "record_model": "AccessRecordV1",
-      "schema_version": 5
+      "schema_version": 6
     },
     {
       "name": "objectives",
@@ -302,7 +302,7 @@
         "WorkerPoolLimitV1"
       ],
       "record_model": "ScheduleTransferRecordV2",
-      "schema_version": 9
+      "schema_version": 10
     },
     {
       "name": "pinned_memory",

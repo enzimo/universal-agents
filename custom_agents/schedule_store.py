@@ -518,6 +518,7 @@ def _definition_columns(msg: "ScheduledMessage", *, remaining_count: Optional[in
         "claim_agent_id": msg.claim_agent_id,
         "owner_canonical_user_id": owner_canonical_user_id_for_schedule(msg),
         "parallel_thread": 1 if schedule_runs_in_parallel_lane(msg.payload_meta) else 0,
+        "action_type": getattr(msg, "action_type", "task") or "task",
     }
 
 
@@ -1918,6 +1919,34 @@ class ScheduleStore:
             )
         except Exception as e:
             self._logger.error(f"Failed to claim next due schedule: {e}")
+            return None
+
+    def claim_next_due_fixed_message(
+        self,
+        *,
+        claimer_id: str,
+        team_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+        claim_ttl_seconds: int = DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
+    ) -> Optional[dict]:
+        """Claim the earliest due ``fixed_message`` schedule for 0-turn delivery from team_services (A5, C07)."""
+
+        now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        claim_expires_at = (
+            now_dt + timedelta(seconds=max(1, int(claim_ttl_seconds)))
+        ).isoformat()
+        claim_token = new_id("sched_fm_claim")
+        try:
+            self.prune_expired(now=now_dt)
+            return self._repository.claim_next_due_fixed_message(
+                now_iso=now_dt.isoformat(),
+                claim_expires_at=claim_expires_at,
+                claimer_id=claimer_id,
+                claim_token=claim_token,
+                team_id=team_id,
+            )
+        except Exception as exc:
+            self._logger.error(f"Failed to claim next due fixed_message schedule: {exc}")
             return None
 
     def release_claim(

@@ -197,7 +197,8 @@ class AccessSection:
     # 3: blocks name the operations as this version calls them (RENAMED_OPERATIONS).
     # 4: account links carry purpose (account or gate).
     # 5: GrantV1 carries optional for_agent_type for person one-time grants.
-    schema_version: ClassVar[int] = 5
+    # 6: GrantV1 carries optional action_digest and custody_token for one-time action binding (C02).
+    schema_version: ClassVar[int] = 6
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = AccessRecordV1
@@ -910,6 +911,7 @@ def _upgrade_v4_to_v5(records: SectionRecords) -> SectionRecords:
 
 SECTION_UPGRADES[(AccessSection.name, 3, AccessSection.schema_version)] = _upgrade_v3_to_v4
 SECTION_UPGRADES[(AccessSection.name, 4, AccessSection.schema_version)] = _upgrade_v4_to_v5
+SECTION_UPGRADES[(AccessSection.name, 5, AccessSection.schema_version)] = _upgrade_v4_to_v5
 TEAM_ID_RENAMES[AccessSection.name] = _renamed_access
 
 __all__ = ["AccessKind", "AccessRecordV1", "AccessSection", "RENAMED_OPERATIONS", "known_agent_types"]

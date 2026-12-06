@@ -3051,6 +3051,24 @@ class GatewayProtocol1WorkBridge:
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
         is_lead, is_team_services, _ = _sender_role_flags(verified)
+        reason_obj = body.get("reason")
+        if (
+            isinstance(reason_obj, Mapping)
+            and reason_obj.get("source") == "code"
+            and reason_obj.get("code") == "fixed_reminder"
+        ):
+            # A5 / C12 (B13): Only team_services may send code-generated fixed_reminder notifications.
+            if not is_team_services:
+                self._logger.warning(
+                    "Gateway refused person.notify(fixed_reminder) from unauthorized non-team_services sender. "
+                    "event=gateway_edge_fixed_reminder_sender_refused task_id=%s message_id=%s issuer_runtime=%s",
+                    task_id or "-",
+                    verified.frame.message_id,
+                    verified.frame.issuer.runtime,
+                )
+                raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
+            if not delivery_ref:
+                raise DeliveryRefused("task_unknown", task_id=task_id or None)
         if str(recipient.get("type") or "") == "administrators":
             if not (is_team_services or is_lead):
                 self._logger.warning(
