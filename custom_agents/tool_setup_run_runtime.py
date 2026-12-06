@@ -116,6 +116,7 @@ from custom_agents.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_STOPPED,
     RUN_WAITING,
+    TASK_ENDED_STOP_REASON,
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
     WAITING,
@@ -439,7 +440,7 @@ async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
             return False
         task_info = await manager.operations_runtime.run(manager.get_task_info, run.task_id)
         if task_info is None or await manager.operations_runtime.run(manager.is_terminal_state, task_info.state):
-            await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": "task_ended"}))
+            await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": TASK_ENDED_STOP_REASON}))
             logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
             return False
         for piece in openable(run):

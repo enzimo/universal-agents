@@ -97,6 +97,7 @@ SETTLED = frozenset({DONE, SKIPPED})
 RUN_WAITING = "waiting"
 RUN_FINISHED = "finished"
 RUN_STOPPED = "stopped"
+TASK_ENDED_STOP_REASON = "task_ended"
 RunStatus = Literal["waiting", "finished", "stopped"]
 
 # Why a page may be offered again: it expired, or nobody watched it after a gateway restart.
@@ -619,6 +620,7 @@ __all__ = [
     "RUN_STOPPED",
     "RUN_WAITING",
     "RunPieceV1",
+    "TASK_ENDED_STOP_REASON",
     "TOOL_SETUP_RUN_KIND",
     "TOOL_SETUP_RUN_RESPONSE_KIND",
     "ToolSetupRunV1",

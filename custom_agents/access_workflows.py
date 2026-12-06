@@ -655,7 +655,16 @@ class AccessWorkflowService:
                 record = self.repository.get(workflow_id)
                 if record is None or record.terminal:
                     return record
-                if any(step.state is WorkflowStepState.COMPLETE for step in record.steps):
+                complete_step_ids = [
+                    step.step_id for step in record.steps if step.state is WorkflowStepState.COMPLETE
+                ]
+                if complete_step_ids:
+                    logger.warning(
+                        "Skipped cancelling an aborted workflow because at least one step is already complete; "
+                        "leaving it open. event=workflow_cancel_aborted_kept_open workflow_id=%s complete_step_ids=%s",
+                        workflow_id,
+                        ",".join(complete_step_ids),
+                    )
                     return record
                 now = utc_now()
                 pairs = [self._cancel_aborted_step(step, now=now, summary=summary) for step in record.steps]
