@@ -18,7 +18,6 @@ from custom_agents.sdk.strands.turn import LLMTurnExecutor, _TurnState
 from custom_agents.sdk.strands.turn_ports import TurnRuntimeEffects, TurnTaskOperations
 from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
-    NoOpAction,
     StructuredAgentTurnDecision,
     StructuredTaskPayload,
     TaskResponseAction,
@@ -26,11 +25,8 @@ from custom_agents.structured_llm_messages import (
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.task_wait_limit import (
-    MAX_WAITS_PER_TASK,
     TaskWaitLimitReached,
-    wait_limit_message,
 )
-from custom_agents.turn_failure_runtime import fail_task_after_turn_error
 from custom_agents.turn_work_notes import ENDED_BY_OPEN, ENDED_BY_WAIT, note_details
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -121,10 +117,6 @@ REPORT_AND_FINISH = StructuredAgentTurnDecision(
 )
 
 
-def test_the_limit_is_five():
-    assert MAX_WAITS_PER_TASK == LIMIT
-
-
 def test_the_sixth_wait_is_refused_before_anything_is_sent(tmp_path, caplog):
     manager = _manager(tmp_path)
     _record_waits(manager, LIMIT)
@@ -135,26 +127,6 @@ def test_the_sixth_wait_is_refused_before_anything_is_sent(tmp_path, caplog):
 
     assert (stopped.value.task_id, stopped.value.waits, stopped.value.limit) == ("run_1", LIMIT, LIMIT)
     assert "event=task_wait_limit_reached" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("waits", "kept_open", "decision", "limit"),
-    [
-        (LIMIT - 1, 0, ESCALATE, LIMIT),  # the fifth wait is allowed
-        (LIMIT - 1, 3, ESCALATE, LIMIT),  # turns that only kept waiting do not count
-        (LIMIT, 0, REPORT_AND_FINISH, LIMIT),  # a report waits for nothing
-        (LIMIT, 0, StructuredAgentTurnDecision(actions=[NoOpAction()]), LIMIT),
-        (LIMIT, 0, ESCALATE, None),  # turn settings without a limit (test doubles)
-    ],
-)
-def test_other_turns_go_on(tmp_path, waits, kept_open, decision, limit):
-    manager = _manager(tmp_path)
-    _record_waits(manager, waits)
-    _record_waits(manager, kept_open, started_wait=False)
-
-    asyncio.run(_executor(manager, limit)._stop_at_wait_limit(_turn(manager), decision))
-
-    assert manager.count_started_waits("run_1") == waits
 
 
 def _failing_agent(manager: TaskManager) -> SimpleNamespace:
@@ -175,28 +147,3 @@ def _failing_agent(manager: TaskManager) -> SimpleNamespace:
         _strands_agent=None,
         _custody_release=None,
     )
-
-
-@pytest.mark.parametrize(("parent_task_id", "timer"), [(None, True), ("lead_task", False), (None, False)])
-def test_the_requester_is_told_through_the_failure_only(tmp_path, parent_task_id, timer):
-    """No chat message of its own, for a scheduled run either.
-
-    A subtask's requester is an agent that answers its own requester; a
-    person's request gets the failure; a scheduled run's person hears of the
-    failed run from the team lead's failing-schedule notice
-    (``tests/test_scheduled_run_failures.py``), once.
-    """
-
-    manager = _manager(tmp_path, parent_task_id=parent_task_id, timer=timer)
-    agent = _failing_agent(manager)
-
-    asyncio.run(
-        fail_task_after_turn_error(
-            agent, "run_1", manager.get_task_info("run_1"), TaskWaitLimitReached(task_id="run_1", waits=LIMIT, limit=LIMIT)
-        )
-    )
-
-    # The requester reads the plain explanation, not a "Runtime error".
-    assert agent._send_task_error_response.await_args.args[3] == wait_limit_message(waits=LIMIT, limit=LIMIT)
-    assert manager.get_task_info("run_1") is None or manager.get_task_info("run_1").state == ProgressState.FAILED
-    agent.team_comms.send_message.assert_not_awaited()

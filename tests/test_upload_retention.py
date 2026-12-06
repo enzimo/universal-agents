@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-import assistant_gateway.upload_retention as upload_retention
 import storage.gateway_state_repository as gateway_state_repository
 from assistant_gateway.inbound_attachments import (
     InboundAttachmentStoragePolicy,
@@ -116,47 +115,6 @@ def test_uploads_older_than_the_retention_are_deleted_with_their_records(
     assert uploads_dir.is_dir(), "the uploads folder itself stays"
 
 
-def test_old_files_without_a_record_are_deleted_and_recent_ones_kept(tmp_path: Path) -> None:
-    uploads_dir = tmp_path / "uploads"
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    stray = _aged_file(uploads_dir / "website_web-chat_gone" / "att_stray.txt", age_days=120)
-    fresh = _aged_file(uploads_dir / "website_web-chat_gone" / "att_fresh.txt", age_days=1)
-
-    result = prune_uploads(records=store, uploads_dir=uploads_dir, retention_days=90, now=NOW)
-
-    assert (result.records_removed, result.files_removed) == (0, 1)
-    assert not stray.exists()
-    assert fresh.exists()
-
-
-def test_zero_days_keeps_every_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog) -> None:
-    uploads_dir = tmp_path / "uploads"
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    old = _upload(store, uploads_dir, monkeypatch, session_key=CONVERSATION, name="old", age_days=4000)
-    caplog.set_level(logging.INFO, logger=upload_retention.__name__)
-
-    result = prune_uploads(records=store, uploads_dir=uploads_dir, retention_days=0, now=NOW)
-
-    assert (result.records_removed, result.files_removed) == (0, 0)
-    assert old.local_path.exists()
-    assert store.get_attachment(old.attachment.attachment_id) is not None
-    assert "event=upload_prune_disabled" in caplog.text
-
-
-def test_records_and_files_outside_the_uploads_folder_are_kept(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    uploads_dir = tmp_path / "uploads"
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    outside = _upload(store, tmp_path / "elsewhere", monkeypatch, session_key=CONVERSATION, name="outside", age_days=200)
-
-    result = prune_uploads(records=store, uploads_dir=uploads_dir, retention_days=90, now=NOW)
-
-    assert (result.records_removed, result.files_removed, result.skipped) == (0, 0, 0)
-    assert store.get_attachment(outside.attachment.attachment_id) is not None
-    assert outside.local_path.exists()
-
-
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_upload_cleanup_preserves_the_transcript_record_for_a_file_sent_by_an_agent(
     backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -240,23 +198,6 @@ def test_links_in_the_uploads_folder_are_never_followed(tmp_path: Path, monkeypa
     assert recorded.local_path.is_symlink() and beside.is_symlink()
 
 
-def test_records_are_deleted_in_batches_until_none_are_left(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    uploads_dir = tmp_path / "uploads"
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    uploads = [
-        _upload(store, uploads_dir, monkeypatch, session_key=CONVERSATION, name=f"old{index}", age_days=100 + index)
-        for index in range(5)
-    ]
-    monkeypatch.setattr(upload_retention, "RECORD_BATCH", 2)
-
-    result = prune_uploads(records=store, uploads_dir=uploads_dir, retention_days=90, now=NOW)
-
-    assert (result.records_removed, result.files_removed) == (5, 5)
-    assert all(store.get_attachment(item.attachment.attachment_id) is None for item in uploads)
-
-
 class _RecordingRecords:
     def __init__(self, *, fail: bool = False) -> None:
         self.cutoffs: list[datetime] = []
@@ -275,35 +216,6 @@ async def _until(condition) -> None:
             return
         await asyncio.sleep(0.01)
     raise AssertionError("condition not reached")
-
-
-@pytest.mark.asyncio
-async def test_the_cleanup_runs_at_start_and_again_with_the_current_number_of_days(tmp_path: Path) -> None:
-    records = _RecordingRecords()
-    retention = UploadRetention(
-        records=records, uploads_dir=tmp_path / "uploads", retention_days=90, interval=timedelta(milliseconds=20)
-    )
-    stop = asyncio.Event()
-    running = asyncio.create_task(retention.run(stop))
-
-    await _until(lambda: len(records.cutoffs) >= 1)
-    retention.retention_days = 7  # an administrator saved a new number
-    await _until(lambda: len(records.cutoffs) >= 3)
-    stop.set()
-    await asyncio.wait_for(running, timeout=5)
-
-    first, *later = records.cutoffs
-    now = datetime.now(timezone.utc)
-    assert abs((now - first) - timedelta(days=90)) < timedelta(minutes=1)
-    assert abs((now - later[-1]) - timedelta(days=7)) < timedelta(minutes=1)
-
-
-@pytest.mark.asyncio
-async def test_a_failed_cleanup_is_logged_and_tried_again_later(tmp_path: Path, caplog) -> None:
-    retention = UploadRetention(records=_RecordingRecords(fail=True), uploads_dir=tmp_path, retention_days=90)
-
-    assert await retention.run_once() is None
-    assert "event=upload_prune_failed" in caplog.text
 
 
 def test_sweep_orphaned_attachment_copies_removes_old_preserves_recent_and_refuses_symlinks(

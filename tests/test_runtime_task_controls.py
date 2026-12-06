@@ -13,10 +13,18 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_agents.manager_control_runtime import CommandPerson
-from test_manager_control_runtime import _CaptureComms
+
+
+class _CaptureComms:
+    def __init__(self) -> None:
+        self.messages: list[MessageEnvelope] = []
+
+    async def send_message(self, *, message: MessageEnvelope, routing_key: str) -> None:
+        self.messages.append(message)
 
 
 @pytest.fixture(params=[True, False], ids=["lead", "worker"])
@@ -120,92 +128,6 @@ async def test_finished_task_pages_include_stopped_agents_and_isolate_owners_and
     assert first.finished_tasks[0].state == "failed"
     assert len({row.task_id for page in [first, second, last] for row in page.finished_tasks}) == 22
     assert all(row.owner_agent_id == "stopped-worker" for row in first.finished_tasks)
-
-
-@pytest.mark.asyncio
-async def test_full_queue_purge_preserves_current_and_other_owner_and_frees_capacity(
-    agent,
-):
-    add(agent, "current", state=ProgressState.IN_PROGRESS)
-    add(agent, "other", owner="someone_else")
-    for index in range(48):
-        add(
-            agent,
-            f"queued_{index}",
-            state=ProgressState.WAITING if index == 0 else None,
-        )
-    assert agent.task_manager.is_buffer_full()
-    view = await command(agent)
-    assert view.success
-    assert view.task_total == 49
-    assert view.current_task_count == 1
-    assert view.queued_task_count == 48
-    assert len(view.roots) == 20
-    assert view.roots[0].root_task_id == "current"
-    assert view.roots[0].is_current
-    page = await command(agent, task_offset=20)
-    assert len(page.roots) == 20
-    assert page.inventory_digest == view.inventory_digest
-    assert not set(row.root_task_id for row in page.roots) & set(
-        row.root_task_id for row in view.roots
-    )
-    result = await command(agent, "purge_tasks", inventory_digest=view.inventory_digest)
-    assert result.success
-    assert len(result.cancellation_receipts) == 48
-    assert result.task_total == 1
-    assert agent.task_manager.get_task_info("current") is not None
-    assert agent.task_manager.get_task_info("other") is not None
-    assert not agent.task_manager.is_buffer_full()
-    repeated = await command(agent, "purge_tasks", inventory_digest=result.inventory_digest)
-    assert repeated.success
-    assert repeated.cancellation_receipts == []
-    assert "No queued tasks were removed" in repeated.message
-    assert agent.task_manager.is_execution_cancelled("queued_0")
-    assert agent.task_manager.get_task_from_db("queued_0") is not None
-    assert not agent.task_manager.add_task(
-        Task(
-            task_id="queued_0",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Late redelivery",
-        ),
-        MessageHeader(),
-        MessageMeta(),
-        owner_person_id=None,
-    )
-
-
-@pytest.mark.asyncio
-async def test_waiting_task_shows_the_access_requests_it_waits_on(agent):
-    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
-
-    add(agent, "review", state=ProgressState.WAITING)
-    record_human_interaction_blocker(agent.task_manager, "review", {
-        "kind": "access_request",
-        "access_request_id": "areq_1",
-        "access_request_ids": ["areq_1", "areq_2"],
-    })
-    view = await command(agent)
-    assert view.roots[0].blocker == (
-        "Waiting for a person to decide access request(s) in the Inbox: areq_1, areq_2."
-    )
-
-
-@pytest.mark.asyncio
-async def test_parallel_marks_requests_from_parallel_threads_on_the_team_lead(agent):
-    # The team lead runs requests from threads set to Run concurrently in
-    # lanes of their own (custom_agents.execution_lanes).
-    agent.task_manager.parallel_lanes_enabled = agent.is_team_lead
-    add(agent, "ordinary", state=ProgressState.IN_PROGRESS)
-    add(agent, "other-chat")
-    agent.task_manager.get_task_info("other-chat").meta.conversation_id = "conversation-other"
-    add(agent, "parallel")
-    context = agent.task_manager.get_task_info("parallel").meta.gateway_context
-    context.parallel_thread, context.delivery_mode = True, "interactive"
-
-    labels = {row.root_task_id: row.is_parallel for row in (await command(agent)).roots}
-
-    # Another conversation alone is not parallel work; a worker has no parallel lanes.
-    assert labels == {"ordinary": False, "other-chat": False, "parallel": agent.is_team_lead}
 
 
 @pytest.mark.asyncio

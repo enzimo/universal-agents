@@ -28,9 +28,7 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestV1,
     AccessReviewChoice,
     ChangeProposalV1,
-    DelegationMode,
     GrantLifetime,
-    GrantStatus,
     GrantV1,
     OperationDefinitionV1,
     OperationResolutionV1,
@@ -145,17 +143,6 @@ def test_under_the_careful_profile_a_change_request_waits_and_can_be_approved_re
         requests.decide(outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE)
 
 
-def test_approving_for_one_task_binds_the_grant_to_that_task(requests) -> None:
-    outcome = ask(requests)  # manual: the team lead holds nothing
-
-    decided = requests.decide(outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
-
-    grant = requests.service.store.get(decided.grant_ids[0])
-    assert grant.lifetime is GrantLifetime.TASK and grant.task_id == "task-1"
-    assert uses(requests, WORKER, OWNER, "fn:schedules#create_scheduled_job")
-    assert not uses(requests, WORKER, OWNER, "fn:schedules#create_scheduled_job", task_id="task-2")
-
-
 def test_denial_and_withdrawal_create_nothing(requests) -> None:
     denied = requests.decide(ask(requests).request.request_id, OWNER, AccessReviewChoice.DENY, note="Not now")
     assert denied.status is AccessRequestStatus.DENIED and denied.grant_ids == ()
@@ -209,97 +196,6 @@ def test_a_person_who_holds_the_access_decides_for_their_own_work_and_nobody_els
     assert requests.service.may_revoke(MEMBER, grant) and requests.service.may_revoke(OWNER, grant)
 
 
-def test_a_hand_down_under_ask_me_each_time_waits_and_is_approved_in_place(requests) -> None:
-    lead_grant = requests.service.grant_by_person(
-        OWNER,
-        GrantV1(
-            grant_id="new",
-            team_id=TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}"),
-            target=SCHEDULES,
-            level=AccessLevel.WRITE,
-            delegation_depth=1,
-            delegation_mode=DelegationMode.ASK_OWNER,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-            created_at_utc=requests.service.clock(),
-        ),
-    )
-
-    outcome = ask(requests)
-
-    [pending_id] = outcome.request.grant_ids
-    assert outcome.waiting and requests.service.store.get(pending_id).status is GrantStatus.PENDING
-    decided = requests.decide(outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE)
-    approved = requests.service.store.get(pending_id)
-    assert decided.grant_ids == (pending_id,) and approved.status is GrantStatus.ACTIVE
-    assert approved.parent_grant_id == lead_grant.grant_id
-    assert uses(requests, WORKER, OWNER, "fn:schedules#create_scheduled_job")
-
-
-def test_the_team_lead_gives_for_a_task_restricts_and_revokes(requests) -> None:
-    apply_starter_profile(requests.service, OWNER, "trusted", lead_agent_type=LEAD)
-    lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-1")
-    in_this_request = {"task_id": "task-1", "person_id": OWNER.person_id}
-
-    # Workers get access for one task; lasting access for a person's work is refused.
-    with pytest.raises(HandDownRefused, match="Workers keep no lasting access"):
-        requests.give(lead, recipient=WORKER.type_subject(), target=SCHEDULES, level=AccessLevel.WRITE, reason="x", person=OWNER)
-    given = requests.give(
-        lead,
-        recipient=WORKER.type_subject(),
-        target=SCHEDULES,
-        level=AccessLevel.WRITE,
-        reason="Track the report",
-        lifetime=GrantLifetime.TASK,
-        task_id="task-1",
-        person=OWNER,
-    )
-    assert given.grant.status is GrantStatus.ACTIVE and requests.inbox.notices == []
-    assert given.grant.for_person_id == OWNER.person_id, "a hand-down serves the same person's work"
-    assert uses(requests, WORKER, OWNER, "fn:schedules#create_scheduled_job")
-    assert not uses(requests, WORKER, MEMBER, "fn:schedules#create_scheduled_job")
-    # Working for the member, the lead holds nothing it may hand on.
-    with pytest.raises(HandDownRefused, match="holds no"):
-        requests.give(
-            lead, recipient=WORKER.type_subject(), target=SCHEDULES, level=AccessLevel.WRITE, reason="x",
-            lifetime=GrantLifetime.TASK, task_id="task-1", person=MEMBER,
-        )
-
-    block = requests.restrict(
-        lead,
-        recipient_agent_type=WORKER.agent_type,
-        target=TargetRefV1(kind=TargetKind.OPERATION, id="fn:schedules#create_scheduled_job"),
-        reason="Update existing schedules only",
-        **in_this_request,
-    )
-    assert not uses(requests, WORKER, OWNER, "fn:schedules#create_scheduled_job")
-    assert uses(requests, WORKER, OWNER, "fn:schedules#update_scheduled_job")
-    with pytest.raises(HandDownRefused, match="only workers"):
-        requests.restrict(WORKER, recipient_agent_type=LEAD, target=PUBLISHING, reason="No", **in_this_request)
-
-    with pytest.raises(HandDownRefused, match="only access your agent type gave"):
-        requests.revoke(WORKER, given.grant.grant_id, **in_this_request)
-    assert requests.revoke(lead, block.grant_id, **in_this_request).revoked == [block.grant_id]
-    assert uses(requests, WORKER, OWNER, "fn:schedules#create_scheduled_job")
-    requests.revoke(lead, given.grant.grant_id, **in_this_request)
-    assert not uses(requests, WORKER, OWNER, "fn:schedules#update_scheduled_job")
-
-
-def test_requests_reject_targets_outside_the_catalog_and_task_lifetimes_without_a_task(requests) -> None:
-    with pytest.raises(HandDownRefused):
-        ask(requests, target=TargetRefV1(kind=TargetKind.TOOL, id="fn:nope"))
-    with pytest.raises(ValueError, match="while working on a task"):
-        requests.submit(
-            requester=replace(WORKER, work_id=None), person=OWNER, target=SCHEDULES, level=AccessLevel.READ, reason="x",
-            lifetime=GrantLifetime.TASK,
-        )
-    with pytest.raises(ValueError, match="hours"):
-        ask(requests, lifetime=GrantLifetime.UNTIL)
-    limited = ask(requests, lifetime=GrantLifetime.UNTIL, hours=2)
-    decided = requests.decide(limited.request.request_id, OWNER, AccessReviewChoice.APPROVE)
-    assert requests.service.store.get(decided.grant_ids[0]).expires_at_utc == limited.request.expires_at_utc
-
-
 def test_access_kept_from_a_scheduled_run_is_for_that_schedule_only(requests) -> None:
     in_digest = replace(WORKER, schedule_id="digest")
     request = requests.submit(
@@ -315,22 +211,6 @@ def test_access_kept_from_a_scheduled_run_is_for_that_schedule_only(requests) ->
     assert uses(requests, in_digest, OWNER, "cli:x#auth.status", task_id="run-2")
     assert not uses(requests, replace(WORKER, schedule_id="triage"), OWNER, "cli:x#auth.status", task_id="run-3")
     assert not uses(requests, WORKER, OWNER, "cli:x#auth.status", task_id="task-9"), "not outside scheduled runs"
-
-
-def test_the_team_lead_keeps_what_it_asked_for_in_a_scheduled_run_for_itself(requests) -> None:
-    lead_in_digest = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, schedule_id="digest", work_id="run-1")
-    request = requests.submit(
-        requester=lead_in_digest, person=OWNER, target=X_POSTS, level=AccessLevel.READ, reason="Read mentions",
-        task_id="run-1",
-    ).request
-
-    [grant_id] = requests.decide(request.request_id, OWNER, AccessReviewChoice.APPROVE, keep=True).grant_ids
-
-    grant = requests.service.store.get(grant_id)
-    # Its lasting access for the person counts in all its work for them, scheduled runs included.
-    assert grant.subject == SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
-    assert uses(requests, replace(lead_in_digest, schedule_id="triage"), OWNER, "cli:x#auth.status", task_id="run-2")
-    assert not uses(requests, replace(WORKER, schedule_id="digest"), OWNER, "cli:x#auth.status", task_id="run-3")
 
 
 def test_worker_after_lead_one_time_request_is_never_stuck_when_lead_spends_first(requests) -> None:

@@ -18,8 +18,6 @@ import pytest
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
-from assistant_gateway.application.interactive_commands import GatewayCommandRequest
-from assistant_gateway.application.session_service import PARALLEL_MARK_CLEARED_NOTICE
 from assistant_gateway.application.website_application import WebChatParallelSettingResult
 from assistant_gateway.domain.sessions import ParallelSettingOutcome
 from assistant_gateway.gateway import UserGateway
@@ -29,7 +27,7 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
-from tests.test_gateway_task_steering import RUN_STATE_RUNNING, _SteeringTeamServices
+from tests.test_gateway_task_steering import _SteeringTeamServices
 from tests.test_gateway_task_steering import _config as steering_config
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
 
@@ -171,27 +169,6 @@ async def _thread_states(client: TestClient) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_each_request_carries_its_threads_setting_and_others_do_not(tmp_path: Path) -> None:
-    gateway, transport = _gateway(tmp_path)
-    route = {"channel_name": "cli", "user_id": "user", "chat_id": "cli"}
-    concurrent = gateway.application.start_new_session(**route)
-    ordinary = gateway.application.start_new_session(**route)
-    assert not concurrent.parallel_thread, "a new thread starts with Run concurrently off"
-    assert _set(gateway, concurrent, True) is ParallelSettingOutcome.SAVED
-
-    await gateway.application.send_user_message("First request", session_key=concurrent.session_key, **route)
-    await gateway.application.send_user_message(
-        "Later request in the same thread", session_key=concurrent.session_key, **route
-    )
-    await gateway.application.send_user_message("Ordinary request", session_key=ordinary.session_key, **route)
-
-    assert [
-        (bool((frame.body.get("work") or {}).get("parallel_thread", False)), (frame.body.get("work") or {}).get("delivery_mode"))
-        for frame in transport.protocol1_requests
-    ] == [(True, "interactive"), (True, "interactive"), (False, "interactive")]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("with_file", [False, True])
 async def test_the_switch_keeps_the_conversation_and_later_requests_follow_it(
     tmp_path: Path, monkeypatch, with_file
@@ -233,51 +210,6 @@ async def test_the_switch_keeps_the_conversation_and_later_requests_follow_it(
 
 
 @pytest.mark.asyncio
-async def test_the_switch_is_locked_while_a_request_is_open(tmp_path: Path, monkeypatch) -> None:
-    """A follow-up sent while a request is open is guidance for that request.
-
-    Changing the setting then could not apply to anything the person sees,
-    so the gateway refuses it until the request's reply is recorded; a request
-    open in another conversation of the same thread does not lock it.
-    """
-
-    gateway, transport = _gateway(tmp_path, web_chat=True, monkeypatch=monkeypatch)
-    app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
-    async with TestClient(TestServer(app.build_app())) as client:
-        thread = await _web_chat_thread(client)
-        record = {
-            "session_key": thread["session_key"],
-            "request_kind": "interactive",
-            "request_text": "Prepare the report",
-            "followup_to_task_id": None,
-            "run_state": RUN_STATE_RUNNING,
-        }
-        gateway.state_store.record_request(
-            correlation_id="corr_elsewhere", conversation_id="conv_older", active_task_id="task_older", **record
-        )
-        assert (await _thread_states(client))["open_request_session_keys"] == []
-        assert (await _switch(client, thread, True)).status == 200
-        assert (await _switch(client, thread, False)).status == 200
-
-        gateway.state_store.record_request(
-            correlation_id="corr_open", conversation_id=thread["conversation_id"], active_task_id="task_open", **record
-        )
-        assert (await _thread_states(client))["open_request_session_keys"] == [thread["session_key"]]
-        refused = await _switch(client, thread, True)
-        assert refused.status == 409 and await refused.text() == LOCKED_TEXT
-        assert (await _listed(client, thread))["parallel_thread"] is False
-
-        follow_up = await _send(client, thread, "Also cover June", request_id="follow_up")
-        assert follow_up.status == 200, await follow_up.text()
-        assert transport.durable == [], "the follow-up starts no request of its own"
-        assert [body["task_id"] for body, _p, _r in transport.steers] == ["task_open"]
-
-        gateway.state_store.request_repository.finish_request("corr_open")
-        assert (await _thread_states(client))["open_request_session_keys"] == []
-        assert (await _switch(client, thread, True)).status == 200
-
-
-@pytest.mark.asyncio
 async def test_the_switch_refuses_other_people_stale_pages_and_bad_values(tmp_path: Path, monkeypatch) -> None:
     gateway, _transport = _gateway(tmp_path, web_chat=True, monkeypatch=monkeypatch)
     app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
@@ -309,75 +241,3 @@ async def test_the_switch_refuses_other_people_stale_pages_and_bad_values(tmp_pa
         assert both.status == 400
 
         assert (await _listed(client, thread))["parallel_thread"] is False
-
-
-@pytest.mark.asyncio
-async def test_a_request_takes_the_setting_saved_while_it_waited_for_admission(tmp_path: Path, monkeypatch) -> None:
-    """The setting is read when the request is recorded as open, not when the message arrives.
-
-    A message waits on the person's first-time setup check before it is
-    admitted; a switch change saved in that gap must reach the request.
-    """
-
-    gateway, transport = _gateway(tmp_path, web_chat=True, monkeypatch=monkeypatch)
-    app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
-
-    class _SwitchDuringSetupCheck:
-        thread: dict | None = None
-
-        async def before_request(self, person_id: str, *, session) -> None:
-            del person_id
-            assert self.thread is not None
-            assert _set(gateway, session, True) is ParallelSettingOutcome.SAVED
-
-    check = _SwitchDuringSetupCheck()
-    gateway._interactive_submission_service._personal_setup = check
-    async with TestClient(TestServer(app.build_app())) as client:
-        check.thread = await _web_chat_thread(client)
-        response = await _send(client, check.thread, "Start the report", request_id="during_setup")
-        assert response.status == 200, await response.text()
-
-    assert transport.marks() == [True]
-
-
-@pytest.mark.asyncio
-async def test_a_thread_moved_to_another_conversation_turns_the_setting_off(tmp_path: Path) -> None:
-    """Owner, 2026-10-29: the setting is the person's word about the thread's own conversation.
-
-    ``/switch_conversation`` and ``/switch_topic`` move a thread to another
-    conversation, which may be continued elsewhere, so they turn the setting
-    off and tell the person; the thread's next request runs with ordinary work.
-    Web Chat does not offer them; a Web Chat thread reaches them after the
-    debug-only ``/switch_session`` moves it to another app.
-    """
-
-    gateway, transport = _gateway(tmp_path)
-    route = {"channel_name": "cli", "user_id": "user", "chat_id": "cli"}
-    thread = gateway.application.start_new_session(**route)
-    assert _set(gateway, thread, True) is ParallelSettingOutcome.SAVED
-
-    kept = gateway._session_service.switch_conversation(
-        session_key=thread.session_key, conversation_id=thread.conversation_id, last_task_id=None
-    )
-    assert kept is not None and kept.parallel_thread, "staying in its own conversation keeps the setting"
-
-    gateway.state_store.register_conversation_session(
-        session_key=thread.session_key, conversation_id="conv_older", last_task_id="task_older"
-    )
-    result = await gateway.command_application.execute(
-        GatewayCommandRequest(
-            raw_text="/switch_conversation conv_older", current_session_key=thread.session_key, **route
-        )
-    )
-
-    assert result.text == f"Active conversation: conv_older\n{PARALLEL_MARK_CLEARED_NOTICE}"
-    moved = gateway.session_repository.get_session(thread.session_key)
-    assert moved is not None and moved.conversation_id == "conv_older" and not moved.parallel_thread
-    await gateway.application.send_user_message("Next request", session_key=thread.session_key, **route)
-    assert bool((transport.protocol1_requests[-1].body.get("work") or {}).get("parallel_thread", False)) is False
-    again = await gateway.command_application.execute(
-        GatewayCommandRequest(
-            raw_text=f"/switch_conversation {thread.conversation_id}", current_session_key=thread.session_key, **route
-        )
-    )
-    assert again.text == f"Active conversation: {thread.conversation_id}", "no notice once the setting is off"

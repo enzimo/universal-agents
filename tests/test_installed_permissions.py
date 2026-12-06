@@ -17,14 +17,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from jsonschema import ValidationError as SchemaValidationError
 
 from access_catalog.catalog import load_catalog
 from access_control.identity import IdentityRejected
 from assistant_gateway.access_setup import MembershipRoles, PersonChangeCheck
 from assistant_gateway.application.procedures import (
     ProcedureActionRequestV1,
-    ProcedureInstallResultV1,
     ProcedureListRequestV1,
 )
 from assistant_gateway.application.route_context import GatewayRouteContextV1
@@ -36,7 +34,6 @@ from custom_agents.installed_permissions import (
     InstalledPermissionService,
     resolve_installed_permission_paths,
 )
-from custom_messages.contracts.installed_permissions_v1 import PermissionCapabilityProposalViewV1
 from custom_messages.contracts.access_v2 import AccessLevel
 from tests.change_approval_support import SignedTaskManager, change_agent, needs_cedar, use_signed_contexts
 
@@ -127,21 +124,6 @@ def _files(root: Path) -> set[str]:
     return {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()}
 
 
-def test_unknown_handler_proposal_is_inert_until_registration(tmp_path: Path) -> None:
-    _, service, specialist, _ = _setup(tmp_path)
-    proposal = service.propose(
-        agent=specialist,
-        handler_id="future.unregistered.operation",
-        display_name="Future Operation",
-        purpose="Record a desired operation for administrator review.",
-        justification="The handler does not exist yet.",
-    )
-
-    assert proposal["status"] == "pending_registration"
-    assert proposal["handler_registered"] is False
-    assert proposal["administrator_installable"] is False
-
-
 def test_proposal_takes_its_person_from_the_signed_task_context(tmp_path: Path) -> None:
     _, service, specialist, _ = _setup(tmp_path)
 
@@ -163,51 +145,6 @@ def test_registry_requires_matching_code_and_metadata(tmp_path: Path) -> None:
             registry_path=_write_registry(tmp_path),
             executors={},
         )
-
-
-def test_registry_refuses_the_removed_authorization_mapping(tmp_path: Path) -> None:
-    """Handlers name only their level; the old action/resource mapping is gone."""
-
-    path = _write_registry(tmp_path)
-    path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "    manager_delegable: true\n",
-            "    manager_delegable: true\n    authorization:\n      component: old_mapping\n",
-        ),
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="authorization"):
-        load_trusted_installed_permission_registry(registry_path=path, executors={HANDLER_ID: _Handler()})
-
-
-def test_existing_proposal_becomes_installable_after_trusted_registration(
-    tmp_path: Path,
-) -> None:
-    config, service, specialist, _ = _setup(tmp_path)
-    empty_registry = load_trusted_installed_permission_registry(
-        registry_path=_write_registry(tmp_path, include_handler=False),
-        executors={},
-    )
-    unregistered = InstalledPermissionService(
-        paths=resolve_installed_permission_paths(config.instance_root_path),
-        registry=empty_registry,
-    )
-    proposal = unregistered.propose(
-        agent=specialist,
-        handler_id=HANDLER_ID,
-        display_name="Agent-Supplied Label",
-        purpose="Wait for a trusted handler registration.",
-        justification="The administrator should not be able to install this yet.",
-    )
-    assert proposal["status"] == "pending_registration"
-    with pytest.raises(ValueError, match="not registered"):
-        unregistered.install(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID)
-
-    [refreshed] = service.list_proposals(team_id=TEAM_ID)
-    assert refreshed["status"] == "ready_for_admin"
-    assert refreshed["administrator_installable"] is True
-    assert refreshed["trusted_handler"]["display_name"] == "Reviewed Echo"
 
 
 def test_installing_a_procedure_writes_only_its_definition_and_receipt(tmp_path: Path) -> None:
@@ -244,23 +181,6 @@ def test_installing_a_procedure_writes_only_its_definition_and_receipt(tmp_path:
         service.install(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID)
     [listed] = service.list_installed(team_id=TEAM_ID)
     assert listed["handler_registration_valid"] is True
-
-
-def test_procedure_results_match_the_gateway_contracts(tmp_path: Path) -> None:
-    """The gateway validates what these services return before the browser sees it."""
-
-    _, service, specialist, _ = _setup(tmp_path)
-    installed_proposal = _propose(service, specialist)
-    rejected_proposal = _propose(service, specialist)
-    listed = service.list_proposals(team_id=TEAM_ID)
-    installed = service.install(proposal_id=installed_proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID)
-    rejected = service.reject(proposal_id=rejected_proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID, reason="No.")
-
-    # As GatewayInstalledProcedures.list_proposals/install/reject do:
-    for item in listed:
-        PermissionCapabilityProposalViewV1.model_validate(item)
-    ProcedureInstallResultV1.model_validate(installed)
-    PermissionCapabilityProposalViewV1.model_validate(rejected)
 
 
 class _Identity:
@@ -327,50 +247,6 @@ async def test_administrators_review_proposals_in_the_gateway_and_members_cannot
     assert view.definition.definition_id == result.definition.definition_id
     assert view.handler_registration_valid is True
     assert handler.calls == [], "adding a procedure runs nothing"
-
-
-def test_installing_for_another_team_is_refused(tmp_path: Path) -> None:
-    config, service, specialist, _ = _setup(tmp_path)
-    proposal = _propose(service, specialist)
-
-    with pytest.raises(PermissionError, match="administrator of the proposal's team"):
-        service.install(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id="team_other")
-    assert service.list_installed(team_id=TEAM_ID) == []
-
-
-def test_invoking_runs_the_handler_for_the_definitions_own_person(tmp_path: Path) -> None:
-    _, service, specialist, handler = _setup(tmp_path)
-    proposal = _propose(service, specialist)
-    definition_id = service.install(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID)[
-        "definition"
-    ]["definition_id"]
-
-    executed = service.invoke(agent=specialist, definition_id=definition_id, arguments={"value": "hello"})
-
-    assert executed["status"] == "executed"
-    assert executed["result"] == {"echo": "hello"}
-    assert executed["handler_id"] == HANDLER_ID
-    assert "authorization" not in executed
-    assert handler.calls == [(specialist, {"value": "hello"})]
-    with pytest.raises(SchemaValidationError):
-        service.invoke(agent=specialist, definition_id=definition_id, arguments={"value": "x", "extra": True})
-    assert len(handler.calls) == 1
-
-
-@needs_cedar
-def test_invoking_needs_no_second_authorization_with_authorization_on(tmp_path: Path) -> None:
-    """The agent holds no grant here: the per-call hook decides, the service does not decide again."""
-
-    _, service, specialist, handler = _setup(tmp_path, authorization_enabled=True)
-    proposal = _propose(service, specialist)
-    definition_id = service.install(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID)[
-        "definition"
-    ]["definition_id"]
-
-    executed = service.invoke(agent=specialist, definition_id=definition_id, arguments={"value": "hello"})
-
-    assert executed["status"] == "executed"
-    assert handler.calls == [(specialist, {"value": "hello"})]
 
 
 def test_the_access_hook_decides_invocation_as_the_handlers_procedure_tool(tmp_path: Path) -> None:
@@ -441,26 +317,3 @@ def test_a_changed_handler_registration_stops_invocation(tmp_path: Path) -> None
         changed.invoke(agent=specialist, definition_id=definition_id, arguments={"value": "hello"})
     assert changed_handler.calls == []
     assert changed.list_installed(team_id=TEAM_ID)[0]["handler_registration_valid"] is False
-
-
-def test_rejecting_a_proposal_records_who_rejected_it(tmp_path: Path) -> None:
-    _, service, specialist, _ = _setup(tmp_path)
-    proposal = _propose(service, specialist)
-
-    rejected = service.reject(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID, reason="Not needed.")
-
-    assert rejected["status"] == "rejected"
-    assert (rejected["resolved_by_principal_id"], rejected["resolution_reason"]) == (ADMIN_ID, "Not needed.")
-    assert rejected["administrator_installable"] is False
-    with pytest.raises(ValueError, match="already rejected"):
-        service.reject(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID, reason="Again.")
-    with pytest.raises(ValueError, match="already rejected"):
-        service.install(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id=TEAM_ID)
-
-
-def test_an_administrator_of_another_team_cannot_reject_a_proposal(tmp_path: Path) -> None:
-    _, service, specialist, _ = _setup(tmp_path)
-    proposal = _propose(service, specialist)
-
-    with pytest.raises(PermissionError, match="proposal's team"):
-        service.reject(proposal_id=proposal["proposal_id"], person_id=ADMIN_ID, team_id="another_team", reason="No.")

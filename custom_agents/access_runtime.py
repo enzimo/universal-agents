@@ -66,14 +66,27 @@ from access_control.authority_verifier import (
 )
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
-from custom_agents.task_custody import authoritatively_holds_custody, holds_task_custody
+from custom_agents.task_custody import (
+    ARCHIVE_CLEANUP_NONE,
+    ARCHIVE_CLEANUP_TASK_ENDED,
+    ARCHIVE_CLEANUP_TASK_MOVED,
+    archived_task_request_cleanup_mode,
+    authoritatively_holds_custody,
+    holds_task_custody,
+    load_archived_task_custody_row,
+)
+from storage.team_custody_repository import TERMINAL_CUSTODY_STATES
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     SETUP_RUN_BLOCKER,
     blocker_request_ids,
     get_human_interaction_blocker,
 )
-from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED, add_task_custody_confirmed_callback
+from custom_agents.task_manager_ports import (
+    CUSTODY_MOVED_REASSIGNED,
+    add_task_archive_callback,
+    add_task_custody_confirmed_callback,
+)
 from access_control.task_identity import (
     DEFAULT_RUN_LIFETIME,
     ScheduleRunLookup,
@@ -94,6 +107,7 @@ from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessNoticeKind,
     AccessNoticeV1,
+    AccessRequestStatus,
     GrantLifetime,
     OperationResolutionV1,
     TaskContextV1,
@@ -1649,6 +1663,52 @@ def _retry_setup_access_steps(agent: Any, task_id: str, *, work_ids: Sequence[st
         )
 
 
+def _withdraw_request_items(
+    agent: Any,
+    requests: AccessRequests,
+    task_id: str,
+    items: Sequence[Any],
+    *,
+    trigger: str,
+    why: str,
+) -> tuple[int, list[str]]:
+    """Withdraw each waiting request in ``items`` guarded by its own ``requester_agent_id``."""
+
+    withdrawn_work_ids: list[str] = []
+    withdrawn_count = 0
+    for request in items:
+        try:
+            requests.withdraw(
+                request.request_id,
+                why=why,
+                expected_requester_agent_id=request.requester_agent_id,
+            )
+            withdrawn_count += 1
+            work_id = getattr(request, "work_id", None)
+            if work_id:
+                withdrawn_work_ids.append(str(work_id))
+        except HandDownRefused as exc:
+            logger.info(
+                "Skipped withdrawing an access request that was already decided or moved. "
+                "event=access_request_withdraw_skipped task_id=%s agent_id=%s request_id=%s trigger=%s detail=%s",
+                task_id,
+                agent.id,
+                request.request_id,
+                trigger,
+                exc,
+            )
+        except Exception:  # noqa: BLE001 - continue cleaning up remaining requests
+            logger.exception(
+                "Could not withdraw an access request during %s cleanup. "
+                "event=access_request_withdraw_failed task_id=%s request_id=%s trigger=%s",
+                trigger,
+                task_id,
+                request.request_id,
+                trigger,
+            )
+    return withdrawn_count, withdrawn_work_ids
+
+
 def _withdraw_predecessor_waiting_requests(
     agent: Any,
     task_id: str,
@@ -1700,37 +1760,14 @@ def _withdraw_predecessor_waiting_requests(
         and request.requester_agent_id != agent.id
         and request.request_id not in keep_request_ids
     ]
-    withdrawn_work_ids: list[str] = []
-    withdrawn_count = 0
-    for request in stale:
-        try:
-            requests.withdraw(
-                request.request_id,
-                why=why,
-                expected_requester_agent_id=request.requester_agent_id,
-            )
-            withdrawn_count += 1
-            work_id = getattr(request, "work_id", None)
-            if work_id:
-                withdrawn_work_ids.append(str(work_id))
-        except HandDownRefused as exc:
-            logger.info(
-                "Skipped withdrawing a predecessor access request that was already decided or moved. "
-                "event=access_request_withdraw_skipped task_id=%s agent_id=%s request_id=%s detail=%s",
-                task_id,
-                agent.id,
-                request.request_id,
-                exc,
-            )
-        except Exception:  # noqa: BLE001 - continue cleaning up remaining predecessor requests
-            logger.exception(
-                "Could not withdraw a predecessor access request during %s cleanup. "
-                "event=access_request_withdraw_failed task_id=%s request_id=%s trigger=%s",
-                trigger,
-                task_id,
-                request.request_id,
-                trigger,
-            )
+    withdrawn_count, withdrawn_work_ids = _withdraw_request_items(
+        agent,
+        requests,
+        task_id,
+        stale,
+        trigger=trigger,
+        why=why,
+    )
     if withdrawn_count:
         logger.info(
             "Withdrew stale predecessor access requests for an authoritatively held task. "
@@ -1743,6 +1780,173 @@ def _withdraw_predecessor_waiting_requests(
         if why == CUSTODY_MOVE_WITHDRAWAL_REASON:
             _retry_setup_access_steps(agent, task_id, work_ids=withdrawn_work_ids)
     return withdrawn_count
+
+
+def _waiting_setup_runs_for_archived_task(agent: Any, task_id: str) -> tuple[Any, list[Any]]:
+    """Return ``(repository, waiting_runs)`` for ``task_id`` during archive cleanup."""
+
+    team_id = str(getattr(agent, "team_id", "") or "")
+    if not team_id:
+        return None, []
+    try:
+        from custom_agents.tool_setup_runs import RUN_WAITING
+        from storage.tool_setup_run_repository import run_repository_for_agent
+
+        repo = run_repository_for_agent(agent, optional=True)
+        if repo is None:
+            return None, []
+        runs = [run for run in repo.for_task(team_id=team_id, task_id=task_id) if run.status == RUN_WAITING]
+        return repo, runs
+    except Exception:  # noqa: BLE001 - archive already committed; finished-task recovery retries
+        logger.exception(
+            "Could not look up waiting setup runs for archived task. "
+            "event=tool_setup_run_archive_lookup_failed task_id=%s agent_id=%s",
+            task_id,
+            agent.id,
+        )
+        return None, []
+
+
+def _stop_archived_setup_runs(
+    agent: Any,
+    repo: Any,
+    runs: Sequence[Any],
+    *,
+    task_id: str,
+    status_label: str,
+    custody_row: Any,
+    custody_lookup_failed: bool,
+) -> int:
+    """Stop waiting setup runs on an archived task when custody authorizes cleanup."""
+
+    if repo is None or not runs:
+        return 0
+    from custom_agents.tool_setup_runs import TASK_ENDED_STOP_REASON
+
+    stopped = 0
+    for run in runs:
+        mode = archived_task_request_cleanup_mode(
+            custody_row,
+            archiving_agent_id=agent.id,
+            requester_agent_id=getattr(run, "agent_id", None),
+            custody_lookup_failed=custody_lookup_failed,
+        )
+        if mode == ARCHIVE_CLEANUP_NONE:
+            continue
+        try:
+            if repo.stop_waiting(run.run_id, stop_reason=TASK_ENDED_STOP_REASON):
+                stopped += 1
+                logger.info(
+                    "Stopped a waiting setup run for an archived task. "
+                    "event=tool_setup_run_task_ended run_id=%s task_id=%s agent_id=%s status=%s",
+                    run.run_id,
+                    task_id,
+                    agent.id,
+                    status_label,
+                )
+        except Exception:  # noqa: BLE001 - continue stopping remaining runs; sweep retries
+            logger.exception(
+                "Could not stop a waiting setup run for an archived task. "
+                "event=tool_setup_run_archive_stop_failed run_id=%s task_id=%s agent_id=%s",
+                run.run_id,
+                task_id,
+                agent.id,
+            )
+    return stopped
+
+
+def _clean_up_archived_task(agent: Any, task_id: str, status_label: str) -> None:
+    """After a task is archived: withdraw eligible waiting requests and stop waiting setup runs.
+
+    Reads waiting requests and waiting setup runs for ``task_id`` before
+    consulting ``team_services_task_custody`` so archives with nothing waiting
+    skip the extra custody query. Both own and foreign waits consult
+    ``archived_task_request_cleanup_mode``: ``stop_requested`` and terminal
+    custody withdraw with task-ended wording; an archiving holder without
+    ``stop_requested`` withdraws its own waits with task-ended wording and a
+    predecessor's leftover waits with non-blocking
+    ``CUSTODY_MOVE_WITHDRAWAL_REASON``; live foreign holders and store errors
+    fail closed for both own and foreign waits.
+    """
+
+    requests: AccessRequests | None = None
+    waiting: list[Any] = []
+    try:
+        requests = runtime_requests(agent)
+        waiting = list(requests.service.store.waiting_for_task_id(agent.team_id, task_id))
+    except AuthorizationOff:
+        requests = None
+        waiting = []
+    except Exception:  # noqa: BLE001 - archive already committed; finished-task recovery retries
+        logger.exception(
+            "Could not look up waiting access requests for archived task. "
+            "event=access_request_archive_lookup_failed task_id=%s agent_id=%s status=%s",
+            task_id,
+            agent.id,
+            status_label,
+        )
+        requests = None
+        waiting = []
+    setup_repo, waiting_runs = _waiting_setup_runs_for_archived_task(agent, task_id)
+    if not waiting and not waiting_runs:
+        return
+    custody_row, custody_lookup_failed = load_archived_task_custody_row(agent, task_id)
+    if requests is not None and waiting:
+        task_ended_why = f"The task ended ({status_label}) first."
+        own_ended: list[Any] = []
+        foreign_ended: list[Any] = []
+        foreign_moved: list[Any] = []
+        for request in waiting:
+            mode = archived_task_request_cleanup_mode(
+                custody_row,
+                archiving_agent_id=agent.id,
+                requester_agent_id=request.requester_agent_id,
+                custody_lookup_failed=custody_lookup_failed,
+            )
+            if mode == ARCHIVE_CLEANUP_NONE:
+                continue
+            if request.requester_agent_id == agent.id:
+                own_ended.append(request)
+            elif mode == ARCHIVE_CLEANUP_TASK_MOVED:
+                foreign_moved.append(request)
+            else:
+                foreign_ended.append(request)
+        if own_ended:
+            _withdraw_request_items(agent, requests, task_id, own_ended, trigger="archive_own", why=task_ended_why)
+        foreign_withdrawn = 0
+        if foreign_ended:
+            count, _work_ids = _withdraw_request_items(
+                agent, requests, task_id, foreign_ended, trigger="archive_foreign", why=task_ended_why
+            )
+            foreign_withdrawn += count
+        if foreign_moved:
+            count, _work_ids = _withdraw_request_items(
+                agent,
+                requests,
+                task_id,
+                foreign_moved,
+                trigger="archive_foreign_moved",
+                why=CUSTODY_MOVE_WITHDRAWAL_REASON,
+            )
+            foreign_withdrawn += count
+        if foreign_withdrawn:
+            logger.info(
+                "Withdrew foreign waiting access requests for an archived task. "
+                "event=access_requests_archived_foreign_withdrawn task_id=%s agent_id=%s status=%s count=%s",
+                task_id,
+                agent.id,
+                status_label,
+                foreign_withdrawn,
+            )
+    _stop_archived_setup_runs(
+        agent,
+        setup_repo,
+        waiting_runs,
+        task_id=task_id,
+        status_label=status_label,
+        custody_row=custody_row,
+        custody_lookup_failed=custody_lookup_failed,
+    )
 
 
 def withdraw_predecessor_waiting_requests_for_task(
@@ -1956,8 +2160,359 @@ def end_grants_of_finished_tasks(service: AccessService, archive: Any) -> list[s
     return service.end_task_grants(finished) if finished else []
 
 
+def _warned_no_custody_request_ids(agent: Any) -> set[str]:
+    """Per-agent set of un-cleanable request ids already warned about (pruned each sweep)."""
+
+    seen = getattr(agent, "_warned_no_custody_request_ids", None)
+    if not isinstance(seen, set):
+        seen = set()
+        agent._warned_no_custody_request_ids = seen
+    return seen
+
+
+def _archived_tasks_for_task_ids(archive: Any, team_id: str, task_ids: Sequence[str]) -> dict[str, Any]:
+    """Return archived task records for unique ``task_ids`` belonging to ``team_id``."""
+
+    if archive is None:
+        return {}
+    archived_by_task: dict[str, Any] = {}
+    for task_id in task_ids:
+        record = archive.get_archived_task(task_id, owner_agent_id=None, include_all_agents=True)
+        if record is not None and (not getattr(record, "team_id", None) or record.team_id == team_id):
+            archived_by_task[task_id] = record
+    return archived_by_task
+
+
+def _load_custody_states_for_recovery(
+    runtime_state_store: Any, team_id: str, task_ids: Sequence[str]
+) -> dict[str, Any] | None:
+    """Batch-load custody rows for finished-task recovery; returns None on store error (fail closed)."""
+
+    get_states = getattr(runtime_state_store, "get_team_custody_states", None)
+    if not callable(get_states):
+        return {}
+    try:
+        return dict(get_states(team_id, sorted(task_ids)))
+    except Exception as exc:  # noqa: BLE001 - fail closed; retry on next recovery pass
+        logger.warning(
+            "Could not verify task custody while sweeping finished-task waiting requests. "
+            "event=finished_task_requests_custody_check_failed team_id=%s count=%s error_type=%s",
+            team_id,
+            len(task_ids),
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        return None
+
+
+def _withdraw_outlived_request(
+    requests: AccessRequests,
+    request: Any,
+    *,
+    task_id: str,
+    status_label: str,
+    why: str,
+) -> bool:
+    """Log and withdraw one waiting request whose task is already finished."""
+
+    logger.warning(
+        "A waiting access request outlived its finished task; withdrawing it now. "
+        "event=task_request_outlived_task request_id=%s task_id=%s requester_agent_id=%s task_status=%s",
+        request.request_id,
+        task_id,
+        request.requester_agent_id,
+        status_label,
+    )
+    try:
+        requests.withdraw(
+            request.request_id,
+            why=why,
+            expected_requester_agent_id=request.requester_agent_id,
+        )
+        return True
+    except HandDownRefused as exc:
+        logger.info(
+            "Skipped recovering an access request that was already decided or moved. "
+            "event=access_request_withdraw_skipped task_id=%s request_id=%s trigger=finished_recovery detail=%s",
+            task_id,
+            request.request_id,
+            exc,
+        )
+        return False
+    except Exception:  # noqa: BLE001 - continue sweeping remaining requests
+        logger.exception(
+            "Could not withdraw an outlived access request during finished-task recovery. "
+            "event=access_request_withdraw_failed task_id=%s request_id=%s trigger=finished_recovery",
+            task_id,
+            request.request_id,
+        )
+        return False
+
+
+def _warn_missing_custody_once(
+    *,
+    request_id: str | None,
+    task_id: str,
+    requester_agent_id: str,
+    archived_owner: Any,
+    warned_no_custody_request_ids: set[str] | None,
+) -> None:
+    if request_id is None or requester_agent_id == archived_owner:
+        return
+    if warned_no_custody_request_ids is not None and request_id in warned_no_custody_request_ids:
+        return
+    logger.warning(
+        "Skipped finished-task recovery for another agent's waiting request because no custody row exists. "
+        "event=finished_task_request_no_custody_row request_id=%s task_id=%s requester_agent_id=%s "
+        "archived_owner_agent_id=%s",
+        request_id,
+        task_id,
+        requester_agent_id,
+        archived_owner,
+    )
+    if warned_no_custody_request_ids is not None:
+        warned_no_custody_request_ids.add(request_id)
+
+
+def _recovery_cleanup_decision(
+    *,
+    task_id: str,
+    requester_agent_id: str,
+    archived_by_task: Mapping[str, Any],
+    custody_states: Mapping[str, Any] | None,
+    request_id: str | None = None,
+    warned_no_custody_request_ids: set[str] | None = None,
+) -> tuple[str, str]:
+    """Return ``(cleanup_mode, status_label)`` for one waiting request or setup run during recovery."""
+
+    record = archived_by_task.get(task_id)
+    row = None if custody_states is None else custody_states.get(task_id)
+    if record is not None:
+        archived_owner = getattr(record, "owner_agent_id", None)
+        mode = archived_task_request_cleanup_mode(
+            row,
+            archiving_agent_id=archived_owner,
+            requester_agent_id=requester_agent_id,
+            custody_lookup_failed=custody_states is None,
+        )
+        if mode == ARCHIVE_CLEANUP_NONE:
+            if custody_states is not None and row is None:
+                _warn_missing_custody_once(
+                    request_id=request_id,
+                    task_id=task_id,
+                    requester_agent_id=requester_agent_id,
+                    archived_owner=archived_owner,
+                    warned_no_custody_request_ids=warned_no_custody_request_ids,
+                )
+            return ARCHIVE_CLEANUP_NONE, ""
+        return mode, str(getattr(record, "status", None) or "ended")
+    if row is not None and row.state in TERMINAL_CUSTODY_STATES:
+        return ARCHIVE_CLEANUP_TASK_ENDED, str(row.state)
+    return ARCHIVE_CLEANUP_NONE, ""
+
+
+def _waiting_setup_runs_for_recovery(setup_run_repository: Any, team_id: str) -> list[Any]:
+    if setup_run_repository is None:
+        return []
+    list_waiting = getattr(setup_run_repository, "list_waiting", None)
+    if not callable(list_waiting):
+        return []
+    try:
+        return list(list_waiting(team_id=team_id))
+    except Exception:  # noqa: BLE001 - request sweep continues; next pass retries
+        logger.exception(
+            "Could not list waiting setup runs during finished-task recovery. "
+            "event=finished_task_setup_runs_lookup_failed team_id=%s",
+            team_id,
+        )
+        return []
+
+
+def _stop_outlived_setup_runs(
+    setup_run_repository: Any,
+    waiting_runs: Sequence[Any],
+    *,
+    archived_by_task: Mapping[str, Any],
+    custody_states: Mapping[str, Any] | None,
+) -> int:
+    if setup_run_repository is None or not waiting_runs:
+        return 0
+    from custom_agents.tool_setup_runs import TASK_ENDED_STOP_REASON
+
+    stopped = 0
+    for run in waiting_runs:
+        task_id = str(getattr(run, "task_id", "") or "")
+        requester_agent_id = str(getattr(run, "agent_id", "") or "")
+        if not task_id or not requester_agent_id:
+            continue
+        mode, status_label = _recovery_cleanup_decision(
+            task_id=task_id,
+            requester_agent_id=requester_agent_id,
+            archived_by_task=archived_by_task,
+            custody_states=custody_states,
+        )
+        if mode == ARCHIVE_CLEANUP_NONE:
+            continue
+        try:
+            if setup_run_repository.stop_waiting(run.run_id, stop_reason=TASK_ENDED_STOP_REASON):
+                stopped += 1
+                logger.warning(
+                    "A waiting setup run outlived its finished task; stopping it now. "
+                    "event=tool_setup_run_outlived_task run_id=%s task_id=%s agent_id=%s task_status=%s",
+                    run.run_id,
+                    task_id,
+                    requester_agent_id,
+                    status_label,
+                )
+        except Exception:  # noqa: BLE001 - continue stopping remaining runs
+            logger.exception(
+                "Could not stop an outlived setup run during finished-task recovery. "
+                "event=tool_setup_run_stop_failed run_id=%s task_id=%s",
+                run.run_id,
+                task_id,
+            )
+    return stopped
+
+
+def _recovery_task_ids(waiting: Sequence[Any], waiting_runs: Sequence[Any]) -> list[str]:
+    task_id_set = {
+        str(request.task_id)
+        for request in waiting
+        if request.task_id and request.requester_agent_id
+    }
+    task_id_set.update(
+        str(getattr(run, "task_id", ""))
+        for run in waiting_runs
+        if getattr(run, "task_id", None) and getattr(run, "agent_id", None)
+    )
+    return sorted(task_id_set)
+
+
+def _withdraw_outlived_requests(
+    requests: AccessRequests | None,
+    waiting: Sequence[Any],
+    *,
+    archived_by_task: Mapping[str, Any],
+    custody_states: Mapping[str, Any] | None,
+    warned_no_custody_request_ids: set[str] | None,
+) -> list[str]:
+    if requests is None or not waiting:
+        return []
+    withdrawn: list[str] = []
+    for request in waiting:
+        task_id = str(request.task_id or "")
+        if not task_id or not request.requester_agent_id:
+            continue
+        mode, status_label = _recovery_cleanup_decision(
+            task_id=task_id,
+            requester_agent_id=request.requester_agent_id,
+            archived_by_task=archived_by_task,
+            custody_states=custody_states,
+            request_id=request.request_id,
+            warned_no_custody_request_ids=warned_no_custody_request_ids,
+        )
+        if mode == ARCHIVE_CLEANUP_NONE:
+            continue
+        why = (
+            CUSTODY_MOVE_WITHDRAWAL_REASON
+            if mode == ARCHIVE_CLEANUP_TASK_MOVED
+            else f"The task ended ({status_label}) first."
+        )
+        if _withdraw_outlived_request(requests, request, task_id=task_id, status_label=status_label, why=why):
+            withdrawn.append(request.request_id)
+    return withdrawn
+
+
+def withdraw_requests_of_finished_tasks(
+    requests: AccessRequests | None,
+    archive: Any,
+    *,
+    team_id: str | None = None,
+    runtime_state_store: Any = None,
+    setup_run_repository: Any = None,
+    warned_no_custody_request_ids: set[str] | None = None,
+) -> list[str]:
+    """Withdraw waiting access requests (and stop waiting setup runs) whose task already ended.
+
+    Paired with ``end_grants_of_finished_tasks``: the archive callback
+    (``_clean_up_archived_task``) normally cleans up when a task is archived,
+    and this catches what a crash, transient store error, or dead-holder
+    custody closure (``close_dead_holder_stop_requested`` without an archive
+    row) left behind. Accepts ``requests=None`` with ``team_id`` so setup-run
+    recovery still runs when authorization is off. Uses
+    ``archived_task_request_cleanup_mode`` for archived tasks (consulting
+    ``team_services_task_custody`` for own and foreign waits alike so a stale
+    predecessor's archive never withdraws a live holder's adopted wait, and
+    using non-blocking ``CUSTODY_MOVE_WITHDRAWAL_REASON`` for predecessor waits
+    when no stop was requested) and also closes waits on unarchived tasks whose
+    custody row is already in ``TERMINAL_CUSTODY_STATES``. Guards every
+    withdrawal with ``expected_requester_agent_id`` and logs un-cleanable
+    missing-custody requests once per request id when
+    ``warned_no_custody_request_ids`` is supplied.
+    """
+
+    resolved_team_id = requests.service.team_id if requests is not None else str(team_id or "").strip()
+    if not resolved_team_id:
+        return []
+    waiting: list[Any] = []
+    if requests is not None:
+        waiting = list(requests.service.store.list_requests(resolved_team_id, status=AccessRequestStatus.WAITING))
+        if warned_no_custody_request_ids is not None:
+            warned_no_custody_request_ids.intersection_update({request.request_id for request in waiting})
+    waiting_runs = _waiting_setup_runs_for_recovery(setup_run_repository, resolved_team_id)
+    unique_task_ids = _recovery_task_ids(waiting, waiting_runs)
+    if not unique_task_ids:
+        return []
+    custody_states = _load_custody_states_for_recovery(runtime_state_store, resolved_team_id, unique_task_ids)
+    archived_by_task = _archived_tasks_for_task_ids(archive, resolved_team_id, unique_task_ids)
+    withdrawn = _withdraw_outlived_requests(
+        requests,
+        waiting,
+        archived_by_task=archived_by_task,
+        custody_states=custody_states,
+        warned_no_custody_request_ids=warned_no_custody_request_ids,
+    )
+    _stop_outlived_setup_runs(
+        setup_run_repository,
+        waiting_runs,
+        archived_by_task=archived_by_task,
+        custody_states=custody_states,
+    )
+    return withdrawn
+
+
+def _run_startup_finished_task_cleanup(agent: Any) -> None:
+    """Team lead startup pass: end task-bound grants, withdraw outlived requests, and stop outlived setup runs."""
+
+    try:
+        from storage.tool_setup_run_repository import run_repository_for_agent
+
+        archive = getattr(agent.task_manager, "task_archive_repository", None)
+        runtime_state_store = getattr(agent.task_manager, "runtime_state_store", None)
+        setup_repo = run_repository_for_agent(agent, optional=True)
+        service = runtime_access(agent).service
+        requests: AccessRequests | None = None
+        if service is not None:
+            if archive is not None:
+                end_grants_of_finished_tasks(service, archive)
+            requests = runtime_requests(agent)
+            requests.close_requests_saved_before_work_ids()
+        team_id = service.team_id if service is not None else str(getattr(agent, "team_id", "") or "")
+        if requests is not None or (setup_repo is not None and team_id):
+            withdraw_requests_of_finished_tasks(
+                requests,
+                archive,
+                team_id=team_id,
+                runtime_state_store=runtime_state_store,
+                setup_run_repository=setup_repo,
+                warned_no_custody_request_ids=_warned_no_custody_request_ids(agent),
+            )
+    except Exception:  # noqa: BLE001 - startup continues; the grants stay listed until the next check
+        logger.exception("Could not check task-bound access of finished tasks. event=task_grants_check_failed")
+
+
 def register_task_access_cleanup(agent: Any) -> None:
-    """Clean up after each ending or released task (once per agent); the team lead also checks finished tasks once."""
+    """Clean up after each ending, released, or archived task (once per agent); the team lead also checks finished tasks once."""
 
     callback = getattr(agent, "_task_access_terminal_callback", None)
     if callback is None:
@@ -1985,15 +2540,14 @@ def register_task_access_cleanup(agent: Any) -> None:
         confirmed = partial(_on_custody_confirmed_task_requests, agent)
         agent._task_access_custody_confirmed_callback = confirmed
     add_task_custody_confirmed_callback(agent.task_manager, confirmed)
+    archived = getattr(agent, "_task_access_archive_callback", None)
+    if archived is None:
+        archived = partial(_clean_up_archived_task, agent)
+        agent._task_access_archive_callback = archived
+    add_task_archive_callback(agent.task_manager, archived)
     if bool(getattr(agent, "is_team_lead", False)) and not getattr(agent, "_finished_task_grants_checked", False):
         agent._finished_task_grants_checked = True
-        try:
-            service = runtime_access(agent).service
-            if service is not None:
-                end_grants_of_finished_tasks(service, agent.task_manager.task_archive_repository)
-                runtime_requests(agent).close_requests_saved_before_work_ids()
-        except Exception:  # noqa: BLE001 - startup continues; the grants stay listed until the next check
-            logger.exception("Could not check task-bound access of finished tasks. event=task_grants_check_failed")
+        _run_startup_finished_task_cleanup(agent)
 
 
 def _is_turn_output(event: BeforeToolCallEvent) -> bool:
@@ -2164,4 +2718,5 @@ __all__ = [
     "verified_meta_person_id",
     "verified_task_context",
     "withdraw_predecessor_waiting_requests_for_task",
+    "withdraw_requests_of_finished_tasks",
 ]

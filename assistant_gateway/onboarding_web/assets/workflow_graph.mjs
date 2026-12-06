@@ -30,6 +30,7 @@ const REQUEST_OUTCOME_LABELS = Object.freeze({
   denied: "Denied",
   withdrawn: "Withdrawn: the task ended first",
   task_moved: "Withdrawn: the task moved to another agent",
+  setup_aborted: "Withdrawn: the setup call could not start",
   unavailable: "No longer available",
 });
 

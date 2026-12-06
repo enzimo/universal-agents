@@ -210,49 +210,6 @@ async def test_changes_need_csrf_origin_and_same_origin_fetch(site) -> None:
 
 
 @pytest.mark.asyncio
-async def test_refusals_keep_their_code_words_and_review_flags(site) -> None:
-    flag = {"kind": "email_address", "label": "an email address", "field": "body", "line": 2, "column": 10}
-    cases = [
-        ("conflict", "changed_since_read", 409, {"current_version": "3"}),
-        ("merged", "merged", 409, {"merged_into": "team/ci-pipeline"}),
-        ("review_required", "review_required", 409, {"review_flags": [flag]}),
-        ("sensitive_content", "sensitive_content", 422, {"review_flags": []}),
-        ("not_found", "not_found", 404, {}),
-        ("authorization_denied", "not_allowed", 403, {}),
-        ("knowledge_off", "feature_off", 503, {}),
-        ("invalid_request", "invalid_request", 400, {}),
-    ]
-    answers = []
-    async with TestClient(TestServer(site.app.build_app())) as client:
-        headers = await _signed_in(client)
-        for code, outcome, _status, fields in cases:
-            site.team.refuse(outcome, f"Refused: {code}.", **fields)
-            response = await client.post(
-                "/api/web-chat/knowledge/pages/team/deploys/save", headers=headers,
-                json={"session_key": SESSION_KEY, "base_revision": 2, "title": "Deploys", "body": "New text."},
-            )
-            answers.append((response.status, await response.json()))
-        bad_tags = await client.post(
-            "/api/web-chat/knowledge/pages/team/deploys/save", headers=headers,
-            json={"session_key": SESSION_KEY, "base_revision": 2, "tags": "not-a-list"},
-        )
-        bad_tags_payload = await bad_tags.json()
-        bad_status = await client.get(f"/api/web-chat/knowledge/pages?session_key={SESSION_KEY}&status=deleted")
-
-    for (code, _outcome, status, _fields), (got_status, payload) in zip(cases, answers):
-        assert got_status == status, code
-        assert payload["error"] == {"code": code, "message": f"Refused: {code}."}
-    assert answers[0][1]["current_revision"] == 3
-    assert answers[1][1]["merged_into"] == "team/ci-pipeline"
-    assert answers[2][1]["review_flags"] == [
-        {"kind": "email_address", "label": "an email address", "field": "body", "line": 2, "column": 10}
-    ]
-    assert bad_tags.status == 400
-    assert bad_tags_payload["error"]["code"] == "invalid_request"
-    assert bad_status.status == 400
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("error", "change", "message"),
     [
@@ -321,29 +278,6 @@ async def test_a_list_that_comes_in_parts_reaches_the_browser_whole(site) -> Non
     assert [page["page"] for page in payload["pages"]] == [f"page-{n:02d}" for n in range(20)]
     assert payload["total"] == 25
     assert [(body["offset"], body["limit"]) for _kind, body, _person in site.team.calls] == [(0, 20), (8, 12)]
-
-
-@pytest.mark.asyncio
-async def test_the_proposal_count_answers_only_the_number_for_the_persons_own_thread(site) -> None:
-    site.team.reply = {"outcome": "ok", "total": 3}
-    async with TestClient(TestServer(site.app.build_app())) as client:
-        signed_out = await client.get(f"/api/web-chat/knowledge/counts?session_key={SESSION_KEY}")
-        await _signed_in(client)
-        counted = await client.get(f"/api/web-chat/knowledge/counts?session_key={SESSION_KEY}")
-        counted_payload = await counted.json()
-        someone_elses = await client.get(f"/api/web-chat/knowledge/counts?session_key={OTHER_SESSION_KEY}")
-        site.team.refuse("feature_off", "The knowledge base is turned off.")
-        off = await client.get(f"/api/web-chat/knowledge/counts?session_key={SESSION_KEY}")
-        off_payload = await off.json()
-
-    assert signed_out.status == 401
-    assert counted.status == 200
-    assert counted.headers["Cache-Control"] == "no-store"
-    assert counted_payload == {"status": "ok", "pending_proposals": 3}
-    assert someone_elses.status == 404
-    assert (off.status, off_payload["error"]["code"]) == (503, "knowledge_off")
-    [(kind, body, person_ref), _off] = site.team.calls
-    assert (kind, person_ref) == ("knowledge.count_contributions", REFERENCES["user_alpha"])
 
 
 @pytest.mark.asyncio

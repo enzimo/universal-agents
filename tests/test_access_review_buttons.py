@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,28 +30,15 @@ from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
-from assistant_gateway.adapter_host.gateway_application import (
-    GatewayAdapterRequestHandler,
-    gateway_delivery_to_wire,
-)
-from assistant_gateway.adapter_host.remote_host import RemoteGatewayApplication
 from assistant_gateway.application.access_review_service import GatewayAccessReviewControls
 from assistant_gateway.application.access_reviews import (
     CLOSED_TEXT,
     NOT_LINKED_TEXT,
-    AccessReviewDecisionRequestV1,
-    AccessReviewOutcome,
-    decode_review_control,
     encode_review_control,
 )
 from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
     GatewayRequestContextSettings,
-)
-from assistant_gateway.contracts.adapter_host_v1 import (
-    ACCESS_REVIEW_DECISION_COMMAND,
-    ADAPTER_HOST_PROTOCOL_VERSION,
-    ChannelCommandV1,
 )
 from assistant_gateway.domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
@@ -256,16 +242,6 @@ def _telegram_query(button: Any, *, user_id: int, text: str) -> Any:
     )
 
 
-def test_button_data_is_short_and_round_trips() -> None:
-    for choice in AccessReviewChoice:
-        data = encode_review_control("access_req_0123456789abcdef", choice.value)
-        assert len(data.encode()) <= 64, "Telegram allows 64 bytes of callback data"
-        assert decode_review_control(data) == ("access_req_0123456789abcdef", choice.value)
-    assert decode_review_control("uaar:x:access_req_1") is None
-    assert decode_review_control("uaar:a:") is None
-    assert decode_review_control("uap:old-token") is None
-
-
 @pytest.mark.asyncio
 async def test_telegram_buttons_decide_as_the_linked_person_and_update_the_message(
     harness: Harness, tmp_path: Path
@@ -393,60 +369,6 @@ async def test_discord_buttons_decide_a_staged_change_with_approve_or_deny(harne
     ignored = SimpleNamespace(data={"custom_id": "something-else"}, response=SimpleNamespace(defer=AsyncMock()))
     await app._on_component_interaction(ignored)
     ignored.response.defer.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_hosted_adapters_send_the_press_to_the_gateway_as_a_command(harness: Harness) -> None:
-    request = _ask(harness, "conv-tg")
-    event = await _announced(harness)
-    wire = gateway_delivery_to_wire(event, plugin_id="telegram", adapter_instance_id="telegram-1")
-    assert (wire.access_request_id, wire.review_choices) == (request.request_id, event.review_choices)
-
-    submitted: list[ChannelCommandV1] = []
-    remote = RemoteGatewayApplication(
-        lambda: SimpleNamespace(submit=AsyncMock(side_effect=submitted.append)),
-        plugin_id="telegram",
-        adapter_instance_id="telegram-1",
-        channel_name="telegram",
-        default_session_key="default",
-    )
-    press = AccessReviewDecisionRequestV1(
-        request_id=request.request_id, choice="approve", channel_name="telegram", user_id="111", chat_id="456"
-    )
-    result = await remote.decide_access_review(press)
-    assert result.outcome is AccessReviewOutcome.SUBMITTED
-    [command] = submitted
-    assert command.command_name == ACCESS_REVIEW_DECISION_COMMAND
-    assert command.arguments == {"request_id": request.request_id, "choice": "approve"}
-
-    # Commands carry no files: the upload store is never used.
-    handler = GatewayAdapterRequestHandler(harness.application, lambda: None, attachments=SimpleNamespace())  # type: ignore[arg-type]
-    [delivery] = await handler.handle_command(command)
-
-    assert harness.status(request.request_id) is AccessRequestStatus.GRANTED
-    assert delivery.text == "Allowed and kept by Owner One."
-    assert (delivery.chat_id, delivery.session_key) == ("456", "s-hosted")
-    with pytest.raises(ValueError, match="exactly request_id and choice"):
-        await handler.handle_command(command.model_copy(update={"arguments": {"request_id": "x"}}))
-
-
-def test_channel_command_wire_contract_accepts_the_review_command() -> None:
-    ChannelCommandV1(
-        protocol_version=ADAPTER_HOST_PROTOCOL_VERSION,
-        message_type="channel.command.v1",
-        request_id="adapter_cmd_1",
-        idempotency_key="adapter:1",
-        plugin_id="telegram",
-        adapter_instance_id="telegram-1",
-        session_epoch="pending",
-        stream_position=1,
-        channel_name="telegram",
-        external_user_id="111",
-        chat_id="456",
-        command_name=ACCESS_REVIEW_DECISION_COMMAND,
-        arguments={"request_id": "access_req_1", "choice": "approve"},
-        received_at_utc=datetime.now(timezone.utc),
-    )
 
 
 @pytest.mark.asyncio

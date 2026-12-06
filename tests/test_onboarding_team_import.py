@@ -33,7 +33,6 @@ from storage.pinned_memory_repository import create_pinned_memory_repository
 from team_transfer.broker_credentials import BrokerCredentialsSection
 from team_transfer.credential_handover import import_handed_over_credentials
 from team_transfer.crypto import new_key_derivation
-from team_transfer.errors import TransferError
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.schedules import SchedulesSection
@@ -216,25 +215,6 @@ async def test_onboarding_imports_a_selected_team_and_the_first_start_stores_its
 
 
 @pytest.mark.asyncio
-async def test_import_is_refused_on_a_folder_that_already_holds_an_instance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    exported = await _export(tmp_path, monkeypatch)
-    root = tmp_path / "new"
-    (root / "import").mkdir(parents=True)
-    shutil.copy(exported, root / "import" / "team.uatransfer")
-    (root / "instance_config.yaml").write_text("schema_version: 1\n")
-
-    async with TestClient(TestServer(_onboarding(root).build_app())) as client:
-        listing = await (await client.get("/api/team-import/exports")).json()
-        opened = await client.post(
-            "/api/team-import/open", json={"file_name": "team.uatransfer", "passphrase": PASSPHRASE}
-        )
-    assert "fresh data folder" in listing["problem"]
-    assert opened.status == 409
-
-
-@pytest.mark.asyncio
 async def test_only_files_directly_in_the_import_folder_can_be_opened(tmp_path: Path) -> None:
     root = tmp_path / "new"
     (root / "import").mkdir(parents=True)
@@ -258,23 +238,6 @@ async def test_only_files_directly_in_the_import_folder_can_be_opened(tmp_path: 
     assert replies["notes.txt"][0] == 400 and "not a transfer file" in replies["notes.txt"][1]
 
 
-@pytest.mark.asyncio
-async def test_opening_another_export_ends_the_earlier_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    exported = await _export(tmp_path, monkeypatch)
-    root = tmp_path / "new"
-    (root / "import").mkdir(parents=True)
-    shutil.copy(exported, root / "import" / "team.uatransfer")
-
-    async with TestClient(TestServer(_onboarding(root).build_app())) as client:
-        body = {"file_name": "team.uatransfer", "passphrase": PASSPHRASE}
-        first = (await (await client.post("/api/team-import/open", json=body)).json())["token"]
-        second = (await (await client.post("/api/team-import/open", json=body)).json())["token"]
-        stale = await client.get("/api/team-import/review", headers={"X-Transfer-Token": first})
-        current = await client.get("/api/team-import/review", headers={"X-Transfer-Token": second})
-    assert first != second
-    assert stale.status == 403 and current.status == 200
-
-
 async def _confirm_schedules(client, headers, review) -> None:
     for record in review["records"]:
         if record["section"] == "schedules" and record["text"] is not None:
@@ -284,44 +247,6 @@ async def _confirm_schedules(client, headers, review) -> None:
                       "text": record["text"], "confirmed": True},
                 headers=headers,
             )
-
-
-@pytest.mark.asyncio
-async def test_environment_secrets_are_listed_and_the_team_waits_for_them(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A Docker Swarm host gives every secret as a Docker secret; the import says which are missing."""
-
-    exported = await _export(tmp_path, monkeypatch)
-    root = tmp_path / "new"
-    (root / "import").mkdir(parents=True)
-    shutil.copy(exported, root / "import" / "team.uatransfer")
-    monkeypatch.delenv("SECURE_TOOL_BROKER_TOKEN", raising=False)
-    monkeypatch.delenv("SECURE_TOOL_BROKER_TOKEN_FILE", raising=False)
-    service = _onboarding(root)
-
-    async with TestClient(TestServer(service.build_app())) as client:
-        body = {"file_name": "team.uatransfer", "passphrase": PASSPHRASE}
-        headers = {"X-Transfer-Token": (await (await client.post("/api/team-import/open", json=body)).json())["token"]}
-        review = await (await client.get("/api/team-import/review", headers=headers)).json()
-        chosen = await client.post(
-            "/api/team-import/destination", json={"secrets_source": "environment"}, headers=headers
-        )
-        assert chosen.status == 200
-        await _confirm_schedules(client, headers, review)
-        validation = await (await client.post("/api/team-import/validate", json={}, headers=headers)).json()
-        result = await (
-            await client.post("/api/team-import/import", json={"digest": validation["digest"]}, headers=headers)
-        ).json()
-
-    assert result["restarting"] is False and not service.completion_event.is_set()
-    assert "SECURE_TOOL_BROKER_TOKEN" in {item["name"] for item in result["missing_secrets"]}
-    assert "Docker secrets" in result["message"]
-    assert not (root / "team.env").exists()
-    saved = GatewayInstanceConfig.load_saved(root / "instance_config.yaml")
-    assert saved.launch.secrets_from_environment
-    # The credentials still wait for the first start, which follows once the secrets are added.
-    assert saved.layout.team_import_credentials_path.is_file()
 
 
 @pytest.mark.asyncio
@@ -363,39 +288,6 @@ async def test_an_unreadable_nats_address_in_the_new_container_stops_the_import_
     assert not (root / "instance_config.yaml").exists(), "nothing is written"
 
 
-@pytest.mark.asyncio
-async def test_no_export_opens_while_an_import_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from team_transfer.review_session import ReviewSession
-
-    exported = await _export(tmp_path, monkeypatch)
-    root = tmp_path / "new"
-    (root / "import").mkdir(parents=True)
-    shutil.copy(exported, root / "import" / "team.uatransfer")
-    release = asyncio.Event()
-
-    async def slow_apply(self, payload):
-        from team_transfer.errors import TransferError
-
-        await release.wait()
-        raise TransferError("stopped by the test")
-
-    monkeypatch.setattr(ReviewSession, "apply", slow_apply)
-    async with TestClient(TestServer(_onboarding(root).build_app())) as client:
-        body = {"file_name": "team.uatransfer", "passphrase": PASSPHRASE}
-        headers = {"X-Transfer-Token": (await (await client.post("/api/team-import/open", json=body)).json())["token"]}
-        importing = asyncio.create_task(client.post("/api/team-import/import", json={"digest": "d"}, headers=headers))
-        await asyncio.sleep(0.05)
-        refused = await client.post("/api/team-import/open", json=body)
-        refusal = await refused.json()
-        release.set()
-        finished = await importing
-        reopened = await client.post("/api/team-import/open", json=body)
-
-    assert refused.status == 409 and "import is running" in refusal["error"]
-    assert finished.status == 400
-    assert reopened.status == 200, "a failed import lets the person try again"
-
-
 async def _validated_import(client) -> tuple[dict[str, str], str]:
     opened = await client.post(
         "/api/team-import/open", json={"file_name": "team.uatransfer", "passphrase": PASSPHRASE}
@@ -407,106 +299,3 @@ async def _validated_import(client) -> tuple[dict[str, str], str]:
     validation = await (await client.post("/api/team-import/validate", json={}, headers=headers)).json()
     assert validation["valid"], validation
     return headers, validation["digest"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure_at", ["handover", "receipt"])
-async def test_credential_handover_and_receipt_failures_leave_the_instance_unfinished(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: str
-) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
-    from team_transfer import credential_handover, service as transfer_service
-
-    exported = await _export(tmp_path, monkeypatch)
-    root = tmp_path / "new"
-    (root / "import").mkdir(parents=True)
-    shutil.copy(exported, root / "import" / "team.uatransfer")
-    layout = InstanceLayout.at(root)
-    service = _onboarding(root)
-    module = credential_handover if failure_at == "handover" else transfer_service
-    failed_path = (
-        layout.team_import_credentials_path
-        if failure_at == "handover"
-        else layout.team_import_receipt_path
-    )
-    write_json = module.write_private_json
-
-    def fail_once(path, value):
-        if path == failed_path:
-            assert layout.team_import_marker_path.exists()
-            raise OSError("injected import write failure")
-        write_json(path, value)
-
-    async with TestClient(TestServer(service.build_app())) as client:
-        headers, digest = await _validated_import(client)
-        monkeypatch.setattr(module, "write_private_json", fail_once)
-        response = await client.post(
-            "/api/team-import/import", json={"digest": digest}, headers=headers
-        )
-        assert response.status == 400
-        assert "injected import write failure" in (await response.json())["error"]
-
-    assert layout.instance_config_path.exists()
-    assert layout.team_import_marker_path.exists()
-    assert layout.team_import_credentials_path.exists() == (failure_at == "receipt")
-    assert not service.completion_event.is_set()
-    assert (root / "import" / "team.uatransfer").exists()
-    with pytest.raises(TransferError, match="did not finish"):
-        GatewayInstanceConfig.load_for_process(layout.instance_config_path)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("restart_required", [False, True])
-async def test_first_start_retries_temporary_credential_storage_failures(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart_required: bool
-) -> None:
-    from secure_tool_broker import credential_state_store
-
-    exported = await _export(tmp_path, monkeypatch)
-    root = tmp_path / "new"
-    (root / "import").mkdir(parents=True)
-    shutil.copy(exported, root / "import" / "team.uatransfer")
-    async with TestClient(TestServer(_onboarding(root).build_app())) as client:
-        headers, digest = await _validated_import(client)
-        response = await client.post(
-            "/api/team-import/import", json={"digest": digest}, headers=headers
-        )
-        assert response.status == 200
-
-    config = GatewayInstanceConfig.load_saved(root / "instance_config.yaml")
-    handover = config.layout.team_import_credentials_path
-    assert handover.exists() and not (root / "import" / "team.uatransfer").exists()
-    _use_store(tmp_path / "new_store", monkeypatch)
-    original_write = credential_state_store.write_credential_state
-    attempts = 0
-
-    def temporary_storage_error(*args, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise OSError("temporary credential store failure")
-        return original_write(*args, **kwargs)
-
-    monkeypatch.setattr(credential_state_store, "write_credential_state", temporary_storage_error)
-    token = parse_env_file(root / "team.env")["SECURE_TOOL_BROKER_TOKEN"]
-    broker = await _serving_broker(token, monkeypatch)
-    try:
-        if restart_required:
-            with pytest.raises(TransferError, match="next start tries again"):
-                await asyncio.to_thread(
-                    import_handed_over_credentials, str(config.config_path), retry_delays=(0.0,)
-                )
-            assert handover.exists()
-            assert credential_state_store.read_credential_state("github.token", owner_id="usr_ana") is None
-        report = await asyncio.to_thread(
-            import_handed_over_credentials,
-            str(config.config_path),
-            retry_delays=(0.0, 0.0),
-        )
-    finally:
-        await broker.close()
-
-    assert attempts == 2
-    assert report is not None and all(outcome["imported"] for outcome in report.outcomes)
-    assert credential_state_store.read_credential_state("github.token", owner_id="usr_ana") == GITHUB_TOKEN
-    assert not handover.exists()

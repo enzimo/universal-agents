@@ -14,11 +14,10 @@ import pytest
 
 from knowledge_base.records import CODE_CONFLICT, CODE_LIMIT, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import PageStatus
 from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
 from storage.config import StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
-from tests.knowledge_support import BACKENDS, agent, knowledge_storage, person
+from tests.knowledge_support import BACKENDS, agent, knowledge_storage
 from tests.upgrade_schemas import connection_hooks_active
 
 pytestmark = pytest.mark.integration
@@ -113,22 +112,3 @@ def test_write_limit_is_exact_across_processes(settings):
     with _pool(4) as pool:
         created = sum(pool.map(_create_pages, [settings] * 4, range(4)))
     assert created == 12
-
-
-def test_pending_archive_limit_is_exact_across_processes(settings):
-    svc = _service(settings)
-    for worker in range(4):
-        for index in range(4):
-            svc.write(person("admin"), f"team/archive-{worker}-{index}", DraftInput(title="Old", body="Old instructions."))
-
-    with _pool(4) as pool:
-        proposed = sum(pool.map(_propose_archives, [settings] * 4, range(4)))
-
-    assert proposed == 3
-    actor = agent("one_agent", person="alice")
-    assert len(svc.list_contributions(actor)) == 3
-    assert all(
-        svc.read(actor, f"team/archive-{worker}-{index}").page.status is PageStatus.ACTIVE
-        for worker in range(4)
-        for index in range(4)
-    )

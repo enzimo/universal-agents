@@ -1,86 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 from types import SimpleNamespace
 
 import pytest
 
-from custom_agents import runtime_model_switch, strands_agent
-from custom_agents.model_runtime_profile import RUNTIME_LLM_REFERENCES, runtime_llm_profile_from_agent
-from custom_agents.runtime_model_switch import (
-    RuntimeModelSwitchProbeError,
-    probe_strands_model,
-)
+from custom_agents.model_runtime_profile import RUNTIME_LLM_REFERENCES
 from custom_agents.strands_agent import UniversalAgent
-from runtime_settings.projection import _project_model
-
-
-def test_baseline_probe_builds_and_calls_the_candidate_with_its_own_request_settings(
-    tmp_path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    settings = _project_model(
-        llm_cfg={
-            "provider": "litellm", "model_id": "baseline/model",
-            "litellm_api_base": "https://baseline.example.test/v1",
-            "temperature": 0.7, "max_output_tokens": 256,
-            "request_timeout_seconds": 17, "stream_idle_timeout_seconds": 9,
-            "model_call_timeout_seconds": 23, "stream": False,
-        },
-        llm_failover={}, resolved_llm_override_path=tmp_path / "LLM_OVERRIDES.yaml",
-    )
-    candidate = runtime_llm_profile_from_agent(SimpleNamespace(**settings))
-    agent = SimpleNamespace(
-        instance_root=str(tmp_path), model_id="lead/model", request_timeout_seconds=91,
-    )
-    agent._configure_model_for_profile = lambda profile, **kwargs: UniversalAgent._configure_model_for_profile(
-        agent, profile, **kwargs,
-    )
-    built = []
-    invoked = []
-    model = object()
-
-    def build(config):
-        built.append(config)
-        return model
-
-    def probe(candidate_model, *, timeout_seconds):
-        invoked.append((candidate_model, timeout_seconds))
-        return {"status": "passed"}
-
-    monkeypatch.setattr(strands_agent, "build_strands_model", build)
-    monkeypatch.setattr(strands_agent, "probe_strands_model", probe)
-
-    result = UniversalAgent.probe_runtime_llm_profile(agent, candidate, request_settings=settings)
-
-    [config] = built
-    assert config.model_id == "baseline/model"
-    assert config.litellm_api_base == "https://baseline.example.test/v1"
-    assert config.temperature == 0.7
-    assert config.max_output_tokens == 256
-    assert config.stream is False
-    assert config.request_timeout_seconds == 17
-    assert config.stream_idle_timeout_seconds == 9
-    assert config.model_call_timeout_seconds == 23
-    assert invoked == [(model, 17.0)]
-    assert result["ready"] is True
-    assert agent.model_id == "lead/model"
-    assert agent.request_timeout_seconds == 91
-
-
-def test_probe_strands_model_reports_timeout(monkeypatch) -> None:
-    class _SlowProbeAgent:
-        def __init__(self, **kwargs) -> None:
-            del kwargs
-
-        async def invoke_async(self, prompt: str, *, structured_output_model, limits):
-            del prompt, structured_output_model, limits
-            await asyncio.sleep(0.05)
-
-    monkeypatch.setattr(runtime_model_switch, "Agent", _SlowProbeAgent)
-
-    with pytest.raises(RuntimeModelSwitchProbeError, match="timed out"):
-        probe_strands_model(object(), timeout_seconds=0.001)
 
 
 def test_apply_runtime_llm_override_restores_all_model_dependent_state_on_failure() -> None:

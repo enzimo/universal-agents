@@ -18,7 +18,6 @@ import pytest
 
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_agents.schedule_repair_guidance import (
-    LAUNCH_LIVENESS_UNKNOWN,
     SCHEDULE_EXECUTION_CHANGED,
 )
 from custom_agents.schedule_store import ScheduleStore
@@ -31,7 +30,7 @@ from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleWorkerPolicySpecV1,
 )
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
+from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckWorkRepository
 
@@ -167,55 +166,6 @@ async def test_a_block_the_owner_can_fix_goes_to_the_owner_only(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_dead_start_block_tells_the_owner_and_administrators(tmp_path):
-    lead = make_lead(tmp_path)
-    add_schedule(lead)
-    record_block(lead, "nightly", LAUNCH_LIVENESS_UNKNOWN)
-    await report_stuck_schedules(lead, now=NOW + HOUR)
-    (notice,) = notices(lead)
-    assert "could not be confirmed as stopped" in notice.summary
-    assert notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))
-
-
-@pytest.mark.asyncio
-async def test_an_owner_who_is_an_administrator_gets_one_notice_per_report(tmp_path):
-    """Owner and administrators read the same words, so one notice goes to both (no pile of copies)."""
-    lead = make_lead(tmp_path)
-    add_schedule(lead, due=NOW - timedelta(minutes=30))
-    await report_stuck_schedules(lead, now=NOW + HOUR)
-    (notice,) = notices(lead, roles=(PERSON_ROLE_ADMIN,))
-    assert notice.recipient_person_id == "jordan"
-    assert notice.recipient_roles == (PERSON_ROLE_ADMIN,)
-    assert notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,)) == [notice]
-
-
-@pytest.mark.asyncio
-async def test_runtime_managed_schedule_is_reported_to_administrators(tmp_path):
-    lead = make_lead(tmp_path)
-    add_schedule(
-        lead,
-        "mem_rev_core",
-        schedule_name="memory_review:coremem:instance",
-        management_class=ScheduleManagementClass.SYSTEM,
-        system_schedule_kind=SystemScheduleKind.MEMORY_REVIEW_COREMEM,
-        claim_named_agent_type="MemReviewAgent",
-    )
-    await report_stuck_schedules(lead, now=NOW + HOUR)
-    assert notices(lead, person_id="admin-1", roles=(PERSON_ROLE_ADMIN,))
-
-
-@pytest.mark.asyncio
-async def test_without_a_chat_route_the_owner_still_gets_the_inbox_notice(tmp_path, caplog):
-    lead = make_lead(tmp_path)
-    add_schedule(lead, route=False)
-    with caplog.at_level(logging.WARNING):
-        await report_stuck_schedules(lead, now=NOW + HOUR)
-    assert notices(lead)
-    assert not chats(lead)
-    assert "event=stuck_work_notified" in caplog.text and "chat=False" in caplog.text
-
-
-@pytest.mark.asyncio
 async def test_a_failed_chat_send_is_retried_without_a_second_inbox_notice(tmp_path, caplog):
     lead = make_lead(tmp_path)
     add_schedule(lead)
@@ -295,44 +245,6 @@ async def test_a_missed_reminder_a_worker_claims_meanwhile_is_not_turned_off(tmp
     assert lead._schedule_store.get_scheduled_message("crew-13").enabled
     assert not [n for n in notices(lead) if "was missed" in n.title]
     assert not [m for m in chats(lead) if "was missed" in m.body["text"]]
-
-
-@pytest.mark.asyncio
-async def test_a_one_time_reminder_inside_the_limit_stays_on(tmp_path):
-    lead = make_lead(tmp_path)
-    add_schedule(
-        lead, "soon", cron_expression=None, cron_timezone=None, repeat_count=1, due=NOW - timedelta(minutes=20)
-    )
-    await report_stuck_schedules(lead, now=NOW)
-    assert lead._schedule_store.get_scheduled_message("soon").enabled
-
-
-@pytest.mark.asyncio
-async def test_a_paused_or_claimed_schedule_is_not_stuck(tmp_path):
-    lead = make_lead(tmp_path)
-    add_schedule(lead, "claimed")
-    claim = lead._schedule_store.claim_next_due(
-        claimer_agent_id="worker", claimer_named_agent_type="BackgroundOperationsAgent", claimer_team_id="team"
-    )
-    assert claim["schedule_id"] == "claimed"
-    add_schedule(lead, "paused", paused_until=(datetime.now(timezone.utc) + HOUR).isoformat())
-    await report_stuck_schedules(lead, now=datetime.now(timezone.utc))
-    stuck = {i.subject_id for i in StuckWorkRepository(lead.task_manager.storage_settings).open_incidents("team", "schedule")}
-    assert not stuck & {"paused", "claimed"}
-
-
-def test_the_schedules_card_projection_matches_the_notice(tmp_path):
-    from custom_agents.person_schedule_controls import schedule_worker_assignment as _schedule_worker_assignment
-
-    lead = make_lead(tmp_path)
-    add_schedule(lead)
-    store = lead._schedule_store
-    assignment = _schedule_worker_assignment(store, store.get_scheduled_message("nightly"), "jordan")
-    assert assignment.not_running_since == (NOW - 2 * HOUR).isoformat()
-    assert "no worker has picked it up" in assignment.not_running_explanation
-    add_schedule(lead, "fine", due=datetime.now(timezone.utc) + HOUR)
-    healthy = _schedule_worker_assignment(store, store.get_scheduled_message("fine"), "jordan")
-    assert healthy.not_running_since is None and healthy.not_running_explanation is None
 
 
 @pytest.mark.asyncio

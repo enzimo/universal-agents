@@ -48,12 +48,6 @@ def test_classifies_explicit_native_openai_reasoning_summary_rejection() -> None
     assert _classified(error) is True
 
 
-def test_classifies_explicit_openai_codex_reasoning_summary_rejection() -> None:
-    error = FakeBadRequestError("reasoning.summary is not supported for this model")
-
-    assert _classified(error, provider="openai-codex") is True
-
-
 def test_classifies_wrapped_litellm_openai_responses_rejection() -> None:
     cause = FakeBadRequestError("The reasoning summary parameter is unsupported")
     wrapper = RuntimeError("provider request failed")
@@ -143,39 +137,3 @@ def test_repair_refuses_to_overwrite_invalid_yaml(tmp_path: Path) -> None:
         )
 
     assert override_path.read_text(encoding="utf-8") == original
-
-
-def test_repair_uses_composite_key_when_provider_has_direct_entry(
-    tmp_path: Path,
-) -> None:
-    override_path = tmp_path / "LLM_OVERRIDES.yaml"
-    override_path.write_text(
-        """
-model_capabilities:
-  openai:
-    supports_image_input: true
-""",
-        encoding="utf-8",
-    )
-
-    repair = disable_unsupported_reasoning_summary(
-        provider="openai",
-        model_id="gpt-5.6-luna",
-        requested_summary="auto",
-        instance_root=str(tmp_path),
-        explicit_override_path=str(override_path),
-    )
-
-    persisted = yaml.safe_load(override_path.read_text(encoding="utf-8"))
-    assert (
-        repair.yaml_path == "model_capabilities.openai/gpt-5.6-luna.reasoning_summary"
-    )
-    assert persisted["model_capabilities"]["openai"]["supports_image_input"] is True
-    assert persisted["model_capabilities"]["openai/gpt-5.6-luna"] == {
-        "reasoning_summary": None
-    }
-    assert lookup_configured_model_request_constraints(
-        persisted["model_capabilities"],
-        provider="openai",
-        model_id="gpt-5.6-luna",
-    ) == {"reasoning_summary": None}

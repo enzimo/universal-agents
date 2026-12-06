@@ -116,6 +116,7 @@ from custom_agents.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_STOPPED,
     RUN_WAITING,
+    TASK_ENDED_STOP_REASON,
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
     WAITING,
@@ -146,7 +147,10 @@ from custom_messages.enums import (
     TaskSteeringType,
 )
 from id_generation import new_id
-from storage.tool_setup_run_repository import run_repository
+from storage.tool_setup_run_repository import (
+    ToolSetupRunConflict,
+    run_repository,
+)
 
 logger = logging.getLogger(__name__)
 # The UserNotification reason of the setup workflow's notice (audit and delivery routing).
@@ -159,7 +163,7 @@ _SETUP_WAIT_LOG = WaitLogSpec(
 
 # -- storage and locking ------------------------------------------------------------------
 # ``run_repository`` lives in ``storage.tool_setup_run_repository`` and is re-exported here
-# so both the setup runtime and the pre-tool access planner share one cached run store.
+# so the setup runtime, pre-tool access planner, and finished-task cleanup share one cached store.
 
 
 def _lock(agent: Any, run_id: str) -> asyncio.Lock:
@@ -225,7 +229,13 @@ async def stage_run(
             logger.warning("A paused turn names no stored setup run. event=tool_setup_run_missing run_id=%s", run_id)
             return run_id
         if run.interrupt_id != interrupt_id:
-            await _save(agent, run.model_copy(update={"interrupt_id": interrupt_id}))
+            try:
+                await _save(agent, run.model_copy(update={"interrupt_id": interrupt_id}))
+            except ToolSetupRunConflict:
+                current = await _load(agent, run_id)
+                if current is None or current.status != RUN_WAITING:
+                    return run_id
+                raise
     return run_id
 
 
@@ -348,7 +358,13 @@ async def _announce_workflow(agent: Any, run: ToolSetupRunV1) -> ToolSetupRunV1:
         run.run_id,
         run.workflow_id,
     )
-    return await _save(agent, run.model_copy(update={"workflow_announced": True}))
+    try:
+        return await _save(agent, run.model_copy(update={"workflow_announced": True}))
+    except ToolSetupRunConflict:
+        current = await _load(agent, run.run_id)
+        if current is None or current.status != RUN_WAITING:
+            return current or run
+        raise
 
 
 # -- opening pieces ------------------------------------------------------------------------
@@ -428,16 +444,28 @@ async def advance(agent: Any, run_id: str, *, wake: bool = True) -> bool:
         run = await _load(agent, run_id)
         if run is None or run.status != RUN_WAITING:
             return False
-        task_info = await manager.operations_runtime.run(manager.get_task_info, run.task_id)
-        if task_info is None or await manager.operations_runtime.run(manager.is_terminal_state, task_info.state):
-            await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": "task_ended"}))
-            logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
-            return False
-        for piece in openable(run):
-            run = await _open(agent, run, piece, task_info)
-        settled = settle(run)
-        if settled.status != run.status:
-            run = await _save(agent, settled)
+        try:
+            task_info = await manager.operations_runtime.run(manager.get_task_info, run.task_id)
+            if task_info is None or await manager.operations_runtime.run(manager.is_terminal_state, task_info.state):
+                await _save(agent, run.model_copy(update={"status": RUN_STOPPED, "stop_reason": TASK_ENDED_STOP_REASON}))
+                logger.info("A setup run ended with its task. event=tool_setup_run_task_ended run_id=%s", run_id)
+                return False
+            for piece in openable(run):
+                run = await _open(agent, run, piece, task_info)
+            settled = settle(run)
+            if settled.status != run.status:
+                run = await _save(agent, settled)
+        except ToolSetupRunConflict:
+            current = await _load(agent, run_id)
+            if current is None or current.status != RUN_WAITING:
+                logger.info(
+                    "Setup run stopped or finished concurrently during advance; skipping stale save. "
+                    "event=tool_setup_run_advance_superseded run_id=%s status=%s",
+                    run_id,
+                    None if current is None else current.status,
+                )
+                return False
+            raise
     await asyncio.to_thread(complete_access_steps, agent, run)
     if run.status == RUN_WAITING:
         return False
@@ -490,32 +518,37 @@ async def apply_page_result(agent: Any, result: ToolSetupResultV1) -> AppliedPag
     if run is None:
         return AppliedPageResult(PageResultOutcome.NO_RUN)
     async with _lock(agent, run.run_id):
-        current = await _load(agent, run.run_id)
-        if current is None:
-            return AppliedPageResult(PageResultOutcome.NO_RUN)
-        if result_handled(current, result.setup_request_id):
-            logger.info(
-                "A setup page's result arrived again after its run handled it; the copy is ignored. "
-                "event=tool_setup_result_duplicate run_id=%s task_id=%s setup_request_id=%s status=%s",
-                current.run_id,
-                result.parent_task_id,
-                result.setup_request_id,
-                result.status,
-            )
-            return AppliedPageResult(PageResultOutcome.REPEAT, current)
-        if result_applied(current, result.setup_request_id):
-            logger.warning(
-                "A setup page's result arrived again before its handling finished; its follow-up steps run again. "
-                "event=tool_setup_result_handled_again run_id=%s task_id=%s setup_request_id=%s status=%s",
-                current.run_id,
-                result.parent_task_id,
-                result.setup_request_id,
-                result.status,
-            )
-            return AppliedPageResult(PageResultOutcome.APPLIED, current, _offered_again(current, result))
-        changed, again = record_page_result(current, result)
-        changed = await _save(agent, changed)
-    return AppliedPageResult(PageResultOutcome.APPLIED, changed, again)
+        for _ in range(3):
+            current = await _load(agent, run.run_id)
+            if current is None:
+                return AppliedPageResult(PageResultOutcome.NO_RUN)
+            if result_handled(current, result.setup_request_id):
+                logger.info(
+                    "A setup page's result arrived again after its run handled it; the copy is ignored. "
+                    "event=tool_setup_result_duplicate run_id=%s task_id=%s setup_request_id=%s status=%s",
+                    current.run_id,
+                    result.parent_task_id,
+                    result.setup_request_id,
+                    result.status,
+                )
+                return AppliedPageResult(PageResultOutcome.REPEAT, current)
+            if result_applied(current, result.setup_request_id):
+                logger.warning(
+                    "A setup page's result arrived again before its handling finished; its follow-up steps run again. "
+                    "event=tool_setup_result_handled_again run_id=%s task_id=%s setup_request_id=%s status=%s",
+                    current.run_id,
+                    result.parent_task_id,
+                    result.setup_request_id,
+                    result.status,
+                )
+                return AppliedPageResult(PageResultOutcome.APPLIED, current, _offered_again(current, result))
+            changed, again = record_page_result(current, result)
+            try:
+                changed = await _save(agent, changed)
+            except ToolSetupRunConflict:
+                continue
+            return AppliedPageResult(PageResultOutcome.APPLIED, changed, again)
+        raise ToolSetupRunConflict("The tool setup run changed; read it again.")
 
 
 def _offered_again(run: ToolSetupRunV1, result: ToolSetupResultV1) -> bool:
@@ -529,10 +562,16 @@ async def mark_page_result_handled(agent: Any, run_id: str, setup_request_id: st
     """Record that a page result's follow-up steps finished, so a later copy of it is ignored."""
 
     async with _lock(agent, run_id):
-        run = await _load(agent, run_id)
-        if run is None or result_handled(run, setup_request_id):
-            return
-        await _save(agent, run.model_copy(update={"results_handled": (*run.results_handled, setup_request_id)}))
+        for _ in range(3):
+            run = await _load(agent, run_id)
+            if run is None or result_handled(run, setup_request_id):
+                return
+            try:
+                await _save(agent, run.model_copy(update={"results_handled": (*run.results_handled, setup_request_id)}))
+                return
+            except ToolSetupRunConflict:
+                continue
+        raise ToolSetupRunConflict("The tool setup run changed; read it again.")
 
 
 async def continue_after_page_result(
@@ -621,13 +660,20 @@ async def on_access_decided(agent: Any, request: AccessRequestV1, *, wake: bool 
     if run is None:
         return False
     async with _lock(agent, run.run_id):
-        current = await _load(agent, run.run_id)
-        if current is None:
-            return True
-        changed = record_access_decision(current, request.request_id, request.status.value)
-        if changed != current:
-            current = await _save(agent, changed)
-        piece = piece_for_request(current, request.request_id)
+        for _ in range(3):
+            current = await _load(agent, run.run_id)
+            if current is None:
+                return True
+            changed = record_access_decision(current, request.request_id, request.status.value)
+            if changed != current:
+                try:
+                    current = await _save(agent, changed)
+                except ToolSetupRunConflict:
+                    continue
+            piece = piece_for_request(current, request.request_id)
+            break
+        else:
+            raise ToolSetupRunConflict("The tool setup run changed; read it again.")
     if piece is not None and request.status.value == "denied":
         await asyncio.to_thread(_record_denial, agent, current, request)
     await advance(agent, run.run_id, wake=wake)

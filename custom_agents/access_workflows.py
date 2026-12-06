@@ -64,7 +64,9 @@ from access_control.requests import (
     ACCESS_PROPOSAL_CHANGE,
     CUSTODY_MOVE_WITHDRAWAL_CODE,
     LEVEL_WORDS,
+    SETUP_ABORTED_WITHDRAWAL_CODE,
     is_custody_move_withdrawal,
+    is_setup_aborted_withdrawal,
 )
 from custom_agents.access_workflow_diagnostics import EVENT_EXPLANATIONS, archived_task_evidence
 from custom_agents.access_workflow_setups import (
@@ -127,10 +129,12 @@ OUTCOME_APPLY_FAILED = "apply_failed"
 OUTCOME_DENIED = "denied"
 OUTCOME_WITHDRAWN = "withdrawn"
 OUTCOME_TASK_MOVED = CUSTODY_MOVE_WITHDRAWAL_CODE
+OUTCOME_SETUP_ABORTED = SETUP_ABORTED_WITHDRAWAL_CODE
 OUTCOME_UNAVAILABLE = "unavailable"
+REPLACEABLE_WITHDRAWN_OUTCOMES = frozenset({OUTCOME_TASK_MOVED, OUTCOME_SETUP_ABORTED})
 SUCCESSFUL_OUTCOMES = frozenset({OUTCOME_APPROVED, OUTCOME_APPLIED})
 LIVE_OR_SUCCESSFUL_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING}
-NON_BLOCKING_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING, OUTCOME_TASK_MOVED}
+NON_BLOCKING_OUTCOMES = SUCCESSFUL_OUTCOMES | {OUTCOME_PENDING} | REPLACEABLE_WITHDRAWN_OUTCOMES
 ENDED_TASK_STATES = frozenset({"completed", "failed", "cancelled", "abandoned"})
 _LEVEL_RANK = {AccessLevel.READ.value: 1, AccessLevel.WRITE.value: 2, AccessLevel.FULL.value: 3}
 
@@ -185,9 +189,12 @@ def _outcome(request: AccessRequestV1) -> str:
     """Map an access request to its workflow outcome.
 
     A withdrawal caused by a task custody move (``is_custody_move_withdrawal``)
-    reads as ``OUTCOME_TASK_MOVED`` so it does not block the step; unrelated
-    withdrawals (task ended, stopped/cancelled, or person-withdrawn) stay
-    ``OUTCOME_WITHDRAWN`` and continue to block.
+    reads as ``OUTCOME_TASK_MOVED`` and one caused by an aborted ``set_up_tools``
+    rollback (``is_setup_aborted_withdrawal``) reads as ``OUTCOME_SETUP_ABORTED``
+    so neither permanently blocks the step (both still need a later 1-for-1
+    replacement before completion). Unrelated withdrawals (task ended,
+    stopped/cancelled, or person-withdrawn) stay ``OUTCOME_WITHDRAWN`` and
+    continue to block.
     """
 
     if request.status is AccessRequestStatus.WAITING:
@@ -195,7 +202,11 @@ def _outcome(request: AccessRequestV1) -> str:
     if request.status is AccessRequestStatus.DENIED:
         return OUTCOME_DENIED
     if request.status is AccessRequestStatus.WITHDRAWN:
-        return OUTCOME_TASK_MOVED if is_custody_move_withdrawal(request) else OUTCOME_WITHDRAWN
+        if is_custody_move_withdrawal(request):
+            return OUTCOME_TASK_MOVED
+        if is_setup_aborted_withdrawal(request):
+            return OUTCOME_SETUP_ABORTED
+        return OUTCOME_WITHDRAWN
     if request.status is AccessRequestStatus.REFUSED:
         # Approved, then refused when applied: nothing was granted, and the
         # step stays open so the agent can ask again with a corrected target
@@ -297,6 +308,29 @@ def _unreplaced_task_moved_ids(
     return frozenset(unreplaced)
 
 
+def _unreplaced_setup_aborted_ids(
+    requests: Sequence[Mapping[str, Any]], *, for_completion: bool = False
+) -> frozenset[str]:
+    """Ids of ``OUTCOME_SETUP_ABORTED`` access requests with no later covering replacement.
+
+    Multiple aborted setup attempts for the same tool/level (or an aborted setup
+    attempt after a task move) are all satisfied once a later request covering
+    that tool and level is live (for display) or approved (for completion).
+    """
+
+    required = SUCCESSFUL_OUTCOMES if for_completion else LIVE_OR_SUCCESSFUL_OUTCOMES
+    unreplaced: set[str] = set()
+    for index, item in enumerate(requests):
+        if item.get("outcome") != OUTCOME_SETUP_ABORTED:
+            continue
+        if not any(
+            later.get("outcome") in required and _covers_moved_request(later, item)
+            for later in requests[index + 1 :]
+        ):
+            unreplaced.add(str(item["request_id"]))
+    return frozenset(unreplaced)
+
+
 def _step_explanation(
     state: str,
     blocked: bool,
@@ -304,6 +338,7 @@ def _step_explanation(
     dependencies: list[str],
     *,
     has_unreplaced_moved: bool = False,
+    has_unreplaced_setup_aborted: bool = False,
 ) -> tuple[str, str]:
     """A trusted code and plain explanation for one step (shown on the page and to the agent)."""
 
@@ -334,6 +369,12 @@ def _step_explanation(
             "The task moved to another agent, so an earlier request was withdrawn. "
             "If the new agent still needs access, it will ask again.",
         )
+    if has_unreplaced_setup_aborted:
+        return (
+            "setup_call_aborted",
+            "An earlier tool setup call could not start, so its request was withdrawn. "
+            "If the agent still needs access, it will ask again.",
+        )
     return (
         "agent_work_remaining",
         "The agent still has to do or check this step and report the result. An approval alone does not finish it.",
@@ -341,7 +382,7 @@ def _step_explanation(
 
 
 def review_label(step: dict[str, Any]) -> str | None:
-    """A short status for a step's requests, accounting for unreplaced task-move withdrawals."""
+    """A short status for a step's requests, accounting for unreplaced task-move or aborted-setup withdrawals."""
 
     requests = step["requests"]
     if not requests:
@@ -350,12 +391,15 @@ def review_label(step: dict[str, Any]) -> str | None:
         return "The person denied a request for this step"
     if step["unsuccessful_request_ids"]:
         return "A request needs attention; check each request's outcome"
-    live = [item for item in requests if item["outcome"] != OUTCOME_TASK_MOVED]
+    live = [item for item in requests if item["outcome"] not in REPLACEABLE_WITHDRAWN_OUTCOMES]
     unreplaced_moved = _unreplaced_task_moved_ids(requests, for_completion=False)
+    unreplaced_setup_aborted = _unreplaced_setup_aborted_ids(requests, for_completion=False)
     if not live:
         if step["state"] in {item.value for item in CLOSED_STEP_STATES}:
             return None
-        return "The task moved to another agent; waiting to see if the new agent asks again"
+        if unreplaced_moved:
+            return "The task moved to another agent; waiting to see if the new agent asks again"
+        return "An earlier tool setup call could not start; waiting to see if the agent asks again"
     pending = len(step["pending_request_ids"])
     approved = sum(item["outcome"] in SUCCESSFUL_OUTCOMES for item in live)
     if pending:
@@ -366,6 +410,13 @@ def review_label(step: dict[str, Any]) -> str | None:
         return (
             f"{approved} of {len(live)} approved; "
             "waiting to see if the new agent asks again after the task moved"
+        )
+    if unreplaced_setup_aborted:
+        if step["state"] in {item.value for item in CLOSED_STEP_STATES}:
+            return None
+        return (
+            f"{approved} of {len(live)} approved; "
+            "waiting to see if the agent asks again after an earlier setup call could not start"
         )
     return "All requests approved; the agent still has to finish and check the work"
 
@@ -434,6 +485,30 @@ class AccessWorkflowService:
         correlation_id: str | None = None,
         session_key: str | None = None,
     ) -> AccessWorkflowV2:
+        record, _created = self.submit_with_status(
+            proposal,
+            requester=requester,
+            task_id=task_id,
+            idempotency_key=idempotency_key,
+            catalog=catalog,
+            conversation_id=conversation_id,
+            correlation_id=correlation_id,
+            session_key=session_key,
+        )
+        return record
+
+    def submit_with_status(
+        self,
+        proposal: WorkflowProposalV2,
+        *,
+        requester: WorkflowRequester,
+        task_id: str,
+        idempotency_key: str,
+        catalog: ToolCatalog,
+        conversation_id: str | None = None,
+        correlation_id: str | None = None,
+        session_key: str | None = None,
+    ) -> tuple[AccessWorkflowV2, bool]:
         if not requester.person_id or not requester.team_id or not task_id:
             raise PermissionError("A workflow is shown to the person a task works for; this task works for nobody.")
         if len(proposal.steps) > self.max_steps:
@@ -459,7 +534,7 @@ class AccessWorkflowService:
             goal=proposal.goal,
             steps=tuple(WorkflowStepV2(**step.model_dump()) for step in proposal.steps),
         )
-        return self.repository.create(
+        return self.repository.create_with_status(
             record,
             WorkflowEventV2(
                 workflow_id=record.workflow_id,
@@ -533,6 +608,89 @@ class AccessWorkflowService:
         """
 
         return self._progress(record, update, code=code)
+
+    def _cancel_aborted_step(self, step: WorkflowStepV2, *, now: Any, summary: str) -> tuple[WorkflowStepV2, bool]:
+        if step.state in CLOSED_STEP_STATES or step.blocked_by_person or step.state is WorkflowStepState.FAILED:
+            return step, False
+        if self.denied_request_id(step) is not None:
+            return (
+                step.model_copy(
+                    update={
+                        "blocked_by_person": True,
+                        "state": WorkflowStepState.OMITTED if step.optional else WorkflowStepState.FAILED,
+                        "summary": "The person denied a request for this step. It grants nothing.",
+                        "recovery": "This step will not be asked for again in this workflow. Agree a different plan with the person.",
+                        "updated_at_utc": now,
+                    }
+                ),
+                True,
+            )
+        return (
+            step.model_copy(
+                update={
+                    "state": WorkflowStepState.OMITTED,
+                    "summary": summary,
+                    "updated_at_utc": now,
+                }
+            ),
+            True,
+        )
+
+    def cancel_aborted(self, workflow_id: str, *, summary: str, code: str) -> AccessWorkflowV2 | None:
+        """Close a workflow whose setup call aborted before starting, in one atomic save.
+
+        Marks every step not already closed, failed, or blocked by a person's
+        denial as ``omitted`` so an unstarted workflow reaches ``cancelled`` and
+        no longer holds back task completion or appears as an open plan. Steps
+        that already hold a person's denial (or are ``failed`` /
+        ``blocked_by_person``) are left intact so rollback can never erase a
+        denial and let an agent ask again. A workflow that already has a
+        ``complete`` step is left open rather than marked ``complete`` by
+        omitting its remaining steps. Retries optimistic version conflicts
+        like ``record_denial``.
+        """
+
+        for attempt in range(SAVE_ATTEMPTS):
+            try:
+                record = self.repository.get(workflow_id)
+                if record is None or record.terminal:
+                    return record
+                complete_step_ids = [
+                    step.step_id for step in record.steps if step.state is WorkflowStepState.COMPLETE
+                ]
+                if complete_step_ids:
+                    logger.warning(
+                        "Skipped cancelling an aborted workflow because at least one step is already complete; "
+                        "leaving it open. event=workflow_cancel_aborted_kept_open workflow_id=%s complete_step_ids=%s",
+                        workflow_id,
+                        ",".join(complete_step_ids),
+                    )
+                    return record
+                now = utc_now()
+                pairs = [self._cancel_aborted_step(step, now=now, summary=summary) for step in record.steps]
+                if not any(changed for _step, changed in pairs):
+                    return record
+                steps = tuple(step for step, _changed in pairs)
+                return self._save(
+                    record,
+                    steps=steps,
+                    phase=self._phase(steps),
+                    event=WorkflowEventV2(
+                        workflow_id=workflow_id,
+                        kind="progress",
+                        code=code,
+                        message=summary,
+                    ),
+                )
+            except WorkflowConflict:
+                if attempt == SAVE_ATTEMPTS - 1:
+                    raise
+                logger.warning(
+                    "Workflow changed while cancelling an aborted setup; retrying. "
+                    "event=workflow_cancel_aborted_retry workflow_id=%s",
+                    workflow_id,
+                )
+        raise AssertionError("unreachable")
 
     def _progress(self, record: AccessWorkflowV2, update: WorkflowProgressV2, *, code: str) -> AccessWorkflowV2:
         if record.terminal:
@@ -614,9 +772,17 @@ class AccessWorkflowService:
         ]
         replaced = _replaced_refusals(outcomes)
         unreplaced_moved = _unreplaced_task_moved_ids(items, for_completion=True)
+        unreplaced_setup_aborted = _unreplaced_setup_aborted_ids(items, for_completion=True)
         for (request_id, request), (_id, _status, outcome) in zip(stored, outcomes, strict=True):
             if request_id in replaced:
                 continue
+            if outcome == OUTCOME_SETUP_ABORTED:
+                if request_id not in unreplaced_setup_aborted:
+                    continue
+                raise WorkflowConflict(
+                    f"Request {request_id} was withdrawn when an earlier tool setup call could not start and "
+                    "has no approved replacement yet. Ask again and get approval before the step is complete."
+                )
             if outcome == OUTCOME_TASK_MOVED:
                 if request_id not in unreplaced_moved:
                     continue
@@ -946,6 +1112,7 @@ class AccessWorkflowService:
         # longer counts toward the step's explanation and status.
         outcomes = [item["outcome"] for item in requests if item["request_id"] not in replaced]
         unreplaced_moved = _unreplaced_task_moved_ids(requests, for_completion=False)
+        unreplaced_setup_aborted = _unreplaced_setup_aborted_ids(requests, for_completion=False)
         dependencies = record.incomplete_dependencies(step)
         blocked = step.blocked_by_person or OUTCOME_DENIED in outcomes
         code, explanation = setup_explanation(step) or _step_explanation(
@@ -954,6 +1121,7 @@ class AccessWorkflowService:
             outcomes,
             dependencies,
             has_unreplaced_moved=bool(unreplaced_moved),
+            has_unreplaced_setup_aborted=bool(unreplaced_setup_aborted),
         )
         return {
             "step_id": step.step_id,
@@ -1111,6 +1279,7 @@ __all__ = [
     "AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES",
     "AccessWorkflowService",
     "MCP_INSTALL_CHANGE_KINDS",
+    "OUTCOME_SETUP_ABORTED",
     "OUTCOME_TASK_MOVED",
     "WorkflowRequestWatcher",
     "WORKFLOW_BATCH_TOOL_NAME",

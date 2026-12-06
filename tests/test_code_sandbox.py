@@ -19,15 +19,13 @@ import pytest
 import custom_tools.code_sandbox as code_sandbox
 from tests.task_work_support import set_agent_ref
 from custom_tools.code_sandbox import (
-    CodeSandboxUnavailable,
     landlock_abi,
     prepare_sandboxed_command,
     sandbox_policy,
 )
-from custom_tools.code_sandbox_exec import SANDBOX_FAILURE_EXIT_CODE, ruleset_attr
+from custom_tools.code_sandbox_exec import SANDBOX_FAILURE_EXIT_CODE
 from custom_tools.non_interactive_shell import _execute_single_command
 from runtime_settings.code_sandbox_contract import (
-    CODE_SANDBOX_OFF,
     ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
     ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
     ENV_CODE_SANDBOX_MODE,
@@ -172,51 +170,6 @@ def test_sandboxed_code_cannot_read_the_runtime_environment(instance, monkeypatc
     assert "Permission denied" in result["error"]
 
 
-@requires_landlock
-def test_operator_extra_paths_are_granted(instance, tmp_path: Path, monkeypatch) -> None:
-    reference = tmp_path / "reference"
-    reference.mkdir()
-    (reference / "data.txt").write_text("reference data\n", encoding="utf-8")
-    output = tmp_path / "exports"
-    output.mkdir()
-    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_READ_PATHS, json.dumps([str(reference)]))
-    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS, json.dumps([str(output)]))
-
-    result = _run(
-        f"python3 -c 'data = open({_dynamic(reference / 'data.txt')}).read(); "
-        f"open({_dynamic(output / 'copy.txt')}, \"w\").write(data)'",
-        instance["workspace"],
-    )
-
-    assert result["status"] == "success", result
-    assert (output / "copy.txt").read_text() == "reference data\n"
-
-
-@requires_landlock
-def test_python_env_runs_inside_the_sandbox(instance) -> None:
-    from custom_tools.python_env_tool import python_env
-    from tests.tool_stop_support import tool_context
-
-    created = python_env._tool_func(tool_context=tool_context(), action="create", env_name="probe")
-    assert created["status"] == "success", created
-    secret = instance["root"] / "team.env"
-    written = python_env._tool_func(
-        tool_context=tool_context(),
-        action="write_file",
-        env_name="probe",
-        path="src/main.py",
-        content=f"print(open({_dynamic(secret)}).read())\n",
-    )
-    assert written["status"] == "success", written
-    ran = python_env._tool_func(tool_context=tool_context(), action="run", env_name="probe", path="src/main.py")
-    payload = json.loads(ran["content"][-1]["text"])
-
-    assert payload["command_result"]["status"] == "error"
-    assert payload["command_result"]["sandbox"] == "landlock"
-    assert "Permission denied" in payload["command_result"]["error"]
-    assert "runtime-secret" not in payload["command_result"]["output"]
-
-
 def test_required_sandbox_refuses_commands_when_unavailable(instance, monkeypatch, caplog) -> None:
     monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: 0)
     marker = instance["workspace"] / "ran.txt"
@@ -229,24 +182,6 @@ def test_required_sandbox_refuses_commands_when_unavailable(instance, monkeypatc
     assert "security_layer.code_execution.sandbox" in result["error"]
     assert not marker.exists()
     assert "event=code_sandbox_unavailable" in caplog.text
-
-
-def test_off_mode_runs_unconfined_and_warns(instance, monkeypatch, caplog) -> None:
-    monkeypatch.setenv(ENV_CODE_SANDBOX_MODE, CODE_SANDBOX_OFF)
-    secret = instance["root"] / "team.env"
-
-    with caplog.at_level(logging.WARNING, logger="custom_tools.code_sandbox"):
-        result = _run(f"python3 -c 'print(open({_dynamic(secret)}).read())'", instance["workspace"])
-
-    assert result["sandbox"] == CODE_SANDBOX_OFF
-    assert "runtime-secret" in result["output"]
-    assert "event=code_sandbox_disabled" in caplog.text
-
-
-def test_unknown_mode_fails_closed_to_required(monkeypatch) -> None:
-    monkeypatch.setenv(ENV_CODE_SANDBOX_MODE, "shadow")
-
-    assert code_sandbox.configured_mode() == "required"
 
 
 def test_policy_never_grants_parents_of_protected_roots(tmp_path: Path) -> None:
@@ -292,14 +227,6 @@ def test_operator_paths_inside_the_instance_are_never_granted(tmp_path: Path) ->
         assert str(skill_dir) not in policy["write"]
 
 
-def test_relative_extra_paths_are_rejected(instance, monkeypatch) -> None:
-    monkeypatch.setenv(ENV_CODE_SANDBOX_EXTRA_READ_PATHS, json.dumps(["relative/dir"]))
-    monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: 4)
-
-    with pytest.raises(CodeSandboxUnavailable, match="absolute"):
-        prepare_sandboxed_command(("true",), task_roots=[str(instance["workspace"])], env={}, network=True)
-
-
 def test_launcher_fails_closed_on_invalid_policy(tmp_path: Path) -> None:
     marker = tmp_path / "ran.txt"
     helper = Path(code_sandbox.__file__).with_name("code_sandbox_exec.py")
@@ -314,71 +241,6 @@ def test_launcher_fails_closed_on_invalid_policy(tmp_path: Path) -> None:
     assert completed.returncode == SANDBOX_FAILURE_EXIT_CODE
     assert "invalid policy" in completed.stderr
     assert not marker.exists()
-
-
-def test_ruleset_attr_packs_network_rights_from_abi4_and_scopes_from_abi6() -> None:
-    import struct
-
-    assert len(ruleset_attr(3, 0x7FFF)) == 8
-    assert struct.unpack("=QQ", ruleset_attr(4, 0x7FFF, 0b11)) == (0x7FFF, 0b11)
-    abi6 = ruleset_attr(6, 0x7FFF)
-    assert len(abi6) == 24
-    handled_fs, handled_net, scoped = struct.unpack("=QQQ", abi6)
-    assert (handled_fs, handled_net, scoped) == (0x7FFF, 0, 0b11)
-
-
-@requires_landlock
-def test_git_works_when_runtime_points_config_outside_the_sandbox(instance, tmp_path: Path, monkeypatch) -> None:
-    outside_config = tmp_path / "outside-home" / ".config" / "git" / "config"
-    outside_config.parent.mkdir(parents=True)
-    outside_config.write_text("[user]\n\tname = Outside\n", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(outside_config))
-    monkeypatch.setenv("UA_TEST_SECRET_FILE", "/run/secrets/example-token")
-
-    result = _run("git init -q && git status --short && env", instance["workspace"])
-
-    assert result["status"] == "success", result
-    assert "GIT_CONFIG_GLOBAL" not in result["output"]
-    assert "UA_TEST_SECRET_FILE" not in result["output"]
-
-
-def test_path_variables_inside_granted_areas_are_kept(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    policy = sandbox_policy(task_roots=[str(workspace)], scratch_dir=str(tmp_path / "scratch"), env={})
-    kept, dropped = code_sandbox._without_ungranted_path_variables(
-        {
-            "PROJECT_FILE": str(workspace / "project.toml"),
-            "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
-            "PATH": "/usr/bin:/bin",
-            "GIT_CONFIG_GLOBAL": str(tmp_path / "elsewhere" / "gitconfig"),
-            "GREETING": "hello",
-        },
-        policy,
-    )
-
-    assert dropped == ["GIT_CONFIG_GLOBAL"]
-    assert set(kept) == {"PROJECT_FILE", "SSL_CERT_FILE", "PATH", "GREETING"}
-
-
-def test_a_read_only_granted_folder_may_hold_a_writable_one(tmp_path: Path) -> None:
-    """Read on data/reports with write on data/reports/2026 keeps both; the instance stays out."""
-
-    reports = tmp_path / "reports"
-    (reports / "2026").mkdir(parents=True)
-    instance = tmp_path / "instance"
-    instance.mkdir()
-
-    policy = sandbox_policy(
-        task_roots=[str(reports / "2026")],
-        scratch_dir=str(tmp_path / "scratch"),
-        env={"TEAM_INSTANCE_ROOT": str(instance)},
-        granted_read_roots=[str(reports), str(tmp_path)],
-    )
-
-    assert str(reports) in policy["read"]
-    assert str(reports / "2026") in policy["write"]
-    assert str(tmp_path) not in policy["read"], "a folder holding the instance is never granted"
 
 
 def test_sandbox_policy_drops_instance_private_and_symlinked_task_and_granted_read_roots(

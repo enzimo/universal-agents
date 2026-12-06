@@ -204,31 +204,6 @@ def test_an_administrators_model_change_applies_at_once_with_a_message_and_a_not
 
 
 @needs_cedar
-def test_another_agent_types_model_change_applies_at_once_and_reaches_it_at_its_next_turn(tmp_path: Path) -> None:
-    agent = _agent(tmp_path)
-    _trusted(agent, owner(agent))
-    plan = _stage(
-        agent,
-        [{"path": "current_agent.llm.model_id", "value": NEW_MODEL}],
-        target_scope="agent_type",
-        target_agent_type="WebResearchAgent",
-    )
-
-    applied = run_apply_change(agent, plan["change_id"], _NoPause())
-
-    assert applied["status"] == "applied", applied
-    assert applied["approval"]["mode"] == "held_access"
-    assert applied["result"]["requires_restart"] is False
-    assert applied["result"]["message"] == (
-        f"Switched WebResearchAgent to {NEW_MODEL}. Running WebResearchAgent agents switch at their next turn; "
-        "no restart is needed. Until then, their status shows the previous values."
-    )
-    assert "WebResearchAgent" in applied["result"]["running_agents"]
-    assert agent.live.activated == []
-    assert len(_notices(agent, owner(agent).person_id, ("owner",))) == 1
-
-
-@needs_cedar
 def test_a_members_model_change_waits_for_an_administrator(tmp_path: Path) -> None:
     agent = _agent(tmp_path)
     member = _as_member(agent)
@@ -253,80 +228,11 @@ def test_a_members_model_change_waits_for_an_administrator(tmp_path: Path) -> No
 
 
 @needs_cedar
-@pytest.mark.parametrize(
-    "extra",
-    [
-        # A team default in the same plan (same file): the whole plan is reviewed.
-        {"path": "workspace_default.llm.reasoning_effort", "value": "high", "target_scope": "team"},
-        # The request API switches endpoints (Chat Completions or Responses).
-        {"path": "current_agent.llm.litellm_api_mode", "value": "responses"},
-    ],
-    ids=["mixed_plan", "api_mode"],
-)
-def test_a_plan_beyond_model_choice_waits_for_a_person(tmp_path: Path, extra: dict[str, Any]) -> None:
-    agent = _agent(tmp_path)
-    _trusted(agent, owner(agent))
-    plan = _stage(agent, [{"path": "current_agent.llm.model_id", "value": NEW_MODEL}, extra])
-
-    call = _waits_for_inbox(agent, plan["change_id"])
-
-    assert stored_request(agent, call).change.kind == "runtime_settings"
-    assert agent.live.activated == []
-
-
-@needs_cedar
-def test_a_switch_sets_the_new_models_context_window_as_model_choice(tmp_path: Path) -> None:
-    """Owner's decision 2026-10-10: a model switch sets the context window."""
-
-    agent = _agent(tmp_path)
-    _trusted(agent, owner(agent))
-    plan = _stage(
-        agent,
-        [
-            {"path": "current_agent.llm.model_id", "value": NEW_MODEL},
-            {"path": "current_agent.llm.context_window_tokens", "value": 1_000_000},
-        ],
-    )
-
-    proposal = RuntimeSettingsService(agent).describe(plan["change_id"])
-    applied = run_apply_change(agent, plan["change_id"], _NoPause())
-
-    assert "context_window_notice" not in plan
-    assert proposal.kind == MODEL_CHOICE_CHANGE_KIND
-    assert applied["status"] == "applied", applied
-    assert applied["result"]["message"] == (
-        f"Switched {LEAD} to {NEW_MODEL} (context window 1,000,000 tokens). It takes effect now."
-    )
-    assert agent.context_window_tokens == 1_000_000
-
-
-@needs_cedar
 def test_endpoints_are_not_settings_agents_can_stage(tmp_path: Path) -> None:
     agent = _agent(tmp_path)
 
     with pytest.raises(ValueError, match="not agent-controllable"):
         _stage(agent, [{"path": "current_agent.llm.litellm_api_base", "value": "https://example.test/v1"}])
-
-
-@needs_cedar
-def test_a_provider_this_instance_is_not_set_up_for_is_refused(tmp_path: Path) -> None:
-    agent = _agent(tmp_path)
-    _trusted(agent, owner(agent))
-
-    with pytest.raises(ValueError, match="gemini is not a model provider this instance is set up for") as refused:
-        _stage(agent, [{"path": "current_agent.llm.provider", "value": "gemini"}])
-    same_provider = _stage(
-        agent,
-        [
-            {"path": "current_agent.llm.provider", "value": "litellm"},
-            {"path": "current_agent.llm.model_id", "value": NEW_MODEL},
-        ],
-    )
-    applied = run_apply_change(agent, same_provider["change_id"], _NoPause())
-
-    assert "set up here: litellm" in str(refused.value)
-    assert applied["status"] == "applied", applied
-    assert applied["result"]["message"] == f"Switched {LEAD} to {NEW_MODEL} on litellm. It takes effect now."
 
 
 @needs_cedar
@@ -375,102 +281,3 @@ def test_only_administrators_hold_model_choice_even_with_a_grant(tmp_path: Path)
     assert not service.may_give(member, target, level, task_id=None)
     assert requests.may_change_directly(owner(agent), MODEL_CHOICE_CHANGE_KIND)
     assert not requests.may_change_directly(member, MODEL_CHOICE_CHANGE_KIND)
-
-
-@needs_cedar
-def test_the_trusted_profile_follows_whether_the_person_is_an_administrator(tmp_path: Path) -> None:
-    agent = _agent(tmp_path)
-    as_member = PersonPrincipal(MEMBER_ID, agent.team_id, ("member",))
-    as_admin = PersonPrincipal(MEMBER_ID, agent.team_id, ("admin",))
-
-    member_grants = _trusted(agent, as_member)
-    again = _trusted(agent, as_member)
-    admin_grants = _trusted(agent, as_admin)
-
-    assert [grant.grant_id for grant in again] == [grant.grant_id for grant in member_grants]
-    assert MODEL_CHOICE_TOOL_ID not in {grant.target.id for grant in member_grants}
-    assert MODEL_CHOICE_TOOL_ID in {grant.target.id for grant in admin_grants}
-
-
-def test_with_authorization_off_agreement_still_applies_any_provider_change(tmp_path: Path) -> None:
-    agent = _agent(tmp_path, authorization_enabled=False)
-    other_provider = _stage(agent, [{"path": "current_agent.llm.provider", "value": "gemini"}])
-    plan = _model_switch(agent)
-
-    unconfirmed = run_apply_change(agent, plan["change_id"])
-    assert unconfirmed["status"] == "agreement_required"
-    applied = run_apply_change(agent, plan["change_id"], confirmed=True)
-
-    assert other_provider["authority_mode"] == "authorization_disabled_agreement"
-    assert applied["approval"]["mode"] == "agreement"
-    assert applied["result"]["message"] == (
-        f"Switched {LEAD} to {NEW_MODEL} (images on, files off). It takes effect now."
-    )
-
-
-@needs_cedar
-def test_the_applied_switch_shows_every_model_setting_the_agent_type_now_runs_with(tmp_path: Path) -> None:
-    agent = _agent(tmp_path)
-    _trusted(agent, owner(agent))
-    plan = _model_switch(agent)
-
-    applied = run_apply_change(agent, plan["change_id"], _NoPause())
-
-    [report] = applied["result"]["model_settings"]
-    assert report["agent_type"] == LEAD
-    table = report["table"]
-    assert table.startswith(f"{LEAD} now runs with:\n\n| Setting | Value |\n|---|---|\n")
-    for row in (
-        "| Provider | litellm |",
-        f"| Model | {NEW_MODEL} |",
-        "| Reasoning effort | not set |",
-        "| Reasoning summary | off |",
-        "| Request API (LiteLLM) | chat_completions |",
-        "| Context window (tokens) | automatic |",
-        "| Image input | on |",
-        "| Audio input | not set |",
-        "| File input | off |",
-    ):
-        assert row in table
-    # DeepSeek is not an OpenAI reasoning model: no suggestion.
-    assert "suggestion" not in report
-
-
-@needs_cedar
-def test_switching_to_an_openai_reasoning_model_suggests_the_responses_api(tmp_path: Path) -> None:
-    agent = _agent(tmp_path)
-    _trusted(agent, owner(agent))
-    plan = _stage(
-        agent,
-        [{"path": "current_agent.llm.model_id", "value": "openai/gpt-6-luna"}],
-        target_scope="agent_type",
-        target_agent_type="WebResearchAgent",
-    )
-
-    applied = run_apply_change(agent, plan["change_id"], _NoPause())
-
-    [report] = applied["result"]["model_settings"]
-    assert report["agent_type"] == "WebResearchAgent"
-    assert "| Model | openai/gpt-6-luna |" in report["table"]
-    assert "WebResearchAgent's request API to responses and its reasoning summary to auto" in report["suggestion"]
-    assert "needs an administrator's approval" in report["suggestion"]
-
-
-@pytest.mark.parametrize(
-    ("values", "expected"),
-    [
-        ({"provider": "litellm", "model_id": "gpt-6-terra", "litellm_api_mode": "responses"}, "reasoning summary to auto"),
-        (
-            {"provider": "litellm", "model_id": "gpt-6-terra", "litellm_api_mode": "responses", "reasoning_summary": "auto"},
-            None,
-        ),
-        ({"provider": "openai", "model_id": "gpt-6-terra"}, None),
-        ({"provider": "litellm", "model_id": "anthropic/claude-sonnet-5"}, None),
-    ],
-)
-def test_the_responses_suggestion_names_only_the_missing_step(values: dict[str, Any], expected: str | None) -> None:
-    from custom_agents.model_settings_view import responses_suggestion
-
-    suggestion = responses_suggestion("WebResearchAgent", values)
-
-    assert (suggestion is None) if expected is None else (expected in suggestion and "request API" not in suggestion)

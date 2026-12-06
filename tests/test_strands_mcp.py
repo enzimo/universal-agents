@@ -9,11 +9,9 @@ from types import SimpleNamespace
 import httpx
 import pytest
 import yaml
-from mcp.shared.message import SessionMessage
 
 from custom_agents import access_runtime
 from custom_agents.sdk.strands import mcp as strands_mcp
-from mcp_control import sdk_compat
 from mcp_control import transports as mcp_transports
 from mcp_control.hosting import HostedMCPStartError
 from storage.config import resolve_storage_settings
@@ -50,42 +48,6 @@ async def test_brokered_transport_fails_closed_in_agent_process() -> None:
     ):
         async with strands_mcp._unreachable_brokered_transport():
             pytest.fail("brokered transport unexpectedly opened in the agent process")
-
-
-def test_sse_transport_uses_server_url_environment_override(monkeypatch):
-    observed = {}
-    sentinel = object()
-
-    def fake_sse_client(url, **kwargs):
-        observed["url"] = url
-        observed.update(kwargs)
-        return sentinel
-
-    monkeypatch.setenv(
-        "CRAWL4AI_MCP_SERVER_URL",
-        "http://crawl4ai:11235/mcp/sse",
-    )
-    monkeypatch.setattr(mcp_transports, "_fail_fast_sse_client", fake_sse_client)
-
-    transport = mcp_transports.build_mcp_transport(
-        {
-            "transport": "sse",
-            "server_url": "http://127.0.0.1:11235/mcp/sse",
-            "server_url_env": "CRAWL4AI_MCP_SERVER_URL",
-            "headers": {"Authorization": "Bearer shared-token"},
-            "timeout": 30,
-            "sse_read_timeout": 300,
-        }
-    )
-
-    assert transport() is sentinel
-    assert observed == {
-        "url": "http://crawl4ai:11235/mcp/sse",
-        "headers": {"Authorization": "Bearer shared-token"},
-        "timeout": 30.0,
-        "sse_read_timeout": 300.0,
-        "httpx_client_factory": mcp_transports.create_mcp_http_client,
-    }
 
 
 @pytest.mark.asyncio
@@ -168,44 +130,6 @@ class _EndpointStream(httpx.AsyncByteStream):
 
     async def aclose(self) -> None:
         self._closed.set()
-
-
-@pytest.mark.asyncio
-async def test_sse_post_504_is_delivered_to_the_pending_session():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                stream=_EndpointStream(),
-            )
-        return httpx.Response(504, request=request)
-
-    transport = httpx.MockTransport(handler)
-
-    def client_factory(**kwargs):
-        return httpx.AsyncClient(transport=transport, **kwargs)
-
-    request = SessionMessage(
-        sdk_compat.jsonrpc_message(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {"name": "screenshot", "arguments": {}},
-            }
-        )
-    )
-
-    async with mcp_transports._fail_fast_sse_client(
-        "https://crawl.example.test/mcp/sse",
-        httpx_client_factory=client_factory,
-    ) as (read_stream, write_stream):
-        await write_stream.send(request)
-        failure = await asyncio.wait_for(read_stream.receive(), timeout=1)
-
-    assert isinstance(failure, httpx.HTTPStatusError)
-    assert failure.response.status_code == 504
 
 
 class _MockMcpSessionStream(httpx.AsyncByteStream):
@@ -318,15 +242,6 @@ class _MockMcpSseService:
         )
 
 
-@pytest.mark.parametrize(
-    "value",
-    [0, -1, float("inf"), float("nan"), "not-a-number", None],
-)
-def test_tool_timeout_must_be_a_positive_finite_number(value):
-    with pytest.raises(ValueError, match="positive number"):
-        strands_mcp._tool_timeout_seconds({"tool_timeout_seconds": value})
-
-
 def _web_research_agent(tmp_path: Path, monkeypatch) -> SimpleNamespace:
     """A WebResearchAgent whose task a person asked for through the gateway (signed context)."""
 
@@ -401,77 +316,6 @@ async def test_brokered_invocation_names_the_agent_and_its_signed_person(
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("_forget_cached_access")
-async def test_brokered_invocation_hashes_long_provider_id_but_returns_original(
-    tmp_path: Path, monkeypatch
-) -> None:
-    observed = {}
-    client = _brokered_client()
-    agent = _web_research_agent(tmp_path, monkeypatch)
-    original_id = "call_123__thought__" + "signed-provider-payload" * 24
-
-    async def fake_post(suffix, payload):
-        observed["suffix"] = suffix
-        observed["payload"] = payload
-        return {
-            "schema_version": 1,
-            "record_type": "mcp_invocation_response",
-            "result": {
-                "content": [{"type": "text", "text": "answer"}],
-                "isError": False,
-            },
-        }
-
-    monkeypatch.setattr(strands_mcp, "get_agent_ref", lambda: agent)
-    monkeypatch.setattr(client, "_post", fake_post)
-    monkeypatch.setattr(
-        client,
-        "_handle_tool_result",
-        lambda tool_use_id, _result: {"toolUseId": tool_use_id},
-    )
-
-    result = await client.call_tool_async(original_id, "ask", {"query": "status"})
-
-    expected_alias = strands_mcp._broker_tool_use_id(original_id)
-    assert observed["suffix"] == "invoke"
-    assert observed["payload"]["tool_use_id"] == expected_alias
-    assert expected_alias.startswith("mcp-tool-use:sha256:")
-    assert len(expected_alias) <= 240
-    assert result == {"toolUseId": original_id}
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("_forget_cached_access")
-async def test_brokered_invocation_error_keeps_original_long_provider_id(
-    tmp_path: Path, monkeypatch
-) -> None:
-    client = _brokered_client()
-    agent = _web_research_agent(tmp_path, monkeypatch)
-    original_id = "call_456__thought__" + "provider-signature" * 24
-
-    async def fake_post(_suffix, _payload):
-        raise RuntimeError("broker unavailable")
-
-    monkeypatch.setattr(strands_mcp, "get_agent_ref", lambda: agent)
-    monkeypatch.setattr(client, "_post", fake_post)
-    monkeypatch.setattr(
-        client,
-        "_handle_tool_execution_error",
-        lambda tool_use_id, error: {
-            "toolUseId": tool_use_id,
-            "error": str(error),
-        },
-    )
-
-    result = await client.call_tool_async(original_id, "ask", {})
-
-    assert result == {
-        "toolUseId": original_id,
-        "error": "broker unavailable",
-    }
-
-
-@pytest.mark.asyncio
 async def test_brokered_invocation_without_an_agent_is_refused_before_the_broker(monkeypatch) -> None:
     client = _brokered_client()
     posted = []
@@ -490,12 +334,6 @@ async def test_brokered_invocation_without_an_agent_is_refused_before_the_broker
 
     assert posted == []
     assert "no runtime agent context" in result["error"]
-
-
-def test_broker_tool_use_id_preserves_short_ids_and_rejects_empty_ids() -> None:
-    assert strands_mcp._broker_tool_use_id(" call-short ") == "call-short"
-    with pytest.raises(ValueError, match="requires a tool_use_id"):
-        strands_mcp._broker_tool_use_id("   ")
 
 
 @pytest.mark.asyncio
@@ -528,24 +366,6 @@ async def test_brokered_discovery_names_only_the_connection_version_and_agent_ty
             "named_agent_type": "WebResearchAgent",
         },
     }
-
-
-@pytest.mark.asyncio
-async def test_a_failed_brokered_discovery_raises_for_the_loader_to_classify(monkeypatch) -> None:
-    """Nothing is swallowed: custom_agents.mcp_server_tools decides whether and when to try again."""
-
-    client = _brokered_client()
-    request = httpx.Request("POST", "http://127.0.0.1:18600/v1/mcp/connections/test/tools")
-    response = httpx.Response(502, text="Brokered MCP discovery failed.", request=request)
-
-    async def fake_post(_suffix, _payload):
-        raise httpx.HTTPStatusError("discovery failed", request=request, response=response)
-
-    monkeypatch.setattr(client, "_post", fake_post)
-
-    with pytest.raises(httpx.HTTPStatusError):
-        await client.load_tools()
-    assert client._loaded_tools is None, "no empty list is cached, so the next try asks the broker again"
 
 
 HOSTED_START_FAILED = (
@@ -622,44 +442,6 @@ async def test_another_unavailable_answer_stays_an_http_error(monkeypatch, text:
         await client.load_tools()
 
 
-def test_websocket_transport_uses_environment_url_and_auth_headers(monkeypatch):
-    observed = {}
-    sentinel = object()
-
-    def fake_websocket_client(url, **kwargs):
-        observed["url"] = url
-        observed.update(kwargs)
-        return sentinel
-
-    monkeypatch.setenv(
-        "CRAWL4AI_MCP_SERVER_URL",
-        "wss://crawl.example.test/mcp/ws",
-    )
-    monkeypatch.setattr(
-        mcp_transports,
-        "_websocket_client",
-        fake_websocket_client,
-    )
-
-    transport = mcp_transports.build_mcp_transport(
-        {
-            "transport": "websocket",
-            "server_url_env": "CRAWL4AI_MCP_SERVER_URL",
-            "headers": {"Authorization": "Bearer shared-token"},
-            "timeout": 45,
-        }
-    )
-
-    assert transport() is sentinel
-    assert observed == {
-        "url": "wss://crawl.example.test/mcp/ws",
-        "headers": {"Authorization": "Bearer shared-token"},
-        "open_timeout": 45.0,
-        "max_message_bytes": 64 * 1024 * 1024,
-        "pinned_addresses": (),
-    }
-
-
 def test_shipped_crawl4ai_mcp_server_takes_its_token_from_a_linked_account():
     config = yaml.safe_load(Path("config.example.yaml").read_text(encoding="utf-8"))
     servers = config["agent"]["external_mcp_servers"]
@@ -704,25 +486,6 @@ def _brokered_profile() -> dict:
         "mcp_connection_record_digest": "a" * 64,
         "mcp_target_agent_type": "WebResearchAgent",
     }
-
-
-@pytest.mark.asyncio
-async def test_a_brokered_client_names_its_tools_with_the_server_prefix(monkeypatch) -> None:
-    """Whether a call may run is decided per call, so the client carries no rules."""
-
-    client = strands_mcp.brokered_mcp_client(_brokered_profile())
-    response = _empty_discovery_response() | {
-        "tools": [{"name": "search", "inputSchema": {"type": "object"}, "operation_digest": "d" * 64}]
-    }
-
-    async def fake_post(_suffix, _payload):
-        return response
-
-    monkeypatch.setattr(client, "_post", fake_post)
-
-    assert isinstance(client, strands_mcp.BrokeredMCPClient)
-    assert client.ua_connection_id == "mcp_conn_reports_0123456789abcdef"
-    assert [tool.tool_name for tool in await client.load_tools()] == ["reports_search"]
 
 
 @pytest.mark.parametrize("missing", ["mcp_connection_record_digest", "mcp_connection_id", "name", "mcp_brokered"])

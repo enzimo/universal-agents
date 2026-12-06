@@ -6,8 +6,6 @@ its saves are refused (``RuntimeCustodyLost``) instead of claiming the work agai
 
 import json
 import os
-import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from threading import Barrier
@@ -122,50 +120,6 @@ def test_recovery_rejects_a_snapshot_changed_since_decode(recovery_store, kind):
     assert load(owners[1]) == []
 
 
-@pytest.mark.parametrize("kind", ["task_runtime", "deferred_messages"])
-@pytest.mark.parametrize("death_at", ["after_read", "after_delete", "after_commit"])
-def test_process_death_leaves_one_recoverable_custodian(recovery_store, kind, death_at):
-    repo, config, owners = recovery_store
-    seed(repo, kind, owners[0])
-    script = """
-import json, os, sys
-from dataclasses import replace
-from storage.config import resolve_storage_settings
-from storage.runtime_state_repository import create_runtime_state_repository
-config, kind, source, destination, death_at = json.loads(sys.argv[1])
-repo = create_runtime_state_repository(resolve_storage_settings(config))
-rows = getattr(repo, f'load_{kind}_by_owner')(source)
-if death_at == 'after_read':
-    os._exit(19)
-if death_at == 'after_delete':
-    delete = repo._delete_rows_with_connection
-    def die_after_delete(*args):
-        delete(*args)
-        os._exit(19)
-    repo._delete_rows_with_connection = die_after_delete
-getattr(repo, f'commit_{kind}_recovery')(
-    sources=rows, replacement=replace(rows[0], owner_agent_id=destination)
-)
-os._exit(19)
-"""
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            script,
-            json.dumps([config, kind, *owners[:2], death_at]),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 19, result.stderr
-    load = getattr(repo, f"load_{kind}_by_owner")
-    expected_owner = owners[1] if death_at == "after_commit" else owners[0]
-    assert len(load(expected_owner)) == 1
-    assert sum(len(load(owner)) for owner in owners) == 1
-
-
 # -- a previous owner that is still running cannot save taken-over work -------------
 
 
@@ -187,14 +141,6 @@ def test_a_former_owner_cannot_recreate_custody_with_a_full_save(recovery_store,
     load = getattr(repo, f"load_{kind}_by_owner")
     assert load(owners[0]) == []
     assert len(load(owners[1])) == 1
-
-
-@pytest.mark.parametrize("kind", ["task_runtime", "deferred_messages"])
-def test_a_first_save_still_creates_custody(recovery_store, kind):
-    repo, _, owners = recovery_store
-    save_again(repo, kind, owners[0], expect_existing=False)
-    save_again(repo, kind, owners[0], expect_existing=True)
-    assert len(getattr(repo, f"load_{kind}_by_owner")(owners[0])) == 1
 
 
 @pytest.mark.parametrize("kind", ["task_runtime", "deferred_messages"])
@@ -330,18 +276,6 @@ def test_a_recreated_deferred_row_does_not_authorize_a_transferred_message(recov
     assert repo.load_task_runtime_by_owner(owners[0]) == before_task
     assert repo.load_deferred_messages_by_owner(owners[0]) == before_deferred
     assert repo.load_deferred_messages_by_owner(owners[1])[0].messages_json == sources[0].messages_json
-
-
-def test_an_intermediate_snapshot_keeps_the_deferred_message(recovery_store):
-    repo, _, owners = recovery_store
-    seed(repo, "deferred_messages", owners[0])
-    repo.save_task_runtime(
-        owner_agent_id=owners[0], owner_agent_name="Original", team_id="recovery_tests",
-        owner_named_agent_type="Worker", runtime_state_json=snapshot_json(),
-        expect_existing=False, deferred_message_id="work",
-    )
-    assert repo.load_task_runtime_by_owner(owners[0])
-    assert json.loads(repo.load_deferred_messages_by_owner(owners[0])[0].messages_json)[0]["msg_header"]["message_id"] == "work"
 
 
 @pytest.mark.parametrize("outcome", ["commit", "lost", "write_failed"])

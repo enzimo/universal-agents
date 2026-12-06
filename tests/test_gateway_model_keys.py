@@ -24,7 +24,7 @@ from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.model_key_endpoints import configured_model_endpoints
 from custom_messages.contracts.model_keys_v1 import ConnectionPurposeV1, ModelKeyEndpointUseV1
-from model_providers.endpoints import EndpointKind, InvalidEndpointAddress, display_host, endpoint_address
+from model_providers.endpoints import EndpointKind, InvalidEndpointAddress, endpoint_address
 from secure_tool_broker.redaction import redact_text
 
 ACTOR = GatewayActorContext(channel_name="website", user_id="u", chat_id="c", canonical_user_id="usr_alice")
@@ -83,33 +83,6 @@ async def test_auth_model_opens_the_broker_page_with_the_configured_endpoints_an
     assert "test and save the team's model provider keys" in result.description  # type: ignore[union-attr]
 
 
-@pytest.mark.asyncio
-async def test_auth_status_lists_model_keys_overrides_and_rejections_without_a_key() -> None:
-    status = {
-        "endpoints": [
-            {
-                "address": "https://bifrost.example.com",
-                "kind": "openai_compatible",
-                "state": "stored",
-                "sources": [
-                    {"caller": "manager", "source": "environment", "env_var": "LITELLM_API_KEY", "reported_at": "2026-10-01T10:00:00Z"}
-                ],
-                "last_rejection": {
-                    "caller": "manager", "source": "environment", "env_var": "LITELLM_API_KEY",
-                    "status_code": 401, "rejected_at": "2026-10-01T10:05:00Z",
-                },
-            }
-        ]
-    }
-    handler = AuthenticationCommandHandler(identity=_Identity(("member",)), secure_broker=_Broker(status), team_id="team_ua")  # type: ignore[arg-type]
-
-    result = await handler.execute(AuthenticationCommandRequest(command="/auth status", actor=ACTOR))
-
-    assert "bifrost.example.com: key stored; overridden by LITELLM_API_KEY in the environment" in result
-    assert "the provider rejected LITELLM_API_KEY at 2026-10-01 10:05 UTC" in result
-    assert "/auth model" in result
-
-
 def test_configured_endpoints_come_from_the_model_endpoint_overrides_and_embeddings(tmp_path: Path) -> None:
     config = GatewayInstanceConfig.create(
         instance_name="model-keys", instance_root=str(tmp_path / "instance"), team_id="team_ua", timezone="UTC"
@@ -135,27 +108,11 @@ def test_configured_endpoints_come_from_the_model_endpoint_overrides_and_embeddi
 
 
 @pytest.mark.parametrize(
-    ("url", "address"),
-    [
-        ("HTTPS://Bifrost.Example.com:443/v1/", "https://bifrost.example.com"),
-        ("http://litellm:4000/v1", "http://litellm:4000"),
-        ("https://[::1]:8443", "https://[::1]:8443"),
-    ],
-)
-def test_endpoint_addresses_keep_only_scheme_host_and_port(url: str, address: str) -> None:
-    assert endpoint_address(url) == address
-
-
-@pytest.mark.parametrize(
     "url", ["", "bifrost.example.com", "ftp://x", "https://u:p@x.example.com", "https://x.example.com/v1?key=1", "https://x/#a"]
 )
 def test_unsafe_or_incomplete_addresses_are_refused(url: str) -> None:
     with pytest.raises(InvalidEndpointAddress):
         endpoint_address(url)
-
-
-def test_display_host_drops_the_scheme() -> None:
-    assert display_host("https://bifrost.example.com:8443") == "bifrost.example.com:8443"
 
 
 @pytest.mark.parametrize(

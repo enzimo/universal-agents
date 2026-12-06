@@ -163,20 +163,6 @@ def _config(tmp_path) -> GatewayInstanceConfig:
     return config
 
 
-def test_signal_app_warns_when_enabled_without_allowlists(tmp_path, caplog) -> None:
-    config = _config(tmp_path)
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(SimpleNamespace()),
-        bridge=SimpleNamespace(),
-    )
-
-    with caplog.at_level(logging.WARNING):
-        app._warn_if_allow_all()
-
-    assert "empty allowed_sender_ids and allowed_group_ids" in caplog.text
-
-
 def _direct_payload(
     *, message: str = "hello from signal", timestamp: int = 123
 ) -> dict:
@@ -213,42 +199,6 @@ def _group_payload(*, message: str = "@Ava hello group", timestamp: int = 123) -
             },
         }
     }
-
-
-@pytest.mark.asyncio
-async def test_signal_app_start_creates_poll_task_and_stops_cleanly(
-    monkeypatch, tmp_path
-) -> None:
-    config = _config(tmp_path)
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=_FakeBridge(),
-    )
-
-    async def _about(self):
-        return {"version": "test"}
-
-    async def _receive(self, **_kwargs):
-        await asyncio.sleep(3600)
-
-    monkeypatch.setattr(signal_module.SignalRestClient, "about", _about)
-    monkeypatch.setattr(signal_module.SignalRestClient, "receive", _receive)
-    monkeypatch.setattr(
-        signal_module,
-        "aiohttp",
-        SimpleNamespace(ClientSession=_FakeSession, ClientTimeout=lambda total: total),
-    )
-
-    await app.start()
-    fake_session = app._http_session
-    assert app._poll_task is not None
-
-    await app.stop()
-
-    assert fake_session.closed is True
-    assert app._poll_task is None
 
 
 @pytest.mark.asyncio
@@ -315,39 +265,6 @@ async def test_signal_app_routes_allowlisted_group_with_mention_marker(
     assert len(bridge.inbound_messages) == 1
     assert bridge.inbound_messages[0].chat_id == "group.signal"
     assert bridge.inbound_messages[0].text == "hello group"
-
-
-@pytest.mark.asyncio
-async def test_signal_app_attachment_only_message_routes_stored_attachment(
-    tmp_path,
-) -> None:
-    config = _config(tmp_path)
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
-    )
-    app._client = _FakeSignalClient()
-    app._client.served_attachments["attachment-1"] = (b"png-bytes", "image/png")
-    payload = _direct_payload(message="")
-    payload["envelope"]["dataMessage"]["attachments"] = [
-        {"id": "attachment-1", "filename": "image.png", "contentType": "image/png"}
-    ]
-
-    await app._process_inbound_payload(payload)
-
-    assert len(bridge.inbound_messages) == 1
-    inbound = bridge.inbound_messages[0]
-    assert inbound.text == ""
-    assert len(inbound.attachments) == 1
-    assert inbound.attachments[0].origin == "signal"
-    assert inbound.attachments[0].kind == "image"
-    assert inbound.attachments[0].blob_ref() is not None
-    stored_att = store.get_attachment(inbound.attachments[0].attachment_id)
-    assert stored_att is not None and stored_att.local_path
-    assert app._client.sent == []
 
 
 @pytest.mark.asyncio

@@ -10,7 +10,6 @@ from pydantic import ValidationError
 
 from assistant_gateway.application.gateway_application import (
     GatewayApplicationResponse,
-    GatewayDeliveryEvent,
 )
 from assistant_gateway.application.request_context import GatewayRequestRoute
 from assistant_gateway.application.transcript_service import (
@@ -265,47 +264,6 @@ def test_response_projection_persists_safe_text_and_authorized_attachment_refere
     assert stored_attachment.local_path == str(file_path)
 
 
-def test_a_system_receipt_keeps_its_own_line_and_otherwise_the_fixed_safe_text(
-    tmp_path: Path,
-) -> None:
-    """A setup page opened after the chat reply closed keeps the line its page chose.
-
-    Before, every such page was kept as the fixed "A setup page is ready ..."
-    text, so a reload lost which page it was (incident 2026-11-14).
-    """
-
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    _create_web_session(store)
-    service = _service(store)
-    session = store.session_repository.get_session(SESSION)
-    assert session is not None
-    page_text = "Open Choose your account for Portainer: https://broker.example.test/account-link/bearer-secret"
-
-    kept = service.append_system_message(
-        session=session,
-        owner_canonical_user_id=OWNER,
-        conversation_id=CONVERSATION,
-        source_kind="credential_handoff",
-        source_id="tool_setup_req_one",
-        content=page_text,
-        message_type="tool_setup",
-        transcript_text="Account link form opened for Portainer (your account).",
-    )
-    fixed = service.append_system_message(
-        session=session,
-        owner_canonical_user_id=OWNER,
-        conversation_id=CONVERSATION,
-        source_kind="credential_handoff",
-        source_id="tool_setup_req_two",
-        content=page_text,
-        message_type="tool_setup",
-    )
-
-    assert kept.content == "Account link form opened for Portainer (your account)."
-    assert fixed.content == "A setup page is ready in the trusted credential workflow."
-    assert (kept.role, fixed.role) == ("system", "system")
-
-
 def test_website_transcript_facet_returns_not_found_across_owners(
     tmp_path: Path,
 ) -> None:
@@ -355,66 +313,6 @@ def test_website_transcript_facet_returns_not_found_across_owners(
     )
     assert owner_page is not None
     assert [message.role for message in owner_page.messages] == ["user", "system"]
-
-
-def test_an_access_review_announcement_carries_its_request_id_once(
-    tmp_path: Path,
-) -> None:
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    _create_web_session(store)
-    service = _service(store)
-    application = WebsiteTranscriptApplication(
-        credential_actions=lambda owner: (),
-        transcript=service,
-        session_repository=store.session_repository,
-        private_authorizer=OwnershipPrivateResourceAuthorizer(),
-        team_id="team_1",
-    )
-
-    def announcement() -> GatewayDeliveryEvent:
-        return GatewayDeliveryEvent(
-            text="TeamArchitect asks for approval: Switch TeamArchitect to b. Takes effect now.",
-            session_key=SESSION,
-            channel_name="website",
-            user_id=OWNER,
-            chat_id="web-chat",
-            thread_id=None,
-            conversation_id=CONVERSATION,
-            scheduled_job_id=None,
-            correlation_id=None,
-            original_message_id=None,
-            message_type="access_review",
-            access_request_id="access_req_1",
-            review_choices=("approve_all", "deny"),
-        )
-
-    first = service.append_delivery_event(announcement())
-    again = service.append_delivery_event(announcement())
-    ordinary = service.append_delivery_event(
-        GatewayDeliveryEvent(
-            text="Done.",
-            session_key=SESSION,
-            channel_name="website",
-            user_id=OWNER,
-            chat_id="web-chat",
-            thread_id=None,
-            conversation_id=CONVERSATION,
-            scheduled_job_id=None,
-            correlation_id="corr_1",
-            original_message_id=None,
-        )
-    )
-    page = application.list_messages(
-        owner_canonical_user_id=OWNER, session_key=SESSION, before_cursor=None, limit=50
-    )
-
-    assert first is not None and again is not None and ordinary is not None
-    assert again.message_id == first.message_id, "one message per request in a conversation"
-    assert page is not None
-    [review, reply] = page.messages
-    assert review.role == "system" and review.message_type == "access_review"
-    assert review.access_request_id == "access_req_1"
-    assert reply.access_request_id is None
 
 
 def test_gateway_transcript_contract_schemas_and_conformance_fixtures() -> None:

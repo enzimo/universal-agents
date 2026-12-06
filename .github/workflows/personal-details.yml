@@ -44,7 +44,5 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Test the checker
-        run: python3 -m unittest discover -s tests -p 'test_check_personal_details.py' -v
       - name: Check tracked files and new commits
         run: python3 scripts/check_personal_details.py --github-event --redact

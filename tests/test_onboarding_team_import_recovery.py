@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import shutil
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Lock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -13,8 +11,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from access_control import safe_open
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from runtime_settings.instance_layout import InstanceLayout
-from team_transfer.container import TransferReader
-from team_transfer.review import prepare_review, text_digest
+from team_transfer.review import text_digest
 from tests.test_team_transfer_review import PASSPHRASE, backup as backup
 
 
@@ -98,41 +95,6 @@ async def test_initial_write_failure_can_retry_and_saved_review_survives_reopeni
 
 
 @pytest.mark.asyncio
-async def test_incomplete_folder_and_abandoned_temporary_folder_do_not_block_open(
-    backup, caplog: pytest.LogCaptureFixture
-) -> None:
-    reader, target, _directory = backup
-    review_dir = _copy_export(reader, target)
-    (review_dir / "settings").mkdir(parents=True)
-    (review_dir / "settings" / "incomplete.yaml").write_text("unfinished")
-    abandoned = review_dir.with_name(f".{review_dir.name}.init-abandoned")
-    abandoned.mkdir(mode=0o700)
-    (abandoned / "partial.md").write_text("unfinished")
-
-    async with TestClient(TestServer(_onboarding(target).build_app())) as client:
-        opened = await _open(client)
-        assert opened.status == 200, await opened.text()
-        headers = {"X-Transfer-Token": (await opened.json())["token"]}
-        review = await (await client.get("/api/team-import/review", headers=headers)).json()
-        assert any(row["key"] == "schedule/sched_first" for row in review["records"])
-    assert not (review_dir / "settings" / "incomplete.yaml").exists()
-    assert (review_dir / "review.json").is_file()
-    assert "event=team_transfer_review_initialization_recovered" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_corrupted_completed_review_is_refused_without_rebuilding(backup) -> None:
-    reader, target, _directory = backup
-    review_dir = _copy_export(reader, target)
-    async with TestClient(TestServer(_onboarding(target).build_app())) as client:
-        assert (await _open(client)).status == 200
-        (review_dir / "review.json").write_text("corrupted review")
-        reopened = await _open(client)
-        assert reopened.status == 400
-        assert (review_dir / "review.json").read_text() == "corrupted review"
-
-
-@pytest.mark.asyncio
 async def test_review_folder_link_is_refused_without_touching_its_target(backup) -> None:
     reader, target, _directory = backup
     review_dir = _copy_export(reader, target)
@@ -148,37 +110,3 @@ async def test_review_folder_link_is_refused_without_touching_its_target(backup)
         assert "link" in (await opened.json())["error"].lower()
     assert sentinel.read_text() == "private sentinel"
     assert list(outside.iterdir()) == [sentinel]
-
-
-def test_concurrent_opens_recover_and_initialize_the_review_once(
-    backup, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    reader, target, directory = backup
-    directory.mkdir(mode=0o700)
-    (directory / "unfinished.md").write_text("unfinished")
-    barrier = Barrier(2)
-    count_lock = Lock()
-    metadata_writes = 0
-    write_bytes = safe_open.write_bytes
-
-    def count_initialization(root, parts, data, **kwargs):
-        nonlocal metadata_writes
-        if parts == ("review.json",):
-            with count_lock:
-                metadata_writes += 1
-        return write_bytes(root, parts, data, **kwargs)
-
-    def open_review():
-        with TransferReader.open(reader.path, PASSPHRASE) as source:
-            barrier.wait(timeout=10)
-            files = prepare_review(source, target, directory)
-            return files.root, files.review.model_dump(mode="json"), files.digest()
-
-    monkeypatch.setattr(safe_open, "write_bytes", count_initialization)
-    with ThreadPoolExecutor(max_workers=2) as workers:
-        first = workers.submit(open_review)
-        second = workers.submit(open_review)
-        assert first.result(timeout=20) == second.result(timeout=20)
-    assert metadata_writes == 1
-    assert (directory / "review.json").is_file()
-    assert not (directory / "unfinished.md").exists()

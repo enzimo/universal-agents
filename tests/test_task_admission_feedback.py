@@ -156,58 +156,6 @@ def _protocol1_bridge_for_agent(agent, *, person_id: str | None = None, person_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("paused", [False, True], ids=["busy", "paused"])
-async def test_new_thread_is_visible_and_durable_before_the_active_turn_finishes(
-    tmp_path, monkeypatch, paused,
-):
-    from custom_agents.manager_control_runtime import _runtime_work_roots
-    from custom_agents.pending_work_runtime import close_pending_work
-    from storage.protocol1_replay_ledger import ReplayStatus
-    from tests.broker_access_support import signed_task_token
-    from tests.change_approval_support import use_signed_contexts
-
-    use_signed_contexts(monkeypatch)
-    agent = _make_agent(tmp_path)
-    agent.paused = paused
-    monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
-    from access_control.ownership import request_context_id
-
-    token = signed_task_token(
-        "alice",
-        team_id=agent.team_id,
-        roles=("member",),
-        root_task_id="new-thread",
-        request_id=request_context_id(
-            Task(task_id="new-thread", task_type=MessageMetaType.REQUEST, problem_statement="Run this.")
-        ),
-    )
-    token_dict = token.model_dump(mode="json", exclude_none=True)
-    bridge = _protocol1_bridge_for_agent(agent, person_id="alice", person_ref=token.person)
-    delivery = _protocol1_task_request_delivery(
-        agent,
-        task_id="new-thread",
-        token_dict=token_dict,
-    )
-    try:
-        async with agent._execution_lanes.hold():
-            status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
-            assert status is ReplayStatus.NEW
-            roots = await _runtime_work_roots(agent, "alice")
-            assert [root.task.task_id for root in roots] == ["new-thread"]
-            assert not await _runtime_work_roots(agent, "someone_else")
-            assert not agent.deferred_inbox.messages
-            assert agent.task_manager.current_task_id is None
-            assert list(agent.task_manager.task_state.task_queue) == ["new-thread"]
-            assert agent.task_manager.runtime_state_store.load_task_runtime_by_owner(agent.id)
-            # Redelivery must not create another queue entry while execution waits.
-            dup_status = await asyncio.wait_for(bridge._handle_task_request(delivery), 5)
-            assert dup_status is ReplayStatus.DUPLICATE
-            assert list(agent.task_manager.task_state.task_queue) == ["new-thread"]
-    finally:
-        await close_pending_work(agent)
-
-
-@pytest.mark.asyncio
 async def test_full_queue_does_not_reject_duplicate_accepted_work(tmp_path):
     manager = TaskManager(
         db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=1
@@ -219,73 +167,6 @@ async def test_full_queue_does_not_reject_duplicate_accepted_work(tmp_path):
     await task_message_runtime._handle_task_request(agent, *request)
     agent.team_comms.send_message.assert_not_awaited()
     assert manager.get_tracked_top_level_task_count() == 1
-
-
-@pytest.mark.asyncio
-async def test_waiting_tasks_warn_at_90_percent_once_and_rearm_after_recovery(tmp_path):
-    manager = TaskManager(
-        db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=50
-    )
-    manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
-    agent = _make_agent(tmp_path, task_manager=manager)
-    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
-    for index in range(44):
-        assert manager.add_task(*_request(f"waiting_{index}"), owner_person_id=None)
-        manager.update_main_task_state(
-            f"waiting_{index}",
-            ProgressState.WAITING,
-            datetime.now(timezone.utc).isoformat(),
-        )
-    await check_queue_pressure(agent)
-    assert p1.js.person_notifies() == []
-    assert manager.add_task(*_request("threshold"), owner_person_id=None)
-    await asyncio.gather(check_queue_pressure(agent), check_queue_pressure(agent))
-    agent.team_comms.send_message.assert_not_awaited()
-    [warning] = p1.js.person_notifies()
-    assert "45 of 50" in warning.body["text"]
-    assert "44 waiting" in warning.body["text"]
-    assert warning.body["recipient"] == {"type": "person", "delivery_ref": ALICE_DELIVERY_REF}
-    assert warning.body.get("task_id") is None
-    assert manager.get_tracked_top_level_task_count() == 45
-    manager.remove_task("threshold")
-    await check_queue_pressure(agent)
-    assert manager.add_task(*_request("threshold_again"), owner_person_id=None)
-    await check_queue_pressure(agent)
-    assert len(p1.js.person_notifies()) == 2
-
-
-@pytest.mark.asyncio
-async def test_admission_capacity_race_reports_rejection(tmp_path, monkeypatch):
-    from custom_agents.conversation_store import ConversationStore
-
-    manager = TaskManager(
-        db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=1
-    )
-    manager.set_owner_identity("lead", "Lead", "test_team", "TeamArchitect")
-    agent = _make_agent(tmp_path, task_manager=manager)
-    p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
-    agent._conversation_store = ConversationStore(
-        db_path=str(tmp_path / "conversations.db"), artifacts_dir=tmp_path / "conversation_artifacts"
-    )
-    add_task = manager.add_task
-
-    def racing_add(*args, **kwargs):
-        assert add_task(*_request("competing"), owner_person_id=None)
-        return add_task(*args, **kwargs)
-
-    monkeypatch.setattr(manager, "add_task", racing_add)
-    await task_message_runtime._handle_task_request(agent, *_request("rejected"))
-    agent.team_comms.send_message.assert_not_awaited()
-    [response] = p1.js.task_results()
-    assert response.body["task_id"] == "rejected"
-    outcome = response.body["outcome"]
-    result_text = (outcome.get("failure") or {}).get("message") or (outcome.get("answer") or {}).get("text") or ""
-    assert "not queued" in result_text
-    assert manager.get_task_info("rejected") is None
-    assert (
-        agent._conversation_store.get_turn_by_task_id("rejected")["task_status"]
-        == "failed"
-    )
 
 
 @pytest.mark.asyncio

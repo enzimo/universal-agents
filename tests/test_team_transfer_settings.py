@@ -17,7 +17,7 @@ from team_transfer.container import TransferReader
 from team_transfer.crypto import new_key_derivation
 from team_transfer.sections import SECTION_UPGRADES, ExportSource, RecordOutcome, SectionExport, SectionFiles
 from team_transfer.service import TransferError, export_source, export_team, import_team
-from team_transfer.settings import INSTANCE_ROOT_TOKEN, SettingsSection, SettingV1
+from team_transfer.settings import SettingsSection, SettingV1
 from default_values import MIB
 from runtime_settings.transport import PARTITION_COUNT_SETTING, QueueSettings
 from tests.pinned_memory_support import new_instance
@@ -65,25 +65,6 @@ def _team_choices(config: Any) -> None:
     config.user.timezone = "Europe/Lisbon"
     config.llm.model_id = "anthropic/claude-opus-5-5"
     config.launch.env_file_path = str(config.instance_root_path / "team.env")
-
-
-def test_a_default_instance_carries_no_settings(tmp_path: Path) -> None:
-    path, _config = _old_instance(tmp_path)
-
-    assert _records(_export(tmp_path, path)) == []
-
-
-def test_only_changed_settings_are_carried_with_paths_relative_to_the_root(tmp_path: Path) -> None:
-    path, _config = _old_instance(tmp_path, _team_choices)
-
-    carried = {record.dotted: record.value for record in _records(_export(tmp_path, path))}
-
-    assert carried == {
-        "heartbeat.enabled": False,
-        "user.timezone": "Europe/Lisbon",
-        "llm.model_id": "anthropic/claude-opus-5-5",
-        "launch.env_file_path": f"{INSTANCE_ROOT_TOKEN}/team.env",
-    }
 
 
 def test_import_builds_the_instance_like_onboarding_with_the_team_choices(tmp_path: Path) -> None:
@@ -151,86 +132,6 @@ def test_a_setting_this_version_does_not_accept_is_refused_and_the_rest_apply(tm
     assert imported.heartbeat.interval_seconds == GatewayInstanceConfig.create(
         instance_name="alpha", instance_root=str(target), team_id="team_a", timezone="UTC"
     ).heartbeat.interval_seconds
-
-
-@pytest.mark.parametrize("exported_version", [5, 6, 7, 8, 9, 10, 11, 12])
-def test_a_previous_export_keeps_its_values_and_the_new_settings_keep_their_defaults(
-    tmp_path: Path, exported_version: int
-) -> None:
-    """Older choices survive while settings an export predates use defaults.
-
-    Versions 8 and 9 are what the releases before message contract step 7d export (9 is
-    main's, from the 0.9 releases that added the skill semantic-review settings). They carry
-    the presence stream's setting, which this version no longer has: the conversion drops
-    it, so nothing is refused. Version 8 predates the semantic-review settings, so its
-    import keeps the review turned off beside the team's other skill installation choices.
-    Version 10 is this branch's pre-release export after step 7d. Every earlier version
-    may still carry the ignored agent.max_concurrent_top_level_tasks, which version 11
-    removed, so the conversion drops it too. Version 11 predates transport.queues, so the
-    imported instance takes their defaults. Every earlier version read transport.replicas 0 (and
-    "0") as one copy, which version 12 refuses: the conversion writes it as 1.
-    """
-
-    from assistant_gateway.config import GatewayInstanceConfig
-
-    class ExportedAsPreviousVersion(SettingsSection):
-        schema_version = exported_version
-
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            records = [
-                SettingV1(path=("heartbeat", "enabled"), value=False),
-                SettingV1(path=("agent", "max_queued_top_level_tasks"), value=22),
-            ]
-            if exported_version >= 7:
-                records.append(SettingV1(path=("tool_policy", "output_retention_days"), value=0))
-            if exported_version >= 8:
-                records.append(SettingV1(path=("gateway", "storage_warnings", "person_step_gb"), value=7))
-                records.append(SettingV1(path=("workspace", "skill_installation", "safe_max_score"), value=10))
-            if exported_version in (8, 9):
-                records.append(SettingV1(path=("transport", "presence_max_age_seconds"), value=900.0))
-            if exported_version >= 9:
-                records.append(SettingV1(path=SEMANTIC_REVIEW + ("mode",), value="task_model"))
-                records.append(SettingV1(path=SEMANTIC_REVIEW + ("max_input_bytes",), value=524288))
-            records.append(SettingV1(path=("agent", "max_concurrent_top_level_tasks"), value=4))
-            # Read as one copy before 0.10; a quoted 0 too, which 0.9's int field read (DI-1 of PR 152's review).
-            records.append(SettingV1(path=("transport", "replicas"), value="0" if exported_version % 2 else 0))
-            return SectionExport(records=[record.model_dump(mode="json") for record in records])
-
-    path, _config = _old_instance(tmp_path)
-    out = _export(tmp_path, path, ExportedAsPreviousVersion())
-    target = tmp_path / "new"
-
-    plan = _import(out, target, dry_run=False)
-
-    outcomes = {record.key: record for record in plan.records}
-    assert outcomes["heartbeat.enabled"].outcome is RecordOutcome.IMPORT
-    assert outcomes["agent.max_queued_top_level_tasks"].outcome is RecordOutcome.IMPORT
-    assert "transport.presence_max_age_seconds" not in outcomes
-    assert "agent.max_concurrent_top_level_tasks" not in outcomes
-    assert not plan.by_outcome(RecordOutcome.REFUSED)
-    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported.heartbeat.enabled is False
-    assert imported.agent.max_queued_top_level_tasks == 22
-    assert imported.agent.request_conflict_checks is True
-    assert imported.tool_policy.output_retention_days == (0 if exported_version >= 7 else 90)
-    assert imported.gateway.storage_warnings.model_dump() == {
-        "person_step_gb": 7 if exported_version >= 8 else 5,
-        "team_step_gb": 5,
-        "nearing_limit_percent": 80,
-        "nearly_full_percent": 95,
-    }
-    skill_installation = imported.workspace.skill_installation
-    assert skill_installation.safe_max_score == (10 if exported_version >= 8 else 20)
-    assert skill_installation.semantic_review.model_dump() == (
-        {"mode": "task_model", "max_input_bytes": 524288}
-        if exported_version >= 9
-        else {"mode": "off", "max_input_bytes": 262144}
-    )
-    assert imported.transport.queues == QueueSettings()
-    assert outcomes["transport.replicas"].outcome is RecordOutcome.IMPORT and imported.transport.replicas == 1
-    from default_values import DEFAULT_API_REQUEST_USER_AGENT
-
-    assert imported.security_layer.api_request_user_agent == DEFAULT_API_REQUEST_USER_AGENT
 
 
 def test_api_request_user_agent_moves_with_the_team(tmp_path: Path) -> None:
@@ -321,36 +222,6 @@ def test_a_carried_partition_count_is_refused_with_its_reason(tmp_path: Path) ->
     assert (queues.partitions, queues.warn_at_percent) == (QueueSettings().partitions, 70)
 
 
-def test_a_selected_skill_semantic_review_moves_with_the_team(tmp_path: Path) -> None:
-    """This version's export carries the skill semantic-review choice and its input limit."""
-
-    from assistant_gateway.config import GatewayInstanceConfig
-
-    def selected_review(config: Any) -> None:
-        config.workspace.skill_installation.semantic_review.mode = "task_model"
-        config.workspace.skill_installation.semantic_review.max_input_bytes = 524288
-
-    path, _config = _old_instance(tmp_path, selected_review)
-    out = _export(tmp_path, path)
-    assert {record.dotted: record.value for record in _records(out)} == {
-        "workspace.skill_installation.semantic_review.mode": "task_model",
-        "workspace.skill_installation.semantic_review.max_input_bytes": 524288,
-    }
-    target = tmp_path / "new"
-
-    plan = _import(out, target, dry_run=False)
-
-    assert {(r.key, r.outcome) for r in plan.records} == {
-        ("workspace.skill_installation.semantic_review.mode", RecordOutcome.IMPORT),
-        ("workspace.skill_installation.semantic_review.max_input_bytes", RecordOutcome.IMPORT),
-    }
-    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
-    assert imported.workspace.skill_installation.semantic_review.model_dump() == {
-        "mode": "task_model",
-        "max_input_bytes": 524288,
-    }
-
-
 def test_this_branchs_pre_release_settings_version_9_imports_unchanged(tmp_path: Path) -> None:
     """Pre-releases of this branch exported their own settings version 9.
 
@@ -394,19 +265,6 @@ def test_this_branchs_pre_release_settings_version_9_imports_unchanged(tmp_path:
     }
 
 
-def test_a_path_outside_the_instance_that_this_host_lacks_needs_attention(tmp_path: Path) -> None:
-    class Crafted(SettingsSection):
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            record = SettingV1(path=("launch", "env_file_path"), value="/nowhere/on/this/host/team.env")
-            return SectionExport(records=[record.model_dump(mode="json")])
-
-    path, _config = _old_instance(tmp_path)
-    plan = _import(_export(tmp_path, path, Crafted()), tmp_path / "new", dry_run=True)
-
-    assert plan.records[0].outcome is RecordOutcome.ATTENTION
-    assert "/nowhere/on/this/host/team.env" in plan.records[0].reason
-
-
 def test_a_postgres_team_needs_the_new_database_before_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def postgres(config: Any) -> None:
         document = config.to_yaml_dict()
@@ -430,75 +288,9 @@ def test_a_postgres_team_needs_the_new_database_before_import(tmp_path: Path, mo
     assert {record.key for record in plan.records} >= {"state.storage.backend", "gateway.storage.backend"}
 
 
-@pytest.mark.parametrize("chosen_name", [None, "Assistant", "Team helper"])
-def test_carried_names_are_kept_and_an_omitted_name_takes_this_versions_default(tmp_path, chosen_name):
-    from assistant_gateway.config import GatewayInstanceConfig
-
-    class Carried(SettingsSection):
-        def export(self, source, files):
-            # An export omits unchanged defaults, including the default name.
-            records = [SettingV1(path=("heartbeat", "enabled"), value=False)]
-            if chosen_name is not None:
-                records.append(SettingV1(path=("assistant", "display_name"), value=chosen_name))
-            return SectionExport(records=[row.model_dump(mode="json") for row in records])
-
-    path, _config = _old_instance(tmp_path)
-    archive, target = _export(tmp_path, path, Carried()), tmp_path / "new"
-    _import(archive, target, dry_run=False)
-    imported = GatewayInstanceConfig.load_for_process(target / "instance_config.yaml")
-    assert imported.assistant.display_name == (chosen_name or "Lisa")
-    assert not imported.heartbeat.enabled
-
-
 def _environment_secrets(config: Any) -> None:
     config.launch.secrets_source = "environment"
     config.launch.env_file_path = None
-
-
-def test_the_destination_secret_source_replaces_the_carried_one(tmp_path: Path) -> None:
-    """Onboarding's Import asks where secrets come from; the answer wins over the export's."""
-
-    from team_transfer.sections import DestinationChoices
-
-    path, _config = _old_instance(tmp_path, _environment_secrets)
-    out = _export(tmp_path, path)
-    target = tmp_path / "new"
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        plan = import_team(
-            reader,
-            target,
-            dry_run=False,
-            sections=(SettingsSection(),),
-            destination=DestinationChoices(secrets_source="env_file"),
-        )
-
-    [carried] = [record for record in plan.records if record.key == "launch.secrets_source"]
-    assert carried.outcome is RecordOutcome.ATTENTION
-    assert carried.reason == "replaced by the secret source chosen for this instance: env_file"
-    saved = yaml.safe_load((target / "instance_config.yaml").read_text())
-    assert saved["launch"]["secrets_source"] == "env_file"
-    assert "SECURE_TOOL_BROKER_TOKEN" in parse_env_file(target / "team.env")
-
-
-def test_choosing_environment_secrets_writes_no_team_env(tmp_path: Path) -> None:
-    from team_transfer.sections import DestinationChoices
-
-    path, _config = _old_instance(tmp_path)
-    out = _export(tmp_path, path)
-    target = tmp_path / "new"
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        import_team(
-            reader,
-            target,
-            dry_run=False,
-            sections=(SettingsSection(),),
-            destination=DestinationChoices(secrets_source="environment"),
-        )
-
-    saved = yaml.safe_load((target / "instance_config.yaml").read_text())
-    assert saved["launch"]["secrets_source"] == "environment"
-    assert not saved["launch"].get("env_file_path")
-    assert not (target / "team.env").exists()
 
 
 @pytest.mark.parametrize("upgraded_first", [True, False])

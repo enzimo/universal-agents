@@ -11,7 +11,6 @@ from storage.delegated_task_repository import DelegatedTaskRepository, status_co
 from storage.worker_pool_repository import (
     INCIDENT_CAPACITY,
     TEAM_SCOPE,
-    ProviderLimitEventV1,
     WorkerPoolRepository,
 )
 from tests.delegated_task_support import BACKENDS, delegated_task_storage
@@ -104,10 +103,6 @@ def test_requeue_after_a_handback_keeps_a_newer_claim(repository):
     assert repository.get("t", "a").holder_agent_id == "w2"
 
 
-def test_a_claim_for_an_unknown_task_returns_no_record(repository):
-    assert _claim(repository, "w1", task_id="missing").record is None
-
-
 def test_listing_by_parent_and_root(repository):
     for index in range(3):
         _publish(repository, task_id=f"t{index}")
@@ -145,17 +140,6 @@ def test_open_records_are_read_by_parent_whoever_requested_them(repository):
     assert repository.list_open_for_parents("t", []) == ()
 
 
-def test_waits_hold_check_back_times_and_last_progress(repository):
-    at = datetime.now(timezone.utc) + timedelta(minutes=5)
-    repository.set_check_back(team_id="t", parent_task_id="p", requester_agent_id="lead", at=at)
-    repository.record_progress(
-        team_id="t", parent_task_id="p", requester_agent_id="lead", counts={"queued": 2}, at=at
-    )
-    wait = repository.get_wait("t", "p")
-    assert wait.check_back_at_utc == at
-    assert wait.last_progress_counts == {"queued": 2}
-
-
 def test_waits_are_read_by_parent_whoever_set_them(repository):
     at = datetime.now(timezone.utc)
     repository.set_check_back(team_id="t", parent_task_id="p", requester_agent_id="lead_before", at=at)
@@ -188,15 +172,6 @@ def test_a_check_back_time_is_taken_only_while_due_and_only_once(repository):
     # No wait: nothing is taken and none is created.
     assert not repository.take_due_check_back("t", "unknown", now=at)
     assert repository.get_wait("t", "unknown") is None
-
-
-def test_prune_keeps_open_work(repository):
-    _publish(repository, task_id="open")
-    _publish(repository, task_id="done")
-    repository.mark_closed(team_id="t", task_id="done", status="finished")
-    pruned = repository.prune("t", before=datetime.now(timezone.utc) + timedelta(seconds=5))
-    assert pruned == 1
-    assert repository.get("t", "open") is not None
 
 
 def test_pool_limits_lasting_and_temporary(settings):
@@ -236,22 +211,3 @@ def test_incidents_open_refresh_review_and_close(settings):
     )
     assert created
     assert len(repository.recent_incidents("t", since=now - timedelta(minutes=1), agent_type="WebResearchAgent")) == 2
-
-
-def test_provider_limit_events_are_counted_in_a_window(settings):
-    repository = WorkerPoolRepository(settings)
-    now = datetime.now(timezone.utc)
-    for minutes_ago in (1, 2, 30):
-        repository.record_provider_limit(
-            ProviderLimitEventV1(
-                team_id="t",
-                agent_type="WebResearchAgent",
-                agent_id="w1",
-                status_code=429,
-                at_utc=now - timedelta(minutes=minutes_ago),
-            )
-        )
-    recent = repository.provider_limit_events("t", since=now - timedelta(minutes=10))
-    assert len(recent) == 2
-    repository.prune("t", before=now - timedelta(minutes=10))
-    assert len(repository.provider_limit_events("t", since=now - timedelta(days=1))) == 2

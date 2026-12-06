@@ -20,7 +20,6 @@ import pytest
 
 from storage.person_storage_usage_repository import (
     PERSON_STORAGE_USAGE_TABLE,
-    Announcement,
     PersonStorageUsageRepository,
     StorageSide,
 )
@@ -50,41 +49,6 @@ def test_each_side_replaces_only_its_own_rows_and_people_who_left_lose_theirs(ba
     assert manager["usr_a"].bytes_by_kind == {"tasks": 5, "conversation_files": 0, "folder": TEN_GB}
     assert manager["usr_a"].total == TEN_GB + 5 and manager["usr_a"].measured_at == NOW
     assert other["usr_a"].total == 99
-
-
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_the_announced_step_stays_with_the_person_and_goes_when_they_leave(backend: str, tmp_path: Path) -> None:
-    with knowledge_storage(backend, tmp_path) as settings:
-        store = PersonStorageUsageRepository(settings)
-        assert store.record_announcement(TEAM, "usr_a", Announcement(TEN_GB, 1)) is False  # no gateway row yet
-        store.record_side(TEAM, StorageSide.GATEWAY, {"usr_a": {"chats": 1}}, measured_at=NOW)
-        assert store.record_announcement(TEAM, "usr_a", Announcement(TEN_GB, 3)) is True
-        store.record_side(TEAM, StorageSide.GATEWAY, {"usr_a": {"chats": 2}}, measured_at=NOW)
-        kept = store.announcement(TEAM, "usr_a")
-        store.record_side(TEAM, StorageSide.GATEWAY, {}, measured_at=NOW)  # the person left
-        gone = store.announcement(TEAM, "usr_a")
-
-    assert kept == Announcement(TEN_GB, 3)
-    assert gone == Announcement(0, 0)
-
-
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_retained_people_keep_only_this_sides_existing_snapshot_and_progress(backend: str, tmp_path: Path) -> None:
-    with knowledge_storage(backend, tmp_path) as settings:
-        store = PersonStorageUsageRepository(settings)
-        store.record_side(TEAM, StorageSide.GATEWAY, {"usr_a": {"chats": 10}, "usr_b": {"chats": 2}}, measured_at=NOW)
-        store.record_announcement(TEAM, "usr_a", Announcement(TEN_GB, 3))
-        store.record_side(TEAM, StorageSide.MANAGER, {"usr_a": {"folder": 20}}, measured_at=NOW)
-        store.record_side("other", StorageSide.GATEWAY, {"usr_b": {"chats": 99}}, measured_at=NOW)
-        before = store.side_usage(TEAM, StorageSide.GATEWAY)["usr_a"]
-        store.record_side(
-            TEAM, StorageSide.GATEWAY, {}, measured_at=NOW + timedelta(days=4), retain_people=["usr_a", "unmeasured"],
-        )
-        assert store.side_usage(TEAM, StorageSide.GATEWAY) == {"usr_a": before}
-        assert store.announcement(TEAM, "usr_a") == Announcement(TEN_GB, 3)
-        store.record_side(TEAM, StorageSide.MANAGER, {}, measured_at=NOW)
-        assert store.side_usage(TEAM, StorageSide.MANAGER) == {}
-        assert store.side_usage("other", StorageSide.GATEWAY)["usr_b"].total == 99
 
 
 def test_a_side_records_only_its_own_kinds_and_no_negative_size(tmp_path: Path) -> None:

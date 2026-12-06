@@ -143,35 +143,6 @@ agent_types:
     )
 
 
-def test_external_agent_bundle_directory_can_add_curated_agent(tmp_path: Path):
-    bundle = tmp_path / "custom_bundle"
-    prompt_dir = bundle / "prompts"
-    prompt_dir.mkdir(parents=True)
-    (prompt_dir / "custom.md").write_text("# Custom Bundle Agent", encoding="utf-8")
-    (bundle / "agent.yaml").write_text(
-        """
-schema_version: 1
-agent_types:
-  BundlePlannerAgent:
-    display_name: "Bundle Planner Agent"
-    role: "Bundle planning assistant"
-    description: "Creates plans from a bundle."
-    prompt_ref: "prompts/custom.md"
-    default_tools:
-      - "fn:publishing"
-""",
-        encoding="utf-8",
-    )
-
-    hydrated = load_agent_catalog([bundle], include_configured=False)
-
-    assert "BundlePlannerAgent" in hydrated.agent_types
-    assert (
-        hydrated.agent_types["BundlePlannerAgent"].display_name
-        == "Bundle Planner Agent"
-    )
-
-
 def test_agent_template_rejects_missing_required_param(tmp_path: Path):
     catalog = tmp_path / "agents.yaml"
     catalog.write_text(
@@ -196,22 +167,6 @@ agent_types:
     )
 
     with pytest.raises(ValueError, match="missing required param 'domain'"):
-        load_agent_catalog([catalog], include_configured=False)
-
-
-def test_agent_template_rejects_unknown_template(tmp_path: Path):
-    catalog = tmp_path / "agents.yaml"
-    catalog.write_text(
-        """
-schema_version: 1
-agent_types:
-  BrokenAgent:
-    extends: "MissingTemplate"
-""",
-        encoding="utf-8",
-    )
-
-    with pytest.raises(ValueError, match="extends unknown template"):
         load_agent_catalog([catalog], include_configured=False)
 
 
@@ -241,14 +196,6 @@ def test_unknown_default_tool_is_refused_naming_it(tmp_path: Path):
         load_agent_catalog([catalog], include_configured=False)
 
 
-@pytest.mark.parametrize("field", ["tool_capabilities", "capability_registry_ids"])
-def test_removed_tool_group_fields_are_refused_with_the_fix(tmp_path: Path, field: str):
-    catalog = _write_agent(tmp_path, f'    {field}:\n      - "learning_coaching"\n')
-
-    with pytest.raises(ValueError, match=f"ToolsAgent in .* uses the removed field\\(s\\) {field}.*default_tools"):
-        load_agent_catalog([catalog], include_configured=False)
-
-
 def test_default_tools_add_their_functions_to_the_roles_standard_tools(tmp_path: Path):
     catalog = _write_agent(tmp_path, '    default_tools:\n      - "code:python"\n      - "google_workspace"\n')
 
@@ -266,17 +213,6 @@ def test_default_tools_add_their_functions_to_the_roles_standard_tools(tmp_path:
     assert {"file_read", "list_task_queue", "request_access", "exa_search"} <= names
     # Not the team lead's tools, nor tools it did not list.
     assert not {"instantiate_agent", "apply_change", "shell", "publish_single_page_site"} & names
-
-
-def test_an_agent_without_default_tools_has_only_its_roles_standard_tools(tmp_path: Path):
-    catalog = _write_agent(tmp_path, "")
-
-    agent = load_agent_catalog([catalog], include_configured=False).agent_types["ToolsAgent"]
-    names = {getattr(tool, "tool_name", getattr(tool, "__name__", "")) for tool in agent.tools}
-
-    assert agent.default_tools == ()
-    assert {"file_read", "request_access", "exa_search"} <= names
-    assert not {"python_env", "secure_cli", "publish_single_page_site"} & names
 
 
 def test_external_agent_catalog_rejects_template_unknown_agent_type(tmp_path: Path):

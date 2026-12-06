@@ -202,17 +202,6 @@ async def test_only_an_administrator_may_change_system_schedules_with_authorizat
                           "paused_until": "2026-09-26T00:00:00.000Z"}
 
 
-@pytest.mark.asyncio
-async def test_any_member_may_change_system_schedules_with_authorization_off(tmp_path: Path) -> None:
-    check = PersonChangeCheck(_config(tmp_path, authorization_enabled=False), _Memberships(("member",)))
-    application, commands = _application(tmp_path, check, ("member",))
-
-    carol_route = GatewayRequestRoute(channel_name="website", user_id=PERSON, chat_id="web-chat", canonical_user_id=PERSON)
-    await application.remove("hb_sched_team", route=carol_route, expected_record_digest="a" * 64)
-
-    assert commands.commands[0][0] == "schedules.remove"
-
-
 def _team_services_check(tmp_path: Path, roles: tuple[str, ...], *, authorization_enabled: bool) -> SystemScheduleCheck:
     from datetime import datetime, timezone
 

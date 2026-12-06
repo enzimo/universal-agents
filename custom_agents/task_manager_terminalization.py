@@ -9,6 +9,7 @@ import json
 import logging
 from typing import Any, Callable, Collection, List, Optional, Sequence
 
+from custom_agents.task_manager_ports import run_task_archive_callbacks
 from custom_agents.task_records import TaskInfo
 from custom_agents.task_state_transitions import entry_written_by_this_task
 from custom_messages.contracts.runtime_snapshot_v3 import (
@@ -464,6 +465,7 @@ class TaskManagerTerminalizationMixin:
                 exc_info=True,
             )
             raise
+        run_task_archive_callbacks(self, task_id, status_label)
         detached_children = self._detach_pending_terminal_subtasks(task_id)
         try:
             self.remove_task(task_id)

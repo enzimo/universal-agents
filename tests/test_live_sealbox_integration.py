@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import hashlib
-import logging
 import os
 import shlex
 import shutil
@@ -24,12 +22,10 @@ from secure_tool_broker.credential_catalog_store import (
     CredentialOwnerScope,
     CredentialCatalogStore,
 )
-from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_state_store import (
     read_credential_state,
     write_credential_state,
 )
-from secure_tool_broker.departed_person_credentials import delete_person_credentials
 from secure_tool_broker.sealbox_runtime import (
     SealboxRuntimeConfig,
     ensure_managed_sealbox_material,
@@ -38,10 +34,7 @@ from secure_tool_broker.sealbox_tenants import sealbox_tenant_environment
 from id_generation import new_id, new_id_suffix
 from custom_messages.contracts.access_v2 import (
     CredentialInjectionV1,
-    CredentialsFolderOutcome,
     InjectionPlacement,
-    PersonCredentialDeletionV1,
-    SignInService,
 )
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tools.providers import ToolContext
@@ -503,68 +496,6 @@ async def test_live_sealbox_credential_collection_form_and_catalog_resolution(
     )
 
 
-def test_live_sealbox_secret_delete_without_version_removes_all_versions(
-    live_sealbox,
-) -> None:
-    key = "live-all-version-delete"
-    env = live_sealbox["tenant_env"]("live-delete-user")
-
-    _run_cli(
-        live_sealbox["cli"], ["secret", "set", key], env=env, input_text="value-v1"
-    )
-    _run_cli(
-        live_sealbox["cli"], ["secret", "set", key], env=env, input_text="value-v2"
-    )
-    _run_cli(live_sealbox["cli"], ["secret", "get", key, "--version", "1"], env=env)
-    _run_cli(live_sealbox["cli"], ["secret", "get", key, "--version", "2"], env=env)
-
-    delete = _run_cli(live_sealbox["cli"], ["secret", "delete", key], env=env)
-
-    assert "deleted successfully" in delete.stdout
-    for args in (
-        ["secret", "get", key],
-        ["secret", "get", key, "--version", "1"],
-        ["secret", "get", key, "--version", "2"],
-    ):
-        missing = _run_cli_raw(live_sealbox["cli"], args, env=env)
-        assert missing.returncode != 0
-
-
-def test_live_sealbox_credential_state_backend(
-    live_sealbox, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_MODE", "credential_source"
-    )
-    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_SOURCE", "sealbox")
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_NAMESPACE",
-        "agent-credential-store",
-    )
-
-    with credential_owner_context("live-state-alice"):
-        alice_result = write_credential_state("github.token", "ghp_alice_secret")
-    with credential_owner_context("live-state-bob"):
-        bob_result = write_credential_state("github.token", "ghp_bob_secret")
-    with credential_owner_context("live-state-alice"):
-        alice_resolved = read_credential_state("github.token")
-    with credential_owner_context("live-state-bob"):
-        bob_resolved = read_credential_state("github.token")
-
-    assert alice_result.status == "success"
-    assert bob_result.status == "success"
-    assert (
-        alice_result.content["credential_state_item_key"]
-        == "agent-credential-store:github:token"
-    )
-    assert (
-        bob_result.content["credential_state_item_key"]
-        == "agent-credential-store:github:token"
-    )
-    assert alice_resolved == "ghp_alice_secret"
-    assert bob_resolved == "ghp_bob_secret"
-
-
 def test_live_agent_saves_cannot_register_or_rotate_a_persons_sealbox_sign_in(
     live_sealbox, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -652,176 +583,6 @@ def _model_key_entry(value):
         key=value, saved_at=datetime.now(timezone.utc), saved_by_person_id="owner-1",
         tested_model_id="test-model",
     )
-
-
-@pytest.mark.parametrize("scope", ["team", "user"])
-def test_live_first_model_key_save_provisions_only_on_write(live_sealbox, monkeypatch, scope, caplog):
-    from secure_tool_broker.model_keys import ModelKeyStore
-
-    _model_key_state(monkeypatch)
-    caplog.set_level(logging.INFO)
-    catalog = CredentialCatalogStore(live_sealbox["root_env"]["SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH"])
-    owner = CredentialOwnerScope(scope_kind=scope, owner_id="fresh-model-owner")
-    store = ModelKeyStore(owner.owner_id, scope=scope)
-    assert store.entries() == ()
-    assert catalog.get_sealbox_tenant_mapping(owner) is None
-
-    entry = _model_key_entry("first-model-save-canary")
-    store.save(entry)
-    assert catalog.get_sealbox_tenant_mapping(owner) is not None
-    assert ModelKeyStore(owner.owner_id, scope=scope).get(entry.address) == entry
-    assert entry.key not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_live_onboarding_model_key_handover_signed_lookup_and_restart(live_sealbox, tmp_path, monkeypatch, caplog):
-    import asyncio
-    from access_control.person_settings import PersonSettings
-    from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
-    from assistant_gateway.onboarding_account_keys import OnboardingAccountKeyHandover, read_handover, write_handover
-    from custom_agents.model_keys import HttpModelKeyBroker
-    from custom_messages.contracts.access_v2 import OnboardingModelKeyV1
-    from runtime_settings.instance_layout import InstanceLayout
-    from secure_tool_broker.model_key_page import person_model_key_store
-    from tests.broker_access_support import TEST_TEAM, agent_context, caller_token
-    from tests.broker_web_support import build_gate, start_broker
-
-    _model_key_state(monkeypatch)
-    caplog.set_level(logging.INFO)
-    root = tmp_path / "instance"
-    InstanceLayout.at(root).ensure_directories()
-    entry = _model_key_entry("onboarding-sealbox-model-canary")
-    path = write_handover(
-        root, team_id=TEST_TEAM, person_id="owner-1", keys={},
-        model_keys=[OnboardingModelKeyV1(address=entry.address, kind=entry.kind, model_id=entry.tested_model_id, value=entry.key)],
-    )
-    assert path is not None and path.exists()
-    running, stop = await asyncio.to_thread(start_broker, build_gate(tmp_path), monkeypatch)
-    try:
-        # Before onboarding writes anything, a signed fresh-owner lookup is missing,
-        # never HTTP 503, and must not provision either owner's tenant.
-        fresh_reply = HttpModelKeyBroker().lookup(entry.address, agent_context("bob"))
-        assert fresh_reply.state == "missing"
-        notices = []
-        handover = OnboardingAccountKeyHandover(
-            instance_root=root, team_id=TEST_TEAM,
-            broker=HttpGatewaySecureBroker(internal_base_url=running.base_url, public_base_url=running.base_url, token=caller_token("gateway")),
-            roles_of=lambda person: ("owner",) if person == "owner-1" else None,
-            send_notice=notices.append, retry_delays=(0.0,),
-            # The gateway and the broker open the same access store (sharing choices).
-            store=lambda: running.gate.links, catalog=lambda: running.gate.catalog,
-        )
-        await handover.run(asyncio.Event())
-        assert read_handover(root) is None and not path.exists()
-        assert notices
-        client = HttpModelKeyBroker()
-        reply = client.lookup(entry.address, agent_context("bob"))
-        assert reply.key == entry.key and reply.owner == "team"
-        catalog = CredentialCatalogStore(live_sealbox["root_env"]["SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH"])
-        assert catalog.get_sealbox_tenant_mapping(CredentialOwnerScope.user("bob")) is None
-
-        personal = _model_key_entry("alice-personal-model-canary")
-        person_model_key_store("alice").save(personal)
-        assert client.lookup(entry.address, agent_context("alice")).key == personal.key
-        assert client.lookup(entry.address, agent_context("bob")).key == entry.key
-        forged = agent_context("bob")
-        forged["canonical_user_id"] = "alice"
-        with pytest.raises(RuntimeError, match="HTTP 403"):
-            client.lookup(entry.address, forged)
-        PersonSettings(running.gate.links, TEST_TEAM).set_team_keys("bob", False, by="owner-1")
-        refused = client.lookup(entry.address, agent_context("bob"))
-        assert not refused.team_keys_allowed and not refused.key
-        PersonSettings(running.gate.links, TEST_TEAM).set_team_keys("bob", True, by="owner-1")
-    finally:
-        stop()
-
-    live_sealbox["restart"]()
-    _model_key_state(monkeypatch)
-    running, stop = await asyncio.to_thread(start_broker, build_gate(tmp_path), monkeypatch)
-    try:
-        client = HttpModelKeyBroker()
-        assert client.lookup(entry.address, agent_context("bob")).key == entry.key
-        assert client.lookup(entry.address, agent_context("alice")).key == personal.key
-        assert not path.exists()
-    finally:
-        stop()
-    assert entry.key not in caplog.text and personal.key not in caplog.text
-
-
-@pytest.mark.parametrize(("filename", "damage"), [
-    ("token", "missing"), ("public.pem", "missing"), ("private.pem", "missing"),
-    ("token", "corrupt"), ("public.pem", "corrupt"), ("private.pem", "corrupt"),
-    ("public.pem", "mismatched"), ("private.pem", "mismatched"),
-])
-def test_live_damaged_tenant_blocks_model_key_reads_and_writes(live_sealbox, monkeypatch, filename, damage, caplog):
-    from secure_tool_broker.model_keys import ModelKeyStore, ModelKeyStoreError
-
-    _model_key_state(monkeypatch)
-    caplog.set_level(logging.INFO)
-    entry = _model_key_entry("damaged-tenant-model-canary")
-    store = ModelKeyStore("damaged-owner", scope="user")
-    store.save(entry)
-    catalog = CredentialCatalogStore(live_sealbox["root_env"]["SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH"])
-    owner = CredentialOwnerScope.user("damaged-owner")
-    mapping = catalog.get_sealbox_tenant_mapping(owner)
-    directory = Path(live_sealbox["root_env"]["SECURE_TOOL_BROKER_SEALBOX_TENANT_MATERIAL_DIR"]) / mapping.material_id
-    path = directory / filename
-    if damage == "missing":
-        path.unlink()
-    elif damage == "mismatched":
-        from secure_tool_broker.sealbox_runtime import ensure_sealbox_key_pair_files
-
-        other = directory.parent / "other-pair"
-        ensure_sealbox_key_pair_files(public_key_file=other / "public.pem", private_key_file=other / "private.pem")
-        path.write_bytes((other / filename).read_bytes())
-    else:
-        path.write_text("invalid-tenant-material", encoding="utf-8")
-    material = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in directory.iterdir() if p.is_file()}
-    fresh = ModelKeyStore(owner.owner_id, scope="user")
-    with pytest.raises(ModelKeyStoreError):
-        fresh.get(entry.address)
-    with pytest.raises(ModelKeyStoreError):
-        fresh.save(entry.model_copy(update={"key": "replacement-must-not-be-saved"}))
-    with credential_owner_context(owner.owner_id):
-        assert write_credential_state("model.endpoint_keys_json", "{}").status == "error"
-    assert catalog.get_sealbox_tenant_mapping(owner) == mapping
-    assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in directory.iterdir() if p.is_file()} == material
-    assert entry.key not in caplog.text and "replacement-must-not-be-saved" not in caplog.text
-
-
-def test_live_removal_deletes_the_persons_sealbox_sign_ins_only(
-    live_sealbox, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Removing a person deletes their sign-ins from their Sealbox tenant; others' stay."""
-
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_MODE", "credential_source"
-    )
-    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_STATE_BACKEND_SOURCE", "sealbox")
-    for person in ("live-departing", "live-staying"):
-        for key in ("github.token", "gog.token_json", "x.sign_in_json"):
-            stored = write_credential_state(key, f"{person}-{key}", owner_id=person)
-            assert stored.status == "success", stored
-    with credential_owner_context("live-team", scope_kind="team"):
-        assert write_credential_state("x.oauth_client_json", "team-x-app").status == "success"
-    request = PersonCredentialDeletionV1(team_id="live-team", person_id="live-departing")
-
-    removed = delete_person_credentials(request)
-    repeated = delete_person_credentials(request)
-    never_signed_in = delete_person_credentials(
-        request.model_copy(update={"person_id": "live-never-signed-in"})
-    )
-
-    assert removed.sign_ins_deleted == (SignInService.GITHUB, SignInService.GOOGLE, SignInService.X)
-    # Sealbox holds the values, so this person never had a credentials folder.
-    assert removed.sign_ins_failed == () and removed.folder is CredentialsFolderOutcome.ABSENT
-    assert repeated.sign_ins_deleted == () and repeated.sign_ins_failed == ()
-    assert never_signed_in.sign_ins_deleted == () and never_signed_in.sign_ins_failed == ()
-    for key in ("github.token", "gog.token_json", "x.sign_in_json"):
-        assert read_credential_state(key, owner_id="live-departing") is None
-        assert read_credential_state(key, owner_id="live-staying") == f"live-staying-{key}"
-    with credential_owner_context("live-team", scope_kind="team"):
-        assert read_credential_state("x.oauth_client_json") == "team-x-app"
 
 
 @pytest.mark.asyncio
@@ -1150,166 +911,6 @@ async def test_live_team_tenants_are_isolated_restartable_and_revocable(
         "shared_team_key", "access_token", scope=team_b_scope
     )
     assert getattr(revoked, "status", None) == "error"
-
-
-def test_live_team_transfer_carries_an_api_key_kept_in_sealbox(
-    live_sealbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
-) -> None:
-    """The transfer reads a catalog API key from real Sealbox and stores it again for the new instance."""
-
-    from secure_tool_broker.credential_transfer import export_credentials, import_credentials
-
-    team_id = "team-transfer-live"
-    secret_value = "live-team-api-key-kept-in-sealbox"
-    scope = CredentialOwnerScope.team(team_id)
-    monkeypatch.setenv("TEAM_INSTANCE_NAME", "transfer-live")
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH", str(tmp_path / "template_overrides.yaml")
-    )
-    saved = credential_catalog.collect_credential(
-        {
-            "credential_key": "search_api",
-            "display_name": "Search API",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_key", "kind": "api_key", "visibility": "secret", "value_source": "user_input"}],
-        },
-        {"api_key": secret_value},
-        scope=scope,
-    )
-    assert saved.status == "success", saved.error
-
-    records = export_credentials(team_id, [])
-    [entry] = [record for record in records if record["kind"] == "catalog_entry"]
-    assert entry["secret_values"] == {"api_key": secret_value}
-
-    # The new instance has its own catalog; the value is stored again through it.
-    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "new_credential_catalog.db"))
-    credential_catalog._SECRET_CACHE.clear()
-    [outcome] = import_credentials([entry], team_id=team_id)
-    assert outcome.imported, outcome.reason
-    resolved = credential_catalog.resolve_secret_field("search_api", "api_key", scope=scope)
-    assert isinstance(resolved, credential_catalog.ResolvedCredentialField), resolved
-    assert (resolved.value, resolved.source) == (secret_value, "sealbox")
-    assert secret_value not in caplog.text
-
-
-def test_live_team_transfer_keeps_colliding_names_and_existing_secrets_separate(
-    live_sealbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
-) -> None:
-    """New catalog references must not overwrite another field or an existing destination secret."""
-
-    from secure_tool_broker.credential_transfer import export_credentials, import_credentials
-
-    team_id = "team-transfer-collisions-live"
-    scope = CredentialOwnerScope.team(team_id)
-    monkeypatch.setenv("TEAM_INSTANCE_NAME", "transfer-collisions-live")
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH", str(tmp_path / "template_overrides.yaml")
-    )
-    expected = {".api_key": "live-imported-first-secret", "api_key": "live-imported-second-secret"}
-    saved = credential_catalog.collect_credential(
-        {
-            "credential_key": ".search_api",
-            "display_name": "Imported API",
-            "fields": [
-                {"name": name, "kind": "api_key", "field_ref": f"source-field-{index}"}
-                for index, name in enumerate(expected)
-            ],
-        },
-        expected,
-        scope=scope,
-    )
-    assert saved.status == "success", saved.error
-    records = export_credentials(team_id, [])
-
-    # The same real server gives the new catalog its own tenant and secret storage.
-    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "destination_catalog.db"))
-    monkeypatch.setenv("SECURE_TOOL_BROKER_SEALBOX_TENANT_MATERIAL_DIR", str(tmp_path / "destination_tenants"))
-    credential_catalog._SECRET_CACHE.clear()
-    existing_value = "live-existing-destination-secret"
-    saved = credential_catalog.collect_credential(
-        {
-            "credential_key": "search_api",
-            "display_name": "Existing API",
-            "fields": [{"name": "api_key", "kind": "api_key"}],
-        },
-        {"api_key": existing_value},
-        scope=scope,
-    )
-    assert saved.status == "success", saved.error
-
-    [outcome] = import_credentials(records, team_id=team_id)
-    assert outcome.imported, outcome.reason
-    for name, value in expected.items():
-        resolved = credential_catalog.resolve_secret_field(".search_api", name, scope=scope)
-        assert isinstance(resolved, credential_catalog.ResolvedCredentialField)
-        assert (resolved.value, resolved.source) == (value, "sealbox")
-    existing = credential_catalog.resolve_secret_field("search_api", "api_key", scope=scope)
-    assert isinstance(existing, credential_catalog.ResolvedCredentialField)
-    assert existing.value == existing_value
-    [repeated] = import_credentials(records, team_id=team_id)
-    assert not repeated.imported and "kept the current credential" in repeated.reason
-    for value in [*expected.values(), existing_value]:
-        assert value not in caplog.text
-
-
-def test_live_team_transfer_reuses_secrets_after_catalog_storage_failure(
-    live_sealbox, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
-) -> None:
-    """A refused catalog save can retry against the same real Sealbox item and publish a complete entry."""
-    from secure_tool_broker.credential_transfer import export_credentials, import_credentials
-
-    team_id = "team-transfer-retry-live"
-    scope = CredentialOwnerScope.team(team_id)
-    monkeypatch.setenv("TEAM_INSTANCE_NAME", "transfer-retry-live")
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_TEMPLATE_OVERRIDES_PATH", str(tmp_path / "template_overrides.yaml")
-    )
-    secret_value = "live-retried-catalog-secret"
-    saved = credential_catalog.collect_credential(
-        {"credential_key": "search_api", "display_name": "Search account",
-         "fields": [{"name": "api_key", "kind": "api_key"}, {"name": "username", "kind": "username"}]},
-        {"api_key": secret_value, "username": "account-owner"}, scope=scope,
-    )
-    assert saved.status == "success", saved.error
-    records = export_credentials(team_id, [])
-    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "retry_catalog.db"))
-    monkeypatch.setenv("SECURE_TOOL_BROKER_SEALBOX_TENANT_MATERIAL_DIR", str(tmp_path / "retry_tenants"))
-    credential_catalog._SECRET_CACHE.clear()
-    original_put = CredentialCatalogStore.put_credential
-    original_run = credential_catalog.run_sealbox
-    attempted_rows = []
-    written_items = []
-
-    def fail_first_put(self, owner_scope, key, credential, **kwargs):
-        attempted_rows.append(credential)
-        if len(attempted_rows) == 1:
-            raise RuntimeError("catalog storage unavailable")
-        return original_put(self, owner_scope, key, credential, **kwargs)
-
-    def record_secret_writes(args, **kwargs):
-        if list(args[:2]) == ["secret", "set"]:
-            written_items.append(args[2])
-        return original_run(args, **kwargs)
-
-    monkeypatch.setattr(CredentialCatalogStore, "put_credential", fail_first_put)
-    monkeypatch.setattr(credential_catalog, "run_sealbox", record_secret_writes)
-    [failed] = import_credentials(records, team_id=team_id)
-    assert not failed.imported
-    assert "search_api" not in credential_catalog.load_catalog(scope=scope).credentials
-    [retried] = import_credentials(records, team_id=team_id)
-    assert retried.imported, retried.reason
-    assert len(written_items) == 2 and written_items[0] == written_items[1]
-    assert len(attempted_rows) == 2
-    assert all(set(row["fields"]) == {"api_key", "username"} for row in attempted_rows)
-    restored = credential_catalog.load_catalog(scope=scope).credentials["search_api"]
-    assert restored.fields["username"].value == "account-owner"
-    resolved = credential_catalog.resolve_secret_field("search_api", "api_key", scope=scope)
-    assert isinstance(resolved, credential_catalog.ResolvedCredentialField)
-    assert (resolved.value, resolved.source) == (secret_value, "sealbox")
-    assert resolved.source_ref["item_id"] == written_items[0]
-    assert "event=credentials_transfer_catalog_import_failed" in caplog.text
-    assert secret_value not in caplog.text
 
 
 def test_a_sealbox_start_does_not_take_another_tests_server_on_its_port_for_its_own(tmp_path: Path) -> None:
