@@ -32,7 +32,7 @@
       "maxLength": 512
     },
     "causation_id": {
-      "description": "The message that caused this one.",
+      "description": "The message that caused this one: the request a reply answers, or the original frame's message_id on a durable copy.",
       "$ref": "common.schema.json#/$defs/message_id"
     },
     "issued_at": {

@@ -18,7 +18,10 @@ certificate and serves two duties:
    scheduler checks the claim against ``verified.frame.issuer.agent`` (cryptographically
    proven by the agent's session, refusing others as ``claim_not_held``), verifies the
    schedule is not stopped, checks heartbeat targets, verifies the owner is active and
-   vouched (or marks ``system_work: true`` for system-work schedules), and returns a fresh
+   vouched (or marks ``system_work: true`` for system-work schedules), checks or binds
+   ``root_task_id`` against ``custom_agents.schedule_occurrences.expected_scheduled_run_task_id``
+   for ``claim_purpose == "claim"`` (refusing mismatched run ids as ``claim_not_held`` so a
+   claim holder cannot mint a run token for an arbitrary task id), and returns a fresh
    scheduler-signed protocol 1 root-task ``AuthorityToken``.
 """
 
@@ -37,6 +40,7 @@ from access_control.people import is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
 from custom_agents.schedule_management import effective_system_schedule_kind, is_system_managed_schedule
+from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
 from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
@@ -374,7 +378,32 @@ class SchedulerOperations:
         if target_error is not None:
             return target_error
 
-        root_task_id = requested_root_task_id or f"run_{uuid4().hex}"
+        if claim_purpose == "claim":
+            expected_task_id = expected_scheduled_run_task_id(
+                schedule,
+                heartbeat_item_id=heartbeat_item_id,
+            )
+            if expected_task_id is not None:
+                if requested_root_task_id is not None and requested_root_task_id != expected_task_id:
+                    self._logger.warning(
+                        "Refused run_context.sign because root_task_id does not match the claimed occurrence. "
+                        "event=scheduler_run_context_task_mismatch team=%s schedule_id=%s "
+                        "requested_root_task_id=%s expected_task_id=%s agent_id=%s",
+                        self._team_id,
+                        schedule_id,
+                        requested_root_task_id,
+                        expected_task_id,
+                        asking_agent,
+                    )
+                    return {
+                        "outcome": "claim_not_held",
+                        "message": "root_task_id does not match the claimed schedule occurrence.",
+                    }
+                root_task_id = expected_task_id
+            else:
+                root_task_id = requested_root_task_id or f"run_{uuid4().hex}"
+        else:
+            root_task_id = requested_root_task_id or f"run_{uuid4().hex}"
         owner_id = owner_canonical_user_id_for_schedule(schedule)
         if claim_purpose == "lead_owner_escalation":
             # Maintenance escalations act for the schedule's active vouched administrator owner (C04, F3).

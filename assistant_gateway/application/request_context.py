@@ -1,4 +1,11 @@
-"""Identity and routing context for gateway request applications."""
+"""Identity and routing context for gateway request applications.
+
+Interactive and autonomous request applications sign each new top-level request's
+protocol 1 root-task authority token with ``root_task_id = task.task_id`` and
+``request_id = access_control.ownership.request_context_id(task, conversation_id=...)``,
+binding the token to the request's task id, text, canonical ``replied_message``,
+conversation id, and attachments.
+"""
 
 from __future__ import annotations
 

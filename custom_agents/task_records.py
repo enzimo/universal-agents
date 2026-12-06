@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskHistoryEntry
 from custom_messages.enums import ProgressState
@@ -57,6 +58,7 @@ class TaskInfo:
         custody_window: Optional[Mapping[str, Any]] = None,
         takeover_from_agent_id: Optional[str] = None,
         fail_stale_on_custody_confirmed: bool = False,
+        received_request_attachments: Optional[Sequence[UserTaskAttachment]] = None,
     ):
         self.task = task
         self.header = header
@@ -80,6 +82,9 @@ class TaskInfo:
             str(takeover_from_agent_id).strip() or None if takeover_from_agent_id is not None else None
         )
         self.fail_stale_on_custody_confirmed: bool = bool(fail_stale_on_custody_confirmed)
+        self.received_request_attachments: Optional[list[UserTaskAttachment]] = (
+            list(received_request_attachments) if received_request_attachments is not None else None
+        )
         self.needs_takeover_transition: bool = False
         if not self.task.task_state:
             self.task.task_state = []
@@ -108,6 +113,7 @@ class TaskInfo:
         custody_window: Optional[Mapping[str, Any]] = None,
         takeover_from_agent_id: Optional[str] = None,
         fail_stale_on_custody_confirmed: bool = False,
+        received_request_attachments: Optional[Sequence[UserTaskAttachment]] = None,
     ) -> "TaskInfo":
         """Rebuild TaskInfo without mutating the restored task history/state.
 
@@ -137,6 +143,9 @@ class TaskInfo:
             str(takeover_from_agent_id).strip() or None if takeover_from_agent_id is not None else None
         )
         instance.fail_stale_on_custody_confirmed = bool(fail_stale_on_custody_confirmed)
+        instance.received_request_attachments = (
+            list(received_request_attachments) if received_request_attachments is not None else None
+        )
         instance.needs_takeover_transition = False
         if not instance.task.task_state:
             instance.task.task_state = []

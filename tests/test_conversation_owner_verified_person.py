@@ -33,6 +33,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from access_control.ownership import request_context_id
 from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
@@ -81,10 +82,14 @@ def _lead(tmp_path: Path):
     return agent
 
 
+def _admitted_task(task_id: str) -> Task:
+    return Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question")
+
+
 async def _admit(agent, gateway_context: GatewayContext, *, task_id: str, conversation_id: str) -> None:
     await task_message_runtime._handle_task_request(
         agent,
-        Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Ann's private question"),
+        _admitted_task(task_id),
         MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),
         MessageMeta(
             conversation_id=conversation_id,
@@ -108,7 +113,13 @@ def _listed(store: ConversationStore, person: str) -> list[str]:
 @pytest.mark.asyncio
 async def test_a_task_signed_for_ann_that_claims_bob_makes_anns_conversation(tmp_path, caplog) -> None:
     agent = _lead(tmp_path)
-    signed = signed_task_token(ANN, team_id=TEAM, roles=("member",))
+    signed = signed_task_token(
+        ANN,
+        team_id=TEAM,
+        roles=("member",),
+        root_task_id="t1",
+        request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
+    )
 
     with caplog.at_level(logging.WARNING, logger=ACCESS_LOGGER):
         await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=signed), task_id="t1", conversation_id="c1")
@@ -143,9 +154,15 @@ async def test_manager_startup_preserves_conversation_ownership(tmp_path, identi
     agent = _lead(tmp_path)
     owner = ANN if identity_kind == "person" else None
     if identity_kind == "person":
-        signed = signed_task_token(ANN, team_id=TEAM, roles=("member",))
+        signed = signed_task_token(
+            ANN,
+            team_id=TEAM,
+            roles=("member",),
+            root_task_id="t1",
+            request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
+        )
     elif identity_kind == "system":
-        signed = signed_scheduler_token(None, team_id=TEAM, schedule_id="sched_system")
+        signed = signed_scheduler_token(None, team_id=TEAM, root_task_id="t1", schedule_id="sched_system")
     else:
         signed = None
     await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=signed), task_id="t1", conversation_id="c1")
@@ -247,7 +264,13 @@ def test_a_schedules_dedicated_conversation_belongs_to_its_owner(tmp_path) -> No
 @pytest.mark.asyncio
 async def test_a_conversation_leaves_with_its_owner_not_with_the_claimed_person(tmp_path) -> None:
     agent = _lead(tmp_path)
-    signed = signed_task_token(ANN, team_id=TEAM, roles=("member",))
+    signed = signed_task_token(
+        ANN,
+        team_id=TEAM,
+        roles=("member",),
+        root_task_id="t1",
+        request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
+    )
     await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=signed), task_id="t1", conversation_id="c1")
     departures = PersonDepartureRepository(resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "tasks.db")}}))
     now = datetime.now(timezone.utc)

@@ -28,7 +28,10 @@ from custom_messages.contracts.attachments_v1 import (
     AttachmentStorageRef,
     UserTaskAttachment,
 )
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    encode_replied_message,
+)
 from custom_messages.wire.encoding import b64url, b64url_decode
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
 from custom_transport.protocol1.blob_errors import (
@@ -253,8 +256,9 @@ def needs_root_request_blob(
     if len(instructions) > INLINE_TEXT_MAX_CHARS:
         return True
     total_bytes = _json_utf8_bytes(instructions)
-    if replied_message is not None:
-        total_bytes += _json_utf8_bytes(_serialize_replied_message_for_blob(replied_message))
+    encoded_replied = encode_replied_message(replied_message)
+    if encoded_replied is not None:
+        total_bytes += _json_utf8_bytes(encoded_replied)
     if attachments:
         total_bytes += _json_utf8_bytes(list(attachments))
     return total_bytes > INLINE_ROOT_REQUEST_MAX_JSON_BYTES
@@ -273,8 +277,9 @@ def needs_answer_text_blob(
     if len(text) > INLINE_TEXT_MAX_CHARS:
         return True
     total_bytes = _json_utf8_bytes(text)
-    if replied_message is not None:
-        total_bytes += _json_utf8_bytes(_serialize_replied_message_for_blob(replied_message))
+    encoded_replied = encode_replied_message(replied_message)
+    if encoded_replied is not None:
+        total_bytes += _json_utf8_bytes(encoded_replied)
     if attachments:
         total_bytes += _json_utf8_bytes(list(attachments))
     return total_bytes > INLINE_ANSWER_MAX_JSON_BYTES
@@ -310,21 +315,6 @@ def _truncate_utf8_with_suffix(
     return candidate[:best] + suffix
 
 
-def _serialize_replied_message_for_blob(replied: RepliedMessage) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "author": replied.author,
-        "text": replied.text,
-        "shortened": bool(replied.shortened),
-    }
-    if replied.author_name:
-        payload["author_name"] = replied.author_name
-    if replied.quoted_text:
-        payload["quoted_text"] = replied.quoted_text
-    if replied.sent_at:
-        payload["sent_at"] = replied.sent_at
-    return payload
-
-
 async def encode_root_request_text(
     blobs: Optional[BlobStore],
     *,
@@ -343,11 +333,7 @@ async def encode_root_request_text(
         )
     blob_payload = {
         "instructions": instructions,
-        "replied_message": (
-            _serialize_replied_message_for_blob(replied_message)
-            if replied_message is not None
-            else None
-        ),
+        "replied_message": encode_replied_message(replied_message),
     }
     encoded_bytes = json.dumps(blob_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(encoded_bytes) > MAX_ROOT_REQUEST_BLOB_BYTES:

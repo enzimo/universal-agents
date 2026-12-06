@@ -36,12 +36,15 @@ from uuid import uuid4
 
 import pytest
 
+from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+from access_control.ownership import request_context_id
 from custom_agents import runtime_recovery
 from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.custody_loss import install_custody_listeners
 from custom_agents.protocol1_custody_runtime import PendingCustodyTakeover
 from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
 from custom_agents.task_manager import TaskManager
+from custom_agents.task_message_runtime import register_pool_root_finalizer_hook
 from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -70,6 +73,7 @@ register_protocol1_stop_executor_hook()
 register_protocol1_steering_hooks()
 runtime_recovery.register_protocol1_recovery_hooks()
 register_confirmation_timeout_handback_hook()
+register_pool_root_finalizer_hook()
 
 
 def _delivery_from_raw(
@@ -124,12 +128,14 @@ def _real_agent(
         ),
         _recovery_retry_deadline_seconds=lambda: None,
         _protocol1_work_bridge=None,
+        _conversation_store=None,
         _schedule_store=None,
         _active_turn_task_id=None,
         _active_turn_handle=None,
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
         _request_subtask_stop=AsyncMock(return_value=True),
+        _send_task_error_response=AsyncMock(),
     )
 
 
@@ -168,12 +174,15 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
         w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
 
         task_id = "task_a4_takeover_1"
+        req_id = request_context_id(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Investigate metrics")
+        )
         auth = root_task_token(
             env["gw_id"],
             team=TEAM,
             person_ref=env["alice_ref"],
             root_task_id=task_id,
-            request_id="req_a4_1",
+            request_id=req_id,
             issued=clock.now - timedelta(minutes=20),
             lifetime_seconds=3600,
         )
@@ -185,7 +194,7 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
                 task_id=task_id,
                 root_task_id=task_id,
                 parent_task_id=None,
-                request_id="req_a4_1",
+                request_id=req_id,
                 task_number=1,
                 origin="delegation",
                 requester_id="lead_1",
@@ -261,14 +270,8 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
         worker_1._protocol1_work_bridge = w1_bridge
 
         # Build replacement worker_2 and wire its custody_decide_sender to real CustodyOperations!
-        from access_control.authority_verifier import AuthorityTokenVerifier
-
         worker_2 = _real_agent(storage_settings, agent_id="worker_2")
-        worker_2.task_manager.runtime_state_store._repository._authority_verifier = AuthorityTokenVerifier(  # type: ignore[attr-defined]
-            trust=env["store"],
-            people=env["people"].store,
-            clock=lambda: clock.now,
-        )
+        _attach_authority_verifier(worker_2, env, clock)
         decide_requests: list[dict[str, Any]] = []
         decide_replies: list[dict[str, Any]] = []
         decide_done = asyncio.Event()
@@ -831,14 +834,20 @@ def test_a4_09_sqlite_fixture_retires_runtime_task_custody_cleanly(tmp_path: Pat
         )
 
 
-def _attach_authority_verifier(agent: SimpleNamespace, env: dict[str, Any], clock: _FakeClock) -> None:
-    from access_control.authority_verifier import AuthorityTokenVerifier
+@pytest.fixture(autouse=True)
+def _reset_step7b_process_verifier():
+    yield
+    set_process_verifier(None)
 
-    agent.task_manager.runtime_state_store._repository._authority_verifier = AuthorityTokenVerifier(  # type: ignore[attr-defined]
+
+def _attach_authority_verifier(agent: SimpleNamespace, env: dict[str, Any], clock: _FakeClock) -> None:
+    verifier = AuthorityTokenVerifier(
         trust=env["store"],
         people=env["people"].store,
         clock=lambda: clock.now,
     )
+    agent.task_manager.runtime_state_store._repository._authority_verifier = verifier  # type: ignore[attr-defined]
+    set_process_verifier(verifier)
 
 
 def _seed_claimed_task(
@@ -926,8 +935,15 @@ def test_c26_takeover_loop_survives_unreachable_over_six_tries_then_confirms(
 
         tid = "task_c26_unreach"
         auth = root_task_token(
-            env["gw_id"], team=TEAM, person_ref=env["alice_ref"], root_task_id=tid,
-            request_id="req_unreach", issued=clock.now - timedelta(minutes=15), lifetime_seconds=7200,
+            env["gw_id"],
+            team=TEAM,
+            person_ref=env["alice_ref"],
+            root_task_id=tid,
+            request_id=request_context_id(
+                Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="adopted work")
+            ),
+            issued=clock.now - timedelta(minutes=15),
+            lifetime_seconds=7200,
         )
         _seed_claimed_task(
             env, task_id=tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],
@@ -1185,8 +1201,15 @@ def test_c26_replacement_restart_while_takeover_pending_survives_and_confirms(
 
         tid = "task_c26_restart"
         auth = root_task_token(
-            env["gw_id"], team=TEAM, person_ref=env["alice_ref"], root_task_id=tid,
-            request_id="req_restart", issued=clock.now - timedelta(minutes=15), lifetime_seconds=7200,
+            env["gw_id"],
+            team=TEAM,
+            person_ref=env["alice_ref"],
+            root_task_id=tid,
+            request_id=request_context_id(
+                Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="Survive restart")
+            ),
+            issued=clock.now - timedelta(minutes=15),
+            lifetime_seconds=7200,
         )
         _seed_claimed_task(
             env, task_id=tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],
@@ -1638,8 +1661,15 @@ def test_c28_stale_executing_taken_over_task_fails_after_custody_confirmed(
 
         tid = "task_c28_stale_exec"
         auth = root_task_token(
-            env["gw_id"], team=TEAM, person_ref=env["alice_ref"], root_task_id=tid,
-            request_id="req_stale_exec", issued=clock.now - timedelta(minutes=15), lifetime_seconds=7200,
+            env["gw_id"],
+            team=TEAM,
+            person_ref=env["alice_ref"],
+            root_task_id=tid,
+            request_id=request_context_id(
+                Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="In-flight tool call")
+            ),
+            issued=clock.now - timedelta(minutes=15),
+            lifetime_seconds=7200,
         )
         _seed_claimed_task(
             env, task_id=tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],
@@ -1893,8 +1923,19 @@ def test_c30_probe_f_same_runtime_restart_with_real_message_host_takes_over_imme
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
         tid = "task_c30_same_runtime"
         auth = root_task_token(
-            env["gw_id"], team=TEAM, person_ref=env["alice_ref"], root_task_id=tid,
-            request_id="req_probe_f", issued=clock.now, lifetime_seconds=7200,
+            env["gw_id"],
+            team=TEAM,
+            person_ref=env["alice_ref"],
+            root_task_id=tid,
+            request_id=request_context_id(
+                Task(
+                    task_id=tid,
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="work before same-runtime restart",
+                )
+            ),
+            issued=clock.now,
+            lifetime_seconds=7200,
         )
         _seed_claimed_task(
             env, task_id=tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],

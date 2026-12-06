@@ -31,7 +31,10 @@ from custom_messages.contracts.redispatch_v1 import (
     DispatchedActionNoteV1,
     TaskRedispatchNoticeV1,
 )
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    encode_replied_message,
+)
 from custom_messages.contracts.routing_v1 import (
     ManagerEscalationContext,
     MessageHeader,
@@ -301,26 +304,6 @@ def decode_reassignment_notice(raw: Mapping[str, Any]) -> TaskRedispatchNoticeV1
     )
 
 
-def _encode_replied_message_for_request(replied: RepliedMessage | Mapping[str, Any]) -> dict[str, Any]:
-    if isinstance(replied, Mapping):
-        return dict(replied)
-    encoded: dict[str, Any] = {
-        "author": replied.author,
-        "text": replied.text,
-        "shortened": bool(replied.shortened),
-    }
-    if replied.author_name:
-        encoded["author_name"] = replied.author_name
-    if replied.quoted_text:
-        encoded["quoted_text"] = replied.quoted_text
-    if replied.sent_at:
-        parsed = datetime.fromisoformat(replied.sent_at.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        encoded["sent_at"] = format_timestamp(parsed.astimezone(timezone.utc))
-    return encoded
-
-
 def build_delegated_task_request_body(
     *,
     task_id: str,
@@ -396,8 +379,9 @@ def build_delegated_task_request_body(
         "work": work,
         "instructions": inline_instructions,
     }
-    if replied_message is not None:
-        body["replied_message"] = _encode_replied_message_for_request(replied_message)
+    encoded_replied = encode_replied_message(replied_message)
+    if encoded_replied is not None:
+        body["replied_message"] = encoded_replied
     if attachments:
         body["attachments"] = [dict(item) for item in attachments[:MAX_LIST_ITEMS]]
     if reassignment is not None:

@@ -57,7 +57,10 @@ from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.redispatch_v1 import TaskRedispatchNoticeV1
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    decode_replied_message,
+)
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
@@ -239,6 +242,10 @@ class UnknownPersonRefError(RuntimeError):
     """A verified authority token's ``person_ref`` did not match any active team person."""
 
 
+class TaskRequestBindingError(ValueError):
+    """Raised when a protocol 1 ``task.request`` violates top-level identity or sender-origin invariants."""
+
+
 @dataclass(frozen=True)
 class DecodedProtocol1TaskRequest:
     """Decoded agent-side representation of a verified protocol 1 ``task.request`` frame."""
@@ -310,23 +317,6 @@ class DecodedProtocol1ToolSetupResult:
     kind: str
     taken_over_from_agent_id: Optional[str] = None
     stored_at: Optional[datetime] = None
-
-
-def _decode_replied_message(raw: Any) -> Optional[RepliedMessage]:
-    if not isinstance(raw, Mapping):
-        return None
-    author = str(raw.get("author") or "")
-    text = str(raw.get("text") or "")
-    if not author or not text:
-        return None
-    return RepliedMessage(
-        author=author,
-        author_name=str(raw["author_name"]) if raw.get("author_name") else None,
-        text=text,
-        quoted_text=str(raw["quoted_text"]) if raw.get("quoted_text") else None,
-        sent_at=str(raw["sent_at"]) if raw.get("sent_at") else None,
-        shortened=bool(raw.get("shortened", False)),
-    )
 
 
 def _requester_type_for_work(origin: str, delivery_mode: str) -> RequesterType:
@@ -431,11 +421,35 @@ def decode_task_request_envelope(
     origin = str(work.get("origin") or "person_request")
     root_task_id = str(work.get("root_task_id") or task_id)
     parent_task_id = _optional_str(work, "parent_task_id")
+    if parent_task_id is None and task_id != root_task_id:
+        raise TaskRequestBindingError(
+            f"Top-level task.request task_id {task_id!r} must match work.root_task_id {root_task_id!r}"
+        )
     objective_id = _optional_str(work, "objective_id")
     reply_target, reply_id = _parse_work_reply_to(work)
     delivery_ref = _optional_str(work, "delivery_ref")
-    if origin == "person_request" and (reply_target != "edge" or not delivery_ref):
-        raise ValueError("person_request task.request requires reply_to.target=='edge' and delivery_ref")
+    if origin == "person_request":
+        sender_roles = (
+            frozenset(verified.certificate.roles) if verified.certificate is not None else frozenset()
+        )
+        if "gateway" not in sender_roles:
+            raise TaskRequestBindingError(
+                "person_request task.request requires a gateway-certified sender"
+            )
+        if reply_target != "edge" or not delivery_ref:
+            raise ValueError("person_request task.request requires reply_to.target=='edge' and delivery_ref")
+        if not from_pool:
+            auth_cert = getattr(verified.authority, "certificate", None) if verified.authority is not None else None
+            auth_roles = frozenset(getattr(auth_cert, "roles", ()) or ()) if auth_cert is not None else frozenset()
+            auth_bound_type = (
+                getattr(getattr(verified.authority.token, "bound_to", None), "type", None)
+                if verified.authority is not None
+                else None
+            )
+            if "gateway" not in auth_roles or auth_bound_type != "root_task":
+                raise TaskRequestBindingError(
+                    "person_request task.request requires a gateway-signed root_task authority token"
+                )
 
     delivery_mode = str(work.get("delivery_mode") or DELIVERY_MODE_INTERACTIVE)
     conversation_id = _optional_str(work, "conversation_id")
@@ -461,7 +475,7 @@ def decode_task_request_envelope(
         parent_task_id=parent_task_id,
         task_type=MessageMetaType.REQUEST,
         problem_statement=instructions,
-        replied_message=_decode_replied_message(raw_replied),
+        replied_message=decode_replied_message(raw_replied),
         attachments=decoded_attachments,
     )
     raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
@@ -888,7 +902,7 @@ def decode_task_answer_envelope(
         task_query_id=question_id,
         query_type=MessageMetaType.RESPONSE,
         message=answer_text,
-        replied_message=_decode_replied_message(body.get("replied_message")),
+        replied_message=decode_replied_message(body.get("replied_message")),
         attachments=decoded_attachments,
         parent_task_id=task_id,
         selected_choice_ids=list(selected_choices),
@@ -2112,6 +2126,16 @@ class AgentProtocol1WorkBridge:
                 stored_at=delivery.stored_at,
                 from_pool=from_pool,
             )
+        except TaskRequestBindingError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 task.request because its top-level binding or sender origin was invalid. "
+                "event=agent_task_request_binding_refused agent_id=%s task_id=%s message_id=%s error=%s",
+                self.agent_id,
+                task_id or "-",
+                delivery.verified.frame.message_id,
+                exc,
+            )
+            raise DeliveryRefused("edge_not_allowed", task_id=task_id or None) from exc
         except (ValueError, UnknownPersonRefError) as exc:
             self._logger.warning(
                 "Agent refused protocol 1 task.request because its work context or person could not be admitted. "

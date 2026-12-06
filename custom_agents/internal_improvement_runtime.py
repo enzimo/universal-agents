@@ -86,7 +86,6 @@ from custom_messages.system_schedules import (
     INTERNAL_IMPROVEMENT_SCHEDULE_NAME_PREFIX,
 )
 from id_generation import (
-    INTERNAL_IMPROVEMENT_ID_PREFIX,
     INTERNAL_IMPROVEMENT_LAUNCH_ID_PREFIX,
     INTERNAL_IMPROVEMENT_REVIEW_ID_PREFIX,
     operational_id,
@@ -519,8 +518,14 @@ async def enqueue_internal_improvement_job(
 
     python_sentence = await prune_python_envs_for_maintenance(agent, schedule_id)
     schedules_sentence = await check_schedules_for_maintenance(agent, schedule_id)
+    from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
+
     task = scheduled_message.payload.model_copy(deep=True)
-    occurrence_id = operational_id(INTERNAL_IMPROVEMENT_ID_PREFIX, occurrence_key)
+    occurrence_id = expected_scheduled_run_task_id(scheduled_message)
+    if occurrence_id is None:
+        raise ValueError(
+            f"Could not derive internal improvement task_id for schedule {schedule_id!r}"
+        )
     task.task_id = occurrence_id
     task.parent_task_id = None
     memory_json = (

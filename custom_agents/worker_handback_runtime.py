@@ -179,6 +179,9 @@ def _reconstruct_from_local_task(
     if info is None:
         return None
     clean_task = Task.model_validate(info.task.model_dump(include=HANDBACK_REQUEST_FIELDS))
+    received_attachments = getattr(info, "received_request_attachments", None)
+    if received_attachments is not None:
+        clean_task = clean_task.model_copy(update={"attachments": list(received_attachments)})
     meta = info.meta.model_copy(deep=True)
     gw_ctx = getattr(meta, "gateway_context", None)
     if gw_ctx is None or getattr(gw_ctx, "task_context", None) is None:
@@ -409,6 +412,10 @@ def _reconstruct_from_stored_or_snapshot(
             for rec in snap.tasks:
                 if rec.task.task_id == task_id:
                     clean_task = Task.model_validate(rec.task.model_dump(include=set(HANDBACK_REQUEST_FIELDS)))
+                    if rec.received_request_attachments is not None:
+                        clean_task = clean_task.model_copy(
+                            update={"attachments": list(rec.received_request_attachments)}
+                        )
                     agent_type = (
                         snap_row.owner_named_agent_type
                         or getattr(decoded, "sender_agent_type", None)
@@ -896,6 +903,8 @@ async def _process_safely(
     *,
     delegated_already_requeued: bool = False,
 ) -> None:
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
     async with _handback_lock(agent, handback.handback_id):
         try:
             await _process_handback(
@@ -903,6 +912,17 @@ async def _process_safely(
                 repository,
                 handback,
                 delegated_already_requeued=delegated_already_requeued,
+            )
+        except DeferDelivery as exc:
+            await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
+            agent._logger.warning(
+                "Deferred returned task handling while trust/revocations state catches up; "
+                "the lead will retry. event=worker_handback_deferred agent_id=%s "
+                "handback_id=%s task_id=%s reason=%s",
+                agent.id,
+                handback.handback_id,
+                handback.handed_back.task_id,
+                exc.reason or str(exc),
             )
         except Exception:
             await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)

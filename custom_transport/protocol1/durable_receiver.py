@@ -130,6 +130,7 @@ class DeliveryRefused(Exception):
         current_custody_token: Optional[int] = None,
         reply_edge: Optional[str] = None,
         detail: str = "",
+        notify_team_services: bool = False,
     ) -> None:
         super().__init__(detail or reason)
         self.reason: DeliveryRefusalReason = reason
@@ -137,6 +138,7 @@ class DeliveryRefused(Exception):
         self.current_custody_token = current_custody_token
         self.reply_edge = reply_edge
         self.detail = detail
+        self.notify_team_services = bool(notify_team_services)
 
 
 class DeferDelivery(Exception):
@@ -799,6 +801,37 @@ class Protocol1DurableReceiver:
             )
             body = _delivery_refused_body(verified, refused)
             agent = self._signer_agent_id
+            # For an agent-sent top-level task.request that passed decode and was refused
+            # at admission with edge_not_allowed (notify_team_services=True, e.g. a
+            # redispatch whose signed context failed after upgrade), also notify
+            # team_services so open custody closes and an edge requester receives the
+            # failed task.result. Pre-decode TaskRequestBindingError frames (crafted
+            # agent-sent person_request frames) leave notify_team_services=False so they
+            # are reported only back to their sender.
+            raw_body = verified.raw.get("body")
+            work = raw_body.get("work") if isinstance(raw_body, dict) else None
+            is_top_level_task_request = (
+                refused.notify_team_services
+                and verified.frame.kind == "task.request"
+                and refused.reason == "edge_not_allowed"
+                and bool(refused.task_id)
+                and audience.get("target") != "team_services"
+                and isinstance(work, dict)
+                and not work.get("parent_task_id")
+            )
+            if is_top_level_task_request and self._replay_lookup(delivery.admission.replay_key) is None:
+                await self._outbox.enqueue_and_publish(
+                    kind="delivery.refused",
+                    team=self._receiver.team,
+                    body=body,
+                    audience={
+                        "installation": verified.frame.issuer.installation,
+                        "team": self._receiver.team,
+                        "target": "team_services",
+                        "id": self._receiver.team,
+                    },
+                    agent=agent,
+                )
             refusal_status, _ = await self._outbox.enqueue_and_publish_with_replay_ledger(
                 replay_ledger=self._replay_ledger,
                 replay_admission=delivery.admission,

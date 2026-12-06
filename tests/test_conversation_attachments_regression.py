@@ -149,7 +149,7 @@ async def _admit(
         team_id=TEAM,
         roles=("member",),
         root_task_id=task_id,
-        request_id=request_context_id(task),
+        request_id=request_context_id(task, conversation_id=conversation_id),
     )
     await task_message_runtime._handle_task_request(
         agent,

@@ -36,7 +36,7 @@ from types import SimpleNamespace
 import pytest
 
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
-from access_control.ownership import conversation_continuation
+from access_control.ownership import conversation_continuation, request_context_id
 from assistant_gateway.gateway import _knowledge_curation_schedules
 from custom_agents import task_message_runtime
 from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
@@ -296,9 +296,30 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
     lead_p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     store = agent._conversation_store
     delivery_ref = "dr_" + "A" * 43
-    for_ann = signed_task_token(ANN, team_id=ADMISSION_TEAM, roles=("member",), root_task_id="t1")
-    for_bob = signed_task_token(BOB, team_id=ADMISSION_TEAM, roles=("member",), root_task_id="t2")
+    from tests.test_conversation_owner_verified_person import _admitted_task
+
+    for_ann = signed_task_token(
+        ANN,
+        team_id=ADMISSION_TEAM,
+        roles=("member",),
+        root_task_id="t1",
+        request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
+    )
+    for_bob = signed_task_token(
+        BOB,
+        team_id=ADMISSION_TEAM,
+        roles=("member",),
+        root_task_id="t2",
+        request_id=request_context_id(_admitted_task("t2"), conversation_id="c1"),
+    )
     for_nobody = signed_scheduler_token(None, team_id=ADMISSION_TEAM, root_task_id="t3", schedule_id="sched_nobody")
+    for_ann_followup = signed_task_token(
+        ANN,
+        team_id=ADMISSION_TEAM,
+        roles=("member",),
+        root_task_id="t4",
+        request_id=request_context_id(_admitted_task("t4"), conversation_id="c1"),
+    )
     await _admit(
         agent,
         GatewayContext(canonical_user_id=ANN, delivery_ref=delivery_ref, task_context=for_ann),
@@ -335,7 +356,7 @@ async def test_a_task_for_someone_else_is_refused_and_the_owners_follow_up_joins
 
     await _admit(
         agent,
-        GatewayContext(canonical_user_id=ANN, delivery_ref=delivery_ref, task_context=for_ann),
+        GatewayContext(canonical_user_id=ANN, delivery_ref=delivery_ref, task_context=for_ann_followup),
         task_id="t4",
         conversation_id="c1",
     )
