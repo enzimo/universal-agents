@@ -9308,8 +9308,8 @@ target MemReviewAgent after the explicit one-time upgrade described in
 ## Unified work ledger, short labels, and lead request controls (Phase 4 Step 3)
 
 Each agent maintains a unified, persistent per-agent **work ledger** (`custom_agents.work_ledger`,
-SQLite tables in `storage.work_ledger_sql` inside the agent's `RuntimeStateStore`) alongside its
-task snapshots. Every tracked task (`T<n>`) and its scoped subtasks (`S<n>`), questions (`Q<n>`),
+SQLite `synchronous=FULL` and PostgreSQL-compatible tables in `storage.work_ledger_sql` inside the
+agent's `RuntimeStateStore`) alongside its task snapshots. Every tracked task (`T<n>`) and its scoped subtasks (`S<n>`), questions (`Q<n>`),
 attachments (`A<n>`), and reports (`R<n>`) receive monotonic, crash-safe short labels whose
 counters persist transactionally with task state and survive restarts and handbacks:
 
@@ -9340,9 +9340,9 @@ counters persist transactionally with task state and survive restarts and handba
   `fn:work_ledger` at level `read`) lets an agent page through full task, label, wait, and event
   detail on demand. `custom_agents.label_intent` resolves short labels (`S<n>`, `Q<n>`, `A<n>`,
   `T<n>`) back to raw runtime IDs across `cancel_delegated_task`, `control_task_queue`,
-  `load_local_media_for_model_context`, `DelegateTaskAction.attachment_ids`, and `TaskQuery`
-  responses while rejecting raw transport subjects and routing bad labels straight into model
-  recovery with the current valid labels.
+  `inspect_user_attachment`, `load_local_media_for_model_context`,
+  `DelegateTaskAction.attachment_ids`, and `TaskQuery` responses while rejecting raw transport
+  subjects and routing bad labels straight into model recovery with the current valid labels.
 - **Lead request and access controls on `svc.team`:** `team_services.tasks.TaskOperations`
   handles `requests.pause`, `requests.resume`, and `access.withdraw` for lead hosts presenting a
   verified `root_task` authority token matching the target request (`not_own_request` on any

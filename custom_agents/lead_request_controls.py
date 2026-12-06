@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional
 
 from custom_agents.agent_requests import ask_team
 from custom_agents.label_intent import LABEL_KIND_TASK, resolve_target_reference
-from custom_tools.runtime_context import active_signed_task_context, bound_task_id
+from custom_tools.runtime_context import active_task_context, bound_task_id
 from id_generation import new_id
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,13 +27,51 @@ def _require_lead_agent(agent: Any, kind: str) -> None:
         raise PermissionError(f"{kind} may only be sent by the team lead.")
 
 
+def _active_bound_root_task_id(agent: Any) -> Optional[str]:
+    """Return the root task ID for the active bound turn, if any (F2)."""
+
+    current = bound_task_id()
+    if not current:
+        return None
+    tm = getattr(agent, "task_manager", None)
+    resolve_root = getattr(tm, "resolve_root_task_id", None)
+    if callable(resolve_root):
+        try:
+            candidate = resolve_root(current)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        except Exception as exc:
+            _LOGGER.warning(
+                "Failed to resolve root_task_id for active bound turn; using bound_task_id. "
+                "event=lead_request_control_root_resolve_failed task_id=%s error=%s",
+                current,
+                exc,
+            )
+    return str(current).strip() or None
+
+
+def _require_matches_active_turn_root(agent: Any, *, resolved_root: str, kind: str) -> None:
+    """Refuse cross-request raw IDs whenever a turn is bound to an active task (F2)."""
+
+    active_root = _active_bound_root_task_id(agent)
+    if active_root is not None and resolved_root != active_root:
+        raise PermissionError(
+            f"{kind} may only target the active request ({active_root!r}), not {resolved_root!r}."
+        )
+
+
 def _resolve_root_task_authority(
     agent: Any,
     *,
     root_task_id: str,
     explicit_authority: Optional[Mapping[str, Any]] = None,
 ) -> Mapping[str, Any]:
-    """Locate the signed ``root_task`` authority token bound to ``root_task_id``."""
+    """Locate the signed ``root_task`` authority token bound to ``root_task_id`` (F2).
+
+    Accepts ONLY ``explicit_authority`` or the active bound turn's own authority token
+    matching ``root_task_id``. Never harvests stored tokens for arbitrary other tasks from
+    ``task_manager.get_task_info(root_task_id)``.
+    """
 
     def _matches(candidate: Any) -> Optional[Mapping[str, Any]]:
         if not isinstance(candidate, Mapping):
@@ -51,25 +89,16 @@ def _resolve_root_task_authority(
     if matched is not None:
         return matched
 
-    tm = getattr(agent, "task_manager", None)
-    get_info = getattr(tm, "get_task_info", None)
-    if callable(get_info):
-        info = get_info(root_task_id)
-        gw_ctx = getattr(getattr(info, "meta", None), "gateway_context", None) if info is not None else None
-        tok = getattr(gw_ctx, "task_context", None) if gw_ctx is not None else None
-        if isinstance(tok, Mapping):
-            matched = _matches(tok)
-        elif tok is not None and hasattr(tok, "model_dump"):
-            matched = _matches(tok.model_dump(mode="json", exclude_none=True))
-        if matched is not None:
-            return matched
-
-    active_ctx = active_signed_task_context(agent)
-    matched = _matches(active_ctx)
+    _active_tid, active_meta = active_task_context(agent)
+    signed = getattr(getattr(active_meta, "gateway_context", None), "task_context", None)
+    if isinstance(signed, Mapping):
+        matched = _matches(signed)
+    elif signed is not None and hasattr(signed, "model_dump"):
+        matched = _matches(signed.model_dump(mode="json", exclude_none=True))
     if matched is not None:
         return matched
     raise PermissionError(
-        f"No signed root_task authority token bound to {root_task_id!r} is available for this request."
+        f"No signed root_task authority token bound to {root_task_id!r} is available for this active turn."
     )
 
 
@@ -99,6 +128,7 @@ async def pause_own_request(
         require_open=True,
         require_own_request=True,
     )
+    _require_matches_active_turn_root(agent, resolved_root=resolved_root, kind=REQUESTS_PAUSE_KIND)
     resolved_authority = _resolve_root_task_authority(
         agent,
         root_task_id=resolved_root,
@@ -139,6 +169,7 @@ async def resume_own_request(
         require_open=True,
         require_own_request=True,
     )
+    _require_matches_active_turn_root(agent, resolved_root=resolved_root, kind=REQUESTS_RESUME_KIND)
     resolved_authority = _resolve_root_task_authority(
         agent,
         root_task_id=resolved_root,
@@ -194,6 +225,7 @@ async def withdraw_request_access(
             resolved_root = str(resolve_root(current) if callable(resolve_root) else current).strip()
     if not resolved_root:
         raise ValueError("withdraw_request_access requires a root_task_id or active task context.")
+    _require_matches_active_turn_root(agent, resolved_root=resolved_root, kind=ACCESS_WITHDRAW_KIND)
 
     resolved_authority = _resolve_root_task_authority(
         agent,

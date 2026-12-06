@@ -1084,7 +1084,7 @@ def query_scoped_ledger_events_on_conn(
     if task_id is not None:
         clauses.append(f"task_id = {b}")
         params.append(task_id)
-    elif filter_scope:
+    if filter_scope:
         if is_team_lead:
             sub_clauses: list[str] = ["task_id IS NULL"]
             if current_root_task_id:
@@ -1638,6 +1638,44 @@ def update_ledger_label_state_on_conn(
     )
 
 
+def resolve_ledger_owner_task_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    task_id: Optional[str],
+) -> Optional[WorkLedgerTaskRow]:
+    """Return the owning ``WorkLedgerTaskRow`` for ``task_id`` or its parent via subtask label (F1, F4)."""
+
+    cleaned = str(task_id or "").strip()
+    if not cleaned:
+        return None
+    direct = get_ledger_task_on_conn(
+        conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_id=cleaned
+    )
+    if direct is not None:
+        return direct
+    sub_label = get_ledger_label_by_record_id_on_conn(
+        conn,
+        dialect,
+        team_id=team_id,
+        owner_agent_id=owner_agent_id,
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id=cleaned,
+        task_id=None,
+    )
+    if sub_label is not None and sub_label.task_id:
+        return get_ledger_task_on_conn(
+            conn,
+            dialect,
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=sub_label.task_id,
+        )
+    return None
+
+
 def upsert_ledger_wait_on_conn(
     conn: Any,
     dialect: SqlDialect,
@@ -1649,6 +1687,15 @@ def upsert_ledger_wait_on_conn(
     ts = _utc_now_iso(spec.now)
     since = spec.since_at or ts
     b = dialect.bind
+    wait_task_id = spec.task_id
+    meta = dict(spec.metadata) if spec.metadata is not None else {}
+    if wait_task_id:
+        owner_task = resolve_ledger_owner_task_on_conn(
+            conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_id=wait_task_id
+        )
+        if owner_task is not None and owner_task.task_id != wait_task_id:
+            meta.setdefault("child_task_id", wait_task_id)
+            wait_task_id = owner_task.task_id
     placeholders = ", ".join(b for _ in range(13))
     conn.execute(
         f"""
@@ -1668,14 +1715,14 @@ def upsert_ledger_wait_on_conn(
             team_id,
             owner_agent_id,
             spec.wait_id,
-            spec.task_id,
+            wait_task_id,
             spec.wait_kind,
             spec.target_id,
             spec.state,
             since,
             spec.deadline_at,
             spec.summary,
-            _json_dumps(dict(spec.metadata)) if spec.metadata is not None else "{}",
+            _json_dumps(meta),
             ts,
             0,
         ),
@@ -1704,6 +1751,8 @@ def close_ledger_wait_on_conn(
         if existing is None:
             return False
         row = _row_to_wait(existing)
+        if not row.is_open:
+            return False
         merged_meta = dict(row.metadata)
         if spec.metadata_patch:
             merged_meta.update(spec.metadata_patch)
@@ -1745,6 +1794,22 @@ def close_ledger_wait_on_conn(
                 """,
                 (spec.state, summary, _json_dumps(merged_meta), ts, team_id, owner_agent_id, row.wait_id),
             )
+            if spec.wait_kind == "owed_question" and row.target_id:
+                # F6: Keep the lead's inbound Q<n> label closed in lockstep with owed_question closure.
+                update_ledger_label_state_on_conn(
+                    conn,
+                    dialect,
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    spec=WorkLedgerLabelStateUpdate(
+                        task_id=row.task_id,
+                        label_kind=LABEL_KIND_QUESTION,
+                        record_id=str(row.target_id),
+                        state="closed",
+                        metadata_patch={"close_reason": spec.state},
+                        now=spec.now,
+                    ),
+                )
             closed_any = True
         return closed_any
     return False
@@ -1772,17 +1837,22 @@ def append_ledger_event_on_conn(
     if existing is not None:
         return None
     ts = _utc_now_iso(spec.now)
+    event_task_id = spec.task_id
     root_task_id = spec.root_task_id
     person_ref = spec.person_ref
-    if spec.task_id and (root_task_id is None or person_ref is None):
-        task_row = get_ledger_task_on_conn(
-            conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_id=spec.task_id
+    details_map = dict(spec.details) if spec.details is not None else {}
+    if event_task_id:
+        owner_task = resolve_ledger_owner_task_on_conn(
+            conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_id=event_task_id
         )
-        if task_row is not None:
+        if owner_task is not None:
+            if owner_task.task_id != event_task_id:
+                details_map.setdefault("child_task_id", event_task_id)
+                event_task_id = owner_task.task_id
             if root_task_id is None:
-                root_task_id = task_row.root_task_id
+                root_task_id = owner_task.root_task_id
             if person_ref is None:
-                person_ref = task_row.person_ref
+                person_ref = owner_task.person_ref
     event_seq = _bump_event_seq(
         conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, ts=ts
     )
@@ -1798,17 +1868,17 @@ def append_ledger_event_on_conn(
             owner_agent_id,
             event_seq,
             spec.event_id,
-            spec.task_id,
+            event_task_id,
             root_task_id,
             person_ref,
             spec.kind,
             spec.effect,
             spec.summary,
-            _json_dumps(dict(spec.details)) if spec.details is not None else "{}",
+            _json_dumps(details_map),
             ts,
         ),
     )
-    if spec.task_id:
+    if event_task_id:
         conn.execute(
             f"""
             UPDATE agent_work_ledger_tasks
@@ -1816,7 +1886,7 @@ def append_ledger_event_on_conn(
                 updated_at = {b}
             WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
             """,
-            (event_seq, event_seq, ts, team_id, owner_agent_id, spec.task_id),
+            (event_seq, event_seq, ts, team_id, owner_agent_id, event_task_id),
         )
     _prune_committed_events_on_conn(
         conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, latest_seq=event_seq
@@ -2285,6 +2355,19 @@ def transfer_work_ledger_on_conn(
                         record_id=label.record_id,
                     )
                     is None
+                    and (
+                        label.idempotency_key is None
+                        or get_ledger_label_by_idempotency_on_conn(
+                            conn,
+                            dialect,
+                            team_id=team_id,
+                            owner_agent_id=target_owner_agent_id,
+                            task_id=task.task_id,
+                            label_kind=label.label_kind,
+                            idempotency_key=label.idempotency_key,
+                        )
+                        is None
+                    )
                 ):
                     conn.execute(
                         f"""

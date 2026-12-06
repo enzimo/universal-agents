@@ -130,13 +130,17 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         return WorkLedgerChanges()
     fact_type = str(fact.get("type") or "").strip()
     fact_id = _str_opt(ctx.body.get("fact_id")) or ctx.event_id
+    body_task_id = _str_opt(ctx.body.get("task_id"))
     task_id = _resolve_task_id(ctx)
+    child_task_id = body_task_id if (body_task_id and body_task_id != task_id) else None
 
     task_upserts: list[WorkLedgerTaskUpsert] = []
     label_updates: list[WorkLedgerLabelStateUpdate] = []
     wait_upserts: list[WorkLedgerWaitUpsert] = []
     wait_closes: list[WorkLedgerWaitClose] = []
     details: dict[str, Any] = {"fact_id": fact_id, "fact_type": fact_type}
+    if child_task_id:
+        details["child_task_id"] = child_task_id
     summary = f"Ledger fact ({fact_type})"
     resolved_root = ctx.root_task_id
 
@@ -150,14 +154,16 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         summary = f"Custody confirmed on {holder or 'holder'}" + (
             f" (token {token})" if token is not None else ""
         )
-        if task_id:
-            # C23: Metadata-only patch (state=None) with monotonic custody_token guard so a
+        subtask_record_id = body_task_id or task_id
+        if subtask_record_id:
+            # C23 + F1: Metadata-only patch (state=None) with monotonic custody_token guard so a
             # late custody_confirmed never reopens a closed S label or overwrites a newer holder.
+            # Keep child task_id as record_id while task_id scopes to the owning task when known.
             label_updates.append(
                 WorkLedgerLabelStateUpdate(
-                    task_id=None,
+                    task_id=task_id if (task_id and task_id != subtask_record_id) else None,
                     label_kind=LABEL_KIND_SUBTASK,
-                    record_id=task_id,
+                    record_id=subtask_record_id,
                     state=None,
                     metadata_patch={
                         "holder": holder,
@@ -180,6 +186,9 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         )
         summary = f"Access requested ({level} on {target_desc or 'target'}) by {by_agent or 'agent'}"
         if task_id:
+            wait_meta: dict[str, Any] = {"by": by_agent, "target": dict(target), "level": level}
+            if child_task_id:
+                wait_meta["child_task_id"] = child_task_id
             wait_upserts.append(
                 WorkLedgerWaitUpsert(
                     wait_id=f"access:{req_id}",
@@ -188,7 +197,7 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                     target_id=req_id,
                     state="open",
                     summary=summary[:300],
-                    metadata={"by": by_agent, "target": dict(target), "level": level},
+                    metadata=wait_meta,
                     now=ctx.now,
                 )
             )
@@ -321,8 +330,19 @@ def _handle_question_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if ctx.direction == "outbound":
-        # C26: Answerer / lead sending question.closed clears its own owed_question wait.
+        # C26 + F6: Answerer / lead sending question.closed clears its own owed_question wait
+        # and closes its inbound Q<n> label for that question.
         if question_id:
+            label_updates = (
+                WorkLedgerLabelStateUpdate(
+                    task_id=task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=question_id,
+                    state="expired" if reason == "expired" else "closed",
+                    metadata_patch={"close_reason": reason},
+                    now=ctx.now,
+                ),
+            )
             wait_closes = (
                 WorkLedgerWaitClose(
                     wait_id=f"owed_question:{question_id}",
@@ -333,6 +353,7 @@ def _handle_question_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 ),
             )
         return WorkLedgerChanges(
+            label_updates=label_updates,
             wait_closes=wait_closes,
             events=(
                 _event(
@@ -413,14 +434,38 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 ),
             ),
         )
-    # C26 + C31: Receiver getting an inbound task.question records an 'owed_question' wait
-    # (distinct from the asker's outbound 'question' wait) and stores child_task_id from the
-    # wire body so finishing/cancelling that subtask automatically closes the owed answer.
+    # C26 + C31 + F6: Receiver getting an inbound task.question records an 'owed_question' wait,
+    # allocates an inbound Q<n> label (direction='inbound') so the lead can answer by short label,
+    # and stores child_task_id from the wire body so finishing/cancelling that subtask automatically
+    # closes both the owed wait and its Q<n> label.
     child_task_id = _str_opt(ctx.body.get("task_id"))
+    label_allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
     if task_id and question_id:
         wait_meta: dict[str, Any] = {"purpose": purpose}
+        label_meta: dict[str, Any] = {"direction": "inbound", "purpose": purpose}
         if child_task_id:
             wait_meta["child_task_id"] = child_task_id
+            label_meta["child_task_id"] = child_task_id
+        raw_q = ctx.body.get("question")
+        q_text = ""
+        if isinstance(raw_q, Mapping):
+            q_text = str(raw_q.get("text") or raw_q.get("summary") or "").strip()
+        elif isinstance(raw_q, str):
+            q_text = raw_q.strip()
+        if not q_text:
+            q_text = str(ctx.body.get("text") or "").strip()
+        label_summary = (q_text or f"Worker question ({purpose})")[:200]
+        label_allocations = (
+            WorkLedgerLabelAllocation(
+                task_id=task_id,
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=question_id,
+                idempotency_key=f"inbound_question:{question_id}",
+                summary=label_summary,
+                metadata=label_meta,
+                now=ctx.now,
+            ),
+        )
         wait_upserts = (
             WorkLedgerWaitUpsert(
                 wait_id=f"owed_question:{question_id}",
@@ -434,6 +479,7 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             ),
         )
     return WorkLedgerChanges(
+        label_allocations=label_allocations,
         wait_upserts=wait_upserts,
         events=(
             _event(
@@ -452,8 +498,17 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if ctx.direction == "outbound":
-        # C26: Answerer sending task.answer closes its own 'owed_question' wait.
+        # C26 + F6: Answerer sending task.answer closes its own 'owed_question' wait and inbound Q<n> label.
         if question_id:
+            label_updates = (
+                WorkLedgerLabelStateUpdate(
+                    task_id=task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=question_id,
+                    state="answered",
+                    now=ctx.now,
+                ),
+            )
             wait_closes = (
                 WorkLedgerWaitClose(
                     wait_id=f"owed_question:{question_id}",
@@ -463,6 +518,7 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 ),
             )
         return WorkLedgerChanges(
+            label_updates=label_updates,
             wait_closes=wait_closes,
             events=(
                 _event(

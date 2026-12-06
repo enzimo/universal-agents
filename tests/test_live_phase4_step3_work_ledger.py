@@ -74,10 +74,10 @@ from custom_agents.protocol1_control_work import (
     DecodedLedgerFact,
     Protocol1ControlCoordinator,
 )
+from custom_agents.protocol1_delegation import DecodedTaskHandback
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
     DecodedProtocol1TaskAnswer,
-    DecodedTaskHandback,
     create_agent_protocol1_work_bridge,
 )
 from custom_agents.task_manager import TaskManager
@@ -168,7 +168,7 @@ def _worker_profile(team: str = TEAM) -> HostProfile:
     return HostProfile(WORKER_RUNTIME, (team,), ("worker_host",), ("researcher",), 4)
 
 
-def _start_operator_broker(account: OperatorAccount, tmp_path: Path):
+def _start_operator_broker(account: OperatorAccount, tmp_path: Path) -> Any:
     tmp_path.mkdir(parents=True, exist_ok=True)
     settings = account.server_settings(tmp_path)
     config = tmp_path / "nats.json"
@@ -373,7 +373,7 @@ def _make_agent_node(
         admission: ReplayAdmission,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
-        status = await control_coordinator.handle_ledger_fact(
+        status: ReplayStatus = await control_coordinator.handle_ledger_fact(
             agent_stub,
             decoded=decoded,
             verified=verified,
@@ -1095,11 +1095,11 @@ async def test_live_phase4_step3_work_ledger_handback_facts_questions_and_contro
             assembled = context_engine.assemble(asm_req)
             assert "Your Work:" in assembled.prompt
             assert "S1" in assembled.prompt
-            assert (
-                w1_id in assembled.prompt
-                or "steer-live-1" in assembled.prompt
-                or "custody" in assembled.prompt.lower()
-            )
+            # F1: Both delegated-child ledger.fact events MUST appear directly in the lead's
+            # Your Work digest (no 'or' masking).
+            assert f"Custody confirmed on {w1_id}" in assembled.prompt
+            assert "steer-live-1" in assembled.prompt
+            assert w2_id in assembled.prompt
 
             # ========================================================================
             # SCENARIO 3: Lead sends signed question.closed over live JetStream ->

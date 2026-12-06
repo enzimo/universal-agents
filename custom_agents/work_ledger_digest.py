@@ -127,7 +127,12 @@ def _format_label_line(
     return f"- {prefix}{label_row.label} [{', '.join(meta_bits)}]{desc}"
 
 
-def _format_wait_line(wait: WorkLedgerWaitRow, *, now_dt: datetime) -> str:
+def _format_wait_line(
+    wait: WorkLedgerWaitRow,
+    *,
+    now_dt: datetime,
+    label: Optional[str] = None,
+) -> str:
     parts = [f"{wait.wait_kind}"]
     if wait.deadline_at:
         dl = _parse_iso_utc(wait.deadline_at)
@@ -135,7 +140,8 @@ def _format_wait_line(wait: WorkLedgerWaitRow, *, now_dt: datetime) -> str:
         parts.append(f"due {wait.deadline_at}{overdue}")
     summary = _sanitize_inline(wait.summary, max_len=110)
     desc = f": {summary}" if summary else ""
-    return f"- [{', '.join(parts)}]{desc}"
+    label_prefix = f"{label} " if label else ""
+    return f"- {label_prefix}[{', '.join(parts)}]{desc}"
 
 
 def _format_event_line(ev: WorkLedgerEventRow, *, task_label_map: dict[str, str]) -> str:
@@ -232,7 +238,8 @@ def build_work_ledger_digest(
     now_dt = _utc_now(now)
     open_tasks = ledger.list_tasks(scope=scope, open_only=True)
     current_task: Optional[WorkLedgerTaskRow] = None
-    effective_tid = execution_task_id or scope.current_task_id
+    raw_effective_tid = execution_task_id or scope.current_task_id
+    effective_tid = ledger.resolve_owner_task_id(raw_effective_tid) if raw_effective_tid else None
     if effective_tid:
         candidate = ledger.get_task(effective_tid)
         if candidate is not None and is_task_visible(candidate, scope):
@@ -326,14 +333,37 @@ def build_work_ledger_digest(
 
     waiting_on = [w for w in open_waits if w.wait_kind != "owed_question"]
     owed_answers = [w for w in open_waits if w.wait_kind == "owed_question"]
+    question_label_by_record: dict[str, str] = {
+        lbl.record_id: (
+            f"{task_label_map[lbl.task_id]}.{lbl.label}"
+            if lbl.task_id in task_label_map
+            and current_task is not None
+            and lbl.task_id != current_task.task_id
+            else lbl.label
+        )
+        for lbl in open_labels
+        if lbl.label_kind == LABEL_KIND_QUESTION
+    }
     if waiting_on:
         lines.append("Waiting on:")
         for w in waiting_on:
-            lines.append(_format_wait_line(w, now_dt=now_dt))
+            lines.append(
+                _format_wait_line(
+                    w,
+                    now_dt=now_dt,
+                    label=question_label_by_record.get(w.target_id or "") if w.wait_kind == "question" else None,
+                )
+            )
     if owed_answers:
         lines.append("Answers you owe:")
         for w in owed_answers:
-            lines.append(_format_wait_line(w, now_dt=now_dt))
+            lines.append(
+                _format_wait_line(
+                    w,
+                    now_dt=now_dt,
+                    label=question_label_by_record.get(w.target_id or ""),
+                )
+            )
 
     if availability_lines:
         lines.append("Availability:")
@@ -378,12 +408,27 @@ def build_work_ledger_digest(
     )
 
 
-def _resolve_scope_for_agent_request(agent: Any, request: Any) -> Optional[LedgerVisibilityScope]:
-    """Derive a fail-closed ``LedgerVisibilityScope`` from verified turn identity."""
+def _resolve_scope_for_agent_request(
+    agent: Any,
+    request: Any,
+    *,
+    ledger: Optional[WorkLedger] = None,
+) -> Optional[LedgerVisibilityScope]:
+    """Derive a fail-closed ``LedgerVisibilityScope`` from verified turn identity (F4, F9)."""
 
+    from access_control.authority_verifier import IdentityRejected
     from custom_agents.access_runtime import verified_meta_person_id
 
-    person_id = verified_meta_person_id(agent, getattr(request, "identity_meta", None))
+    try:
+        person_id = verified_meta_person_id(agent, getattr(request, "identity_meta", None))
+    except IdentityRejected as exc:
+        _LOGGER.warning(
+            "Verified person identity rejected while building Your Work digest scope; failing closed. "
+            "event=work_ledger_digest_identity_rejected agent_id=%s error=%s",
+            getattr(agent, "id", None),
+            exc,
+        )
+        person_id = None
     execution_task_id = getattr(request, "execution_task_id", None)
     cleaned_tid = (
         str(execution_task_id).strip()
@@ -392,6 +437,11 @@ def _resolve_scope_for_agent_request(agent: Any, request: Any) -> Optional[Ledge
     )
     if not person_id and not cleaned_tid:
         return None
+
+    if cleaned_tid and ledger is not None:
+        owner_tid = ledger.resolve_owner_task_id(cleaned_tid)
+        if owner_tid:
+            cleaned_tid = owner_tid
 
     root_tid = cleaned_tid
     tm = getattr(agent, "task_manager", None)
@@ -408,6 +458,10 @@ def _resolve_scope_for_agent_request(agent: Any, request: Any) -> Optional[Ledge
                 cleaned_tid,
                 exc,
             )
+    if cleaned_tid and ledger is not None:
+        owner_row = ledger.get_task(cleaned_tid)
+        if owner_row is not None and owner_row.root_task_id:
+            root_tid = owner_row.root_task_id
     return LedgerVisibilityScope(
         verified_person_ref=person_id,
         is_team_lead=bool(getattr(agent, "is_team_lead", False)),
@@ -417,32 +471,26 @@ def _resolve_scope_for_agent_request(agent: Any, request: Any) -> Optional[Ledge
 
 
 def build_work_ledger_digest_for_agent(agent: Any, request: Any) -> WorkLedgerDigestResult:
-    """Adapter for ``ContextEngineAdapters.build_work_ledger_digest``."""
+    """Adapter for ``ContextEngineAdapters.build_work_ledger_digest`` (F4, F9)."""
 
-    tm = getattr(agent, "task_manager", None)
-    store = getattr(tm, "runtime_state_store", None)
-    team_id = getattr(agent, "team_id", None)
-    agent_id = getattr(agent, "id", None)
-    if (
-        store is None
-        or not hasattr(store, "list_work_ledger_tasks")
-        or not isinstance(team_id, str)
-        or not team_id.strip()
-        or not isinstance(agent_id, str)
-        or not agent_id.strip()
-    ):
+    from custom_agents.label_intent import work_ledger_for_agent
+
+    ledger = work_ledger_for_agent(agent)
+    if ledger is None:
         return WorkLedgerDigestResult(text="", commit=None)
 
-    scope = _resolve_scope_for_agent_request(agent, request)
+    scope = _resolve_scope_for_agent_request(agent, request, ledger=ledger)
     if scope is None:
         return WorkLedgerDigestResult(text="", commit=None)
 
+    agent_id = ledger.owner_agent_id
     execution_task_id = getattr(request, "execution_task_id", None)
-    cleaned_tid = (
+    raw_tid = (
         str(execution_task_id).strip()
         if isinstance(execution_task_id, str) and execution_task_id.strip()
         else None
     )
+    cleaned_tid = ledger.resolve_owner_task_id(raw_tid) if raw_tid else None
 
     bridge = getattr(agent, "_protocol1_work_bridge", None)
     team_view_reader: Any = None
@@ -472,13 +520,27 @@ def build_work_ledger_digest_for_agent(agent: Any, request: Any) -> WorkLedgerDi
         raw_from = getattr(header, "from_agent_id", None)
         if isinstance(raw_from, str) and raw_from.strip() and raw_from.strip() != agent_id:
             requester_agent_id = raw_from.strip()
+    # F9: On resumed worker turns, incoming_header may not carry verified_issuer_kind='agent';
+    # fall back to the stored task header in TaskManager when available.
+    if requester_agent_id is None and raw_tid:
+        tm = getattr(agent, "task_manager", None)
+        get_info = getattr(tm, "get_task_info", None)
+        if callable(get_info):
+            try:
+                info = get_info(raw_tid)
+                stored_hdr = getattr(info, "header", None) if info is not None else None
+                if stored_hdr is not None and getattr(stored_hdr, "verified_issuer_kind", None) == "agent":
+                    raw_from = getattr(stored_hdr, "from_agent_id", None)
+                    if isinstance(raw_from, str) and raw_from.strip() and raw_from.strip() != agent_id:
+                        requester_agent_id = raw_from.strip()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Falling back without stored requester header while building Your Work digest. "
+                    "event=work_ledger_digest_task_info_failed task_id=%s error=%s",
+                    raw_tid,
+                    exc,
+                )
 
-    ledger = WorkLedger(
-        repository=store,
-        team_id=team_id.strip(),
-        owner_agent_id=agent_id.strip(),
-        logger=getattr(agent, "_logger", _LOGGER),
-    )
     return build_work_ledger_digest(
         ledger,
         scope=scope,

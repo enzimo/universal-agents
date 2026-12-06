@@ -700,6 +700,23 @@ class WorkLedger:
             label_kind=label_kind, record_id=record_id, task_id=task_id
         )
 
+    def resolve_owner_task_id(self, task_id: Optional[str]) -> Optional[str]:
+        """Map ``task_id`` (or a delegated child subtask's ``record_id``) to its owning ledger task ID (F1, F4)."""
+
+        cleaned = str(task_id or "").strip()
+        if not cleaned:
+            return None
+        if self.get_task(cleaned) is not None:
+            return cleaned
+        sub_label = self.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id=cleaned,
+            task_id=None,
+        )
+        if sub_label is not None and sub_label.task_id:
+            return str(sub_label.task_id)
+        return cleaned
+
     def advance_digest_cursor(self, *, task_id: str, cursor_seq: int) -> None:
         self.apply_changes(
             WorkLedgerChanges(

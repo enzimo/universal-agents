@@ -487,7 +487,7 @@ def test_inspect_work_ledger_catalog_registration_and_strict_scoped_lookup(
     binding = catalog.functions.get("inspect_work_ledger")
     assert binding is not None
     assert binding.tool_id == "fn:work_ledger"
-    assert binding.level.value == "read"
+    assert binding.level is not None and binding.level.value == "read"
 
     store = RuntimeStateStore(db_path=str(tmp_path / "inspect.db"))
     ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
@@ -1106,10 +1106,12 @@ def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_a
 
     # C32: load_local_media_for_model_context resolves A1 and rejects raw NATS subjects
     seen_media_ids: list[str] = []
-    monkeypatch.setattr(
-        "custom_tools.local_media_context_tool._media_source",
-        lambda path, att_id: (seen_media_ids.append(att_id), {"status": "intercepted", "attachment_id": att_id})[1],
-    )
+
+    def _fake_media_source(_path: Any, att_id: str) -> dict[str, Any]:
+        seen_media_ids.append(att_id)
+        return {"status": "intercepted", "attachment_id": att_id}
+
+    monkeypatch.setattr("custom_tools.local_media_context_tool._media_source", _fake_media_source)
     with _bound_tool_context(fake_agent, task_id="root-1"):
         bad_media = load_local_media_for_model_context(attachment_id="work.agent.w1")
         assert bad_media["status"] == "raw_transport_id_forbidden"
@@ -1318,11 +1320,14 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
 
     marked_statuses: list[str] = []
     marked_recoverabilities: list[str] = []
-    fake_tm.mark_turn_action_record = lambda _aid, **k: (
-        marked_statuses.append(str(k.get("status") or "")),
-        marked_recoverabilities.append(str(k.get("recoverability") or "")),
-        captured_failure_reports.append(k["failure_report"]) if "failure_report" in k else None,
-    )
+
+    def _record_turn_action(_aid: str, **k: Any) -> None:
+        marked_statuses.append(str(k.get("status") or ""))
+        marked_recoverabilities.append(str(k.get("recoverability") or ""))
+        if "failure_report" in k:
+            captured_failure_reports.append(k["failure_report"])
+
+    fake_tm.mark_turn_action_record = _record_turn_action
     fake_tm.get_turn_action_batch = lambda _bid: SimpleNamespace(inline_recovery_attempt_count=0)
     fake_tm.build_turn_action_recovery_brief = lambda _bid: "recovery brief"
     fake_tm.append_runtime_resume_directive = lambda *_a, **_k: None
@@ -1343,3 +1348,247 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
         for r in captured_failure_reports
         if isinstance(r, dict)
     )
+
+
+def test_f3_bridge_digest_sources_reads_real_outbox_repository_and_owner_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3: AgentProtocol1WorkBridge.digest_sources() reads .repository and .owner_scope from a
+    real Protocol1DurableOutbox so Your Work shows pending outbound message counts."""
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "f3.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+    ledger.register_task(task_id="root-f3", root_task_id="root-f3", person_ref="person-a")
+
+    outbox_storage = StorageSettings(
+        backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f3_outbox.db"))
+    )
+    outbox_repo = Protocol1DurableOutboxRepository(outbox_storage)
+    ident = example_identity("lead-host-1", "test-lead-key-1", 3, {"lead": "s-lead-1"})
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js=None,
+        owner_scope="agent:team_example:lead",
+        identity_provider=lambda: ident,
+    )
+    for idx in range(2):
+        entry = outbox.prepare_entry(
+            kind="question.closed",
+            team="team_example",
+            body={"question_id": f"q-{idx}", "task_id": "child-1", "reason": "request_ended"},
+            audience={"installation": "install_example", "team": "team_example", "target": "agent", "id": "worker-1"},
+            agent="lead",
+        )
+        outbox_repo.enqueue(entry)
+
+    br = object.__new__(AgentProtocol1WorkBridge)
+    br.team_id = "team-1"
+    br.agent_id = "lead-1"
+    br._logger = logging.getLogger("test.f3")
+    br._team_view_reader = None
+    br._team_view_reader_provider = None
+    br._outbox = outbox
+    br._team_lead_id_provider = lambda: "lead-1"
+
+    sources = br.digest_sources()
+    assert sources["outbox_repository"] is outbox_repo
+    assert sources["outbox_owner_scope"] == "agent:team_example:lead"
+
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: tid),
+        _protocol1_work_bridge=br,
+        _logger=logging.getLogger("test.f3"),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
+    req_obj = SimpleNamespace(identity_meta=MessageMeta(), execution_task_id="root-f3", incoming_header=None)
+    digest = build_work_ledger_digest_for_agent(fake_agent, req_obj)
+    assert "Pending outbound messages in outbox: 2" in digest.text
+
+
+def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_requester(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4 + F6 + F9:
+    1) Inbound worker task.question allocates Q1 (direction='inbound') on owning root task,
+       displays Q1 under 'Answers you owe:', resolves Q1 during lead TaskQuery turn (where
+       execution_task_id/bound_task_id() is child-1!), shows Current task T1, advances T1 cursor,
+       and closes Q1 on outbound task.answer / question.closed / task.result.
+    2) IdentityRejected fails closed to None without raising.
+    3) Resumed worker turn falls back to stored task_info.header for requester availability.
+    4) query_scoped_ledger_events_on_conn enforces filter_scope even when task_id is specified.
+    """
+
+    from access_control.authority_verifier import IdentityRejected
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+    from storage.work_ledger_sql import WorkLedgerEventAppend
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "f4_f6_f9.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+    t1 = ledger.register_task(task_id="root-1", root_task_id="root-1", person_ref="person-a")
+    assert t1.label == "T1"
+    ledger.allocate_label(task_id="root-1", label_kind=LABEL_KIND_SUBTASK, record_id="child-1", summary="Sub 1")
+    ledger.allocate_label(task_id="root-1", label_kind=LABEL_KIND_ATTACHMENT, record_id="att-1", summary="doc.pdf")
+
+    # Inbound worker question for child-1 (resolved to owner root-1) allocates Q1!
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.question",
+            {"question_id": "q-in-1", "task_id": "child-1", "purpose": {"type": "input"}, "text": "Which tier?"},
+            event_id="ev-q-in-1",
+            task_id="root-1",
+            direction="inbound",
+        ),
+        durable=True,
+    )
+    q1 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="q-in-1", task_id="root-1")
+    assert q1 is not None and q1.label == "Q1" and q1.metadata.get("direction") == "inbound"
+
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda _tid: "root-1"),
+        _logger=logging.getLogger("test.f4_f6_f9"),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
+    monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
+
+    # F4: Lead TaskQuery turn runs with execution_task_id='child-1' (delegated child!)
+    req_tq = SimpleNamespace(identity_meta=MessageMeta(), execution_task_id="child-1", incoming_header=None)
+    digest_tq = build_work_ledger_digest_for_agent(fake_agent, req_tq)
+    assert "Current task: T1" in digest_tq.text
+    assert "Answers you owe:" in digest_tq.text
+    assert "- Q1 [owed_question]:" in digest_tq.text
+    assert digest_tq.commit is not None
+    digest_tq.commit()
+    t1_after = ledger.get_task("root-1")
+    assert t1_after is not None and t1_after.digest_cursor_seq == digest_tq.max_event_seq
+
+    # Unqualified S1, A1, and Q1 all resolve cleanly while bound to child-1!
+    with _bound_tool_context(fake_agent, task_id="child-1"):
+        assert resolve_target_reference(fake_agent, "S1", expected_kind=LABEL_KIND_SUBTASK) == "child-1"
+        assert resolve_target_reference(fake_agent, "A1", expected_kind=LABEL_KIND_ATTACHMENT) == "att-1"
+        assert resolve_target_reference(fake_agent, "Q1", expected_kind=LABEL_KIND_QUESTION) == "q-in-1"
+
+    # Outbound task.answer closes BOTH owed_question wait AND inbound Q1 label!
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.answer",
+            {"question_id": "q-in-1", "task_id": "child-1"},
+            event_id="ev-ans-1",
+            task_id="root-1",
+            direction="outbound",
+        ),
+        durable=True,
+    )
+    q1_closed = ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="q-in-1", task_id="root-1")
+    assert q1_closed is not None and q1_closed.state == "answered"
+    assert ledger.list_waits(task_id="root-1", open_only=True) == []
+
+    # Second inbound question closed by child task.result also closes Q2 label!
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.question",
+            {"question_id": "q-in-2", "task_id": "child-1", "purpose": {"type": "input"}},
+            event_id="ev-q-in-2",
+            task_id="root-1",
+            direction="inbound",
+        ),
+        durable=True,
+    )
+    q2 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="q-in-2", task_id="root-1")
+    assert q2 is not None and q2.label == "Q2"
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.result",
+            {"task_id": "child-1", "outcome": {"state": "completed"}},
+            event_id="ev-res-f6",
+            task_id="root-1",
+            direction="inbound",
+        ),
+        durable=True,
+    )
+    q2_after = ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="q-in-2", task_id="root-1")
+    assert q2_after is not None and q2_after.state == "closed"
+
+    # F9(a): IdentityRejected fails closed without crashing digest or label resolution
+    def _raise_id_rejected(*_a: Any, **_k: Any) -> Any:
+        raise IdentityRejected("expired_token")
+
+    monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", _raise_id_rejected)
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", _raise_id_rejected)
+    digest_fail_closed = build_work_ledger_digest_for_agent(fake_agent, req_tq)
+    assert "T1" not in digest_fail_closed.text
+
+    # F9(b): filter_scope=True enforces visibility even when task_id is explicitly provided
+    ledger.register_task(task_id="root-other", root_task_id="root-other", person_ref="person-b")
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            events=(
+                WorkLedgerEventAppend(
+                    event_id="ev-other-person",
+                    task_id="root-other",
+                    root_task_id="root-other",
+                    person_ref="person-b",
+                    kind="ledger.fact",
+                    effect="fact_recorded",
+                    summary="Secret person B event",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    scope_a = LedgerVisibilityScope(
+        verified_person_ref="person-a",
+        is_team_lead=True,
+        current_task_id="root-1",
+        current_root_task_id="root-1",
+    )
+    assert ledger.query_events_since(after_seq=0, task_id="root-other", scope=scope_a).events == ()
+
+    # F9(e): Resumed worker turn falls back to stored task_info.header for requester availability
+    worker_store = RuntimeStateStore(db_path=str(tmp_path / "f9_worker.db"))
+    worker_ledger = WorkLedger(repository=worker_store, team_id="team-1", owner_agent_id="worker-1")
+    worker_ledger.register_task(task_id="w-task-1", root_task_id="root-1", person_ref="person-a")
+    stored_hdr = MessageHeader(
+        from_agent_id="lead-9",
+        to_routing_path="worker-1",
+        agent_signature="",
+        verified_issuer_kind="agent",
+    )
+    worker_agent = SimpleNamespace(
+        id="worker-1",
+        team_id="team-1",
+        is_team_lead=False,
+        task_manager=SimpleNamespace(
+            runtime_state_store=worker_store,
+            resolve_root_task_id=lambda _tid: "root-1",
+            get_task_info=lambda tid: SimpleNamespace(header=stored_hdr) if tid == "w-task-1" else None,
+        ),
+        _protocol1_work_bridge=SimpleNamespace(
+            digest_sources=lambda: {
+                "team_view_reader": SimpleNamespace(
+                    roster_agent=lambda aid: SimpleNamespace(display_name="Lead Nine", availability="available")
+                    if aid == "lead-9"
+                    else None
+                ),
+                "outbox_repository": None,
+                "outbox_owner_scope": None,
+                "team_lead_id": None,
+            }
+        ),
+        _logger=logging.getLogger("test.f9_worker"),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
+    resumed_req = SimpleNamespace(identity_meta=MessageMeta(), execution_task_id="w-task-1", incoming_header=None)
+    resumed_digest = build_work_ledger_digest_for_agent(worker_agent, resumed_req)
+    assert "Requester (Lead Nine): available" in resumed_digest.text

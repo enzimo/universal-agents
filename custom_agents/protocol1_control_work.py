@@ -1989,12 +1989,6 @@ class Protocol1ControlCoordinator:
             team_id=team_id,
             logger=self._logger,
         )
-        changes = build_ledger_effect_changes(
-            "ledger.fact",
-            decoded.body,
-            event_id=f"ledger.fact:{decoded.fact_id}",
-            task_id=decoded.task_id,
-        )
         manager = getattr(agent, "task_manager", None)
         repo = getattr(manager, "runtime_state_store", None) or getattr(
             manager, "runtime_state_repository", None
@@ -2013,6 +2007,38 @@ class Protocol1ControlCoordinator:
             raise RuntimeError(
                 f"Agent {self._agent_id!r} cannot persist ledger.fact {decoded.fact_id!r} without runtime_state_store"
             )
+        # F1: Resolve delegated child task_id through its owning subtask label row so events and
+        # waits inherit the lead's owning (task_id, root_task_id, person_ref) while keeping
+        # decoded.body['task_id'] intact as child record_id for custody_confirmed label patches.
+        from custom_agents.work_ledger import WorkLedger
+
+        resolved_owner_tid: Optional[str] = decoded.task_id
+        resolved_root_tid: Optional[str] = None
+        resolved_person_ref: Optional[str] = None
+        if decoded.task_id and hasattr(repo, "get_work_ledger_task"):
+            work_ledger = WorkLedger(
+                repository=repo,
+                team_id=team_id,
+                owner_agent_id=self._agent_id,
+                logger=self._logger,
+            )
+            resolved_owner_tid = await asyncio.to_thread(
+                work_ledger.resolve_owner_task_id,
+                decoded.task_id,
+            )
+            if resolved_owner_tid:
+                owner_row = await asyncio.to_thread(work_ledger.get_task, resolved_owner_tid)
+                if owner_row is not None:
+                    resolved_root_tid = owner_row.root_task_id
+                    resolved_person_ref = owner_row.person_ref
+        changes = build_ledger_effect_changes(
+            "ledger.fact",
+            decoded.body,
+            event_id=f"ledger.fact:{decoded.fact_id}",
+            task_id=resolved_owner_tid,
+            root_task_id=resolved_root_tid,
+            person_ref=resolved_person_ref,
+        )
         status = await asyncio.to_thread(
             repo.commit_protocol1_replay_with_thread_changes,
             team_id=team_id,

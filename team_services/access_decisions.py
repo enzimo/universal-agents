@@ -746,13 +746,15 @@ class TeamAccessDecisionService:
         outbox = self._outbox_fn()
         installation = self._installation_fn()
         if outbox is None or not installation:
-            self._logger.warning(
-                "Skipped access.decision delivery after lead withdrawal because outbox or installation is unavailable. "
+            self._logger.error(
+                "Cannot deliver access.decision/ledger.fact after lead withdrawal because outbox or installation is unavailable. "
                 "event=team_access_withdraw_outbox_unavailable team=%s request_id=%s",
                 self._team_id,
                 request.request_id,
             )
-            return 0
+            raise RuntimeError(
+                f"Cannot deliver lead access withdrawal for {request.request_id!r}: outbox or installation is unavailable."
+            )
         unclaimed_task_id: Optional[str] = None
         try:
             resolved = await self._resolve_waiting_holder(request)

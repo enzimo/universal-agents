@@ -1748,7 +1748,7 @@ class TaskOperations:
             deliver_fn = getattr(self._access_decisions, "deliver_lead_withdrawal", None)
             if callable(deliver_fn):
                 await deliver_fn(withdrawn_record, lead_agent_id=lead_agent_id)
-        return await asyncio.to_thread(once.final, reply)
+        return await asyncio.to_thread(once.store_applied, reply)
 
 
 __all__ = [

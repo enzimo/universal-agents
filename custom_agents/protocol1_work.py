@@ -1895,8 +1895,8 @@ class AgentProtocol1WorkBridge:
                 )
                 tv_reader = None
         outbox_obj = getattr(self, "_outbox", None)
-        outbox_repo = getattr(outbox_obj, "_repository", None) if outbox_obj is not None else None
-        outbox_scope = getattr(outbox_obj, "_owner_scope", None) if outbox_obj is not None else None
+        outbox_repo = getattr(outbox_obj, "repository", None) if outbox_obj is not None else None
+        outbox_scope = getattr(outbox_obj, "owner_scope", None) if outbox_obj is not None else None
         return {
             "team_view_reader": tv_reader,
             "outbox_repository": outbox_repo,
@@ -2720,29 +2720,14 @@ class AgentProtocol1WorkBridge:
 
     @staticmethod
     def _resolve_ledger_owner_task_id(work_ledger: Any, task_id: Optional[str]) -> Optional[str]:
-        """Map a delegated child ``task_id`` back to the owning parent task in ``work_ledger`` (C26).
+        """Map a delegated child ``task_id`` back to the owning parent task in ``work_ledger`` (C26, F4)."""
 
-        When a worker sends ``task.question`` or ``task.report`` referencing its own task (child C),
-        the receiving lead holds C as an ``S<n>`` label on parent task P, not as a top-level task row.
-        Resolving C -> P attaches ``owed_question`` waits and ``R<n>`` reports to P so they surface
-        in the lead's ``Your Work`` digest and ``inspect_work_ledger``.
-        """
-
+        resolve_fn = getattr(work_ledger, "resolve_owner_task_id", None)
+        if callable(resolve_fn):
+            resolved = resolve_fn(task_id)
+            return str(resolved) if isinstance(resolved, str) and resolved else None
         cleaned = str(task_id or "").strip()
-        if not cleaned:
-            return None
-        from custom_agents.work_ledger import LABEL_KIND_SUBTASK
-
-        if work_ledger.get_task(cleaned) is not None:
-            return cleaned
-        sub_label = work_ledger.get_label_by_record_id(
-            label_kind=LABEL_KIND_SUBTASK,
-            record_id=cleaned,
-            task_id=None,
-        )
-        if sub_label is not None and sub_label.task_id:
-            return str(sub_label.task_id)
-        return cleaned
+        return cleaned or None
 
     async def _apply_registry_ledger_effect(
         self,
@@ -3062,6 +3047,11 @@ class AgentProtocol1WorkBridge:
 
             should_wake = await self._invoke_on_agent_loop(_run_validate)
 
+        # F5: Ignore stale or already-answered question.closed frames BEFORE mutating
+        # waits or appending ledger events so a late close never overwrites answered state.
+        if not should_wake:
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+
         work_ledger = self._work_ledger()
         question_label: Optional[str] = None
         original_question: Optional[str] = None
@@ -3091,7 +3081,7 @@ class AgentProtocol1WorkBridge:
             event_id=f"question.closed:{decoded.question_id}",
             task_id=decoded.task_id,
         )
-        if not should_wake or self._on_task_answer is None:
+        if self._on_task_answer is None:
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         fenced_summary = render_question_closed_summary(
             question_id=decoded.question_id,

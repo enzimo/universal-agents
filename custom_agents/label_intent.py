@@ -86,15 +86,31 @@ def visibility_scope_for_agent(
     *,
     task_id: Optional[str] = None,
 ) -> Optional[LedgerVisibilityScope]:
-    """Build a fail-closed ``LedgerVisibilityScope`` from verified turn identity."""
+    """Build a fail-closed ``LedgerVisibilityScope`` from verified turn identity (F4, F9)."""
 
+    from access_control.authority_verifier import IdentityRejected
     from custom_agents.access_runtime import verified_person_id
     from custom_tools.runtime_context import bound_task_id
 
-    person_id = verified_person_id(agent)
-    resolved_tid = str(task_id or bound_task_id() or "").strip() or None
-    if not person_id and not resolved_tid:
+    try:
+        person_id = verified_person_id(agent)
+    except IdentityRejected as exc:
+        _LOGGER.warning(
+            "Verified person identity rejected while building label visibility scope; failing closed. "
+            "event=work_ledger_label_identity_rejected agent_id=%s error=%s",
+            getattr(agent, "id", None),
+            exc,
+        )
+        person_id = None
+    raw_tid = str(task_id or bound_task_id() or "").strip() or None
+    if not person_id and not raw_tid:
         return None
+    resolved_tid = raw_tid
+    ledger = work_ledger_for_agent(agent)
+    if resolved_tid and ledger is not None:
+        owner_tid = ledger.resolve_owner_task_id(resolved_tid)
+        if owner_tid:
+            resolved_tid = owner_tid
     root_tid = resolved_tid
     tm = getattr(agent, "task_manager", None)
     resolve_root = getattr(tm, "resolve_root_task_id", None)
@@ -110,6 +126,10 @@ def visibility_scope_for_agent(
                 resolved_tid,
                 exc,
             )
+    if root_tid and ledger is not None:
+        owner_row = ledger.get_task(resolved_tid) if resolved_tid else None
+        if owner_row is not None and owner_row.root_task_id:
+            root_tid = owner_row.root_task_id
     return LedgerVisibilityScope(
         verified_person_ref=person_id,
         is_team_lead=bool(getattr(agent, "is_team_lead", False)),
@@ -168,6 +188,43 @@ def resolve_target_reference(
     parsed = parse_label_ref(cleaned)
     if parsed is None:
         if allow_raw_record_id:
+            if require_own_request and scope is not None:
+                active_root = scope.current_root_task_id or scope.current_task_id
+                if active_root:
+                    in_active_request = cleaned == active_root
+                    if not in_active_request and ledger is not None:
+                        if expected_kind == LABEL_KIND_TASK:
+                            t_row = ledger.get_task(cleaned)
+                            in_active_request = t_row is not None and t_row.root_task_id == active_root
+                        else:
+                            l_row = ledger.get_label_by_record_id(
+                                label_kind=expected_kind,
+                                record_id=cleaned,
+                                task_id=None,
+                            )
+                            if l_row is not None:
+                                owner_row = ledger.get_task(l_row.task_id)
+                                in_active_request = (
+                                    owner_row is not None and owner_row.root_task_id == active_root
+                                )
+                    if not in_active_request:
+                        valid = (
+                            tuple(
+                                ledger.valid_open_labels(
+                                    scope=scope,
+                                    expected_kind=expected_kind,
+                                    own_request_only=True,
+                                )
+                            )
+                            if ledger is not None
+                            else ()
+                        )
+                        hint = f" Valid open labels: {', '.join(valid)}." if valid else ""
+                        raise LabelIntentError(
+                            "out_of_scope_request",
+                            f"Reference {cleaned!r} does not belong to the active request.{hint}",
+                            valid_labels=valid,
+                        )
             return cleaned
         valid = (
             tuple(

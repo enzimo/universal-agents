@@ -1039,8 +1039,9 @@ async def _schedule_turn_action_recovery(
     from custom_agents.label_intent import LabelIntentError
     from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
 
-    is_label_intent_error = isinstance(exc, LabelIntentError)
-    if is_label_intent_error:
+    is_label_intent_error = False
+    if isinstance(exc, LabelIntentError):
+        is_label_intent_error = True
         failure_report["error_code"] = exc.code
         failure_report["valid_labels"] = list(exc.valid_labels)
 
@@ -1562,7 +1563,10 @@ async def _execute_turn_action_record(
                     from custom_agents.label_intent import resolve_target_reference
                     from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
 
-                    current_tid = getattr(incoming_content, "task_id", None)
+                    current_tid = (
+                        getattr(incoming_content, "task_id", None)
+                        or getattr(incoming_content, "parent_task_id", None)
+                    )
                     resolved_delegated_attachments = [
                         resolve_target_reference(
                             self,
@@ -1857,7 +1861,11 @@ async def _execute_turn_action_record(
                     self,
                     content.task_query_id,
                     expected_kind=LABEL_KIND_QUESTION,
-                    current_task_id=content.parent_task_id or getattr(incoming_content, "task_id", None),
+                    current_task_id=(
+                        content.parent_task_id
+                        or getattr(incoming_content, "parent_task_id", None)
+                        or getattr(incoming_content, "task_id", None)
+                    ),
                     require_open=True,
                 )
             self.emit_activity_event(

@@ -1800,3 +1800,237 @@ async def test_c25_cleanups_transactional_only_publisher_fail_closed_fact_and_lo
             ),
         )
     assert "work_ledger_clear_changes_dropped" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_f1_delegated_child_ledger_facts_surface_in_lead_digest_and_inspect_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: Delegated-child custody_confirmed, access_requested, and access_decided ledger.fact
+    frames resolve through the lead's S<n> subtask label row so events and waits inherit owning
+    (task_id, root_task_id, person_ref) and appear in both Your Work digest and inspect_work_ledger."""
+
+    from custom_agents.work_ledger_digest import build_work_ledger_digest_for_agent
+    from custom_messages.contracts.routing_v1 import MessageMeta
+    from custom_tools.providers.work_ledger import inspect_work_ledger
+    from custom_tools.runtime_context import set_agent_ref, task_work
+    from team_services.ledger_facts import (
+        access_decided_fact,
+        access_requested_fact,
+        custody_confirmed_fact,
+    )
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "f1.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+    t1 = ledger.register_task(task_id="root-1", root_task_id="root-1", person_ref="person-a")
+    s1 = ledger.allocate_label(
+        task_id="root-1",
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id="child-1",
+        summary="Research pricing",
+    )
+    assert t1.label == "T1" and s1.label == "S1"
+
+    coordinator = Protocol1ControlCoordinator(agent_id="lead-1", logger=logging.getLogger("test.f1"))
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: "root-1"),
+        _logger=logging.getLogger("test.f1"),
+    )
+
+    # 1. custody_confirmed for child-1
+    b_custody = build_ledger_fact_body(
+        fact_id="f-f1-custody",
+        task_id="child-1",
+        fact=custody_confirmed_fact(
+            holder="worker-9",
+            custody_token=3,
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+        ),
+    )
+    v_custody = _fake_verified_frame(kind=LEDGER_FACT_KIND, body=b_custody, audience_id="lead-1")
+    await coordinator.handle_ledger_fact(
+        fake_agent,
+        decoded=decode_ledger_fact(v_custody),
+        verified=v_custody,
+        replay_admission=_admission("agent:lead-1", "f-f1-custody"),
+    )
+
+    # 2. access_requested for child-1
+    b_acc_req = build_ledger_fact_body(
+        fact_id="f-f1-acc-req",
+        task_id="child-1",
+        fact=access_requested_fact(
+            request_id="areq-f1-1",
+            by="worker-9",
+            target_kind="tool",
+            target_id="fn:web",
+            level="read",
+        ),
+    )
+    v_acc_req = _fake_verified_frame(kind=LEDGER_FACT_KIND, body=b_acc_req, audience_id="lead-1")
+    await coordinator.handle_ledger_fact(
+        fake_agent,
+        decoded=decode_ledger_fact(v_acc_req),
+        verified=v_acc_req,
+        replay_admission=_admission("agent:lead-1", "f-f1-acc-req"),
+    )
+
+    # S1 holder updated; open access wait attached to owning root-1 (NOT orphaned child-1)!
+    s1_after = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="child-1", task_id="root-1")
+    assert s1_after is not None and s1_after.metadata.get("holder") == "worker-9"
+    open_waits = ledger.list_waits(task_id="root-1", open_only=True)
+    assert len(open_waits) == 1 and open_waits[0].wait_id == "access:areq-f1-1"
+
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
+    monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
+
+    req_obj = SimpleNamespace(identity_meta=MessageMeta(), execution_task_id="root-1", incoming_header=None)
+    digest_before = build_work_ledger_digest_for_agent(fake_agent, req_obj)
+    assert "Custody confirmed on worker-9" in digest_before.text
+    assert "Access requested" in digest_before.text
+    assert "Waiting on:" in digest_before.text
+
+    # 3. access_decided for child-1 closes the wait and appears in both digest and inspect_work_ledger!
+    b_acc_dec = build_ledger_fact_body(
+        fact_id="f-f1-acc-dec",
+        task_id="child-1",
+        fact=access_decided_fact(request_id="areq-f1-1", status="granted"),
+    )
+    v_acc_dec = _fake_verified_frame(kind=LEDGER_FACT_KIND, body=b_acc_dec, audience_id="lead-1")
+    await coordinator.handle_ledger_fact(
+        fake_agent,
+        decoded=decode_ledger_fact(v_acc_dec),
+        verified=v_acc_dec,
+        replay_admission=_admission("agent:lead-1", "f-f1-acc-dec"),
+    )
+    assert ledger.list_waits(task_id="root-1", open_only=True) == []
+
+    digest_after = build_work_ledger_digest_for_agent(fake_agent, req_obj)
+    assert "Access request areq-f1-1 decided: granted" in digest_after.text
+
+    set_agent_ref(fake_agent)  # type: ignore[arg-type]
+    try:
+        with task_work("root-1"):
+            inspected = json.loads(inspect_work_ledger(label="T1", limit=10))
+    finally:
+        set_agent_ref(None)
+    summaries = [ev["summary"] for ev in inspected["events"]]
+    assert any("Custody confirmed on worker-9" in s for s in summaries)
+    assert any("Access requested" in s for s in summaries)
+    assert any("Access request areq-f1-1 decided: granted" in s for s in summaries)
+
+
+@pytest.mark.asyncio
+async def test_f5_stale_question_closed_skips_ledger_mutation_and_closed_wait_not_overwritten(
+    tmp_path: Path,
+) -> None:
+    """F5: When _validate_question_closed returns False (stale/already-answered),
+    _handle_question_closed returns before calling _apply_registry_ledger_effect, and
+    close_ledger_wait_on_conn refuses to overwrite an already-closed wait."""
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from storage.work_ledger_sql import WorkLedgerWaitClose, WorkLedgerWaitUpsert
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "f5.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="worker-1")
+    ledger.register_task(task_id="child-f5", root_task_id="root-f5", person_ref="person-a")
+    ledger.allocate_label(
+        task_id="child-f5",
+        label_kind=LABEL_KIND_QUESTION,
+        record_id="q-already-answered",
+        summary="Need input",
+    )
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            wait_upserts=(
+                WorkLedgerWaitUpsert(
+                    wait_id="question:q-already-answered",
+                    task_id="child-f5",
+                    wait_kind="question",
+                    target_id="q-already-answered",
+                    state="open",
+                    summary="Waiting",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    # Answer closes the wait cleanly first -> state='answered'
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            wait_closes=(
+                WorkLedgerWaitClose(
+                    wait_id="question:q-already-answered",
+                    state="answered",
+                    summary="Answered cleanly",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    # 1. Direct close_ledger_wait_on_conn on already-closed wait must NOT overwrite it!
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            wait_closes=(
+                WorkLedgerWaitClose(
+                    wait_id="question:q-already-answered",
+                    state="expired",
+                    summary="Bogus stale expire",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    waits = ledger.list_waits(task_id="child-f5", open_only=False)
+    assert len(waits) == 1
+    assert waits[0].state == "answered"
+    assert waits[0].summary == "Answered cleanly"
+
+    # 2. _handle_question_closed with validator returning False must NOT mutate ledger or append events!
+    events_before = ledger.query_events_since(after_seq=0, limit=50).events
+    br = object.__new__(AgentProtocol1WorkBridge)
+    br.team_id = "team-1"
+    br.agent_id = "worker-1"
+    br._logger = logging.getLogger("test.f5")
+    br._runtime_state_store = store
+    br._on_question_closed = None
+    br._validate_question_closed = lambda _v, _d: False
+    br._on_task_answer = None
+    recorded_replays: list[Any] = []
+
+    def _record_standalone(adm: Any) -> ReplayStatus:
+        recorded_replays.append(adm)
+        return ReplayStatus.NEW
+
+    br._replay_ledger = SimpleNamespace(record_standalone=_record_standalone)  # type: ignore[assignment]
+
+    async def _run_sync(fn: Any) -> Any:
+        return await fn()
+
+    setattr(br, "_invoke_on_agent_loop", _run_sync)
+    qc_verified = _fake_verified_frame(
+        kind="question.closed",
+        body={"question_id": "q-already-answered", "task_id": "child-f5", "reason": "expired"},
+        audience_id="worker-1",
+    )
+    delivery = DurableDelivery(
+        verified=qc_verified,
+        admission=_admission("agent:worker-1", "qc-stale-1"),
+        message=None,
+        stored_at=datetime.now(timezone.utc),
+        arrived_on="work.agent.worker-1",
+    )
+    status = await br._handle_question_closed(delivery)
+    assert status is ReplayStatus.NEW
+    assert len(recorded_replays) == 1
+    # Zero new ledger events and wait remains 'answered'!
+    events_after = ledger.query_events_since(after_seq=0, limit=50).events
+    assert len(events_after) == len(events_before)
+    q_label = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION, record_id="q-already-answered", task_id="child-f5"
+    )
+    assert q_label is not None and q_label.state == "open"
