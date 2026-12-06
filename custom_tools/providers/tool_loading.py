@@ -276,7 +276,9 @@ def _available_level(requests: Any, principal: Any, person: Any, tool_id: str, g
     person_id = person.person_id if person else None
     from custom_tools.providers.access import _held_level
 
-    held = _held_level(requests, principal, target, principal.work_id, grants, person_id)
+    held = _held_level(
+        requests, principal, target, principal.work_id, grants, person_id, agent_type=principal.agent_type
+    )
     if held is not None:
         return held
     for level in (AccessLevel.FULL, AccessLevel.WRITE, AccessLevel.READ):
