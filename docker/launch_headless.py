@@ -62,7 +62,11 @@ from runtime_settings.network import compose_public_base_url
 from runtime_settings.access_cutover import obsolete_binding_data, obsolete_binding_message
 from runtime_settings.approval_cutover import old_approval_message, old_approval_records
 from runtime_settings.legacy_layout import legacy_layout_message, legacy_layout_moves
-from assistant_gateway.config import ensure_required_startup_agents
+from assistant_gateway.config import (
+    configured_startup_agent_labels,
+    resolve_team_composition_startup_agents as _resolve_team_composition_startup_agents,
+    startup_agent_type as startup_agent_type,
+)
 from assistant_gateway.config import (
     inspect_instance_config_version,
     migrate_instance_config_file,
@@ -1760,46 +1764,7 @@ def build_manager_command(
 def resolve_team_composition_startup_agents(
     config: GatewayInstanceConfig,
 ) -> list[StartupAgentSettings]:
-    base_agents = ensure_required_startup_agents(config.gateway.startup_agents)
-    try:
-        composition_path = config.layout.team_composition_path
-        composition = load_team_composition(composition_path)
-    except Exception as exc:
-        LOGGER.warning(
-            "Failed to load team composition file for startup overrides; using config.yaml startup_agents. "
-            "event=team_composition_startup_load_failed team_composition_path=%s error=%s",
-            config.layout.team_composition_path,
-            exc,
-        )
-        return base_agents
-
-    composition_agents = [
-        StartupAgentSettings(
-            named_agent_type=agent.named_agent_type,
-            count=agent.count,
-            enabled=agent.enabled,
-        )
-        for agent in composition.startup_agents.agents
-    ]
-    if not composition_agents:
-        return base_agents
-
-    if composition.startup_agents.mode == "replace":
-        return ensure_required_startup_agents(composition_agents)
-
-    merged: dict[str, StartupAgentSettings] = {}
-    for agent in composition_agents:
-        merged[agent.named_agent_type] = agent
-    for agent in base_agents:
-        if agent.named_agent_type not in merged:
-            merged[agent.named_agent_type] = agent
-    return ensure_required_startup_agents(list(merged.values()))
-
-
-def startup_agent_type(label: str) -> str:
-    """The agent type of a startup agent label (``Type`` or ``Type#<n>``)."""
-
-    return label.split("#", 1)[0]
+    return _resolve_team_composition_startup_agents(config, logger=LOGGER)
 
 
 def build_startup_agent_environments(
@@ -1838,30 +1803,19 @@ def build_startup_agent_commands(
     python_executable: str | None = None,
 ) -> list[tuple[str, list[str]]]:
     commands: list[tuple[str, list[str]]] = []
-    for startup_agent in resolve_team_composition_startup_agents(config):
-        if not startup_agent.enabled:
-            continue
-        agent_type = startup_agent.named_agent_type
-        if agent_type == config.manager.named_agent_type:
-            LOGGER.warning(
-                "Ignoring startup agent %s because it is the configured team lead.",
-                agent_type,
+    for label, agent_type in configured_startup_agent_labels(config, logger=LOGGER):
+        commands.append(
+            (
+                label,
+                build_agent_command(
+                    config,
+                    agent_type=agent_type,
+                    is_lead=False,
+                    host_runtime=agent_host_runtime(label),
+                    python_executable=python_executable,
+                ),
             )
-            continue
-        for index in range(1, int(startup_agent.count) + 1):
-            label = f"{agent_type}#{index}" if startup_agent.count > 1 else agent_type
-            commands.append(
-                (
-                    label,
-                    build_agent_command(
-                        config,
-                        agent_type=agent_type,
-                        is_lead=False,
-                        host_runtime=agent_host_runtime(label),
-                        python_executable=python_executable,
-                    ),
-                )
-            )
+        )
     return commands
 
 

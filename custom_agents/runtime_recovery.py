@@ -1,4 +1,13 @@
-"""Restart and role-takeover recovery helpers for UniversalAgent."""
+"""Restart and role-takeover recovery helpers for UniversalAgent.
+
+With stable agent IDs (11A.6, ``custom_agents.stable_agent_identity``), a restarting
+configured agent keeps its persisted ``agent_id`` and restores its own saved work first
+(``_restore_saved_tasks``, C08 Option a). Same-role takeover, gone-lead discovery, and
+gone-lead inbox drains remain strictly for:
+- one-time upgrade from legacy pre-Phase-4 random per-launch IDs;
+- partition-loss reassignment when another live host owns the persisted ID's partition;
+- ephemeral pool/scheduled workers and permanently retired/gone agents (C10).
+"""
 
 from __future__ import annotations
 
@@ -8,8 +17,9 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
 
-from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids
+from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids, parse_utc
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
+from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
 from custom_agents.task_human_interaction_blockers import (
     clear_answer_marks,
     has_pending_human_interaction,
@@ -1348,6 +1358,23 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
     owner_ids = await gone_owner_ids(
         agent, [row.owner_agent_id for row in candidates], purpose=LivenessPurpose.STARTUP_TAKEOVER
     )
+    if owner_ids:
+        updated_by_owner = {row.owner_agent_id: parse_utc(row.updated_at) for row in candidates}
+        now_utc = _recovery_now(agent)
+        kept_owner_ids: list[str] = []
+        for oid in owner_ids:
+            if is_restarting_active_stable_agent(
+                agent, oid, updated_at=updated_by_owner.get(oid), now=now_utc, startup_recovery=True
+            ):
+                agent._logger.info(
+                    "Deferred startup task takeover for an active configured stable agent within its restart grace. "
+                    "event=startup_takeover_deferred_stable_agent agent_id=%s owner_agent_id=%s",
+                    agent.id,
+                    oid,
+                )
+                continue
+            kept_owner_ids.append(oid)
+        owner_ids = kept_owner_ids
     if is_contract_draining(agent):
         return None
     immediate_owner_ids = await _queue_protocol1_pre_adoption_takeovers(
@@ -1387,7 +1414,27 @@ async def _take_over_deferred_messages(agent: Any) -> bool:
     async def gone(owner_ids: List[str]) -> List[str]:
         gone_ids = await gone_owner_ids(agent, owner_ids, purpose=LivenessPurpose.DEFERRED_TAKEOVER)
         blocked = pending_takeover_source_owners(agent)
-        ready = [oid for oid in gone_ids if oid not in blocked]
+        now_utc = _recovery_now(agent)
+        deferred_updated: dict[str, Optional[datetime]] = {}
+        peek_deferred = getattr(agent.task_manager.runtime_state_store, "peek_deferred_messages_by_role", None)
+        if callable(peek_deferred) and getattr(agent, "team_id", None) and getattr(agent, "named_agent_type", None):
+            for row in peek_deferred(agent.team_id, agent.named_agent_type):
+                deferred_updated[row.owner_agent_id] = parse_utc(row.updated_at)
+        ready: list[str] = []
+        for oid in gone_ids:
+            if oid in blocked:
+                continue
+            if is_restarting_active_stable_agent(
+                agent, oid, updated_at=deferred_updated.get(oid), now=now_utc, startup_recovery=True
+            ):
+                agent._logger.info(
+                    "Deferred startup deferred-message takeover for an active configured stable agent within its restart grace. "
+                    "event=deferred_takeover_deferred_stable_agent agent_id=%s owner_agent_id=%s",
+                    agent.id,
+                    oid,
+                )
+                continue
+            ready.append(oid)
         decided.extend(ready)
         return [] if is_contract_draining(agent) else ready
 
@@ -1426,33 +1473,39 @@ class RuntimeRecoveryStartFailed(RuntimeError):
 async def _restore_saved_tasks(
     agent: Any, same_role_takeover_enabled: bool, *, last_attempt: bool = False
 ) -> Optional[Dict[str, Any]]:
-    """Adopt the saved work of gone agents of this type, else restore this agent's own.
+    """Restore this agent's own saved work first; if none, adopt gone agents' work (C08 Option a).
+
+    With stable agent IDs, a restarted configured agent keeps its own ``agent_id`` and
+    restores its own snapshot directly inside its custody transaction, leaving unrelated
+    gone siblings' work to ``orphaned_work_takeover``'s replacement series. When this agent
+    has no saved work of its own (e.g. a freshly spawned replacement, one-time upgrade, or
+    partition-loss reassignment), ``_take_over_saved_tasks`` adopts gone owners' work.
 
     On the last attempt a conflict is final: a contested takeover is skipped
     (``event=role_takeover_lost_race``) and a conflict on the agent's own work
     stops the start (``RuntimeRecoveryStartFailed``).
     """
-    restored_runtime = None
+    try:
+        restored_own: Optional[Dict[str, Any]] = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.restore_runtime_state,
+        )
+    except RuntimeRecoveryConflict as conflict:
+        if not last_attempt:
+            raise
+        agent._logger.error(
+            "This agent's own saved work changed again while it was restored; the agent does not start. "
+            "event=runtime_recovery_conflict_start_failed agent_id=%s team_id=%s named_agent_type=%s error=%s",
+            agent.id,
+            agent.team_id,
+            agent.named_agent_type,
+            conflict,
+        )
+        raise RuntimeRecoveryStartFailed(agent.id, agent.team_id, agent.named_agent_type) from conflict
+    if restored_own:
+        return restored_own
     if same_role_takeover_enabled:
-        restored_runtime = await _take_over_saved_tasks(agent, last_attempt=last_attempt)
-    if not restored_runtime:
-        try:
-            restored_runtime = await agent.task_manager.operations_runtime.run(
-                agent.task_manager.restore_runtime_state,
-            )
-        except RuntimeRecoveryConflict as conflict:
-            if not last_attempt:
-                raise
-            agent._logger.error(
-                "This agent's own saved work changed again while it was restored; the agent does not start. "
-                "event=runtime_recovery_conflict_start_failed agent_id=%s team_id=%s named_agent_type=%s error=%s",
-                agent.id,
-                agent.team_id,
-                agent.named_agent_type,
-                conflict,
-            )
-            raise RuntimeRecoveryStartFailed(agent.id, agent.team_id, agent.named_agent_type) from conflict
-    return restored_runtime
+        return await _take_over_saved_tasks(agent, last_attempt=last_attempt)
+    return None
 
 
 async def _restore_with_one_retry(agent: Any, same_role_takeover_enabled: bool) -> Optional[Dict[str, Any]]:

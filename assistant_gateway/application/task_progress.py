@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from assistant_gateway.application.local_responses import (
     GatewayLocalResponseFactory,
@@ -62,6 +63,12 @@ class GatewayTaskProgressRequest:
     route: GatewayRequestRoute = GatewayRequestRoute()
 
 
+class GatewayOfflineTaskStatusCache(Protocol):
+    """Runtime-neutral read-only cache port for offline cached status (C09)."""
+
+    def render_offline_task_progress(self, person_ref: str | None) -> str | None: ...
+
+
 class GatewayTaskProgressService:
     """Resolve, request, validate, and render task-progress status via ``svc.team.tasks.progress``."""
 
@@ -76,6 +83,8 @@ class GatewayTaskProgressService:
         local_responses: GatewayLocalResponseFactory,
         team_commands: GatewayTeamCommandService,
         delivery_refs: GatewayDeliveryRefLookup | None = None,
+        team_view_cache: GatewayOfflineTaskStatusCache | None = None,
+        person_ref_resolver: Callable[[str], str | None] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -86,7 +95,27 @@ class GatewayTaskProgressService:
         self._local_responses = local_responses
         self._team_commands = team_commands
         self._delivery_refs = delivery_refs
+        self._team_view_cache = team_view_cache
+        self._person_ref_resolver = person_ref_resolver
         self._logger = logger or logging.getLogger(__name__)
+
+    async def _offline_cached_text(self, canonical_user_id: str | None) -> str | None:
+        if self._team_view_cache is None or not canonical_user_id:
+            return None
+        if self._person_ref_resolver is None:
+            return None
+        try:
+            person_ref = await asyncio.to_thread(self._person_ref_resolver, canonical_user_id)
+        except Exception:
+            self._logger.warning(
+                "Could not resolve active person_ref for offline task progress fallback. "
+                "event=gateway_offline_task_progress_person_ref_failed",
+                exc_info=True,
+            )
+            return None
+        if not person_ref:
+            return None
+        return self._team_view_cache.render_offline_task_progress(person_ref)
 
     @staticmethod
     def is_progress_request(
@@ -185,8 +214,9 @@ class GatewayTaskProgressService:
                 session.session_key,
                 resolved_conversation_id,
             )
+            cached_text = await self._offline_cached_text(principal.canonical_user_id)
             return self._local_responses.create(
-                text=TASK_STATUS_RECONNECTING_TEXT,
+                text=cached_text or TASK_STATUS_RECONNECTING_TEXT,
                 message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
                 correlation_id=correlation_id,
                 conversation_id=resolved_conversation_id,
@@ -199,8 +229,14 @@ class GatewayTaskProgressService:
                 resolved_conversation_id,
                 exc,
             )
+            cached_text = (
+                None
+                if isinstance(exc, TeamCommandRefused)
+                else await self._offline_cached_text(principal.canonical_user_id)
+            )
             return self._local_responses.create(
-                text=(
+                text=cached_text
+                or (
                     "Task status is temporarily unavailable. "
                     "The active task was not interrupted."
                 ),

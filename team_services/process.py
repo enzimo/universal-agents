@@ -82,7 +82,7 @@ from team_services.dead_letters import (
     TeamPersonDepartureService,
 )
 from team_services.stream_withdrawal import StreamWithdrawalService
-from team_services.team_view import TeamViewTaskWriter
+from team_services.team_view import TeamViewWriter
 from team_services.work_inbox import TeamWorkInbox
 from team_services.lock import LockLost, SingleInstanceLock
 from team_services.knowledge import KnowledgeOperations
@@ -551,13 +551,18 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
-        team_view_writer = TeamViewTaskWriter(
+        objective_repository = create_objective_repository(storage_settings=storage, logger=_LOGGER)
+        team_view_writer = TeamViewWriter(
             team_id=team_id,
             records_fn=lambda: host.records,
             repository=custody_repo,
+            host=host,
+            objective_repository=objective_repository,
+            people=people,
             clock=clock,
             logger=_LOGGER,
         )
+        families.append(team_view_writer.family())
         stream_withdrawal = StreamWithdrawalService(
             team_id=team_id,
             nc_fn=lambda: host.nc if host.live is not None else None,
@@ -633,7 +638,6 @@ def team_operations(
             logger=_LOGGER,
         )
         families.append(task_operations.family())
-        objective_repository = create_objective_repository(storage_settings=storage, logger=_LOGGER)
         objective_work_repository = create_objective_work_repository(storage, logger=_LOGGER)
         durable_owner_scope_repository = create_durable_owner_scope_repository(
             storage_settings=storage, logger=_LOGGER
@@ -657,6 +661,7 @@ def team_operations(
             heartbeat_store=heartbeat_store,
             may_change_system_schedule=system_schedule_check,
             blobs=blob_service,
+            team_view=team_view_writer,
             clock=clock,
             logger=_LOGGER,
         )

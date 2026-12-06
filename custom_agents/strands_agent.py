@@ -213,6 +213,7 @@ from custom_agents.context_engine import (
     build_context_engine_plugins,
 )
 from custom_agents.access_runtime import authorization_enabled, verified_meta_person_id
+from custom_agents.team_view_reader import team_view_digest_for_agent
 from custom_agents.context_engine.config import merge_context_engine_config
 from custom_agents.context_engine.default import context_engine_kwargs_from_config
 from custom_agents.context_debug_dump import (
@@ -1202,7 +1203,7 @@ class UniversalAgent(BaseModel):
             )
         try:
             async with self._execution_lanes.hold(lane):
-                if not nested:
+                if self._execution_lanes.mark_announced(lane):
                     await self._announce_execution_state()
                 yield
         finally:
@@ -1569,6 +1570,7 @@ class UniversalAgent(BaseModel):
                 verified_person_of=verified_person_of,
                 build_tool_setup_context=lambda meta: tool_setup_runtime.tool_setup_context(self, meta),
                 build_person_role_context=lambda meta: person_role_context(self, meta),
+                build_team_view_context=lambda meta: team_view_digest_for_agent(self, meta),
             ),
         )
 
@@ -4596,6 +4598,8 @@ class UniversalAgent(BaseModel):
                 return
             # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
             await assign_partition_agent_id(self, adapter)
+            if self._should_exit.is_set():
+                return
             # This process's protocol 1 host gives the agent a session; it never waits for it.
             attach_agent(self, adapter)
             self._bind_task_manager_authority_verifier()
@@ -4960,19 +4964,19 @@ class UniversalAgent(BaseModel):
         return await task_message_runtime._handle_task_request(self, *args, **kwargs)
 
     async def _check_and_process_next_task(self, lane: str = MAIN_LANE):
-        """Start the lane's next queued task; a parallel lane's worker already holds its lane."""
-        if lane != MAIN_LANE:
+        """Start the lane's next queued task; hold ``lane`` unless this task already owns it (B5)."""
+        if self._execution_lanes.owned_by_current_task(lane):
             return await task_message_runtime._check_and_process_next_task(self, lane)
-        if not self._can_continue_pending_work():
+        if lane == MAIN_LANE and not self._can_continue_pending_work():
             return False
         refresh_state = True
         try:
             # Admission must be exclusive before its first storage await. An
             # empty probe must not publish busy/idle transitions that did not
             # happen: they change the agent's record and its status row.
-            async with self._execution_lanes.hold(MAIN_LANE):
+            async with self._execution_lanes.hold(lane):
                 started = await task_message_runtime._check_and_process_next_task(
-                    self, MAIN_LANE
+                    self, lane
                 )
                 refresh_state = started
                 return started
@@ -5443,7 +5447,8 @@ class UniversalAgent(BaseModel):
                 f"(bound: {getattr(work, 'task_id', None)}); wrap its handling in runtime_context.task_work."
             )
         # The turn runs in its task's execution lane; its runner usually holds
-        # it already (custom_agents.execution_lanes).
+        # it already (custom_agents.execution_lanes). _execution_scope announces
+        # busy once per held lane if the outer holder has not already done so (C25).
         async with self._execution_scope(await lane_of(self, task_id)):
             # A fresh turn must reread guidance whose previous turn ended
             # without a durable decision, including failover in this process.

@@ -114,6 +114,12 @@ class PeopleDirectory:
         record = self.store.team_person(self.team_id, person_id)
         return None if record is None else record.person_ref
 
+    def active_person_ref(self, person_id: str) -> str | None:
+        """The person's opaque reference only when the person is currently active; None otherwise (F7)."""
+
+        person = self.person(person_id)
+        return person.person_ref if person.active else None
+
     def people(self) -> dict[str, PersonNow]:
         """Everyone the gateway recorded in the team, by person id."""
 

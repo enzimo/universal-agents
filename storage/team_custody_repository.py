@@ -1330,6 +1330,54 @@ class TeamCustodyRepository:
             ).fetchall()
         return [_row_to_record(row) for row in rows]
 
+    def list_open_for_request(self, team_id: str, request_id: str) -> list[TeamTaskCustodyRecord]:
+        """Return every open custody row belonging to ``request_id`` in ``team_id``."""
+
+        if not team_id or not request_id:
+            return []
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND request_id = {p}
+                      AND requester_id != {p}
+                      AND state IN ({p}, {p}, {p})
+                    ORDER BY created_at ASC, task_number ASC, task_id ASC""",
+                (
+                    team_id,
+                    request_id,
+                    LEGACY_MIGRATION_REQUESTER,
+                    STATE_QUEUED,
+                    STATE_CLAIMED,
+                    STATE_HANDED_BACK,
+                ),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
+    def list_open_team_rows(self, team_id: str) -> list[TeamTaskCustodyRecord]:
+        """Return every open custody row in ``team_id`` ordered by creation time."""
+
+        if not team_id:
+            return []
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND requester_id != {p}
+                      AND state IN ({p}, {p}, {p})
+                    ORDER BY created_at ASC, task_number ASC, task_id ASC""",
+                (
+                    team_id,
+                    LEGACY_MIGRATION_REQUESTER,
+                    STATE_QUEUED,
+                    STATE_CLAIMED,
+                    STATE_HANDED_BACK,
+                ),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
     def list_dirty_team_view_rows(self, team_id: str, *, limit: int = 200) -> list[TeamTaskCustodyRecord]:
         """Return rows whose latest SQL state has not yet been mirrored to ``UA1_TEAM_VIEW_<team>``."""
 

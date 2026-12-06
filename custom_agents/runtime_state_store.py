@@ -17,6 +17,7 @@ from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import (
     DeferredMessageSnapshotRow,
     RuntimeTaskCancellationRow,
+    StableAgentIdentityRow,
     TaskRuntimeSnapshotRow,
     TeamCustodyGuardState,
     create_runtime_state_repository,
@@ -291,4 +292,107 @@ class RuntimeStateStore:
         return self._repository.get_task_cancellation(
             team_id=team_id,
             task_id=task_id,
+        )
+
+    def get_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+    ) -> Optional[StableAgentIdentityRow]:
+        return self._repository.get_stable_agent_identity(
+            team_id=team_id,
+            identity_slot=identity_slot,
+        )
+
+    def get_stable_agent_identity_by_agent_id(
+        self,
+        *,
+        team_id: str,
+        agent_id: str,
+    ) -> Optional[StableAgentIdentityRow]:
+        return self._repository.get_stable_agent_identity_by_agent_id(
+            team_id=team_id,
+            agent_id=agent_id,
+        )
+
+    def list_stable_agent_identities(
+        self,
+        *,
+        team_id: str,
+        status: Optional[str] = None,
+    ) -> List[StableAgentIdentityRow]:
+        return self._repository.list_stable_agent_identities(
+            team_id=team_id,
+            status=status,
+        )
+
+    def claim_or_get_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        host_runtime: str,
+        named_agent_type: str,
+        role: str,
+        candidate_agent_id: str,
+        now: Optional[str] = None,
+    ) -> StableAgentIdentityRow:
+        return self._repository.claim_or_get_stable_agent_identity(
+            team_id=team_id,
+            identity_slot=identity_slot,
+            host_runtime=host_runtime,
+            named_agent_type=named_agent_type,
+            role=role,
+            candidate_agent_id=candidate_agent_id,
+            now=now,
+        )
+
+    def reassign_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        host_runtime: str,
+        named_agent_type: str,
+        role: str,
+        new_agent_id: str,
+        now: Optional[str] = None,
+    ) -> tuple[Optional[StableAgentIdentityRow], StableAgentIdentityRow]:
+        return self._repository.reassign_stable_agent_identity(
+            team_id=team_id,
+            identity_slot=identity_slot,
+            host_runtime=host_runtime,
+            named_agent_type=named_agent_type,
+            role=role,
+            new_agent_id=new_agent_id,
+            now=now,
+        )
+
+    def retire_stable_agent_identity(
+        self,
+        *,
+        team_id: str,
+        identity_slot: str,
+        now: Optional[str] = None,
+    ) -> Optional[StableAgentIdentityRow]:
+        return self._repository.retire_stable_agent_identity(
+            team_id=team_id,
+            identity_slot=identity_slot,
+            now=now,
+        )
+
+    def retire_unconfigured_stable_agent_identities(
+        self,
+        *,
+        team_id: str,
+        active_slots: Sequence[str],
+        role: str = "worker",
+        now: Optional[str] = None,
+    ) -> List[StableAgentIdentityRow]:
+        return self._repository.retire_unconfigured_stable_agent_identities(
+            team_id=team_id,
+            active_slots=active_slots,
+            role=role,
+            now=now,
         )

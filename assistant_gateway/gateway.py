@@ -735,6 +735,12 @@ def _team_commands(
     ``references`` is the gateway's people copy writer, which makes a person's copy current
     before their command (assistant_gateway.people_directory_sync)."""
 
+    def _record_team_services_reply() -> None:
+        cache = getattr(getattr(runtime, "message_host", None), "team_view_tasks", None)
+        recorder = getattr(cache, "record_team_services_seen", None)
+        if callable(recorder):
+            recorder()
+
     return GatewayTeamCommandService(
         team_services=team_services
         or MessageHostTeamServices(
@@ -748,6 +754,7 @@ def _team_commands(
         references=references,
         request_ids=new_request_id,
         logger=logger,
+        on_reply=_record_team_services_reply,
     )
 
 
@@ -960,7 +967,14 @@ def _gateway_protocol1_work_bridge(
 
     def _identity_provider() -> Any:
         host = getattr(message_host, "host", None)
-        identity = getattr(host, "identity", None)
+        live = getattr(host, "live", None)
+        identity = getattr(live, "identity", None) if live is not None else None
+        if identity is None and host is not None:
+            # Support test doubles that expose ``host.identity`` directly without ``host.live``.
+            try:
+                identity = getattr(host, "identity", None)
+            except AssertionError:
+                identity = None
         if identity is None or not getattr(message_host, "_joined", False):
             raise GatewayHostUnavailable("The gateway has not joined the installation yet.")
         return identity
@@ -1555,6 +1569,9 @@ class UserGateway:
         self.stored_data = _stored_data(
             config, state_store=self.state_store, access_inbox=self.access_inbox, person_changes=person_changes
         )
+        team_view_cache = getattr(
+            getattr(resolved_manager_runtime, "message_host", None), "team_view_tasks", None
+        )
         self._task_progress_service = GatewayTaskProgressService(
             settings=GatewayTaskProgressSettings(
                 default_session_key=config.user.default_session_key,
@@ -1572,6 +1589,8 @@ class UserGateway:
                 timeout_seconds=TASK_PROGRESS_STATUS_TIMEOUT_SECONDS,
             ),
             delivery_refs=schedule_delivery_refs,
+            team_view_cache=team_view_cache,
+            person_ref_resolver=ownership_bootstrap.people_directory.active_person_ref,
             logger=logger,
         )
         self._secure_broker = (
@@ -1694,6 +1713,8 @@ class UserGateway:
             private_authorizer=self._private_authorizer,
             delivery_refs=schedule_delivery_refs,
             blobs=_knowledge_blobs(resolved_manager_runtime, team=config.manager.team_id),
+            team_view_cache=team_view_cache,
+            person_ref_resolver=ownership_bootstrap.people_directory.active_person_ref,
             logger=logger,
         )
         self.manager_transitions = GatewayManagerTransitionApplication(

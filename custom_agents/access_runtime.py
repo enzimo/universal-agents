@@ -361,6 +361,68 @@ def verified_meta_person_id(
     return identity.person_id
 
 
+def verified_meta_team_view_scope(
+    agent: Any,
+    meta: Any,
+    *,
+    valid_at: Any = None,
+    reached_at: Any = None,
+) -> tuple[str | None, str | None]:
+    """Return ``(person_ref, request_id)`` from ``meta``'s verified authority token only (C03).
+
+    Returns ``(None, None)`` when ``meta`` carries no valid signed authority token, and
+    ``(None, request_id)`` for verified system work. Unverified message fields such as
+    ``canonical_user_id`` or ``chat_id`` are never consulted.
+    """
+
+    try:
+        access = runtime_access(agent)
+        identity = _resolve_meta(access, meta, valid_at=valid_at, reached_at=reached_at)
+    except (IdentityRejected, ValueError, RuntimeError):
+        return None, None
+
+    request_id = identity.context_id or None
+    if not identity.person_id:
+        return None, request_id
+
+    person_ref: str | None = None
+    people_store = getattr(access.verifier, "_people", None) or (
+        getattr(access.service, "store", None) if access.service is not None else None
+    )
+    team_person_fn = getattr(people_store, "team_person", None)
+    if callable(team_person_fn):
+        try:
+            person_record = team_person_fn(access.team_id, identity.person_id)
+            raw_ref = getattr(person_record, "person_ref", None)
+            if isinstance(raw_ref, str) and raw_ref.strip():
+                person_ref = raw_ref.strip()
+        except Exception:
+            person_ref = None
+
+    if person_ref is None:
+        gateway_context = getattr(meta, "gateway_context", None)
+        schedule_run = getattr(gateway_context, "schedule_run", None) if gateway_context is not None else None
+        permit_token = (
+            schedule_run.get("permit")
+            if isinstance(schedule_run, Mapping)
+            else getattr(schedule_run, "permit", None)
+        )
+        raw_token = (
+            (getattr(gateway_context, "task_context", None) if gateway_context is not None else None)
+            or permit_token
+        )
+        if isinstance(raw_token, Mapping):
+            raw_person = raw_token.get("person")
+            if isinstance(raw_person, str) and raw_person.strip():
+                person_ref = raw_person.strip()
+        elif raw_token is not None:
+            raw_person = getattr(raw_token, "person", None)
+            if isinstance(raw_person, str) and raw_person.strip():
+                person_ref = raw_person.strip()
+
+    return person_ref, request_id
+
+
 async def ensure_meta_issuer_known(agent: Any, meta: Any) -> bool:
     """Fetch any missing issuer certificate or stale revocations for ``meta``'s token/permit before sync checks (C12)."""
 

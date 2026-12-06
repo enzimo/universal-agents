@@ -183,6 +183,7 @@ class HostPartitionTracker:
         self._usable_snapshot: frozenset[int] = frozenset()
         self._owned_snapshot: frozenset[int] = frozenset()
         self._released_snapshot: dict[int, OwnedPartition] = {}
+        self._records_snapshot: dict[int, OwnedPartition] = {}
         self._rejected_snapshot: frozenset[int] = frozenset()
         self._partition_count_snapshot: int = self.partition_count
 
@@ -221,6 +222,18 @@ class HostPartitionTracker:
     def partition_count_snapshot(self) -> int:
         with self._snapshot_lock:
             return self._partition_count_snapshot
+
+    def partition_record(self, partition: int) -> Optional[OwnedPartition]:
+        """Thread-safe verified ``partition_owner`` record for ``partition``, or ``None`` if unowned."""
+
+        with self._snapshot_lock:
+            return self._records_snapshot.get(int(partition))
+
+    def partition_records_snapshot(self) -> dict[int, OwnedPartition]:
+        """Thread-safe copy of all verified ``partition_owner`` records currently held."""
+
+        with self._snapshot_lock:
+            return dict(self._records_snapshot)
 
     def on_change(self, listener: Callable[[], None]) -> None:
         self._listeners.append(listener)
@@ -481,6 +494,7 @@ class HostPartitionTracker:
         with self._snapshot_lock:
             self._owned_snapshot = owned
             self._released_snapshot = released
+            self._records_snapshot = dict(self._records)
             self._rejected_snapshot = rejected
             self._usable_snapshot = usable
             self._partition_count_snapshot = count

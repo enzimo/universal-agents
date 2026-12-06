@@ -115,6 +115,7 @@ from custom_messages.wire.frame import Receiver, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.contract_files import transport as contract_transport
+from custom_agents.stable_agent_identity import agent_host_runtime as agent_host_runtime
 from custom_transport.protocol1.host_partitions import (
     PARTITION_COMPONENT_PREFIX,
     PARTITION_CREDENTIAL_TOO_LARGE_CODE,
@@ -203,15 +204,6 @@ _DEPARTURE_CHECKS: set[asyncio.Task[None]] = set()
 # What an agent answers on its address: the operation's kind, and the handler that runs on
 # the agent's own loop with the agent and the verified request.
 AgentHandler = Callable[[Any, VerifiedFrame], Coroutine[Any, Any, dict[str, Any]]]
-
-
-def agent_host_runtime(label: str) -> str:
-    """A startup agent process's host id, from its label (``Type`` or ``Type#<n>``): ``agent-Type-<n>``."""
-
-    # Labels use '#' for replicas; replacing it with '-' collided with real type names.
-    digest = hashlib.sha256(label.encode()).hexdigest()[:16]
-    readable = _NOT_IN_TOKEN.sub("_", label)[:40]
-    return f"agent-{readable}-{digest}"
 
 
 def lead_host_profile(team: str, agent_types: Iterable[str], session_limit: int) -> HostProfile:
@@ -372,6 +364,8 @@ class AgentProcessHost:
     _cleanup_needed: bool = True
     # The team's live agents (module docstring).
     team_agents: Optional[TeamAgents] = None
+    # Verified 5-entry UA1_TEAM_VIEW_<team> watcher for turn digests and roster lookups.
+    team_view_reader: Optional[Any] = None
     event_handlers: dict[str, AgentHandler] = field(default_factory=dict)
     # Partition ownership tracking, partition-scoped IDs, and handover steps 2-3 (A3, A4).
     partitions: Optional[HostPartitionTracker] = None
@@ -903,6 +897,10 @@ class AgentProcessHost:
             tracker.on_change(self._wake_partitions)
             self._spawn(lambda: tracker.run(stop), "partition_watch")
             self._spawn(lambda: self._partition_coordinator(stop), "partition_coordinator")
+            from custom_agents.team_view_reader import TeamViewReader
+
+            reader = self.team_view_reader = TeamViewReader(self.team, logger=self.logger)
+            self._spawn(lambda: reader.run(self.host, stop), "team_view_reader")
         self._spawn(lambda: team_agents.run(stop), "team_view")
         self._spawn(self._serve_events, "team_events")
         self._joined.set()
@@ -1256,9 +1254,14 @@ class AgentProcessHost:
             return
         hosted = self.agents.get(session.agent)
         if hosted is not None:
-            # An opening can already be stored before its reply fills hosted.session.
-            # Agent ids are new for each run; an attached id belongs to this run.
-            return
+            if hosted.session == session.session:
+                # A stable agent ID keeps its current session open while closing any older session.
+                return
+            if hosted.session is None:
+                # An opening can already be stored before its reply fills hosted.session;
+                # re-arm cleanup so any genuinely older session for this agent is closed on upkeep (F8).
+                self._cleanup_needed = True
+                return
         # A completed close is cheap to repeat and also finishes a failed placement removal.
         self._pending_closes[session.session] = (session.agent, "failed")
         await self._try_close(session.session)
@@ -2630,10 +2633,12 @@ def _bind_adapter_connection(host: AgentProcessHost, adapter: Any) -> Any:
 
 
 async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
-    """Before subscribing or attaching a lead/startup agent, draw its auto-generated ID inside an owned partition.
+    """Before subscribing or attaching a lead/startup agent, resolve its stable partition-scoped ID.
 
     Explicit operator-pinned IDs (``"id" in agent.model_fields_set``) and dynamically launched
     workers (``agent._worker_launch is not None``, already drawn at launch time) keep their ID.
+    Configured agents (TeamLead and configured startup workers) read their persisted active ID
+    before waiting on partitions so slow partition startup never falls back to a random ID (C12).
     """
 
     host = process_host()
@@ -2646,22 +2651,126 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         host.ensure_started(nc)
     else:
         host.ensure_started(None, adapter=adapter)
+
+    from custom_agents.stable_agent_identity import (
+        get_persisted_active_stable_agent_id,
+        resolve_stable_agent_id,
+    )
+
+    host_runtime = str(getattr(getattr(host, "profile", None), "runtime", "") or "")
+    persisted = await asyncio.to_thread(
+        get_persisted_active_stable_agent_id,
+        agent,
+        host_runtime=host_runtime,
+    )
     usable = await host.wait_for_usable_partition()
-    if not usable or host.partitions is None:
-        return
-    count = host.partitions.partition_count_snapshot
-    current_id = str(getattr(agent, "id", "") or "")
-    if current_id and agent_partition(host.team, current_id, count) in usable:
-        return
-    try:
-        new_agent_id = host.draw_agent_id(prefix="agent")
-    except Exception:
-        host.logger.warning(
-            "Could not draw a partition-scoped startup agent ID; keeping initial ID. "
-            "event=agent_host_startup_id_fallback agent=%s",
-            getattr(agent, "id", None),
-            exc_info=True,
-        )
+
+    if persisted is not None:
+        # C12 + C17: Always adopt the persisted ID provisionally so a slow start never keeps a
+        # random boot ID, and whenever the host has joined (or finishes joining) run
+        # resolve_stable_agent_id even if wait_for_usable_partition() returned empty so
+        # pending/lost partition classification and atomic reassignment (C01/C14) run before attach.
+        if host.partitions is None and host.loop is not None and not host.loop.is_closed() and host._joined is not None:
+            async def _wait_for_join() -> None:
+                assert host._joined is not None and host._stop is not None
+                if not host._joined.is_set() and not host._stop.is_set() and not host._drain_started.is_set():
+                    await _first_of(host._joined, host._drain_started, host._stop)
+
+            should_exit = getattr(agent, "_should_exit", None)
+            if isinstance(should_exit, asyncio.Event) and should_exit.is_set():
+                return
+            try:
+                join_future = asyncio.run_coroutine_threadsafe(_wait_for_join(), host.loop)
+                wrapped_join = asyncio.wrap_future(join_future)
+                if isinstance(should_exit, asyncio.Event):
+                    exit_task: asyncio.Task[Any] = asyncio.create_task(should_exit.wait())
+                    wait_set: set[asyncio.Future[Any]] = {wrapped_join, exit_task}
+                    try:
+                        done, pending = await asyncio.wait(
+                            wait_set,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not exit_task.done():
+                            exit_task.cancel()
+                            try:
+                                await exit_task
+                            except asyncio.CancelledError:
+                                pass
+                    if should_exit.is_set() and wrapped_join not in done:
+                        join_future.cancel()
+                        for task in pending:
+                            task.cancel()
+                        return
+                    if wrapped_join in done:
+                        wrapped_join.result()
+                else:
+                    await wrapped_join
+            except Exception:
+                host.logger.warning(
+                    "Could not wait for host join before stable agent ID resolution; keeping persisted ID. "
+                    "event=stable_agent_id_join_wait_failed team=%s slot=%s persisted_agent_id=%s",
+                    host.team,
+                    persisted.identity_slot,
+                    persisted.agent_id,
+                    exc_info=True,
+                )
+            if isinstance(should_exit, asyncio.Event) and should_exit.is_set():
+                return
+        if host.partitions is None:
+            new_agent_id = persisted.agent_id
+            host.logger.info(
+                "Adopted persisted stable agent ID before host partition tracker was ready. "
+                "event=stable_agent_id_adopted_before_partitions team=%s slot=%s agent_id=%s",
+                host.team,
+                persisted.identity_slot,
+                new_agent_id,
+            )
+        else:
+            try:
+                resolution = await resolve_stable_agent_id(agent, host, logger=host.logger)
+            except Exception:
+                host.logger.error(
+                    "Failed to resolve persisted stable agent ID; refusing silent fallback to a random ID. "
+                    "event=stable_agent_id_resolution_failed team=%s slot=%s persisted_agent_id=%s",
+                    host.team,
+                    persisted.identity_slot,
+                    persisted.agent_id,
+                    exc_info=True,
+                )
+                raise
+            new_agent_id = resolution.agent_id if resolution is not None else persisted.agent_id
+    else:
+        if not usable or host.partitions is None:
+            return
+        try:
+            resolution = await resolve_stable_agent_id(agent, host, logger=host.logger)
+        except Exception:
+            host.logger.warning(
+                "Could not persist initial stable agent ID; falling back to partition-scoped draw. "
+                "event=stable_agent_id_resolution_failed agent=%s",
+                getattr(agent, "id", None),
+                exc_info=True,
+            )
+            resolution = None
+        if resolution is not None:
+            new_agent_id = resolution.agent_id
+        else:
+            count = host.partitions.partition_count_snapshot
+            current_id = str(getattr(agent, "id", "") or "")
+            if current_id and agent_partition(host.team, current_id, count) in usable:
+                return
+            try:
+                new_agent_id = host.draw_agent_id(prefix="agent")
+            except Exception:
+                host.logger.warning(
+                    "Could not draw a partition-scoped startup agent ID; keeping initial ID. "
+                    "event=agent_host_startup_id_fallback agent=%s",
+                    getattr(agent, "id", None),
+                    exc_info=True,
+                )
+                return
+    if new_agent_id == str(getattr(agent, "id", "") or ""):
         return
     adopt = getattr(agent, "_adopt_agent_id", None)
     if callable(adopt):

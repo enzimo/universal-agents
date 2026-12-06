@@ -1,4 +1,13 @@
-"""Hand a dead agent's unfinished work to a new agent of the same type.
+"""Hand a permanently retired or gone agent's unfinished work to a new agent of the same type.
+
+With stable agent IDs (11A.6, ``custom_agents.stable_agent_identity``), configured startup
+agents keep their ``agent_id`` across restarts and reclaim their own saved work directly.
+Orphaned-work takeover stays strictly for permanently retired/gone agents and ephemeral
+workers: an active (non-retired) configured stable identity whose latest proof of life is
+within ``owner_gone_after_seconds`` is deferred so a brief restart is never stolen by an
+ephemeral replacement. Configured slots removed from configuration are retired at startup
+(``stable_agent_identity.retire_removed_configured_slots``) so their work is taken over
+without waiting.
 
 Why: an agent's saved work (``active_task_runtime``) is adopted only by an agent
 of the same team and type when that agent starts (``runtime_recovery``). On-demand
@@ -87,6 +96,12 @@ from custom_agents.agent_liveness import (
     parse_utc,
     retain_decisions,
 )
+from custom_agents.stable_agent_identity import (
+    MAX_TAKEOVER_ATTEMPTS,
+    TAKEOVER_RETRY_DELAYS_SECONDS,
+    is_restarting_active_stable_agent,
+    takeover_request_id,
+)
 from storage.agent_launch_repository import ACTIVE_LAUNCH_STATES, AgentLaunchRepository
 from custom_agents.contract_drain_state import is_contract_draining
 
@@ -94,13 +109,6 @@ logger = logging.getLogger(__name__)
 
 # How often the lead looks for dead owners holding unfinished work.
 TAKEOVER_CHECK_SECONDS = 60.0
-# How long the lead waits after replacement attempt n ended before attempt n+1,
-# for n = 1 to 4; after the fifth it gives up. Refusals use the same delays, then
-# the last one for good. Fixed: a work stream at its consumer limit or a
-# provider's brief refusal clears within that span, a broken definition does
-# not, and the 60-second check already paces passes.
-TAKEOVER_RETRY_DELAYS_SECONDS = (60.0, 300.0, 900.0, 3600.0)
-MAX_TAKEOVER_ATTEMPTS = len(TAKEOVER_RETRY_DELAYS_SECONDS) + 1
 _TERMINAL_STATE_VALUES = frozenset({"completed", "failed", "cancelled", "abandoned"})
 
 # The logged-once key of a dead owner whose person is not known.
@@ -132,10 +140,6 @@ class _OwnerMemory:
     # The latest proof of life read for it (a heartbeat lasts only until the
     # lead prunes its status row, about ten minutes after it died).
     alive_at: datetime | None = None
-
-
-def takeover_request_id(owner_agent_id: str, attempt: int) -> str:
-    return f"takeover:{owner_agent_id}:{attempt}"
 
 
 def takeover_step(attempts: Mapping[int, AgentLaunchV1], now: datetime) -> TakeoverStep:
@@ -209,6 +213,7 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
     by_id = {record.launch_id: record for record in launches}
     found = []
     decided: list[str] = []
+    deferred_owners: set[str] = set()
     for row in agent.task_manager.runtime_state_store.peek_task_runtime_by_team(agent.team_id):
         agent_type = row.owner_named_agent_type
         if row.owner_agent_id == agent.id or not agent_type or agent_type == TEAM_ARCHITECT_AGENT_TYPE:
@@ -222,6 +227,17 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
         )
         if not liveness.gone:
             continue
+        alive_at = _latest(parse_utc(row.updated_at), liveness.last_seen)
+        if is_restarting_active_stable_agent(
+            agent,
+            row.owner_agent_id,
+            updated_at=parse_utc(row.updated_at),
+            last_seen=liveness.last_seen,
+            now=now,
+        ):
+            deferred_owners.add(row.owner_agent_id)
+            _log_deferred_stable_agent(agent, row.owner_agent_id, agent_type, [r.task_id for r in unfinished])
+            continue
         person = _person_for(agent, row.owner_agent_id, unfinished, launches)
         found.append(
             {
@@ -231,12 +247,13 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
                 "tasks": len(unfinished),
                 "task_ids": [record.task_id for record in unfinished],
                 # Its latest proof of life: last save or last heartbeat (what a give-up covers).
-                "alive_at": _latest(parse_utc(row.updated_at), liveness.last_seen),
+                "alive_at": alive_at,
                 "attempts": _attempt_records(agent, row.owner_agent_id, person, by_id),
             }
         )
     # Owners with no unfinished work left are not decided again: forget them.
     retain_decisions(agent, LivenessPurpose.REPLACEMENT_PASS, decided)
+    agent._orphaned_work_deferred_owners = deferred_owners
     return found
 
 
@@ -255,13 +272,36 @@ def _launch_takeover(agent: Any, owner: dict[str, Any], attempt: int) -> Any:
     )
 
 
-def _owner_memory(agent: Any, owners: list[dict[str, Any]]) -> dict[str, _OwnerMemory]:
-    """This process's memory per dead owner, kept only for owners still holding work."""
+def _log_deferred_stable_agent(
+    agent: Any,
+    owner_agent_id: str,
+    agent_type: str,
+    task_ids: Sequence[str],
+) -> None:
     memory: dict[str, _OwnerMemory] | None = getattr(agent, "_orphaned_work_takeovers", None)
     if memory is None:
         memory = {}
         agent._orphaned_work_takeovers = memory
-    current = {owner["owner_agent_id"] for owner in owners}
+    _log_once(
+        memory.setdefault(owner_agent_id, _OwnerMemory()),
+        "deferred:stable_agent",
+        agent._logger.info,
+        "Deferred orphaned-work takeover for an active configured stable agent within its restart grace. "
+        "event=orphaned_work_takeover_deferred_stable_agent owner_agent_id=%s agent_type=%s task_ids=%s",
+        owner_agent_id,
+        agent_type,
+        list(task_ids),
+    )
+
+
+def _owner_memory(agent: Any, owners: list[dict[str, Any]]) -> dict[str, _OwnerMemory]:
+    """This process's memory per dead owner, kept only for owners still holding work (including deferred stable owners, F11)."""
+    memory: dict[str, _OwnerMemory] | None = getattr(agent, "_orphaned_work_takeovers", None)
+    if memory is None:
+        memory = {}
+        agent._orphaned_work_takeovers = memory
+    deferred: set[str] = set(getattr(agent, "_orphaned_work_deferred_owners", None) or ())
+    current = {owner["owner_agent_id"] for owner in owners} | deferred
     for gone in [owner_id for owner_id in memory if owner_id not in current]:
         del memory[gone]
     return memory

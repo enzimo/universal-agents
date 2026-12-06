@@ -367,6 +367,7 @@ class Protocol1DurableOutbox:
         self._in_flight: dict[str, _InFlightSlot] = {}
         self._wakeup = asyncio.Event()
         self._drainer_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._pending_unsigned_generation: int = 0
 
     @property
     def repository(self) -> Protocol1DurableOutboxRepository:
@@ -534,6 +535,40 @@ class Protocol1DurableOutbox:
         """Wake the background drainer after an entry was inserted in a caller's transaction."""
 
         self._signal_wakeup()
+
+    @property
+    def pending_unsigned_generation(self) -> int:
+        """Monotonic counter incremented whenever a pre-join unsigned receipt is persisted (C29)."""
+
+        return self._pending_unsigned_generation
+
+    def save_pending_unsigned_receipt(
+        self,
+        receipt_id: str,
+        payload: Mapping[str, Any],
+        *,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        """Persist an unsigned delivery receipt for signing once the host joins and wake the drainer (C26, C29)."""
+
+        self._repo.save_pending_unsigned_receipt(
+            self.owner_scope,
+            receipt_id,
+            payload,
+            now_utc=now_utc if now_utc is not None else self._clock(),
+        )
+        self._pending_unsigned_generation += 1
+        self._signal_wakeup()
+
+    def list_pending_unsigned_receipts(self, *, limit: int = 100) -> list[tuple[str, dict[str, Any]]]:
+        """Return up to ``limit`` persisted pre-join unsigned receipts for this outbox's owner scope (C26, C29)."""
+
+        return self._repo.list_pending_unsigned_receipts(self.owner_scope, limit=limit)
+
+    def delete_pending_unsigned_receipt(self, receipt_id: str) -> None:
+        """Remove a persisted pre-join unsigned receipt after it has been signed and enqueued (C26, C29)."""
+
+        self._repo.delete_pending_unsigned_receipt(self.owner_scope, receipt_id)
 
     def prepare_entry(
         self,
@@ -883,12 +918,15 @@ class Protocol1DurableOutbox:
         kind: str,
         idempotency_key: str,
         build_entry: Callable[[], Awaitable[IdempotentOutboxEntry] | IdempotentOutboxEntry],
+        publish_now: bool = True,
     ) -> PublishAttemptResult:
         """Reuse a published or active outbox entry for ``idempotency_key``, else lazily sign, enqueue, and publish.
 
         Checks published and active rows in one query before invoking ``build_entry``, and
         deduplicates transactionally against both published and active rows inside ``enqueue``
         so concurrent drainers or callers cannot sign and publish a duplicate frame (F10 / CON-5 / ARC-2).
+        When ``publish_now=False`` (for example, while the NATS client is disconnected/reconnecting, C27),
+        persists the signed row and wakes the background drainer without blocking on a publish timeout.
         """
 
         existing = await asyncio.to_thread(
@@ -898,7 +936,7 @@ class Protocol1DurableOutbox:
             idempotency_key=idempotency_key,
         )
         if existing is not None:
-            return await self._result_for_existing_idempotent_entry(existing)
+            return await self._result_for_existing_idempotent_entry(existing, publish_now=publish_now)
 
         built = build_entry()
         if inspect.isawaitable(built):
@@ -925,7 +963,17 @@ class Protocol1DurableOutbox:
             deduplicate_published=True,
         )
         if stored.message_id != new_entry.message_id:
-            return await self._result_for_existing_idempotent_entry(stored)
+            return await self._result_for_existing_idempotent_entry(stored, publish_now=publish_now)
+
+        if not publish_now:
+            self._signal_wakeup()
+            return PublishAttemptResult(
+                entry=stored,
+                status=stored.status,
+                published=False,
+                expired=False,
+                reason="disconnected_deferred",
+            )
 
         completed_cleanly = False
         try:
@@ -939,6 +987,8 @@ class Protocol1DurableOutbox:
     async def _result_for_existing_idempotent_entry(
         self,
         entry: DurableOutboxEntry,
+        *,
+        publish_now: bool = True,
     ) -> PublishAttemptResult:
         if entry.status == STATUS_PUBLISHED:
             return PublishAttemptResult(
@@ -946,6 +996,15 @@ class Protocol1DurableOutbox:
                 status=entry.status,
                 published=True,
                 expired=False,
+            )
+        if not publish_now:
+            self._signal_wakeup()
+            return PublishAttemptResult(
+                entry=entry,
+                status=entry.status,
+                published=False,
+                expired=(entry.status == STATUS_EXPIRED),
+                reason=entry.last_logged_reason or entry.last_error_code or "disconnected_deferred",
             )
         now = self._clock()
         if entry.next_attempt_at_utc > now and entry.effective_expires_at_utc > now:
@@ -1506,6 +1565,7 @@ class Protocol1DurableOutbox:
         *,
         poll_interval_seconds: float = DEFAULT_DRAIN_POLL_SECONDS,
         batch_limit: int = 100,
+        on_drain_tick: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         """Continuously drain due outbox entries until ``stop`` is set; transient errors never stop the loop."""
 
@@ -1514,6 +1574,8 @@ class Protocol1DurableOutbox:
             while not stop.is_set():
                 self._wakeup.clear()
                 try:
+                    if on_drain_tick is not None:
+                        await on_drain_tick()
                     await self.drain_once(limit=batch_limit)
                 except Exception:
                     self._logger.exception(

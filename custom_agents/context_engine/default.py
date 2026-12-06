@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -55,6 +57,10 @@ def _no_person_role_context(_meta: MessageMeta) -> str:
     return ""
 
 
+def _no_team_view_context(_meta: MessageMeta) -> Any:
+    return ""
+
+
 @dataclass
 class ContextEngineAdapters:
     build_request_time_context: Callable[[MessageMeta], str]
@@ -72,6 +78,9 @@ class ContextEngineAdapters:
     # TeamLead's line naming the verified person's team role, for guidance only
     # (custom_agents.person_role_context.person_role_context); empty for others.
     build_person_role_context: Callable[[MessageMeta], str] = _no_person_role_context
+    # Person-scoped, change-only UA1_TEAM_VIEW_<team> digest
+    # (custom_agents.team_view_reader.team_view_digest_for_agent); returns text or TeamViewDigestResult.
+    build_team_view_context: Callable[[MessageMeta], Any] = _no_team_view_context
 
 
 class DefaultContextEngine:
@@ -133,6 +142,12 @@ class DefaultContextEngine:
         self.thread_renderer = BudgetedThreadContextRenderer(
             config=self._thread_renderer_config(thread_window, saved_outputs),
             estimate_tokens=self.estimate_tokens,
+        )
+        # C21: Cache the assembled team-view digest per turn so provider-overflow retries
+        # (recovery_attempt > 0) reuse the same digest instead of losing it after commit.
+        self._team_view_retry_lock = threading.Lock()
+        self._team_view_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
+            OrderedDict()
         )
 
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
@@ -280,6 +295,41 @@ class DefaultContextEngine:
             pinned=True,
             source="UniversalAgent._build_team_routing_prompt_context",
         )
+
+        team_view_commit: Optional[Callable[[], None]] = None
+        team_view_text = ""
+        team_view_turn_key = (
+            request.execution_task_id,
+            getattr(request.incoming_header, "message_id", None),
+            getattr(request.incoming_meta, "correlation_id", None),
+        )
+        team_view_has_turn_key = any(part is not None for part in team_view_turn_key)
+        if "team_view_context" not in degraded_sections:
+            cached_retry_digest: Optional[str] = None
+            if int(request.recovery_attempt or 0) > 0 and team_view_has_turn_key:
+                with self._team_view_retry_lock:
+                    cached_retry_digest = self._team_view_retry_cache.get(team_view_turn_key)
+            if cached_retry_digest is not None:
+                team_view_text = cached_retry_digest
+            else:
+                raw_team_view = self.adapters.build_team_view_context(request.identity_meta)
+                if isinstance(raw_team_view, str):
+                    team_view_text = raw_team_view
+                elif raw_team_view is not None:
+                    team_view_text = str(getattr(raw_team_view, "text", "") or "")
+                    maybe_commit = getattr(raw_team_view, "commit", None)
+                    if callable(maybe_commit):
+                        team_view_commit = maybe_commit
+            if team_view_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="team_view_context",
+                    text=team_view_text,
+                    priority=32,
+                    pinned=False,
+                    source="team_view_reader.team_view_digest_for_agent",
+                )
 
         if isinstance(request.incoming_content, Task) and request.incoming_content.task_type == MessageMetaType.REQUEST:
             if request.isolated_recovery_task or request.plan_step_task:
@@ -560,6 +610,16 @@ class DefaultContextEngine:
                 continue
             if plugin_result is not None:
                 assembly = plugin_result
+        # C07 + C21: Advance the team-view digest cursor only after assembly succeeds, and
+        # remember the rendered digest for this turn so provider-overflow retries keep it.
+        if team_view_commit is not None:
+            team_view_commit()
+        if "team_view_context" not in degraded_sections and team_view_text and team_view_has_turn_key:
+            with self._team_view_retry_lock:
+                self._team_view_retry_cache[team_view_turn_key] = team_view_text
+                self._team_view_retry_cache.move_to_end(team_view_turn_key)
+                while len(self._team_view_retry_cache) > 64:
+                    self._team_view_retry_cache.popitem(last=False)
         return assembly
 
     def compact(

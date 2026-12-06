@@ -6,8 +6,10 @@ raises ``TransportReconnectingError`` (the gateway's runtime passes it on as
 ``GatewayMessageServerReconnecting``) and nothing is sent. A person who sent a
 command or a chat message gets the same not-sent reply as a new request
 (``tests/test_gateway_message_server_reconnecting.py``); work no person waits on
-is kept for a later pass or, for a delivery receipt, logged and dropped so the
-delivered message is not delivered again.
+is kept for a later pass, and delivery receipts are handed to the protocol 1
+work bridge so durable outboxes persist them for retry on reconnect (a bridge
+without a durable outbox that refuses the send logs and drops the receipt so the
+delivered message is not delivered again).
 """
 
 from __future__ import annotations
@@ -217,10 +219,10 @@ async def test_deferred_messages_released_while_reconnecting_are_delivered_once_
 
 
 @pytest.mark.asyncio
-async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_when_disconnected(
+async def test_deferred_delivery_marks_all_items_before_receipts_and_hands_to_bridge_when_disconnected(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """F10: multi-item digest marks every item delivered before receipts, and skips publish when disconnected."""
+    """F10 + B2: multi-item digest marks every item delivered before receipts, and still hands receipts to the bridge while disconnected."""
 
     import asyncio
 
@@ -265,7 +267,9 @@ async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_
     assert due_at_first_receipt == [0]
     assert repository.get_due_deliveries() == []
 
-    # When the manager client is disconnected, receipts are dropped immediately without sending.
+    # B2: Even when the transport reports disconnected, receipts are still handed to the
+    # protocol 1 work bridge so durable outboxes persist them for retry; a bridge without a
+    # durable outbox that raises GatewayMessageServerReconnecting still logs and does not stall.
     for text in ("four", "five"):
         repository.add_deferred_delivery(
             session_key="session_alpha",
@@ -290,5 +294,5 @@ async def test_deferred_delivery_marks_all_items_before_receipts_and_skips_wait_
         await disconnected_app.release_due()
 
     assert repository.get_due_deliveries() == []
-    assert disconnected_lead.attempts == 0
+    assert disconnected_lead.attempts == 2
     assert caplog.text.count("event=gateway_delivery_receipt_not_sent") == 2
