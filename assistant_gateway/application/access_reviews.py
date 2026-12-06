@@ -69,11 +69,15 @@ DECIDED_WORDS = {
 }
 # The status of a request a person approved that was refused when applied.
 REFUSED_STATUS = AccessRequestStatus.REFUSED.value
+# Matches access_control.requests.CUSTODY_MOVE_WITHDRAWAL_CODE (kept literal here so
+# lightweight chat adapter hosts do not pull in access_control/storage).
+TASK_MOVED_STATUS = "task_moved"
 CLOSED_TEXT = {
     AccessRequestStatus.GRANTED.value: "This request was already approved.",
     AccessRequestStatus.DENIED.value: "This request was already denied.",
     AccessRequestStatus.REFUSED.value: "This request was approved, but it could not be applied, so nothing was given.",
     AccessRequestStatus.WITHDRAWN.value: "This request is no longer waiting: its task ended.",
+    TASK_MOVED_STATUS: "This request is no longer waiting: the task moved to another agent, which asks again if it needs to.",
 }
 
 
@@ -159,6 +163,7 @@ __all__ = [
     "DECIDED_WORDS",
     "NOT_LINKED_TEXT",
     "REFUSED_STATUS",
+    "TASK_MOVED_STATUS",
     "WEB_CHANGE_CHOICE_LABELS",
     "WEB_PROPOSAL_CHOICE_LABELS",
     "WEB_REVIEW_CHOICE_LABELS",

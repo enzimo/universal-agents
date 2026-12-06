@@ -1549,8 +1549,10 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
         worker_1 = _real_agent(storage_settings, agent_id="worker_1")
         worker_1._running_turns = {}
 
-        released_callbacks: list[str] = []
-        worker_1.task_manager.add_task_release_callback(released_callbacks.append)
+        released_callbacks: list[tuple[str, str | None]] = []
+        worker_1.task_manager.add_task_release_callback(
+            lambda task_id, reason=None: released_callbacks.append((task_id, reason))
+        )
         interrupted: list[str] = []
 
         async def _interrupt(_a: Any, *, root_task_id: str, **_kw: Any) -> Any:
@@ -1598,9 +1600,9 @@ def test_c28_custody_moved_release_callbacks_per_reason_and_unconfirmed_skips_re
 
         # Delegated-stop callbacks ran ONLY for reassigned, withdrawn, cancelled — NOT adopted_elsewhere!
         assert set(released_callbacks) == {
-            f"task_confirmed_{CUSTODY_MOVED_REASSIGNED}",
-            f"task_confirmed_{CUSTODY_MOVED_WITHDRAWN}",
-            f"task_confirmed_{CUSTODY_MOVED_CANCELLED}",
+            (f"task_confirmed_{CUSTODY_MOVED_REASSIGNED}", CUSTODY_MOVED_REASSIGNED),
+            (f"task_confirmed_{CUSTODY_MOVED_WITHDRAWN}", CUSTODY_MOVED_WITHDRAWN),
+            (f"task_confirmed_{CUSTODY_MOVED_CANCELLED}", CUSTODY_MOVED_CANCELLED),
         }
 
         # Unconfirmed tasks (awaiting_custody=True) must NOT run notify_task_released OR custody_loss.release_tasks.

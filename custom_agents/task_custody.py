@@ -26,6 +26,7 @@ from functools import partial
 from typing import Any, Optional
 
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness
+from storage.team_custody_repository import STATE_CLAIMED
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +106,79 @@ async def check_admission(agent: Any, task_id: str, msg_meta: Any) -> CustodyDec
     return decision
 
 
+def authoritatively_holds_custody(agent: Any, task_id: str) -> bool:
+    """Whether ``team_services_task_custody`` explicitly names ``agent`` as the active holder of ``task_id``.
+
+    Unlike ``holds_task_custody`` (which treats tasks without a custody row as
+    locally held), this check returns False when no custody row exists, when
+    ``team_id`` is empty, or when the store cannot be read. Used before
+    confirm-time cleanup withdraws another holder's waiting requests.
+    """
+
+    info = agent.task_manager.get_task_info(task_id)
+    if info is None or getattr(info, "awaiting_custody", False):
+        return False
+    team_id = str(getattr(agent, "team_id", "") or "")
+    if not team_id:
+        return False
+    runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+    get_states = getattr(runtime_store, "get_team_custody_states", None)
+    if not callable(get_states):
+        return False
+    try:
+        states = get_states(team_id, [task_id])
+    except Exception as exc:  # noqa: BLE001 - fail closed; never withdraw another holder's request
+        logger.warning(
+            "Could not verify authoritative task custody; skipping predecessor request cleanup. "
+            "event=task_custody_check_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            agent.id,
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        return False
+    row = states.get(task_id)
+    if row is None:
+        return False
+    state, holder_agent_id, stop_requested = row
+    return state == STATE_CLAIMED and holder_agent_id == agent.id and not stop_requested
+
+
+def holds_task_custody(agent: Any, task_id: str) -> bool:
+    """Whether this agent currently holds custody of ``task_id`` (run on the task lane).
+
+    Reads authoritative ``team_services_task_custody`` via
+    ``RuntimeStateStore.get_team_custody_states``. Tasks with no custody row
+    (local non-protocol1 tasks or locally-started scheduled runs) count as held
+    while present locally and not ``awaiting_custody``. Fails closed on store
+    errors so a stale holder never rebinds or recovers a moved task.
+    """
+
+    info = agent.task_manager.get_task_info(task_id)
+    if info is None or getattr(info, "awaiting_custody", False):
+        return False
+    team_id = str(agent.team_id or "")
+    if not team_id:
+        return True
+    try:
+        states = agent.task_manager.runtime_state_store.get_team_custody_states(team_id, [task_id])
+    except Exception as exc:  # noqa: BLE001 - fail closed; the next recovery pass tries again
+        logger.warning(
+            "Could not verify task custody; skipping recovery for this pass. "
+            "event=task_custody_check_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            agent.id,
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        return False
+    row = states.get(task_id)
+    if row is None:
+        return True
+    state, holder_agent_id, stop_requested = row
+    return state == STATE_CLAIMED and holder_agent_id == agent.id and not stop_requested
+
+
 def log_dropped_copy(agent: Any, task_id: str, reason: str, holder_agent_id: Optional[str]) -> None:
     agent._logger.warning(
         "Dropped a copy of a task another agent holds. event=task_copy_dropped_held_elsewhere "
@@ -124,8 +198,10 @@ __all__ = [
     "CUSTODY_HOLDER_GONE",
     "CUSTODY_MINE",
     "CustodyDecision",
+    "authoritatively_holds_custody",
     "check_admission",
     "decide_admission",
     "holder_gone",
+    "holds_task_custody",
     "log_dropped_copy",
 ]

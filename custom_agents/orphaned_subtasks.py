@@ -165,7 +165,7 @@ async def stop_left_out_delegations(agent: Any, left_out: Sequence[Any]) -> None
     await _send_moved_stops(agent, left_out)
 
 
-def _released_task_stops(agent: Any, task_id: str) -> None:
+def _released_task_stops(agent: Any, task_id: str, _reason: str | None = None) -> None:
     """Stop the pending delegated work of a task another agent took over (task lane).
 
     The release callback (``TaskManager.add_task_release_callback``): the task

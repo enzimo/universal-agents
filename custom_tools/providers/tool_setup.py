@@ -141,7 +141,12 @@ class _Start:
         )
         repository = run_repository(self.agent)
         run = repository.create(run)
-        if needs_workflow(run.pieces):
+        existing_workflow = self._existing_workflow(run)
+        if existing_workflow is not None:
+            attached = self._attach_existing_workflow(run, existing_workflow, repository=repository)
+            if attached != run:
+                run = repository.save(attached)
+        elif needs_workflow(run.pieces):
             run = repository.save(self._publish(run, names, extra_steps))
         run = repository.save(settle(self._ask_for_access(run)))
         complete_access_steps(self.agent, run)
@@ -155,8 +160,81 @@ class _Start:
         )
         return run
 
+    def _existing_workflow(self, run: Any) -> Any | None:
+        """An open workflow already tracking this task for the same person, if any."""
+
+        from custom_agents.access_workflows import workflow_service_for
+
+        service = workflow_service_for(self.agent)
+        existing = [
+            wf
+            for wf in service.repository.for_task(task_id=run.task_id, team_id=run.team_id)
+            if wf.owner_person_id == run.person_id
+        ]
+        return existing[0] if existing else None
+
+    def _attach_existing_workflow(self, run: Any, workflow: Any, *, repository: Any) -> Any:
+        """Attach ``run`` to an existing task workflow when pieces link or the run needs a workflow.
+
+        After a custody move (``custody.moved`` ``reassigned``), the new team lead
+        starts a fresh ``set_up_tools`` run with a new tool call id on the same
+        task. Each ``PIECE_ACCESS`` piece is re-linked to its matching open
+        unblocked ``capability`` step so ``complete_access_steps`` closes the step
+        once the new request is approved, without touching manual ``work`` steps
+        or denied steps. A single-piece run whose piece matches no step stays
+        unattached, and attaching to an already-announced workflow marks
+        ``workflow_announced=True`` so chat does not repeat the workflow notice.
+        """
+
+        from custom_agents.access_workflows import workflow_service_for
+        from custom_agents.tool_setup_runs import PIECE_ACCESS, needs_workflow, piece_step_id
+        from custom_messages.contracts.access_workflow_v2 import OPEN_STEP_STATES
+
+        service = workflow_service_for(self.agent)
+        requested_level = AccessLevel(run.level)
+        updated_pieces = []
+        linked_any = False
+        for piece in run.pieces:
+            if piece.kind == PIECE_ACCESS and piece.workflow_step_id is None:
+                step = workflow.step(piece_step_id(piece))
+                if (
+                    step is not None
+                    and step.kind == "capability"
+                    and step.state in OPEN_STEP_STATES
+                    and not step.blocked_by_person
+                    and any(
+                        item.tool_id == piece.tool_id and item.level is requested_level
+                        for item in step.tool_access
+                    )
+                    and service.denied_request_id(step) is None
+                ):
+                    piece = piece.model_copy(update={"workflow_step_id": step.step_id})
+                    linked_any = True
+            updated_pieces.append(piece)
+        if not linked_any and not needs_workflow(run.pieces):
+            return run
+        earlier_runs = repository.for_task(team_id=run.team_id, task_id=run.task_id)
+        already_announced = (
+            not workflow.idempotency_key.startswith(f"{run.task_id}:set_up_tools:")
+            or any(
+                item.run_id != run.run_id
+                and item.workflow_id == workflow.workflow_id
+                and item.workflow_announced
+                for item in earlier_runs
+            )
+        )
+        note = "This task already has a workflow; setup pages show on its steps that expect them."
+        return run.model_copy(
+            update={
+                "workflow_id": workflow.workflow_id,
+                "workflow_announced": already_announced or not needs_workflow(run.pieces),
+                "pieces": tuple(updated_pieces),
+                "notes": (*run.notes, note),
+            }
+        )
+
     def _publish(self, run: Any, names: dict[str, str], extra_steps: list[dict[str, Any]]) -> Any:
-        """One access workflow for the run (none when the task already has one)."""
+        """One access workflow for the run."""
 
         from custom_agents.access_runtime import verified_context_id
         from custom_agents.access_workflows import WorkflowRequester, workflow_service_for
@@ -165,10 +243,6 @@ class _Start:
         from custom_tools.runtime_context import active_task_context
 
         service = workflow_service_for(self.agent)
-        existing = service.repository.for_task(task_id=run.task_id, team_id=run.team_id)
-        if existing:
-            note = "This task already has a workflow; setup pages show on its steps that expect them."
-            return run.model_copy(update={"workflow_id": existing[0].workflow_id, "notes": (*run.notes, note)})
         listed = ", ".join(names.get(tool_id, tool_id) for tool_id in run.tool_ids)
         proposal, run = workflow_proposal(
             run,
