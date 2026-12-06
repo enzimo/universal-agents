@@ -63,6 +63,11 @@ from storage.team_custody_repository import (
     is_untransferred_legacy_migration,
 )
 from team_services.blobs import BlobService
+from team_services.decisions_ahead import (
+    DecisionAheadValidationError,
+    serialize_decisions_ahead,
+    validate_decisions_ahead,
+)
 from team_services.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
@@ -484,6 +489,30 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         else None
     )
 
+    decisions_authorized = bool(
+        sender_is_team_services
+        or sender_is_scheduler
+        or (sender_is_lead_host and session_role == "lead")
+    )
+    raw_decisions = work.get("decisions_ahead")
+    try:
+        validated_decisions = validate_decisions_ahead(
+            raw_decisions,
+            sender_authorized=decisions_authorized,
+        )
+    except DecisionAheadValidationError as exc:
+        _LOGGER.warning(
+            "Refused task.request copy with invalid or unauthorized work.decisions_ahead. "
+            "event=team_custody_decisions_ahead_refused team=%s task_id=%s runtime=%s roles=%s error=%s",
+            team_id,
+            task_id or "-",
+            verified.frame.issuer.runtime,
+            sorted(cert_roles),
+            exc,
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=task_id or None) from exc
+    decisions_ahead_json = serialize_decisions_ahead(validated_decisions)
+
     # Protocol1DurableOutbox signs the primary frame's message_id into the work.team
     # copy's causation_id so delivery.refused (which names the primary message_id) can
     # be bound strictly to the request team_services recorded (F1 / C17 / C20).
@@ -533,6 +562,7 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         has_reassignment=has_reassignment,
         reassignment_prior_holder=reassignment_prior_holder,
         reassignment_handback_id=reassignment_handback_id,
+        decisions_ahead_json=decisions_ahead_json,
     )
 
 

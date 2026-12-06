@@ -340,6 +340,7 @@ def build_delegated_task_request_body(
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     reassignment: Optional[TaskRedispatchNoticeV1] = None,
+    decisions_ahead: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -376,6 +377,15 @@ def build_delegated_task_request_body(
         work["delivery_mode"] = delivery_mode
     if root_request_blob_ref is not None:
         work["root_request"] = dict(root_request_blob_ref)
+    if decisions_ahead:
+        from team_services.decisions_ahead import validate_decisions_ahead
+
+        validated_decisions = validate_decisions_ahead(
+            list(decisions_ahead),
+            sender_authorized=True,
+        )
+        if validated_decisions:
+            work["decisions_ahead"] = [entry.to_wire_dict() for entry in validated_decisions]
 
     inline_instructions = str(instructions or "")
     if len(inline_instructions) > LONG_TEXT_MAX:

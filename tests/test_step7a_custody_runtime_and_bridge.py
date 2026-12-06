@@ -3186,19 +3186,32 @@ async def test_f19_delegated_blob_offloading_respects_utf8_byte_budget_on_reques
     heavy_utf8_text = ("\x01" * 31_000) + "END"
     assert len(heavy_utf8_text) <= 32_768
 
-    # 1. Delegated task.request offloads to work.root_request blob and round-trips!
+    # 1. Schedule-origin task.request offloads to work.root_request blob and round-trips,
+    # while lead delegation (origin="delegation") refuses oversized instructions instead of
+    # clobbering work.root_request (Phase 4 Step 4 C05 / CG-4).
     req_task = Task(
         task_id="task_f19_req",
         parent_task_id="root_f19",
         task_type=MessageMetaType.REQUEST,
         problem_statement=heavy_utf8_text,
     )
+    with pytest.raises(ValueError, match="inline frame budget"):
+        await bridge.send_delegated_task_request(
+            task=req_task,
+            target_kind="agent",
+            target_id="worker_1",
+            root_task_id="root_f19",
+            origin="delegation",
+            reply_target="agent",
+            reply_id=lead_agent,
+            authority=auth,
+        )
     await bridge.send_delegated_task_request(
         task=req_task,
         target_kind="agent",
         target_id="worker_1",
         root_task_id="root_f19",
-        origin="delegation",
+        origin="schedule_run",
         reply_target="agent",
         reply_id=lead_agent,
         authority=auth,

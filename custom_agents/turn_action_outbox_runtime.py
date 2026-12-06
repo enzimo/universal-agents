@@ -165,6 +165,10 @@ def _validate_manager_mediated_worker_delegation(self, action: TurnAction) -> No
                            "Finish locally or report that this work needs the restarted team.")
     if getattr(self, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
         return
+    if action.decisions_ahead:
+        raise RuntimeError(
+            "Only TeamArchitect (the team lead) may set decisions_ahead on delegated tasks."
+        )
     if (
         action.manager_escalation is not None
         and action.target_named_agent_type == TEAM_ARCHITECT_AGENT_TYPE
@@ -184,6 +188,7 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
             to_agent_name=action.target_agent_name,
             requester_type=action.requester_type,
             manager_escalation=action.manager_escalation,
+            decisions_ahead=action.decisions_ahead,
         )
         # A delegation is always a new task, so its id is generated, never taken
         # from the model: task ids are team-wide keys (one custody row per task,

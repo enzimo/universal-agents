@@ -273,6 +273,13 @@ class MessageMeta(BaseModel):
         default=None,
         description="Decoded read-only root request text for delegated workers (CG-4), rendered inside content fences.",
     )
+    decisions_ahead: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description=(
+            "Optional pre-approved team-lead decisions_ahead entries attached to a delegated "
+            "Protocol 1 task.request (work.decisions_ahead)."
+        ),
+    )
 
     model_config = ConfigDict(extra="allow")
 

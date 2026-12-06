@@ -909,6 +909,17 @@ _SECURE_CREDENTIAL_COLLECTION_REQUEST_DESCRIPTION = (
 )
 # One id as a model names it: surrounding spaces removed, never empty.
 DelegatedAttachmentId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+DecisionAheadKind = Literal[
+    "forward_result_to_person",
+    "forward_progress_to_person",
+    "forward_steering_to_holders",
+]
+DELEGATION_DECISIONS_AHEAD_DESCRIPTION = (
+    "Optional pre-approved code-only actions for team_services on this delegated task: "
+    "'forward_result_to_person' (forward the subtask's result directly to the person if no other subtasks remain), "
+    "'forward_progress_to_person' (forward progress updates to the person), or "
+    "'forward_steering_to_holders' (record steering forwarding ahead). Team lead only."
+)
 
 
 class ModelDelegateTaskAction(_ModelTurnSchemaBase):
@@ -935,9 +946,14 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         max_length=INVENTORY_LIMIT,
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION,
     )
+    decisions_ahead: Optional[List[DecisionAheadKind]] = Field(
+        default=None,
+        max_length=8,
+        description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
+    )
 
     @model_validator(mode="after")
-    def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
+    def validate_delegation_instructions_budget(self) -> "ModelManagerEscalationAction":
         from custom_agents.protocol1_delegation import LONG_TEXT_MAX
 
         if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
@@ -945,12 +961,21 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
                 f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
                 "shorten them or pass large content by reference via attachment_ids (A<n>)."
             )
+        if self.decisions_ahead is not None and len(set(self.decisions_ahead)) != len(self.decisions_ahead):
+            raise ValueError("decisions_ahead must not contain duplicate kinds.")
         return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":
+        from team_services.decisions_ahead import normalize_model_decisions_ahead
+
         target_named_agent_type = self.target_named_agent_type
         if self.manager_escalation is not None and not target_named_agent_type and not self.target_agent_name:
             target_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
+        normalized_decisions = (
+            normalize_model_decisions_ahead(self.decisions_ahead)
+            if self.decisions_ahead
+            else None
+        )
         return DelegateTaskAction(
             task=self.task.to_structured_task_payload(),
             target_named_agent_type=target_named_agent_type,
@@ -958,6 +983,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             check_back_after_minutes=self.check_back_after_minutes,
             manager_escalation=self.manager_escalation,
             attachment_ids=self.attachment_ids,
+            decisions_ahead=normalized_decisions,
         )
 
 
@@ -973,6 +999,7 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
         default=None,
         description="Worker escalation metadata for TeamArchitect.",
     )
+    decisions_ahead: SkipJsonSchema[None] = None
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -987,7 +1014,7 @@ class ModelManagerEscalationAction(_ModelTurnSchemaBase):
     escalation: ManagerEscalationContext = Field(description="Escalation metadata.")
 
     @model_validator(mode="after")
-    def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
+    def validate_delegation_instructions_budget(self) -> "ModelManagerEscalationAction":
         from custom_agents.protocol1_delegation import LONG_TEXT_MAX
 
         if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
@@ -1414,6 +1441,11 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         default=None,
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION + " Only for delegate_task.",
     )
+    decisions_ahead: Optional[List[DecisionAheadKind]] = Field(
+        default=None,
+        max_length=8,
+        description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION + " Only for delegate_task.",
+    )
     forward_subtask: Optional[str] = Field(
         default=None,
         description="Completed subtask label (e.g. S1) to forward verbatim (task_response only).",
@@ -1428,6 +1460,11 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
     def validate_action_payload(self) -> "FireworksModelTurnAction":
         if self.attachment_ids is not None and self.action_type != "delegate_task":
             raise ValueError("attachment_ids may only be set when action_type is delegate_task.")
+        if self.decisions_ahead is not None:
+            if self.action_type != "delegate_task":
+                raise ValueError("decisions_ahead may only be set when action_type is delegate_task.")
+            if len(set(self.decisions_ahead)) != len(self.decisions_ahead):
+                raise ValueError("decisions_ahead must not contain duplicate kinds.")
         if (self.forward_subtask is not None or self.note is not None) and self.action_type != "task_response":
             raise ValueError("forward_subtask and note may only be set when action_type is task_response.")
         if self.note is not None and not self.forward_subtask:
@@ -1577,6 +1614,7 @@ class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     )
     secure_credential_collection_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
     signup_automation_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    decisions_ahead: SkipJsonSchema[None] = None
 
 
 class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
@@ -1613,6 +1651,10 @@ class DelegateTaskAction(BaseModel):
         default=None,
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION,
     )
+    decisions_ahead: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
+    )
 
     @model_validator(mode="after")
     def validate_delegate_task(self) -> "DelegateTaskAction":
@@ -1620,6 +1662,11 @@ class DelegateTaskAction(BaseModel):
             raise ValueError("delegate_task requires task.task_type='request'.")
         if self.manager_escalation is not None and not self.target_named_agent_type and not self.target_agent_name:
             self.target_named_agent_type = TEAM_ARCHITECT_AGENT_TYPE
+        if self.decisions_ahead is not None:
+            from team_services.decisions_ahead import normalize_model_decisions_ahead
+
+            normalized = normalize_model_decisions_ahead(self.decisions_ahead)
+            self.decisions_ahead = normalized or None
         return self
 
 

@@ -3952,6 +3952,7 @@ class AgentProtocol1WorkBridge:
         reassignment_notice: Optional[TaskRedispatchNoticeV1] = None,
         attachments: Sequence[Mapping[str, Any]] = (),
         root_request_blob_ref: Optional[Mapping[str, Any]] = None,
+        decisions_ahead: Sequence[Mapping[str, Any]] = (),
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
@@ -3977,18 +3978,26 @@ class AgentProtocol1WorkBridge:
             else self._encode_task_attachments(task.attachments or ())
         )
         raw_instructions = str(task.problem_statement or "")
+        inline_replied: Any
         if origin == "delegation":
             # C05: Never encode oversized lead delegation instructions into work.root_request
             # or silently truncate them; propagate the original work.root_request untouched.
-            if len(raw_instructions) > _LONG_TEXT_MAX:
+            from custom_transport.protocol1.work_blobs import needs_root_request_blob
+
+            if len(raw_instructions) > _LONG_TEXT_MAX or needs_root_request_blob(
+                raw_instructions,
+                task.replied_message,
+                attachments=resolved_attachments,
+            ):
                 raise ValueError(
-                    f"Delegated task.request instructions ({len(raw_instructions)} chars) exceed {_LONG_TEXT_MAX}; "
+                    f"Delegated task.request instructions ({len(raw_instructions)} chars) exceed the inline frame budget "
+                    f"(max {_LONG_TEXT_MAX} chars / inline JSON byte limit); "
                     "pass large content by reference via attachment_ids (A<n>) or blob refs instead."
                 )
             inline_instructions = raw_instructions
             inline_replied = (
                 task.replied_message.model_dump(mode="json", exclude_none=True)
-                if hasattr(task.replied_message, "model_dump")
+                if task.replied_message is not None and hasattr(task.replied_message, "model_dump")
                 else (dict(task.replied_message) if isinstance(task.replied_message, Mapping) else None)
             )
             effective_root_blob = dict(root_request_blob_ref) if isinstance(root_request_blob_ref, Mapping) else None
@@ -3996,7 +4005,7 @@ class AgentProtocol1WorkBridge:
             inline_instructions = raw_instructions
             inline_replied = (
                 task.replied_message.model_dump(mode="json", exclude_none=True)
-                if hasattr(task.replied_message, "model_dump")
+                if task.replied_message is not None and hasattr(task.replied_message, "model_dump")
                 else (dict(task.replied_message) if isinstance(task.replied_message, Mapping) else None)
             )
             effective_root_blob = dict(root_request_blob_ref)
@@ -4033,6 +4042,7 @@ class AgentProtocol1WorkBridge:
             replied_message=inline_replied,
             attachments=resolved_attachments,
             reassignment=reassignment_notice,
+            decisions_ahead=decisions_ahead,
         )
         identity = self._identity_provider()
         audience = {
@@ -7151,6 +7161,12 @@ async def dispatch_agent_protocol1_outbound(
                             root_meta.root_request_blob_ref = dict(stored_ref)
                         except Exception:
                             pass
+        raw_decisions_ahead = getattr(meta, "decisions_ahead", None)
+        if raw_decisions_ahead and not (
+            getattr(agent, "is_team_lead", False)
+            or getattr(agent, "named_agent_type", None) == "TeamArchitect"
+        ):
+            raise RuntimeError("Only the team lead may attach decisions_ahead to a delegated task.request.")
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -7169,6 +7185,7 @@ async def dispatch_agent_protocol1_outbound(
             time_zone=getattr(meta, "request_timezone", None),
             reassignment_notice=getattr(meta, "redispatch_notice", None),
             root_request_blob_ref=propagated_root_blob,
+            decisions_ahead=raw_decisions_ahead or (),
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,

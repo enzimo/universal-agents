@@ -246,7 +246,8 @@ _SELECT_COLUMNS = """
     ended_at,
     request_paused,
     request_paused_at,
-    request_pause_reason
+    request_pause_reason,
+    decisions_ahead_json
 """
 
 
@@ -323,6 +324,19 @@ class TeamTaskCustodyRecord:
     request_paused: bool = False
     request_paused_at: Optional[datetime] = None
     request_pause_reason: Optional[str] = None
+    decisions_ahead_json: Optional[str] = None
+
+    @property
+    def decisions_ahead(self) -> tuple[dict[str, Any], ...]:
+        if not self.decisions_ahead_json:
+            return ()
+        try:
+            loaded = json.loads(self.decisions_ahead_json)
+            if isinstance(loaded, list):
+                return tuple(dict(item) for item in loaded if isinstance(item, Mapping))
+        except (ValueError, TypeError):
+            pass
+        return ()
 
     @property
     def stop_requested(self) -> bool:
@@ -409,6 +423,7 @@ class NewTaskCustodyRequest:
     has_reassignment: bool = False
     reassignment_prior_holder: Optional[str] = None
     reassignment_handback_id: Optional[str] = None
+    decisions_ahead_json: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -517,6 +532,9 @@ def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
         request_paused_at=_opt_parse_utc(row["request_paused_at"]),
         request_pause_reason=(
             None if row["request_pause_reason"] is None else str(row["request_pause_reason"])
+        ),
+        decisions_ahead_json=(
+            None if row["decisions_ahead_json"] is None else str(row["decisions_ahead_json"])
         ),
     )
 
@@ -710,6 +728,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             request_paused INTEGER NOT NULL DEFAULT 0,
             request_paused_at TEXT,
             request_pause_reason TEXT,
+            decisions_ahead_json TEXT,
             PRIMARY KEY (team_id, task_id)
         )"""
     )
@@ -719,6 +738,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused_at", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_pause_reason", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "decisions_ahead_json", "TEXT")
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_holder "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, holder_agent_id)"
@@ -1643,9 +1663,10 @@ class TeamCustodyRepository:
                             custody_token, custody_sequence, custody_window_json, authority_token_json,
                             person_ref, schedule_id, objective_id, delivery_ref, conversation_id,
                             team_view_sequence, team_view_dirty, team_view_delete_after,
-                            copy_expires_at, created_at, claimed_at, updated_at, ended_at
+                            copy_expires_at, created_at, claimed_at, updated_at, ended_at,
+                            decisions_ahead_json
                         ) VALUES (
-                            {", ".join([p] * 36)}
+                            {", ".join([p] * 37)}
                         ) ON CONFLICT (team_id, task_id) DO NOTHING""",
                     (
                         req.team_id,
@@ -1684,6 +1705,7 @@ class TeamCustodyRepository:
                         None,
                         now_text,
                         initial_ended_at,
+                        req.decisions_ahead_json,
                     ),
                 )
                 if int(inserted.rowcount or 0) == 1:
