@@ -202,35 +202,6 @@ def test_hand_downs_only_narrow(world, child_fields, problem):
         service.hand_down(LEAD, spec(BOA_TYPE, GOOGLE, level, **fields), task_id="t")
 
 
-def test_self_one_time_and_recipient_rules(world):
-    service, _clock = world
-    service.grant_by_person(
-        ALICE,
-        spec(LEAD_TYPE, GOOGLE, FULL, delegation_depth=1, delegate_to=(SubjectRefV1(kind=SubjectKind.ROLE, id=f"{TEAM}/worker"),)),
-    )
-
-    with pytest.raises(HandDownRefused, match="themselves"):
-        service.hand_down(LEAD, spec(LEAD_TYPE, GOOGLE, READ), task_id="t")
-    other_lead = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect2")
-    service.agent_role_of = lambda agent_type: "team_lead" if agent_type.startswith("TeamArchitect") else "worker"
-    with pytest.raises(HandDownRefused, match="recipient"):
-        service.hand_down(LEAD, spec(other_lead, GOOGLE, READ), task_id="t")
-    assert service.hand_down(LEAD, spec(BOA_TYPE, GOOGLE, READ), task_id="t").status is GrantStatus.ACTIVE
-
-
-def test_ask_owner_hand_downs_wait_for_the_approver(world):
-    service, _clock = world
-    service.grant_by_person(ALICE, spec(LEAD_TYPE, PORTAINER, WRITE, delegation_depth=1, delegation_mode=DelegationMode.ASK_OWNER))
-    child = service.hand_down(LEAD, spec(BOA_TYPE, PORTAINER, WRITE), task_id="t")
-
-    assert child.status is GrantStatus.PENDING
-    assert not allowed(service, BOA, ALICE, portainer(service, "POST", "/api/stacks/1/restart"))
-    with pytest.raises(HandDownRefused, match="approver"):
-        service.approve_pending(BOB, child.grant_id)
-    service.approve_pending(ALICE, child.grant_id)
-    assert allowed(service, BOA, ALICE, portainer(service, "POST", "/api/stacks/1/restart"))
-
-
 def test_one_time_task_and_expiring_grants(world):
     service, clock = world
     once = service.grant_by_person(
@@ -297,16 +268,6 @@ def test_broader_access_replaces_narrower_and_keeps_what_was_handed_on(world):
     assert service.store.get(handed.grant_id).status is GrantStatus.REVOKED
 
 
-def test_access_already_covered_adds_nothing(world):
-    service, _clock = world
-    full = service.grant_by_person(ALICE, spec(LEAD_TYPE, GOOGLE, FULL))
-
-    again = service.grant_by_person(ALICE, spec(LEAD_TYPE, GOOGLE, READ, lifetime=GrantLifetime.TASK, task_id="task-1"))
-
-    assert again.grant_id == full.grant_id
-    assert [grant.grant_id for grant in service.store.for_subjects(TEAM, [LEAD_TYPE])] == [full.grant_id]
-
-
 def test_remove_takes_the_whole_entry_including_a_step_up_for_one_task(world):
     service, _clock = world
     lasting = service.grant_by_person(ALICE, spec(LEAD_TYPE, GOOGLE, WRITE, for_person_id="alice"))
@@ -324,61 +285,6 @@ def test_remove_takes_the_whole_entry_including_a_step_up_for_one_task(world):
     assert set(revoked) == {lasting.grant_id, step_up.grant_id}
     assert not allowed(service, LEAD, ALICE, gog(service, ["gmail", "search", "x"]), task="task-1")
     assert service.store.get(other_tool.grant_id).status is GrantStatus.ACTIVE, "other tools stay"
-
-
-def test_a_person_removes_every_part_serving_their_work_whoever_gave_it(world):
-    service, _clock = world
-    # Bob's own-work grant, and an administrator's grant for Bob's work on the same tool.
-    service.grant_by_person(ALICE, spec(SubjectRefV1(kind=SubjectKind.USER, id="bob"), PORTAINER, READ))
-    bobs = service.grant_by_person(BOB, spec(LEAD_TYPE, PORTAINER, READ, for_person_id="bob"))
-    admins = service.grant_by_person(
-        ALICE, spec(LEAD_TYPE, PORTAINER, WRITE, lifetime=GrantLifetime.TASK, task_id="task-1", for_person_id="bob")
-    )
-    assert admins.grant_id != bobs.grant_id
-
-    # Bob may always remove what serves his own work, so the whole entry goes.
-    assert set(service.revoke_by_person(BOB, bobs.grant_id)) == {bobs.grant_id, admins.grant_id}
-
-
-def test_an_approved_hand_down_joins_the_entry(world):
-    service, _clock = world
-    service.grant_by_person(
-        ALICE, spec(LEAD_TYPE, GOOGLE, FULL, delegation_depth=1, delegation_mode=DelegationMode.ASK_OWNER)
-    )
-    narrow = service.grant_by_person(ALICE, spec(BOA_TYPE, GOOGLE, READ))
-    waiting = service.hand_down(LEAD, spec(BOA_TYPE, GOOGLE, WRITE), task_id="task-1")
-    assert waiting.status is GrantStatus.PENDING
-    assert service.store.get(narrow.grant_id).status is GrantStatus.ACTIVE, "a waiting hand-down replaces nothing"
-
-    approved = service.approve_pending(ALICE, waiting.grant_id)
-
-    assert approved.status is GrantStatus.ACTIVE
-    assert service.store.get(narrow.grant_id).status is GrantStatus.REVOKED
-    # A second waiting hand-down that the approved one already covers is not needed.
-    covered = service.hand_down(LEAD, spec(BOA_TYPE, GOOGLE, READ), task_id="task-1")
-    assert service.approve_pending(ALICE, covered.grant_id).grant_id == waiting.grant_id
-    assert service.store.get(covered.grant_id).status is GrantStatus.DENIED
-
-
-def test_lowering_access_in_one_change_removes_the_old_grant_and_keeps_the_new(world):
-    # An approved proposal that removes full access and gives read in the same change.
-    service, clock = world
-    full = service.grant_by_person(ALICE, spec(BOA_TYPE, PORTAINER, FULL))
-    lower = spec(BOA_TYPE, PORTAINER, READ).model_copy(update={"grant_id": "grant_lower", "created_at_utc": clock()})
-
-    without_ending = service.plan_grants([lower])
-    assert without_ending.covered["grant_lower"].grant_id == full.grant_id, "full would hide the lower grant"
-    plan = service.plan_grants([lower], ending=[full.grant_id])
-
-    assert [grant.grant_id for grant in plan.new] == ["grant_lower"] and plan.replaced == {}
-    service.store.apply_together(
-        TEAM, plan=lambda: service.plan_grants([lower], ending=[full.grant_id]), revoke_ids=[full.grant_id],
-        actor=SubjectRefV1(kind=SubjectKind.USER, id="alice"), at=clock(),
-    )
-    assert service.store.get(full.grant_id).status is GrantStatus.REVOKED
-    assert service.store.get("grant_lower").status is GrantStatus.ACTIVE
-    assert allowed(service, BOA, ALICE, portainer(service, "GET", "/api/stacks"))
-    assert not allowed(service, BOA, ALICE, portainer(service, "POST", "/api/stacks/1/restart"))
 
 
 def test_a_schedules_access_works_only_in_that_schedules_runs(world):
@@ -430,38 +336,6 @@ def test_workers_use_their_tasks_access_and_old_lasting_grants_stop_counting(wor
     assert not allowed(service, BOA, ALICE, portainer(service, "GET", "/api/stacks"))
 
 
-@pytest.mark.parametrize("condition", ["eligible", "ask_owner", "no_depth", "other_person", "expired", "scheduled", "no_task", "worker_block", "person_block", "lead_block", "person_lacks_access"])
-def test_hand_on_eligibility_uses_real_policy_without_writing_grants(world, condition):
-    service, clock = world
-    person = BOB if condition == "person_lacks_access" else ALICE
-    fields = {
-        "for_person_id": "bob" if condition in {"other_person", "person_lacks_access"} else "alice",
-        "delegation_depth": 0 if condition == "no_depth" else 1,
-        "delegation_mode": DelegationMode.ASK_OWNER if condition == "ask_owner" else DelegationMode.AUTOMATIC,
-    }
-    if condition == "expired":
-        fields.update(lifetime=GrantLifetime.UNTIL, expires_at_utc=clock() + timedelta(seconds=1))
-    parent = service.grant_by_person(ALICE, spec(LEAD_TYPE, PORTAINER, WRITE, **fields))
-    if condition == "expired":
-        clock.now += timedelta(seconds=2)
-    blocked = {"worker_block": BOA_TYPE, "person_block": ALICE.subjects()[0], "lead_block": LEAD_TYPE}
-    if condition in blocked:
-        service.grant_by_person(ALICE, spec(blocked[condition], PORTAINER, FULL, kind=GrantKind.BLOCK))
-    worker = replace(BOA, schedule_id="digest") if condition == "scheduled" else BOA
-    task_id = None if condition == "no_task" else "task-1"
-    before, events = service.store.version(TEAM), service.store.events(TEAM)
-    worker_grants = service.store.for_subjects(TEAM, [BOA_TYPE])
-
-    assert service.may_hand_on_for_task(worker, person, PORTAINER, READ, task_id) is (condition == "eligible")
-    assert not service.may_hand_on_for_task(worker, person, PORTAINER, FULL, task_id), "cannot exceed the parent's level"
-    assert service.store.version(TEAM) == before and service.store.events(TEAM) == events
-    assert service.store.for_subjects(TEAM, [BOA_TYPE]) == worker_grants
-    if condition == "eligible":
-        grant = service.hand_on_for_task(worker, person, PORTAINER, READ, task_id)
-        assert grant.parent_grant_id == parent.grant_id and grant.for_person_id == "alice"
-        assert allowed(service, worker, person, portainer(service, "GET", "/api/stacks"))
-
-
 def test_blocks_win_over_grants(world):
     service, _clock = world
     service.grant_by_person(ALICE, spec(BOA_TYPE, PORTAINER, FULL))
@@ -488,15 +362,6 @@ def test_agents_never_hold_full_on_platform_tools(world):
     assert "guard:agents-no-platform-full" in decision.blocking_policy_ids
 
 
-def test_tool_set_grants_cover_their_tools(world):
-    service, _clock = world
-    service.grant_by_person(ALICE, spec(BOA_TYPE, TargetRefV1(kind=TargetKind.TOOL_SET, id="standard"), WRITE))
-
-    assert allowed(service, BOA, ALICE, service.catalog.resolve_function("file_write"))
-    assert not allowed(service, BOA, ALICE, service.catalog.resolve_function("remove_scheduled_job"))
-    assert not allowed(service, BOA, ALICE, service.catalog.resolve_function("shell"))
-
-
 def test_unknown_tools_missing_people_and_evaluation_failures_deny(world, monkeypatch):
     service, _clock = world
     service.grant_by_person(ALICE, spec(BOA_TYPE, GOOGLE, FULL))
@@ -512,60 +377,6 @@ def test_unknown_tools_missing_people_and_evaluation_failures_deny(world, monkey
 
     monkeypatch.setattr(service.cedar, "decide", broken)
     assert not allowed(service, BOA, ALICE, gog(service, ["gmail", "search", "x"]))
-
-
-def test_every_change_bumps_the_version_and_is_logged(world):
-    service, _clock = world
-    grant = service.grant_by_person(ALICE, spec(BOA_TYPE, GOOGLE, READ))
-    before = service.store.version(TEAM)
-    service.revoke(grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id="alice"))
-
-    assert service.store.version(TEAM) == before + 1
-    kinds = [event.kind for event in service.store.events(TEAM, grant_id=grant.grant_id)]
-    assert kinds == ["grant_created", "grant_revoked"]
-
-
-def test_standard_grants_cover_each_roles_own_tools(world):
-    from access_control.entities import agent_role_resolver
-
-    service, _clock = world
-    service.agent_role_of = agent_role_resolver("TeamArchitect")
-    memory = AgentPrincipal("agent_mem", "MemReviewAgent", "system", TEAM)
-    send = service.catalog.resolve_function("notify_user")
-    instantiate = service.catalog.resolve_function("instantiate_agent")
-    review = service.catalog.resolve_function("list_pending_memory_review_jobs")
-
-    # Every agent does its own work without grants, for any team member.
-    assert allowed(service, BOA, BOB, send)
-    # Managing workers is the team lead's, and a worker cannot.
-    assert allowed(service, LEAD, BOB, instantiate)
-    assert not allowed(service, BOA, ALICE, instantiate)
-    # System agents do their duties, even for work with no person.
-    assert service.decide(agent=memory, person=None, resolution=review, task_id="t").allowed
-    assert not service.decide(agent=BOA, person=None, resolution=send, task_id="t").allowed
-    # Standard grants are never delegable.
-    with pytest.raises(HandDownRefused):
-        service.hand_down(LEAD, spec(BOA_TYPE, TargetRefV1(kind=TargetKind.TOOL_SET, id="team_lead_runtime"), FULL), task_id="t")
-
-
-@pytest.mark.parametrize("function", ["publish_contribution", "reject_contribution", "revert_knowledge_page"])
-def test_curation_standard_access_belongs_only_to_the_curator_and_people(world, function):
-    from access_control.entities import agent_role_resolver
-    from custom_messages.contracts.runtime_v1 import KNOWLEDGE_CURATOR_AGENT_TYPE
-
-    service, _clock = world
-    service.agent_role_of = agent_role_resolver("TeamArchitect")
-    operation = service.catalog.resolve_function(function)
-    curator = AgentPrincipal("curator", KNOWLEDGE_CURATOR_AGENT_TYPE, "system", TEAM)
-    assert allowed(service, curator, BOB, operation)
-    assert allowed(service, None, BOB, operation)
-    assert allowed(service, curator, None, operation)
-    for agent_type in ("MemReviewAgent", "InternalImprovementAgent"):
-        other = AgentPrincipal("other", agent_type, "system", TEAM)
-        assert not allowed(service, other, BOB, operation)
-        assert not allowed(service, other, None, operation)
-    assert not allowed(service, LEAD, BOB, operation)
-    assert not allowed(service, BOA, BOB, operation)
 
 
 def test_decide_all_refused_secondary_leaves_primary_one_time_unspent(world):

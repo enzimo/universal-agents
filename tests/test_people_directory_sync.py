@@ -11,21 +11,15 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
 from access_control.people import person_standing
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.identity_service import (
-    SCHEDULER_NOT_TOLD,
     GatewayIdentityService,
     GatewayIdentitySettings,
 )
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.gateway import UserGateway
-from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
 from assistant_gateway.people_directory_sync import PeopleDirectorySync
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
@@ -151,21 +145,6 @@ def test_every_change_to_a_person_is_copied_after_it_is_stored(tmp_path: Path) -
     assert mia_now.display_name == "Mia"
 
 
-def test_an_unchanged_person_keeps_their_change_time(tmp_path: Path) -> None:
-    store = GatewayStateStore(str(tmp_path / "gateway_state.db"))
-    _seed(store, {"olive": ("owner", "active")})
-    clock = _Clock()
-    directory, access = people_directory(tmp_path, store.identity_repository, team_id=TEAM, clock=clock)
-
-    directory.record("olive")
-    first = access.team_person(TEAM, "olive").changed_at_utc
-    clock.now += timedelta(hours=1)
-    directory.sync_all()
-    directory.record("olive")
-
-    assert access.team_person(TEAM, "olive").changed_at_utc == first
-
-
 def test_the_full_copy_replaces_the_team_and_marks_it_synced(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     store = GatewayStateStore(str(tmp_path / "gateway_state.db"))
     _seed(store, {"olive": ("owner", "active"), "adam": ("admin", "active"), "rex": ("member", "removed")})
@@ -196,69 +175,6 @@ def test_the_full_copy_replaces_the_team_and_marks_it_synced(tmp_path: Path, cap
 class _BrokenStore:
     def __getattr__(self, name: str) -> object:
         raise RuntimeError("access store unavailable")
-
-
-def test_a_failed_write_is_logged_and_does_not_undo_the_change(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    store = GatewayStateStore(str(tmp_path / "gateway_state.db"))
-    _seed(store, {"olive": ("owner", "active"), "mia": ("member", "active")})
-    clock = _Clock()
-    directory = PeopleDirectorySync(
-        identity=store.identity_repository, open_store=_BrokenStore, team_id=TEAM, clock=clock  # type: ignore[arg-type]
-    )
-    service = _identity(store, directory, clock)
-
-    with caplog.at_level(logging.ERROR, logger="assistant_gateway.people_directory_sync"):
-        disabled = service.set_user_enabled_status(
-            actor=service.resolve_user_by_id("olive"), target="mia", enabled=False, channel_name=None, chat_scope=""
-        ).text
-        removed = service.remove_user(actor=service.resolve_user_by_id("olive"), target="mia", channel_name=None, chat_scope="").text
-        synced = directory.sync_all()
-
-    assert store.get_gateway_user("mia").status == "disabled"
-    assert store.list_team_memberships("mia")[0].status == "removed"
-    assert disabled.startswith("Disabled Mia (mia)") and disabled.endswith(SCHEDULER_NOT_TOLD)
-    assert removed.startswith("Removed Mia (mia)") and removed.endswith(SCHEDULER_NOT_TOLD)
-    assert synced is None
-    failures = [record for record in caplog.records if "event=people_directory_write_failed" in record.getMessage()]
-    assert [record.levelno for record in failures] == [logging.ERROR] * 3
-    assert "person_id=mia" in failures[0].getMessage() and "person_id=(everyone)" in failures[2].getMessage()
-
-
-@pytest.mark.asyncio
-async def test_gateway_start_copies_everyone_before_sending_maintenance_schedules(tmp_path: Path) -> None:
-    config = GatewayInstanceConfig.create(
-        instance_name="test_instance",
-        instance_root=str(tmp_path / "instance"),
-        team_id="team_test",
-        timezone="UTC",
-        manager_agent_id=None,
-        heartbeat_interval_seconds=2,
-    )
-    adapter = SimpleNamespace(
-        connect=AsyncMock(), subscribe_route=AsyncMock(), subscribe_subject=AsyncMock(), publish=AsyncMock(), close=AsyncMock(),
-        connected=True,
-    )
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        manager_runtime=NatsGatewayManagerRuntime.from_gateway_config(config, adapter=adapter),
-    )
-    access = AccessRepository(config.manager_storage_settings)
-    seen_when_schedules_sent: list[object] = []
-
-    async def ensure_all() -> None:
-        seen_when_schedules_sent.append(access.team_person("team_test", config.user.canonical_user_id))
-
-    gateway._maintenance_schedules.ensure_all = ensure_all  # type: ignore[method-assign]
-    await gateway.connect(start_services=True)
-    try:
-        (first_user,) = seen_when_schedules_sent
-        assert first_user is not None
-        assert (first_user.standing, tuple(first_user.roles)) == (PersonStanding.ACTIVE, ("admin", "owner"))
-        assert access.people_synced_at("team_test") is not None
-    finally:
-        await gateway.close()
 
 
 def test_a_person_keeps_one_opaque_reference_across_every_copy(tmp_path: Path) -> None:

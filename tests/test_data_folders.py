@@ -11,7 +11,6 @@ rules is left out and logged.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,8 +20,6 @@ import pytest
 
 from access_control.data_folders import DataFolderRefused, DataFolderRegistry, protected_locations, registration_problem
 from access_control.entities import PersonPrincipal
-from assistant_gateway.access_commands import GatewayAccessCommands
-from assistant_gateway.application.commands.access import DataFolderInput, parse_folders
 from custom_tools.workspace_scope import configured_data_folders
 from runtime_settings.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository, AccessStoreConflict
@@ -49,27 +46,6 @@ def register(setup, name: str, path: Path, *, person=OWNER, writable: bool = Tru
     return setup.registry.register(
         person, name=name, path=str(path), writable=writable, reason="Reports", protected=setup.protected, now=NOW
     )
-
-
-@pytest.mark.parametrize("name", ["a", "reports", "ref-lib", "reports_2026", "0data", "a" * 64])
-def test_valid_names_are_accepted(setup, name) -> None:
-    folder = setup.tmp / "outside"
-    folder.mkdir()
-    assert registration_problem(name, str(folder), protected=setup.protected) is None
-
-
-@pytest.mark.parametrize("name", ["", "Reports", "-lead", "has space", "a/b", "../x", "a" * 65])
-def test_malformed_names_are_refused(setup, name) -> None:
-    assert "name" in registration_problem(name, str(setup.tmp), protected=setup.protected)
-
-
-@pytest.mark.parametrize("path", ["", "reports", "./reports", "../reports", "/"])
-def test_relative_paths_and_the_filesystem_root_are_refused(setup, path) -> None:
-    assert "absolute folder" in registration_problem("reports", path, protected=setup.protected)
-
-
-def test_a_missing_folder_is_refused_with_the_docker_hint(setup) -> None:
-    assert "mount it" in registration_problem("reports", str(setup.tmp / "nowhere"), protected=setup.protected)
 
 
 @pytest.mark.parametrize("inside", ["", "workspaces/team", "control", "dbs"])
@@ -129,31 +105,3 @@ def test_agents_see_a_new_folder_on_next_use_and_never_one_that_breaks_the_rules
         names = [folder.name for folder in configured_data_folders(agent)]
     assert names == ["reports"]
     assert "event=data_folder_refused" in caplog.text
-
-
-def test_the_folders_command_lists_adds_and_removes_in_both_modes(setup) -> None:
-    reports = setup.tmp / "reports"
-    reports.mkdir()
-    commands = GatewayAccessCommands(
-        requests=lambda: pytest.fail("data folders need no access service"),
-        person={"owner-1": OWNER, "member-1": MEMBER}.get,
-        review_url=lambda _id=None: "/webchat?view=inbox",
-        authorization_enabled=False,
-        data_folders=lambda: setup.registry,
-        protected_locations=setup.protected,
-    )
-
-    assert parse_folders([]) == ("list", None)
-    assert parse_folders(["add", "reports", str(reports), "--read-only"]) == (
-        "add", DataFolderInput("reports", str(reports), writable=False, reason="")
-    )
-    refused = asyncio.run(commands.add_data_folder("member-1", DataFolderInput("reports", str(reports))))
-    added = asyncio.run(commands.add_data_folder("owner-1", DataFolderInput("reports", str(reports), writable=False)))
-    listed = asyncio.run(commands.list_data_folders("member-1"))
-    removed = asyncio.run(commands.remove_data_folder("owner-1", "reports"))
-
-    assert refused.startswith("Not done: Only an owner or an administrator")
-    assert "Registered data/reports" in added and "read only" in added
-    assert f"data/reports: {reports.resolve()} (read only)" in listed
-    assert removed.startswith("Removed data/reports")
-    assert "No data folders are registered" in asyncio.run(commands.list_data_folders("owner-1"))

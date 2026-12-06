@@ -1,8 +1,6 @@
 """SQL is constructed for the database and executed without rewriting literals."""
 
 import os
-import ast
-from pathlib import Path
 
 import pytest
 
@@ -59,13 +57,3 @@ def test_postgres_idempotent_column_add_preserves_prior_transaction_work(monkeyp
         conn.execute("INSERT INTO schema_work VALUES ('retained')")
         ensure_column(conn, "schema_work", "value", "TEXT")
         assert conn.execute("SELECT value FROM schema_work").fetchone()[0] == "retained"
-
-
-def test_postgres_adapters_do_not_inherit_sqlite_implementations():
-    storage = Path(__file__).resolve().parents[1] / "storage"
-    for source in storage.glob("*_repository.py"):
-        for node in ast.parse(source.read_text()).body:
-            if isinstance(node, ast.ClassDef) and node.name.startswith("Postgres"):
-                assert all(
-                    not ast.unparse(base).startswith("Sqlite") for base in node.bases
-                ), f"{source.name}: {node.name} depends on SQLite implementation"

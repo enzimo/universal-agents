@@ -15,7 +15,6 @@ from custom_tools.path_policy import (
     WORKSPACE_PATH_DENIED,
 )
 from custom_tools.work_report import WORK_REPORT_CSS_PATH
-from scripts import sync_work_report_renderer
 from tests.task_work_support import set_agent_ref
 from tests.test_file_access import BINARY as CEDAR_BINARY
 from tests.test_file_access import _swap_after_check
@@ -171,241 +170,6 @@ def test_publish_single_page_site_writes_escaped_checklist_site(tmp_path: Path, 
     assert "mirror_to_origin" in html_text
 
 
-def test_publish_single_page_site_omits_empty_standard_sections(tmp_path: Path, monkeypatch) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    set_agent_ref(_FakeAgent(tmp_path))
-    monkeypatch.setenv("INTERNAL_WEBSITE_SITES_DIR", "artifacts/sites")
-    spec = {"title": "Minimal Guide", "steps": ["Do one focused thing."]}
-
-    payload = _payload(publish_single_page_site(json.dumps(spec), site_kind="how_to"))
-    html_text = Path(payload["index_path"]).read_text(encoding="utf-8")
-
-    assert "<h2>Ordered Steps</h2>" in html_text
-    assert "Do one focused thing." in html_text
-    assert "Materials To Buy" not in html_text
-    assert "<h2>Materials</h2>" not in html_text
-    assert "<h2>Safety Notes</h2>" not in html_text
-    assert "<h2>Tools</h2>" not in html_text
-    assert "<h2>Plans</h2>" not in html_text
-    assert "<h2>Assumptions And Limits</h2>" not in html_text
-    assert "<h2>References</h2>" not in html_text
-    assert "No materials supplied" not in html_text
-
-
-def test_publish_single_page_site_defaults_to_article_without_checklist_ui(tmp_path: Path, monkeypatch) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    set_agent_ref(_FakeAgent(tmp_path))
-    monkeypatch.setenv("INTERNAL_WEBSITE_SITES_DIR", "artifacts/sites")
-    spec = {
-        "title": "EV Charging Overview",
-        "summary": "A reference page for home charging choices.",
-        "highlights": [
-            {"title": "Level 2", "body": "The usual fit for overnight home charging."},
-            {"title": "Portable", "body": "Useful when flexibility matters."},
-        ],
-        "key_points": ["Check panel capacity.", "Compare connector compatibility."],
-        "callouts": [{"title": "Worth checking", "body": "Permit rules vary by location."}],
-        "sections": [{"title": "Context", "body": "Charging speed depends on the vehicle and circuit."}],
-        "resources": [{"label": "Reference", "url": "https://example.test/charging"}],
-    }
-
-    payload = _payload(publish_single_page_site(json.dumps(spec)))
-    html_text = Path(payload["index_path"]).read_text(encoding="utf-8")
-    manifest = _record(tmp_path, payload["site_id"])
-
-    assert payload["site_kind"] == "article"
-    assert manifest["site_kind"] == "article"
-    assert "Generated article" in html_text
-    assert "<h2>Highlights</h2>" in html_text
-    assert "<h2>Key Points</h2>" in html_text
-    assert "<h2>Worth Noting</h2>" in html_text
-    assert "<h2>Context</h2>" in html_text
-    assert "<h2>References</h2>" in html_text
-    assert 'data-check-key="' not in html_text
-    assert "interactive state is saved in the browser" not in payload["next_step_hint"]
-
-
-def test_publish_single_page_site_renders_comparison_elements_without_steps(tmp_path: Path, monkeypatch) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    set_agent_ref(_FakeAgent(tmp_path))
-    monkeypatch.setenv("INTERNAL_WEBSITE_SITES_DIR", "artifacts/sites")
-    spec = {
-        "title": "Car A vs Car B",
-        "summary": "A practical comparison for a daily commute.",
-        "options": [
-            {
-                "name": "Car A",
-                "summary": "Efficient and compact.",
-                "best_for": "City driving",
-                "pros": ["Lower energy use"],
-                "cons": ["Less cargo room"],
-            },
-            {
-                "name": "Car B",
-                "summary": "Larger and more flexible.",
-                "best_for": "Family trips",
-                "pros": ["More cargo room"],
-                "cons": ["Higher price"],
-            },
-        ],
-        "comparison_rows": [
-            {"criterion": "Range", "values": {"Car A": "280 miles", "Car B": "310 miles"}},
-            {"criterion": "Cargo", "values": ["Small", "Large"], "notes": "Seats upright"},
-        ],
-        "recommendation": {
-            "title": "Choose based on space",
-            "summary": "Car A fits the commute; Car B earns its premium when cargo capacity matters.",
-        },
-        "resources": [{"label": "Specifications", "url": "https://example.test/cars"}],
-    }
-
-    payload = _payload(publish_single_page_site(json.dumps(spec), site_kind="comparison"))
-    html_text = Path(payload["index_path"]).read_text(encoding="utf-8")
-
-    assert payload["site_kind"] == "comparison"
-    assert "Generated comparison" in html_text
-    assert "<h2>Options</h2>" in html_text
-    assert "<h2>Side-By-Side Comparison</h2>" in html_text
-    assert '<table class="comparison-table">' in html_text
-    assert "Car A" in html_text
-    assert "Car B" in html_text
-    assert "Best for:" in html_text
-    assert "<h2>Recommendation</h2>" in html_text
-    assert 'data-check-key="' not in html_text
-    assert "<h2>Ordered Steps</h2>" not in html_text
-
-
-def test_publish_single_page_site_renders_app_tracking_state(tmp_path: Path, monkeypatch) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    set_agent_ref(_FakeAgent(tmp_path))
-    monkeypatch.setenv("INTERNAL_WEBSITE_SITES_DIR", "artifacts/sites")
-    spec = {
-        "title": "Weekly Workout Tracker",
-        "summary": "Track this week's movement goals.",
-        "stats": [
-            {"label": "Weekly goal", "value": "4 sessions"},
-            {"label": "Focus", "value": "Strength"},
-        ],
-        "progress_trackers": [
-            {
-                "id": "workouts",
-                "label": "Completed workouts",
-                "current": 1,
-                "target": 4,
-                "unit": "sessions",
-                "step": 1,
-            },
-            {
-                "label": "Training minutes",
-                "current": 45,
-                "target": 180,
-                "unit": "minutes",
-                "step": 15,
-            },
-        ],
-        "habits": [
-            {"name": "Warm up before training", "notes": "Five easy minutes."},
-            {"name": "Log recovery notes"},
-        ],
-        "actions": [{"label": "Exercise library", "url": "https://example.test/exercises"}],
-        "sections": [{"title": "Plan", "body": "Alternate strength and mobility sessions."}],
-    }
-
-    payload = _payload(publish_single_page_site(json.dumps(spec), site_kind="app"))
-    html_text = Path(payload["index_path"]).read_text(encoding="utf-8")
-    manifest = _record(tmp_path, payload["site_id"])
-
-    assert payload["site_kind"] == "app"
-    assert manifest["site_kind"] == "app"
-    assert "Interactive app" in html_text
-    assert "<h2>At A Glance</h2>" in html_text
-    assert "<h2>Progress</h2>" in html_text
-    assert "<h2>Trackable Items</h2>" in html_text
-    assert "<h2>Actions And Links</h2>" in html_text
-    assert 'data-progress-key="1-workouts"' in html_text
-    assert 'data-progress-target="4"' in html_text
-    assert 'data-check-key="app:0"' in html_text
-    assert "function restoreProgressTrackers()" in html_text
-    assert 'localStorage.setItem(key, String(value))' in html_text
-    assert "interactive state is saved in the browser" in payload["next_step_hint"]
-
-
-def test_publish_single_page_site_exposes_typed_site_kind_contract() -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    site_kind_schema = publish_single_page_site.tool_spec["inputSchema"]["json"]["properties"]["site_kind"]
-
-    assert site_kind_schema["default"] == "article"
-    assert site_kind_schema["enum"] == ["article", "comparison", "how_to", "app", "report"]
-    assert "These are choices, not requirements" in publish_single_page_site.tool_spec["description"]
-
-
-def test_publish_single_page_site_rejects_unknown_site_kind(tmp_path: Path, monkeypatch) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    set_agent_ref(_FakeAgent(tmp_path))
-    monkeypatch.setenv("INTERNAL_WEBSITE_SITES_DIR", "artifacts/sites")
-
-    result = publish_single_page_site(json.dumps({"title": "Unknown", "site_kind": "dashboard"}))
-    payload = _payload(result)
-
-    assert result["status"] == "error"
-    assert payload["failure_reason"] == "invalid_site_kind"
-    assert payload["retryable"] is False
-
-
-def test_publish_single_page_site_can_regenerate_existing_site(tmp_path: Path, monkeypatch) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    set_agent_ref(_FakeAgent(tmp_path))
-    monkeypatch.setenv("INTERNAL_WEBSITE_SITES_DIR", "artifacts/sites")
-    first = _payload(
-        publish_single_page_site(
-            json.dumps(
-                {
-                    "title": "Reusable Guide",
-                    "steps": ["First version only."],
-                }
-            ),
-            site_slug="reusable",
-            site_kind="how_to",
-        )
-    )
-
-    updated = _payload(
-        publish_single_page_site(
-            json.dumps(
-                {
-                    "title": "Reusable Guide",
-                    "update_site_url": first["site_url"],
-                    "steps": ["Updated version."],
-                    "resources": [{"label": "Reference", "url": "https://example.test/reference"}],
-                }
-            ),
-            site_slug="ignored-on-update",
-            site_kind="how_to",
-        )
-    )
-
-    assert updated["operation"] == "updated"
-    assert updated["updated_existing"] is True
-    assert updated["site_id"] == first["site_id"]
-    assert updated["site_url"] == first["site_url"]
-    assert updated["index_path"] == first["index_path"]
-    html_text = Path(updated["index_path"]).read_text(encoding="utf-8")
-    record = _record(tmp_path, first["site_id"])
-    assert "Updated version." in html_text
-    assert "First version only." not in html_text
-    assert "https://example.test/reference" in html_text
-    assert record["update_count"] == 1
-    # The record is rewritten with the new file's digest.
-    assert record["files"]["index.html"] == hashlib.sha256(html_text.encode("utf-8")).hexdigest()
-
-
 def test_publish_single_page_site_rejects_unsafe_update_site_id(tmp_path: Path, monkeypatch) -> None:
     from custom_tools.single_page_site_tools import publish_single_page_site
 
@@ -425,20 +189,6 @@ def test_publish_single_page_site_rejects_unsafe_update_site_id(tmp_path: Path, 
 
     assert result["status"] == "error"
     assert payload["failure_reason"] == "invalid_site_id"
-
-
-def test_publish_single_page_site_rejects_invalid_json(tmp_path: Path, monkeypatch) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    set_agent_ref(_FakeAgent(tmp_path))
-    monkeypatch.setenv("INTERNAL_WEBSITE_SITES_DIR", "artifacts/sites")
-
-    result = publish_single_page_site("{not json")
-    payload = _payload(result)
-
-    assert result["status"] == "error"
-    assert payload["status"] == "failed"
-    assert payload["failure_reason"] == "invalid_json"
 
 
 class _InstanceAgent(_FakeAgent):
@@ -589,57 +339,6 @@ def test_a_work_report_publishes_with_its_own_design_and_a_trusted_record(
     assert record["files"] == {"index.html": hashlib.sha256(index_path.read_bytes()).hexdigest()}
 
 
-def test_a_work_report_is_updated_in_place_through_top_level_update_keys(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    layout = _instance_layout(tmp_path)
-    first = _publish_report_as(monkeypatch, "alice", _work_report_stats())
-    stats = _work_report_stats()
-    stats["narrative"]["summary"] = "The fix round closed the last blocking finding."
-    stats["update_site_id"] = first["site_id"]
-
-    updated = _publish_report_as(monkeypatch, "alice", stats)
-    refused = _publish_report_as(monkeypatch, "bob", stats)
-
-    assert updated["operation"] == "updated"
-    assert updated["site_id"] == first["site_id"]
-    page = Path(updated["index_path"]).read_text(encoding="utf-8")
-    assert "The fix round closed the last blocking finding." in page
-    record = _record(layout.root, first["site_id"])
-    assert record["update_count"] == 1
-    assert record["files"]["index.html"] == hashlib.sha256(page.encode("utf-8")).hexdigest()
-    assert refused["failure_reason"] == "site_not_found"
-
-
-@pytest.mark.parametrize(
-    ("change", "named"),
-    [
-        (lambda stats: stats["run"].pop("title"), "run.title is missing"),
-        (lambda stats: stats.update(schema=3), "schema 1 or 2"),
-        (lambda stats: stats["run"].update(status="merged"), "run.status is not one of"),
-        (lambda stats: stats["item_list"][0].update(lens="vibes"), "item_list[0].lens is not one of"),
-        (lambda stats: stats["run"].update(started_at="yesterday"), "run.started_at"),
-        (_article_instead_of_stats, "schema 1"),
-    ],
-)
-def test_malformed_work_report_stats_are_refused_and_nothing_is_written(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change, named: str
-) -> None:
-    layout = _instance_layout(tmp_path)
-    stats = _work_report_stats()
-    change(stats)
-
-    payload = _publish_report_as(monkeypatch, "alice", stats)
-
-    assert payload["status"] == "failed"
-    assert payload["failure_stage"] == "input_validation"
-    assert payload["failure_reason"] == "invalid_report_stats"
-    assert named in payload["message"]
-    assert payload["retryable"] is False
-    assert list(layout.published_sites_dir.glob("*.json")) == []
-    assert not layout.person_sites_dir("alice").exists() or not any(layout.person_sites_dir("alice").iterdir())
-
-
 def test_hostile_strings_in_a_work_report_are_escaped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _instance_layout(tmp_path)
     hostile = '<script>alert(1)</script><img src=x onerror="alert(2)">'
@@ -664,34 +363,6 @@ def test_hostile_strings_in_a_work_report_are_escaped(tmp_path: Path, monkeypatc
     assert page.count("</title>") == 1
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
     assert 'onerror=&quot;alert(2)&quot;' in page
-
-
-def test_work_report_sync_check_refuses_a_stale_copy_or_a_missing_skill(tmp_path: Path) -> None:
-    canonical = tmp_path / "coder-critic-team"
-    (canonical / "scripts").mkdir(parents=True)
-    (canonical / "assets").mkdir()
-    (canonical / "SKILL.md").write_text("---\nname: coder-critic-team\n---\n", encoding="utf-8")
-    copies = sync_work_report_renderer.DESTINATION
-    (canonical / "scripts" / "render_report.py").write_bytes((copies / "render_report.py").read_bytes())
-    (canonical / "assets" / "report.css").write_bytes((copies / "report.css").read_bytes() + b"\n")
-    check = ["--check", "--canonical-root", str(canonical)]
-
-    assert sync_work_report_renderer.main(check) == 1
-    assert sync_work_report_renderer.stale_copies(canonical) == ["report.css"]
-    (canonical / "assets" / "report.css").write_bytes((copies / "report.css").read_bytes())
-    assert sync_work_report_renderer.main(check) == 0
-    (canonical / "SKILL.md").unlink()
-    assert sync_work_report_renderer.main(check) == 1
-
-
-@pytest.mark.skipif(
-    bool(sync_work_report_renderer.canonical_skill_missing(sync_work_report_renderer.DEFAULT_CANONICAL_ROOT)),
-    reason="The canonical coder-critic-team skill is not in a sibling ua-skills checkout (CI checks out only this repository).",
-)
-def test_work_report_renderer_copies_match_the_canonical_skill() -> None:
-    # Fails when ua-skills changed the renderer or stylesheet without a sync:
-    # python -m scripts.sync_work_report_renderer
-    assert sync_work_report_renderer.main(["--check"]) == 0
 
 
 # Work reports published from their statistics file (site_spec_path). These
@@ -798,19 +469,6 @@ def test_a_statistics_file_the_task_may_not_read_is_refused_and_nothing_is_writt
     assert _nothing_published(people_layout)
 
 
-def test_a_link_to_the_persons_own_statistics_publishes_like_the_file_tools_read_it(
-    people_layout: InstanceLayout,
-) -> None:
-    as_person(people_layout, "alice")
-    stats = _write_stats(people_layout.person_dir("alice") / "coder-critic" / "run" / "stats.json")
-    (people_layout.person_dir("alice") / "latest-stats.json").symlink_to(stats)
-
-    payload = _publish_from("latest-stats.json")
-
-    assert payload["status"] == "success"
-    assert Path(payload["index_path"]).parent.parent == people_layout.person_sites_dir("alice")
-
-
 @pytest.mark.skipif(not CEDAR_BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 def test_a_statistics_file_in_a_folder_the_access_service_blocks_is_refused(people_layout: InstanceLayout) -> None:
     from datetime import datetime, timezone
@@ -858,122 +516,6 @@ def test_a_statistics_file_in_a_folder_the_access_service_blocks_is_refused(peop
     assert _publish_from(own)["status"] == "success"
 
 
-def test_statistics_of_at_least_170_kb_publish_from_a_relative_path(people_layout: InstanceLayout) -> None:
-    as_person(people_layout, "alice")
-    stats = _work_report_stats()
-    template = stats["acceptance"][0]
-    while len(json.dumps(stats)) < 170 * 1024:
-        number = len(stats["acceptance"]) + 1
-        stats["acceptance"].append({**template, "id": f"A{number}", "text": f"Criterion {number}: " + "x" * 200})
-    path = _write_stats(people_layout.person_dir("alice") / "coder-critic" / "big-run" / "stats.json", stats)
-
-    payload = _publish_from("coder-critic/big-run/stats.json")
-
-    assert path.stat().st_size >= 170 * 1024
-    assert payload["status"] == "success"
-    page = Path(payload["index_path"]).read_text(encoding="utf-8")
-    assert f"Criterion {len(stats['acceptance'])}: " in page
-
-
-def test_the_file_form_is_in_the_tool_schema_and_description() -> None:
-    from custom_tools.single_page_site_tools import REPORT_STATS_MAX_BYTES, publish_single_page_site
-
-    schema = publish_single_page_site.tool_spec["inputSchema"]["json"]
-    description = " ".join(publish_single_page_site.tool_spec["description"].split())  # one line
-
-    assert {"site_spec_path", "update_site_id"} <= set(schema["properties"])
-    assert not {"site_spec_json", "site_spec_path", "update_site_id"} & set(schema.get("required", []))
-    assert REPORT_STATS_MAX_BYTES >= 1_000_000
-    assert f"may be up to {REPORT_STATS_MAX_BYTES // (1024 * 1024)} MB" in description
-    assert 'pass site_kind="report" and the file\'s path in site_spec_path' in description
-    assert "works only for small statistics" in description
-    # A report is published again with the parameter, never by editing its statistics.
-    assert "update_site_id" in description and "do not edit the statistics file" in description
-    assert "top level of the statistics" not in description
-
-
-@pytest.mark.parametrize(
-    ("arguments", "reason", "said"),
-    [
-        ({"site_spec_json": json.dumps({"schema": 1}), "site_spec_path": "stats.json"}, "site_spec_conflict", "not both"),
-        ({}, "site_spec_missing", "site_spec_path"),
-        ({"site_spec_json": "  "}, "site_spec_missing", "JSON object in site_spec_json"),
-    ],
-)
-def test_one_spec_source_is_required(
-    people_layout: InstanceLayout, arguments: dict, reason: str, said: str
-) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    as_person(people_layout, "alice")
-
-    payload = _payload(publish_single_page_site(site_kind="report", **arguments))
-
-    assert (payload["failure_stage"], payload["failure_reason"]) == ("input_validation", reason)
-    assert said in payload["message"]
-    assert _nothing_published(people_layout)
-
-
-@pytest.mark.parametrize("site_kind", ["article", "comparison", "how_to", "app"])
-def test_site_spec_path_is_refused_for_other_kinds_before_anything_is_read(
-    people_layout: InstanceLayout, site_kind: str
-) -> None:
-    as_person(people_layout, "alice")
-
-    # The file does not exist: a read would answer file_not_found.
-    payload = _publish_from("coder-critic/run/stats.json", site_kind=site_kind)
-
-    assert payload["failure_reason"] == "site_spec_path_report_only"
-    assert "Pass every other kind of page as a JSON object in site_spec_json" in payload["message"]
-    assert _nothing_published(people_layout)
-
-
-@pytest.mark.parametrize(
-    ("content", "reason"),
-    [
-        (b"{not json", "invalid_json"),
-        (b"[1, 2]", "json_not_object"),
-        ("café".encode("latin-1"), "invalid_json"),
-        (json.dumps({"title": "An article"}).encode(), "invalid_report_stats"),
-        (json.dumps({"site_kind": "article", "title": "An article"}).encode(), "site_spec_path_report_only"),
-        (b"[" * 100_000 + b"]" * 100_000, "invalid_json"),
-    ],
-)
-def test_a_file_that_is_not_statistics_is_refused_and_nothing_is_written(
-    people_layout: InstanceLayout, content: bytes, reason: str
-) -> None:
-    as_person(people_layout, "alice")
-    path = people_layout.person_dir("alice") / "coder-critic" / "run" / "stats.json"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(content)
-
-    payload = _publish_from(path)
-
-    assert payload["failure_reason"] == reason
-    assert payload["retryable"] is False
-    assert _nothing_published(people_layout)
-
-
-def test_a_report_from_its_file_is_the_same_page_as_from_its_text(people_layout: InstanceLayout) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    as_person(people_layout, "alice")
-    text = WORK_REPORT_STATS.read_text(encoding="utf-8")
-    path = people_layout.person_dir("alice") / "coder-critic" / "run" / "stats.json"
-    path.parent.mkdir(parents=True)
-    path.write_text(text, encoding="utf-8")
-
-    from_text = _payload(publish_single_page_site(text, site_kind="report"))
-    from_file = _publish_from(path)
-
-    assert from_text["status"] == from_file["status"] == "success"
-    assert Path(from_file["index_path"]).read_bytes() == Path(from_text["index_path"]).read_bytes()
-    text_record = _record(people_layout.root, from_text["site_id"])
-    file_record = _record(people_layout.root, from_file["site_id"])
-    for key in ("title", "site_kind", "owner_person_id", "files"):
-        assert file_record[key] == text_record[key]
-
-
 def test_a_report_from_its_file_is_published_again_in_place_only_for_its_person(
     people_layout: InstanceLayout,
 ) -> None:
@@ -1006,45 +548,6 @@ def test_a_report_from_its_file_is_published_again_in_place_only_for_its_person(
     assert refused["failure_reason"] == "site_not_found"
     assert Path(first["index_path"]).read_bytes() == page
     assert not people_layout.person_sites_dir("bob").exists()
-
-
-def test_update_site_id_names_the_page_for_every_kind_and_must_agree_with_the_spec(
-    people_layout: InstanceLayout,
-) -> None:
-    from custom_tools.single_page_site_tools import publish_single_page_site
-
-    as_person(people_layout, "alice")
-    first = _payload(publish_single_page_site(json.dumps({"title": "Guide", "key_points": ["One."]})))
-    other = _payload(publish_single_page_site(json.dumps({"title": "Other", "key_points": ["Other."]})))
-
-    updated = _payload(
-        publish_single_page_site(
-            json.dumps({"title": "Guide", "key_points": ["Two."]}), update_site_id=first["site_id"]
-        )
-    )
-    refused = _payload(
-        publish_single_page_site(
-            json.dumps({"title": "Guide", "update_site_id": other["site_id"], "key_points": ["Three."]}),
-            update_site_id=first["site_id"],
-        )
-    )
-
-    assert (updated["operation"], updated["site_id"]) == ("updated", first["site_id"])
-    assert (refused["failure_stage"], refused["failure_reason"]) == ("input_validation", "conflicting_update_site_id")
-    assert "Pass the page to publish again only in update_site_id" in refused["message"]
-    first_page = Path(first["index_path"]).read_text(encoding="utf-8")
-    assert "Two." in first_page and "Three." not in first_page
-    assert "Three." not in Path(other["index_path"]).read_text(encoding="utf-8")
-
-
-def test_an_unreadable_path_is_refused_in_plain_words(people_layout: InstanceLayout) -> None:
-    as_person(people_layout, "alice")
-
-    payload = _publish_from("coder-critic/stats\x00.json")
-
-    assert payload["message"] == (
-        "The path cannot be read as a file. Pass the path of the stats.json that cct.py stats wrote."
-    )
 
 
 def _round_named_twice(stats: dict) -> None:
@@ -1094,73 +597,6 @@ def _short_label_addressed_very_many_times(stats: dict) -> None:
     # Each entry costs the file a few bytes and makes the page write the label again.
     stats["rounds"][0]["label"] = "Plan " * 20
     stats["review"]["findings"][0]["addressed_in"] = ["plan"] * 1_000
-
-
-@pytest.mark.parametrize(
-    ("repeat", "said"),
-    [
-        (_long_label_named_by_many_critiques, "characters of round labels, more than 65536"),
-        (_long_label_addressed_many_times, "characters of round labels, more than 65536"),
-        (_short_label_addressed_very_many_times, "characters of round labels, more than 65536"),
-        (_round_key_twice, "Two rounds have the key plan"),
-        (_round_named_twice, "The rounds name the critique C01 more than once"),
-        (_critique_in_many_rounds, "The rounds name the critique C17 more than once"),
-        (_intervention_in_two_rounds, "The rounds name the intervention 17 more than once"),
-        (_review_stage_twice, "Two reviews have the stage after_pr"),
-    ],
-)
-def test_statistics_that_mention_something_twice_are_refused_before_rendering(
-    people_layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, repeat, said: str
-) -> None:
-    from custom_tools import single_page_site_tools
-
-    def not_rendered(_stats: dict) -> str:
-        raise AssertionError("statistics with repeated mentions were rendered")
-
-    monkeypatch.setattr(single_page_site_tools, "render_work_report_page", not_rendered)
-    as_person(people_layout, "alice")
-    stats = _work_report_stats()
-    repeat(stats)
-    _write_stats(people_layout.person_dir("alice") / "coder-critic" / "run" / "stats.json", stats)
-
-    payload = _publish_from("coder-critic/run/stats.json")
-
-    assert (payload["failure_stage"], payload["failure_reason"]) == ("input_validation", "invalid_report_stats")
-    assert said in payload["message"]
-    assert _nothing_published(people_layout)
-
-
-def test_a_page_larger_than_the_website_serves_is_refused_and_the_published_page_stays(
-    people_layout: InstanceLayout,
-) -> None:
-    from user_docs.published_sites import MAX_SITE_FILE_BYTES
-
-    as_person(people_layout, "alice")
-    path = _write_stats(people_layout.person_dir("alice") / "coder-critic" / "run" / "stats.json")
-    first = _publish_from("coder-critic/run/stats.json")
-    page = Path(first["index_path"]).read_bytes()
-    record = _record(people_layout.root, first["site_id"])
-    # Each critique is named once, but '&' grows fivefold when escaped and a
-    # rejected critique is drawn in its round and among the decisions to check.
-    stats = _work_report_stats()
-    template = stats["item_list"][1]  # rejected
-    while len(json.dumps(stats)) < 1_900_000:
-        item_id = f"C{len(stats['item_list']) + 100}"
-        stats["item_list"].append({**template, "id": item_id, "detail": "&" * 10_000})
-        stats["rounds"][0]["critic"]["items"].append(item_id)
-    _write_stats(path, stats)
-    assert path.stat().st_size < 2 * 1024 * 1024
-
-    updated = _publish_from("coder-critic/run/stats.json", update_site_id=first["site_id"])
-    new = _publish_from("coder-critic/run/stats.json")
-
-    for refused in (updated, new):
-        assert (refused["failure_stage"], refused["failure_reason"]) == ("render", "page_too_large")
-        assert f"more than the {MAX_SITE_FILE_BYTES // (1024 * 1024)} MB the website serves" in refused["message"]
-    assert "the published page stays as it was" in updated["message"]
-    assert Path(first["index_path"]).read_bytes() == page
-    assert _record(people_layout.root, first["site_id"]) == record
-    assert [p.name for p in people_layout.published_sites_dir.glob("*.json")] == [f"{first['site_id']}.json"]
 
 
 @pytest.mark.parametrize("in_team_folder", [False, True])

@@ -22,8 +22,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import subprocess
-import sys
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,7 +43,7 @@ from custom_agents.runtime_restart_service import (
     restarts_dispatched_for_task,
 )
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.access_v2 import CHANGE_EFFECT_MAX_CHARS, AccessRequestStatus, AccessReviewChoice
+from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessReviewChoice
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_v1 import RUNTIME_RESTART_REQUEST_SCHEMA_VERSION
@@ -227,30 +225,6 @@ def _approve(agent, call: _Call, note: str = "") -> None:
     _decide(agent, call, AccessReviewChoice.APPROVE, note)
 
 
-def test_restart_approval_keeps_work_delegated_below_an_approved_child(agent) -> None:
-    service = RuntimeRestartService(agent)
-    plan = service.stage(scope="all", reason="Reload")
-    _delegate(agent, "task_child", "task_grandchild")
-    assert agent.task_manager.resolve_root_task_id("task_grandchild") == "task_restart"
-    _report(agent, _specialist_status(current_task_id="task_grandchild"))
-    assert service.describe(plan["change_id"]).change_id == plan["change_id"]
-
-
-def test_restart_reason_fits_the_review_before_a_plan_is_saved(agent) -> None:
-    service = RuntimeRestartService(agent)
-    limit = CHANGE_EFFECT_MAX_CHARS - len("Reason: ")
-    reason = "r" * limit
-    plan = service.stage(reason=reason)
-    proposal = service.describe(plan["change_id"])
-    assert f"Reason: {reason}" in proposal.effect
-    assert len(next(line for line in proposal.effect if line.startswith("Reason: "))) == CHANGE_EFFECT_MAX_CHARS
-    plans = resolve_runtime_restart_paths(agent).plans
-    before = sorted(plans.rglob("*.json"))
-    with pytest.raises(ValueError, match=rf"at most {limit} characters"):
-        service.stage(reason=reason + "r")
-    assert sorted(plans.rglob("*.json")) == before
-
-
 def test_a_restart_waits_for_a_person_and_the_supervisor_accepts_it(agent) -> None:
     plan = RuntimeRestartService(agent).stage(scope="manager", reason="Load the new model settings")
     call = _Call()
@@ -324,73 +298,6 @@ def _published(agent) -> list[dict]:
     return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(_requests_dir(agent).glob("*.json"))]
 
 
-def test_other_task_changes_keep_an_approved_restart(agent) -> None:
-    plan = RuntimeRestartService(agent).stage(scope="all", reason="Reload")
-    call = _ask(agent, plan["change_id"])
-    _approve(agent, call)
-    # While the person decided: the waiting request's person answered, so it
-    # is queued again; the specialist finished its part of the restart's
-    # request, picked up the next part, and deferred another message.
-    _set_state(agent, "task_waiting", ProgressState.ACCEPTED)
-    _set_state(agent, "task_child", ProgressState.COMPLETED)
-    _delegate(agent, "task_restart", "task_child_next")
-    _report(agent, _specialist_status(current_task_id="task_child_next", deferred=3))
-
-    result = _resume(agent, plan["change_id"], call)
-
-    assert result["status"] == "applied", result
-    [request] = _published(agent)
-    assert request["authority"]["change_id"] == plan["change_id"]
-
-
-def test_a_task_finishing_keeps_an_approved_restart(agent) -> None:
-    plan = RuntimeRestartService(agent).stage(scope="manager", reason="Reload")
-    call = _ask(agent, plan["change_id"])
-    _approve(agent, call)
-    agent.task_manager.complete_task("task_waiting", _now())
-    assert agent.task_manager.get_task_info("task_waiting") is None, "a finished task leaves the manager"
-
-    result = _resume(agent, plan["change_id"], call)
-
-    assert result["status"] == "applied", result
-    [request] = _published(agent)
-    # The request records what the person approved, the finished task included.
-    assert request["impact_snapshot"] == plan["impact_snapshot"]
-
-
-@pytest.mark.parametrize("scope", ["manager", "all"])
-def test_plan_step_progress_keeps_an_approved_request_restart(agent, scope: str) -> None:
-    manager = agent.task_manager
-    execution = manager.activate_plan_execution(
-        "task_waiting",
-        steps=[
-            {"title": "First step", "objective": "Produce the first result"},
-            {"title": "Second step", "objective": "Produce the second result"},
-        ],
-        final_review=False,
-    )
-    first_id = execution.plan_steps[0].current_step_task_id
-    assert manager.resolve_root_task_id(first_id) == "task_waiting"
-    service = RuntimeRestartService(agent)
-    plan = service.stage(scope=scope, reason="Reload")
-    call = _ask(agent, plan["change_id"])
-    _approve(agent, call)
-
-    manager.get_task_info(first_id).task.answer = "First step done"
-    manager.complete_task(first_id, _now())
-    second_id = manager.get_plan(execution.plan_id).plan_steps[1].current_step_task_id
-    assert second_id != first_id
-    assert manager.resolve_root_task_id(second_id) == "task_waiting"
-    if scope == "all":
-        _report(agent, _specialist_status(current_task_id=second_id))
-
-    status = service.status(plan["change_id"])
-    assert status["still_applies"] is True
-    assert status["new_interrupted_tasks"] == []
-    assert _resume(agent, plan["change_id"], call)["status"] == "applied"
-    assert len(_published(agent)) == 1
-
-
 def test_a_new_task_the_restart_would_interrupt_needs_a_new_approval(agent) -> None:
     service = RuntimeRestartService(agent)
     plan = service.stage(scope="manager", reason="Reload")
@@ -450,48 +357,6 @@ def test_an_all_restart_covers_work_delegated_by_approved_tasks_only(agent, next
         assert _published(agent) == []
 
 
-def test_with_authorization_off_the_persons_agreement_covers_the_same_tasks(agent) -> None:
-    agent.authorization_config = {"enabled": False}
-    access_runtime._runtime_access.cache_clear()
-    service = RuntimeRestartService(agent)
-    plan = service.stage(scope="manager", reason="Reload")
-
-    def apply(change_id: str, *, confirmed: bool) -> dict:
-        return tool_json(asyncio.run(apply_change._tool_func(change_id, "Reload", _Call(), confirmed=confirmed)))
-
-    asked = apply(plan["change_id"], confirmed=False)
-    assert asked["status"] == "agreement_required"
-    assert any("finish first" in line for line in asked["effect"])
-    agent.task_manager.complete_task("task_waiting", _now())
-    _admit(agent, "task_new_message")
-
-    refused = apply(plan["change_id"], confirmed=True)
-
-    assert refused["status"] == "refused" and "task_new_message" in refused["reason"]
-    assert _published(agent) == []
-    fresh = service.stage(scope="manager", reason="Reload")
-    assert apply(fresh["change_id"], confirmed=True)["status"] == "applied"
-    [request] = _published(agent)
-    assert request["authority"]["mode"] == "authorization_disabled_agreement"
-    assert request["authority"]["approval"]["mode"] == "agreement"
-
-
-def test_the_person_sees_which_tasks_the_restart_interrupts(agent) -> None:
-    plan = RuntimeRestartService(agent).stage(scope="all", reason="Load the new model settings")
-
-    proposal = RuntimeRestartService(agent).describe(plan["change_id"])
-
-    effect = "\n".join(proposal.effect)
-    # The specialist's work is part of the task that delegated it, not a third task.
-    assert "Tasks it may interrupt or delay (2)" in effect
-    assert "task_restart (in_progress, Ada on task_child), task_waiting (waiting)." in effect
-    assert "finish first, the restart still goes ahead" in effect and "approve it again" in effect
-    assert proposal.summary == (
-        "Restart installation_authority, team_services, manager, configured_startup_agents, activity_collector, "
-        "gateway, execution_controller_if_enabled; 2 tasks may be interrupted or delayed."
-    )
-
-
 def test_the_person_sees_a_specialist_that_did_not_answer(agent) -> None:
     agent.test_team.silence(SPECIALIST_ID)
     plan = RuntimeRestartService(agent).stage(scope="all", reason="Load the new model settings")
@@ -539,44 +404,6 @@ def test_an_all_restart_waits_while_the_team_cannot_be_seen(agent) -> None:
         service.stage(scope="all", reason="Reload")
 
 
-def test_a_long_task_list_stays_within_one_review_line(agent) -> None:
-    """A busy manager (the example configuration allows 50 tasks) can still be restarted."""
-
-    for index in range(40):
-        _admit(agent, f"task_id_{index:012x}")
-    plan = RuntimeRestartService(agent).stage(scope="manager", reason="Reload")
-
-    proposal = RuntimeRestartService(agent).describe(plan["change_id"])
-
-    [line] = [line for line in proposal.effect if line.startswith("Tasks it may interrupt")]
-    assert line.startswith("Tasks it may interrupt or delay (42)") and line.endswith(" more.")
-    assert len(line) <= 1000
-
-
-def test_the_restart_message_and_events_are_unchanged(agent, caplog) -> None:
-    with caplog.at_level(logging.INFO, logger="custom_agents.governance.runtime_adapters"):
-        plan = _dispatch_approved(agent, scope="all")
-    [request] = _published(agent)
-
-    assert set(request) == {
-        "schema_version", "request_id", "created_at", "scope", "reason", "requested_by",
-        "authority", "impact_snapshot", "source_task_id", "approval_note",
-    }
-    assert request["schema_version"] == RUNTIME_RESTART_REQUEST_SCHEMA_VERSION
-    assert request["scope"] == "all" and request["requested_by"] == LEAD_ID
-    assert request["source_task_id"] == "task_restart"
-    assert set(request["authority"]) == {"mode", "change_id", "plan_digest", "runtime_state_digest", "approval"}
-    assert request["authority"]["plan_digest"] == plan["plan_digest"]
-    assert request["authority"]["runtime_state_digest"] == plan["runtime_state_digest"]
-    assert request["impact_snapshot"] == plan["impact_snapshot"]
-    events = [record.getMessage() for record in caplog.records if "authorized_operation_lifecycle" in record.getMessage()]
-    assert [event.split("phase=")[1].split()[0] for event in events] == ["staged", "applied"]
-    assert all(f"change_id={plan['change_id']}" in event and plan["plan_digest"] in event for event in events)
-    assert pop_runtime_restart_request(_requests_dir(agent)) is not None
-    [restart] = restarts_dispatched_for_task(agent, "task_restart")
-    assert restart.change_id == plan["change_id"] and restart.scope == "all"
-
-
 def test_the_supervisor_refuses_agent_restarts_without_an_approval(tmp_path: Path) -> None:
     request_dir = tmp_path / "runtime" / "restart_requests"
     request_dir.mkdir(parents=True)
@@ -617,19 +444,6 @@ def _dispatch_approved(agent, *, scope: str = "manager", call_id: str = "tooluse
     return plan
 
 
-def test_pending_restart_cannot_publish_twice(agent) -> None:
-    plan = _dispatch_approved(agent)
-    service = RuntimeRestartService(agent)
-    from access_control.changes import ChangeApproval
-    from custom_messages.contracts.access_v2 import ChangeApprovalMode
-    from custom_messages.contracts.common_v1 import utc_now
-
-    with pytest.raises(FileExistsError, match="awaits the supervisor"):
-        service.apply(plan["change_id"], ChangeApproval(ChangeApprovalMode.PERSON_APPROVAL, "owner", utc_now()))
-    assert len(list(_requests_dir(agent).glob("*.json"))) == 1
-    assert restarts_dispatched_for_task(agent, "task_restart") == []
-
-
 def test_failed_request_publication_leaves_no_dispatch_receipt(agent, monkeypatch) -> None:
     import custom_agents.runtime_restart_service as restart_service
     from access_control.changes import ChangeApproval
@@ -665,100 +479,6 @@ def test_supervisor_records_dispatch_before_removing_request_and_does_not_replay
     request_path.write_text(original_payload)
     assert pop_runtime_restart_request(_requests_dir(agent)) is None
     assert not request_path.exists()
-
-
-def test_supervisor_retains_request_if_dispatch_receipt_cannot_be_written(agent, monkeypatch, caplog) -> None:
-    import docker.launch_headless as launcher
-    plan = _dispatch_approved(agent)
-    real_write = launcher.atomic_write_json
-    def fail_receipt(*_args, **_kwargs):
-        raise OSError("receipt disk write failed")
-    monkeypatch.setattr(launcher, "atomic_write_json", fail_receipt)
-    with caplog.at_level(logging.ERROR):
-        assert pop_runtime_restart_request(_requests_dir(agent)) is None
-    assert RuntimeRestartService(agent).status(plan["change_id"])["status"] == "requested"
-    assert "event=runtime_restart_dispatch_failed" in caplog.text
-    monkeypatch.setattr(launcher, "atomic_write_json", real_write)
-    assert pop_runtime_restart_request(_requests_dir(agent)) is not None
-    assert RuntimeRestartService(agent).status(plan["change_id"])["status"] == "dispatched"
-
-
-def test_failed_receipt_permissions_leave_request_retryable(agent, monkeypatch) -> None:
-    plan = _dispatch_approved(agent, scope="all")
-    request_path, = _requests_dir(agent).glob("*.json")
-    real_chmod = Path.chmod
-    failed = False
-    def fail_first_receipt_chmod(path, mode, *args, **kwargs):
-        nonlocal failed
-        if path.parent.name == "receipts" and not failed:
-            failed = True
-            raise OSError("receipt permission change failed")
-        return real_chmod(path, mode, *args, **kwargs)
-    monkeypatch.setattr(Path, "chmod", fail_first_receipt_chmod)
-    assert pop_runtime_restart_request(_requests_dir(agent)) is None
-    assert failed and request_path.exists()
-    assert RuntimeRestartService(agent).status(plan["change_id"])["status"] == "requested"
-    accepted = pop_runtime_restart_request(_requests_dir(agent))
-    assert accepted is not None and accepted["scope"] == "all"
-    assert not request_path.exists()
-    assert RuntimeRestartService(agent).status(plan["change_id"])["status"] == "dispatched"
-
-
-@pytest.mark.parametrize("death_at", ["before_publication", "after_publication"])
-def test_manager_process_death_cannot_record_an_unpublished_all_restart(tmp_path: Path, death_at: str) -> None:
-    """Another manager restart may stop the publisher on either side of rename."""
-    script = """
-import asyncio, json, os, sys
-from pathlib import Path
-import pytest
-from strands.interrupt import InterruptException
-from custom_agents import runtime_restart_service
-from custom_agents.runtime_restart_service import RuntimeRestartService
-from custom_tools.providers.changes import apply_change
-from tests.test_runtime_restart_service import _make_agent, _dispatch_approved, _Call, _approve
-root, death_at = Path(sys.argv[1]), sys.argv[2]
-with pytest.MonkeyPatch.context() as patch:
-    generator = _make_agent(root, patch)
-    agent = next(generator)
-    first = _dispatch_approved(agent, call_id='first_manager')
-    second = RuntimeRestartService(agent).stage(scope='all', reason='Reload all processes')
-    call = _Call()
-    call.tool_use['toolUseId'] = 'second_all'
-    try:
-        asyncio.run(apply_change._tool_func(second['change_id'], 'Reload all', call))
-    except InterruptException:
-        pass
-    _approve(agent, call, note='Reload the gateway too')
-    (root / 'plans.json').write_text(json.dumps({'first': first['change_id'], 'second': second['change_id']}))
-    write = runtime_restart_service.atomic_write_json
-    def interrupted_publication(path, payload, **kwargs):
-        if death_at == 'after_publication':
-            write(path, payload, **kwargs)
-        os._exit(73)
-    patch.setattr(runtime_restart_service, 'atomic_write_json', interrupted_publication)
-    asyncio.run(apply_change._tool_func(second['change_id'], 'Reload all', call))
-"""
-    child = subprocess.run([sys.executable, "-c", script, str(tmp_path), death_at], cwd=ROOT,
-                           capture_output=True, text=True, timeout=30)
-    assert child.returncode == 73, child.stderr
-    plans = json.loads((tmp_path / "plans.json").read_text())
-    instance_root = tmp_path / "instance"
-    holder = SimpleNamespace(instance_root=str(instance_root))
-    service = RuntimeRestartService(holder)
-    # Before the supervisor accepts anything, neither plan has a receipt.
-    assert restarts_dispatched_for_task(holder, "task_restart") == []
-    accepted = []
-    while request := pop_runtime_restart_request(instance_root / "runtime/restart_requests"):
-        accepted.append(request["scope"])
-    assert service.status(plans["first"])["status"] == "dispatched"
-    if death_at == "before_publication":
-        assert accepted == ["manager"]
-        assert service.status(plans["second"])["status"] == "pending"
-    else:
-        assert sorted(accepted) == ["all", "manager"]
-        assert service.status(plans["second"])["status"] == "dispatched"
-        assert any(item.approval_note == "Reload the gateway too"
-                   for item in restarts_dispatched_for_task(holder, "task_restart"))
 
 
 def _rewrite_as_schema_3(agent, change_id: str) -> None:

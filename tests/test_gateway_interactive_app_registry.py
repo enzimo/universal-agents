@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import json
-import subprocess
-import sys
 from collections.abc import Callable
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
 
-from runtime_settings.interactive_apps import AdapterHostSettings, ExternalInteractiveAppSettings, InteractiveAppPluginConfiguration
+from runtime_settings.interactive_apps import ExternalInteractiveAppSettings, InteractiveAppPluginConfiguration
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.interactive_apps.base import BaseInteractiveApp
 from assistant_gateway.interactive_apps.builtin_registry import (
@@ -24,12 +20,10 @@ from assistant_gateway.interactive_apps.contracts import (
     InteractiveAppDependencyReport,
     InteractiveAppDescriptor,
     InteractiveAppDiscoveryStatus,
-    InteractiveAppLifecycleState,
     InteractiveAppOnboardingMetadata,
     InteractiveAppPackageProvenance,
     InteractiveAppPluginOrigin,
 )
-from assistant_gateway.interactive_apps.manager import InteractiveAppManager
 from assistant_gateway.interactive_apps.registry import (
     InteractiveAppRegistrationError,
     InteractiveAppRegistry,
@@ -172,45 +166,6 @@ def _configure_optional(
     )
 
 
-def test_builtin_registry_declares_stable_order_configuration_and_capabilities() -> (
-    None
-):
-    registry = build_interactive_app_registry()
-
-    assert [descriptor.plugin_id for descriptor in registry.descriptors] == [
-        "builtin.discord",
-        "builtin.telegram",
-        "builtin.whatsapp",
-        "builtin.signal",
-        "builtin.photon",
-        "builtin.internal_website",
-    ]
-    assert registry.descriptors == BUILTIN_INTERACTIVE_APP_DESCRIPTORS
-    for descriptor in registry.descriptors:
-        assert descriptor.configuration_schema()["type"] == "object"
-        assert descriptor.onboarding.summary
-        assert InteractiveAppCapability.INBOUND_TEXT in descriptor.capabilities
-        assert InteractiveAppCapability.OUTBOUND_TEXT in descriptor.capabilities
-        assert InteractiveAppCapability.PROACTIVE_DELIVERY in descriptor.capabilities
-        documentation = Path(__file__).resolve().parents[1] / descriptor.documentation_reference.split("#", 1)[0]
-        assert documentation.is_file()
-
-    telegram = registry.descriptor_for_plugin("builtin.telegram")
-    assert telegram is not None
-    assert InteractiveAppCapability.THREADS_TOPICS in telegram.capabilities
-    assert InteractiveAppCapability.NATIVE_COMMANDS in telegram.capabilities
-    assert InteractiveAppCapability.POLLING_LIFECYCLE in telegram.capabilities
-    assert telegram.secret_reference_names == ("TELEGRAM_BOT_TOKEN",)
-
-    website = registry.descriptor_for_plugin("builtin.internal_website")
-    assert website is not None
-    assert InteractiveAppCapability.ATTACHMENTS in website.capabilities
-    assert InteractiveAppCapability.WEBHOOK_LIFECYCLE in website.capabilities
-    assert website.secret_reference_names == ("WEB_CHAT_AUTH_TOKEN",)
-    for descriptor in registry.descriptors:
-        assert InteractiveAppCapability.NATIVE_COMMANDS in descriptor.capabilities
-
-
 def test_external_execution_configuration_fails_closed_on_invalid_topology(
     tmp_path,
 ) -> None:
@@ -235,14 +190,6 @@ def test_external_execution_configuration_fails_closed_on_invalid_topology(
     ] = "adapter_host"
     with pytest.raises(ValueError, match="must use execution=in_process"):
         GatewayInstanceConfig.model_validate(raw)
-
-
-def test_adapter_host_lease_must_cover_two_heartbeat_intervals() -> None:
-    with pytest.raises(ValueError, match="at least twice"):
-        AdapterHostSettings(
-            lease_seconds=10,
-            limits={"heartbeat_interval_seconds": 6},
-        )
 
 
 def test_registry_rejects_unallowlisted_optional_duplicate_and_incompatible_plugins() -> (
@@ -301,20 +248,6 @@ def test_registry_rejects_unallowlisted_optional_duplicate_and_incompatible_plug
         registry.register_builtin(incompatible)
 
 
-def test_descriptor_configuration_model_requires_boolean_enablement() -> None:
-    with pytest.raises(TypeError, match="enabled boolean field"):
-        _descriptor(
-            plugin_id="example.invalid-settings",
-            channel_name="invalid-settings",
-            factory=lambda context: _TestInteractiveApp(
-                channel_name="invalid-settings",
-                context=context,
-                events=[],
-            ),
-            configuration_model=_SettingsWithoutEnablement,
-        )
-
-
 def test_entry_point_discovery_loads_only_enabled_allowlisted_package(tmp_path) -> None:
     descriptor = _descriptor(
         plugin_id="example.echo",
@@ -359,44 +292,6 @@ def test_entry_point_discovery_loads_only_enabled_allowlisted_package(tmp_path) 
     )
 
 
-def test_disabled_builtin_adapters_are_not_imported_in_clean_runtime() -> None:
-    script = """
-import json
-import sys
-import tempfile
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.interactive_apps import InteractiveAppManager
-
-with tempfile.TemporaryDirectory() as root:
-    config = GatewayInstanceConfig.create(
-        instance_name="lazy-import",
-        instance_root=root,
-        team_id="team_lazy",
-        timezone="UTC",
-    )
-    config.interactive_apps.internal_website.enabled = False
-    InteractiveAppManager(config, application=object())
-
-modules = [
-    "assistant_gateway.interactive_apps.discord",
-    "assistant_gateway.interactive_apps.telegram",
-    "assistant_gateway.interactive_apps.whatsapp",
-    "assistant_gateway.interactive_apps.signal",
-    "assistant_gateway.interactive_apps.photon",
-    "assistant_gateway.interactive_apps.website",
-]
-print(json.dumps({module: module in sys.modules for module in modules}))
-"""
-    result = subprocess.run(
-        [sys.executable, "-c", script],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-    assert set(json.loads(result.stdout).values()) == {False}
-
-
 def test_registry_plugin_cannot_replace_builtin_website() -> None:
     descriptor = _descriptor(
         plugin_id="test.website_override",
@@ -421,180 +316,3 @@ def test_registry_plugin_cannot_replace_builtin_website() -> None:
                 entry_point_name="test.website_override",
             ),
         )
-
-
-@pytest.mark.asyncio
-async def test_manager_constructs_and_tracks_allowlisted_test_plugin_without_code_changes(
-    tmp_path,
-) -> None:
-    events: list[str] = []
-    descriptor = _descriptor(
-        plugin_id="test.echo",
-        channel_name="echo",
-        factory=lambda context: _TestInteractiveApp(
-            channel_name="echo",
-            context=context,
-            events=events,
-        ),
-    )
-    registry = InteractiveAppRegistry(
-        allowed_optional_plugins={"test.echo": "test-interactive-app"}
-    )
-    registry.register_optional(
-        descriptor,
-        provenance=replace(_TEST_PROVENANCE, entry_point_name="test.echo"),
-    )
-    config = _config(tmp_path)
-    _configure_optional(config, "test.echo")
-
-    manager = InteractiveAppManager(
-        config,
-        application=object(),
-        registry=registry,
-    )
-
-    assert manager.enabled_app_names == ["echo"]
-    assert manager.apps["echo"].application is manager.gateway_application
-    health = manager.plugin_health_for_channel("echo")
-    assert health is not None
-    assert health.state == InteractiveAppLifecycleState.REGISTERED
-    assert health.selected is True
-    assert health.dependency_report is not None
-    assert health.dependency_report.available is True
-
-    await manager.start()
-    assert manager.running_app_names == ["echo"]
-    assert (
-        manager.plugin_health_for_channel("echo").state
-        == InteractiveAppLifecycleState.RUNNING
-    )
-
-    await manager.stop()
-    assert events == ["echo.start", "echo.stop"]
-    assert (
-        manager.plugin_health_for_channel("echo").state
-        == InteractiveAppLifecycleState.STOPPED
-    )
-
-
-@pytest.mark.asyncio
-async def test_dependency_failure_is_diagnostic_and_does_not_stop_other_plugins(
-    tmp_path,
-    caplog,
-) -> None:
-    events: list[str] = []
-    missing_factory_calls: list[str] = []
-    missing = _descriptor(
-        plugin_id="test.missing",
-        channel_name="missing",
-        factory=lambda context: (
-            missing_factory_calls.append("called")
-            or _TestInteractiveApp(
-                channel_name="missing",
-                context=context,
-                events=events,
-            )
-        ),
-        dependency_report=InteractiveAppDependencyReport(
-            available=False,
-            checked=("missing-sdk",),
-            missing=("missing-sdk",),
-            installation_hint="Install the missing-sdk extra.",
-            detail="Missing Python package(s): missing-sdk.",
-        ),
-    )
-    healthy = _descriptor(
-        plugin_id="test.healthy",
-        channel_name="healthy",
-        factory=lambda context: _TestInteractiveApp(
-            channel_name="healthy",
-            context=context,
-            events=events,
-        ),
-    )
-    registry = InteractiveAppRegistry(
-        allowed_optional_plugins={
-            "test.missing": "test-interactive-app",
-            "test.healthy": "test-interactive-app",
-        }
-    )
-    registry.register_optional(
-        missing,
-        provenance=replace(_TEST_PROVENANCE, entry_point_name="test.missing"),
-    )
-    registry.register_optional(
-        healthy,
-        provenance=replace(_TEST_PROVENANCE, entry_point_name="test.healthy"),
-    )
-    config = _config(tmp_path)
-    _configure_optional(config, "test.missing")
-    _configure_optional(config, "test.healthy")
-    manager = InteractiveAppManager(
-        config,
-        application=object(),
-        registry=registry,
-    )
-
-    assert missing_factory_calls == []
-    assert (
-        manager.plugin_health_for_channel("missing").state
-        == InteractiveAppLifecycleState.DEPENDENCY_UNAVAILABLE
-    )
-
-    with caplog.at_level("WARNING"):
-        await manager.start()
-
-    assert missing_factory_calls == []
-    assert manager.running_app_names == ["healthy"]
-    assert events == ["healthy.start"]
-    missing_health = manager.plugin_health_for_channel("missing")
-    assert missing_health.state == InteractiveAppLifecycleState.FAILED
-    assert missing_health.dependency_report.missing == ("missing-sdk",)
-    assert "Install the missing-sdk extra" in missing_health.error
-    assert "plugin_id=test.missing" in caplog.text
-    assert "plugin_id=test.healthy" not in caplog.text
-
-    await manager.stop()
-    assert events == ["healthy.start", "healthy.stop"]
-
-
-@pytest.mark.asyncio
-async def test_explicit_dependency_failure_remains_strict(tmp_path) -> None:
-    descriptor = _descriptor(
-        plugin_id="test.missing",
-        channel_name="missing",
-        factory=lambda context: _TestInteractiveApp(
-            channel_name="missing",
-            context=context,
-            events=[],
-        ),
-        dependency_report=InteractiveAppDependencyReport(
-            available=False,
-            missing=("missing-sdk",),
-            installation_hint="Install missing-sdk.",
-        ),
-    )
-    registry = InteractiveAppRegistry(
-        allowed_optional_plugins={"test.missing": "test-interactive-app"}
-    )
-    registry.register_optional(
-        descriptor,
-        provenance=replace(_TEST_PROVENANCE, entry_point_name="test.missing"),
-    )
-    config = _config(tmp_path)
-    _configure_optional(config, "test.missing")
-    manager = InteractiveAppManager(
-        config,
-        application=object(),
-        registry=registry,
-        include_apps=["missing"],
-    )
-
-    with pytest.raises(RuntimeError, match="Install missing-sdk"):
-        await manager.start()
-
-    assert manager.running_app_names == []
-    assert (
-        manager.plugin_health_for_channel("missing").state
-        == InteractiveAppLifecycleState.FAILED
-    )

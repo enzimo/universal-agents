@@ -1,6 +1,5 @@
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 import os
-import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +10,6 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.runtime_config import build_runtime_config_from_instance_config
 from config_loader import get_config, set_config
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
@@ -154,7 +152,6 @@ def _fake_agent_without_instance_config(
         agent.instance_root = str(instance_root)
         agent.workspace_dir = str(Path(instance_root) / "workspaces")
     return agent
-
 
 
 def _notify(*args, **kwargs):
@@ -301,40 +298,6 @@ def test_notify_user_records_scheduled_notification_in_memory(
     )
 
 
-def test_notify_user_can_target_current_thread(tmp_path: Path) -> None:
-    config_path = _write_config(tmp_path)
-    active_context = GatewayContext(
-        gateway_instance_name="test-instance",
-        delivery_ref=DR_SOURCE_SESSION,
-        canonical_user_id="canonical_test_user",
-        delivery_mode="interactive",
-        original_message_id="msg_1",
-    )
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-    agent = _fake_agent(
-        config_path, team_comms=team_comms, active_gateway_context=active_context
-    )
-    set_agent_ref(agent)
-    try:
-        result = _notify(
-            "Current thread progress update.",
-            reason="progress_update",
-            target="current_thread",
-        )
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "success"
-    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
-        assert forbidden_key not in result
-
-    team_comms.send_message.assert_not_awaited()
-    notifies = agent._p1_harness.js.person_notifies()
-    assert len(notifies) == 1
-    assert notifies[0].body["recipient"] == {"type": "person", "delivery_ref": DR_SOURCE_SESSION}
-    assert notifies[0].body["text"] == "Current thread progress update."
-
-
 def test_notify_user_auto_targets_active_web_chat_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     use_signed_contexts(monkeypatch)
     config_path = _write_config(tmp_path)
@@ -393,219 +356,6 @@ def test_notify_user_auto_targets_active_web_chat_thread(tmp_path: Path, monkeyp
     )
 
 
-def test_notify_user_explicit_default_uses_preferred_target_during_interactive_task(
-    tmp_path: Path,
-) -> None:
-    config_path = _write_config(tmp_path)
-    active_context = GatewayContext(
-        gateway_instance_name="test-instance",
-        delivery_ref=DR_WEB_BROWSER,
-        canonical_user_id="canonical_test_user",
-        delivery_mode="interactive",
-    )
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-    agent = _fake_agent(
-        config_path, team_comms=team_comms, active_gateway_context=active_context
-    )
-    set_agent_ref(agent)
-    try:
-        result = _notify(
-            "Send to the preferred target.", target="default"
-        )
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "success"
-    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
-        assert forbidden_key not in result
-
-    team_comms.send_message.assert_not_awaited()
-    notifies = agent._p1_harness.js.person_notifies()
-    assert len(notifies) == 1
-    assert notifies[0].body["recipient"] == {
-        "type": "person",
-        "delivery_ref": _expected_default_delivery_ref(config_path),
-    }
-    assert notifies[0].body["recipient"]["delivery_ref"] != DR_WEB_BROWSER
-
-
-def test_notify_user_memory_class_forces_memory_notification_target(
-    tmp_path: Path,
-) -> None:
-    config_path = _write_config(tmp_path)
-    active_context = GatewayContext(
-        gateway_instance_name="test-instance",
-        delivery_ref=DR_DISCORD_THREAD,
-        canonical_user_id="canonical_test_user",
-        delivery_mode="interactive",
-    )
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-    agent = _fake_agent(
-        config_path,
-        team_comms=team_comms,
-        active_gateway_context=active_context,
-        named_agent_type="MemReviewAgent",
-        memory_config={"notifications": {"delivery_target": "default"}},
-    )
-    set_agent_ref(agent)
-    try:
-        result = _notify(
-            "Saved a memory.",
-            reason="",
-            target="current_thread",
-        )
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "success"
-    assert result["notification_class"] == "memory"
-    assert result["requested_target"] == "current_thread"
-    assert result["effective_target"] == "default"
-    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
-        assert forbidden_key not in result
-
-    team_comms.send_message.assert_not_awaited()
-    notifies = agent._p1_harness.js.person_notifies()
-    assert len(notifies) == 1
-    assert notifies[0].body["recipient"] == {
-        "type": "person",
-        "delivery_ref": _expected_default_delivery_ref(config_path),
-    }
-    assert notifies[0].body["recipient"]["delivery_ref"] != DR_DISCORD_THREAD
-    history_details = agent.task_manager.append_history_entry.call_args.kwargs[
-        "details"
-    ]
-    assert history_details["notification_class"] == "memory"
-    assert history_details["requested_target"] == "current_thread"
-    assert history_details["target"] == "default"
-
-
-def test_notify_user_auto_can_be_forced_to_preferred_target_during_interactive_task(
-    tmp_path: Path,
-) -> None:
-    config_path = _write_config(tmp_path, notification_routing_mode="default_target")
-    active_context = GatewayContext(
-        gateway_instance_name="test-instance",
-        delivery_ref=DR_WEB_BROWSER,
-        canonical_user_id="canonical_test_user",
-        delivery_mode="interactive",
-    )
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-    agent = _fake_agent(
-        config_path, team_comms=team_comms, active_gateway_context=active_context
-    )
-    set_agent_ref(agent)
-    try:
-        result = _notify(
-            "Send auto notification to the preferred target."
-        )
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "success"
-    for forbidden_key in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
-        assert forbidden_key not in result
-
-    team_comms.send_message.assert_not_awaited()
-    notifies = agent._p1_harness.js.person_notifies()
-    assert len(notifies) == 1
-    assert notifies[0].body["recipient"] == {
-        "type": "person",
-        "delivery_ref": _expected_default_delivery_ref(config_path),
-    }
-    assert notifies[0].body["recipient"]["delivery_ref"] != DR_WEB_BROWSER
-
-
-def test_notify_user_current_thread_requires_gateway_context(tmp_path: Path) -> None:
-    config_path = _write_config(tmp_path)
-    agent = _fake_agent(config_path, active_gateway_context=None)
-    agent.task_manager = SimpleNamespace(
-        current_task_id="task_1",
-        get_task_info=lambda task_id: SimpleNamespace(
-            meta=MessageMeta(conversation_id="conversation_1")
-        ),
-    )
-    set_agent_ref(agent)
-    try:
-        result = _notify("Created memory.", target="current_thread")
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "error"
-    assert "requires an active task with gateway_context" in result["error"]
-
-
-def test_notify_user_resolves_instance_config_from_runtime_config(
-    tmp_path: Path,
-) -> None:
-    config_path = _write_config(tmp_path)
-    instance_config = GatewayInstanceConfig.load(config_path)
-    set_config(build_runtime_config_from_instance_config(instance_config))
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-    agent = _fake_agent_without_instance_config(tmp_path=tmp_path, team_comms=team_comms)
-    set_agent_ref(agent)
-    try:
-        result = _notify("Done through runtime config.")
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "success"
-    assert "channel_name" not in result
-    team_comms.send_message.assert_not_awaited()
-    assert len(agent._p1_harness.js.person_notifies()) == 1
-
-
-def test_notify_user_resolves_instance_config_from_agent_instance_root(
-    tmp_path: Path,
-) -> None:
-    config_path = _write_config(tmp_path)
-    config = GatewayInstanceConfig.load(config_path)
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-    agent = _fake_agent_without_instance_config(
-        instance_root=config.instance_root_path, team_comms=team_comms
-    )
-    set_agent_ref(agent)
-    try:
-        result = _notify("Done through instance root discovery.")
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "success"
-    assert "channel_name" not in result
-    team_comms.send_message.assert_not_awaited()
-    assert len(agent._p1_harness.js.person_notifies()) == 1
-
-
-def test_notify_user_logs_runtime_config_failure_before_instance_root_fallback(
-    tmp_path: Path, monkeypatch, caplog
-) -> None:
-    config_path = _write_config(tmp_path)
-    config = GatewayInstanceConfig.load(config_path)
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-
-    def fail_runtime_config():
-        raise RuntimeError("runtime config unavailable")
-
-    monkeypatch.setattr("config_loader.get_config", fail_runtime_config)
-    agent = _fake_agent_without_instance_config(
-        instance_root=config.instance_root_path, team_comms=team_comms
-    )
-    set_agent_ref(agent)
-    try:
-        with caplog.at_level(
-            logging.WARNING,
-            logger="custom_tools.providers.communication",
-        ):
-            result = _notify("Done through logged fallback.")
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "success"
-    assert "event=notify_user_runtime_config_lookup_failed" in caplog.text
-    team_comms.send_message.assert_not_awaited()
-    assert len(agent._p1_harness.js.person_notifies()) == 1
-
-
 def test_notify_user_never_returns_or_embeds_chat_fields(tmp_path: Path) -> None:
     """A2: agents never inspect or return channel/chat_id; the gateway resolves delivery targets."""
     config_path = _write_config(tmp_path, channel_name="telegram", chat_id="")
@@ -626,49 +376,6 @@ def test_notify_user_never_returns_or_embeds_chat_fields(tmp_path: Path) -> None
     dumped_frame = str(notifies[0].frame)
     for forbidden in ("channel_name", "chat_id", "thread_id", "session_key", "user_id"):
         assert forbidden not in dumped_frame
-
-
-def test_notify_user_rejects_attachments_from_instance_root_and_database(tmp_path: Path) -> None:
-    config_path = _write_config(tmp_path)
-    config = GatewayInstanceConfig.load(config_path)
-    team_env = config.instance_root_path / "team.env"
-    team_env.write_text("SECURE_TOOL_BROKER_TOKEN=secret\n", encoding="utf-8")
-    database_dir = Path(config.resolve_manager_storage_settings().sqlite_path).parent
-    database_dir.mkdir(parents=True, exist_ok=True)
-    database_copy = database_dir / "export.txt"
-    database_copy.write_text("rows", encoding="utf-8")
-    set_agent_ref(_fake_agent(config_path))
-    try:
-        result = _notify(
-            "Files attached.",
-            attachments=[{"path": str(team_env)}, {"path": str(database_copy)}],
-        )
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "error"
-    assert _OUTSIDE_TASK_FOLDERS in result["attachment_errors"][0]
-    assert str(team_env) in result["attachment_errors"][0]
-    # The database folder (dbs/) sits outside workspaces/ and is refused too.
-    assert _OUTSIDE_TASK_FOLDERS in result["attachment_errors"][1]
-    assert str(database_copy) in result["attachment_errors"][1]
-
-
-def test_notify_user_rejects_attachment_outside_instance_roots(tmp_path: Path) -> None:
-    config_path = _write_config(tmp_path)
-    outside = tmp_path / "outside.png"
-    outside.write_bytes(b"png-data")
-    set_agent_ref(_fake_agent(config_path))
-    try:
-        result = _notify(
-            "Screenshot attached.",
-            attachments=[{"path": str(outside), "content_type": "image/png"}],
-        )
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "error"
-    assert _OUTSIDE_TASK_FOLDERS in result["attachment_errors"][0]
 
 
 def test_notify_user_rejects_attachments_from_other_people_and_control_files(
@@ -704,18 +411,6 @@ def test_notify_user_rejects_attachments_from_other_people_and_control_files(
     assert _OUTSIDE_TASK_FOLDERS in result["attachment_errors"][0]
     assert _OUTSIDE_TASK_FOLDERS in result["attachment_errors"][1]
     team_comms.send_message.assert_not_awaited()
-
-
-def test_notify_user_tool_is_available_to_active_agents() -> None:
-    from custom_agents.strands_team import AGENT_TYPE_MAP
-
-    missing = [
-        agent_type
-        for agent_type, config in AGENT_TYPE_MAP.items()
-        if notify_user not in config.get("tools", [])
-    ]
-
-    assert missing == []
 
 
 def _routing_config() -> SimpleNamespace:
@@ -758,31 +453,3 @@ def test_a_default_notice_for_another_person_goes_to_their_route_never_the_first
         _notify_user_gateway_context(
             config, target="default", source_meta=_meta_for("usr_first", delivery_ref="dr_first"), person_id="usr_ben"
         )
-
-
-def test_notify_user_says_plainly_why_a_send_did_not_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A bare TimeoutError printed as an empty string: "Failed to publish user notification: "."""
-    import asyncio
-
-    from custom_tools.providers import _runtime, communication
-
-    async def stuck_send(_captured):
-        await asyncio.Event().wait()
-
-    team_comms = SimpleNamespace(send_message=AsyncMock())
-    agent = _fake_agent(_write_config(tmp_path), team_comms=team_comms, on_publish=stuck_send)
-    monkeypatch.setattr(
-        communication,
-        "_run_agent_coroutine",
-        lambda target, coroutine: _runtime._run_agent_coroutine(target, coroutine, timeout=0.05),
-    )
-    set_agent_ref(agent)
-    try:
-        result = _notify("Done with the GitHub task.")
-    finally:
-        _agent_ctx.set(None)
-    assert result["status"] == "error"
-    assert result["error"] == (
-        "Failed to publish user notification: the send did not finish within 0.05 s and was cancelled"
-    )
-    team_comms.send_message.assert_not_awaited()

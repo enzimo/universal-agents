@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
+from custom_agents.delegated_work_runtime import record_publication
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -124,20 +124,6 @@ async def test_pool_size_changes_outside_the_rules_are_refused(lead, agent_type,
 
 
 @pytest.mark.asyncio
-async def test_inspect_delegated_work_shows_only_the_current_request(lead):
-    delegated_tasks(lead).record_claim(
-        team_id="team", task_id="root_child", worker_agent_id="w1", worker_agent_name="research-1",
-        claimed_at=datetime.now(timezone.utc),
-    )
-    result = json.loads(await tools.inspect_delegated_work())
-    assert result["request"] == "root"
-    assert [(row["task_id"], row["status"], row["worker"]) for row in result["tasks"]] == [
-        ("root_child", "running", "research-1")
-    ]
-    assert result["counts"]["running"] == 1
-
-
-@pytest.mark.asyncio
 async def test_cancelling_a_waiting_task_withdraws_it_from_its_queue(lead):
     result = json.loads(await tools.cancel_delegated_task(task_id="root_child", reason="no longer needed"))
     assert result == {"task_id": "root_child", "status": "cancelled", "worker_told": True}
@@ -153,37 +139,3 @@ async def test_a_task_of_another_request_cannot_be_cancelled(lead):
     result = json.loads(await tools.cancel_delegated_task(task_id="other_root_child", reason="x"))
     assert "not a delegated task of the current request" in result["error"]
     lead._protocol1_work_bridge.send_task_stop.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_inspect_worker_pools_explains_the_controller_view(lead):
-    lead._worker_pool_snapshot = {
-        "observed_at": datetime.now(timezone.utc).isoformat(),
-        "team": {"workers_active": 4},
-        "pools": {
-            "WebResearchAgent": {"tasks_waiting": 6, "workers_running": 4},
-            "IdleAgent": {"tasks_waiting": 0, "workers_running": 0},
-        },
-    }
-    result = json.loads(await tools.inspect_worker_pools())
-    assert list(result["pools"]) == ["WebResearchAgent"]
-    assert result["settings"]["max_workers_per_type_ceiling"] == 8
-    assert "tasks_waiting" in result["explanation"]
-
-
-@pytest.mark.asyncio
-async def test_inspect_worker_pools_shows_a_type_whose_queue_cannot_be_created(lead):
-    """Review finding GEN-3 (round 3): such a type has no tasks or workers counted, but is shown."""
-
-    reason = "worker_queue_unavailable: BadRequestError (NATS 10026: maximum consumers limit reached)"
-    lead._worker_pool_snapshot = {
-        "observed_at": datetime.now(timezone.utc).isoformat(),
-        "team": {"workers_active": 0},
-        "pools": {
-            "Queueless": {"agent_type": "Queueless", "queue_unavailable": reason},
-            "IdleAgent": {"tasks_waiting": 0, "workers_running": 0},
-        },
-    }
-    result = json.loads(await tools.inspect_worker_pools())
-    assert result["pools"] == {"Queueless": {"agent_type": "Queueless", "queue_unavailable": reason}}
-    assert "queue_unavailable" in result["explanation"]

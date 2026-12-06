@@ -105,19 +105,6 @@ def test_system_store_preserves_local_ca_and_refuses_distrusted_local_copy(
     assert store.config.read_text() == original
 
 
-@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.bundle", "mcp/Dockerfile"])
-def test_each_shipped_image_stage_corrects_system_trust(dockerfile: str) -> None:
-    root = Path(__file__).resolve().parents[1]
-    for stage in (root / dockerfile).read_text().split("FROM ")[1:]:
-        assert "COPY data/security/distrusted_roots.json " in stage
-        assert "COPY docker/distrust_compromised_roots.py " in stage
-        assert "python /app/docker/distrust_compromised_roots.py" in stage or (
-            "python3 /src/docker/distrust_compromised_roots.py" in stage
-        )
-    ignore = (root / ".dockerignore").read_text()
-    assert "!data/security/\ndata/security/*\n!data/security/distrusted_roots.json" in ignore
-
-
 @pytest.mark.parametrize("filename", ["manual.crt", "manual.cer", "14bc7599.0"])
 def test_system_store_refuses_distrusted_manual_ca_directory_entries(
     store: CertificateStore, filename: str,

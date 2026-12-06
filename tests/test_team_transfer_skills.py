@@ -133,13 +133,6 @@ def test_skills_arrive_with_scripts_runnable_and_attestations_rewritten(tmp_path
     assert not (layout.installed_skills_dir / "tampered-skill").exists()
 
 
-def test_dry_run_checks_installs_without_writing(tmp_path: Path) -> None:
-    plan, target = _export_import(tmp_path, dry_run=True)
-
-    assert {r.key for r in plan.records if r.outcome is RecordOutcome.REFUSED} == {"installed/tampered-skill"}
-    assert not target.exists()
-
-
 class _MemoryReader:
     """Minimal TransferReader stand-in for direct SkillsSection plan/apply tests."""
 

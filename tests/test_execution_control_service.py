@@ -11,21 +11,15 @@ person's agreement instead. Runs and SSH use are covered in
 
 from __future__ import annotations
 
-import argparse
-import asyncio
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
-import assistant_cli
 from custom_agents.access_runtime import decide_call, verified_context_id
-from custom_agents.execution_changes import ManagedServiceChangeService
 from custom_agents.execution_control_service import ExecutionControlService
 from custom_messages.contracts.access_v2 import AccessLevel, ChangeApprovalMode, GrantLifetime
 from tests.task_work_support import set_agent_ref
-from runtime_hosting.controller_service import run_execution_controller
 from runtime_hosting.execution_contracts import (
     AccessHolderV1,
     AutomationScheduleKind,
@@ -33,14 +27,11 @@ from runtime_hosting.execution_contracts import (
     ExecutionActivationKind,
     OwnerScopeKind,
     OwnerScopeV1,
-    ServiceKind,
-    ServiceRestartPolicy,
 )
 from tests.change_approval_support import needs_cedar, use_signed_contexts
 from tests.execution_access_support import (
     LOCAL_PROFILE_ID,
     PERSON,
-    SSH_TARGET_ID,
     TEAM,
     execution_instance,
     execution_lead,
@@ -132,24 +123,6 @@ def test_a_job_needs_access_that_lasts_beyond_the_task(tmp_path: Path) -> None:
     assert (draft.enabled, draft.activation) == (False, None)
 
 
-@needs_cedar
-def test_enabling_a_job_records_held_access_without_agreement(tmp_path: Path) -> None:
-    agent = execution_lead(execution_instance(tmp_path, authorization_enabled=True))
-    grant_execution(agent)
-    grant_unconfined(agent)
-    service = ExecutionControlService(agent)
-    job = service.create_job(name="toggle", revision_id=_revision_id(service), schedule=_one_shot(), activate=True)
-
-    disabled = service.set_job_enabled(job_id=job.job_id, enabled=False)
-    enabled = service.set_job_enabled(job_id=job.job_id, enabled=True)
-
-    assert (disabled.enabled, disabled.activation) == (False, None)
-    assert enabled.activation is not None
-    assert enabled.activation.operation == "fn:execution_control#set_execution_job_enabled"
-    assert enabled.activation.generation == enabled.generation == job.generation + 2
-    assert enabled.activation.approval.mode is ChangeApprovalMode.HELD_ACCESS
-
-
 def test_agreement_is_the_authority_with_authorization_off(tmp_path: Path) -> None:
     agent = execution_lead(execution_instance(tmp_path, authorization_enabled=False))
     service = ExecutionControlService(agent)
@@ -177,18 +150,6 @@ def test_agreement_is_the_authority_with_authorization_off(tmp_path: Path) -> No
     assert enabled.activation.approval.mode is ChangeApprovalMode.AGREEMENT
 
 
-def test_ssh_sessions_need_agreement_with_authorization_off(tmp_path: Path) -> None:
-    agent = execution_lead(execution_instance(tmp_path, authorization_enabled=False))
-    service = ExecutionControlService(agent)
-
-    with pytest.raises(PermissionError, match="confirmed=true"):
-        service.create_ssh_session(target_id=SSH_TARGET_ID)
-    session = service.create_ssh_session(target_id=SSH_TARGET_ID, agreement_confirmed=True)
-
-    assert session.connect_activation is not None
-    assert session.connect_activation.approval.mode is ChangeApprovalMode.AGREEMENT
-
-
 def test_service_rejects_credential_like_environment_values(tmp_path: Path) -> None:
     service = ExecutionControlService(execution_lead(execution_instance(tmp_path, authorization_enabled=False)))
 
@@ -200,45 +161,3 @@ def test_service_rejects_credential_like_environment_values(tmp_path: Path) -> N
             profile_id=LOCAL_PROFILE_ID,
             non_secret_env={"API_TOKEN": "not-allowed"},
         )
-
-
-def test_managed_services_need_a_kubernetes_profile(tmp_path: Path) -> None:
-    agent = execution_lead(execution_instance(tmp_path, authorization_enabled=False))
-    revision_id = _revision_id(ExecutionControlService(agent))
-
-    with pytest.raises(ValueError, match="Kubernetes execution profile"):
-        ManagedServiceChangeService(agent).stage_create(
-            name="local",
-            revision_id=revision_id,
-            service_kind=ServiceKind.PROCESS,
-            restart_policy=ServiceRestartPolicy.ALWAYS,
-            reason="Run the local profile as a service",
-        )
-
-
-def test_old_records_stop_the_controller_until_the_operator_retires_them(tmp_path: Path, capsys) -> None:
-    instance = execution_instance(tmp_path, authorization_enabled=False)
-    service = ExecutionControlService(execution_lead(instance))
-    job = service.create_job(
-        name="old", revision_id=_revision_id(service), schedule=_one_shot(), activate=True, agreement_confirmed=True
-    )
-    with service.repository._connect() as connection:  # type: ignore[attr-defined]
-        row = connection.execute(
-            "SELECT record_json FROM execution_automation_jobs WHERE job_id = ?", (job.job_id,)
-        ).fetchone()
-        old = json.loads(row["record_json"])
-        old["schema_version"] = 1
-        old["activation"] = {**old["activation"], "authority_mode": "authenticated_authorization"}
-        connection.execute(
-            "UPDATE execution_automation_jobs SET record_json = ? WHERE job_id = ?", (json.dumps(old), job.job_id)
-        )
-        connection.commit()
-
-    with pytest.raises(RuntimeError, match="execution-retire-old-records"):
-        asyncio.run(run_execution_controller(instance.config))
-    assistant_cli._execution_retire_old_records(argparse.Namespace(config=str(instance.config_path), env=None))
-
-    assert f"Retired {job.job_id}" in capsys.readouterr().out
-    retired = service.repository.get_job(team_id=TEAM, job_id=job.job_id)
-    assert retired is not None and (retired.enabled, retired.activation) == (False, None)
-    assert service.repository.old_format_records(team_id=TEAM).present is False

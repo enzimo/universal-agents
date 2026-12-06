@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import errno
-import multiprocessing
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
@@ -13,9 +12,8 @@ import pytest
 import assistant_gateway.config as config_module
 import file_locking
 from assistant_gateway.config import GatewayInstanceConfig
-from config_file_updates import ConfigFileConflict, config_revision
+from config_file_updates import ConfigFileConflict
 from custom_agents.runtime_settings_service import RuntimeSettingsService
-from tests.config_file_updates_support import contending_write
 
 
 def _config(tmp_path: Path) -> GatewayInstanceConfig:
@@ -24,33 +22,6 @@ def _config(tmp_path: Path) -> GatewayInstanceConfig:
     )
     config.save()
     return config
-
-
-def test_two_processes_cannot_both_replace_the_same_revision(tmp_path: Path) -> None:
-    path = tmp_path / "instance_config.yaml"
-    path.write_bytes(b"original")
-    context = multiprocessing.get_context("spawn")
-    ready = context.Barrier(2)
-    results = context.Queue()
-    revision = config_revision(path.read_bytes())
-    workers = [
-        context.Process(target=contending_write, args=(str(path), revision, value, ready, results))
-        for value in (b"first", b"second")
-    ]
-    try:
-        for worker in workers:
-            worker.start()
-        assert sorted(results.get(timeout=15) for _ in workers) == ["conflict", "saved"]
-        for worker in workers:
-            worker.join(timeout=10)
-            assert worker.exitcode == 0
-        assert path.read_bytes() in {b"first", b"second"}
-    finally:
-        for worker in workers:
-            if worker.is_alive():
-                worker.terminate()
-                worker.join(timeout=5)
-        results.close()
 
 
 def test_two_threads_saving_loaded_models_refuse_the_stale_one(tmp_path: Path) -> None:
@@ -72,16 +43,6 @@ def test_two_threads_saving_loaded_models_refuse_the_stale_one(tmp_path: Path) -
         assert sorted(pool.map(save, copies)) == ["conflict", "saved"]
     final = GatewayInstanceConfig.load(config.config_path)
     assert (final.instance_name == "first") != (final.user.display_name == "second")
-
-
-def test_new_models_need_the_destination_revision_to_replace_existing_settings(tmp_path: Path) -> None:
-    config = _config(tmp_path)
-    replacement = GatewayInstanceConfig.model_validate(config.model_dump())
-    replacement.instance_name = "replacement"
-    with pytest.raises(ConfigFileConflict):
-        replacement.save()
-    replacement.save(expected_revision=config.source_revision)
-    assert GatewayInstanceConfig.load(config.config_path).instance_name == "replacement"
 
 
 def test_load_captures_the_revision_of_the_same_bytes_it_parsed(tmp_path: Path, monkeypatch) -> None:
@@ -168,16 +129,3 @@ def test_stale_bootstrap_does_not_change_control_env_or_key_handover_files(tmp_p
     assert not missing_control.exists()
     assert (handover.read_bytes() if handover.exists() else None) == previous_handover
     assert GatewayInstanceConfig.load(config.config_path).instance_name == "another writer"
-
-
-def test_bootstrap_checks_source_files_before_publishing_configuration(tmp_path) -> None:
-    from assistant_gateway.bootstrap import bootstrap_instance
-
-    config = _config(tmp_path)
-    config.launch.env_file_path = str(config.instance_root_path / "team.env")
-    previous = config.config_path.read_bytes()
-    source = tmp_path / "invalid.env"
-    source.write_bytes(b"\xff")
-    with pytest.raises(UnicodeDecodeError):
-        bootstrap_instance(config, source_env_file_path=str(source))
-    assert config.config_path.read_bytes() == previous

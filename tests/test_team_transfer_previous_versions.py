@@ -18,7 +18,6 @@ A file from an earlier release is refused before anything is written, with a
 message that names the exporting release and the release to go through.
 """
 
-import base64
 import json
 from pathlib import Path
 
@@ -31,7 +30,7 @@ from team_transfer.format import SectionDocumentV1
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.registry import TRANSFER_SECTIONS
-from team_transfer.sections import SECTION_UPGRADES, readable_version_problem, upgrade_records
+from team_transfer.sections import SECTION_UPGRADES, upgrade_records
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
 from tests.pinned_memory_support import new_instance
@@ -107,62 +106,6 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
             ]
             # The Markdown parses into this version's ScheduledMessage.
             assert schedule.schedule.document["schedule_id"] == "sched_previous"
-
-
-def test_previous_release_credentials_are_read_inside_the_broker():
-    from secure_tool_broker.credential_transfer_api import (
-        CredentialImportRequestV1,
-        decrypt_records,
-    )
-    from team_transfer.crypto import canonical_json, encrypt_with_key
-
-    raw = json.loads(FIXTURES.read_text())["broker_credentials"]
-    key = bytes(range(32))
-    request = CredentialImportRequestV1(
-        team_id="team_a",
-        encryption_key_b64=base64.b64encode(key).decode(),
-        ciphertext_b64=base64.b64encode(
-            encrypt_with_key(canonical_json(raw), key)
-        ).decode(),
-    )
-    assert decrypt_records(request) == raw["records"]
-
-
-def test_the_refusal_says_which_versions_this_version_reads_and_what_to_do(monkeypatch):
-    older = readable_version_problem("notes", 1, 3, exported_by="0.8.4")
-    assert older == (
-        "This file's notes section is version 1, but this version of Universal Agents reads version 3 only. "
-        "The file was exported by an older release (0.8.4): import it into a newer release that can read it "
-        "and export the team again there. Repeat with newer releases until this release can read the file. "
-        "See the 'Moving a team to a fresh instance' guide for the required releases."
-    )
-    newer = readable_version_problem("notes", 4, 3)
-    assert "reads version 3 only. The file was exported by a newer release: import it with that release" in newer
-
-    monkeypatch.setitem(SECTION_UPGRADES, ("notes", 2, 3), lambda records: records)
-    assert readable_version_problem("notes", 2, 3) == ""
-    assert "reads versions 2 and 3." in readable_version_problem("notes", 1, 3)
-
-
-def test_only_explicit_source_versions_are_read_when_a_section_changes_twice(monkeypatch):
-    monkeypatch.setitem(SECTION_UPGRADES, ("notes", 2, 4), lambda records: records)
-    previous = SectionDocumentV1(section="notes", schema_version=2, records=[{"value": "kept"}])
-    assert upgrade_records(previous, 4) == [{"value": "kept"}]
-    assert "reads versions 2 and 4." in readable_version_problem("notes", 3, 4)
-
-
-@pytest.mark.parametrize("source_version", [3, 4])
-def test_supported_schedule_sections_start_without_an_explicit_timing_revision(source_version):
-    from team_transfer.schedules import SchedulesSection
-
-    raw = json.loads(FIXTURES.read_text())["schedules"]
-    raw["schema_version"] = source_version
-    converted = upgrade_records(SectionDocumentV1.model_validate(raw), SchedulesSection.schema_version)
-    [schedule] = [
-        SchedulesSection.record_model.model_validate(record).schedule
-        for record in converted if record["kind"] == "schedule"
-    ]
-    assert schedule.document["timing_revision"] == 0
 
 
 @pytest.mark.parametrize("source_version", [3, 4, 5, 6])

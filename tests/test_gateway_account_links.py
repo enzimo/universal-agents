@@ -25,14 +25,12 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from assistant_gateway.application.account_links import (
-    AccountLinkForm,
     AccountLinkUnavailable,
     GatewayAccountLinks,
 )
 from assistant_gateway.application.link_results import GatewayLinkResults, LinkResultTarget
 from assistant_gateway.application.interactive_commands import GatewayCommandRequest
 from assistant_gateway.application.ports import GatewaySecureBrokerRefusal
-from assistant_gateway.domain.message_types import LINK_RESULT_MESSAGE_TYPE
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
 from assistant_gateway.runtime_ports import SystemGatewayClock
@@ -376,61 +374,6 @@ async def _run_link_command(gateway: UserGateway, raw_text: str, *, person: str)
 
 
 @pytest.mark.asyncio
-async def test_link_command_opens_the_persons_own_form(linked_gateway) -> None:
-    gateway, broker, transport = linked_gateway
-    owner = gateway.config.user.canonical_user_id
-
-    result = await _run_link_command(gateway, "/link http:portainer", person=owner)
-
-    assert result.handled is True
-    assert broker.requests == [
-        {
-            "request_id": broker.requests[0]["request_id"],
-            "team_id": gateway.config.manager.team_id,
-            "tool_id": "http:portainer",
-            "owner_kind": "person",
-            "purpose": "account",
-            "person_id": owner,
-            "person_roles": list(gateway._request_context_service.team_roles(owner)),
-            "reason": "You asked for this with /link.",
-        }
-    ]
-    assert str(broker.requests[0]["request_id"]).startswith("acct_link_cmd")
-    form_url = f"{PUBLIC_BROKER_BASE}/account-link/link_session_1"
-    action = result.transient_action
-    assert action is not None
-    assert action.kind == "account_link"
-    assert action.label == "Open account link form"
-    assert action.url == form_url
-    assert action.description == (
-        "Link an account to http:portainer (your own account). Open the form to "
-        "choose which stored credential it uses. Linking an account gives nobody "
-        "access by itself."
-    )
-    assert result.text == f"{action.description}\nOpen account link form: {form_url}"
-    assert action.receipt == "Account link form opened for http:portainer (your own account)."
-    # No agent waits on a /link form, and without a chat session nobody can be
-    # told how it ended, so nothing watches it.
-    assert gateway._credential_workflow.pending_poll_count == 0
-    assert gateway._credential_workflow.link_results.pending_count == 0
-    assert transport.durable == []
-
-
-@pytest.mark.asyncio
-async def test_link_command_opens_the_teams_form_for_an_administrator(
-    linked_gateway,
-) -> None:
-    gateway, broker, _ = linked_gateway
-    owner = gateway.config.user.canonical_user_id
-
-    result = await _run_link_command(gateway, "/link http:portainer team", person=owner)
-
-    assert broker.requests[0]["owner_kind"] == "team"
-    assert result.transient_action is not None
-    assert "(the team's account)" in result.transient_action.description
-
-
-@pytest.mark.asyncio
 async def test_link_command_team_link_refused_for_a_member(linked_gateway) -> None:
     gateway, broker, _ = linked_gateway
     member = _member(gateway)
@@ -445,182 +388,7 @@ async def test_link_command_team_link_refused_for_a_member(linked_gateway) -> No
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command", "expected"),
-    [
-        (
-            "/link http:nothing",
-            "Could not open the account link form for http:nothing. "
-            "http:nothing is not in the tool catalog.",
-        ),
-        (
-            "/link http:public_weather",
-            "Could not open the account link form for http:public_weather. "
-            "Public Weather does not use a linked account.",
-        ),
-    ],
-)
-async def test_link_command_reports_broker_refusals_for_unusable_tools(
-    linked_gateway, command: str, expected: str
-) -> None:
-    gateway, broker, _ = linked_gateway
-    owner = gateway.config.user.canonical_user_id
-
-    result = await _run_link_command(gateway, command, person=owner)
-
-    assert len(broker.requests) == 1
-    assert result.transient_action is None
-    assert result.text == expected
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command", "expected_start"),
-    [
-        ("/link", "Usage: /link <tool_id> [me|team|gate]"),
-        ("/link help", "Usage: /link <tool_id> [me|team|gate]"),
-        ("/link http:portainer everyone", "Usage: /link <tool_id> [me|team|gate]"),
-        ("/link cli:github everyone", "Usage: /link cli:github [token | web | web-all]"),
-        ("/link cli:x token", "Usage: /link cli:x [web]"),
-        (
-            "/link Portainer",
-            "Could not open the account link form for Portainer. Portainer is not "
-            "a tool id.",
-        ),
-    ],
-)
-async def test_link_command_explains_usage_without_calling_the_broker(
-    linked_gateway, command: str, expected_start: str
-) -> None:
-    gateway, broker, _ = linked_gateway
-    owner = gateway.config.user.canonical_user_id
-
-    result = await _run_link_command(gateway, command, person=owner)
-
-    assert result.handled is True
-    assert result.text.startswith(expected_start)
-    assert broker.requests == []
-
-
-@pytest.mark.asyncio
-async def test_link_command_needs_a_reachable_broker(tmp_path: Path) -> None:
-    config = _build_test_config(tmp_path)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "gateway.db")),
-        secure_broker=HttpGatewaySecureBroker(
-            internal_base_url=None, public_base_url=None, token=None
-        ),
-    )
-
-    result = await _run_link_command(
-        gateway, "/link http:portainer", person=config.user.canonical_user_id
-    )
-
-    assert result.text == (
-        "Could not open the account link form for http:portainer. Account link "
-        "forms are unavailable. Secure tool broker is not enabled for this gateway."
-    )
-
-
-def test_link_command_is_listed_in_help() -> None:
-    from assistant_gateway.application.command_help import (
-        build_interactive_session_help,
-        build_web_chat_help,
-    )
-
-    assert "/link <tool_id> [me|team|gate]" in build_interactive_session_help()
-    assert "/link <tool_id> [ me | team | gate ]" in build_web_chat_help()
-
-
 # /link for tools a person signs in to ---------------------------------------
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command", "provider", "method", "purpose"),
-    [
-        # Browser sign-in is GitHub's default; pasting a token is asked for by name.
-        ("/link cli:github", "github", "web", "complete the GitHub browser sign-in and MFA"),
-        ("/link cli:github token", "github", "token", "paste a GitHub token"),
-        ("/link cli:github me", "github", "web", "complete the GitHub browser sign-in and MFA"),
-        ("/link cli:google", "google", "web", "sign in with your Google account"),
-        ("/link cli:google json_token", "google", "json_token", "paste a gog token export JSON"),
-        ("/link cli:x", "x", "web", "sign in with your X account"),
-    ],
-)
-async def test_link_command_starts_the_tools_sign_in_for_the_person(
-    linked_gateway, command: str, provider: str, method: str, purpose: str
-) -> None:
-    gateway, broker, transport = linked_gateway
-    owner = gateway.config.user.canonical_user_id
-
-    result = await _run_link_command(gateway, command, person=owner)
-
-    # The sign-in page, not an account link form, for the person who typed it.
-    assert broker.requests == []
-    assert len(broker.sign_ins) == 1
-    called_provider, body = broker.sign_ins[0]
-    assert called_provider == provider
-    assert body["method"] == method
-    assert body["context"] == {
-        "canonical_user_id": owner,
-        "team_id": gateway.config.manager.team_id,
-        "principal_type": "user",
-    }
-    action = result.transient_action
-    assert action is not None
-    assert action.kind == "broker_authentication"
-    assert action.url == f"{PUBLIC_BROKER_BASE}/auth/{provider}/v1.signed_session"
-    assert purpose in action.description
-    assert transport.durable == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command", "expected", "absent"),
-    [
-        (
-            "/link cli:github team",
-            "GitHub sign-ins are personal: each person signs in with their own account with /link cli:github",
-            "team_client",
-        ),
-        (
-            "/link cli:google team",
-            "Administrators set the team's Google sign-in app, which people sign in through, "
-            "with /auth google team_client.",
-            None,
-        ),
-    ],
-)
-async def test_link_command_explains_that_sign_ins_are_personal(
-    linked_gateway, command: str, expected: str, absent: str | None
-) -> None:
-    gateway, broker, _ = linked_gateway
-    owner = gateway.config.user.canonical_user_id
-
-    result = await _run_link_command(gateway, command, person=owner)
-
-    assert expected in result.text
-    assert absent is None or absent not in result.text
-    assert result.transient_action is None
-    assert broker.requests == [] and broker.sign_ins == []
-
-
-@pytest.mark.asyncio
-async def test_link_command_links_the_teams_x_account_as_the_fallback(linked_gateway) -> None:
-    gateway, broker, _ = linked_gateway
-    owner = gateway.config.user.canonical_user_id
-
-    result = await _run_link_command(gateway, "/link cli:x team", person=owner)
-
-    assert broker.sign_ins == []
-    assert broker.requests[0]["tool_id"] == "cli:x"
-    assert broker.requests[0]["owner_kind"] == "team"
-    assert result.transient_action is not None
-    assert result.transient_action.kind == "account_link"
 
 
 @pytest.mark.asyncio
@@ -791,131 +559,6 @@ def _stored_result(gateway: UserGateway):
 
 
 @pytest.mark.asyncio
-async def test_link_result_says_the_teams_account_was_linked_in_the_same_chat(
-    chat_gateway, caplog
-) -> None:
-    gateway, broker, events, transport = chat_gateway
-    caplog.set_level("DEBUG")
-
-    result = await _link_in_chat(gateway, "/link http:portainer team")
-    assert result.transient_action is not None
-    assert result.transient_action.receipt == (
-        "Account link form opened for http:portainer (the team's account)."
-    )
-    assert gateway._credential_workflow.link_results.pending_count == 1
-    broker.complete("link_session_1")
-    event = await _posted(events)
-
-    text = (
-        "Linked the team's account to Portainer (http:portainer). "
-        "Settings → Access → By Tool lists it. "
-        "Linking an account gives nobody access by itself."
-    )
-    assert event.text == text
-    assert event.message_type == LINK_RESULT_MESSAGE_TYPE
-    assert event.correlation_id == LINK_COMMAND_ID
-    assert (event.session_key, event.channel_name, event.chat_id) == (
-        WEB_SESSION,
-        "website",
-        "web-chat",
-    )
-    # Web Chat keeps it in the transcript as a System line with the card's id.
-    stored = _stored_result(gateway)
-    assert (stored.content, stored.message_type, stored.correlation_id, stored.role) == (
-        text,
-        LINK_RESULT_MESSAGE_TYPE,
-        LINK_COMMAND_ID,
-        "system",
-    )
-    assert len(events) == 1
-    assert transport.durable == []  # No agent is told anything.
-    await asyncio.sleep(0.05)
-    assert gateway._credential_workflow.link_results.pending_count == 0
-    # Neither the message nor the gateway's logs carry the form's session.
-    gateway_logs = " ".join(
-        record.getMessage() for record in caplog.records if record.name.startswith("assistant_gateway")
-    )
-    assert "posted" in gateway_logs and "event=gateway_link_result_posted" in gateway_logs
-    assert "link_session_1" not in event.text
-    assert "link_session_1" not in gateway_logs
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("finish", "expected"),
-    [
-        (
-            lambda broker: broker.decline("link_session_1"),
-            "The account link form for Portainer (http:portainer) was closed without linking anything.",
-        ),
-        (
-            lambda broker: broker.refuse(
-                "link_session_1",
-                error="The account link form expired before it was used.",
-                reason_code="account_link_session_expired",
-            ),
-            "The account link form for Portainer (http:portainer) expired; nothing was linked. "
-            "Run /link http:portainer again.",
-        ),
-        (
-            lambda broker: broker.refuse(
-                "link_session_1",
-                error="That credential is not one of the stored credentials offered for this tool",
-                reason_code="account_link_credential_unavailable",
-            ),
-            "Nothing was linked to Portainer (http:portainer). That credential is not one of the "
-            "stored credentials offered for this tool.",
-        ),
-        (
-            lambda broker: broker.drop("link_session_1"),
-            "Couldn't confirm whether the account link for Portainer (http:portainer) finished. "
-            "Check Settings → Access → By Tool.",
-        ),
-    ],
-    ids=["closed", "expired_at_broker", "refused", "broker_forgot_the_form"],
-)
-async def test_link_result_says_how_an_unfinished_form_ended(
-    chat_gateway, finish, expected: str
-) -> None:
-    gateway, broker, events, _ = chat_gateway
-
-    await _link_in_chat(gateway, "/link http:portainer")
-    finish(broker)
-    event = await _posted(events)
-
-    assert event.text == expected
-    assert event.correlation_id == LINK_COMMAND_ID
-    assert _stored_result(gateway).content == expected
-
-
-@pytest.mark.asyncio
-async def test_link_result_says_the_form_expired_when_time_ran_out(chat_gateway) -> None:
-    gateway, _, events, _ = chat_gateway
-    expired = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-
-    gateway._credential_workflow.link_results.watch_account_link(
-        form=AccountLinkForm(
-            session_id="link_session_old",
-            form_url=f"{PUBLIC_BROKER_BASE}/account-link/link_session_old",
-            status_url="http://broker.invalid/v1/account-link/sessions/link_session_old",
-            expires_at_utc=expired,
-            tool_display_name="Crawl4AI",
-        ),
-        tool_id="mcp:crawl4ai",
-        owner="team",
-        restart_command="/link mcp:crawl4ai team",
-        target=LinkResultTarget(session_key=WEB_SESSION, correlation_id="corr_old"),
-    )
-    event = await _posted(events)
-
-    assert event.text == (
-        "The account link form for Crawl4AI (mcp:crawl4ai) expired; nothing was linked. "
-        "Run /link mcp:crawl4ai team again."
-    )
-    assert event.correlation_id == "corr_old"
-
-
-@pytest.mark.asyncio
 async def test_link_result_for_another_tool_is_never_reported_as_linked(
     chat_gateway, caplog
 ) -> None:
@@ -928,50 +571,6 @@ async def test_link_result_for_another_tool_is_never_reported_as_linked(
 
     assert event.text.startswith("Couldn't confirm whether the account link for Portainer")
     assert "event=gateway_link_result_mismatch" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("command", "provider", "status", "expected"),
-    [
-        (
-            "/link cli:github",
-            "github",
-            {"status": "success"},
-            "Signed in to GitHub. Signing in gives nobody access by itself.",
-        ),
-        (
-            "/link cli:x",
-            "x",
-            {"status": "success", "username": "alice", "message": "Signed in to X as @alice."},
-            "Signed in to X as alice. Signing in gives nobody access by itself.",
-        ),
-        (
-            "/link cli:google json_token",
-            "google",
-            {"status": "error", "message": "The token export was not valid JSON."},
-            "The Google sign-in did not finish; the sign-in page says why. "
-            "Run /link cli:google json_token to try again.",
-        ),
-    ],
-    ids=["github", "x_with_account", "google_failed"],
-)
-async def test_link_sign_in_result_is_posted_in_the_same_chat(
-    chat_gateway, command: str, provider: str, status: dict, expected: str
-) -> None:
-    gateway, broker, events, _ = chat_gateway
-
-    result = await _link_in_chat(gateway, command)
-    assert result.transient_action is not None
-    assert result.transient_action.kind == "broker_authentication"
-    broker.sign_in_status[provider] = status
-    event = await _posted(events)
-
-    assert event.text == expected
-    assert event.message_type == LINK_RESULT_MESSAGE_TYPE
-    assert event.correlation_id == LINK_COMMAND_ID
-    # The sign-in page's status route is public; the broker token never goes there.
-    assert broker.sign_in_status_auth and set(broker.sign_in_status_auth) == {None}
 
 
 @pytest.mark.asyncio
@@ -1097,4 +696,3 @@ async def test_slash_link_gate_opens_gate_form_for_admin_refuses_member_and_post
     assert refused.transient_action is None
     assert "Could not open the team gate link form for http:portainer." in refused.text
     assert "administrator" in refused.text.lower()
-

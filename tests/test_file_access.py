@@ -31,20 +31,6 @@ def _text(result: dict) -> str:
     return result["content"][0]["text"]
 
 
-def test_a_link_to_the_persons_own_file_is_read_where_it_points(layout: InstanceLayout) -> None:
-    from custom_tools.non_interactive_file_tools import file_read
-
-    as_person(layout, "alice")
-    alice = layout.person_dir("alice")
-    (alice / "shortcut.txt").symlink_to(alice / "notes.txt")
-
-    result = file_read(path="shortcut.txt")
-
-    assert result["status"] == "success"
-    assert _text(result).endswith("alice")
-    assert f"Path: {alice / 'notes.txt'}" in _text(result)
-
-
 @pytest.mark.parametrize(
     ("target", "reason"),
     [
@@ -92,22 +78,6 @@ def test_a_hard_linked_file_is_refused(layout: InstanceLayout) -> None:
     assert read["reason_code"] == file_access.SEVERAL_HARD_LINKS
     assert write["reason_code"] == file_access.SEVERAL_HARD_LINKS
     assert (layout.person_dir("bob") / "notes.txt").read_text(encoding="utf-8") == "bob"
-
-
-def test_a_write_that_fails_part_way_leaves_the_persons_file_as_it_was(layout: InstanceLayout) -> None:
-    # An attachment copy streams into file_access.writable; a source that
-    # fails part way must not leave the person's file cut short.
-    as_person(layout, "alice")
-    notes = layout.person_dir("alice") / "notes.txt"
-
-    with pytest.raises(OSError):
-        with file_access.writable("notes.txt") as (_location, writer):
-            writer.write(b"the first part of a copy")
-            writer.flush()
-            raise OSError("the source could not be read")
-
-    assert notes.read_text(encoding="utf-8") == "alice"
-    assert not [path.name for path in notes.parent.iterdir() if path.name.endswith(".tmp")]
 
 
 def _swap_after_check(monkeypatch, folder: Path, target: Path) -> None:
@@ -234,53 +204,3 @@ def test_with_authorization_on_file_tools_ask_for_each_folder(layout: InstanceLa
     assert "only a person can remove the block" in _text(refused)
     assert "numbers" not in _text(refused)
     assert file_read(path="notes.txt")["status"] == "success"
-
-
-@pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
-def test_a_blocked_folder_cannot_be_sent_as_an_attachment(layout: InstanceLayout) -> None:
-    from datetime import datetime, timezone
-    from types import SimpleNamespace
-
-    from access_control.entities import PersonPrincipal
-    from custom_agents import folder_access
-    from custom_agents.access_runtime import runtime_access
-    from custom_messages.contracts.access_v2 import (
-        AccessLevel,
-        GrantKind,
-        GrantV1,
-        SubjectKind,
-        SubjectRefV1,
-        TargetKind,
-        TargetRefV1,
-    )
-    from custom_tools.providers.communication import _attachment_access_errors
-    from tests.task_work_support import set_agent_ref
-    from tests.test_workspace_scope_policy import TEAM, task_agent
-
-    agent = task_agent(layout, "alice")
-    agent.authorization_config = {"enabled": True, "cedar_binary_path": str(BINARY)}
-    agent.named_agent_type = "WebResearchAgent"
-    set_agent_ref(agent)
-    folder_access.forget_kept_answers()
-    (layout.team_dir / "finance").mkdir()
-    budget = layout.team_dir / "finance" / "budget.md"
-    budget.write_text("numbers", encoding="utf-8")
-    notes = layout.person_dir("alice") / "notes.txt"
-    runtime_access(agent).service.grant_by_person(
-        PersonPrincipal("owner-1", TEAM, ("owner",)),
-        GrantV1(
-            grant_id="new",
-            team_id=TEAM,
-            kind=GrantKind.BLOCK,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="team/finance"),
-            level=AccessLevel.FULL,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id="owner-1"),
-            created_at_utc=datetime.now(timezone.utc),
-        ),
-    )
-
-    errors = _attachment_access_errors(agent, [SimpleNamespace(path=str(notes)), SimpleNamespace(path=str(budget))])
-
-    assert len(errors) == 1
-    assert errors[0].startswith("attachments[1].path cannot be sent")

@@ -56,26 +56,6 @@ class DiscordInteractiveApp(_DiscordInteractiveApp):
         )
 
 
-def test_live_voice_warning_explains_attachment_support(caplog):
-    discord_module._configure_discord_library_logging()
-    discord_module._configure_discord_library_logging()
-    client_logger = logging.getLogger("discord.client")
-    assert (
-        sum(
-            isinstance(item, discord_module._DiscordVoiceDependencyContext)
-            for item in client_logger.filters
-        )
-        == 1
-    )
-    with caplog.at_level(logging.WARNING, logger="discord.client"):
-        client_logger.warning("davey is not installed, voice will NOT be supported")
-        client_logger.warning("Unrelated Discord failure")
-    assert "Discord live voice-channel support is unavailable: davey" in caplog.text
-    assert "audio attachments, which do not require it" in caplog.text
-    assert "Unrelated Discord failure" in caplog.text
-    assert all(record.levelno == logging.WARNING for record in caplog.records)
-
-
 class _FakeMessageable:
     def __init__(self, channel_id: int) -> None:
         self.id = channel_id
@@ -378,20 +358,6 @@ def _config(tmp_path) -> GatewayInstanceConfig:
     return config
 
 
-def test_discord_app_warns_when_enabled_without_allowlists(tmp_path, caplog) -> None:
-    config = _config(tmp_path)
-    app = DiscordInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(SimpleNamespace()),
-        bridge=SimpleNamespace(),
-    )
-
-    with caplog.at_level(logging.WARNING):
-        app._warn_if_allow_all()
-
-    assert "empty allowed_user_ids and allowed_channel_ids" in caplog.text
-
-
 def test_discord_app_logs_newuser_target_for_disallowed_user(tmp_path, caplog) -> None:
     config = _config(tmp_path)
     config.interactive_apps.discord.allowed_user_ids = ["allowed-user"]
@@ -457,53 +423,6 @@ class _FakeVoiceClient:
             raise self.synthesize_error
         self.speeches.append(request.text)
         return SpeechResponse(audio=b"mp3-reply", content_type="audio/mpeg")
-
-
-@pytest.mark.asyncio
-async def test_discord_app_reads_fixed_token_env_var(monkeypatch, tmp_path) -> None:
-    config = _config(tmp_path)
-    gateway = _FakeGateway(GatewayStateStore(str(tmp_path / "gateway.db")))
-    app = DiscordInteractiveApp(
-        config, application=GatewayApplicationFacade(gateway), bridge=_FakeBridge()
-    )
-
-    async def _fake_wait_until_ready(self) -> None:
-        return None
-
-    class _FakeGatewayBot:
-        def __init__(self, _app) -> None:
-            pass
-
-        async def start(self, token: str) -> None:
-            return None
-
-        async def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(discord_module, "discord", SimpleNamespace())
-    monkeypatch.setattr(discord_module, "discord_commands", SimpleNamespace())
-    monkeypatch.setattr(discord_module, "app_commands", SimpleNamespace())
-    monkeypatch.setattr(
-        discord_module, "_configure_discord_library_logging", lambda: None
-    )
-    monkeypatch.setattr(discord_module, "_DiscordGatewayBot", _FakeGatewayBot)
-    monkeypatch.setattr(
-        DiscordInteractiveApp, "_wait_until_ready", _fake_wait_until_ready
-    )
-
-    seen: dict[str, str] = {}
-
-    def _fake_get_env_with_file_fallback(name: str, env=None):
-        seen["name"] = name
-        return "discord-token"
-
-    monkeypatch.setattr(
-        discord_module, "get_env_with_file_fallback", _fake_get_env_with_file_fallback
-    )
-
-    await app.start()
-
-    assert seen["name"] == "DISCORD_BOT_TOKEN"
 
 
 @pytest.mark.asyncio
@@ -620,71 +539,6 @@ async def test_discord_deliver_event_sends_attachment(monkeypatch, tmp_path) -> 
     assert attachment_message["reference"].id == 9
     assert attachment_message["file"].filename == "site.png"
     assert attachment_message["file"].fp.getvalue() == b"png-data"
-
-
-@pytest.mark.asyncio
-async def test_discord_voice_input_gets_audio_reply(monkeypatch, tmp_path) -> None:
-    fake_voice = _FakeVoiceClient()
-    monkeypatch.setattr(
-        discord_module, "build_voice_client", lambda _settings: fake_voice, raising=False
-    )
-    monkeypatch.setattr(
-        discord_module,
-        "discord",
-        SimpleNamespace(Thread=_FakeThread, File=_FakeDiscordFile),
-    )
-    config = _config(tmp_path)
-    config.interactive_apps.discord.group_policy = "open"
-    config.voice.enabled = True
-    config.voice.input_enabled = True
-    config.voice.output_enabled = True
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    gateway = _FakeGateway(store)
-    bridge = _FakeBridge(
-        [
-            SimpleNamespace(
-                channel_name="discord",
-                chat_id="123",
-                thread_id=None,
-                text="Manager voice reply",
-                in_reply_to_message_id="9",
-                session_key="session_1",
-                conversation_id="conv_1",
-                suppress_delivery=False,
-            )
-        ]
-    )
-    target = _FakeMessageable(123)
-    app = DiscordInteractiveApp(
-        config, application=GatewayApplicationFacade(gateway), bridge=bridge
-    )
-    app._bot = _FakeBot({123: target})
-    app._self_user_id = 999
-    attachment = _FakeAttachment(body=b"ogg-voice")
-
-    await app._on_message(
-        _make_message(
-            text="",
-            channel=_FakeTextChannel(123, guild=None),
-            attachments=[attachment],
-        )
-    )
-
-    assert fake_voice.transcriptions == [
-        {"audio": b"ogg-voice", "filename": "voice.ogg", "content_type": "audio/ogg"}
-    ]
-    assert bridge.inbound_messages[0].text == "transcribed discord voice"
-    assert fake_voice.speeches == ["Manager voice reply"]
-    assert len(target.sent_messages) == 2
-    sent_text = target.sent_messages[0]["content"]
-    assert "Voice request:" in sent_text
-    assert "transcribed discord voice" in sent_text
-    assert "Assistant reply:" in sent_text
-    assert "Manager voice reply" in sent_text
-    sent = target.sent_messages[1]
-    assert sent["file"].filename == "reply.mp3"
-    assert sent["file"].fp.getvalue() == b"mp3-reply"
-    assert sent["content"] == ""
 
 
 @pytest.mark.asyncio

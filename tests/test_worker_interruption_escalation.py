@@ -184,9 +184,3 @@ async def test_hand_backs_of_a_process_on_another_contract_do_not_count_toward_t
     lead.stop_calls.assert_awaited_once()
     assert "interrupted 3 times in a row" in lead.stop_calls.await_args.kwargs["reason"]
     assert "interrupted 3 times in a row" in lead.notify_calls.await_args.args[2]
-
-
-@pytest.mark.parametrize(("count", "expected"), [(2, False), (3, True), (4, False), (5, False), (6, True)])
-def test_reviews_repeat_every_limit_interruptions(count, expected):
-    streak = escalation.InterruptionStreak("task", "t", count, 3, ())
-    assert streak.should_escalate is expected

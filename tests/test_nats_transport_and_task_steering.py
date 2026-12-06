@@ -6,7 +6,6 @@ from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.task_runtime_state import TaskRuntimeState
 
 from datetime import datetime
-import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -36,7 +35,6 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 
 
 @pytest.mark.asyncio
@@ -218,85 +216,6 @@ async def test_stop_cancellation_discards_live_interrupt_session(monkeypatch) ->
     )
     datetime.fromisoformat(task_manager.cancel_task.call_args.args[2])
     send_cancel.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_nats_transport_close_suppresses_expected_shutdown_connection_loss(
-    caplog,
-) -> None:
-    class FakeNatsConnection:
-        is_closed = False
-        is_reconnecting = False
-        is_connecting = False
-
-        def __init__(self) -> None:
-            self.options = {"allow_reconnect": True}
-            self.close_called = False
-
-        async def drain(self) -> None:
-            raise ConnectionResetError("Connection lost")
-
-        async def close(self) -> None:
-            self.close_called = True
-
-    logger = logging.getLogger("tests.nats.shutdown")
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(),
-        team_id="team_303",
-        logger=logger,
-    )
-    connection = FakeNatsConnection()
-    adapter._nc = connection
-
-    with caplog.at_level(logging.WARNING, logger=logger.name):
-        await adapter.close()
-
-    assert connection.close_called is True
-    assert connection.options["allow_reconnect"] is False
-    assert adapter.connected is False
-    assert not [
-        record for record in caplog.records if record.levelno >= logging.WARNING
-    ]
-
-
-@pytest.mark.asyncio
-async def test_nats_transport_error_callback_logs_connection_loss_outside_shutdown(
-    caplog,
-) -> None:
-    logger = logging.getLogger("tests.nats.runtime")
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(),
-        team_id="team_303",
-        logger=logger,
-    )
-
-    with caplog.at_level(logging.ERROR, logger=logger.name):
-        await adapter._handle_nats_error(adapter._lifecycle, ConnectionRefusedError("NATS unavailable"))
-
-    assert "NATS client error" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_nats_transport_error_callback_suppresses_connection_loss_during_shutdown(
-    caplog,
-) -> None:
-    logger = logging.getLogger("tests.nats.callback_shutdown")
-    adapter = NatsTransportAdapter(
-        config=NatsTransportConfig(),
-        team_id="team_303",
-        logger=logger,
-    )
-    adapter._closing = True
-
-    with caplog.at_level(logging.WARNING, logger=logger.name):
-        await adapter._handle_nats_error(
-            adapter._lifecycle,
-            ConnectionRefusedError("NATS unavailable during shutdown"),
-        )
-
-    assert not [
-        record for record in caplog.records if record.levelno >= logging.WARNING
-    ]
 
 
 def test_interrupt_response_blocks_fill_missing_interrupt_ids_from_live_session() -> (

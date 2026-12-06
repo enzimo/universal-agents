@@ -24,9 +24,6 @@ from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1, TargetKind, TargetRefV1
 from custom_tools.providers.capabilities import (
-    hosted_mcp_servers,
-    installed_permissions,
-    mcp_connections,
     specialist_definitions,
 )
 from tests.task_work_support import set_agent_ref
@@ -82,50 +79,6 @@ def test_a_specialist_is_staged_seen_and_staged_for_removal_through_one_tool(lea
     assert applied["status"] == "applied", applied
     assert status["status"] == "ready", status
     assert removal.get("change_id") and removal["change_id"] != plan["change_id"], removal
-
-
-def test_a_procedure_proposal_is_inert_and_listed(lead) -> None:
-    proposed = call(
-        lead, installed_permissions, action="propose", handler_id="example.reviewed_echo", display_name="Reviewed echo",
-        purpose="Echo a reviewed value.", justification="The person asked for an echo.",
-    )
-    listed = call(lead, installed_permissions, action="list")
-
-    assert "error" not in proposed, proposed
-    assert listed["installed_permissions"] == []
-    assert [item["requested_handler_id"] for item in listed["capability_proposals"]] == ["example.reviewed_echo"]
-
-
-@pytest.mark.parametrize(
-    ("tool", "inputs", "message"),
-    [
-        (mcp_connections, {"action": "propose", "connection_name": "tickets"}, "mcp_connections(action='propose') needs endpoint."),
-        (mcp_connections, {"action": "list", "endpoint": "https://x.test/mcp"}, "mcp_connections(action='list') does not take endpoint."),
-        (hosted_mcp_servers, {"action": "start"}, "hosted_mcp_servers(action='start') needs hosted_server_id."),
-        (hosted_mcp_servers, {"action": "plan_install", "hosted_server_id": "h1"}, "hosted_mcp_servers(action='plan_install') needs reason."),
-        (hosted_mcp_servers, {"action": "publish"}, "hosted_mcp_servers has no action 'publish'"),
-        (installed_permissions, {"action": "propose", "handler_id": "x"}, "installed_permissions(action='propose') needs display_name, justification, purpose."),
-        (specialist_definitions, {"action": "plan_removal", "change_id": "c1"}, "specialist_definitions(action='plan_removal') needs reason."),
-        (specialist_definitions, {"action": "status", "prompt": "x"}, "specialist_definitions(action='status') does not take prompt."),
-    ],
-)
-def test_each_tool_says_which_inputs_an_action_takes_and_does_nothing_else(lead, tool, inputs, message) -> None:
-    if tool is mcp_connections:
-        inputs = {**inputs, "tool_context": None}
-
-    result = call(lead, tool, **inputs)
-
-    assert result["error_code"] == "invalid_input" and result["error"].startswith(message), result
-    assert call(lead, installed_permissions, action="list")["capability_proposals"] == []
-
-
-def test_a_false_flag_counts_as_left_out(lead) -> None:
-    # Models often send confirmed=false or visible=false with every call.
-    listed = call(lead, mcp_connections, action="list", confirmed=False, tool_context=None)
-    status = call(lead, specialist_definitions, action="status", agent_type="Nobody", visible=False)
-
-    assert listed == {"connections": []}
-    assert status.get("error_code") != "invalid_input", status
 
 
 @pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")

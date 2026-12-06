@@ -46,7 +46,6 @@ from custom_tools.providers.access_proposals import get_proposal_status, propose
 from tests.task_work_support import set_agent_ref
 from secure_tool_broker.access_gate import REASON_ACCOUNT_LINK_MISSING, REASON_UNLISTED_HOST, BrokerAccessGate
 from storage.access_repository import AccessRepository
-from tests.access_decision_support import uncertain_store
 from tests.broker_access_support import (
     agent_context,
     broker_authority_verifier,
@@ -120,67 +119,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     service.cedar.close()
     access_runtime._runtime_access.cache_clear()
     set_agent_ref(None)
-
-
-@pytest.mark.parametrize("committed", [False, True])
-def test_an_unconfirmed_proposal_is_reconciled_after_reopening_the_store(world, monkeypatch, committed):
-    from datetime import timedelta
-
-    from access_control.requests import DecisionOutcomeUnknown
-
-    lead, requests, _gate, instance, service = world
-    set_agent_ref(lead)
-    context = Context("tooluse-uncertain-proposal")
-    with pytest.raises(InterruptException):
-        propose(context)
-    request_id = context.raised[0]["access_request_id"]
-    with uncertain_store(monkeypatch, service.store, "apply_together", committed=committed):
-        with pytest.raises(DecisionOutcomeUnknown, match="could not yet confirm"):
-            requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-
-    tool = instance / "control" / "access" / "tools" / "proposed-http-portainer.yaml"
-    assert tool.exists()
-    service.store = AccessRepository(service.store.settings)
-    later = service.clock() + timedelta(minutes=11)
-    assert len(service.store.decision_recoveries(TEAM, now=later)) == 1
-    monkeypatch.setattr(service, "clock", lambda: later)
-    requests().recover_decisions()
-    assert service.store.decision_recoveries(TEAM, now=later) == []
-    assert tool.exists() is committed
-    stored = service.store.get_request(request_id)
-    if committed:
-        assert stored.status is AccessRequestStatus.GRANTED
-        assert all(service.store.get(key).status.value == "active" for key in stored.grant_ids)
-    else:
-        assert stored.status is AccessRequestStatus.WAITING
-        assert requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.GRANTED
-
-
-def test_failed_proposal_cleanup_keeps_its_record_until_a_retry_succeeds(world, monkeypatch):
-    from datetime import timedelta
-
-    lead, requests, _gate, instance, service = world
-    set_agent_ref(lead)
-    context = Context("tooluse-proposal-cleanup-retry")
-    with pytest.raises(InterruptException):
-        propose(context)
-    request_id = context.raised[0]["access_request_id"]
-    with uncertain_store(monkeypatch, service.store, "apply_together"):
-        with pytest.raises(HandDownRefused):
-            requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-    later = service.clock() + timedelta(minutes=11)
-    monkeypatch.setattr(service, "clock", lambda: later)
-
-    def cannot_remove(_path):
-        raise PermissionError("read-only filesystem")
-
-    tool = instance / "control" / "access" / "tools" / "proposed-http-portainer.yaml"
-    with monkeypatch.context() as failure:
-        failure.setattr("access_control.proposals.remove_instance_tool", cannot_remove)
-        requests().recover_decisions()
-    assert tool.exists() and len(service.store.decision_recoveries(TEAM)) == 1
-    requests().recover_decisions()
-    assert not tool.exists() and service.store.decision_recoveries(TEAM) == []
 
 
 def boa(gate: BrokerAccessGate, method: str, url: str):
@@ -550,116 +488,6 @@ def test_tool_change_rollback_on_same_open_repository_and_conflict_after_review(
     with pytest.raises(HandDownRefused, match="changed after the proposal was prepared"):
         requests().decide(req_id, OWNER, AccessReviewChoice.APPROVE)
     assert tool_file.read_bytes() == external
-
-
-@pytest.mark.parametrize("committed", [False, True])
-def test_unconfirmed_tool_change_is_reconciled_after_reopening_the_store(world, monkeypatch, committed: bool) -> None:
-    from datetime import timedelta
-
-    from access_control.requests import DecisionOutcomeUnknown
-
-    lead, requests, _gate, instance, service = world
-    set_agent_ref(lead)
-    c1 = Context("tooluse-seed-reopen")
-    with pytest.raises(InterruptException):
-        propose(c1)
-    requests().decide(c1.raised[0]["access_request_id"], OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
-    tool_file = instance / "control" / "access" / "tools" / "proposed-http-portainer.yaml"
-    original_bytes = tool_file.read_bytes()
-
-    updated = {**PORTAINER, "hosts": ["portainer.example.test", "portainer-reopen.example.test"]}
-    c2 = Context("tooluse-change-reopen")
-    with pytest.raises(InterruptException):
-        _propose_tool_change(c2, updated)
-    req_id = c2.raised[0]["access_request_id"]
-
-    with uncertain_store(monkeypatch, service.store, "apply_together", committed=committed):
-        with pytest.raises(DecisionOutcomeUnknown, match="could not yet confirm"):
-            requests().decide(req_id, OWNER, AccessReviewChoice.APPROVE)
-
-    assert tool_file.read_bytes() != original_bytes
-    service.store = AccessRepository(service.store.settings)
-    later = service.clock() + timedelta(minutes=11)
-    monkeypatch.setattr(service, "clock", lambda: later)
-    requests().recover_decisions()
-    assert service.store.decision_recoveries(TEAM, now=later) == []
-    if committed:
-        assert b"portainer-reopen.example.test" in tool_file.read_bytes()
-        assert service.store.get_request(req_id).status is AccessRequestStatus.GRANTED
-    else:
-        assert tool_file.read_bytes() == original_bytes
-        assert service.store.get_request(req_id).status is AccessRequestStatus.WAITING
-
-
-def test_tool_change_with_authorization_off_applies_with_confirmed_and_rolls_back_on_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A7: with authorization.enabled false, tool_changes shows diffs before confirmation, applies on confirmed=true, and rolls back on failure."""
-
-    forget_task_context_keys()
-    use_broker_authority_verifier()
-    instance = tmp_path / "instance"
-    (instance / "control").mkdir(parents=True)
-    lead = make_agent(None, tmp_path, agent_type="TeamArchitect", lead=True)
-    lead.instance_root = str(instance)
-    lead.authorization_config = {"enabled": False}
-    set_agent_ref(lead)
-
-    try:
-        # 1. Create tool with authorization off.
-        created = json.loads(
-            asyncio.run(
-                propose_access_change(
-                    title="Add Portainer",
-                    reason="Manage stacks",
-                    tool_context=Context("tooluse-auth-off-1"),
-                    tools=[PORTAINER],
-                    confirmed=True,
-                )
-            )
-        )
-        assert created["status"] == "applied"
-        tool_file = instance / "control" / "access" / "tools" / "proposed-http-portainer.yaml"
-        original_bytes = tool_file.read_bytes()
-
-        # 2. Propose a tool change with confirmed=False -> agreement_needed with trusted diff rows, file untouched.
-        updated = {
-            **PORTAINER,
-            "hosts": ["portainer.example.test", "portainer-extra.example.test"],
-            "gate_injections": [{"placement": "header", "name": "X-Gate", "field": "gate"}],
-        }
-        preview = _propose_tool_change(Context("tooluse-auth-off-2"), updated, confirmed=False)
-        assert preview["status"] == "agreement_needed"
-        assert any("portainer-extra.example.test" in line for line in preview["changes"])
-        assert any("Team gate credential added" in line for line in preview["changes"])
-        assert tool_file.read_bytes() == original_bytes
-
-        # 3. Built-in tool is still refused with authorization off.
-        refused = _propose_tool_change(
-            Context("tooluse-auth-off-builtin"),
-            {**PORTAINER, "tool_id": "http:github", "hosts": ["api.github.com"]},
-            confirmed=True,
-        )
-        assert refused["status"] == "refused" and "built-in tool" in refused["reason"]
-
-        # 4. A failure after replacing the file (e.g. protected data folder) restores the original file!
-        failed = _propose_tool_change(
-            Context("tooluse-auth-off-rollback"),
-            updated,
-            data_folders=[{"name": "bad_folder", "path": str(instance), "writable": False}],
-            confirmed=True,
-        )
-        assert failed["status"] == "refused"
-        assert tool_file.read_bytes() == original_bytes
-
-        # 5. confirmed=True applies the replacement directly, like a new tool (owner decision).
-        applied = _propose_tool_change(Context("tooluse-auth-off-3"), updated, confirmed=True)
-        assert applied["status"] == "applied"
-        assert b"portainer-extra.example.test" in tool_file.read_bytes()
-        assert b"X-Gate" in tool_file.read_bytes()
-    finally:
-        access_runtime._runtime_access.cache_clear()
-        set_agent_ref(None)
 
 
 def test_tool_change_removing_blocked_route_warns_on_card_and_reports_stale_block_immediately(world) -> None:

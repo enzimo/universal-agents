@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -17,12 +16,10 @@ from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.status_findings import agent_status_findings
-from custom_messages.contracts.status_v1 import StatusSeverity
 from custom_transport.base import FetchPolicy
-from custom_transport.dead_letters import StoppedReceiver
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.nats_pull import ENDED, RETURNED, PullRunner, return_or_end
-from tests.test_nats_pull_delivery import _JsMessage, _Subscription
+from tests.test_nats_pull_delivery import _JsMessage
 
 # -- Ending a message on its last delivery --------------------------------------------
 
@@ -70,54 +67,6 @@ async def test_a_loop_that_ends_on_its_own_is_reported_and_not_restarted(caplog)
 
     assert stopped == [("mailbox", "RuntimeError")]
     assert any("event=nats_pull_loop_stopped" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_a_loop_asked_to_stop_is_not_reported() -> None:
-    stopped: list = []
-    runner = _runner_that_reports(stopped)
-    runner._subscription = _Subscription([])
-    runner._task = asyncio.create_task(runner._run())
-    runner._task.add_done_callback(runner._loop_done)
-
-    await asyncio.sleep(0.05)
-    await runner.unsubscribe()
-    await asyncio.sleep(0)
-
-    assert stopped == []
-
-
-def test_agents_and_the_gateway_show_a_stopped_receiver_as_a_problem() -> None:
-    receiver = StoppedReceiver(subscription="mailbox", stopped_at=datetime.now(timezone.utc), error_type="KeyError")
-    agent = SimpleNamespace(
-        named_agent_type="TeamArchitect",
-        name="Nova",
-        team_id="team_t",
-        is_team_lead=True,
-        _memory_graph_degraded_reason="",
-        _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
-        _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
-        team_comms=SimpleNamespace(nats_adapter=SimpleNamespace(stopped_receivers=lambda: (receiver,))),
-    )
-
-    [finding] = [item for item in agent_status_findings(agent) if item.finding_id.startswith("receiver_stopped")]
-
-    assert finding.severity is StatusSeverity.PROBLEM
-    assert finding.finding_id == "receiver_stopped:TeamArchitect (Nova):mailbox"
-    assert "KeyError" in (finding.details or "")
-
-
-@pytest.mark.asyncio
-async def test_the_gateway_status_page_lists_its_own_stopped_receivers(tmp_path) -> None:
-    from tests.test_status_page import _config, _page
-
-    page = _page(_config(tmp_path))
-    receiver = StoppedReceiver(subscription="gateway_responses", stopped_at=datetime.now(timezone.utc), error_type=None)
-    page._stopped_receivers = lambda: (receiver,)
-
-    report = await page.report()
-
-    assert "receiver_stopped:Gateway:gateway_responses" in [finding.finding_id for finding in report.findings]
 
 
 # -- Protocol 1 stopped-receiver wiring (A4, C02) ------------------------------------

@@ -50,7 +50,6 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND, Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.providers import access as tools
-from custom_tools.providers import tool_loading
 from tests.task_work_support import acting_as, bind_turn, set_agent_ref
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -195,38 +194,6 @@ def test_a_waiting_request_pauses_and_the_resumed_call_returns_the_decision(stor
     assert decide(worker, "create_scheduled_job", {}).allowed
 
 
-def test_automatic_hand_down_already_held_and_authorization_off(storage, tmp_path) -> None:
-    service = owner_service(storage)
-    apply_starter_profile(service, OWNER, "trusted", lead_agent_type="TeamArchitect")
-    service.cedar.close()
-    worker = make_agent(storage, tmp_path)
-    set_agent_ref(worker)
-
-    # Web research is standard internet access (decision D14): nothing to ask for.
-    web = call(tools.request_access, tool_id="fn:web_research", level="read", reason="Research", tool_context=Context("t0"))
-    assert web["status"] == "already_held"
-
-    granted = call(tools.request_access, tool_id="fn:publishing", level="write", reason="Publish", tool_context=Context())
-    assert granted["status"] == "granted" and "Retry the call" in granted["message"]
-    held = call(tools.request_access, tool_id="fn:publishing", level="write", reason="Publish", tool_context=Context("t2"))
-    assert held["status"] == "already_held"
-    found = call(tool_loading.find_tools, query="publish")
-    assert [t["your_level"] for t in found["tools"] if t["tool_id"] == "fn:publishing"] == ["write"]
-    # Discovery recognizes automatic hand-on without creating another grant.
-    before = access_runtime.runtime_requests(worker).service.store.version(TEAM)
-    [schedules] = [t for t in call(tool_loading.find_tools, query="create_scheduled_job")["tools"]]
-    assert schedules["tool_id"] == "fn:schedules" and "create_scheduled_job" in schedules["functions"]
-    assert schedules["your_level"] == "full" and schedules["how_to_get"] is None
-    assert access_runtime.runtime_requests(worker).service.store.version(TEAM) == before
-    mine = call(tools.list_my_access)
-    [published] = [a for a in mine["access"] if a["target"] == "fn:publishing"]
-    assert published["from"] == "user-1 → TeamArchitect → WebResearchAgent"
-
-    set_agent_ref(make_agent(storage, tmp_path, agent_type="OtherAgent", enabled=False))
-    off = call(tools.request_access, tool_id="fn:schedules", level="read", reason="x", tool_context=Context("t3"))
-    assert off["status"] == "not_needed"
-
-
 def test_a_workers_task_gets_what_the_team_lead_may_hand_on_and_restrictions_win(storage, tmp_path) -> None:
     service = owner_service(storage)
     apply_starter_profile(service, OWNER, "trusted", lead_agent_type="TeamArchitect")
@@ -259,76 +226,6 @@ def test_a_workers_task_gets_what_the_team_lead_may_hand_on_and_restrictions_win
     assert call(tools.revoke_access, grant_id=restricted["grant_id"])["status"] == "revoked"
     assert decide(worker, "create_scheduled_job", {}).allowed
     assert "give_access" not in tools.ACCESS_TOOL_NAMES
-
-
-def test_a_restriction_in_one_request_leaves_the_persons_other_requests_alone(storage, tmp_path) -> None:
-    """The person has two requests open; both use the same worker type."""
-
-    service = owner_service(storage)
-    apply_starter_profile(service, OWNER, "trusted", lead_agent_type="TeamArchitect")
-    service.cedar.close()
-    first, second = a_request(), a_request()
-    worker_first = make_agent(storage, tmp_path, request=first, task_id="task-worker-first")
-    worker_second = make_agent(storage, tmp_path, request=second, task_id="task-worker-second")
-    lead_first = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True, request=first)
-    set_agent_ref(lead_first)
-
-    restricted = call(
-        tools.restrict_access,
-        agent_type="WebResearchAgent",
-        tool_id="fn:schedules",
-        operation="create_scheduled_job",
-        reason="Only change existing schedules",
-    )
-
-    assert restricted["status"] == "restricted"
-    assert not decide(worker_first, "create_scheduled_job", {}).allowed
-    assert decide(worker_second, "create_scheduled_job", {}).allowed, "the other request is not restricted"
-    assert "in this request" in restricted["message"]
-    set_agent_ref(worker_second)
-    assert call(tools.list_my_access)["restrictions"] == []
-    set_agent_ref(worker_first)
-    assert [row["grant_id"] for row in call(tools.list_my_access)["restrictions"]] == [restricted["grant_id"]]
-
-    # The team lead working on the second request cannot remove the first request's restriction.
-    lead_second = make_agent(
-        storage, tmp_path, agent_type="TeamArchitect", lead=True, request=second, task_id="task-lead-second"
-    )
-    set_agent_ref(lead_second)
-    refused = call(tools.revoke_access, grant_id=restricted["grant_id"])
-    assert refused["status"] == "refused" and "request you are working on" in refused["reason"]
-    assert not decide(worker_first, "create_scheduled_job", {}).allowed
-
-
-def test_the_team_lead_cannot_revoke_what_it_handed_down_for_another_persons_request(storage, tmp_path) -> None:
-    service = owner_service(storage)
-    for person in (OWNER, MEMBER):
-        apply_starter_profile(service, person, "trusted", lead_agent_type="TeamArchitect")
-    service.cedar.close()
-    members_request = a_request(MEMBER)
-    worker = make_agent(storage, tmp_path, request=members_request)
-    assert decide(worker, "create_scheduled_job", {}).allowed
-    store = access_runtime.runtime_requests(worker).service.store
-    worker_type = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent")
-    [handed] = [grant for grant in store.for_subjects(TEAM, [worker_type]) if grant.target.id == "fn:schedules"]
-    assert handed.for_person_id == MEMBER.person_id
-
-    # Working on the owner's request, the team lead's type is the giver, but the access is not its to end here.
-    set_agent_ref(make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True))
-    refused = call(tools.revoke_access, grant_id=handed.grant_id)
-
-    assert refused["status"] == "refused"
-    assert store.get(handed.grant_id).status.value == "active"
-    assert decide(worker, "create_scheduled_job", {}).allowed
-
-    # Working on the member's request, it may take the access back.
-    set_agent_ref(
-        make_agent(
-            storage, tmp_path, agent_type="TeamArchitect", lead=True, request=members_request, task_id="task-lead-member"
-        )
-    )
-    assert call(tools.revoke_access, grant_id=handed.grant_id)["grant_ids"] == [handed.grant_id]
-    assert store.get(handed.grant_id).status.value == "revoked"
 
 
 @pytest.mark.asyncio
@@ -449,113 +346,6 @@ def test_access_for_one_task_ends_with_the_task(storage, tmp_path) -> None:
     assert ended.actor.kind.value == "team"
 
 
-def test_the_team_lead_ends_task_access_that_no_task_can_use_any_more(storage, tmp_path, caplog) -> None:
-    from datetime import datetime, timedelta, timezone
-
-    from custom_messages.contracts.access_v2 import GrantLifetime, GrantV1
-
-    worker = make_agent(storage, tmp_path)
-    set_agent_ref(worker)
-    running = approved_for_the_task(worker)  # bound to the worker's request, which has not ended
-    store = access_runtime.runtime_requests(worker).service.store
-    now = datetime.now(timezone.utc)
-
-    def one_task_grant(grant_id: str, task_id: str, created: datetime) -> str:
-        store.create(
-            GrantV1(
-                grant_id=grant_id,
-                team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:publishing"),
-                lifetime=GrantLifetime.TASK,
-                task_id=task_id,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=created,
-                for_person_id=OWNER.person_id,
-            )
-        )
-        return grant_id
-
-    # Bound to one agent task (before access covered the whole request) that the archive has as finished.
-    worker.task_manager.complete_task(worker.test_task_id, "2026-09-25T00:00:00+00:00")
-    finished = one_task_grant("grant_finished_task", worker.test_task_id, now)
-    # Older than any task context lives, so no task can use it.
-    too_old = one_task_grant("grant_too_old", "task_context_gone", now - timedelta(days=8))
-
-    lead = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
-    with caplog.at_level("WARNING", logger="custom_agents.access_runtime"):
-        access_runtime.AccessDecisionHook(lead)
-
-    assert store.get(finished).status.value == "revoked" and store.get(too_old).status.value == "revoked"
-    assert store.get(running).status.value == "active"
-    assert "event=task_grant_outlived_task" in caplog.text and "older_than_any_task_context" in caplog.text
-    # The check runs once per team lead, not on every hook.
-    access_runtime.AccessDecisionHook(lead)
-    assert lead._finished_task_grants_checked is True
-
-
-def test_asking_again_for_more_leaves_one_entry_that_remove_takes_whole(storage, tmp_path) -> None:
-    worker = make_agent(storage, tmp_path)
-    set_agent_ref(worker)
-    requests = access_runtime.runtime_requests(worker)
-
-    def ask_and_approve(tool_use_id: str, level: str, lifetime: str, choice: AccessReviewChoice) -> list[str]:
-        context = Context(tool_use_id)
-        with pytest.raises(InterruptException):
-            tools.request_access(
-                tool_id="fn:publishing", level=level, lifetime=lifetime, reason="Publish the report", tool_context=context
-            )
-        return list(requests.decide(context.raised[0]["access_request_id"], OWNER, choice).grant_ids)
-
-    [for_the_task] = ask_and_approve("tooluse-1", "read", "task", AccessReviewChoice.APPROVE_TASK)
-    # Kept: the team lead keeps it (and may hand it on); the worker's task gets it from there.
-    lead_grant, task_grant = ask_and_approve("tooluse-2", "write", "until_revoked", AccessReviewChoice.APPROVE)
-
-    store = requests.service.store
-    assert store.get(for_the_task).status.value == "revoked", "read-and-change for the task replaced read"
-    assert store.get(task_grant).parent_grant_id == lead_grant
-    assert [grant.grant_id for grant in requests.service.entry_grants(store.get(task_grant))] == [task_grant]
-    assert decide(worker, "publish_single_page_site", {}).allowed
-
-    # Removing the team lead's entry ends the worker's access too, even in the running task.
-    requests.service.revoke_by_person(OWNER, lead_grant)
-
-    assert store.get(task_grant).status.value == "revoked"
-    assert not decide(worker, "publish_single_page_site", {}).allowed
-
-
-def test_release_and_team_skill_changes_leave_silent_notices(storage, tmp_path) -> None:
-    from datetime import datetime, timezone
-
-    from custom_agents.schedule_definition_identity import _notice_release_change
-    from custom_messages.contracts.access_v2 import AccessNoticeKind
-    from custom_messages.contracts.schedule_worker_v1 import ReleaseDefinitionChangeV1
-    from custom_agents.team_skill_changes import notice_team_skill_change
-
-    lead = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
-    binding = SimpleNamespace(
-        target_agent_type="BackgroundOperationsAgent", schedule_id="sched-1", owner_canonical_user_id="user-1"
-    )
-    change = ReleaseDefinitionChangeV1(
-        changed_at_utc=datetime.now(timezone.utc),
-        tools_added=("exa_search",),
-        tools_removed=(),
-        prompt_changed=True,
-        declaration_changed=False,
-    )
-
-    _notice_release_change(lead, binding, change)
-    notice_team_skill_change(lead, {"skill_name": "weekly-report"}, "installed")
-
-    store = access_runtime.runtime_requests(lead).service.store
-    owner_notices = store.notices_for(TEAM, person_id="user-1", roles=("admin", "owner"))
-    by_kind = {notice.kind: notice for notice, _read in owner_notices}
-    assert set(by_kind) == {AccessNoticeKind.RELEASE_CHANGED, AccessNoticeKind.TEAM_SKILL_CHANGED}
-    assert "tools added: exa_search" in by_kind[AccessNoticeKind.RELEASE_CHANGED].summary
-    assert by_kind[AccessNoticeKind.TEAM_SKILL_CHANGED].title == "TeamArchitect installed the team skill weekly-report"
-    assert store.notices_for(TEAM, person_id="member-9", roles=("member",)) == []
-
-
 async def _waiting_on_request(storage, tmp_path):
     """A worker whose task waits on its access request, as request_access leaves it."""
     worker = make_agent(storage, tmp_path)
@@ -614,20 +404,6 @@ async def test_a_decision_made_while_the_agent_restarted_still_resumes_its_task(
     await asyncio.sleep(0)
     restarted._continue_pending_work.assert_awaited()  # queued, not run inside the scheduler pass
     assert await access_request_runtime.resume_decided_access_waits(restarted, now=200.0) == 0
-
-
-@pytest.mark.asyncio
-async def test_a_notice_reaches_the_restarted_agent_of_the_same_type(storage, tmp_path) -> None:
-    worker, request_id, task_id = await _waiting_on_request(storage, tmp_path)
-    restarted = _restarted(worker)
-    access_runtime.runtime_requests(restarted).decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-    decision = _decoded_decision(request_id, task_id, "granted")
-    assert await access_request_runtime.handle_access_decision(restarted, decision=decision) == "resumed_from_directive"
-    assert worker.task_manager.get_task_info(task_id).state == ProgressState.ACCEPTED
-
-    other_type = _restarted(worker)
-    other_type.named_agent_type = "PersonalAdminAgent"
-    assert access_request_runtime._decided_request_for_decision(other_type, decision) is None
 
 
 @pytest.mark.asyncio

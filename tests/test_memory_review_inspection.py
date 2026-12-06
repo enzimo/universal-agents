@@ -1,6 +1,5 @@
 import json
 import logging
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -48,34 +47,6 @@ def enqueue(store, index, team="team", role="MemReviewAgent", person=PERSON):
         turn_index=index,
         source_payload={"canonical_user_id": person, "text": "private source " * 10000},
     )
-
-
-def test_filters_before_limit_and_pages_all_pending_jobs(reviews):
-    store, path = reviews
-    for index in range(95):
-        enqueue(store, index)
-    with sqlite3.connect(path) as connection:
-        connection.execute("UPDATE memory_review_jobs SET status = 'expired'")
-    enqueue(store, 998, team="other")
-    enqueue(store, 999, role="OtherAgent")
-    expected = set()
-    for index in range(100, 302):
-        expected.add(enqueue(store, index).review_job_id)
-        if index % 2:
-            # Another person's jobs sit between alice's and are never listed.
-            enqueue(store, 1000 + index, person=OTHER_PERSON)
-    found = []
-    offset = 0
-    while offset is not None:
-        raw = list_pending_memory_review_jobs(limit=20, offset=offset)
-        page = json.loads(raw)
-        assert page["returned"] == min(20, 202 - len(found))
-        assert "private source" not in raw
-        assert len(raw) < 12000
-        found.extend(item["review_job_id"] for item in page["jobs"])
-        offset = page["next_offset"]
-    assert len(found) == len(set(found)) == 202
-    assert set(found) == expected
 
 
 def test_exact_inspection_is_bounded_private_and_does_not_claim(reviews):

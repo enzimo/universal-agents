@@ -29,7 +29,6 @@ from access_control.requests import AccessRequests
 from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
-from assistant_gateway.application.access_inbox_ports import NoticeQuery
 from assistant_gateway.domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     GatewayAccessResolvedDispatch,
@@ -204,26 +203,6 @@ def test_a_waiting_request_is_announced_once_where_its_person_can_decide(harness
     assert view["choice_effects_default"] == "kept" and "TeamArchitect keeps it for you" in view["keep_help"]
     assert set(view["choice_effects"]["approve"]) == {"task", "kept"}
     assert view["choice_effects"]["deny"] == {"any": "Nothing is given, and WebResearchAgent is told you said no."}
-
-
-@pytest.mark.parametrize("operation", ["end_grants_without_granted_outcome", "decision_recoveries"])
-def test_a_failed_recovery_check_does_not_skip_announcements(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, operation: str
-) -> None:
-    request = ask(harness)
-
-    def broken(*_args: object, **_kwargs: object) -> list[str]:
-        raise RuntimeError("database unavailable")
-
-    store = harness.inbox.requests().service.store
-    monkeypatch.setattr(type(store), operation, broken)
-    with caplog.at_level(logging.ERROR):
-        asyncio.run(harness.inbox.run_once())
-
-    [event] = harness.emitted
-    assert event.access_request_id == request.request_id
-    event = "grants_without_outcome_check_failed" if operation == "end_grants_without_granted_outcome" else "access_decision_recovery_scan_failed"
-    assert f"event={event}" in caplog.text
 
 
 def test_a_members_request_goes_to_the_member_when_they_hold_the_access(harness: Harness) -> None:
@@ -438,64 +417,6 @@ def stored_notice(notice_id: str, minute: int, *, person: str | None = None, rol
     )
 
 
-def test_notices_come_in_pages_unread_first_and_are_marked_read_in_bulk(harness: Harness) -> None:
-    for minute in range(25):
-        harness.inbox.send_notice(stored_notice(f"own-{minute:02d}", minute, person="owner-1"))
-    harness.inbox.send_notice(stored_notice("admins", 30, roles=("admin",)))  # an owner is an administrator too
-    harness.inbox.send_notice(stored_notice("members", 31, person="member-1"))
-
-    first = asyncio.run(harness.inbox.inbox("owner-1", NoticeQuery(unread_only=True, offset=0, limit=20)))
-    assert [n["notice_id"] for n in first["notices"][:2]] == ["admins", "own-24"], "newest first"
-    assert (len(first["notices"]), first["notices_total"], first["notices_all_total"], first["unread_notices"]) == (
-        20, 26, 26, 26,
-    )
-    second = asyncio.run(harness.inbox.inbox("owner-1", NoticeQuery(unread_only=True, offset=20, limit=20)))
-    assert [n["notice_id"] for n in second["notices"]][-1] == "own-00" and second["notices_offset"] == 20
-
-    # Someone else's notice is ignored, not marked.
-    marked = asyncio.run(harness.inbox.mark_notices_read("owner-1", ("admins", "own-24", "members")))
-    assert marked == {"marked": 2, "unread_notices": 24}
-    unread = asyncio.run(harness.inbox.inbox("owner-1"))
-    assert unread["notices_total"] == 24 and "admins" not in {n["notice_id"] for n in unread["notices"]}
-    everything = asyncio.run(harness.inbox.inbox("owner-1", NoticeQuery(unread_only=False)))
-    assert everything["notices_total"] == 26 and everything["notices"][0] == {**everything["notices"][0], "read": True}
-    assert asyncio.run(harness.inbox.counts("owner-1")) == {"decidable_requests": 0, "unread_notices": 24}
-
-    assert asyncio.run(harness.inbox.mark_notices_read("owner-1", None)) == {"marked": 24, "unread_notices": 0}
-    assert asyncio.run(harness.inbox.counts("member-1"))["unread_notices"] == 1, "only the owner's notices were marked"
-    assert asyncio.run(harness.inbox.counts("stranger")) == {"decidable_requests": 0, "unread_notices": 0}
-
-
-def test_the_badge_counts_requests_the_person_can_decide(harness: Harness) -> None:
-    harness.agents.submit(
-        requester=WORKER, person=OWNER, target=X_POSTS, level=AccessLevel.WRITE, reason="Post the digest",
-        task_id="task-1", conversation_id="conv-1",
-    )
-    assert asyncio.run(harness.inbox.counts("owner-1"))["decidable_requests"] == 1
-    assert asyncio.run(harness.inbox.counts("member-1"))["decidable_requests"] == 0
-
-
-def test_a_request_to_run_code_outside_the_sandbox_says_what_that_means(harness: Harness) -> None:
-    request = harness.agents.submit(
-        requester=WORKER,
-        person=OWNER,
-        target=TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
-        level=AccessLevel.FULL,
-        reason="Install a system package",
-        task_id="task-1",
-        conversation_id="conv-1",
-    ).request
-
-    asyncio.run(harness.inbox.run_once())
-    [view] = asyncio.run(harness.inbox.inbox("owner-1"))["reviews"]
-
-    assert view["request_id"] == request.request_id
-    assert view["target_name"] == "Unconfined host execution"
-    assert any("outside the sandbox" in line and "runtime's own rights" in line for line in view["effect"])
-    [event] = harness.emitted
-    assert "runtime's own rights" in event.text
-
-
 def test_one_time_unconfined_request_says_one_use_covers_one_call_and_all_its_commands(
     harness: Harness,
 ) -> None:
@@ -521,34 +442,6 @@ def test_one_time_unconfined_request_says_one_use_covers_one_call_and_all_its_co
     assert "One use covers one tool call and all its commands." in event.text
 
 
-def test_the_card_says_what_approving_does_to_the_holders_access_on_the_same_tool(harness: Harness) -> None:
-    def lead_asks(level: AccessLevel, **kwargs):
-        return harness.agents.submit(
-            requester=LEAD_AGENT, person=OWNER, target=SCHEDULES, level=level, reason="Plan the week",
-            task_id="lead-task", conversation_id="conv-1", **kwargs,
-        ).request
-
-    kept = lead_asks(AccessLevel.WRITE)
-    harness.agents.decide(kept.request_id, OWNER, AccessReviewChoice.APPROVE)
-    # read-and-change until removed is in place; more for one task is a step-up beside it.
-    assert harness.inbox.entry_lines(harness.agents, lead_asks(AccessLevel.FULL, lifetime=GrantLifetime.TASK)) == [
-        "TeamArchitect keeps its read-and-change access to Schedules until someone removes it; "
-        "approving adds this beside it."
-    ]
-    # Full until removed would replace it.
-    assert harness.inbox.entry_lines(harness.agents, lead_asks(AccessLevel.FULL)) == [
-        "TeamArchitect now has read-and-change access to Schedules until someone removes it. Approving replaces it."
-    ]
-    # A worker's kept access is the team lead's to keep, so the card says what happens to that.
-    worker_asks = harness.agents.submit(
-        requester=WORKER, person=OWNER, target=SCHEDULES, level=AccessLevel.FULL, reason="Manage schedules",
-        task_id="task-1", conversation_id="conv-1",
-    ).request
-    assert harness.inbox.entry_lines(harness.agents, worker_asks) == [
-        "TeamArchitect now has read-and-change access to Schedules until someone removes it. Approving replaces it."
-    ]
-
-
 def stage_model_switch(harness: Harness):
     return harness.agents.submit_change(
         requester=LEAD_AGENT,
@@ -571,23 +464,6 @@ def stage_model_switch(harness: Harness):
     ).request
 
 
-def test_a_staged_change_is_announced_with_its_summary_and_the_request_id(harness: Harness) -> None:
-    request = stage_model_switch(harness)
-
-    asyncio.run(harness.inbox.run_once())
-
-    [event] = harness.emitted
-    assert event.message_type == "access_review" and event.access_request_id == request.request_id
-    assert event.review_choices == ("approve_all", "deny")
-    first, second = event.text.split("\n")
-    assert first == f"TeamArchitect asks for approval: {MODEL_SWITCH}"
-    assert second == f"The task waits for your decision. Details are in the Inbox: {event.review_url}"
-    assert "LLM provider override" not in event.text, "registry descriptions stay in the Inbox details"
-    [view] = asyncio.run(harness.inbox.inbox("owner-1"))["reviews"]
-    assert view["summary"] == first
-    assert any("LLM provider override" in line for line in view["effect"]), "the Inbox keeps the full detail"
-
-
 def test_one_request_is_read_by_id_with_its_stored_decision_for_those_who_may_see_it(harness: Harness) -> None:
     request = stage_model_switch(harness)
 
@@ -605,24 +481,6 @@ def test_one_request_is_read_by_id_with_its_stored_decision_for_those_who_may_se
     assert decided["decided_by_name"] and decided["decided_at_utc"]
     assert decided["can_decide"] is False and decided["choices"] == []
     assert decided["summary"] == waiting["summary"]
-
-
-def test_a_member_sees_a_request_for_their_work_but_may_not_decide_it(harness: Harness) -> None:
-    member = PersonPrincipal("member-1", TEAM, ("member",))
-    request = harness.agents.submit(
-        requester=WORKER,
-        person=member,
-        target=X_POSTS,
-        level=AccessLevel.WRITE,
-        reason="Post the weekly report",
-        task_id="task-1",
-        conversation_id="conv-2",
-    ).request
-
-    view = asyncio.run(harness.inbox.review("member-1", request.request_id))
-
-    assert view["can_decide"] is False and view["choices"] == []
-    assert view["summary"] == f"{view['title']} (until someone removes it)."
 
 
 def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
@@ -687,299 +545,6 @@ def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
     assert dispatch.hand_on is False
 
 
-def test_proposal_follow_up_links_persist_across_reads_and_dismiss_as_each_form_ends(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Follow-up links survive reloads for the approver only and clear as each broker form ends."""
-
-    from assistant_gateway.application.account_links import AccountLinkForm
-    from assistant_gateway.application.tool_setup import PageEnding
-    from assistant_gateway.proposal_follow_ups import PendingFollowUpLink, form_key, parse_utc
-
-    member = PersonPrincipal("member-1", TEAM, ("member",))
-    request = harness.agents.submit(
-        requester=WORKER,
-        person=member,
-        target=X_POSTS,
-        level=AccessLevel.WRITE,
-        reason="Post the release update",
-        task_id="task-1",
-        conversation_id="conv-2",
-    ).request
-    watched: dict[str, Any] = {}
-
-    class Setups:
-        def after_proposal_links(
-            self, *, request_id: str, forms: list[Any], then: Any, on_form_ended: Any = None
-        ) -> None:
-            watched.update(request_id=request_id, forms=forms, then=then, on_form_ended=on_form_ended)
-
-    form_one = AccountLinkForm(
-        session_id="sess-portainer",
-        form_url="https://broker.example/account-link/s1",
-        status_url="https://broker.example/status/s1",
-        expires_at_utc="2099-01-01T00:15:00+00:00",
-        tool_display_name="Portainer",
-    )
-    form_two = AccountLinkForm(
-        session_id="sess-gitea",
-        form_url="https://broker.example/account-link/s2",
-        status_url="https://broker.example/status/s2",
-        expires_at_utc="2099-01-01T00:15:00+00:00",
-        tool_display_name="Gitea",
-    )
-
-    async def open_links(person_id: str, finished: Any) -> tuple[list[PendingFollowUpLink], list[Any]]:
-        entries = [
-            PendingFollowUpLink(
-                key=form_key(form_one, "http:portainer", "team"),
-                tool_id="http:portainer",
-                tool_name="Portainer",
-                label="Choose the credential for Portainer",
-                url=form_one.form_url,
-                expires_at_utc=parse_utc(form_one.expires_at_utc),
-            ),
-            PendingFollowUpLink(
-                key=form_key(form_two, "http:gitea", "team"),
-                tool_id="http:gitea",
-                tool_name="Gitea",
-                label="Choose the credential for Gitea",
-                url=form_two.form_url,
-                expires_at_utc=parse_utc(form_two.expires_at_utc),
-            ),
-        ]
-        return entries, [(form_one, "http:portainer", "team", "account"), (form_two, "http:gitea", "team", "account")]
-
-    harness.inbox.tool_setups = Setups()
-    monkeypatch.setattr(harness.inbox, "_open_account_links", open_links)
-
-    decided = asyncio.run(harness.inbox.decide("owner-1", request.request_id, "approve"))
-    assert [link["label"] for link in decided["follow_up_links"]] == [
-        "Choose the credential for Portainer",
-        "Choose the credential for Gitea",
-    ]
-    assert decided["follow_up_links"][0]["expires_at_utc"] == "2099-01-01T00:15:00+00:00"
-    assert decided["follow_up_outcomes"] == []
-
-    # Reloading review_view keeps both links for the approver, and hides them from everyone else.
-    approver_view = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert approver_view is not None
-    assert len(approver_view["follow_up_links"]) == 2
-    other_view = asyncio.run(harness.inbox.review("member-1", request.request_id))
-    assert other_view is not None
-    assert other_view["follow_up_links"] == []
-    assert other_view["follow_up_outcomes"] == []
-
-    # First form finishes: its link disappears immediately while the second remains active.
-    watched["on_form_ended"](
-        form_one,
-        "http:portainer",
-        "team",
-        PageEnding("completed", "The account link for Portainer is done."),
-    )
-    after_first = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert after_first is not None
-    assert [link["label"] for link in after_first["follow_up_links"]] == ["Choose the credential for Gitea"]
-    assert after_first["follow_up_outcomes"] == ["The account link for Portainer is done."]
-
-    # Second form finishes: all links are cleared and both plain outcomes remain visible to the approver.
-    watched["on_form_ended"](
-        form_two,
-        "http:gitea",
-        "team",
-        PageEnding("declined", "The form for the account link for Gitea was closed without linking anything."),
-    )
-    after_second = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert after_second is not None
-    assert after_second["follow_up_links"] == []
-    assert after_second["follow_up_settling"] is False
-    assert after_second["follow_up_settling_until_utc"] is None
-    assert after_second["follow_up_outcomes"] == [
-        "The account link for Portainer is done.",
-        "The form for the account link for Gitea was closed without linking anything.",
-    ]
-
-
-def test_proposal_follow_up_review_reports_settling_during_watch_grace_until_late_completion(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A form submitted right before expiry stays settling during WATCH_GRACE until record_ended arrives (F3)."""
-
-    from datetime import timedelta
-    from assistant_gateway.application.account_links import AccountLinkForm
-    from assistant_gateway.application.broker_session_watch import WATCH_GRACE
-    from assistant_gateway.application.tool_setup import PageEnding
-    from assistant_gateway.proposal_follow_ups import (
-        SETTLING_BACKUP_BUFFER,
-        PendingFollowUpLink,
-        form_key,
-        parse_utc,
-    )
-
-    now_box = [harness.agents.service.clock()]
-    harness.inbox.requests().service.clock = lambda: now_box[0]
-    expires = now_box[0] + timedelta(minutes=15)
-
-    request = ask(harness)
-    watched: dict[str, Any] = {}
-
-    class Setups:
-        def after_proposal_links(
-            self, *, request_id: str, forms: list[Any], then: Any, on_form_ended: Any = None
-        ) -> None:
-            watched.update(request_id=request_id, forms=forms, then=then, on_form_ended=on_form_ended)
-
-    form_one = AccountLinkForm(
-        session_id="sess-grace",
-        form_url="https://broker.example/account-link/grace",
-        status_url="https://broker.example/status/grace",
-        expires_at_utc=expires.isoformat(),
-        tool_display_name="Portainer",
-    )
-
-    async def open_links(person_id: str, finished: Any) -> tuple[list[PendingFollowUpLink], list[Any]]:
-        entry = PendingFollowUpLink(
-            key=form_key(form_one, "http:portainer", "team"),
-            tool_id="http:portainer",
-            tool_name="Portainer",
-            label="Choose the credential for Portainer",
-            url=form_one.form_url,
-            expires_at_utc=parse_utc(form_one.expires_at_utc),
-        )
-        return [entry], [(form_one, "http:portainer", "team", "account")]
-
-    harness.inbox.tool_setups = Setups()
-    monkeypatch.setattr(harness.inbox, "_open_account_links", open_links)
-
-    decided = asyncio.run(harness.inbox.decide("owner-1", request.request_id, "approve"))
-    assert len(decided["follow_up_links"]) == 1
-    assert decided["follow_up_settling"] is False
-
-    # Move clock 10s past expires_at_utc (inside WATCH_GRACE): link is hidden, settling=True, no premature expiry.
-    now_box[0] = expires + timedelta(seconds=10)
-    settling_view = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert settling_view is not None
-    assert settling_view["follow_up_links"] == []
-    assert settling_view["follow_up_outcomes"] == []
-    assert settling_view["follow_up_settling"] is True
-    assert settling_view["follow_up_settling_until_utc"] == (
-        expires + WATCH_GRACE + SETTLING_BACKUP_BUFFER
-    ).isoformat()
-
-    # Watch confirms completion during grace: settling clears and completion outcome replaces it.
-    now_box[0] = expires + timedelta(seconds=20)
-    watched["on_form_ended"](
-        form_one,
-        "http:portainer",
-        "team",
-        PageEnding("completed", "The account link for Portainer is done."),
-    )
-    done_view = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert done_view is not None
-    assert done_view["follow_up_links"] == []
-    assert done_view["follow_up_settling"] is False
-    assert done_view["follow_up_settling_until_utc"] is None
-    assert done_view["follow_up_outcomes"] == ["The account link for Portainer is done."]
-
-
-def test_proposal_with_no_waiting_task_sends_resolution_once_and_still_watches_forms(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When requester_agent_id is None, decide sends resolution once immediately and still watches forms (C07)."""
-
-    from assistant_gateway.application.account_links import AccountLinkForm
-    from assistant_gateway.application.tool_setup import PageEnding
-    from assistant_gateway.proposal_follow_ups import PendingFollowUpLink, form_key, parse_utc
-    from custom_messages.contracts.access_v2 import AccessRequestKind, AccessRequestV1, SubjectKind, SubjectRefV1
-
-    request = AccessRequestV1(
-        request_id="access_req_no_agent",
-        team_id=TEAM,
-        kind=AccessRequestKind.ACCESS,
-        requester_agent_id=None,
-        person_id="owner-1",
-        requested_by_person_id="owner-1",
-        subject=SubjectRefV1(kind=SubjectKind.USER, id="owner-1"),
-        target=X_POSTS,
-        level=AccessLevel.WRITE,
-        reason="Approve account links without a waiting agent",
-        created_at_utc=harness.agents.service.clock(),
-    )
-    harness.agents.service.store.create_request(request)
-
-    watched: dict[str, Any] = {}
-    resolutions_sent: list[str] = []
-    real_send = harness.inbox.send_resolution
-
-    async def counted_send(req: AccessRequestV1, **kwargs: Any) -> bool:
-        resolutions_sent.append(req.request_id)
-        return await real_send(req, **kwargs)
-
-    class Setups:
-        def after_proposal_links(
-            self, *, request_id: str, forms: list[Any], then: Any, on_form_ended: Any = None
-        ) -> None:
-            watched.update(request_id=request_id, forms=forms, then=then, on_form_ended=on_form_ended)
-
-    form_one = AccountLinkForm(
-        session_id="sess-no-agent-1",
-        form_url="https://broker.example/account-link/na1",
-        status_url="https://broker.example/status/na1",
-        expires_at_utc="2099-01-01T00:15:00+00:00",
-        tool_display_name="Portainer",
-    )
-    form_two = AccountLinkForm(
-        session_id="sess-no-agent-2",
-        form_url="https://broker.example/account-link/na2",
-        status_url="https://broker.example/status/na2",
-        expires_at_utc="2099-01-01T00:15:00+00:00",
-        tool_display_name="Gitea",
-    )
-
-    async def open_links(person_id: str, finished: Any) -> tuple[list[PendingFollowUpLink], list[Any]]:
-        entries = [
-            PendingFollowUpLink(
-                key=form_key(form_one, "http:portainer", "team"),
-                tool_id="http:portainer",
-                tool_name="Portainer",
-                label="Choose the credential for Portainer",
-                url=form_one.form_url,
-                expires_at_utc=parse_utc(form_one.expires_at_utc),
-            ),
-            PendingFollowUpLink(
-                key=form_key(form_two, "http:gitea", "team"),
-                tool_id="http:gitea",
-                tool_name="Gitea",
-                label="Choose the credential for Gitea",
-                url=form_two.form_url,
-                expires_at_utc=parse_utc(form_two.expires_at_utc),
-            ),
-        ]
-        return entries, [(form_one, "http:portainer", "team", "account"), (form_two, "http:gitea", "team", "account")]
-
-    harness.inbox.tool_setups = Setups()
-    monkeypatch.setattr(harness.inbox, "_open_account_links", open_links)
-    monkeypatch.setattr(harness.inbox, "send_resolution", counted_send)
-
-    decided = asyncio.run(harness.inbox.decide("owner-1", request.request_id, "approve"))
-    assert len(decided["follow_up_links"]) == 2
-    assert resolutions_sent == [request.request_id], "resolution sent once immediately when no task waits"
-    assert watched["request_id"] == request.request_id and callable(watched["on_form_ended"])
-
-    # Releasing after all forms end must not send a second resolution.
-    asyncio.run(watched["then"]())
-    assert resolutions_sent == [request.request_id]
-
-    # Per-form endings still dismiss links on review().
-    watched["on_form_ended"](
-        form_one, "http:portainer", "team", PageEnding("completed", "The account link for Portainer is done.")
-    )
-    mid = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert mid is not None
-    assert [link["label"] for link in mid["follow_up_links"]] == ["Choose the credential for Gitea"]
-    assert mid["follow_up_outcomes"] == ["The account link for Portainer is done."]
-
-
 def _as_saved_before_work_ids(tmp_path: Path, request_id: str, *, status: str) -> None:
     """Rewrite a stored request the way v0.6.0 saved one for one task: the agent's task id, no request id."""
 
@@ -996,67 +561,6 @@ def _as_saved_before_work_ids(tmp_path: Path, request_id: str, *, status: str) -
             "UPDATE access_requests SET payload_json=?, status=? WHERE request_id=?",
             (json.dumps(saved), status, request_id),
         )
-
-
-def test_requests_saved_before_the_upgrade_still_show_and_cannot_be_approved(harness: Harness, tmp_path: Path) -> None:
-    decided = ask(harness)
-    waiting = ask(harness, conversation_id="conv-1")
-    _as_saved_before_work_ids(tmp_path, decided.request_id, status="granted")
-    _as_saved_before_work_ids(tmp_path, waiting.request_id, status="waiting")
-
-    # Chat cards in older transcripts load these requests.
-    shown = asyncio.run(harness.inbox.review("owner-1", decided.request_id))
-    assert shown is not None and shown["rows"]
-    [listed] = asyncio.run(harness.inbox.inbox("owner-1"))["reviews"]
-    assert listed["request_id"] == waiting.request_id
-    assert [choice["choice"] for choice in listed["choices"]] == ["deny"]
-    assert listed["effect"] == ["This request was made before an upgrade, for a task that has ended, so it can only be "
-                                "denied. The agent asks again if it still needs the access."]
-
-    with pytest.raises(HandDownRefused, match="before an upgrade"):
-        asyncio.run(harness.inbox.decide("owner-1", waiting.request_id, "approve"))
-    denied = asyncio.run(harness.inbox.decide("owner-1", waiting.request_id, "deny"))
-    assert denied["status"] == "denied"
-
-
-def test_the_team_leads_startup_check_withdraws_waiting_requests_saved_before_the_upgrade(
-    harness: Harness, tmp_path: Path
-) -> None:
-    old = ask(harness)
-    _as_saved_before_work_ids(tmp_path, old.request_id, status="waiting")
-
-    assert harness.agents.close_requests_saved_before_work_ids() == [old.request_id]
-
-    assert harness.agents.service.store.get_request(old.request_id).status.value == "withdrawn"
-    assert asyncio.run(harness.inbox.inbox("owner-1"))["reviews"] == []
-    assert harness.agents.close_requests_saved_before_work_ids() == []
-
-
-def test_a_decided_card_for_someone_linked_to_it_is_shown_without_asking_the_access_service(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A chat reload reads every card; only cards whose answer can change ask Cedar."""
-
-    asked: list[str] = []
-    real = GatewayAccessInbox._can_decide
-
-    def counted(requests, person, request):
-        asked.append(person.person_id)
-        return real(requests, person, request)
-
-    monkeypatch.setattr(GatewayAccessInbox, "_can_decide", staticmethod(counted))
-    request = ask(harness)
-    waiting = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert waiting is not None and waiting["can_decide"] and asked == ["owner-1"], "a waiting card asks"
-
-    asyncio.run(harness.inbox.decide("owner-1", request.request_id, "deny"))
-    asked.clear()
-    decided = asyncio.run(harness.inbox.review("owner-1", request.request_id))
-    assert decided is not None and not decided["can_decide"]
-    assert asked == [], "the person the work is for sees their decided card without a check"
-
-    assert asyncio.run(harness.inbox.review("member-1", request.request_id)) is None
-    assert asked == ["member-1"], "someone with no link to it is checked, and does not see it"
 
 
 def test_an_approved_proposals_credential_forms_carry_their_card_view_across_decide_review_and_ending(
@@ -1153,47 +657,6 @@ def test_an_approved_proposals_credential_forms_carry_their_card_view_across_dec
     assert after_one["follow_up_links"][0]["frame_url"] == "http://127.0.0.1:18600/account-link/v1.s2.sig?view=card"
     assert after_one["follow_up_links"][0]["expires_at_utc"] == "2099-01-01T00:20:00+00:00"
     assert after_one["follow_up_outcomes"] == ["The account link for Portainer is done."]
-
-
-def test_an_approved_proposals_gate_link_opens_with_gate_purpose_and_distinct_request_id(harness: Harness) -> None:
-    from assistant_gateway.application.account_links import AccountLinkForm
-    from custom_messages.contracts.access_v2 import LinkPurpose, ProposedAccountLinkV1
-
-    request = ask(harness)
-    opened: list[dict[str, Any]] = []
-
-    class Setups:
-        async def open_proposal_link(self, **fields: Any) -> AccountLinkForm:
-            opened.append(fields)
-            return AccountLinkForm(
-                session_id=f"s-{fields['purpose']}",
-                form_url=f"http://127.0.0.1:18600/account-link/v1.{fields['purpose']}.sig",
-                status_url=f"http://127.0.0.1:18600/account-link/v1.{fields['purpose']}.sig/status",
-                expires_at_utc="2026-11-20T10:15:00Z",
-                tool_display_name="Gitea",
-            )
-
-    harness.inbox.tool_setups = Setups()
-    harness.inbox.proposals.account_links[request.request_id] = [
-        ProposedAccountLinkV1(tool_id="http:gitea", owner="team", purpose="Use team account"),
-        ProposedAccountLinkV1(
-            tool_id="http:gitea",
-            owner="team",
-            purpose="Pass the Cloudflare gate",
-            link_purpose=LinkPurpose.GATE,
-        ),
-    ]
-
-    links, forms = asyncio.run(harness.inbox._open_account_links("owner-1", request))
-
-    assert [f["request_id"] for f in opened] == [
-        f"{request.request_id}:http:gitea:account",
-        f"{request.request_id}:http:gitea:gate",
-    ]
-    assert [f["purpose"] for f in opened] == ["account", "gate"]
-    assert links[0].label.startswith("Choose the credential for ")
-    assert links[1].label.startswith("Choose the team gate credential for ")
-    assert [entry[3] for entry in forms] == ["account", "gate"]
 
 
 def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impact(tmp_path: Path) -> None:

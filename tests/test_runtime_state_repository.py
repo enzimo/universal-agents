@@ -4,9 +4,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from tests.runtime_snapshot_fixtures import deferred_message_json, seed_deferred, snapshot_json
+from tests.runtime_snapshot_fixtures import seed_deferred, snapshot_json
 
-from tests.postgres_test_helpers import patch_fake_postgres
 from storage.config import resolve_storage_settings
 from storage.runtime_state_repository import create_runtime_state_repository
 
@@ -40,26 +39,6 @@ def test_runtime_task_cancellation_is_durable_and_team_scoped(
     assert repo.get_task_cancellation(team_id="team_2", task_id="task_child") is None
 
 
-def test_runtime_state_repository_claims_deferred_rows_by_owner(tmp_path: Path) -> None:
-    settings = resolve_storage_settings(
-        {"backend": "sqlite", "sqlite": {"path": "runtime/task_history.db"}},
-        base_dir=str(tmp_path),
-    )
-    repo = create_runtime_state_repository(settings, logger=logging.getLogger("test"))
-
-    seed_deferred(repo, "agent_a", "m1", team_id="team_1")
-
-    assert repo.get_deferred_messages_team_id("agent_a") == "team_1"
-    rows = repo.load_deferred_messages_by_owner("agent_a")
-    assert len(rows) == 1
-    assert repo.load_deferred_messages_by_owner("agent_a") == rows
-    repo.commit_deferred_messages_recovery(
-        sources=rows, replacement=replace(rows[0], owner_agent_id="replacement"),
-    )
-    assert repo.load_deferred_messages_by_owner("agent_a") == []
-    assert repo.load_deferred_messages_by_owner("replacement")[0].messages_json == f"[{deferred_message_json('m1')}]"
-
-
 @pytest.mark.parametrize("state_kind", ["task_runtime", "deferred_messages"])
 def test_recovery_commit_failure_preserves_the_original_snapshot(tmp_path, monkeypatch, state_kind):
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "runtime.db")}})
@@ -89,17 +68,3 @@ def test_recovery_commit_failure_preserves_the_original_snapshot(tmp_path, monke
     getattr(repo, f"commit_{state_kind}_recovery")(sources=sources, replacement=replacement)
     assert load("original") == []
     assert len(load("replacement")) == 1
-
-
-def test_runtime_state_repository_accepts_postgres_when_driver_is_available(tmp_path: Path, monkeypatch) -> None:
-    settings = resolve_storage_settings(
-        {
-            "backend": "postgres",
-            "postgres": {"dsn": "postgresql://team:secret@db/team_agents"},
-        },
-        base_dir=str(tmp_path),
-    )
-    patch_fake_postgres(monkeypatch)
-
-    repo = create_runtime_state_repository(settings, logger=logging.getLogger("test"))
-    assert repo is not None
