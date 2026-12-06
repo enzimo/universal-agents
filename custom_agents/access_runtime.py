@@ -93,6 +93,7 @@ from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessNoticeKind,
     AccessNoticeV1,
+    GrantLifetime,
     OperationResolutionV1,
     TaskContextV1,
     ToolKind,
@@ -772,11 +773,65 @@ def _decide_call_outcome(
                     "or an allowed registered data folder."
                 ),
             )
+        if pending:
+            # C02: Verify trusted-code action_digest and custody_token binding on every pending
+            # ONE_TIME grant BEFORE consume_all runs so substituted actions or stale custody
+            # holders are refused without spending the one-time approval.
+            from access_control.action_binding import (
+                compute_action_digest,
+                verify_one_time_grant_binding,
+            )
+
+            expected_digest: str | None = None
+            live_token: int | None = None
+            token_checked = False
+            assert access.service is not None
+            for grant_id in sorted(pending):
+                grant = access.service.store.get(grant_id)
+                if grant is None or grant.lifetime is not GrantLifetime.ONE_TIME:
+                    continue
+                if grant.action_digest and expected_digest is None:
+                    expected_digest = compute_action_digest(
+                        tool_id=resolution.tool_id,
+                        operation=resolution.operation,
+                        level=resolution.level.value,
+                        arguments=arguments,
+                    )
+                if grant.custody_token is not None and not token_checked:
+                    token_checked = True
+                    live_token = live_custody_token_for_task(agent, task_id)
+                binding_refusal = verify_one_time_grant_binding(
+                    grant,
+                    expected_action_digest=expected_digest,
+                    live_custody_token=live_token,
+                )
+                if binding_refusal is not None:
+                    logger.warning(
+                        "Refused one-time grant use due to action_digest/custody_token mismatch (C02). "
+                        "event=access_one_time_binding_refused agent_id=%s task_id=%s grant_id=%s "
+                        "tool_id=%s operation=%s",
+                        getattr(agent, "id", "-"),
+                        task_id or "-",
+                        grant_id,
+                        resolution.tool_id,
+                        resolution.operation,
+                    )
+                    return AccessDecisionV1(
+                        allowed=False,
+                        tool_id=resolution.tool_id,
+                        operation=resolution.operation,
+                        level=resolution.level,
+                        reason=binding_refusal,
+                        next_step=(
+                            f"Call request_access(tool_id={resolution.tool_id!r}, "
+                            f"level={resolution.level.value!r}, reason=...) for this exact action."
+                        ),
+                    )
         if guard_check is not None:
             return guard_check(pending_grant_ids=pending)
         return None
 
-    before_consume = _before_consume if (extra_folders is not None or guard_check is not None) else None
+    before_consume = _before_consume
     # A worker's task gets what the team lead may hand on at once ("access follows the work").
     decisions = access.service.decide_all(
         agent=principal,
@@ -806,6 +861,38 @@ def _decide_call_outcome(
         operation_id=effective_op_id,
         consumed_grant_ids=_consumed_ids_of(decisions),
     )
+
+
+def live_custody_token_for_task(agent: Any, task_id: str | None) -> int | None:
+    """Return the active task's live protocol 1 custody_token (if held/recorded), else ``None`` (C02)."""
+
+    tid = str(task_id or "").strip()
+    if not tid:
+        return None
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
+    if coord is None:
+        coord = getattr(agent, "_protocol1_custody_coordinator", None)
+    if coord is not None:
+        token_fn = getattr(coord, "custody_token_for", None)
+        if callable(token_fn):
+            raw = token_fn(tid)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                return raw
+        held = getattr(coord, "held_custody", None)
+        if callable(held):
+            rec = held(tid)
+            raw = getattr(rec, "custody_token", None) if rec is not None else None
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                return raw
+    custody_repo = getattr(bridge, "team_custody_repo", None) if bridge is not None else None
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if custody_repo is not None and team_id and callable(getattr(custody_repo, "get", None)):
+        row = custody_repo.get(team_id, tid)
+        row_token = getattr(row, "custody_token", None) if row is not None else None
+        if isinstance(row_token, int) and not isinstance(row_token, bool) and row_token >= 1:
+            return row_token
+    return None
 
 
 def decide_call(
