@@ -913,11 +913,12 @@ async def verify_and_keep_protocol1_steer_attachments(
     blob_store: Optional[BlobStore],
     logger: logging.Logger = _LOGGER,
 ) -> list[UserTaskAttachment]:
-    """Verify ``UA1_BLOBS`` attachments on a verified ``task.steer`` and record them on the task (C06).
+    """Verify ``UA1_BLOBS`` integrity on a verified ``task.steer`` and record attachments on the task (C06).
 
-    Protocol 1 ``task.steer`` frames are cryptographically signed by the verified requester/lead
-    or ``team_services`` and carry ``UA1_BLOBS`` blob references whose SHA-256 digest and byte
-    size are verified directly against ``BlobStore``.
+    For person-originated ``tasks.steer``, ``team_services`` checks each attachment's ownership
+    against the person (``TaskOperations._attachments_owned`` / ``BlobService.attachment_owned_by``)
+    before signing ``task.steer``; this helper then verifies each ``UA1_BLOBS`` reference's
+    SHA-256 digest and byte size directly against ``BlobStore``.
     """
 
     if not raw_attachments:

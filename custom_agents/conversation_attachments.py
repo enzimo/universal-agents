@@ -24,10 +24,12 @@ Which files are kept at all, before anything is saved:
   (``access_control.ownership.sent_files_access``, checked by
   ``admit_request_files`` at admission and ``answer_files_check`` for answers
   to questions). Guidance and interrupt-answer files arrive only through
-  signed protocol 1 ``task.steer``, where
-  ``custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments``
-  verifies their ``UA1_BLOBS`` digest and byte size directly against
-  ``BlobStore``. Other agent processes also send tasks and steering
+  signed protocol 1 ``task.steer``: team services check each file's ownership
+  against the person (``team_services.tasks.TaskOperations._attachments_owned``
+  / ``team_services.blobs.BlobService.attachment_owned_by``) before signing
+  ``task.steer``, and the agent then verifies each ``UA1_BLOBS`` blob's
+  SHA-256 digest and byte size in
+  ``custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments``. Other agent processes also send tasks and steering
   messages, and every worker of a request holds a copy of its signed context;
   the rule's docstring explains why none of them can vouch for other files.
   Refused files are dropped from the message itself and logged one by one.

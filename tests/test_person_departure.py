@@ -1883,8 +1883,93 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
         matching = [rec for rec in caplog.records if expected_event in rec.getMessage()]
         assert matching and matching[0].levelno == expected_level, (label, matching)
 
+    # F1: Repeated non-transient unsigned refusals escalate to ERROR at refusal_alert_after (3),
+    # and clear on a signed reply (ok or signed not_allowed).
+    f1_logger = logging.getLogger("test.c13.f1_repeated")
+    f1_cmds = _FakeTeamCommands(TeamCommandRefused("team.delete_person_data", "unknown_key"))
+    f1_team_data = GatewayTeamData(
+        team_commands=f1_cmds,  # type: ignore[arg-type]
+        references=_FakeRefs(),  # type: ignore[arg-type]
+        logger_=f1_logger,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=f1_logger.name):
+        for expected_idx in (1, 2):
+            res = asyncio.run(
+                f1_team_data.delete_person_data(
+                    MIA, actor_person_id=ADAM, delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)
+                )
+            )
+            assert res.retry_disposition is PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF
+            assert f"consecutive_refusals={expected_idx}" in caplog.text
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        res3 = asyncio.run(
+            f1_team_data.delete_person_data(
+                MIA, actor_person_id=ADAM, delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)
+            )
+        )
+        assert res3.retry_disposition is PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF
+        err_recs = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR and "event=person_team_data_delete_repeated_refusal" in r.getMessage()
+        ]
+        assert len(err_recs) == 1
+        assert "consecutive_refusals=3" in err_recs[0].getMessage()
+
+    # Signed reply clears the unconfirmed counter so a future unsigned refusal starts back at WARNING.
+    f1_cmds._behavior = {"outcome": "ok", "owners_removed": 0, "blobs_deleted": 0, "blobs_kept": 0, "dlq_copies_deleted": 0, "dlq_copies_kept": 0}
+    ok_res = asyncio.run(
+        f1_team_data.delete_person_data(
+            MIA, actor_person_id=ADAM, delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)
+        )
+    )
+    assert ok_res.problem is None
+    f1_cmds._behavior = TeamCommandRefused("team.delete_person_data", "unknown_key")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=f1_logger.name):
+        asyncio.run(
+            f1_team_data.delete_person_data(
+                MIA, actor_person_id=ADAM, delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)
+            )
+        )
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert "event=person_team_data_delete_unconfirmed" in caplog.text
+    assert "consecutive_refusals=1" in caplog.text
+
+    # F2: Transient unsigned refusals stay on plain RETRY cadence and escalate to ERROR at threshold (10).
+    f2_logger = logging.getLogger("test.c13.f2_transient")
+    f2_cmds = _FakeTeamCommands(TeamCommandRefused("team.delete_person_data", "handler_failed"))
+    f2_team_data = GatewayTeamData(
+        team_commands=f2_cmds,  # type: ignore[arg-type]
+        references=_FakeRefs(),  # type: ignore[arg-type]
+        logger_=f2_logger,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=f2_logger.name):
+        for _ in range(9):
+            res_t = asyncio.run(
+                f2_team_data.delete_person_data(
+                    MIA, actor_person_id=ADAM, delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)
+                )
+            )
+            assert res_t.retry_disposition is PersonTeamDataRetryDisposition.RETRY
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        res_t10 = asyncio.run(
+            f2_team_data.delete_person_data(
+                MIA, actor_person_id=ADAM, delivery_refs=("dr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)
+            )
+        )
+        assert res_t10.retry_disposition is PersonTeamDataRetryDisposition.RETRY
+        t_errs = [
+            r for r in caplog.records
+            if r.levelno == logging.ERROR and "event=person_team_data_delete_repeated_transient_refusal" in r.getMessage()
+        ]
+        assert len(t_errs) == 1
+        assert "consecutive_refusals=10" in t_errs[0].getMessage()
+
     # End-to-end through GatewayTeamData -> GatewayPersonLifecycle.retry_pending_departure_refs:
-    # unsigned invalid_body backs off and logs unconfirmed; signed not_allowed backs off and logs refused.
+    # unsigned invalid_body warns below threshold, backs off, escalates to ERROR at threshold (3),
+    # and clears on signed reply or person restoration.
     drefs = DeliveryRefs(TEAM, b"test-delivery-ref-secret-key-32b")
     mia_session = "telegram:chat-mia-c13-e2e"
     world.gateway.upsert_session(
@@ -1903,10 +1988,12 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
         team_commands=fake_cmds,  # type: ignore[arg-type]
         references=_FakeRefs(),  # type: ignore[arg-type]
     )
+    # Call 1 (during disable): consecutive_refusals=1 -> WARNING.
     world.disable(ADAM, MIA)
     fake_cmds.calls = 0
     caplog.clear()
     with caplog.at_level(logging.WARNING):
+        # Call 2 (retry 1): consecutive_refusals=2 -> WARNING + backoff (300s).
         assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1000.0, refused_backoff_seconds=300.0)) == 0
         # Inside backoff window: skipped (not retried at 60s).
         assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1060.0, refused_backoff_seconds=300.0)) == 0
@@ -1915,16 +2002,47 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     assert "event=person_delivery_refs_retry_unconfirmed" in caplog.text
     assert "event=person_team_data_delete_refused" not in caplog.text
     assert "event=person_delivery_refs_retry_refused" not in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
-    # After backoff expires, a signed not_allowed reply backs off and logs ERROR refused events.
-    fake_cmds._behavior = {"outcome": "not_allowed", "message": "administrator required"}
+    # Call 3 (retry 2 after 300s backoff): consecutive_refusals=3 -> ERROR alerts on both layers + 600s backoff.
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1301.0, refused_backoff_seconds=300.0)) == 0
-        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1400.0, refused_backoff_seconds=300.0)) == 0
     assert fake_cmds.calls == 2
+    assert any(
+        r.levelno == logging.ERROR and "event=person_team_data_delete_repeated_refusal" in r.getMessage()
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.ERROR and "event=person_delivery_refs_retry_repeated_refusal" in r.getMessage()
+        for r in caplog.records
+    )
+
+    # After 600s backoff expires, a signed not_allowed reply backs off, logs ERROR refused events, and resets the unconfirmed counter.
+    fake_cmds._behavior = {"outcome": "not_allowed", "message": "administrator required"}
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=1902.0, refused_backoff_seconds=300.0)) == 0
+        assert asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=2000.0, refused_backoff_seconds=300.0)) == 0
+    assert fake_cmds.calls == 3
     assert "event=person_team_data_delete_refused" in caplog.text
     assert "event=person_delivery_refs_retry_refused" in caplog.text
+    assert MIA not in world.lifecycle._departure_unconfirmed_counts
+
+    # Restoring the person clears pending refs and both layers' refusal counters.
+    fake_cmds._behavior = TeamCommandRefused("team.delete_person_data", "invalid_body")
+    asyncio.run(
+        world.lifecycle.set_enabled(
+            actor=world.actor(ADAM),
+            target=MIA,
+            enabled=True,
+            channel_name="telegram",
+            chat_scope="chat",
+        )
+    )
+    assert MIA not in world.lifecycle._departure_unconfirmed_counts
+    assert MIA not in world.lifecycle._departure_retry_backoff
+    assert MIA not in world.lifecycle._team_data._unsigned_refusal_counts  # type: ignore[union-attr]
 
 
 def test_f18_pending_departure_refs_concurrent_record_and_exact_ref_clear(tmp_path: Path) -> None:

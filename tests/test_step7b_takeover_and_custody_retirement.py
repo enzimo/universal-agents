@@ -3545,8 +3545,8 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
         )
         with pytest.raises(DeferDelivery):
             await bridge_2.handle_inbox_delivery(delivery_2)
-        # Nothing acked into memory buffer or replay ledger on worker_2!
-        assert coord_2._pending_takeover_messages == {}
+        # Pre-adoption takeover buffer was removed (F7): nothing acked into memory buffer or replay ledger on worker_2.
+        assert not hasattr(coord_2, "_pending_takeover_messages")
 
         # Protocol 1 task.steer also raises DeferDelivery while takeover is pending!
         await env["place_and_open_session"](

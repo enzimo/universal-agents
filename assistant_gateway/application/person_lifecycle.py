@@ -75,6 +75,7 @@ from assistant_gateway.application.ports import (
     GatewayPersonSchedules,
     GatewaySecureBroker,
 )
+from assistant_gateway.application.team_commands import DEFAULT_REFUSAL_ALERT_AFTER
 from custom_messages.contracts.access_v2 import (
     CredentialsFolderOutcome,
     PersonCredentialDeletionResultV1,
@@ -261,6 +262,9 @@ class GatewayPersonLifecycle:
         # Per-person backoff (retry_after_monotonic, current_backoff_seconds) when team_services refuses
         # a departure retry or no active administrator exists (C10).
         self._departure_retry_backoff: dict[str, tuple[float, float]] = {}
+        # Consecutive non-transient unsigned refusal counts per departed person; cleared on success,
+        # signed refusal reply, or person restoration.
+        self._departure_unconfirmed_counts: dict[str, int] = {}
 
     # -- the commands ------------------------------------------------------------------
 
@@ -570,13 +574,20 @@ class GatewayPersonLifecycle:
             )
             return []
 
+    def _clear_departure_refusal_state(self, person_id: str) -> None:
+        self._departure_retry_backoff.pop(person_id, None)
+        self._departure_unconfirmed_counts.pop(person_id, None)
+        clear_fn = getattr(self._team_data, "clear_refusal_state", None)
+        if callable(clear_fn):
+            clear_fn(person_id)
+
     def _confirm_delivery_refs_deleted(
         self,
         person_id: str,
         *,
         deleted_refs: Sequence[str] | None = None,
     ) -> None:
-        self._departure_retry_backoff.pop(person_id, None)
+        self._clear_departure_refusal_state(person_id)
         confirmer = getattr(self._records, "confirm_delivery_refs_deleted", None)
         if confirmer is None:
             return
@@ -615,11 +626,11 @@ class GatewayPersonLifecycle:
         now_m: float,
         refused_backoff_seconds: float,
         max_refused_backoff_seconds: float,
+        refusal_alert_after: int = DEFAULT_REFUSAL_ALERT_AFTER,
     ) -> bool:
         assert self._team_data is not None
         if self._identity.team_standing(row.person_id) is PersonStanding.ACTIVE:
             self._confirm_delivery_refs_deleted(row.person_id)
-            self._departure_retry_backoff.pop(row.person_id, None)
             return True
         backoff = self._departure_retry_backoff.get(row.person_id)
         if backoff is not None and backoff[0] > now_m:
@@ -650,7 +661,6 @@ class GatewayPersonLifecycle:
         )
         if result.problem is None:
             self._confirm_delivery_refs_deleted(row.person_id, deleted_refs=refs)
-            self._departure_retry_backoff.pop(row.person_id, None)
             self._logger.info(
                 "Confirmed pending departed-person delivery references with team services on retry. "
                 "event=person_delivery_refs_retry_confirmed person_id=%s actor_person_id=%s refs=%d",
@@ -660,6 +670,7 @@ class GatewayPersonLifecycle:
             )
             return True
         if result.retry_disposition is PersonTeamDataRetryDisposition.REFUSED_BACKOFF:
+            self._departure_unconfirmed_counts.pop(row.person_id, None)
             delay = self._record_departure_retry_backoff(
                 row.person_id,
                 now_m=now_m,
@@ -682,15 +693,31 @@ class GatewayPersonLifecycle:
                 base_seconds=refused_backoff_seconds,
                 max_seconds=max_refused_backoff_seconds,
             )
-            self._logger.warning(
-                "Retrying departed-person delivery references received an unsigned refusal header; backing off. "
-                "event=person_delivery_refs_retry_unconfirmed person_id=%s actor_person_id=%s "
-                "backoff_seconds=%.0f message=%s",
-                row.person_id,
-                actor_id,
-                delay,
-                result.problem,
-            )
+            count = self._departure_unconfirmed_counts.get(row.person_id, 0) + 1
+            self._departure_unconfirmed_counts[row.person_id] = count
+            alert_after = max(1, int(refusal_alert_after))
+            if count < alert_after:
+                self._logger.warning(
+                    "Retrying departed-person delivery references received an unsigned refusal header; backing off. "
+                    "event=person_delivery_refs_retry_unconfirmed person_id=%s actor_person_id=%s "
+                    "consecutive_refusals=%d backoff_seconds=%.0f message=%s",
+                    row.person_id,
+                    actor_id,
+                    count,
+                    delay,
+                    result.problem,
+                )
+            else:
+                self._logger.error(
+                    "Retrying departed-person delivery references keeps receiving an unsigned refusal header; "
+                    "continuing to back off. event=person_delivery_refs_retry_repeated_refusal "
+                    "person_id=%s actor_person_id=%s consecutive_refusals=%d backoff_seconds=%.0f message=%s",
+                    row.person_id,
+                    actor_id,
+                    count,
+                    delay,
+                    result.problem,
+                )
         return False
 
     async def retry_pending_departure_refs(
@@ -699,6 +726,7 @@ class GatewayPersonLifecycle:
         now_monotonic: float | None = None,
         refused_backoff_seconds: float = 300.0,
         max_refused_backoff_seconds: float = 3600.0,
+        refusal_alert_after: int = DEFAULT_REFUSAL_ALERT_AFTER,
     ) -> int:
         """Resend any unconfirmed departed-person ``delivery_refs`` to team services (gateway startup/upkeep, C08/C10).
 
@@ -710,6 +738,7 @@ class GatewayPersonLifecycle:
         pending_rows = self._list_pending_delivery_refs()
         if not pending_rows:
             self._departure_retry_backoff.clear()
+            self._departure_unconfirmed_counts.clear()
             return 0
         now_m = time.monotonic() if now_monotonic is None else now_monotonic
         cleared = 0
@@ -720,6 +749,7 @@ class GatewayPersonLifecycle:
                     now_m=now_m,
                     refused_backoff_seconds=refused_backoff_seconds,
                     max_refused_backoff_seconds=max_refused_backoff_seconds,
+                    refusal_alert_after=refusal_alert_after,
                 ):
                     cleared += 1
             except Exception:  # noqa: BLE001 - logged; remaining rows and next upkeep tick continue (C10)
@@ -814,6 +844,12 @@ class GatewayPersonLifecycle:
             )
             return None
         if result.problem:
+            if result.retry_disposition is PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF:
+                self._departure_unconfirmed_counts[person_id] = (
+                    self._departure_unconfirmed_counts.get(person_id, 0) + 1
+                )
+            elif result.retry_disposition is PersonTeamDataRetryDisposition.REFUSED_BACKOFF:
+                self._departure_unconfirmed_counts.pop(person_id, None)
             reply.problems.append(result.problem)
         else:
             self._confirm_delivery_refs_deleted(person_id, deleted_refs=delivery_refs)

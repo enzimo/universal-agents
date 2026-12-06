@@ -20,7 +20,7 @@ import pytest
 
 from assistant_gateway.domain.request_state import (
     RUN_STATE_RUNNING,
-    REQUEST_STATUS_WAITING_FOR_STEERING,
+    REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
     TOOL_SETUP_STATUS_WAITING,
     CredentialCollectionRecord,
     ToolSetupRecord,
@@ -524,9 +524,9 @@ def test_the_running_requests_status_is_read_with_its_lock(settings) -> None:
     store = _Store(settings)
     store.thread()
     assert (store.one().running_request_status, store.one().has_open_request) == (None, False)
-    store.running_request(REQUEST_STATUS_WAITING_FOR_STEERING)
+    store.running_request(REQUEST_STATUS_WAITING_FOR_CREDENTIAL)
     record = store.one()
-    assert (record.running_request_status, record.has_open_request) == (REQUEST_STATUS_WAITING_FOR_STEERING, True)
+    assert (record.running_request_status, record.has_open_request) == (REQUEST_STATUS_WAITING_FOR_CREDENTIAL, True)
 
 
 def test_a_setup_page_opened_by_the_requests_own_task_is_a_setup_wait(settings) -> None:

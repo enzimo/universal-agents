@@ -1194,7 +1194,7 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
                 for rec in caplog.records
             )
 
-            # Attempt 3 (refusal_alert_after=3): ERROR alert + 30s backoff (15 * 2**1).
+            # Attempt 3 (refusal_alert_after=3): ERROR alert + 30s backoff (15 * 2**1) + one-time stuck notice (F3).
             await tg.retry_held()
             assert mock_cmd.await_count == 3
             error_recs = [
@@ -1206,13 +1206,16 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
             assert error_recs[0].levelno == logging.ERROR
             assert "backoff_seconds=30.0" in error_recs[0].getMessage()
             assert gateway._request_service.get_held_guidance("corr_steer_backoff") is not None
+            assert len(emitted) == 1
+            assert "could not be delivered to your running request yet" in emitted[0].text.lower()
+            assert "waiting behind it" in emitted[0].text.lower()
 
             # Within 30s backoff window: retry_held() skips sending (no hammering).
             mono["now"] = 129.0
             await tg.retry_held()
             assert mock_cmd.await_count == 3
 
-            # Past 30s backoff window: Attempt 4 runs -> 60s backoff (15 * 2**2).
+            # Past 30s backoff window: Attempt 4 runs -> 60s backoff (15 * 2**2), no duplicate stuck notice.
             mono["now"] = 130.5
             await tg.retry_held()
             assert mock_cmd.await_count == 4
@@ -1223,6 +1226,7 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
             ]
             assert len(error_recs) == 2
             assert "backoff_seconds=60.0" in error_recs[1].getMessage()
+            assert len(emitted) == 1
 
             # Within 60s window: skipped.
             mono["now"] = 190.0
@@ -1242,8 +1246,8 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
         w["adapter"].command = orig_cmd  # type: ignore[method-assign]
     assert gateway._request_service.get_held_guidance("corr_steer_backoff") is None
     assert "corr_steer_backoff" not in tg._refusal_state
-    assert len(emitted) == 1
-    assert "Signed refusal from team services." in emitted[0].text
+    assert len(emitted) == 2
+    assert "Signed refusal from team services." in emitted[1].text
 
     # Also verify real signed feature_off from TaskOperations settles held guidance immediately.
     w_off = _build_cutover_world(tmp_path / "feature_off", mid_turn_steering_enabled=False)
@@ -1330,10 +1334,30 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
                 "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
                 for rec in caplog.records
             )
+            assert not any(
+                "event=gateway_held_guidance_repeated_transient_refusal" in rec.getMessage()
+                for rec in caplog.records
+            )
+            # F2: Persistent transient refusals stay on plain retry cadence and alert at ERROR once
+            # consecutive transient refusals reach transient_refusal_alert_after (10).
+            for _ in range(5):
+                await tg.retry_held()
+            assert transient_cmd.await_count == 10
+            assert tg._in_refusal_backoff("corr_steer_handler_failed") is False
+            assert "corr_steer_handler_failed" not in tg._refusal_state
+            transient_err_recs = [
+                rec
+                for rec in caplog.records
+                if rec.levelno == logging.ERROR
+                and "event=gateway_held_guidance_repeated_transient_refusal" in rec.getMessage()
+            ]
+            assert len(transient_err_recs) == 1
+            assert "consecutive_refusals=10" in transient_err_recs[0].getMessage()
     finally:
         w["adapter"].command = orig_cmd  # type: ignore[method-assign]
     await tg.retry_held()
     assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is None
+    assert "corr_steer_handler_failed" not in tg._transient_refusal_counts
 
     held_unknown_key = tg.held_record(
         correlation_id="corr_steer_unknown_key",
@@ -1435,18 +1459,21 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     orig_cmd = w["adapter"].command
     w["adapter"].command = mock_cmd  # type: ignore[method-assign]
     try:
-        # Drive corr_held_1 into backoff (3 unsigned refusals).
+        # Drive corr_held_1 into backoff (3 unsigned refusals) -> emits one-time stuck notice (F3).
         await tg.deliver("corr_held_1")
         await tg.retry_held()
         await tg.retry_held()
         assert mock_cmd.await_count == 3
         assert tg._in_refusal_backoff("corr_held_1") is True
+        assert len(emitted) == 1
+        assert "waiting behind it" in emitted[0].text.lower()
 
-        # Delivering corr_held_2 while corr_held_1 is in backoff does not hammer team_services
-        # and keeps both held in order.
+        # Delivering corr_held_2 while corr_held_1 is in backoff does not hammer team_services,
+        # does not duplicate the stuck notice, and keeps both held in order.
         r2 = await tg.deliver("corr_held_2")
         assert "will be passed" in r2.text.lower()
         assert mock_cmd.await_count == 3
+        assert len(emitted) == 1
         assert gateway._request_service.get_held_guidance("corr_held_1") is not None
         assert gateway._request_service.get_held_guidance("corr_held_2") is not None
     finally:
@@ -1459,8 +1486,8 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     assert gateway._request_service.get_held_guidance("corr_held_1") is None
     assert gateway._request_service.get_held_guidance("corr_held_2") is None
     assert tg._refusal_state == {}
-    assert len(emitted) == 2
-    assert all("finished before" in event.text.lower() for event in emitted)
+    assert len(emitted) == 3
+    assert all("finished before" in event.text.lower() for event in emitted[1:])
 
     # Case 2: New running request where first held message recovers after backoff expires ->
     # both messages flow through in order on the same retry_held() pass.
@@ -1545,18 +1572,18 @@ def test_gateway_delivery_presentation_rejects_legacy_task_steering() -> None:
 
 
 def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_codec() -> None:
-    """Feature 3 / C05: gateway tasks.steer validation uses shared encode_replied_message while keeping bounds/timestamp refusals."""
+    """Feature 3 / C05 / F4: pin literal wire output and refusal rules for gateway tasks.steer validation."""
 
     from assistant_gateway.application.thread_guidance import _validate_steer_payload
-    from custom_messages.contracts.replied_message_v1 import RepliedMessage, encode_replied_message
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
 
     replied = RepliedMessage(
         author="other",
         author_name="Bob   Jones",
-        text="Quoted report line",
-        quoted_text="report line",
+        text="  Quoted report line  ",
+        quoted_text="  report line  ",
         sent_at="2026-10-12T15:03:00.456789+02:00",
     )
     steering = TaskSteering(
@@ -1567,13 +1594,37 @@ def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_code
     )
     refusal, encoded = _validate_steer_payload(steering)
     assert refusal is None
-    assert encoded == encode_replied_message(replied)
-    assert encoded is not None
-    assert encoded["sent_at"] == "2026-10-12T13:03:00.456Z"
-    assert encoded["author_name"] == "Bob Jones"
+    assert encoded == {
+        "author": "other",
+        "author_name": "Bob Jones",
+        "text": "  Quoted report line  ",
+        "quoted_text": "  report line  ",
+        "sent_at": "2026-10-12T13:03:00.456Z",
+        "shortened": False,
+    }
 
-    # Unparseable or whitespace-only sent_at still refuses locally instead of silently dropping sent_at.
-    for bad_ts in ("not-a-timestamp", "   "):
+    # Whitespace-only text and naive/date-only timestamps are accepted and normalized to literal wire values.
+    for edge_replied, expected_wire in (
+        (
+            RepliedMessage(author="assistant", text="   "),
+            {"author": "assistant", "text": "   ", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="t", sent_at="2026-10-12T13:03:00"),
+            {"author": "assistant", "text": "t", "sent_at": "2026-10-12T13:03:00.000Z", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="t", sent_at="2026-10-12"),
+            {"author": "assistant", "text": "t", "sent_at": "2026-10-12T00:00:00.000Z", "shortened": False},
+        ),
+    ):
+        err, out = _validate_steer_payload(steering.model_copy(update={"replied_message": edge_replied}))
+        assert err is None
+        assert out == expected_wire
+
+    # Unparseable, whitespace-only, or pre-1970 sent_at (outside protocol 1 common.schema.json#/$defs/timestamp
+    # 1970-9999 UTC range) refuses locally instead of silently dropping sent_at or failing wire validation.
+    for bad_ts in ("not-a-timestamp", "   ", "1960-01-01T00:00:00Z"):
         bad_replied = replied.model_copy(update={"sent_at": bad_ts})
         bad_steering = steering.model_copy(update={"replied_message": bad_replied})
         err, out = _validate_steer_payload(bad_steering)

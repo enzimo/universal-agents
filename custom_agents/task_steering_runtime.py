@@ -24,11 +24,15 @@ in the Inbox while guidance waits is applied before the model reads it; people
 stop such a change by declining it or stopping the request.
 
 Files sent with a person's guidance or interrupt answer arrive via signed
-protocol 1 ``task.steer`` (``apply_person_task_steer``, backed by
-``protocol1_control_work.verify_and_keep_protocol1_steer_attachments``). They
-are verified against ``UA1_BLOBS`` and recorded in the task's history and
-conversation turn before the delivery is acknowledged, and the model sees them
-by name and id with the guidance or answer text. They then stay usable by id
+protocol 1 ``task.steer``: team services verify that each file belongs to the
+person (``team_services.tasks.TaskOperations._attachments_owned`` /
+``team_services.blobs.BlobService.attachment_owned_by``) before signing
+``task.steer``, and the agent (``apply_person_task_steer``, backed by
+``protocol1_control_work.verify_and_keep_protocol1_steer_attachments``) then
+checks blob integrity (SHA-256 digest and byte size) against ``UA1_BLOBS`` and
+records them in the task's history and conversation turn before acknowledging
+the delivery, so the model sees them by name and id with the guidance or answer
+text. They then stay usable by id
 after the guidance is read and after a restart
 (``custom_agents.conversation_attachments``). Guidance sent on to the task's
 workers carries no files, only a line saying how many came with it and that the

@@ -47,6 +47,7 @@ class SentSteer:
     guidance_text: Optional[str]
     replied_message: Optional[RepliedMessage]
     person_steering_id: Optional[str]
+    attachments: tuple[Any, ...] = ()
 
 
 class RecordingComms:
@@ -70,7 +71,7 @@ class RecordingComms:
         person_steering_id: Optional[str] = None,
         authority: Any = None,
     ) -> None:
-        _ = attachments, authority
+        _ = authority
         if self.failing.get(holder_agent_id, 0) > 0:
             self.failing[holder_agent_id] -= 1
             raise NatsTimeoutError()
@@ -84,6 +85,7 @@ class RecordingComms:
                 guidance_text=guidance_text,
                 replied_message=replied_message,
                 person_steering_id=person_steering_id,
+                attachments=tuple(attachments or ()),
             )
         )
 
@@ -222,8 +224,51 @@ def _forwarded_to(lead: Any, holder: str) -> SentSteer:
     assert sent.action_type == "guidance"
     assert sent.guidance_source == "person_as_is"
     assert sent.guidance_text == "Only vegetarian soups."
+    assert sent.attachments == ()
     assert sent.replied_message == RepliedMessage(author="assistant", text="Soup recipes found: 3.")
     return sent
+
+
+@pytest.mark.asyncio
+async def test_forwarded_person_guidance_sends_no_attachments_to_delegated_subtask(storage) -> None:
+    """F5: delegated tasks keep no files from person guidance; RecordingComms verifies empty attachments."""
+
+    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+
+    lead = _lead(storage)
+    _held_by(storage, lead, "worker_1")
+    kept_att = UserTaskAttachment(
+        attachment_id="att_person_1",
+        filename="menu.pdf",
+        content_type="application/pdf",
+        kind="document",
+        size_bytes=512,
+        sha256="b" * 64,
+    )
+
+    async def _keep_one(*_args: Any, **_kwargs: Any) -> list[UserTaskAttachment]:
+        return [kept_att]
+
+    decoded = SimpleNamespace(
+        steer_id="corr_guidance_with_file",
+        guidance_text="Use the attached menu.",
+        attachments=({"attachment_id": "att_person_1"},),
+        replied_message=None,
+    )
+    outcome = await apply_person_task_steer(
+        lead,
+        task_info=lead.task_manager.get_task_info(PARENT),
+        decoded=decoded,
+        keep_files=_keep_one,
+    )
+    assert outcome == "guidance_applied"
+    [sent] = lead.team_comms.forwarded()
+    assert sent.holder_agent_id == "worker_1"
+    assert sent.task_id == CHILD
+    assert sent.guidance_source == "person_as_is"
+    assert sent.attachments == ()
+    assert "Use the attached menu." in (sent.guidance_text or "")
+    assert "team lead has" in (sent.guidance_text or "").lower()
 
 
 @pytest.mark.asyncio

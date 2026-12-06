@@ -43,7 +43,10 @@ that task, in that conversation, for that person, with a signed context
 bound to that one message and its files (``request_context_id``,
 ``answer_context_id``; see its docstring for why a context another agent
 process holds or overheard cannot pass; guidance and interrupt-answer files
-arrive only via signed protocol 1 ``task.steer`` and are checked in
+arrive only via signed protocol 1 ``task.steer``, where team services check
+each file against the person in ``team_services.tasks.TaskOperations._attachments_owned``
+/ ``team_services.blobs.BlobService.attachment_owned_by`` before signing
+``task.steer``, and the agent then verifies blob integrity in
 ``custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments``).
 For a new top-level request, ``request_context_id`` covers the task id, text
 (``problem_statement``), canonical ``replied_message``

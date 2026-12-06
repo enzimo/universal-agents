@@ -396,7 +396,6 @@ class Protocol1CustodyCoordinator:
         self._awaiting_meta: dict[str, _AwaitingTaskMeta] = {}
         self._awaiting_timers: dict[str, asyncio.Task[None]] = {}
         self._pending_takeovers: dict[str, PendingCustodyTakeover] = {}
-        self._pending_takeover_messages: dict[str, list[tuple[str, Callable[[], Any]]]] = {}
         self._takeover_tasks: dict[str, asyncio.Task[None]] = {}
         self._in_flight_decide_task_ids: set[str] = set()
         self._uncertain_decide_task_ids: set[str] = set()
@@ -576,7 +575,6 @@ class Protocol1CustodyCoordinator:
             and not self._closed
             and not self._draining_now()
         ):
-            self._discard_pre_adoption_messages(task_id, reason="closed")
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -726,60 +724,6 @@ class Protocol1CustodyCoordinator:
             return None
         return tk.from_holder_agent_id
 
-    def buffer_pre_adoption_message(
-        self,
-        task_id: str,
-        *,
-        kind: str,
-        replay: Callable[[], Any],
-    ) -> bool:
-        """Buffer incoming protocol 1 control messages for a task pending pre-adoption takeover (C35, C43)."""
-
-        if not self.has_pending_pre_adoption_takeover(task_id):
-            return False
-        bucket = self._pending_takeover_messages.setdefault(task_id, [])
-        if len(bucket) >= 64:
-            dropped_kind, _ = bucket.pop(0)
-            self._logger.warning(
-                "Pre-adoption takeover message buffer reached limit (64); dropped oldest entry (C43). "
-                "event=protocol1_takeover_message_buffer_overflow agent_id=%s task_id=%s "
-                "dropped_kind=%s incoming_kind=%s limit=64",
-                self._agent_id,
-                task_id,
-                dropped_kind,
-                kind,
-            )
-        bucket.append((kind, replay))
-        self._logger.info(
-            "Deferred incoming %s targeting task pending pre-adoption takeover; will replay after adoption. "
-            "event=protocol1_takeover_message_deferred agent_id=%s task_id=%s kind=%s buffered=%d",
-            kind,
-            self._agent_id,
-            task_id,
-            kind,
-            len(bucket),
-        )
-        return True
-
-    def consume_pre_adoption_messages(self, task_id: str) -> list[tuple[str, Callable[[], Any]]]:
-        """Pop all buffered pre-adoption messages for ``task_id`` in FIFO order (C35)."""
-
-        return self._pending_takeover_messages.pop(task_id, [])
-
-    def _discard_pre_adoption_messages(self, task_id: str, *, reason: str) -> int:
-        dropped = self._pending_takeover_messages.pop(task_id, [])
-        if dropped:
-            self._logger.info(
-                "Discarded %d deferred message(s) because pending takeover ended without adoption. "
-                "event=protocol1_takeover_messages_discarded agent_id=%s task_id=%s reason=%s count=%d",
-                len(dropped),
-                self._agent_id,
-                task_id,
-                reason,
-                len(dropped),
-            )
-        return len(dropped)
-
     def _draining_now(self) -> bool:
         return bool(self._is_draining is not None and self._is_draining())
 
@@ -807,7 +751,6 @@ class Protocol1CustodyCoordinator:
                 deferred_in_flight.append(tid)
                 continue
             self._pending_takeovers.pop(tid, None)
-            self._discard_pre_adoption_messages(tid, reason=reason)
             task = self._takeover_tasks.pop(tid, None)
             if task is not None and not task.done():
                 task.cancel()
@@ -840,8 +783,6 @@ class Protocol1CustodyCoordinator:
         settled = popped or takeover
         if settled is None:
             return None
-        if outcome in ("dropped", "gone", "cancelled", "contract_drain", "closed"):
-            self._discard_pre_adoption_messages(task_id, reason=outcome)
         if (
             not notify_settlement
             or popped is None
@@ -2920,7 +2861,6 @@ class Protocol1CustodyCoordinator:
         """Cancel all active confirmation-wait and takeover tasks cleanly on shutdown."""
 
         self._closed = True
-        self._pending_takeover_messages.clear()
         self._in_flight_decide_task_ids.clear()
         self._approved_unsettled_takeover_task_ids.clear()
         timers = list(self._awaiting_timers.values())

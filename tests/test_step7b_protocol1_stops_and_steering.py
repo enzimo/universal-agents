@@ -2112,12 +2112,7 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
 
 
 def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) -> None:
-    """Feature 3 / C05: task.steer build/decode uses custom_messages.contracts.replied_message_v1."""
-
-    from custom_messages.contracts.replied_message_v1 import (
-        decode_replied_message,
-        encode_replied_message,
-    )
+    """Feature 3 / C05 / F4: pin literal wire/decoded output across all codec edge cases."""
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)
@@ -2131,29 +2126,78 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
         )
     )
 
-    full_replied = RepliedMessage(
-        author="other",
-        author_name="Alice   Smith",
-        text="  keep leading and trailing spaces  ",
-        quoted_text="leading and trailing",
-        sent_at="2026-10-12T15:03:00+02:00",
-        shortened=False,
-    )
-    body = build_task_steer_body(
+    # Pin literal expected wire dicts for every valid and edge input (never compare against the codec under test).
+    encode_cases: list[tuple[RepliedMessage | dict[str, Any], dict[str, Any]]] = [
+        (
+            RepliedMessage(
+                author="other",
+                author_name="Alice   Smith",
+                text="  keep leading and trailing spaces  ",
+                quoted_text="  leading and trailing  ",
+                sent_at="2026-10-12T15:03:00.456789+02:00",
+                shortened=False,
+            ),
+            {
+                "author": "other",
+                "author_name": "Alice Smith",
+                "text": "  keep leading and trailing spaces  ",
+                "quoted_text": "  leading and trailing  ",
+                "sent_at": "2026-10-12T13:03:00.456Z",
+                "shortened": False,
+            },
+        ),
+        (
+            RepliedMessage(author="assistant", text="   "),
+            {"author": "assistant", "text": "   ", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="naive ts", sent_at="2026-10-12T13:03:00"),
+            {
+                "author": "assistant",
+                "text": "naive ts",
+                "sent_at": "2026-10-12T13:03:00.000Z",
+                "shortened": False,
+            },
+        ),
+        (
+            RepliedMessage(author="assistant", text="date only", sent_at="2026-10-12"),
+            {
+                "author": "assistant",
+                "text": "date only",
+                "sent_at": "2026-10-12T00:00:00.000Z",
+                "shortened": False,
+            },
+        ),
+        # Protocol 1 timestamps are 1970-9999 UTC (common.schema.json#/$defs/timestamp); pre-1970 and garbage drop sent_at.
+        (
+            RepliedMessage(author="assistant", text="pre-epoch", sent_at="1960-01-01T00:00:00Z"),
+            {"author": "assistant", "text": "pre-epoch", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="bad ts", sent_at="garbage"),
+            {"author": "assistant", "text": "bad ts", "shortened": False},
+        ),
+    ]
+    for idx, (replied_in, expected_wire) in enumerate(encode_cases):
+        body = build_task_steer_body(
+            task_id="sub_codec",
+            steer_id=f"steer_codec_{idx}",
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text="Follow up on this",
+            replied_message=replied_in,
+        )
+        assert body["action"]["replied_message"] == expected_wire, idx
+
+    # Verify round-trip through a signed protocol 1 task.steer frame to a literal RepliedMessage.
+    full_body = build_task_steer_body(
         task_id="sub_codec",
-        steer_id="steer_codec_1",
+        steer_id="steer_codec_full",
         action_type="guidance",
         guidance_source="lead",
         guidance_text="Follow up on this",
-        replied_message=full_replied,
+        replied_message=encode_cases[0][0],
     )
-    expected_wire = encode_replied_message(full_replied)
-    assert expected_wire is not None
-    assert body["action"]["replied_message"] == expected_wire
-    assert body["action"]["replied_message"]["sent_at"] == "2026-10-12T13:03:00.000Z"
-    assert body["action"]["replied_message"]["author_name"] == "Alice Smith"
-    assert body["action"]["replied_message"]["text"] == "  keep leading and trailing spaces  "
-
     delivery = _make_delivery(
         env=env,
         sender_id=env["lead_id"],
@@ -2162,14 +2206,18 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
         receiver_agent="worker_1",
         receiver_runtime=env["w1_id"].runtime,
         kind="task.steer",
-        body=body,
+        body=full_body,
         clock=clock,
     )
     decoded = decode_task_steer(delivery.verified)
-    assert decoded.replied_message == decode_replied_message(expected_wire)
-    assert decoded.replied_message is not None
-    assert decoded.replied_message.sent_at == "2026-10-12T13:03:00.000Z"
-    assert decoded.replied_message.text == "  keep leading and trailing spaces  "
+    assert decoded.replied_message == RepliedMessage(
+        author="other",
+        author_name="Alice Smith",
+        text="  keep leading and trailing spaces  ",
+        quoted_text="  leading and trailing  ",
+        sent_at="2026-10-12T13:03:00.456Z",
+        shortened=False,
+    )
 
     # None, empty text, and invalid/mis-cased authors are omitted rather than coerced or raising.
     for omitted_input in (
@@ -2188,23 +2236,42 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
         )
         assert "replied_message" not in omitted_body["action"]
 
-    # Decode also drops invalid wire replied_message cleanly instead of raising ValidationError.
-    raw_bad = SimpleNamespace(
-        raw={
-            "body": {
-                "task_id": "sub_codec",
-                "steer_id": "steer_codec_bad",
-                "action": {
-                    "type": "guidance",
-                    "source": "lead",
-                    "text": "Still delivered",
-                    "replied_message": {"author": "unknown", "text": "invalid author"},
-                },
-            }
-        },
-        certificate=delivery.verified.certificate,
-        session=delivery.verified.session,
-        frame=delivery.verified.frame,
-    )
-    decoded_bad = decode_task_steer(raw_bad)  # type: ignore[arg-type]
-    assert decoded_bad.replied_message is None
+    # Decode normalizes offset sent_at to UTC, drops unparseable sent_at, and drops invalid/mis-cased authors cleanly.
+    decode_cases: list[tuple[dict[str, Any], Optional[RepliedMessage]]] = [
+        (
+            {"author": "assistant", "text": "t", "sent_at": "2026-10-12T15:03:00+02:00"},
+            RepliedMessage(author="assistant", text="t", sent_at="2026-10-12T13:03:00.000Z"),
+        ),
+        (
+            {"author": "assistant", "text": "t", "sent_at": "bad"},
+            RepliedMessage(author="assistant", text="t", sent_at=None),
+        ),
+        (
+            {"author": "ASSISTANT", "text": "t"},
+            None,
+        ),
+        (
+            {"author": "unknown", "text": "invalid author"},
+            None,
+        ),
+    ]
+    for raw_replied, expected_decoded in decode_cases:
+        raw_frame = SimpleNamespace(
+            raw={
+                "body": {
+                    "task_id": "sub_codec",
+                    "steer_id": "steer_codec_dec",
+                    "action": {
+                        "type": "guidance",
+                        "source": "lead",
+                        "text": "Still delivered",
+                        "replied_message": raw_replied,
+                    },
+                }
+            },
+            certificate=delivery.verified.certificate,
+            session=delivery.verified.session,
+            frame=delivery.verified.frame,
+        )
+        decoded_case = decode_task_steer(raw_frame)  # type: ignore[arg-type]
+        assert decoded_case.replied_message == expected_decoded, raw_replied
