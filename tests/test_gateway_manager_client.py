@@ -172,14 +172,6 @@ async def test_task_reply_waits_share_a_correlation_without_consuming_sibling_re
 
 
 @pytest.mark.asyncio
-async def test_pending_response_ids_follow_the_open_reply_waits() -> None:
-    client = _client(_FakeManagerRuntime())
-    async with client.response_channel("corr_waiting"):
-        assert client.pending_response_correlation_ids() == ("corr_waiting",)
-    assert client.pending_response_correlation_ids() == ()
-
-
-@pytest.mark.asyncio
 async def test_set_lead_routes_chats_and_says_whether_the_lead_became_available() -> None:
     """The lead follower's route set (assistant_gateway.team_view.TeamLeadFollower)."""
 

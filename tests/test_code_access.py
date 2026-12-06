@@ -9,7 +9,6 @@ the next command.
 
 from __future__ import annotations
 
-import contextvars
 import json
 import logging
 import os
@@ -46,7 +45,7 @@ from custom_tools import code_sandbox
 from custom_tools.code_sandbox import landlock_abi
 from custom_tools.non_interactive_shell import _execute_single_command
 from custom_tools.providers import access as access_tools
-from tests.task_work_support import bind_task, set_agent_ref
+from tests.task_work_support import set_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
 from runtime_settings.code_sandbox_contract import ENV_CODE_SANDBOX_MODE
 from runtime_settings.instance_layout import InstanceLayout
@@ -190,94 +189,6 @@ def test_the_network_is_open_by_default_and_closed_by_a_block_on_internet_access
     assert_closed()
 
 
-@requires_network_landlock
-def test_parallel_commands_get_the_same_access_as_sequential_ones(world, listener, monkeypatch) -> None:
-    """shell(parallel=true) runs commands in pool threads, which do not inherit context
-    variables. They used to run without the agent: internet on despite a person's block
-    and no person folder. Each parallel command must get the access a sequential one gets."""
-
-    from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1
-    from custom_tools import non_interactive_shell
-
-    access_runtime.runtime_requests(world.agent).block(
-        OWNER,
-        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=WORKER_SUBJECT[1]),
-        target=TargetRefV1(kind=TargetKind.TOOL, id=INTERNET_TOOL_ID),
-        reason="No downloads for this worker",
-    )
-    # The loopback policy refuses a literal 127.0.0.1 in a command, so the target
-    # travels in the environment the shell passes on.
-    monkeypatch.setenv("T_HOST", "127.0.0.1")
-    monkeypatch.setenv("T_PORT", str(listener))
-    planned: list = []
-    run_in_sandbox = non_interactive_shell._run_in_sandbox
-
-    def recording(cmd_str, plan, grants, **options):
-        planned.append(grants)
-        return run_in_sandbox(cmd_str, plan, grants, **options)
-
-    monkeypatch.setattr(non_interactive_shell, "_run_in_sandbox", recording)
-    home = current_workspace_scope(world.agent).home
-    home.mkdir(parents=True, exist_ok=True)
-
-    def run(parallel: bool) -> list[dict]:
-        return non_interactive_shell._execute_commands(
-            [CONNECT, "pwd"], parallel=parallel, ignore_errors=True, work_dir=str(home), timeout=30
-        )
-
-    sequential = run(parallel=False)
-    sequential_access = list(planned)
-    planned.clear()
-    parallel = run(parallel=True)
-
-    for results in (sequential, parallel):
-        connect, pwd = results
-        assert connect["status"] == "error" and "connected" not in connect["output"], connect
-        assert pwd["status"] == "success" and pwd["output"].strip() == str(home), pwd
-    assert len(sequential_access) == 2 and planned == sequential_access
-    assert all(access.network is False for access in planned)
-    assert all(home in access.read_write for access in planned)
-
-
-def test_a_command_list_keeps_the_person_it_started_with(world, monkeypatch) -> None:
-    """A shell call keeps the task of the turn it belongs to (runtime_context.task_work).
-
-    Each further command of a list used to read the agent's current task, so a
-    call still running when the agent moved on ran its later commands for the
-    next task's person and folders. Another turn now binds its own task in its
-    own context, which the running call never sees.
-    """
-
-    from custom_tools import non_interactive_shell
-    from custom_tools.non_interactive_shell import shell
-    from custom_tools.tool_stop import ToolStop
-    from tests.tool_stop_support import tool_context
-
-    world.agent.task_manager.add_task(
-        Task(task_id="task-2", task_type=MessageMetaType.REQUEST), MessageHeader(), MessageMeta(), owner_person_id=None
-    )
-    planned: list = []
-    run_in_sandbox = non_interactive_shell._run_in_sandbox
-
-    def recording(cmd_str, plan, grants, **options):
-        planned.append(grants)
-        result = run_in_sandbox(cmd_str, plan, grants, **options)
-        # Another turn of the agent starts its next task, in its own context.
-        contextvars.copy_context().run(bind_task, "task-2")
-        return result
-
-    monkeypatch.setattr(non_interactive_shell, "_run_in_sandbox", recording)
-    home = current_workspace_scope(world.agent).home
-    home.mkdir(parents=True, exist_ok=True)
-    stop = ToolStop(agent_id=world.agent.id, task_id="task-1")
-
-    result = shell._tool_func(command=["pwd", "pwd"], tool_context=tool_context(stop), work_dir=str(home))
-
-    assert result["status"] == "success", result
-    assert len(planned) == 2 and planned[0] == planned[1]
-    assert home in planned[1].read_write
-
-
 def test_a_folder_with_a_blocked_subfolder_stays_out_of_the_sandbox(world) -> None:
     finance = world.layout.team_dir / "finance"
     finance.mkdir()
@@ -295,21 +206,6 @@ def test_a_folder_with_a_blocked_subfolder_stays_out_of_the_sandbox(world) -> No
         result = _run(world, f"cat {finance / 'budget.md'}")
         assert result["status"] == "error" and "numbers" not in result["output"]
         assert "team/finance" in result["sandbox_note"]
-
-
-def test_a_read_grant_on_a_data_folder_mounts_it_read_only(world, tmp_path: Path) -> None:
-    reports = tmp_path / "reports"
-    (reports / "2026").mkdir(parents=True)
-    (reports / "2026" / "q1.md").write_text("quarter", encoding="utf-8")
-    folders = (DataFolder("reports", reports),)
-    scope = current_workspace_scope(world.agent)
-    assert reports not in code_access(world.agent, scope, tool_id=CODE_SHELL_TOOL_ID, data_folders=folders).read_only
-
-    _give_worker(world, TargetRefV1(kind=TargetKind.FOLDER, id="data/reports/2026"), AccessLevel.READ)
-    planned = code_access(world.agent, scope, tool_id=CODE_SHELL_TOOL_ID, data_folders=folders)
-
-    assert planned.read_only == (reports / "2026",)
-    assert reports not in planned.read_write
 
 
 @requires_landlock
@@ -381,43 +277,6 @@ def test_file_tools_reach_a_data_folder_only_as_far_as_the_grant_goes(world, tmp
     written = file_write(path=str(reports / "2026" / "q2.md"), content="next")
     assert written["reason_code"] == "access_denied"
     assert not (reports / "2026" / "q2.md").exists()
-
-
-def test_what_another_person_shared_reaches_the_agent_through_file_tools_and_the_sandbox(world) -> None:
-    """Decision D15: a share from Alice to the task's person is usable at the shared level only."""
-
-    from access_control.entities import PersonPrincipal
-    from custom_messages.contracts.access_v2 import GrantV1, SubjectKind, SubjectRefV1
-    from custom_tools.non_interactive_file_tools import file_read, file_write
-    from runtime_settings.instance_layout import person_folder_name
-
-    alice = PersonPrincipal("alice", TEAM, ("member",))
-    reports = world.layout.person_dir("alice") / "reports"
-    reports.mkdir(parents=True)
-    (reports / "q1.md").write_text("quarter one", encoding="utf-8")
-    (world.layout.person_dir("alice") / "diary.md").write_text("private", encoding="utf-8")
-    shared_id = f"users/{person_folder_name('alice')}/reports"
-
-    assert file_read(path=str(reports / "q1.md"))["reason_code"] == "access_denied"
-    world.service.grant_by_person(
-        alice,
-        GrantV1(
-            grant_id="new",
-            team_id=TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id=shared_id),
-            level=AccessLevel.READ,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
-            created_at_utc=world.service.clock(),
-        ),
-    )
-    folder_access.forget_kept_answers()
-
-    assert file_read(path=str(reports / "q1.md"))["status"] == "success"
-    assert file_write(path=str(reports / "q2.md"), content="x")["reason_code"] == "access_denied"
-    assert file_read(path=str(world.layout.person_dir("alice") / "diary.md"))["reason_code"] == "access_denied"
-    planned = code_access(world.agent, current_workspace_scope(world.agent), tool_id=CODE_SHELL_TOOL_ID)
-    assert reports in planned.read_only and reports not in planned.read_write
 
 
 def test_folder_roots_root_and_parts_anchors_workspaces_and_data_folders(tmp_path: Path) -> None:

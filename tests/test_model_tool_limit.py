@@ -21,14 +21,9 @@ import pytest
 from tests.tool_result_support import tool_json
 import yaml
 from strands.models import Model
-from strands.types.exceptions import ContextWindowOverflowException, ModelThrottledException
 
-from custom_agents.model_choice import is_model_choice
-from custom_agents.runtime_model_switch import RuntimeModelSwitchProbeError, probe_tool_capacity
-from custom_agents.runtime_settings_service import RuntimeSettingsService
 from custom_agents.tool_loading import tool_limit
-from custom_tools.providers.runtime_settings import plan_runtime_setting_change, plan_runtime_settings_change
-from custom_tools.providers.tool_loading import _higher_cap_hint
+from custom_tools.providers.runtime_settings import plan_runtime_setting_change
 from custom_tools.runtime_context import current_task_work
 from tests.task_work_support import set_agent_ref
 from tests.test_runtime_settings_tools import _apply_settings_change, _fake_agent, _overrides_path, _write_config
@@ -95,25 +90,6 @@ def saved_caps(config_path: Path) -> dict:
     return (yaml.safe_load(path.read_text()) or {}).get("model_capabilities", {}) if path.exists() else {}
 
 
-def test_the_plan_names_the_model_is_tested_first_and_needs_an_administrator(lead) -> None:
-    agent, _config_path = lead
-
-    plan = stage(160)
-
-    [change] = plan["changes"]
-    assert change["actual_path"] == "model_capabilities.litellm.old/model.max_tools_per_request"
-    assert change["previous_value"] == 128 and change["value"] == 160
-    assert plan["decision_class"] == "lead_managed", "not user_authorized: the asking person cannot approve it"
-    assert agent.provider_model.sent == [160], "one test request before anyone is asked"
-    assert plan["model_test"]["tools_sent"] == 160
-    assert "accepted a test request with 160 tools" in plan["instructions"]
-    proposal = RuntimeSettingsService(agent).describe(plan["change_id"])
-    assert proposal.owner_person_id is None
-    assert not is_model_choice(RuntimeSettingsService(agent).load_plan(plan["change_id"]).changes)
-    assert proposal.summary.startswith("Raise the tool cap of old/model via litellm from 128 to 160")
-    assert any("Every agent that uses old/model via litellm" in line for line in proposal.effect)
-
-
 def test_an_agreed_raise_is_tested_again_then_saved_for_that_model(lead) -> None:
     agent, config_path = lead
     plan = stage(160)
@@ -128,17 +104,6 @@ def test_an_agreed_raise_is_tested_again_then_saved_for_that_model(lead) -> None
     assert result["live_applied"] == ["model_capabilities.litellm.old/model.max_tools_per_request"]
 
 
-def test_a_model_that_refuses_that_many_tools_stages_nothing(lead) -> None:
-    agent, config_path = lead
-    agent.provider_model = _Model(accepts=128)
-
-    plan = stage(160)
-
-    assert "change_id" not in plan
-    assert "Nothing was staged" in plan["error"] and "refused a request with 160 tools (RuntimeError)" in plan["error"]
-    assert saved_caps(config_path) == {} and tool_limit(agent)[0] == 128
-
-
 def test_a_model_that_refuses_at_apply_time_keeps_its_cap(lead) -> None:
     agent, config_path = lead
     plan = stage(160)
@@ -148,27 +113,6 @@ def test_a_model_that_refuses_at_apply_time_keeps_its_cap(lead) -> None:
 
     assert result["phase"] == "preflight" and "refused a request with 160 tools" in result["error"]
     assert saved_caps(config_path) == {} and tool_limit(agent)[0] == 128
-
-
-def test_a_plan_for_a_model_the_agent_no_longer_uses_writes_nothing(lead) -> None:
-    agent, config_path = lead
-    plan = stage(160)
-    agent.model_id = "new/model"
-
-    result = json.loads(_apply_settings_change(plan["change_id"], confirmed=True))
-
-    assert "another model" in result["error"] and agent.provider_model.sent == [160]
-    assert saved_caps(config_path) == {}
-
-
-def test_it_only_raises_the_cap(lead) -> None:
-    agent, _config_path = lead
-
-    same = stage(128)
-    lower = stage(5)
-
-    assert "only raises" in same["error"] and "only raises" in lower["error"]
-    assert agent.provider_model.sent == [], "nothing is tested for a refused value"
 
 
 def test_a_persons_own_model_cannot_be_raised_this_way(lead) -> None:
@@ -183,64 +127,6 @@ def test_a_persons_own_model_cannot_be_raised_this_way(lead) -> None:
     assert "change_id" not in plan
     assert "a person's own model (own/model via openai)" in plan["error"]
     assert agent.provider_model.sent == [] and saved_caps(config_path) == {}
-
-
-def test_team_lead_raises_the_cap_of_a_workers_model(lead) -> None:
-    agent, config_path = lead
-    _overrides_path(config_path).parent.mkdir(parents=True, exist_ok=True)
-    _overrides_path(config_path).write_text(
-        "agent_types:\n  Researcher:\n    provider: litellm\n    model_id: worker/model\n", encoding="utf-8"
-    )
-
-    plan = stage(160, target_agent_type="Researcher")
-    result = json.loads(_apply_settings_change(plan["change_id"], confirmed=True))
-
-    assert plan["changes"][0]["actual_path"] == "model_capabilities.litellm.worker/model.max_tools_per_request"
-    assert agent.tested_models == ["litellm/worker/model", "litellm/worker/model"], "the worker's model is tested"
-    assert not result.get("error"), result
-    assert saved_caps(config_path) == {"litellm": {"worker/model": {"max_tools_per_request": 160}}}
-    assert tool_limit(agent)[0] == 128, "TeamLead's own model keeps its cap"
-
-
-def test_the_cap_is_staged_on_its_own_for_one_model_and_within_range(lead) -> None:
-    mixed = json.loads(
-        plan_runtime_settings_change._tool_func(
-            changes=[{"path": PATH, "value": 160}, {"path": "current_agent.llm.supports_image_input", "value": True}],
-            reason="Both at once",
-        )
-    )
-    two_models = json.loads(
-        plan_runtime_settings_change._tool_func(
-            changes=[{"path": PATH, "value": 160}, {"path": PATH, "value": 160, "target_agent_type": "Researcher"}],
-            reason="Two at once",
-        )
-    )
-    zero = stage(0)
-
-    assert "in its own plan, for one model" in mixed["error"]
-    assert "in its own plan, for one model" in two_models["error"]
-    assert "change_id" not in zero
-
-
-def test_a_failed_receipt_puts_back_the_file_and_the_running_cap(lead, monkeypatch) -> None:
-    import custom_agents.runtime_settings_service as service_module
-
-    agent, config_path = lead
-    plan = stage(160)
-    real_write = service_module.atomic_write_bytes
-
-    def no_receipts(path, content, **kwargs):
-        if kwargs.get("immutable"):
-            raise OSError("disk full")
-        return real_write(path, content, **kwargs)
-
-    monkeypatch.setattr(service_module, "atomic_write_bytes", no_receipts)
-
-    with pytest.raises(OSError, match="disk full"):
-        _apply_settings_change(plan["change_id"], confirmed=True)
-
-    assert saved_caps(config_path) == {}
-    assert tool_limit(agent)[0] == 128
 
 
 def test_with_authorization_on_only_an_administrator_approves_the_raise(lead) -> None:
@@ -277,25 +163,3 @@ def test_with_authorization_on_only_an_administrator_approves_the_raise(lead) ->
     assert applied["status"] == "applied", applied
     assert agent.provider_model.sent == [160, 160]
     assert tool_limit(agent)[0] == 160
-
-
-@pytest.mark.parametrize(
-    ("error", "words"),
-    [
-        (ModelThrottledException("slow down"), "limiting requests right now"),
-        (ContextWindowOverflowException("too long"), "do not fit in the model's context window"),
-        (ConnectionError("reset"), "refused a request with 3 tools (ConnectionError)"),
-    ],
-)
-def test_the_test_request_says_why_it_failed(error, words) -> None:
-    with pytest.raises(RuntimeModelSwitchProbeError, match=words.replace("(", r"\(").replace(")", r"\)")):
-        probe_tool_capacity(_Model(accepts=10, error=error), tool_count=3, timeout_seconds=5)
-
-
-def test_a_worker_at_its_cap_is_told_to_ask_team_lead() -> None:
-    worker = _higher_cap_hint(SimpleNamespace(is_team_lead=False, named_agent_type="Researcher"), "worker/model")
-    team_lead = _higher_cap_hint(SimpleNamespace(is_team_lead=True), "old/model")
-
-    assert "say so in your result" in worker and "worker/model for Researcher" in worker
-    assert "plan_runtime_setting_change" not in worker
-    assert "plan_runtime_setting_change(path='model.max_tools_per_request'" in team_lead

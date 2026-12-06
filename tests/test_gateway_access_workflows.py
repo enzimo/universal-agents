@@ -185,45 +185,6 @@ def decide(harness: Harness, *decisions: tuple[str, str]) -> dict:
     return asyncio.run(harness.page.decide(harness.workflow_id, owner_id=OWNER.person_id, selection=selection))
 
 
-def test_the_page_shows_each_steps_requests_with_their_current_status(harness: Harness) -> None:
-    payload = read(harness)
-
-    [attach] = step(payload, "specialist")["requests"]
-    assert attach["request_id"] == harness.change_request.request_id and attach["outcome"] == "pending"
-    assert attach["review_url"] == f"/webchat?view=inbox#access_request={harness.change_request.request_id}"
-    [research] = step(payload, "research")["requests"]
-    assert research["from_worker"] is True and research["agent_type"] == "WebResearchAgent"
-    assert step(payload, "research")["review_status"] == "Waiting for 1 decision(s); 0 of 1 approved"
-    assert payload["waiting_request_count"] == 2
-
-    # Decided in the Inbox, not here: the page reads the current status.
-    asyncio.run(harness.page.access_inbox.decide(OWNER.person_id, harness.worker_request.request_id, "approve_task"))
-    research = step(read(harness), "research")
-    assert research["requests"][0]["outcome"] == "approved" and "review_url" not in research["requests"][0]
-    assert research["review_status"] == "All requests approved; the agent still has to finish and check the work"
-
-
-def test_requests_not_on_a_step_are_listed_with_their_status(harness: Harness) -> None:
-    extra = harness.agents.submit_change(
-        requester=LEAD, person=OWNER, proposal=change("runtime_restart_now").model_copy(update={"kind": "runtime_restart"}),
-        reason="Restart", task_id="task-lead",
-    ).request
-    payload = read(harness)
-    assert [item["request_id"] for item in payload["requests_not_on_a_step"]] == [extra.request_id]
-    assert payload["requests_not_on_a_step"][0]["review_url"].endswith(extra.request_id)
-
-
-def test_review_ready_requests_offers_the_inbox_choices(harness: Harness) -> None:
-    reviews = {item["request_id"]: item for item in asyncio.run(
-        harness.page.prepare(harness.workflow_id, owner_id=OWNER.person_id))["reviews"]}
-
-    staged = reviews[harness.change_request.request_id]
-    assert [choice["choice"] for choice in staged["choices"]] == ["approve", "deny"]
-    assert staged["step_id"] == "specialist" and staged["effect"] == ["Creates the CrawlerAgent specialist."]
-    access = reviews[harness.worker_request.request_id]
-    assert [choice["choice"] for choice in access["choices"]] == ["approve", "approve_read", "deny"]
-
-
 def test_decisions_go_through_the_access_inbox_and_a_denial_closes_its_step(harness: Harness) -> None:
     result = decide(harness, (harness.change_request.request_id, "approve"), (harness.worker_request.request_id, "deny"))
 

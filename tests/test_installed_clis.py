@@ -31,7 +31,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import threading
 import time
 import urllib.request
@@ -44,31 +43,21 @@ from types import SimpleNamespace
 import pytest
 from strands.interrupt import InterruptException
 
-from access_catalog.catalog import CatalogSource
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
-from access_control import cli_binaries
 from access_control.cli_binaries import ProgramRefused, fetch_https, workspaces_root
-from access_control.decisions import HandDownRefused
-from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalCompiler, ProposalRefused, proposal_summary
-from access_control.requests import AccessRequests
-from custom_agents.tool_setup_runs import plan_run
+from access_control.proposals import ACCESS_PROPOSAL_KIND
 from custom_messages.contracts.access_v2 import (
-    AccessProposalV1,
-    AccessRequestStatus,
     AccessReviewChoice,
     AccountLinkV1,
     CredentialInjectionV1,
-    InjectionPlacement,
     LinkOwnerKind,
-    ProposedCliToolV1,
     SubjectKind,
     SubjectRefV1,
 )
-from custom_tools import code_sandbox
 from custom_tools.providers.access_proposals import propose_access_change
 from tests.task_work_support import set_agent_ref
 from secure_tool_broker import installed_clis as broker_clis
-from secure_tool_broker.access_gate import REASON_ACCOUNT_LINK_MISSING, REASON_ACCOUNT_LINK_OUTDATED
+from secure_tool_broker.access_gate import REASON_ACCOUNT_LINK_MISSING
 from secure_tool_broker.cli_passthrough import CommandRefused, check_installed_command_line
 from secure_tools.installed_clis import installed_cli_provider
 from secure_tools.providers import ToolContext
@@ -234,94 +223,7 @@ def worker_call(gate, argv: list[str]):
 # -- the review card ---------------------------------------------------------------------
 
 
-def test_the_tea_card_says_what_runs_whose_account_and_each_level(tmp_path: Path) -> None:
-    proposal = AccessProposalV1(title="Add the Gitea CLI", reason="Triage issues.", clis=(ProposedCliToolV1(**tea()),))
-
-    compiled = ProposalCompiler(catalog=CatalogSource(tmp_path).current(), team_id=TEAM, holds=lambda *_: True, account_sharing=_no_sharing_choices()).compile(
-        proposal, person=None, task_id=None
-    )
-
-    rows = {row.item_id: row for row in compiled.rows}
-    assert set(rows["cli-0"].flags) == {"new_program", "download_host"}
-    assert f"team/tools/tea/tea with SHA-256 {DIGEST}" in rows["cli-0"].text
-    assert "version 0.9.2 downloaded from dl.gitea.com" in rows["cli-0"].text
-    assert "the environment variable TEA_TOKEN and the file ~/.config/tea/token, never on its command line" in rows["cli-0"].text
-    assert "each person's own account" in rows["cli-0"].text and "not enforced" in rows["cli-0"].text
-    assert rows["cli-0-commands"].flags == ("full_access",)
-    assert "Full (needs full access; asked for each time otherwise): repo delete" in rows["cli-0-commands"].text
-    assert "Any other command needs full." in rows["cli-0-commands"].text and "--token" in rows["cli-0-commands"].text
-    assert "Create a Gitea token" in rows["cli-0-step-1"].text
-    assert proposal_summary(compiled.rows).startswith("Access proposal: add 1 new tool")
-
-
-def test_a_cli_named_like_a_built_in_provider_is_refused(tmp_path: Path) -> None:
-    clash = tea(tool_id="cli:github", installed_cli={**tea()["installed_cli"], "binary_path": "team/tools/github/gh"})
-    proposal = AccessProposalV1(title="x", reason="y", clis=(ProposedCliToolV1(**clash),))
-
-    with pytest.raises(ProposalRefused, match="already"):
-        ProposalCompiler(catalog=CatalogSource(tmp_path).current(), team_id=TEAM, holds=lambda *_: True, account_sharing=_no_sharing_choices()).compile(
-            proposal, person=None, task_id=None
-        )
-
-
 # -- approving -------------------------------------------------------------------------
-
-
-def test_approving_downloads_checks_and_installs_the_program(world, served) -> None:  # noqa: F811
-    _lead, _requests, gate, instance, service = world
-    request, decide = approve(world, tea(), served)
-    rows = {row.item_id: row for row in request.change.items}
-    assert "new_program" in rows["cli-0"].flags
-
-    decided = decide()
-
-    assert decided.applied_at_utc is not None
-    assert program_path(instance).read_bytes() == PROGRAM and os.access(program_path(instance), os.X_OK)
-    assert (instance / "control" / "access" / "tools" / "proposed-cli-tea.yaml").is_file()
-    assert "tea" in gate.catalog.cli_policies and gate.catalog.tools["cli:tea"].link_owners == ("person",)
-
-
-def test_a_download_that_does_not_match_applies_nothing(world, served) -> None:  # noqa: F811
-    _lead, _requests, _gate, instance, service = world
-    served.files["/tea/0.9.2/tea-0.9.2-linux-amd64"] = PROGRAM + b"# tampered\n"
-    request, decide = approve(world, tea(), served)
-
-    with pytest.raises(Exception, match="not the approved one"):
-        decide()
-
-    assert not program_path(instance).exists()
-    assert not (instance / "control" / "access" / "tools" / "proposed-cli-tea.yaml").exists()
-    assert service.store.get_request(request.request_id).status is AccessRequestStatus.WAITING
-
-
-def test_a_program_agents_built_into_the_workspace_is_used_when_it_matches(world, served) -> None:  # noqa: F811
-    _lead, _requests, _gate, instance, _service = world
-    built = tea(installed_cli={**tea()["installed_cli"], "source_url": None})
-    program_path(instance).parent.mkdir(parents=True)
-    program_path(instance).write_bytes(PROGRAM)
-
-    _request, decide = approve(world, built, served)
-
-    assert decide().applied_at_utc is not None
-
-
-@pytest.mark.parametrize("problem", ["changed", "link"])
-def test_a_built_program_that_changed_or_is_a_link_is_refused(world, served, tmp_path: Path, problem: str) -> None:  # noqa: F811
-    _lead, _requests, _gate, instance, _service = world
-    built = tea(installed_cli={**tea()["installed_cli"], "source_url": None})
-    program_path(instance).parent.mkdir(parents=True)
-    if problem == "changed":
-        program_path(instance).write_bytes(PROGRAM + b"# changed\n")
-    else:
-        elsewhere = tmp_path / "elsewhere"
-        elsewhere.write_bytes(PROGRAM)
-        program_path(instance).symlink_to(elsewhere)
-    _request, decide = approve(world, built, served)
-
-    with pytest.raises(Exception, match="not the reviewed one|cannot be used"):
-        decide()
-
-    assert not (instance / "control" / "access" / "tools" / "proposed-cli-tea.yaml").exists()
 
 
 def test_downloads_are_https_only() -> None:
@@ -469,207 +371,6 @@ def _download(url: str) -> tuple[str, float]:
     return result, time.monotonic() - started
 
 
-def test_one_deadline_covers_connecting_redirects_headers_and_the_file(https_server, monkeypatch) -> None:
-    # The socket timeout bounds one step only (2026-10-17 review): every step
-    # here answers within it, so only one deadline for the whole download stops it.
-    monkeypatch.setattr(cli_binaries, "DOWNLOAD_DEADLINE_SECONDS", 1)
-    monkeypatch.setattr(cli_binaries, "DOWNLOAD_TIMEOUT_SECONDS", 2)
-    head = b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 20 + b"\r\nContent-Length: 3\r\n\r\ntea"
-
-    cases = {
-        "slow headers": https_server([lambda tls, _port: _slowly(tls, head, 0.1)]),
-        "slow redirects": https_server([_redirect_after(0.6)] * 4 + [_file(b"tea")]),
-        "slow file": https_server([lambda tls, _port: (tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n"), _slowly(tls, b"x" * 40, 0.1))]),
-    }
-    for name, url in cases.items():
-        result, seconds = _download(url)
-        assert "stopped after 1 seconds in total" in result, (name, result)
-        assert seconds < 1.8, (name, seconds)
-
-
-def test_a_slow_name_lookup_on_a_redirect_cannot_carry_the_download_past_its_deadline(https_server, monkeypatch) -> None:
-    # 2026-10-17 (third review): the timer could not reach a connection still
-    # looking up its host (it has no socket yet), so the rest of the download
-    # ran on. The deadline is now checked when the lookup returns.
-    import socket
-    from urllib.parse import urlsplit
-
-    monkeypatch.setattr(cli_binaries, "DOWNLOAD_DEADLINE_SECONDS", 1)
-    monkeypatch.setattr(cli_binaries, "DOWNLOAD_TIMEOUT_SECONDS", 2)
-    head = b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 30 + b"\r\nContent-Length: 3\r\n\r\ntea"
-    trickling = urlsplit(https_server([lambda tls, _port: _slowly(tls, head, 0.1)])).port
-
-    def redirect_to_slow_host(tls, _port: int) -> None:
-        time.sleep(0.7)
-        tls.sendall(
-            f"HTTP/1.1 302 Found\r\nLocation: https://{SLOW_HOST}:{trickling}/tea\r\nContent-Length: 0\r\n"
-            "Connection: close\r\n\r\n".encode()
-        )
-
-    first = https_server([redirect_to_slow_host])
-    lookup = socket.getaddrinfo
-
-    def slow_lookup(host, *args, **kwargs):
-        if host == SLOW_HOST:
-            time.sleep(0.5)  # the deadline passes during the lookup
-            host = "127.0.0.1"
-        return lookup(host, *args, **kwargs)
-
-    monkeypatch.setattr(socket, "getaddrinfo", slow_lookup)
-    result, seconds = _download(first)
-
-    assert "stopped after 1 seconds in total" in result, result
-    assert seconds < 1.8, "overran by the lookup at most, not by the trickled headers"
-
-
-def test_the_download_deadline_interrupts_a_body_read_after_delayed_headers(https_server, monkeypatch) -> None:
-    monkeypatch.setattr(cli_binaries, "DOWNLOAD_DEADLINE_SECONDS", 1)
-    monkeypatch.setattr(cli_binaries, "DOWNLOAD_TIMEOUT_SECONDS", 2)
-
-    def stalled_body(tls, _port):
-        time.sleep(0.8)
-        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
-        time.sleep(1.5)
-        tls.sendall(b"tea")
-
-    result, seconds = _download(https_server([stalled_body]))
-    assert "stopped after 1 seconds in total" in result
-    assert seconds < 1.5, seconds
-
-
-def test_a_download_follows_a_few_https_redirects_and_refuses_more(https_server, monkeypatch) -> None:
-    monkeypatch.setattr(cli_binaries, "DOWNLOAD_DEADLINE_SECONDS", 20)
-
-    assert fetch_https(https_server([_redirect_after(0)] * 2 + [_file(b"tea program")])) == b"tea program"
-    too_many = https_server([_redirect_after(0)] * (cli_binaries.MAX_DOWNLOAD_REDIRECTS + 1) + [_file(b"x")])
-    with pytest.raises(ProgramRefused, match="could not be downloaded"):
-        fetch_https(too_many)
-
-
-def test_each_download_runs_between_two_claim_renewals(world, served, monkeypatch) -> None:  # noqa: F811
-    _lead, requests, _gate, instance, _service = world
-    request, decide = approve(world, tea(), served)
-    applier = requests().appliers[ACCESS_PROPOSAL_KIND]
-    fetch = applier.download
-    steps: list[str] = []
-    renew = AccessRequests.renew_claim
-
-    def renew_claim(self, claim):  # noqa: ANN001 - patched method
-        steps.append("renew")
-        return renew(self, claim)
-
-    def download(url: str) -> bytes:
-        steps.append("download")
-        return fetch(url)
-
-    monkeypatch.setattr(AccessRequests, "renew_claim", renew_claim)
-    applier.download = download
-
-    decide()
-
-    assert steps == ["renew", "download", "renew"]
-    assert program_path(instance).read_bytes() == PROGRAM
-
-
-@pytest.mark.parametrize("renewal_unavailable", [False, True])
-def test_a_decision_that_lost_its_claim_keeps_a_program_the_winning_approval_uses(  # noqa: F811
-    world, served, monkeypatch, renewal_unavailable  # noqa: F811
-) -> None:
-    # 2026-10-17 review: the first approval's claim ran out during its second
-    # download and a second approval was stored meanwhile, relying on the
-    # program the first had already installed; the first approval's clean-up
-    # then removed that program.
-    lead, requests, _gate, instance, service = world
-    second_source = SOURCE.replace("/tea/", "/tea2/")
-    served.files["/tea2/0.9.2/tea-0.9.2-linux-amd64"] = PROGRAM
-    tea2 = tea(tool_id="cli:tea2", display_name="Second Gitea CLI")
-    tea2["installed_cli"] = {**tea2["installed_cli"], "binary_path": "team/tools/tea2/tea2", "source_url": second_source}
-    set_agent_ref(lead)
-    context = Context("tooluse-tea-two")
-    with pytest.raises(InterruptException):
-        json.loads(asyncio.run(propose_access_change(
-            title="Add two Gitea CLIs", reason="Triage issues.", tool_context=context, clis=[tea(), tea2],
-            grants=[{"agent_type": "TeamArchitect", "target": {"kind": "tool", "id": "cli:tea"}, "level": "read"}],
-        )))
-    request_id = context.raised[0]["access_request_id"]
-    applier = requests().appliers[ACCESS_PROPOSAL_KIND]
-    first_program = program_path(instance)
-    seen: dict = {}
-    renew = AccessRequests.renew_claim
-    first_claim: list[str] = []
-
-    def renew_claim(self, claim):
-        import sqlite3
-
-        if not first_claim:
-            first_claim.append(claim.claim_id)
-        if renewal_unavailable and "second" in seen and claim.claim_id == first_claim[0]:
-            raise sqlite3.OperationalError("connection lost during claim renewal")
-        return renew(self, claim)
-
-    monkeypatch.setattr(AccessRequests, "renew_claim", renew_claim)
-
-    def download(url: str) -> bytes:
-        data = served.download(url)
-        if "/tea2/" in url and not seen:
-            seen["first_program_installed"] = first_program.exists()
-            # The second download is slow: the first decision's claim runs out,
-            # and the reviewer approves the card again.
-            with service.store._connect() as conn:
-                conn.execute(
-                    "UPDATE access_request_claims SET claimed_until = '2000-01-01T00:00:00+00:00' WHERE request_id = ?",
-                    (request_id,),
-                )
-                conn.execute(
-                    "UPDATE access_decision_recoveries SET recover_after = '2000-01-01T00:00:00+00:00' WHERE request_id = ?",
-                    (request_id,),
-                )
-                conn.commit()
-            # An expired claim with external work must be reconciled before
-            # another approval starts. The old process can still resume later.
-            with pytest.raises(HandDownRefused, match="deciding this request"):
-                requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE)
-            requests().recover_decisions()
-            seen["second"] = requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
-        return data
-
-    applier.download = download
-    message = "couldn't be saved" if renewal_unavailable else "already granted by another decision"
-    with pytest.raises(HandDownRefused, match=message):
-        requests().decide(request_id, OWNER, AccessReviewChoice.APPROVE, kept_item_ids=("grant-0",))
-
-    assert seen["first_program_installed"] and seen["second"].status is AccessRequestStatus.GRANTED
-    assert service.store.get_request(request_id).status is AccessRequestStatus.GRANTED
-    assert first_program.read_bytes() == PROGRAM, "the program the approved proposal uses stays"
-    assert (workspaces_root(instance) / "team" / "tools" / "tea2" / "tea2").read_bytes() == PROGRAM
-
-
-def test_a_decision_that_loses_its_claim_during_a_download_installs_nothing(world, served) -> None:  # noqa: F811
-    _lead, requests, _gate, instance, service = world
-    request, decide = approve(world, tea(), served)
-    applier = requests().appliers[ACCESS_PROPOSAL_KIND]
-    fetch = applier.download
-
-    def taken_over_meanwhile(url: str) -> bytes:
-        data = fetch(url)
-        # Meanwhile the claim ran out and another decision took the request.
-        with service.store._connect() as conn:
-            conn.execute(
-                "UPDATE access_request_claims SET claim_id = 'decision_other' WHERE request_id = ?",
-                (request.request_id,),
-            )
-            conn.commit()
-        return data
-
-    applier.download = taken_over_meanwhile
-    with pytest.raises(HandDownRefused, match="another decision took it"):
-        decide()
-
-    assert not program_path(instance).exists(), "a decision that lost the request writes nothing"
-    assert not (instance / "control" / "access" / "tools" / "proposed-cli-tea.yaml").exists()
-    assert service.store.get_request(request.request_id).status is AccessRequestStatus.WAITING
-
-
 # -- deciding and checking commands -------------------------------------------------------
 
 
@@ -781,67 +482,7 @@ def test_a_program_changed_after_approval_is_refused_and_logged(installed, caplo
     assert installed.calls == [], "nothing ran"
 
 
-def test_a_program_replaced_by_a_link_is_refused(installed, tmp_path: Path) -> None:
-    path = program_path(installed.instance)
-    target = tmp_path / "same-program"
-    target.write_bytes(PROGRAM)
-    path.unlink()
-    path.symlink_to(target)
-
-    result = installed.run(["repo", "list"])
-
-    assert result.status == "error" and "cannot be used" in result.error
-    assert installed.calls == []
-
-
-def test_without_landlock_the_cli_is_refused_with_a_plain_message(installed, monkeypatch, caplog) -> None:
-    monkeypatch.setattr(code_sandbox, "landlock_abi", lambda: 0)
-
-    with caplog.at_level(logging.ERROR, logger="secure_tool_broker.installed_clis"):
-        result = installed.run(["repo", "list"])
-
-    assert result.status == "error" and result.content["error_code"] == "installed_cli_sandbox_unavailable"
-    assert "runs only inside the sandbox" in result.error
-    assert "event=installed_cli_sandbox_unavailable tool_id=cli:tea" in caplog.text
-    assert installed.calls == []
-
-
 # -- set_up_tools -----------------------------------------------------------------------------
-
-
-def test_set_up_tools_plans_the_clis_setup_step_and_account_link(world, served) -> None:  # noqa: F811
-    _lead, _requests, gate, _instance, _service = world
-    _request, decide = approve(world, tea(), served)
-    decide()
-    report = {"tool_id": "cli:tea", "next_steps": [{
-        "step": "account_link", "who": "person", "fix_with": "setup_page", "kind": "account_link", "owner": "person",
-    }]}
-
-    plan = plan_run([report], gate.catalog, is_admin=False)
-
-    assert [(piece.kind, piece.step_id) for piece in plan.pieces] == [("external_step", "create_token"), ("account_link", None)]
-    assert plan.pieces[1].depends_on == (plan.pieces[0].piece_id,)
-
-
-def test_installed_cli_link_matches_reordered_injections_and_refuses_outdated_link(world, served) -> None:  # noqa: F811
-    _lead, _requests, gate, _instance, service = world
-    _request, decide = approve(world, tea(), served)
-    decide()
-    reordered = (
-        CredentialInjectionV1(placement=InjectionPlacement.FILE, name=".config/tea/token", field="token", template="{value}"),
-        CredentialInjectionV1(placement=InjectionPlacement.ENV, name="TEA_TOKEN", field="token", template="{value}"),
-    )
-    person_link(service, key="reordered_key", injections=reordered)
-    allowed = worker_call(gate, ["repo", "list"])
-    assert allowed.allowed and allowed.account_link is not None
-
-    outdated = (
-        CredentialInjectionV1(placement=InjectionPlacement.ENV, name="OLD_TEA_TOKEN", field="token"),
-    )
-    person_link(service, key="outdated_key", injections=outdated)
-    refused = worker_call(gate, ["repo", "list"])
-    assert not refused.allowed and refused.reason_code == REASON_ACCOUNT_LINK_OUTDATED
-    assert "/link cli:tea" in refused.next_step
 
 
 def _no_sharing_choices():

@@ -39,8 +39,8 @@ from tests.test_adapter_host_files_upgrade import (  # noqa: F401
     _turn_record,
     instance,
 )
-from tests.test_conversation_attachments_regression import CONVERSATION as LEAD_CONVERSATION
-from tests.test_conversation_attachments_regression import _admit, _lead
+from tests.conversation_attachment_support import CONVERSATION as LEAD_CONVERSATION
+from tests.conversation_attachment_support import _admit, _lead
 from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
     _TEST_BLOBS,
     TASK,

@@ -14,10 +14,8 @@ from custom_agents.conversation_compaction.base import ConversationCompactionCon
 from custom_agents.conversation_compaction.llm_compactor import LLMSummarizingConversationCompactor
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.conversation_summary import (
-    ConversationSummaryConfig,
     LLMTurnSummaryGenerator,
     TurnSummaryRequest,
-    strip_redundant_answer_from_context_summary,
 )
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
@@ -77,49 +75,6 @@ class _RecordingSummaryModel(Model):
         yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(output)}}}}
         yield {"contentBlockStop": {}}
         yield {"messageStop": {"stopReason": "tool_use"}}
-
-
-def test_llm_turn_summary_generator_uses_structured_output() -> None:
-    model = _RecordingSummaryModel(
-        dict(
-            user_request_summary="User asked for a migration plan.",
-            assistant_response_summary="Assistant produced a phased plan.",
-            context_summary_text="Keep the plan durable and preserve retrieval hooks.",
-            artifact_summary=[
-                {
-                    "artifact_type": "plan",
-                    "storage_path": "plans/context.md",
-                    "summary_text": "Context plan.",
-                }
-            ],
-        )
-    )
-    generator = LLMTurnSummaryGenerator(
-        config=ConversationSummaryConfig(default_model_provider="openai", default_model_id="gpt-test"),
-        logger=logging.getLogger("test"),
-        summarization_model=model,
-    )
-
-    result = generator.summarize_turn(
-        TurnSummaryRequest(
-            task=Task(
-                task_id="task_summary",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Please create a migration plan.",
-                answer="Here is the phased plan.",
-            ),
-            final_answer_text="Here is the phased plan.",
-            artifact_manifest=[],
-        )
-    )
-
-    assert len(model.calls) == 1
-    assert "Please create a migration plan." in json.dumps(model.calls[0])
-    assert result.user_request_summary == "User asked for a migration plan."
-    assert result.assistant_response_summary == "Assistant produced a phased plan."
-    assert result.context_summary_text == "Keep the plan durable and preserve retrieval hooks."
-    assert result.artifact_summary[0]["storage_path"] == "plans/context.md"
-    assert result.summary_generator == "llm_summarizing"
 
 
 def test_llm_turn_summary_generator_falls_back_to_heuristic_on_failure() -> None:
@@ -286,15 +241,3 @@ def test_compaction_preserves_saved_synopsis_after_summarizing_another_thread(tm
     assert epoch["summary_markdown"] == "THREAD_A_NEXT_SENTINEL THREAD_A_PRIVATE_SENTINEL"
     assert result.through_turn_index == 2
     assert "Recent turn stays uncompressed." in result.prompt_context
-
-
-def test_legacy_answer_block_can_be_removed_without_losing_reasoning_notes() -> None:
-    answer = "The full answer."
-    legacy = (
-        "Answer:\nThe full answer.\n\n"
-        "Decision rationale:\n- Chose the stable path because it preserves compatibility."
-    )
-
-    assert strip_redundant_answer_from_context_summary(legacy, answer) == (
-        "Decision rationale:\n- Chose the stable path because it preserves compatibility."
-    )

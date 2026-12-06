@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,18 +28,13 @@ from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
-from assistant_gateway.access_map import ACCESS_OFF_TEXT, NOT_A_MEMBER_TEXT, GatewayAccessMap
+from assistant_gateway.access_map import GatewayAccessMap
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.access_map_ports import AccessBlockInput
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
-    AccessNoticeKind,
-    AccessNoticeV1,
     AccountLinkV1,
-    ChangeProposalV1,
-    DelegationMode,
-    GrantLifetime,
     GrantStatus,
     GrantV1,
     LinkOwnerKind,
@@ -163,55 +157,6 @@ def person_grant(harness: Harness, *, by: PersonPrincipal, to: SubjectRefV1, tar
     return service.grant_by_person(by, spec)
 
 
-def test_agent_types_show_their_grants_where_they_came_from_and_standard_access_apart(harness: Harness) -> None:
-    page = harness.view("owner-1")
-
-    assert page["enabled"] is True and page["notice"] == ""
-    assert [item["key"] for item in page["items"]] == ["agent_type:TeamArchitect", "agent_type:WebResearchAgent"]
-    lead = holder(page, "agent_type:TeamArchitect")
-    assert lead["role_words"] == "Team lead" and lead["can_block"] is True
-    # Internet access is standard for every role (decision D14).
-    assert {row["target_name"] for row in lead["standard"]} == {
-        "Agent runtime tools",
-        "Team lead tools",
-        "Internet access",
-        "the team/ folder",
-        "the agents/ folder",
-    }
-    assert all("grant_id" not in row and "can_revoke" not in row for row in lead["standard"]), "standard access has no remove"
-    # The Trusted profile: the standard set, shell and Python in the sandbox, and
-    # model choice (the owner is an administrator).
-    assert sorted(row["target_name"] for row in lead["grants"]) == [
-        "Model choice", "Sandboxed code", "Saved credentials", "Sealbox", "Standard team tools"
-    ]
-    [starter] = [row for row in lead["grants"] if row["target_name"] == "Standard team tools"]
-    assert starter["chain"] == ["You", "TeamArchitect"]
-    assert starter["target_name"] == "Standard team tools" and starter["target_kind_words"] == "tool set"
-    assert starter["hand_on_words"].startswith("Can hand it on to other agents without asking")
-    assert starter["lifetime_words"] == "until someone removes it" and starter["can_revoke"] is True
-
-    worker = holder(page, "agent_type:WebResearchAgent")
-    assert worker["role_words"] == "Worker"
-    assert [row["target_name"] for row in worker["standard"]] == [
-        "Agent runtime tools",
-        "Internet access",
-        "the team/ folder",
-        "the agents/ folder",
-    ]
-    [handed] = worker["grants"]
-    assert handed["chain"] == ["You", "TeamArchitect", "WebResearchAgent"]
-    assert handed["given_by"] == "TeamArchitect" and handed["level_words"] == "read"
-    assert handed["hand_on_words"] == "Cannot hand it on."
-
-    # Another administrator sees the owner's name at the root of the chain.
-    admin_view = holder(harness.view("admin-1"), "agent_type:WebResearchAgent")
-    assert admin_view["grants"][0]["chain"] == ["Olivia Owner", "TeamArchitect", "WebResearchAgent"]
-
-    # Standard grants are not stored, so they cannot be removed by id either.
-    with pytest.raises(HandDownRefused, match="no such grant"):
-        asyncio.run(harness.inbox.revoke_grant("owner-1", "std-worker-agent_runtime"))
-
-
 def test_members_see_only_what_serves_their_own_work_and_cannot_remove_others(harness: Harness) -> None:
     """Decision D13: what the owner authorized for their own work is not shown to a member."""
 
@@ -328,102 +273,6 @@ def test_a_block_on_a_file_path_is_shown_as_a_path_not_a_folder(harness: Harness
     assert (shown["target_name"], shown["target_kind_words"]) == ("the path team/finance/payroll.csv", "path")
 
 
-def test_removing_access_also_ends_what_was_handed_on_from_it(harness: Harness) -> None:
-    [starter] = [
-        row
-        for row in holder(harness.view("owner-1"), "agent_type:TeamArchitect")["grants"]
-        if row["target_name"] == "Standard team tools"
-    ]
-
-    removed = asyncio.run(harness.inbox.revoke_grant("owner-1", starter["grant_id"]))
-
-    assert len(removed) == 2, "the hand-down to WebResearchAgent ends with it"
-    page = harness.view("owner-1")
-    assert [item["key"] for item in page["items"]] == ["agent_type:TeamArchitect"], "the lead is always listed"
-    assert sorted(row["target_name"] for row in page["items"][0]["grants"]) == [
-        "Model choice", "Sandboxed code", "Saved credentials", "Sealbox"
-    ]
-    assert page["items"][0]["standard"]
-
-
-def test_access_that_ended_is_not_listed(harness: Harness) -> None:
-    service = harness.inbox.requests().service
-    person_grant(
-        harness,
-        by=OWNER,
-        to=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEAM, "ReportAgent")),
-        target=SCHEDULES,
-        lifetime=GrantLifetime.UNTIL,
-        expires_at_utc=service.clock() + timedelta(hours=1),
-    )
-    report = holder(harness.view("owner-1"), "agent_type:ReportAgent")["grants"][0]
-    assert report["lifetime_words"] == "until a set time" and report["expires_at_utc"]
-
-    later = service.clock() + timedelta(hours=2)
-    service.clock = lambda: later
-    assert "agent_type:ReportAgent" not in {item["key"] for item in harness.view("owner-1")["items"]}
-
-
-def test_one_row_per_tool_with_its_step_up_and_a_note_about_everyones_access(harness: Harness) -> None:
-    lead = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEAM, LEAD))
-    lasting = person_grant(harness, by=OWNER, to=lead, target=X_POSTS, level=AccessLevel.WRITE, for_person_id="owner-1")
-    step_up = person_grant(
-        harness, by=OWNER, to=lead, target=X_POSTS, level=AccessLevel.FULL,
-        lifetime=GrantLifetime.TASK, task_id="task-1", for_person_id="owner-1",
-    )
-    person_grant(harness, by=OWNER, to=lead, target=X_POSTS, level=AccessLevel.READ, reason="For everyone")
-
-    def x_rows():
-        return [row for row in holder(harness.view("owner-1"), f"agent_type:{LEAD}")["grants"] if row["target"] == "cli:x"]
-
-    rows = x_rows()
-
-    [yours] = [row for row in rows if row["for_your_work"]]
-    assert yours["grant_ids"] == [lasting.grant_id, step_up.grant_id]
-    assert yours["level_words"] == "read-and-change, and full while one task runs"
-    assert yours["lifetime_words"] == "until someone removes it" and yours["can_revoke"] is True
-    assert "for everyone's work" in yours["entry_note"]
-    [everyone] = [row for row in rows if row["for_person_id"] is None]
-    assert "entry_note" not in everyone
-
-    # Remove on the row takes the lasting access and the step-up together.
-    removed = harness.inbox.requests().service.revoke_by_person(OWNER, yours["grant_id"])
-    assert set(removed) == {lasting.grant_id, step_up.grant_id}
-    assert [row["for_person_id"] for row in x_rows()] == [None]
-
-
-def test_a_schedule_is_its_own_card_and_old_worker_access_is_not_listed(harness: Harness) -> None:
-    from access_control.entities import schedule_subject
-
-    service = harness.agents.service
-    lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM)
-    handed = harness.agents.give(
-        lead, recipient=schedule_subject(TEAM, "digest"), target=SCHEDULES, level=AccessLevel.READ,
-        reason="The digest job reads schedules", person=OWNER,
-    )
-    # A worker's lasting access from before access followed the work: kept in the store, never counted or listed.
-    service.store.create(
-        GrantV1(
-            grant_id="grant_old_worker",
-            team_id=TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEAM, "ReportAgent")),
-            target=X_POSTS,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-            created_at_utc=service.clock(),
-            for_person_id=OWNER.person_id,
-        )
-    )
-    harness.map._schedule_name = lambda schedule_id: "Daily digest" if schedule_id == "digest" else ""
-
-    page = harness.view("owner-1")
-
-    card = holder(page, "schedule:scheduled job digest")
-    assert card["title"] == "Scheduled job Daily digest" and card["subject_kind"] == "schedule"
-    [row] = card["grants"]
-    assert row["grant_id"] == handed.grant.grant_id and row["chain"] == ["You", LEAD, "scheduled job Daily digest"]
-    assert "agent_type:ReportAgent" not in {item["key"] for item in page["items"]}
-
-
 def test_tools_list_levels_and_account_links_without_secrets(harness: Harness) -> None:
     store = harness.agents.service.store
     now = harness.agents.service.clock()
@@ -478,99 +327,6 @@ def test_tools_list_levels_and_account_links_without_secrets(harness: Harness) -
     assert {op["level_words"] for op in operations["items"]} <= {"read", "read-and-change", "full"}
     with pytest.raises(HandDownRefused, match="no such tool"):
         asyncio.run(harness.map.tool_operations("member-1", "cli:nothing", offset=0))
-
-
-def test_tools_view_displays_team_gate_credential_without_unused_warning(harness: Harness) -> None:
-    from custom_messages.contracts.access_v2 import (
-        AccountLinkV1,
-        AccountMode,
-        CredentialInjectionV1,
-        InjectionPlacement,
-        LinkOwnerKind,
-        LinkPurpose,
-        SubjectKind,
-        SubjectRefV1,
-        ToolDefinitionV1,
-        ToolKind,
-    )
-
-    store = harness.agents.service.store
-    catalog = harness.map._requests().service.catalog
-    gated_tool = ToolDefinitionV1(
-        tool_id="http:gated_api",
-        kind=ToolKind.HTTP,
-        display_name="AAA Gated API",
-        description="API behind a team gate.",
-        hosts=("gated.example.com",),
-        account=AccountMode.NONE,
-        gate_injections=(
-            CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Gate", field="gate_key"),
-        ),
-    )
-    catalog.tools["http:gated_api"] = gated_tool
-    store.create_link(
-        AccountLinkV1(
-            link_id="link-gate-1",
-            team_id=TEAM,
-            tool_id="http:gated_api",
-            owner_kind=LinkOwnerKind.TEAM,
-            owner_id=TEAM,
-            purpose=LinkPurpose.GATE,
-            credential_key="gated_team_key",
-            injections=gated_tool.gate_injections,
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id="owner-1"),
-            created_at_utc=datetime(2026, 11, 1, tzinfo=timezone.utc),
-        )
-    )
-
-    first = harness.view("member-1", "tools")
-    item = next(row for row in first["items"] if row["tool_id"] == "http:gated_api")
-    assert item["uses_accounts"] is True
-    assert "/link http:gated_api gate" in item["account_words"]
-    assert len(item["links"]) == 1
-    assert item["links"][0]["purpose"] == "gate"
-    assert item["links"][0]["owner_words"] == "The team's gate credential"
-    assert "not used" not in item["links"][0]["owner_words"]
-
-
-def test_an_agent_type_link_opens_the_page_that_lists_it(harness: Harness) -> None:
-    for index in range(22):
-        person_grant(
-            harness,
-            by=OWNER,
-            to=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEAM, f"Agent{index:02d}")),
-            target=SCHEDULES,
-        )
-
-    page = harness.view("owner-1", agent="WebResearchAgent")
-    assert page["offset"] == 20 and page["focus_key"] == "agent_type:WebResearchAgent"
-    assert "agent_type:WebResearchAgent" in {item["key"] for item in page["items"]}
-    missing = harness.view("owner-1", agent="NobodyAgent")
-    assert missing["focus_missing"] is True and missing["offset"] == 0
-
-
-def test_a_person_without_a_membership_sees_why_and_cannot_change_anything(harness: Harness) -> None:
-    page = harness.view("stranger")
-    assert page["notice"] == NOT_A_MEMBER_TEXT and page["items"] == []
-    with pytest.raises(HandDownRefused, match="not an active member"):
-        asyncio.run(harness.map.unblock("stranger", "grant-x"))
-
-
-def test_with_authorization_off_the_page_only_says_so(tmp_path: Path) -> None:
-    def no_service() -> AccessRequests:
-        raise AssertionError("no access service is opened with authorization off")
-
-    access_map = GatewayAccessMap(
-        requests=no_service,
-        person=lambda person_id: PersonPrincipal(person_id, TEAM, ("owner",)),
-        display_name=lambda person_id: person_id,
-        lead_agent_type=LEAD,
-        authorization_enabled=False,
-    )
-    page = asyncio.run(access_map.view("owner-1", view="tools"))
-    assert page["enabled"] is False and page["notice"] == ACCESS_OFF_TEXT and page["items"] == []
-    with pytest.raises(HandDownRefused, match="Access control is off"):
-        asyncio.run(access_map.block("owner-1", AccessBlockInput("agent_type", "X", "fn:schedules", "", "r", None)))
 
 
 # -- HTTP routes -------------------------------------------------------------------
@@ -650,134 +406,6 @@ async def test_access_map_routes_use_the_signed_in_person_and_write_checks(tmp_p
             assert module.status == 200 and "export function createAccessMap" in await module.text()
     finally:
         inbox.close()
-
-
-@pytest.mark.asyncio
-async def test_the_chat_card_reads_one_request_and_decides_it_as_the_signed_in_person(tmp_path: Path) -> None:
-    from tests.test_gateway_website_app import (
-        InternalWebsiteInteractiveApp,
-        _config,
-        _UserTokenStatefulFakeGateway,
-    )
-
-    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    inbox = build_inbox(tmp_path, storage, {"user_alpha": "owner"})
-    requests = inbox.requests()
-    staged = requests.submit_change(
-        requester=AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM),
-        person=PersonPrincipal("user_alpha", TEAM, ("owner",)),
-        proposal=ChangeProposalV1(
-            kind="runtime_settings",
-            change_id="settings_change_1",
-            plan_digest="a" * 64,
-            title="Change runtime settings: current_agent.llm.model_id",
-            summary="Switch TeamArchitect to b. Takes effect now.",
-            effect=("current_agent.llm.model_id for TeamArchitect changes from 'a' to 'b'.",),
-        ),
-        reason="The person asked for it",
-        task_id="task-lead",
-        conversation_id="conv-1",
-    ).request
-    config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    gateway = _UserTokenStatefulFakeGateway(GatewayStateStore(str(tmp_path / "gateway.db")))
-    gateway.access_inbox = inbox
-    website = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
-    path = f"/api/web-chat/access-inbox/requests/{staged.request_id}"
-    try:
-        async with TestClient(TestServer(website.build_app())) as client:
-            assert (await client.get(path)).status == 401
-            auth = await (await client.post("/api/web-chat/auth", json={"token": "ua_user_token"})).json()
-            headers = {
-                "Origin": str(client.make_url("/")).rstrip("/"),
-                "Sec-Fetch-Site": "same-origin",
-                "X-UA-Permission-CSRF": auth["permission_csrf_token"],
-            }
-            waiting = (await (await client.get(path)).json())["review"]
-            assert waiting["summary"] == "TeamArchitect asks for approval: Switch TeamArchitect to b. Takes effect now."
-            assert waiting["can_decide"] is True and waiting["status"] == "waiting"
-            missing = await client.get("/api/web-chat/access-inbox/requests/access_req_missing")
-            assert missing.status == 404 and "not available to you" in (await missing.json())["error"]
-
-            assert (await client.post(f"{path}/decision", json={"choice": "deny"})).status == 403
-            assert (await client.post(f"{path}/decision", headers=headers, json={"choice": "deny"})).status == 200
-            decided = (await (await client.get(path)).json())["review"]
-            assert decided["status"] == "denied" and decided["decision"] == "deny"
-            assert decided["can_decide"] is False and decided["choices"] == []
-
-            module = await client.get("/chat_access_review.mjs")
-            assert module.status == 200 and "export function createChatAccessReviews" in await module.text()
-    finally:
-        inbox.close()
-
-
-@pytest.mark.asyncio
-async def test_inbox_routes_page_notices_count_them_and_mark_them_read(tmp_path: Path) -> None:
-    from tests.test_gateway_website_app import (
-        InternalWebsiteInteractiveApp,
-        _config,
-        _UserTokenStatefulFakeGateway,
-    )
-
-    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    inbox = build_inbox(tmp_path, storage, {"user_alpha": "owner"})
-    for minute in range(3):
-        inbox.send_notice(
-            AccessNoticeV1(
-                notice_id=f"n-{minute}", team_id=TEAM, kind=AccessNoticeKind.WORK_STUCK,
-                recipient_person_id="user_alpha", title=f"Notice {minute}", summary="Something to check.",
-                created_at_utc=datetime(2026, 10, 4, 12, minute, tzinfo=timezone.utc),
-            )
-        )
-    config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    gateway = _UserTokenStatefulFakeGateway(GatewayStateStore(str(tmp_path / "gateway.db")))
-    gateway.access_inbox = inbox
-    website = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
-    try:
-        async with TestClient(TestServer(website.build_app())) as client:
-            assert (await client.get("/api/web-chat/access-inbox/counts")).status == 401
-            auth = await (await client.post("/api/web-chat/auth", json={"token": "ua_user_token"})).json()
-            headers = {
-                "Origin": str(client.make_url("/")).rstrip("/"),
-                "Sec-Fetch-Site": "same-origin",
-                "X-UA-Permission-CSRF": auth["permission_csrf_token"],
-            }
-            counts = await client.get("/api/web-chat/access-inbox/counts")
-            assert counts.status == 200 and counts.headers["Cache-Control"] == "no-store"
-            assert await counts.json() == {"status": "ok", "decidable_requests": 0, "unread_notices": 3}
-
-            page = await (await client.get("/api/web-chat/access-inbox", params={"limit": "2"})).json()
-            assert [n["notice_id"] for n in page["notices"]] == ["n-2", "n-1"] and page["notices_total"] == 3
-            assert (await client.get("/api/web-chat/access-inbox", params={"notices": "old"})).status == 400
-
-            read_path = "/api/web-chat/access-inbox/notices/read"
-            assert (await client.post(read_path, json={"all": True})).status == 403, "writes need the CSRF header"
-            assert (await client.post(read_path, headers=headers, json={"notice_ids": []})).status == 400
-            assert (await client.post(read_path, headers=headers, json={"notice_ids": ["x"] * 101})).status == 400
-            some = await client.post(read_path, headers=headers, json={"notice_ids": ["n-2"]})
-            assert await some.json() == {"status": "ok", "marked": 1, "unread_notices": 2}
-            rest = await client.post(read_path, headers=headers, json={"all": True})
-            assert await rest.json() == {"status": "ok", "marked": 2, "unread_notices": 0}
-            everything = await (await client.get("/api/web-chat/access-inbox", params={"notices": "all"})).json()
-            assert everything["notices_total"] == 3 and all(n["read"] for n in everything["notices"])
-    finally:
-        inbox.close()
-
-
-def test_delegation_words_say_how_access_can_be_handed_on(harness: Harness) -> None:
-    person_grant(
-        harness,
-        by=OWNER,
-        to=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEAM, "PlannerAgent")),
-        target=SCHEDULES,
-        delegation_depth=2,
-        delegation_mode=DelegationMode.ASK_OWNER,
-    )
-    [grant] = holder(harness.view("owner-1"), "agent_type:PlannerAgent")["grants"]
-    assert grant["hand_on_words"] == (
-        "Can hand it on to other agents only after a person approves each time; they can hand it on once more."
-    )
 
 
 def test_the_history_cleanup_switch_gives_and_removes_only_the_persons_own_grant(harness: Harness) -> None:

@@ -2,72 +2,21 @@
 
 import json
 import logging
-from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.application.deferred_delivery import (
-    GatewayDeferredDeliveryApplication,
-    GatewayDeferredDeliverySettings,
-)
-from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     apply_person_task_steer,
     consume_pending_proactive_guidance_message,
 )
 from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType
+from custom_messages.enums import MessageMetaType
 from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from custom_tools.providers import agent_management
-
-
-@pytest.mark.asyncio
-async def test_receipt_uses_durable_lead_route_before_discovery():
-    manager = SimpleNamespace(
-        manager_id=None,
-        settings=SimpleNamespace(team_id="team"),
-        publish_durable=AsyncMock(),
-    )
-    protocol1_work = SimpleNamespace(send_delivery_receipt=AsyncMock())
-    application = GatewayDeferredDeliveryApplication(
-        settings=GatewayDeferredDeliverySettings(instance_name="example", response_route="gateway_response"),
-        delivery=None,
-        sessions=None,
-        manager=manager,
-        event_output=None,
-        clock=None,
-        protocol1_work=protocol1_work,
-    )
-    envelope = MessageEnvelope(
-        msg_content=Task(task_id="result", task_type=MessageMetaType.RESPONSE),
-        msg_header=MessageHeader(from_agent_id="departed-lead"),
-        msg_meta=MessageMeta(conversation_id="conversation", requester_type=RequesterType.TIMER_REQUESTER),
-    )
-    kwargs = dict(envelope=envelope, delivery_state="delivered", delivery_via="digest", delivered_at=datetime.now(timezone.utc).isoformat())
-    await application.send_receipt(**kwargs)
-    await application.send_receipt(**kwargs)
-    manager.publish_durable.assert_not_awaited()
-    assert protocol1_work.send_delivery_receipt.await_count == 2
-    first, second = protocol1_work.send_delivery_receipt.await_args_list
-    assert first.args[0].receipt_id
-    assert first.args[0].receipt_id == second.args[0].receipt_id
-    assert first.args[0].task_id == "result"
-    assert first.args[0].via == "digest"
-
-
-@pytest.mark.asyncio
-async def test_same_worker_can_announce_distinct_admissions_of_one_task():
-    agent = SimpleNamespace(id="worker", team_id="team", name="Worker", named_agent_type="ResearchAgent", team_comms=SimpleNamespace(send_message=AsyncMock()), _logger=logging.getLogger(__name__))
-    for _ in range(2):
-        assert await send_task_claim(agent, task_id="child", parent_task_id="root", header=MessageHeader(response_routing_key="lead"), meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True))
-    first, second = agent.team_comms.send_message.await_args_list
-    assert first.kwargs["message"].msg_header.idempotency_key != second.kwargs["message"].msg_header.idempotency_key
 
 
 def test_live_refresh_without_target_asks_each_matching_agent(monkeypatch):

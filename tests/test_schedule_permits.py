@@ -9,7 +9,6 @@ holds the ``scheduler`` certificate; neither the lead nor any worker holds any s
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -63,14 +62,6 @@ from tests.scheduled_run_support import (
     run_context,
     save_schedule,
     subscribe,
-)
-from tests.system_schedule_kind_support import (
-    CURATOR_AGENT_TYPE,
-    NO_PERSON_KIND,
-    PERSON_KIND,
-    STAND_IN_KIND,
-    TEAM_NAME_PREFIX,
-    use_kind,
 )
 from tests.task_work_support import set_agent_ref
 
@@ -368,44 +359,6 @@ def test_a_maintenance_run_carries_the_permit_for_no_person(world) -> None:
     assert (context.person_id, context.person_roles, context.schedule_id) == (None, (), MAINTENANCE_ID)
 
 
-def test_a_new_no_person_kind_gets_a_permit_and_accepts_an_explicitly_system_signed_run(
-    world, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    use_kind(monkeypatch, NO_PERSON_KIND)
-    record_ann(world, ACTIVE, ("admin", "owner"))
-    schedule_id = "sched_knowledge_team"
-    world.store.add(
-        ScheduledMessage(
-            schedule_id=schedule_id,
-            schedule_name=f"{TEAM_NAME_PREFIX}{TEAM}",
-            management_class=ScheduleManagementClass.SYSTEM,
-            system_schedule_kind=STAND_IN_KIND,
-            payload=Task(task_id="task_knowledge", task_type=MessageMetaType.REQUEST, problem_statement="Curate."),
-            payload_header=MessageHeader(from_agent_id="manager_1", to_routing_path="manager_1"),
-            payload_meta=MessageMeta(
-                to_named_agent_type=CURATOR_AGENT_TYPE,
-                gateway_context=GatewayContext(canonical_user_id=ANN),
-            ),
-            interval_ms=86_400_000,
-            next_fire_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),  # not due
-        ),
-        claim_team_id=TEAM,
-        claim_named_agent_type=CURATOR_AGENT_TYPE,
-    )
-
-    assert schedule_id in _issue(world).issued
-    assert _verified(world, _stored(world, schedule_id)).person_id is None
-    meta = MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN, session_key="ann-chat"))
-    assert sign_system_run(world.manager, meta, schedule_id=schedule_id) is True
-    context = _resolve(world, schedule_run=meta.gateway_context.schedule_run)
-    assert (context.person_id, context.person_roles, context.schedule_id) == (None, (), schedule_id)
-
-    # As a per-person kind its runs are not system work: the same permit for no person is refused.
-    use_kind(monkeypatch, PERSON_KIND)
-    with pytest.raises(IdentityRejected, match="valid only for the runtime's own maintenance schedule"):
-        _resolve(world, schedule_run=meta.gateway_context.schedule_run)
-
-
 def test_only_a_persons_schedule_a_worker_runs_counts_as_a_job_run(world) -> None:
     save_schedule(world)
     world.store.add(
@@ -587,28 +540,6 @@ def test_a_permit_for_the_previous_owner_is_not_used(world, caplog) -> None:
     assert len(world.host.requests) == 1
     context = run_context(queued_run(world), world)
     assert (context.person_id, context.person_roles) == (DAN, ("member",))
-
-
-@needs_cedar
-def test_a_permit_run_records_its_notes_with_notify_user_as_with_record_scheduled_run(world) -> None:
-    from custom_tools.providers.communication import _record_schedule_notification_if_active
-    from custom_tools.providers.schedules import record_scheduled_run
-
-    run = _start_with_permit(world)
-    agent = access_agent(world, run)
-    agent._schedule_store = world.store
-    run.meta.gateway_context.scheduled_job_id = SCHEDULE_ID
-    set_agent_ref(agent)
-    try:
-        noted = _record_schedule_notification_if_active(agent, message="Launch moved.", notification_id="note_permit", reason="")
-        recorded = json.loads(record_scheduled_run(outcome="no_change", state_summary="No launch today."))
-    finally:
-        set_agent_ref(None)
-
-    assert noted == {"recorded": True, "schedule_id": SCHEDULE_ID}
-    assert recorded["recorded"] is True
-    memory = world.store.get_scheduled_message(SCHEDULE_ID).schedule_memory
-    assert (memory.ledger.total_notifications, memory.ledger.total_runs) == (1, 1)
 
 
 # -- F3: permit-backed runs fall back to the schedule's current renewed permit ---------

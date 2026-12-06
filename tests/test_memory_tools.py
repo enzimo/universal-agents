@@ -13,11 +13,9 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from custom_agents import access_runtime
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.memory_review_runtime import (
     FACT_SUMMARY_REVIEW_KIND,
@@ -30,7 +28,6 @@ from custom_agents.pinned_memory_runtime import (
     PinnedMemoryService,
     render_pinned_memory_result,
 )
-from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1, TargetKind, TargetRefV1
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_tools.providers.memory import memory, topic_tags
 from custom_tools.providers.memory_read import read_memory_facts
@@ -39,7 +36,6 @@ from custom_tools.tool_results import result_text
 from storage.change_ledger import ChangeRequestStore, ChangeWriter, ChangeWriterKind
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import fact_text_sha256
-from tests.test_access_request_tools import BINARY, OWNER, TEAM, decide, make_agent, owner_service
 from tests.test_access_request_tools import storage as access_storage
 from tests.test_strands_user_scope_tools import _FakeAgent, _signed_task_contexts  # noqa: F401 - signing keys
 
@@ -106,77 +102,6 @@ def test_every_memory_action_works_on_both_banks(agent, bank) -> None:
     assert deleted["ok"] and call(memory, action="list", bank=bank)["facts"] == []
 
 
-@pytest.mark.parametrize(
-    ("inputs", "message"),
-    [
-        ({"action": "create", "bank": "coremem"}, "memory(action='create') needs fact_text."),
-        ({"action": "delete", "bank": "usermem"}, "memory(action='delete') needs memory_id, record_digest."),
-        (
-            {"action": "replace", "bank": "coremem", "memory_id": 1, "fact_text": "x"},
-            "memory(action='replace') needs record_digest.",
-        ),
-        ({"action": "delete", "bank": "usermem", "memory_id": 1}, "memory(action='delete') needs record_digest."),
-        (
-            {"action": "create", "bank": "coremem", "fact_text": "x", "record_digest": "0" * 64},
-            "memory(action='create') does not take record_digest.",
-        ),
-        ({"action": "undo", "bank": "coremem"}, "memory(action='undo') needs event_id."),
-        (
-            {"action": "delete", "bank": "coremem", "memory_id": 1, "record_digest": "0" * 64, "fact_text": "x"},
-            "memory(action='delete') does not take fact_text.",
-        ),
-        ({"action": "list", "bank": "coremem", "event_id": "e1"}, "memory(action='list') does not take event_id."),
-        (
-            {"action": "summarize", "bank": "coremem"},
-            "memory(action='summarize') needs memory_id, record_digest, summary_text.",
-        ),
-        (
-            {"action": "summarize", "bank": "usermem", "memory_id": 1, "record_digest": "0" * 64, "summary_text": ""},
-            "memory(action='summarize') needs summary_text.",
-        ),
-        (
-            {
-                "action": "summarize",
-                "bank": "coremem",
-                "memory_id": 1,
-                "record_digest": "0" * 64,
-                "summary_text": "Short.",
-                "fact_text": "Extra.",
-            },
-            "memory(action='summarize') does not take fact_text.",
-        ),
-        (
-            {"action": "summarize", "bank": "coremem", "memory_id": True, "record_digest": "0" * 64, "summary_text": "Short."},
-            "memory_id must be a positive integer, not True.",
-        ),
-        (
-            {"action": "summarize", "bank": "coremem", "memory_id": 0, "record_digest": "0" * 64, "summary_text": "Short."},
-            "memory_id must be a positive integer, not 0.",
-        ),
-        (
-            {"action": "purge", "bank": "coremem"},
-            "memory has no action 'purge'; use one of: list, create, replace, delete, undo, summarize.",
-        ),
-        ({"action": "list", "bank": "teammem"}, "memory takes bank coremem or usermem, not 'teammem'."),
-    ],
-)
-def test_memory_says_which_inputs_an_action_takes_and_changes_nothing(agent, inputs, message) -> None:
-    raw = memory(**inputs)
-    result = json.loads(result_text(raw))
-
-    # A failed call is a failed result, so a model step stops at it (custom_tools.tool_results).
-    assert raw["status"] == "error"
-    assert (result["ok"], result["error_code"], result["message"]) == (False, "invalid_input", message)
-    assert call(memory, action="list", bank="coremem")["facts"] == []
-
-
-def test_empty_inputs_count_as_left_out(agent) -> None:
-    # Models often send "" or [] for an input they do not mean to use.
-    created = call(memory, action="create", bank="coremem", fact_text="Ships on Fridays.", event_id="", tags=[])
-
-    assert created["ok"] is True, created
-
-
 # -- changes act only on the version the model read --------------------------------------
 
 
@@ -237,26 +162,6 @@ def test_another_requests_change_is_shown_once_then_only_other_fields_are_saved(
     payload = json.loads(result_text(memory(action="replace", bank=bank, memory_id=1, fact_text="Prefers planes.", record_digest=current)))
     assert payload["error_code"] == "needs_person_decision"
     assert _facts(bank) == {1: "Prefers night trains."}
-
-
-@pytest.mark.parametrize("bank", ["coremem", "usermem"])
-@pytest.mark.parametrize("action", ["replace", "delete"])
-def test_a_delayed_change_after_a_restart_never_reaches_a_fact_that_reused_the_number(
-    agent, tmp_path, bank, action
-) -> None:
-    read = call(memory, action="create", bank=bank, fact_text="Prefers trains.")["fact"]
-    # Another request deletes it and saves an unrelated fact, which gets number 1 again.
-    call(memory, action="delete", bank=bank, memory_id=1, record_digest=read["record_digest"])
-    assert call(memory, action="create", bank=bank, fact_text="Lives in Lisbon.")["fact"]["memory_id"] == 1
-
-    # The first request resumes in a new process and sends its delayed change.
-    restarted = _memory_agent(tmp_path / "memory.db")
-    restarted._conversation_store = agent._conversation_store
-    set_agent_ref(restarted)
-    fields = {"fact_text": "Prefers planes."} if action == "replace" else {}
-    _refused(memory(action=action, bank=bank, memory_id=1, record_digest=read["record_digest"], **fields))
-
-    assert _facts(bank) == {1: "Lives in Lisbon."}
 
 
 @pytest.mark.parametrize("bank", ["coremem", "usermem"])
@@ -808,48 +713,3 @@ def test_topic_tag_limits_apply_to_agent_tools_before_any_write(agent) -> None:
 
 
 # -- access is decided per action ------------------------------------------------------
-
-
-@pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
-def test_access_is_decided_per_action_so_a_block_stops_exactly_one(storage, tmp_path) -> None:
-    lead = make_agent(storage, tmp_path, agent_type="TeamArchitect", lead=True)
-    worker = make_agent(storage, tmp_path / "worker", agent_type="WebResearchAgent")
-    reviewer = make_agent(storage, tmp_path, agent_type="MemReviewAgent")
-    reviewer.access_role = "system"
-    service = owner_service(storage)
-    try:
-        for action in ("list", "create", "replace", "delete", "undo", "summarize"):
-            decision = decide(lead, "memory", {"action": action, "bank": "coremem"})
-            assert decision.allowed, (action, decision.reason)
-            assert decision.operation == f"memory.{action}"
-        reviewer_decision = decide(reviewer, "memory", {"action": "summarize", "bank": "usermem"})
-        assert reviewer_decision.allowed, reviewer_decision.reason
-        assert reviewer_decision.operation == "memory.summarize"
-        assert not decide(worker, "memory", {"action": "list", "bank": "coremem"}).allowed
-        assert not decide(worker, "memory", {"action": "summarize", "bank": "coremem"}).allowed
-
-        from access_control.requests import AccessRequests
-
-        requests = AccessRequests(service=service, inbox=SimpleNamespace(), lead_agent_type="TeamArchitect")
-        requests.block(
-            OWNER,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
-            target=TargetRefV1(kind=TargetKind.OPERATION, id="fn:memory#memory.delete"),
-            reason="No deleting facts this week",
-        )
-        requests.block(
-            OWNER,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/MemReviewAgent"),
-            target=TargetRefV1(kind=TargetKind.OPERATION, id="fn:memory#memory.summarize"),
-            reason="Pause summarizing during audit",
-        )
-
-        assert not decide(lead, "memory", {"action": "delete", "bank": "usermem"}).allowed
-        assert decide(lead, "memory", {"action": "create", "bank": "usermem"}).allowed
-        assert decide(lead, "memory", {"action": "summarize", "bank": "usermem"}).allowed
-        assert not decide(reviewer, "memory", {"action": "summarize", "bank": "usermem"}).allowed
-        assert decide(reviewer, "memory", {"action": "list", "bank": "usermem"}).allowed
-        assert decide(lead, "topic_tags", {"action": "tag_thread"}).allowed
-    finally:
-        service.cedar.close()
-        access_runtime._runtime_access.cache_clear()

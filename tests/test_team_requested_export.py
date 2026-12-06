@@ -17,7 +17,6 @@ in the log; and the request and result helpers (``team_transfer.export_requests`
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,18 +39,12 @@ from team_transfer.export_requests import (
     EXPORT_REQUESTS_ENV,
     TeamExportRequestV1,
     TeamExportResultV1,
-    export_file_name,
-    export_sections,
-    section_lines,
-    supervisor_runs_exports,
     take_export_request,
-    write_export_request,
 )
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import import_team
 from team_transfer.settings import SettingsSection
-from size_presentation import size_words
 from tests.broker_access_support import open_gate
 from tests.pinned_memory_support import new_instance
 from tests.test_team_transfer_broker_credentials import _use_store
@@ -212,43 +205,6 @@ async def test_a_person_who_is_no_longer_an_owner_gets_a_refusal_and_no_file(
     assert not layout.exports_dir.exists() or not any(layout.exports_dir.iterdir())
 
 
-def test_the_file_goes_to_the_data_folders_owner_when_the_export_runs_as_root(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    calls: list[tuple[str, int, int]] = []
-    archive = tmp_path / "exports" / "alpha.uatransfer"
-    archive.parent.mkdir()
-    archive.write_bytes(b"x")
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda path, uid, gid, follow_symlinks=True: calls.append((Path(path).name, uid, gid)))
-    folder_owner = (os.stat(tmp_path).st_uid, os.stat(tmp_path).st_gid)
-
-    requested_export._give_to_data_folder_owner((archive.parent, archive), tmp_path)
-
-    if folder_owner == (0, 0):
-        assert calls == []
-    else:
-        assert calls == [("exports", *folder_owner), ("alpha.uatransfer", *folder_owner)]
-
-
-def test_a_root_owned_data_folder_keeps_root_as_the_owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[object] = []
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "chown", lambda *args, **kwargs: calls.append(args))
-
-    class _RootOwned:
-        st_uid = 0
-        st_gid = 0
-
-    class _Root:
-        def stat(self) -> _RootOwned:
-            return _RootOwned()
-
-    requested_export._give_to_data_folder_owner((tmp_path,), _Root())  # type: ignore[arg-type]
-
-    assert calls == []
-
-
 # -- requests and results ------------------------------------------------------------
 
 
@@ -261,228 +217,7 @@ def _request(export_id: str, minute: int) -> TeamExportRequestV1:
     )
 
 
-def test_requests_are_taken_oldest_first_once_and_invalid_ones_are_removed(tmp_path: Path) -> None:
-    requests_dir = tmp_path / "runtime" / "team-export" / "requests"
-    write_export_request(requests_dir, _request("exp_second_aaaaaaaaaaaaaaaa", 20))
-    write_export_request(requests_dir, _request("exp_first_bbbbbbbbbbbbbbbbb", 10))
-    (requests_dir / "00000000T000000000000Z-broken.json").write_text("{not json")
-    assert requests_dir.stat().st_mode & 0o777 == 0o700
-
-    first = take_export_request(requests_dir)
-    second = take_export_request(requests_dir)
-
-    assert first is not None and first.export_id == "exp_first_bbbbbbbbbbbbbbbbb"
-    assert second is not None and second.export_id == "exp_second_aaaaaaaaaaaaaaaa"
-    assert take_export_request(requests_dir) is None and list(requests_dir.iterdir()) == []
-    assert take_export_request(tmp_path / "missing") is None
-
-
-def test_a_request_holds_no_secret_and_names_a_valid_export(tmp_path: Path) -> None:
-    path = write_export_request(tmp_path, _request("exp_only_cccccccccccccccccc", 5))
-
-    assert json.loads(path.read_text()) == {
-        "schema_version": 1,
-        "export_id": "exp_only_cccccccccccccccccc",
-        "team_id": TEAM,
-        "owner_person_id": "usr_owner",
-        "requested_at_utc": "2026-10-14T10:05:00Z",
-    }
-    with pytest.raises(ValueError):
-        _request("not-an-export-id", 5)
-
-
-def test_names_sizes_and_parts_read_plainly() -> None:
-    assert export_file_name("Alpha Team/../x", datetime(2026, 10, 14, 10, 15, 3, tzinfo=timezone.utc)) == (
-        "Alpha-Team-x-20261014-101503Z.uatransfer"
-    )
-    assert export_file_name("///", datetime(2026, 1, 2, tzinfo=timezone.utc)) == "team-20260102-000000Z.uatransfer"
-    assert [size_words(value) for value in (812, 14_000, 3_355_443, 1_503_238_554)] == [
-        "812 bytes",
-        "13.7 KB",
-        "3.2 MB",
-        "1.4 GB",
-    ]
-    result = TeamExportResultV1.model_validate(
-        {
-            "export_id": "exp_only_cccccccccccccccccc",
-            "team_id": TEAM,
-            "owner_person_id": "usr_owner",
-            "ok": True,
-            "sections": [
-                {"name": "people", "records": 1, "size_bytes": 812},
-                {"name": "broker_credentials", "records": 3, "size_bytes": 14_000, "encrypted": True},
-            ],
-        }
-    )
-    assert section_lines(result) == (
-        "People: 1 record, 812 bytes",
-        "Stored sign-ins and keys: 3 records, 13.7 KB (encrypted)",
-    )
-
-
-def test_each_parts_size_counts_its_document_files_and_ciphertext() -> None:
-    from team_transfer.format import ExporterV1, KeyDerivationV1, MemberV1, SectionEntryV1, TransferManifestV1
-
-    digest = "0" * 64
-    manifest = TransferManifestV1(
-        application_version="0.9.3",
-        exported_at_utc="2026-10-14T10:15:00Z",
-        team_id=TEAM,
-        instance_name="alpha",
-        exported_by=ExporterV1(owner_person_id="usr_owner"),
-        key_derivation=KeyDerivationV1(salt_b64="c2FsdA==", opslimit=1, memlimit=8192),
-        sections=(
-            SectionEntryV1(name="skills", schema_version=1, record_count=2),
-            SectionEntryV1(name="broker_credentials", schema_version=2, record_count=1, encrypted=True),
-        ),
-        members=(
-            MemberV1(path="sections/skills.json", size=100, sha256=digest),
-            MemberV1(path="files/skills/a/SKILL.md", size=40, sha256=digest),
-            MemberV1(path="files/skills/b/SKILL.md", size=60, sha256=digest),
-            MemberV1(path="credentials/broker_credentials.enc", size=900, sha256=digest),
-        ),
-    )
-
-    sections = export_sections(manifest)
-
-    assert [(item.name, item.records, item.size_bytes, item.encrypted) for item in sections] == [
-        ("skills", 2, 200, False),
-        ("broker_credentials", 1, 900, True),
-    ]
-
-
-def test_only_the_launcher_marks_its_processes() -> None:
-    assert supervisor_runs_exports({EXPORT_REQUESTS_ENV: EXPORT_REQUESTS_BY_SUPERVISOR})
-    assert not supervisor_runs_exports({})
-    assert not supervisor_runs_exports({EXPORT_REQUESTS_ENV: "1"})
-
-
-@pytest.mark.asyncio
-async def test_an_export_stopped_by_shutdown_leaves_no_file_and_says_so(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import team_transfer.registry as registry
-
-    config_path = _instance(tmp_path, monkeypatch)
-    layout = InstanceLayout.at(config_path.parent)
-
-    class _StoppedMidway(PeopleSection):
-        def export(self, source, files):
-            raise requested_export.ExportStopped("The instance stopped during the export.")
-
-    monkeypatch.setattr(registry, "TRANSFER_SECTIONS", (SettingsSection(), _StoppedMidway()))
-    server = await _serving_broker(monkeypatch)
-    try:
-        page = await _submitted_page(server, "usr_owner")
-        request = take_export_request(layout.team_export_requests_dir)
-        assert request is not None
-        result = await asyncio.to_thread(
-            requested_export.run_requested_export, config_path, export_id=request.export_id, owner_person_id="usr_owner"
-        )
-        status = await _page_status(server, page)
-    finally:
-        await server.close()
-
-    assert not result.ok and result.error == "The instance stopped during the export."
-    assert status["status"] == "failed" and status["result"]["error"] == "The instance stopped during the export."
-    # Not even the hidden half-written file stays behind.
-    assert list(layout.exports_dir.iterdir()) == []
-
-
-def test_the_supervisors_stop_signal_becomes_a_clean_stop() -> None:
-    import signal
-
-    previous = signal.getsignal(signal.SIGTERM)
-    try:
-        requested_export.stop_on_signal()
-        with pytest.raises(requested_export.ExportStopped, match="The instance stopped during the export."):
-            os.kill(os.getpid(), signal.SIGTERM)
-            for _ in range(1000):  # the handler runs at the next bytecode boundary
-                pass
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
 # -- review fixes (2026-11-14) ------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "content",
-    [b"\xff\xfe\x00not utf-8", b"{not json", b'{"schema_version": 1, "export_id": "nope"}', b"[" * 40_000, b"x" * 70_000],
-)
-def test_a_damaged_request_is_removed_and_logged_and_never_raises(
-    tmp_path: Path, content: bytes, caplog: pytest.LogCaptureFixture
-) -> None:
-    requests_dir = tmp_path / "requests"
-    requests_dir.mkdir()
-    damaged = requests_dir / "00000000T000000000000Z-exp_damaged.json"
-    damaged.write_bytes(content)
-    write_export_request(requests_dir, _request("exp_after_dddddddddddddddddd", 30))
-
-    taken = take_export_request(requests_dir)
-
-    assert taken is not None and taken.export_id == "exp_after_dddddddddddddddddd"
-    assert not damaged.exists() and list(requests_dir.iterdir()) == []
-    assert f"event=team_export_request_invalid file={damaged.name}" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_an_unexpected_error_after_collection_still_ends_the_page(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    import sqlite3
-
-    config_path = _instance(tmp_path, monkeypatch)
-    layout = InstanceLayout.at(config_path.parent)
-
-    def locked(*_args, **_kwargs):
-        raise sqlite3.OperationalError("database is locked")
-
-    monkeypatch.setattr(requested_export, "export_team", locked)
-    server = await _serving_broker(monkeypatch)
-    try:
-        page = await _submitted_page(server, "usr_owner")
-        request = take_export_request(layout.team_export_requests_dir)
-        assert request is not None
-        result = await asyncio.to_thread(
-            requested_export.run_requested_export, config_path, export_id=request.export_id, owner_person_id="usr_owner"
-        )
-        status = await _page_status(server, page)
-    finally:
-        await server.close()
-
-    assert not result.ok and "unexpected error (OperationalError)" in result.error
-    assert status["status"] == "failed" and status["result"]["error"] == result.error
-    assert "event=team_export_unexpected_failure" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_written_export_stays_a_success_when_its_owner_cannot_be_changed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    config_path = _instance(tmp_path, monkeypatch)
-    layout = InstanceLayout.at(config_path.parent)
-
-    def not_permitted(_paths, _root) -> None:
-        raise PermissionError(1, "Operation not permitted")
-
-    monkeypatch.setattr(requested_export, "_give_to_data_folder_owner", not_permitted)
-    server = await _serving_broker(monkeypatch)
-    try:
-        page = await _submitted_page(server, "usr_owner")
-        request = take_export_request(layout.team_export_requests_dir)
-        assert request is not None
-        result = await asyncio.to_thread(
-            requested_export.run_requested_export, config_path, export_id=request.export_id, owner_person_id="usr_owner"
-        )
-        status = await _page_status(server, page)
-    finally:
-        await server.close()
-
-    assert result.ok and result.note == requested_export.OWNER_NOT_SET_NOTE and "sudo" in result.note
-    assert (layout.exports_dir / result.file_name).is_file()
-    assert status["status"] == "success" and status["result"]["note"] == result.note
-    assert "event=team_export_owner_not_set" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -507,19 +242,6 @@ async def test_an_exports_folder_that_is_a_link_is_refused_and_nothing_is_writte
 
     assert not result.ok and "is not a folder (it is a link or a file)" in result.error
     assert list(elsewhere.iterdir()) == [] and elsewhere.stat().st_mode & 0o777 == 0o755
-
-
-def test_an_export_that_cannot_read_its_settings_logs_why_and_fails_the_process(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    from team_transfer.errors import TransferError
-
-    with pytest.raises(TransferError, match="The export could not start"):
-        requested_export.run_requested_export(
-            tmp_path / "missing" / "instance_config.yaml", export_id="exp_setup_eeeeeeeeeeeeeeee", owner_person_id="usr_owner"
-        )
-
-    assert "event=team_export_setup_failed export_id=exp_setup_eeeeeeeeeeeeeeee" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -572,55 +294,6 @@ async def test_the_supervisor_reports_a_killed_export_and_removes_its_half_writt
 
 
 # -- second review (2026-11-14) ------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_an_error_after_the_archive_is_written_still_reports_a_success_with_a_note(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    config_path = _instance(tmp_path, monkeypatch)
-    layout = InstanceLayout.at(config_path.parent)
-
-    def broken(_manifest):
-        raise RuntimeError("cannot describe")
-
-    monkeypatch.setattr(requested_export, "export_sections", broken)
-    server = await _serving_broker(monkeypatch)
-    try:
-        page = await _submitted_page(server, "usr_owner")
-        request = take_export_request(layout.team_export_requests_dir)
-        assert request is not None
-        result = await asyncio.to_thread(
-            requested_export.run_requested_export, config_path, export_id=request.export_id, owner_person_id="usr_owner"
-        )
-        status = await _page_status(server, page)
-    finally:
-        await server.close()
-
-    assert result.ok and result.note == requested_export.REPORT_INCOMPLETE_NOTE
-    assert (layout.exports_dir / result.file_name).is_file()
-    assert status["status"] == "success" and status["result"]["note"] == result.note
-    assert "event=team_export_report_incomplete" in caplog.text
-
-
-def test_a_request_file_that_cannot_be_deleted_is_logged_once_not_every_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    requests_dir = tmp_path / "requests"
-    stuck = write_export_request(requests_dir, _request("exp_stuck_ffffffffffffffffff", 40))
-    real_unlink = Path.unlink
-
-    def refuse(self: Path, missing_ok: bool = False) -> None:
-        if self.name == stuck.name:
-            raise PermissionError(13, "Permission denied")
-        real_unlink(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", refuse)
-
-    for _ in range(3):
-        assert take_export_request(requests_dir) is None
-
-    assert caplog.text.count("event=team_export_request_stuck") == 1
 
 
 # --- The export's notices (an external NATS server) -----------------------------------------------

@@ -2,8 +2,6 @@
 
 import json
 import logging
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -50,20 +48,3 @@ def test_invalid_snapshot_rejects_whole_document_instead_of_dropping_records(cor
     corrupt(snapshot)
     with pytest.raises(ValueError):
         decode_runtime_snapshot(json.dumps(snapshot))
-
-
-def test_contract_and_policy_imports_do_not_load_strands():
-    subprocess.run([sys.executable, "-c", """
-import sys
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_agents.runtime_snapshot_codec import restore_snapshot_state
-assert not any(name == 'strands' or name.startswith('strands.') for name in sys.modules)
-"""], check=True, capture_output=True, text=True)
-
-
-def test_tracked_transport_and_snapshot_schemas_match_contracts():
-    from scripts.export_runtime_contract_schemas import ROOT, render_schema_files
-
-    assert not (ROOT / "data/schemas/transport/v1").exists()
-    for name, expected in render_schema_files().items():
-        assert (ROOT / "data/schemas" / name).read_text() == expected

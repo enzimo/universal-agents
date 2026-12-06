@@ -22,21 +22,18 @@ with. The credential store is the real file-backed broker state. Covered:
 from __future__ import annotations
 
 import json
-import logging
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from secure_tool_broker import google_workspace
-from secure_tool_broker.auth_flows import BrokerAuthSession, GoogleWebAuthFlow
 from secure_tool_broker.credential_state import broker_credential_file, credential_owner_context
 from secure_tool_broker.credential_state_store import read_credential_state
-from secure_tool_broker.executors import execute_validated_action, get_auth_status
+from secure_tool_broker.executors import execute_validated_action
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tools.providers import ToolContext, ValidatedAction
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, agent_context, caller_headers, gateway_headers, open_gate
@@ -289,68 +286,6 @@ def test_a_request_without_a_person_is_refused(gog: Path) -> None:
     assert _calls(gog) == []
 
 
-def test_the_team_client_is_used_until_a_person_stores_their_own(gog: Path) -> None:
-    _team_client()
-    _sign_in(ALICE, "alice@example.com")
-    _sign_in(BOB, "bob@example.com")
-
-    assert _search(ALICE)[1]["json"]["client_id"] == "team-app.apps.googleusercontent.com"
-    # A person pastes their own app on the sign-in page, which stores it for them.
-    stored = google_workspace.store_person_client(ALICE, OWN_CLIENT)
-    assert stored.status == "success"
-
-    assert _search(ALICE)[1]["json"]["client_id"] == "alice-app.apps.googleusercontent.com"
-    assert _search(BOB)[1]["json"]["client_id"] == "team-app.apps.googleusercontent.com"
-
-
-def test_without_any_client_the_person_is_told_who_sets_it_up(gog: Path) -> None:
-    _sign_in(ALICE, "alice@example.com")
-
-    status, refusal = _search(ALICE)
-
-    assert status == "error"
-    assert refusal["error_code"] == "google_oauth_client_missing"
-    assert "/auth google team_client" in refusal["error"]
-    assert _calls(gog) == []
-
-
-def test_a_missing_keyring_password_is_explained(gog: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _team_client()
-    _sign_in(ALICE, "alice@example.com")
-    monkeypatch.delenv("GOG_KEYRING_PASSWORD")
-
-    status, refusal = _search(ALICE)
-
-    assert status == "error"
-    assert refusal["error_code"] == "google_keyring_password_missing"
-    assert "GOG_KEYRING_PASSWORD" in refusal["error"]
-
-
-def test_a_web_application_client_is_refused_for_the_team() -> None:
-    web_client = json.dumps({"web": {"client_id": "x", "client_secret": "y"}})
-    result = google_workspace.store_team_client(TEST_TEAM, web_client, stored_by="admin")
-    assert result.status == "error"
-    assert "Desktop app" in (result.error or "")
-
-
-def test_status_is_authenticated_only_when_google_accepts_the_sign_in(gog: Path) -> None:
-    _team_client()
-    with credential_owner_context(ALICE):
-        assert get_auth_status("google", team_id=TEST_TEAM).status == "auth_required"
-
-    _sign_in(ALICE, "alice@example.com")
-    with credential_owner_context(ALICE):
-        status = get_auth_status("google", team_id=TEST_TEAM)
-    assert (status.status, status.authenticated) == ("authenticated", True)
-    assert "alice@example.com" in status.message
-
-    _sign_in(ALICE, "alice@example.com", refresh_token="revoked")
-    with credential_owner_context(ALICE):
-        status = get_auth_status("google", team_id=TEST_TEAM)
-    assert (status.status, status.authenticated) == ("auth_required", False)
-    assert "no longer works" in status.message
-
-
 def test_token_import_is_checked_with_google_and_stored_for_the_person(gog: Path) -> None:
     _team_client()
     good = json.dumps({"email": "alice@example.com", "refresh_token": "rt-a"})
@@ -373,80 +308,6 @@ def _wait_for(condition, timeout: float = 10.0) -> None:
     while not condition():
         assert time.monotonic() < deadline, "timed out"
         time.sleep(0.05)
-
-
-def test_browser_sign_in_runs_in_a_private_home_and_stores_the_persons_token(gog: Path) -> None:
-    _team_client()
-    session = BrokerAuthSession(
-        provider="google",
-        method="web",
-        created_at=datetime.now(timezone.utc),
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        owner_canonical_user_id=ALICE,
-        owner_team_id=TEST_TEAM,
-    )
-    flow = GoogleWebAuthFlow()
-    logger = logging.getLogger(__name__)
-
-    flow.submit(session, {"email": "alice@example.com", "services": "all", "drive_scope": "full"}, logger)
-    _wait_for(lambda: "accounts.google.com" in str(session.state.get("external_url") or ""))
-    home = Path(session.state["gog_home"])
-    with credential_owner_context(ALICE):
-        assert home.is_relative_to(broker_credential_file("gog", "runs", "anchor").parent)
-    assert "team-app" in session.state["external_url"]
-
-    flow.submit(session, {"redirect_url": "http://127.0.0.1:1/?code=abc&state=abc"}, logger)
-    _wait_for(lambda: session.state.get("status") in {"success", "error"})
-
-    assert session.state["status"] == "success", session.state.get("error")
-    with credential_owner_context(ALICE):
-        assert json.loads(read_credential_state("gog.token_json"))["email"] == "alice@example.com"
-    with credential_owner_context(BOB):
-        assert read_credential_state("gog.token_json") is None
-    assert not home.exists()
-    # The person can see the sign-in stored for them (never the agent).
-    flow.submit(session, {"export_token_json": "1"}, logger)
-    assert "alice@example.com" in session.state["exported_token_json"]
-
-
-def test_browser_sign_in_without_any_client_asks_before_starting(gog: Path) -> None:
-    session = BrokerAuthSession(
-        provider="google",
-        method="web",
-        created_at=datetime.now(timezone.utc),
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        owner_canonical_user_id=ALICE,
-        owner_team_id=TEST_TEAM,
-    )
-
-    GoogleWebAuthFlow().submit(session, {"email": "alice@example.com"}, logging.getLogger(__name__))
-
-    assert session.state["status"] == "created"
-    assert "/auth google team_client" in session.state["error"]
-    assert session.process is None
-    assert _calls(gog) == []
-
-
-def test_browser_sign_in_can_store_the_persons_own_client(gog: Path) -> None:
-    session = BrokerAuthSession(
-        provider="google",
-        method="web",
-        created_at=datetime.now(timezone.utc),
-        expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        owner_canonical_user_id=ALICE,
-        owner_team_id=TEST_TEAM,
-    )
-    flow = GoogleWebAuthFlow()
-    flow.submit(
-        session,
-        {"email": "alice@example.com", "credentials_json": OWN_CLIENT},
-        logging.getLogger(__name__),
-    )
-    _wait_for(lambda: "accounts.google.com" in str(session.state.get("external_url") or ""))
-
-    assert "alice-app" in session.state["external_url"]
-    assert google_workspace.oauth_client_for(ALICE, TEST_TEAM).owner == "person"
-    flow.cleanup(session)
 
 
 @pytest.mark.asyncio

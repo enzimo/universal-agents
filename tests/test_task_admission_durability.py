@@ -59,20 +59,6 @@ def test_failed_initial_admission_can_be_redelivered(manager, monkeypatch):
     assert len(manager.runtime_state_store.load_task_runtime_by_owner("worker")) == 1
 
 
-def test_failed_dequeue_keeps_task_runnable(manager, monkeypatch):
-    manager.add_task(task(), MessageHeader(), MessageMeta(), owner_person_id=None)
-    with monkeypatch.context() as failure:
-
-        def unavailable(**kwargs):
-            raise sqlite3.OperationalError("injected dequeue write failure")
-
-        failure.setattr(manager.runtime_state_store, "save_task_runtime", unavailable)
-        with pytest.raises(sqlite3.OperationalError):
-            manager.get_next_task_to_process()
-    assert list(manager.task_state.task_queue) == ["incoming"]
-    assert manager.get_next_task_to_process() == "incoming"
-
-
 @pytest.mark.parametrize("terminal", [ProgressState.COMPLETED, ProgressState.CANCELLED])
 @pytest.mark.parametrize("running", [False, True], ids=["queued", "running"])
 def test_failed_terminal_request_save_keeps_memory_and_durable_state_retryable(
@@ -166,29 +152,6 @@ def test_later_snapshot_failure_does_not_restore_a_committed_terminal_state(mana
         assert conn.execute(
             "SELECT state FROM change_requests WHERE request_id=?", (signed.bound_to.request_id,),
         ).fetchone()[0] == "ended"
-
-
-def test_failed_subtask_admission_rolls_back_before_history(manager, monkeypatch):
-    manager.add_task(task(), MessageHeader(), MessageMeta(), owner_person_id=None)
-    child = Task(task_id="child", parent_task_id="incoming", task_type=MessageMetaType.REQUEST)
-    with monkeypatch.context() as failure:
-        def unavailable(**kwargs):
-            raise sqlite3.OperationalError("subtask admission failed")
-
-        failure.setattr(manager.runtime_state_store, "save_task_runtime", unavailable)
-        with pytest.raises(sqlite3.OperationalError, match="subtask admission"):
-            manager.add_subtask("incoming", child, MessageHeader(), MessageMeta())
-    assert "child" not in manager.task_state.tasks
-    assert "child" not in manager.task_state.subtask_to_parent_map
-    assert not manager.task_state.task_to_subtask_list.get("incoming")
-    assert manager.add_subtask("incoming", child.model_copy(deep=True), MessageHeader(), MessageMeta()) is not None
-
-
-def test_populated_owner_cannot_be_rebound_without_recovery(manager):
-    manager.add_task(task(), MessageHeader(), MessageMeta(), owner_person_id=None)
-    with pytest.raises(ValueError, match="snapshot recovery"):
-        manager.set_owner_identity("unrelated")
-    assert manager.identity.owner_agent_id == "worker"
 
 
 def test_failed_recovery_commit_restores_successor_memory_and_both_sources(

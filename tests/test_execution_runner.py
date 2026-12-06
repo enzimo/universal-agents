@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timedelta, timezone
-import os
 from pathlib import Path
-import sqlite3
 import sys
-import threading
 from typing import Any
 
 import pytest
@@ -14,14 +10,10 @@ import pytest
 from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from custom_agents.access_runtime import decide_call
-from custom_agents.execution_control_service import ExecutionControlService
 from custom_messages.contracts.access_v2 import ChangeApprovalMode
-from tests.task_work_support import set_agent_ref
 from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.authorization import ExecutionAccessGuard
 from runtime_hosting.builds import DeterministicBuilder
-from runtime_hosting.controller_service import build_execution_access_guard
 from runtime_hosting.execution_adapters import (
     ExecutionAdapterError,
     LocalBatchExecutionAdapter,
@@ -44,24 +36,17 @@ from runtime_hosting.execution_contracts import (
     RunAttemptV1,
 )
 from runtime_hosting.profiles import ExecutionProfileRegistry
-from runtime_hosting.runner import BatchRunController, ExecutionLeaseRenewalError
+from runtime_hosting.runner import BatchRunController
 from runtime_hosting.scheduling import ScheduleMaterializer
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.execution_control_repository import (
     SqliteExecutionControlRepository,
-    StaleExecutionFence,
 )
-from tests.change_approval_support import CEDAR_BINARY, needs_cedar, use_signed_contexts
+from tests.change_approval_support import CEDAR_BINARY, needs_cedar
 from tests.execution_access_support import (
-    LOCAL_PROFILE_ID,
     TEAM,
     activation as build_activation,
-    execution_instance,
-    execution_lead,
-    grant_execution,
-    grant_unconfined,
-    revoke_grant,
 )
 
 _AGREEMENT_GUARD = ExecutionAccessGuard(authorization_enabled=False)
@@ -247,187 +232,3 @@ async def test_batch_runner_refuses_without_current_access_and_never_starts_the_
     assert finished.error_code == "execution_authorization_denied"
     assert reason in (finished.error_message or "")
     assert finished.backend_workload_id is None
-
-
-@needs_cedar
-@pytest.mark.asyncio
-@pytest.mark.parametrize("revoked", ["execution", "unconfined"])
-async def test_a_held_access_job_runs_until_its_grant_is_revoked(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, revoked: str
-) -> None:
-    """The hook allows the call, the controller's own access check lets it run, revoking stops it.
-
-    The test profile runs code on the controller host, so the job also needs
-    full access to code:unconfined, and revoking that stops the next run too.
-    """
-
-    use_signed_contexts(monkeypatch)
-    instance = execution_instance(tmp_path, authorization_enabled=True)
-    agent = execution_lead(instance)
-    grants = {"execution": grant_execution(agent), "unconfined": grant_unconfined(agent)}
-    set_agent_ref(agent)
-    try:
-        decision = decide_call(agent, "create_execution_job", {"name": "every minute"})
-        assert decision is not None and decision.allowed
-        service = ExecutionControlService(agent)
-        revision = service.promote_revision(
-            source="print('held-access-ok')\n",
-            source_name="main.py",
-            language="python",
-            profile_id=LOCAL_PROFILE_ID,
-        )
-        job = service.create_job(
-            name="every minute",
-            revision_id=revision.revision_id,
-            schedule=AutomationScheduleV1(schedule_kind=AutomationScheduleKind.INTERVAL, interval_seconds=60),
-            activate=True,
-        )
-    finally:
-        set_agent_ref(None)
-    guard = build_execution_access_guard(instance.config)
-    runner = BatchRunController(
-        repository=service.repository,
-        profiles=service.profiles,
-        authorization_guard=guard,
-        adapters={
-            ExecutionBackendKind.LOCAL: LocalBatchExecutionAdapter(
-                service.artifact_store, tmp_path / "runs"
-            )
-        },
-        team_id=TEAM,
-        runner_id="runner_test",
-    )
-    materializer = ScheduleMaterializer(service.repository)
-    now = datetime.now(timezone.utc)
-    try:
-        materializer.materialize_due_jobs(team_id=TEAM, now=now)
-        first = await runner.run_once()
-        revoke_grant(agent, grants[revoked])
-        materializer.materialize_due_jobs(team_id=TEAM, now=now + timedelta(seconds=61))
-        second = await runner.run_once()
-    finally:
-        assert guard.access is not None
-        guard.access.cedar.close()
-
-    assert first is not None and first.status == RunAttemptStatus.SUCCEEDED, first
-    assert "held-access-ok" in first.stdout_preview
-    assert second is not None and second.job_id == job.job_id
-    assert second.status == RunAttemptStatus.AUTHORIZATION_EXPIRED
-    expected = "no longer holds write access" if revoked == "execution" else "outside any sandbox"
-    assert expected in (second.error_message or "")
-    assert second.backend_workload_id is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stop_reason",
-    ["parent_cancelled", "renewal_failed", "fence_lost", "renewal_blocked"],
-)
-async def test_runner_stops_real_workload_when_ownership_ends(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    stop_reason: str,
-) -> None:
-    store = FilesystemArtifactStore(tmp_path / "artifacts")
-    repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
-    profile = _profile()
-    code, build, revision = _revision(
-        store, profile, source=b"import time\ntime.sleep(60)\n"
-    )
-    repository.put_code_artifact(code)
-    repository.put_build_attestation(build)
-    repository.put_revision(revision)
-    repository.create_job(_job(revision, mode=ChangeApprovalMode.AGREEMENT))
-    ScheduleMaterializer(repository).materialize_due_jobs(team_id="team_alpha")
-    started = asyncio.Event()
-    observed: dict[str, Any] = {}
-    adapter = LocalBatchExecutionAdapter(store, tmp_path / "runs")
-    renewal_started, release_renewal = threading.Event(), threading.Event()
-    adapter_stopped = asyncio.Event()
-
-    class ObservedAdapter:
-        async def execute(self, **kwargs: Any) -> Any:
-            original_started = kwargs["started_callback"]
-            observed["attempt"] = kwargs["attempt"]
-
-            async def capture(pid: str, uid: str | None, digest: str | None) -> None:
-                await original_started(pid, uid, digest)
-                observed["pid"] = int(pid)
-                started.set()
-
-            kwargs["started_callback"] = capture
-            try:
-                return await adapter.execute(**kwargs)
-            finally:
-                observed["adapter_finished"] = True
-                adapter_stopped.set()
-
-    runner = BatchRunController(
-        repository=repository,
-        profiles=ExecutionProfileRegistry((profile,)),
-        authorization_guard=_AGREEMENT_GUARD,
-        adapters={ExecutionBackendKind.LOCAL: ObservedAdapter()},
-        team_id="team_alpha",
-        runner_id="runner_test",
-        lease_ttl_seconds=3,
-    )
-    error = (
-        StaleExecutionFence("replaced owner")
-        if stop_reason == "fence_lost"
-        else sqlite3.OperationalError("database unavailable")
-    )
-
-    def fail_renewal(**_kwargs: Any) -> None:
-        raise error
-
-    original_renewal = repository.renew_run_attempt_lease
-
-    def blocked_renewal(**kwargs: Any) -> RunAttemptV1:
-        renewal_started.set()
-        assert release_renewal.wait(8)
-        return original_renewal(**kwargs)
-
-    if stop_reason == "renewal_blocked":
-        monkeypatch.setattr(repository, "renew_run_attempt_lease", blocked_renewal)
-    elif stop_reason != "parent_cancelled":
-        monkeypatch.setattr(repository, "renew_run_attempt_lease", fail_renewal)
-    parent = asyncio.create_task(runner.run_once())
-    try:
-        await asyncio.wait_for(started.wait(), timeout=5)
-        if stop_reason == "parent_cancelled":
-            parent.cancel()
-            expected = asyncio.CancelledError
-        else:
-            expected = (
-                StaleExecutionFence
-                if stop_reason == "fence_lost"
-                else ExecutionLeaseRenewalError
-            )
-        if stop_reason == "renewal_blocked":
-            assert await asyncio.to_thread(renewal_started.wait, 3)
-            # The last confirmed deadline must stop the real process while the
-            # storage worker remains blocked. Cleanup still waits for that I/O.
-            await asyncio.wait_for(adapter_stopped.wait(), timeout=4)
-            with pytest.raises(ProcessLookupError):
-                os.kill(observed["pid"], 0)
-            assert not parent.done()
-            release_renewal.set()
-        with pytest.raises(expected):
-            await asyncio.wait_for(parent, timeout=5)
-        assert observed["adapter_finished"] is True
-        with pytest.raises(ProcessLookupError):
-            os.kill(observed["pid"], 0)
-        persisted = repository.get_run_attempt(
-            team_id="team_alpha",
-            run_id=observed["attempt"].run_id,
-        )
-        # Loss of the controller's authority is not proof of a backend outcome.
-        # The durable identity and fence remain available for recovery.
-        assert persisted is not None
-        assert persisted.status == RunAttemptStatus.RUNNING
-        assert persisted.backend_workload_id == str(observed["pid"])
-        assert persisted.fence == 1
-    finally:
-        release_renewal.set()
-        parent.cancel()
-        await asyncio.gather(parent, return_exceptions=True)

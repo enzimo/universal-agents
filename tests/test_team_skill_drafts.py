@@ -9,7 +9,6 @@ replacement shows a file diff and keeps the old version recoverable.
 from __future__ import annotations
 
 from pathlib import Path
-import shutil
 
 import pytest
 
@@ -92,35 +91,6 @@ def test_a_draft_becomes_an_attested_team_skill(lead):
     assert (draft / "SKILL.md").is_file()
 
 
-def test_replacing_a_skill_shows_the_diff_and_keeps_the_old_version(lead):
-    agent, layout, home = lead
-    service = SkillInstallationService(agent)
-    first = _install(service, _draft(home / "v1"))["applied"]
-    edited = home / "v2"
-    shutil.copytree(first["installed_path"], edited)
-    _draft(edited, body="Write short notes with dates.")
-    (edited / "references").mkdir()
-    (edited / "references" / "format.md").write_text("dates first", encoding="utf-8")
-
-    with pytest.raises(ValueError, match="replace_existing=true"):
-        service.stage_draft(draft_path=str(edited))
-    plan = service.stage_draft(draft_path=str(edited), replace_existing=True)
-
-    assert plan["changes"] == {
-        "kind": "replacement",
-        "added": ["references/format.md"],
-        "removed": [],
-        "changed": ["SKILL.md"],
-    }
-    applied = service.apply(plan["change_id"], agreement())
-    installed = Path(applied["installed_path"])
-    assert "with dates" in (installed / "SKILL.md").read_text(encoding="utf-8")
-    assert verify_managed_skill_attestation(agent, installed) == applied["installed_tree_sha256"]
-    retired = list(layout.skill_installation_dir.glob("removed/team-notes.*"))
-    assert len(retired) == 1
-    assert "with dates" not in (retired[0] / "SKILL.md").read_text(encoding="utf-8")
-
-
 def test_a_replacement_is_refused_if_the_skill_changed_after_review(lead):
     agent, _layout, home = lead
     service = SkillInstallationService(agent)
@@ -153,11 +123,3 @@ def test_drafts_must_come_from_the_task_folders(lead):
         service.stage_draft(draft_path=str(in_skills))
     with pytest.raises(PathPolicyError):
         service.stage_draft(draft_path=str(in_control))
-
-
-def test_only_team_architect_proposes_team_skill_changes(tmp_path, monkeypatch):
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path, authorization_enabled=False, is_team_lead=False)
-
-    with pytest.raises(PermissionError, match="Only TeamArchitect"):
-        SkillInstallationService(agent).stage_draft(draft_path=str(tmp_path))

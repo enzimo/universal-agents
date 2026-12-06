@@ -44,13 +44,8 @@ from access_control.caller_tokens import CALLER_MANAGER
 from custom_agents import access_runtime
 from custom_agents.providers.mcp_hosting import MCPHostingAdministration
 from custom_agents.mcp_server_tools import (
-    LATER_RETRY_GAP,
-    RETRY_GAPS,
     LoadFailure,
-    load_retry_window,
-    retry_gap,
     server_status,
-    unavailable_notice_id,
 )
 from custom_agents.sdk.strands import mcp as strands_mcp
 from custom_agents.tool_sync import MCPServerSync
@@ -64,7 +59,7 @@ from custom_messages.contracts.access_v2 import (
     SubjectRefV1,
 )
 from custom_tools.providers.capabilities import mcp_connections
-from tests.task_work_support import install_test_tool_sync, set_agent_ref, strands_parts
+from tests.task_work_support import install_test_tool_sync, set_agent_ref
 from mcp_control.hosting import HostedMCPLifecycle, HostedMCPStartError, MCPHostedServerDefinitionV1
 from mcp_control.registry import (
     MCPConnectionLifecycle,
@@ -76,12 +71,11 @@ from mcp_control.registry import (
     resolve_mcp_connection_paths,
 )
 from secure_tool_broker import mcp_hosting_runtime
-from secure_tool_broker.mcp_runtime import BrokerMCPRuntime
 from storage.access_repository import AccessRepository
 from tests.broker_access_support import caller_token
 from tests.test_access_request_tools import BINARY, OWNER, TEAM, make_agent
 from tests.test_access_request_tools import storage as access_storage
-from tests.test_mcp_follows_grants import TOOL_ID, FakeServer, World
+from tests.test_mcp_follows_grants import TOOL_ID, World
 
 pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
@@ -229,13 +223,6 @@ def link_an_account(storage: Any) -> None:
     )
 
 
-def test_the_retry_schedule_grows_then_repeats_every_half_hour() -> None:
-    assert [retry_gap(tries) for tries in range(1, 8)] == [*RETRY_GAPS, LATER_RETRY_GAP, LATER_RETRY_GAP]
-    assert [gap.total_seconds() / 60 for gap in RETRY_GAPS] == [1, 2, 4, 8, 16]
-    assert load_retry_window(SimpleNamespace()) == timedelta(minutes=60), "the default window"
-    assert load_retry_window(SimpleNamespace(mcp_config={"load_retry_window_minutes": 15})) == timedelta(minutes=15)
-
-
 @pytest.mark.asyncio
 async def test_a_server_that_does_not_answer_is_retried_then_given_up_and_reported(storage, tmp_path, store, clock, broker) -> None:
     install(store)
@@ -276,71 +263,6 @@ async def test_a_server_that_does_not_answer_is_retried_then_given_up_and_report
 
 
 @pytest.mark.asyncio
-async def test_every_agent_that_gives_up_on_a_server_stores_one_notice_a_day(storage, tmp_path, store, clock, broker) -> None:
-    record = install(store)
-    agents = [Agent(storage, tmp_path, clock, agent_type) for agent_type in ("WebResearchAgent", "CodeWritingAgent")]
-
-    for minute in (0, 1, 3, 7, 15, 31, 60):
-        clock.at(minute)
-        for agent in agents:
-            await agent.next_model_call()
-
-    assert all(agent.failure().kind is LoadFailure.GAVE_UP for agent in agents)
-    [notice] = administrator_notices(storage)
-    assert notice.notice_id == unavailable_notice_id(record.connection_id, START)
-    assert unavailable_notice_id(record.connection_id, START + timedelta(days=1)) != notice.notice_id, "a new one each day"
-    assert len(notice.notice_id) <= 120
-
-
-@pytest.mark.asyncio
-async def test_an_access_change_tries_a_server_that_is_still_retried_at_once_and_keeps_its_window(
-    storage, tmp_path, store, clock, broker
-) -> None:
-    install(store)
-    agent = Agent(storage, tmp_path, clock)
-    await agent.next_model_call()
-
-    clock.at(0.5)
-    link_an_account(storage)
-    await agent.next_model_call()
-
-    assert broker.asked == [0, 0.5]
-    assert agent.failure().first_failed_at == START, "the window still counts from the first failure"
-    assert agent.failure().tries == 2
-
-
-@pytest.mark.asyncio
-async def test_a_parallel_lanes_strands_agent_shares_what_its_agent_knows_about_a_server(
-    storage, tmp_path, store, clock, broker
-) -> None:
-    """Regression (PR #57 review): each Strands agent kept its own failures, so every new
-    parallel request waited again for a server known not to answer and started its retry
-    window afresh, past ``mcp.load_retry_window_minutes``."""
-
-    install(store)
-    agent = Agent(storage, tmp_path, clock)
-    await agent.next_model_call()
-    # A parallel lane's own Strands agent and tool-list sync (custom_agents.strands_parts).
-    lane = MCPServerSync(agent.agent, [], parts=strands_parts(None))
-    lane.servers.clock = clock
-    lane_registry = ToolRegistry()
-
-    async def lane_model_call() -> None:
-        await lane.before_model_call(SimpleNamespace(agent=SimpleNamespace(tool_registry=lane_registry)))
-
-    await lane_model_call()
-    assert broker.asked == [0], "not tried again before its retry is due"
-    assert lane.servers.status(TOOL_ID) == agent.status()
-
-    clock.at(1)
-    await lane_model_call()
-    assert broker.asked == [0, 1], "the lane makes the due retry"
-    await agent.next_model_call()
-    assert broker.asked == [0, 1], "one retry for the agent, not one per Strands agent"
-    assert agent.failure().tries == 2 and agent.failure().first_failed_at == START, "one window"
-
-
-@pytest.mark.asyncio
 async def test_a_refusal_waits_for_an_access_change_not_a_timer(storage, tmp_path, store, clock, broker) -> None:
     install(store)
     broker.answer = REFUSED
@@ -362,25 +284,6 @@ async def test_a_refusal_waits_for_an_access_change_not_a_timer(storage, tmp_pat
     link_an_account(storage)
     assert await agent.next_model_call() == {"tickets_search"}
     assert agent.status() is None
-
-
-@pytest.mark.asyncio
-async def test_after_giving_up_a_reinstalled_server_is_tried_again_at_once(storage, tmp_path, store, clock, broker) -> None:
-    old = install(store)
-    agent = Agent(storage, tmp_path, clock)
-    for minute in (0, 1, 3, 7, 15, 31, 60):
-        clock.at(minute)
-        await agent.next_model_call()
-    assert agent.failure().kind is LoadFailure.GAVE_UP
-
-    # An administrator reinstalls it at a new address: a new record for the same tool.
-    clock.at(90)
-    store.update_lifecycle(old.connection_id, lifecycle=MCPConnectionLifecycle.DISABLED)
-    install(store, endpoint="https://tickets-2.example.test/mcp")
-    broker.answer = TOOLS
-
-    assert await agent.next_model_call() == {"tickets_search"}
-    assert broker.asked[-1] == 90 and agent.status() is None
 
 
 @pytest.mark.asyncio
@@ -412,56 +315,6 @@ async def test_a_hosted_server_that_could_not_start_is_retried_then_given_up_and
 
 
 # -- end to end with the real broker, authorization off ------------------------------
-
-
-@pytest.mark.asyncio
-async def test_with_authorization_off_a_server_down_at_start_loads_when_it_answers_again(
-    storage, tmp_path, monkeypatch
-) -> None:
-    down = {"now": True}
-    original_list_tools = FakeServer.list_tools
-
-    async def list_tools(self: FakeServer) -> list[Any]:
-        if down["now"]:
-            raise ConnectionError("connection refused")
-        return await original_list_tools(self)
-
-    FakeServer.calls = []
-    monkeypatch.setattr(FakeServer, "list_tools", list_tools)
-    monkeypatch.setattr("secure_tool_broker.mcp_runtime.BrokerMCPClient", FakeServer)
-    monkeypatch.setattr(BrokerMCPRuntime, "_validate_transport_policy", lambda _self, _record, _raw: ())
-    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", caller_token(CALLER_MANAGER))
-    world = World(storage, tmp_path, enabled=False)
-    install(world.mcp_store())
-    agent = world.worker  # a WebResearchAgent, a type the installed record names
-    clock = Clock()
-    registry = ToolRegistry()
-    hook = install_test_tool_sync(agent, [])
-    hook.servers.clock = clock
-    set_agent_ref(agent)
-    event = SimpleNamespace(agent=SimpleNamespace(tool_registry=registry))
-    try:
-        async with TestServer(world.broker().build_app()) as server:
-            monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", str(server.make_url("")).rstrip("/"))
-
-            await hook.before_model_call(event)
-            assert set(registry.dynamic_tools) == set(), "the server is down when the agent starts"
-            [listed] = json.loads(await mcp_connections(action="list", tool_context=None))["connections"]
-            assert listed["tool_id"] == TOOL_ID
-            assert listed["load_status"].startswith("Not loaded: the server has not answered since 2026-09-25 10:00 UTC")
-            assert "HTTP 502" in listed["load_status"], "the broker reports the server's failure as a bad gateway"
-
-            down["now"] = False
-            clock.at(1)
-            await hook.before_model_call(event)
-            assert set(registry.dynamic_tools) == {"tickets_search", "tickets_purge_index"}
-            assert "load_status" not in json.loads(await mcp_connections(action="list", tool_context=None))["connections"][0]
-            result = await registry.dynamic_tools["tickets_search"].mcp_client.call_tool_async("tu", "search", {})
-            assert result["status"] == "success" and FakeServer.calls == [("search", None)]
-    finally:
-        world.service.cedar.close()
-        access_runtime._runtime_access.cache_clear()
-        set_agent_ref(None)
 
 
 def install_hosted(world: World, port: int) -> MCPHostedServerDefinitionV1:

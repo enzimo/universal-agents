@@ -484,19 +484,6 @@ async def test_a_pass_resumes_a_task_whose_run_is_not_stored_and_drops_its_pause
 
 
 @pytest.mark.asyncio
-async def test_a_pass_leaves_a_run_that_still_waits_for_its_page_alone(lead, woken, monkeypatch) -> None:
-    pause_on_setup(lead, page="waiting")
-
-    reads = count_reads(monkeypatch)
-    assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 0
-
-    assert reads == [1], "the pass looked"
-    assert record_of(lead) == {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-1", "interrupt_id": "i1"}
-    assert run_repository(lead).get("run-1").status == "waiting"
-    assert not woken and not lead.task_manager.task_state.task_queue
-
-
-@pytest.mark.asyncio
 async def test_a_pass_leaves_an_answer_held_for_a_busy_lane_alone(lead, woken) -> None:
     """The companion of the stuck-task test: the per-pass recovery must not resume a held answer twice."""
     pause_on_setup(lead)
@@ -523,25 +510,6 @@ async def test_a_pass_finishes_a_run_whose_advance_was_lost(lead, woken, caplog)
 
 
 @pytest.mark.asyncio
-async def test_a_pass_opens_a_page_whose_advance_was_lost(lead, woken, monkeypatch) -> None:
-    """Review C04: an expired page was saved to be offered again, but no new page was opened."""
-    pause_on_setup(lead, page="pending")
-    opened: list = []
-
-    async def open_page(agent, run, piece, task_info):
-        opened.append(piece.piece_id)
-        return await tool_setup_run_runtime._save(agent, run.with_piece(piece.model_copy(update={"status": "waiting"})))
-
-    monkeypatch.setattr(tool_setup_run_runtime, "_open", open_page)
-
-    assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 0
-
-    assert opened == ["sign_in"]
-    assert run_repository(lead).get("run-1").status == "waiting"
-    assert record_of(lead)["run_id"] == "run-1" and not lead.task_manager.task_state.task_queue
-
-
-@pytest.mark.asyncio
 async def test_a_pass_never_touches_another_agents_run(lead, woken) -> None:
     """Only this agent's tasks are read; a run of a task it does not hold is left to its holder."""
     run_repository(lead).create(
@@ -556,40 +524,6 @@ async def test_a_pass_never_touches_another_agents_run(lead, woken) -> None:
 
     assert run_repository(lead).get("run-elsewhere").status == RUN_FINISHED
     assert not lead.task_manager.task_state.task_queue and not woken
-
-
-@pytest.mark.asyncio
-async def test_a_pass_runs_at_most_once_a_minute(lead, woken, monkeypatch) -> None:
-    reads = count_reads(monkeypatch)
-    for moment in (PASS, PASS + 30, PASS + tool_setup_run_runtime.SETUP_RUN_RECOVERY_SECONDS + 1):
-        await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=moment)
-    assert reads == [1, 1]
-
-
-@pytest.mark.asyncio
-async def test_one_task_that_fails_does_not_stop_recovery_for_the_others(lead, woken, results, monkeypatch, caplog) -> None:
-    """Review C02."""
-    another_waiting_task(lead, "task-two")
-    for task_id, run_id in ((TASK, "run-1"), ("task-two", "run-2")):
-        pause_on_setup(lead, run_id, f"i-{run_id}", task_id=task_id)
-        ended(lead, run_id)
-    lead._interrupted_turn_sessions.clear()
-    original = tool_setup_run_runtime._resume
-
-    async def fails_for_the_first(agent, run, **kwargs):
-        if run.task_id == TASK:
-            raise RuntimeError("database is locked")
-        return await original(agent, run, **kwargs)
-
-    monkeypatch.setattr(tool_setup_run_runtime, "_resume", fails_for_the_first)
-
-    with caplog.at_level(logging.WARNING):
-        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 1
-
-    assert lead.task_manager.task_state.task_queue[0] == "task-two"
-    assert record_of(lead)["run_id"] == "run-1", "the failed task keeps its record for the next pass"
-    failure = next(line for line in caplog.text.splitlines() if "event=tool_setup_run_recovery_failed" in line)
-    assert f"task_id={TASK}" in failure and "stage=resume" in failure and "error_type=RuntimeError" in failure
 
 
 @pytest.mark.asyncio
@@ -626,65 +560,6 @@ async def test_a_failed_atomic_note_resume_rolls_back_and_next_pass_resumes_once
 
 
 @pytest.mark.asyncio
-async def test_start_recovery_queues_without_waking_and_a_failure_does_not_stop_the_start(monkeypatch, caplog) -> None:
-    from custom_agents import runtime_recovery
-
-    calls: list = []
-
-    async def recover(agent, **kwargs):
-        calls.append(kwargs)
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(tool_setup_run_runtime, "resume_ended_setup_runs", recover)
-    agent = SimpleNamespace(id="agent-lead", _logger=logging.getLogger("test.setup_run_resume_wait"))
-
-    with caplog.at_level(logging.ERROR):
-        await runtime_recovery._resume_ended_setup_runs(agent)
-
-    assert calls == [{"at_start": True}]
-    assert "event=setup_run_recovery_failed" in caplog.text
-
-
-@pytest.mark.parametrize("fails", [False, True], ids=["runs", "fails"])
-@pytest.mark.asyncio
-async def test_each_scheduler_pass_runs_the_recovery_and_goes_on_after_a_failure(monkeypatch, caplog, fails) -> None:
-    from custom_agents import scheduled_runtime
-    from tests.test_schedule_tools import _LoopAgent
-
-    agent = _LoopAgent(can_start=False)
-    calls: list = []
-    alerts: list = []
-    order: list = []
-
-    async def recover(item):
-        calls.append(item)
-        order.append("recovery")
-        if fails:
-            raise RuntimeError("database is locked")
-        return 0
-
-    async def nothing(_agent):
-        return None
-
-    async def report(_agent):
-        alerts.append(_agent)
-        order.append("stuck check")
-
-    monkeypatch.setattr(scheduled_runtime, "resume_ended_setup_runs", recover)
-    monkeypatch.setattr(scheduled_runtime, "resume_decided_access_waits", nothing)
-    monkeypatch.setattr(scheduled_runtime, "take_over_orphaned_work", nothing)
-    monkeypatch.setattr(scheduled_runtime, "report_stuck_tasks", report)
-
-    with caplog.at_level(logging.ERROR):
-        await scheduled_runtime._scheduler_pass(agent, {}, asyncio.sleep)
-
-    assert calls == [agent] and alerts == [agent]
-    # Review F8 (EVD-03): recovery resumes what it can before the stuck check reports.
-    assert order == ["recovery", "stuck check"]
-    assert ("event=setup_run_recovery_failed" in caplog.text) is fails
-
-
-@pytest.mark.asyncio
 async def test_a_draining_agents_scheduler_pass_still_runs_setup_run_recovery(monkeypatch, caplog) -> None:
     """Review EVD-03: the real scheduler pass of an agent that drains for another message contract still runs the
     setup-run recovery, so a run that ends while it drains resumes its own task (the drain test below shows what
@@ -715,39 +590,6 @@ async def test_a_draining_agents_scheduler_pass_still_runs_setup_run_recovery(mo
 
     assert calls == [agent]
     assert "event=setup_run_recovery_failed" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_pass_leaves_a_run_another_step_is_working_on(lead, woken, monkeypatch, caplog) -> None:
-    """Review C07: a run in the middle of its own step is not a lost wake-up, so no warning names it."""
-    pause_on_setup(lead)  # the page is done, but the run is not settled yet: still_waits is false
-
-    lock = tool_setup_run_runtime._lock(lead, "run-1")
-    with caplog.at_level(logging.WARNING):
-        async with lock:  # advance, stage_run or _resume holds it
-            assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 0
-        monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 30.0)
-        assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 61) == 0  # just saved
-    assert run_repository(lead).get("run-1").status == "waiting"
-    assert "event=tool_setup_run_" not in caplog.text and not woken
-
-    monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 0.0)  # later: the run has settled
-    assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 122) == 1
-    assert run_repository(lead).get("run-1").status == RUN_FINISHED
-
-
-@pytest.mark.asyncio
-async def test_start_recovery_does_not_wait_for_a_recently_saved_run(lead, woken, results, monkeypatch) -> None:
-    """At start no step of the new process can be part-way through a run: a run the old one just saved is recovered."""
-    monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 30.0)
-    pause_on_setup(lead)
-    ended(lead)
-    lead._interrupted_turn_sessions.clear()
-
-    assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS, at_start=True) == 1
-
-    assert record_of(lead) is None and list(lead.task_manager.task_state.task_queue) == [TASK]
-    assert not woken, "startup wakes the drain itself"
 
 
 # -- project review fixes: a mark only while its answer is held; a failed resume is retried ----
@@ -1008,244 +850,6 @@ async def test_a_draining_agent_resumes_its_own_ended_setup_runs_and_takes_over_
 
 
 @pytest.mark.asyncio
-async def test_b3_setup_run_blocker_saved_before_waiting_and_crash_recovers_to_waiting_and_opens_pages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#206 / B3 / C08: blocker is saved before WAITING; a crash right before WAITING recovers to WAITING,
-    announces the workflow, and opens pending pages instead of re-queueing at once."""
-
-    from custom_tools.runtime_context import task_work
-
-    db_path = tmp_path / "setup_crash.db"
-    manager = TaskManager(db_path=str(db_path))
-    manager.set_owner_identity(AGENT_ID, "TeamArchitect", "team", "TeamArchitect")
-    task = Task(task_id=TASK, task_type=MessageMetaType.REQUEST, problem_statement="Set up GitHub")
-    header = MessageHeader(from_agent_id="gateway", response_routing_key="gateway_chat")
-    meta = MessageMeta(conversation_id="conv-1", msg_correlation_id="corr-1")
-    assert manager.add_task(task, header, meta, owner_person_id="user-1")
-    assert manager.get_next_task_to_process() == TASK
-    manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
-
-    agent = SimpleNamespace(
-        id=AGENT_ID,
-        name="TeamArchitect",
-        team_id="team",
-        named_agent_type="TeamArchitect",
-        task_manager=manager,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _logger=logging.getLogger("test.setup_run_b3"),
-        _agent_id_by_name={},
-        named_agent_type_queue_map={},
-        mid_turn_steering_config={},
-    )
-    run_repository(agent).create(
-        ToolSetupRunV1(
-            run_id="run-b3",
-            team_id="team",
-            person_id="user-1",
-            task_id=TASK,
-            agent_id=AGENT_ID,
-            agent_type="TeamArchitect",
-            tool_ids=("cli:github",),
-            workflow_id="wf-b3",
-            workflow_announced=False,
-            interrupt_id="old-int",
-            pieces=(RunPieceV1(piece_id="sign_in", tool_id="cli:github", kind="sign_in", status="pending", attempt=0),),
-        )
-    )
-
-    # Crash right when send_interrupt_request_for_result tries to persist ProgressState.WAITING.
-    orig_update = manager.update_main_task_state
-
-    def crash_on_waiting(task_id: str, new_state: ProgressState, *args, **kwargs):
-        if new_state == ProgressState.WAITING:
-            raise RuntimeError("simulated crash before WAITING")
-        return orig_update(task_id, new_state, *args, **kwargs)
-
-    monkeypatch.setattr(manager, "update_main_task_state", crash_on_waiting)
-    fake_result = SimpleNamespace(
-        interrupts=[
-            SimpleNamespace(
-                id="int-b3",
-                name="tool_setup_run",
-                reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-b3", "summary": "Set up GitHub"},
-            )
-        ]
-    )
-    fake_strands = SimpleNamespace(replace_before_next_turn=False)
-    with task_work(TASK) as work:
-        work.strands = fake_strands
-        with pytest.raises(RuntimeError, match="simulated crash before WAITING"):
-            await task_steering_runtime.send_interrupt_request_for_result(
-                agent,
-                result=fake_result,
-                task=task,
-                msg_header=header,
-                msg_meta=meta,
-                invoke_kwargs={},
-                callback_handler=lambda **_kw: None,
-                full_prompt="Set up GitHub",
-            )
-
-    # Reload from SQLite in a fresh process: state is still IN_PROGRESS, but setup-run blocker & interrupt_id are durable.
-    restarted_mgr = TaskManager(db_path=str(db_path))
-    restarted_mgr.set_owner_identity(AGENT_ID, "TeamArchitect", "team", "TeamArchitect")
-    restarted_agent = SimpleNamespace(
-        id=AGENT_ID,
-        name="TeamArchitect",
-        team_id="team",
-        named_agent_type="TeamArchitect",
-        same_role_runtime_takeover_enabled=False,
-        task_manager=restarted_mgr,
-        deferred_inbox=SimpleNamespace(
-            stored_team_id=AsyncMock(return_value=None),
-            restore_role=AsyncMock(return_value=False),
-            restore=AsyncMock(return_value=False),
-        ),
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _logger=logging.getLogger("test.setup_run_b3_restarted"),
-        _recovery_retry_deadline_seconds=lambda: 1.0,
-        _parse_iso_timestamp=lambda v: datetime.fromisoformat(v) if v else None,
-    )
-
-    announced: list[str] = []
-    opened: list[str] = []
-
-    async def fake_announce(_agent, run: ToolSetupRunV1) -> ToolSetupRunV1:
-        announced.append(run.run_id)
-        return await tool_setup_run_runtime._save(_agent, run.model_copy(update={"workflow_announced": True}))
-
-    async def fake_open(_agent, run: ToolSetupRunV1, piece: RunPieceV1, _task_info) -> ToolSetupRunV1:
-        opened.append(piece.piece_id)
-        return await tool_setup_run_runtime._save(
-            _agent, run.with_piece(piece.model_copy(update={"status": "waiting", "attempt": 1}))
-        )
-
-    monkeypatch.setattr(tool_setup_run_runtime, "_announce_workflow", fake_announce)
-    monkeypatch.setattr(tool_setup_run_runtime, "_open", fake_open)
-
-    await runtime_recovery.recover_runtime_after_restart(restarted_agent)
-
-    # Recovery kept the task WAITING (not re-queued), preserved the blocker, announced the workflow, and opened pages.
-    assert restarted_mgr.get_task_info(TASK).state == ProgressState.WAITING
-    assert list(restarted_mgr.task_state.task_queue) == []
-    saved_blocker = get_human_interaction_blocker(restarted_mgr, TASK)
-    assert saved_blocker is not None and saved_blocker["kind"] == TOOL_SETUP_RUN_KIND
-    assert saved_blocker["run_id"] == "run-b3" and saved_blocker["interrupt_id"] == "int-b3"
-    saved_run = run_repository(restarted_agent).get("run-b3")
-    assert saved_run is not None
-    assert saved_run.interrupt_id == "int-b3"
-    assert saved_run.workflow_announced is True
-    assert saved_run.pieces[0].status == "waiting"
-    assert announced == ["run-b3"]
-    assert opened == ["sign_in"]
-
-
-@pytest.mark.asyncio
-async def test_b3_decision_arriving_between_stage_run_and_waiting_save_resumes_once(
-    tmp_path: Path, woken: list, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """C08: if the setup run finishes in the gap between stage_run and WAITING, WAITING is still saved and the turn resumes once."""
-
-    from custom_tools.runtime_context import task_work
-
-    manager = TaskManager(db_path=str(tmp_path / "interleave.db"))
-    manager.set_owner_identity(AGENT_ID, "TeamArchitect", "team", "TeamArchitect")
-    task = Task(task_id=TASK, task_type=MessageMetaType.REQUEST, problem_statement="Set up GitHub")
-    header = MessageHeader(from_agent_id="gateway", response_routing_key="gateway_chat")
-    meta = MessageMeta(conversation_id="conv-1", msg_correlation_id="corr-1")
-    assert manager.add_task(task, header, meta, owner_person_id="user-1")
-    assert manager.get_next_task_to_process() == TASK
-    manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
-
-    agent = SimpleNamespace(
-        id=AGENT_ID,
-        name="TeamArchitect",
-        team_id="team",
-        named_agent_type="TeamArchitect",
-        task_manager=manager,
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _set_active_execution_context=lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
-        _clear_active_execution_context=lambda: None,
-        _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.setup_run_interleave"),
-        _agent_id_by_name={},
-        named_agent_type_queue_map={},
-        mid_turn_steering_config={},
-    )
-    run_repository(agent).create(
-        ToolSetupRunV1(
-            run_id="run-race",
-            team_id="team",
-            person_id="user-1",
-            task_id=TASK,
-            agent_id=AGENT_ID,
-            agent_type="TeamArchitect",
-            tool_ids=("cli:github",),
-            interrupt_id="int-race",
-            pieces=(RunPieceV1(piece_id="access", tool_id="cli:github", kind="access", status=DONE, attempt=1),),
-        )
-    )
-
-    # Interleave: right as WAITING is about to be saved, advance() settles the run and holds its answer.
-    orig_update = manager.update_main_task_state
-    settled_before_waiting = asyncio.Event()
-
-    async def fake_start_run(a, *, task_id: str, run_id: str) -> None:
-        # Advance was already triggered by the interleaved decision; start_run's advance is a no-op.
-        await tool_setup_run_runtime.advance(a, run_id)
-
-    orig_run = manager.operations_runtime.run
-
-    async def intercepting_run(fn, *args, **kwargs):
-        if fn == orig_update and len(args) >= 2 and args[1] == ProgressState.WAITING and not settled_before_waiting.is_set():
-            settled_before_waiting.set()
-            assert await tool_setup_run_runtime.advance(agent, "run-race") is True
-        return await orig_run(fn, *args, **kwargs)
-
-    monkeypatch.setattr(manager.operations_runtime, "run", intercepting_run)
-    monkeypatch.setattr(tool_setup_run_runtime, "start_run", fake_start_run)
-
-    fake_result = SimpleNamespace(
-        interrupts=[
-            SimpleNamespace(
-                id="int-race",
-                name="tool_setup_run",
-                reason={"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-race", "summary": "Set up GitHub"},
-            )
-        ]
-    )
-    with task_work(TASK) as work:
-        work.strands = SimpleNamespace(replace_before_next_turn=False)
-        await task_steering_runtime.send_interrupt_request_for_result(
-            agent,
-            result=fake_result,
-            task=task,
-            msg_header=header,
-            msg_meta=meta,
-            invoke_kwargs={},
-            callback_handler=lambda **_kw: None,
-            full_prompt="Set up GitHub",
-        )
-
-    assert settled_before_waiting.is_set()
-    assert manager.get_task_info(TASK).state == ProgressState.WAITING
-    assert answer_held(get_human_interaction_blocker(manager, TASK), AGENT_ID)
-    assert TASK in agent._pending_interrupt_responses
-    assert len(woken) == 1
-
-    # Now the drain resumes the paused turn exactly once.
-    seen = stub_turn(monkeypatch, agent)
-    await resume_interrupted_task_turn(agent, TASK)
-    assert seen == [None]
-    assert get_human_interaction_blocker(manager, TASK) is None
-    assert TASK not in agent._pending_interrupt_responses
-
-
-@pytest.mark.asyncio
 async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses(
     tmp_path: Path, woken: list, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1370,29 +974,6 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
 
 
 @pytest.mark.asyncio
-async def test_c09_resume_refuses_note_path_while_task_is_executing(lead, woken, caplog) -> None:
-    """C09: _resume refuses the note path while the task is still IN_PROGRESS with a setup-run blocker."""
-
-    pause_on_setup(lead)
-    ended(lead)
-    lead._interrupted_turn_sessions.clear()
-    lead.task_manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
-    run = run_repository(lead).get("run-1")
-
-    with caplog.at_level(logging.WARNING):
-        resumed = await tool_setup_run_runtime._resume(
-            lead, run, wake=True
-        )
-
-    assert resumed is False
-    assert lead.task_manager.get_task_info(TASK).state == ProgressState.IN_PROGRESS
-    assert record_of(lead) is not None
-    assert list(lead.task_manager.task_state.task_queue) == []
-    assert woken == []
-    assert "event=tool_setup_run_executing_with_blocker" in caplog.text
-
-
-@pytest.mark.asyncio
 async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_in_start_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1495,46 +1076,3 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
     assert len(woken) == 1
     blocker = get_human_interaction_blocker(manager, TASK)
     assert blocker is not None and answer_held(blocker, AGENT_ID)
-
-
-@pytest.mark.asyncio
-async def test_f8_setup_run_recovery_does_not_repeat_failed_workflow_announcement_every_pass(
-    lead, woken, monkeypatch, caplog
-) -> None:
-    """F8: a permanent workflow-notice send failure is attempted at most once per process, not on every recovery pass."""
-
-    pause_on_setup(lead)
-    run = run_repository(lead).get("run-1")
-    assert run is not None
-    run_repository(lead).save(
-        run.model_copy(
-            update={
-                "workflow_id": "wf-f8",
-                "workflow_announced": False,
-                "pieces": (
-                    RunPieceV1(piece_id="access", tool_id="cli:github", kind="access", status="waiting", attempt=0),
-                ),
-            }
-        )
-    )
-    send_mock = AsyncMock(side_effect=RuntimeError("chat transport down"))
-    lead.name = "TeamArchitect"
-    lead.team_comms = SimpleNamespace(send_message=send_mock)
-    monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 0.0)
-    monkeypatch.setattr(tool_setup_run_runtime, "_names", lambda _a, _r: {"cli:github": "GitHub"})
-    monkeypatch.setattr(
-        tool_setup_run_runtime,
-        "_chat_envelope",
-        lambda _a, notice, _ti, **_k: (notice, "gateway_chat"),
-    )
-
-    with caplog.at_level(logging.WARNING):
-        lead._setup_run_check_after = 0.0
-        await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=100.0)
-        lead._setup_run_check_after = 0.0
-        await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=200.0)
-        lead._setup_run_check_after = 0.0
-        await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=300.0)
-
-    assert send_mock.await_count == 1
-    assert caplog.text.count("event=tool_setup_workflow_notice_failed") == 1

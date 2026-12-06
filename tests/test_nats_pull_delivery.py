@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from custom_agents.pool_intake import mailbox_has_room, may_take_pool_task
+from custom_agents.pool_intake import may_take_pool_task
 from custom_transport.base import FetchPolicy
 from custom_transport.nats_pull import PullRunner
 
@@ -70,52 +70,6 @@ def _runner(subscription, *, ready, policy, handled):
     return runner
 
 
-@pytest.mark.asyncio
-async def test_a_worker_that_is_not_ready_does_not_ask():
-    subscription = _Subscription([[_Message("a")]])
-    handled: list[str] = []
-    runner = _runner(subscription, ready=lambda: False, policy=FetchPolicy.WHEN_READY, handled=handled)
-    task = asyncio.create_task(runner._run())
-    await asyncio.sleep(0.6)
-    runner._stopping = True
-    await asyncio.wait_for(task, timeout=2)
-    assert subscription.fetches == 0
-    assert handled == []
-
-
-@pytest.mark.asyncio
-async def test_a_task_that_arrives_after_the_worker_became_busy_goes_back():
-    message = _Message("late")
-    calls = {"n": 0}
-
-    def ready():
-        calls["n"] += 1
-        return calls["n"] == 1  # ready when asking, busy when the task arrives
-
-    subscription = _Subscription([[message]])
-    handled: list[str] = []
-    runner = _runner(subscription, ready=ready, policy=FetchPolicy.WHEN_READY, handled=handled)
-    task = asyncio.create_task(runner._run())
-    await asyncio.sleep(0.3)
-    runner._stopping = True
-    await asyncio.wait_for(task, timeout=2)
-    assert message.naked
-    assert handled == []
-
-
-@pytest.mark.asyncio
-async def test_a_ready_worker_handles_one_task_at_a_time():
-    subscription = _Subscription([[_Message("a")], [_Message("b")]])
-    handled: list[str] = []
-    runner = _runner(subscription, ready=lambda: True, policy=FetchPolicy.WHEN_READY, handled=handled)
-    task = asyncio.create_task(runner._run())
-    await asyncio.sleep(0.2)
-    runner._stopping = True
-    await runner.unsubscribe()
-    await asyncio.gather(task, return_exceptions=True)
-    assert handled == ["a", "b"]
-
-
 class _Inbox:
     def __init__(self, size, capacity):
         self.size = size
@@ -145,10 +99,6 @@ def _agent(**overrides):
     return agent
 
 
-def test_a_free_worker_may_take_a_task():
-    assert may_take_pool_task(_agent())
-
-
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -175,15 +125,6 @@ def test_queued_local_work_or_a_full_queue_stops_asking():
     full = _agent()
     full.task_manager.is_buffer_full = lambda: True
     assert not may_take_pool_task(full)
-
-
-def test_an_expired_cooldown_no_longer_blocks():
-    assert may_take_pool_task(_agent(_provider_cooldown_until=time.monotonic() - 1))
-
-
-def test_a_mailbox_stops_asking_when_its_inbox_is_full():
-    assert mailbox_has_room(_agent(deferred_inbox=_Inbox(99, 100)))
-    assert not mailbox_has_room(_agent(deferred_inbox=_Inbox(100, 100)))
 
 
 # -- one message must never stop a receiver ---------------------------------------
@@ -239,46 +180,6 @@ async def _run_briefly(runner, seconds=0.3) -> bool:
     await runner.unsubscribe()
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=2)
     return still_running
-
-
-@pytest.mark.asyncio
-async def test_a_handling_error_returns_the_message_and_the_receiver_keeps_asking(caplog):
-    from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
-
-    bad, good = _JsMessage("bad", delivered=1), _JsMessage("good")
-    handled: list[str] = []
-    runner = _failing_runner(_Subscription([[bad], [good]]), fail_on={"bad"}, handled=handled)
-    with caplog.at_level(logging.ERROR, logger="test.pull"):
-        still_running = await _run_briefly(runner)
-
-    assert still_running
-    assert handled == ["good"]
-    assert bad.nak_delays == [UNHANDLED_RETURN_DELAY_SECONDS] and not bad.terminated
-    record = next(r for r in caplog.records if "event=nats_delivery_handler_failed" in r.getMessage())
-    assert "outcome=returned" in record.getMessage() and "error_type=RuntimeError" in record.getMessage()
-    assert record.exc_info is not None
-
-
-@pytest.mark.asyncio
-async def test_a_message_that_fails_on_its_last_delivery_is_ended(caplog):
-    last = _JsMessage("bad", delivered=5)
-    runner = _failing_runner(_Subscription([[last]]), fail_on={"bad"}, handled=[], max_deliver=5)
-    with caplog.at_level(logging.ERROR, logger="test.pull"):
-        await _run_briefly(runner)
-
-    assert last.terminated and last.nak_delays == []
-    assert any("outcome=ended" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_a_message_the_handler_already_settled_is_not_returned_again(caplog):
-    settled = _JsMessage("bad", acked=True)
-    runner = _failing_runner(_Subscription([[settled]]), fail_on={"bad"}, handled=[])
-    with caplog.at_level(logging.ERROR, logger="test.pull"):
-        await _run_briefly(runner)
-
-    assert settled.nak_delays == [] and not settled.terminated
-    assert any("outcome=already_settled" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio

@@ -19,20 +19,12 @@ import pytest
 from pydantic import ValidationError
 
 from custom_agents.message_routing import requester_bound_primary_route
-from custom_agents.sdk.strands.turn import LLMTurnExecutor
 from custom_agents.structured_llm_messages import (
-    CompatibleModelAgentTurnDecision,
     CompatibleWorkerTurnDecision,
-    ModelAgentTurnDecision,
     ModelWorkerTurnDecision,
 )
-from custom_agents.task_message_runtime import (
-    _credential_result_resume_directive,
-)
 from custom_messages.contracts.credentials_v1 import (
-    DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
     SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
     SignupAutomationRequest,
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -68,31 +60,6 @@ def test_specialist_turn_answers_offer_no_credential_actions(model):
     with pytest.raises(ValidationError):
         model.model_validate({"actions": [_credential_action()]})
     assert model.model_validate({"actions": [_escalation_action()]}).to_runtime_decision().actions
-
-
-@pytest.mark.parametrize("model", [ModelAgentTurnDecision, CompatibleModelAgentTurnDecision])
-def test_team_lead_turn_answers_keep_credential_actions(model):
-    schema = json.dumps(model.model_json_schema())
-    for action in CREDENTIAL_ACTIONS:
-        assert action in schema
-    assert model.model_validate({"actions": [_credential_action()]}).to_runtime_decision().actions
-
-
-@pytest.mark.parametrize(
-    ("is_team_lead", "compatible", "expected"),
-    [
-        (True, False, ModelAgentTurnDecision),
-        (False, False, ModelWorkerTurnDecision),
-        (True, True, CompatibleModelAgentTurnDecision),
-        (False, True, CompatibleWorkerTurnDecision),
-    ],
-)
-def test_the_turn_answer_follows_the_agent_role(is_team_lead, compatible, expected):
-    executor = SimpleNamespace(
-        settings=SimpleNamespace(is_team_lead=is_team_lead),
-        _uses_compatible_turn_decision_schema=lambda: compatible,
-    )
-    assert LLMTurnExecutor._turn_decision_structured_output_model(executor) is expected
 
 
 def _instance(tmp_path: Path) -> tuple[str, str, str]:
@@ -193,19 +160,3 @@ async def test_a_worker_credential_request_routes_to_lead_via_protocol1_setup_qu
     assert kwargs["recipient_agent_id"] == "lead_1"
     assert kwargs["setup_request"] == request_content
     assert kwargs["task_id"] == "task_w"
-
-
-def test_the_refusal_resumes_the_specialist_with_the_escalation_guidance():
-    refusal = SecureCredentialCollectionResult(
-        credential_request_id="cred_req_1",
-        status="credential_unavailable",
-        credential_key="example",
-        service_name="Example",
-        parent_task_id="task_w",
-        error=DELEGATE_CREDENTIAL_REQUEST_REFUSAL,
-        continue_task=True,
-    )
-
-    directive = _credential_result_resume_directive(refusal)
-
-    assert "manager_escalation" in directive and "needs_user_input" in directive

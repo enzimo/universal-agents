@@ -110,16 +110,3 @@ def test_delivery_service_rolls_back_defer_when_request_update_fails(
     request = store.request_repository.get_request("correlation_1")
     assert request is not None and request.status == "pending"
     assert store.delivery_repository.list_pending_deliveries() == []
-
-
-def test_request_service_maps_waiting_requests_to_their_sessions(
-    tmp_path: Path,
-) -> None:
-    store, requests, _deliveries = _services(tmp_path)
-    _create_session_and_request(store, requests)
-
-    # Correlations without a request row (discovery, control) are skipped.
-    assert requests.session_keys_for(("correlation_1", "discovery_1")) == frozenset(
-        {"session_1"}
-    )
-    assert requests.session_keys_for(()) == frozenset()

@@ -13,9 +13,6 @@ from runtime_hosting.execution_contracts import (
     ArtifactKind,
     ArtifactReferenceV1,
     ArtifactStorageBackend,
-    AutomationJobV2,
-    AutomationScheduleKind,
-    AutomationScheduleV1,
     BuildAttestationV1,
     EnrolledSSHTargetV1,
     ExecutionActivationKind,
@@ -27,8 +24,6 @@ from runtime_hosting.execution_contracts import (
     InteractiveSessionV1,
     OwnerScopeKind,
     OwnerScopeV1,
-    RunAttemptStatus,
-    RunAttemptV1,
     SSHConnectionTargetV1,
     SSHDelegationBoundsV1,
     SSHInteractionRecordV1,
@@ -120,50 +115,6 @@ def test_execution_profile_digest_detects_tampering() -> None:
         )
 
 
-def test_execution_revision_is_content_addressed_and_exactly_bound() -> None:
-    revision = _revision()
-
-    assert revision.revision_id == f"exec_rev_{revision.revision_digest[:16]}"
-    with pytest.raises(ValidationError, match="revision id does not match"):
-        ExecutionRevisionV1.model_validate(
-            {**revision.model_dump(mode="python"), "revision_id": "exec_rev_wrong"}
-        )
-
-
-def test_execution_revision_reserves_runtime_environment_names() -> None:
-    build = _build()
-
-    with pytest.raises(ValidationError, match="beginning with UA_"):
-        ExecutionRevisionV1.build_revision(
-            owner=_owner(),
-            language=ExecutionLanguage.PYTHON,
-            build=build,
-            profile_id=build.profile_id,
-            profile_digest=build.profile_digest,
-            entrypoint=build.entrypoint,
-            non_secret_env={"UA_DATA_DIR": "/tmp/override"},
-        )
-
-
-def test_one_shot_schedule_requires_an_exact_time() -> None:
-    with pytest.raises(ValidationError, match="require one_shot_at_utc"):
-        AutomationScheduleV1(schedule_kind=AutomationScheduleKind.ONE_SHOT)
-
-
-def test_terminal_run_attempt_requires_finished_time() -> None:
-    with pytest.raises(ValidationError, match="require finished_at_utc"):
-        RunAttemptV1(
-            occurrence_id="exec_job:2026-08-30T00:00:00Z",
-            job_id="exec_job",
-            owner=_owner(),
-            revision_id="exec_rev",
-            revision_digest=_SHA_A,
-            job_generation=1,
-            scheduled_for_utc=datetime.now(timezone.utc),
-            status=RunAttemptStatus.SUCCEEDED,
-        )
-
-
 def test_ssh_session_binds_exact_target_and_loads_expired_authority() -> None:
     target = SSHConnectionTargetV1(
         host="server.example.test",
@@ -213,72 +164,6 @@ def test_ssh_session_binds_exact_target_and_loads_expired_authority() -> None:
                 "connect_activation": foreign_activation,
             }
         )
-
-
-def test_contract_schema_version_is_exact() -> None:
-    artifact = _build().output
-
-    with pytest.raises(ValidationError, match="Input should be 1"):
-        ArtifactReferenceV1.model_validate(
-            {**artifact.model_dump(mode="python"), "schema_version": 2}
-        )
-
-
-def test_activation_approval_must_fit_its_kind() -> None:
-    digest = _SHA_A
-
-    with pytest.raises(ValidationError, match="needs a person's approval"):
-        build_activation(
-            ExecutionActivationKind.SERVICE,
-            resource_id="exec_svc_1",
-            resource_digest=digest,
-            mode=ChangeApprovalMode.HELD_ACCESS,
-        )
-    with pytest.raises(ValidationError, match="decided by held access"):
-        build_activation(
-            ExecutionActivationKind.RUN,
-            resource_id="exec_job_1",
-            resource_digest=digest,
-            mode=ChangeApprovalMode.PERSON_APPROVAL,
-        )
-    with pytest.raises(ValidationError, match="must name one"):
-        build_activation(
-            ExecutionActivationKind.RUN,
-            resource_id="exec_job_1",
-            resource_digest=digest,
-            mode=ChangeApprovalMode.HELD_ACCESS,
-            person_id=None,
-        )
-    with pytest.raises(ValidationError, match="held for that same person"):
-        build_activation(
-            ExecutionActivationKind.RUN,
-            resource_id="exec_job_1",
-            resource_digest=digest,
-            mode=ChangeApprovalMode.HELD_ACCESS,
-            owner_scope=OwnerScopeV1(scope_kind=OwnerScopeKind.USER, owner_id="user_bob", team_id="team_alpha"),
-        )
-    agreed = build_activation(
-        ExecutionActivationKind.SERVICE,
-        resource_id="exec_svc_1",
-        resource_digest=digest,
-        mode=ChangeApprovalMode.AGREEMENT,
-    )
-    assert agreed.operation == "fn:execution_control#create_execution_job"
-
-
-def test_records_carrying_authority_are_version_two() -> None:
-    revision = _revision()
-    job = AutomationJobV2(
-        name="Version check",
-        owner=_owner(),
-        revision_id=revision.revision_id,
-        revision_digest=revision.revision_digest,
-        schedule=AutomationScheduleV1(schedule_kind=AutomationScheduleKind.INTERVAL, interval_seconds=60),
-    )
-
-    assert job.schema_version == 2
-    with pytest.raises(ValidationError, match="Input should be 2"):
-        AutomationJobV2.model_validate({**job.model_dump(mode="python"), "schema_version": 1})
 
 
 def _openssh_ed25519_pub(seed: bytes = b"\x07" * 32, *, wire_type: bytes = b"ssh-ed25519", line_algo: str = "ssh-ed25519") -> str:

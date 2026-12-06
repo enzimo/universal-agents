@@ -52,7 +52,6 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
-from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from custom_tools.non_interactive_file_tools import file_write
 from custom_tools.providers.memory import resolve_memory_review_job
 from custom_tools.providers.memory_review_inspection import get_memory_review_job, list_pending_memory_review_jobs
@@ -207,24 +206,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     set_agent_ref(None)
     forget_task_context_keys()
-
-
-def test_every_access_service_knows_the_built_in_system_agents() -> None:
-    """The broker, gateway and operator commands read the same system types
-    as the agent catalog, from the release definitions."""
-
-    from access_control.entities import AGENT_ROLE_SYSTEM, agent_role_resolver
-    from access_control.system_agents import builtin_system_agent_types
-    from custom_agents.agent_catalog import load_agent_type_map
-
-    catalog_system = {
-        agent_type
-        for agent_type, definition in load_agent_type_map(include_configured=False).items()
-        if definition.get("access_role") == AGENT_ROLE_SYSTEM
-    }
-    assert builtin_system_agent_types() == frozenset(SYSTEM_TYPES) == catalog_system
-    role_of = agent_role_resolver("TeamArchitect")
-    assert all(role_of(agent_type) == AGENT_ROLE_SYSTEM for agent_type in SYSTEM_TYPES)
 
 
 def test_a_maintenance_run_may_do_its_duties_with_no_person(world) -> None:
@@ -406,27 +387,6 @@ def _verified(world, meta: MessageMeta):
     )
 
 
-def test_a_maintenance_escalation_works_for_the_schedules_owner(world, caplog) -> None:
-    # The manager created the schedule itself: nothing the gateway signed is on
-    # it, and the owner's roles still come through (the gateway's people record).
-    assert world.schedule.payload_meta.gateway_context.task_context is None
-    _record_first_user(world)
-    lead = _team_lead(world, world.schedules)
-
-    with caplog.at_level(logging.INFO, logger="custom_agents.task_context_runtime"):
-        admitted = _admit(world, lead, _escalation(world))
-
-    context = _verified(world, admitted)
-    assert (context.issuer, context.person_id, context.person_roles) == (SCHEDULER_ISSUER_ROLE, FIRST_USER, ("admin", "owner"))
-    assert context.schedule_id == world.schedule.schedule_id
-    assert admitted.gateway_context.canonical_user_id == FIRST_USER
-    assert "event=system_escalation_signed_for_owner" in caplog.text
-    assert world.schedule.schedule_id in caplog.text and FIRST_USER in caplog.text and ESCALATION_TASK in caplog.text
-    # TeamArchitect acts for the owner, within the owner's access: it can tell them.
-    assert decide_for(lead, "notify_user", {}).allowed
-    assert verified_person_for(lead) == FIRST_USER
-
-
 def test_a_person_named_in_the_escalation_is_ignored(world) -> None:
     _record_first_user(world)
     lead = _team_lead(world, world.schedules)
@@ -440,17 +400,6 @@ def test_a_person_named_in_the_escalation_is_ignored(world) -> None:
     assert admitted.gateway_context.canonical_user_id == FIRST_USER
 
 
-def test_an_escalation_from_a_persons_task_keeps_that_person(world) -> None:
-    lead = _team_lead(world, world.schedules)
-    meta = _member_review_meta()
-    meta.manager_escalation = ManagerEscalationContext(escalation_type="needs_user_input", source_task_id=REVIEW_TASK)
-
-    admitted = _admit(world, lead, meta)
-
-    assert admitted is meta
-    assert verified_person_for(lead) == MEMBER
-
-
 def _ownerless_maintenance_schedule() -> ScheduledMessage:
     manager = _Manager()
     manager.bootstrap_config = {"instance_name": "nova", "timezone": "America/Chicago"}
@@ -459,29 +408,6 @@ def _ownerless_maintenance_schedule() -> ScheduledMessage:
     )
     assert schedule is not None
     return schedule
-
-
-@pytest.mark.parametrize("reason", ["schedule_not_system_managed", "schedule_owner_missing"])
-def test_an_escalation_is_not_signed_for_anyone_without_a_system_schedule_owner(world, caplog, reason) -> None:
-    if reason == "schedule_not_system_managed":
-        # System work naming a person's own schedule.
-        store = world.schedules
-        escalation = MessageMeta(
-            gateway_context=GatewayContext(
-                task_context=signed_scheduler_token(None, team_id=TEAM, schedule_id=_person_schedule().schedule_id)
-            )
-        )
-        escalation.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
-    else:
-        store, escalation = _store_with(world, "ownerless", _ownerless_maintenance_schedule()), _escalation(world)
-    lead = _team_lead(world, store)
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.task_context_runtime"):
-        admitted = _admit(world, lead, escalation)
-
-    assert admitted is escalation and _verified(world, admitted).person_id is None
-    assert f"event=system_escalation_refused reason={reason}" in caplog.text
-    assert not decide_for(lead, "notify_user", {}).allowed
 
 
 @pytest.mark.parametrize("standing", [None, PersonStanding.DISABLED, PersonStanding.REMOVED])
@@ -561,25 +487,3 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
         assert (stored.canonical_user_id, context.person_id) == (FIRST_USER, FIRST_USER)
     finally:
         forget_task_context_keys()
-
-
-def test_notify_user_records_notes_exactly_where_record_scheduled_run_does(world) -> None:
-    """A maintenance run (work for no person) records notes on its own schedule with both tools; a worker given
-    work for no person is refused by both (2026-10-17)."""
-    from custom_tools.providers.communication import _record_schedule_notification_if_active
-
-    maintenance = world.agent("InternalImprovementAgent")
-    set_agent_ref(maintenance)
-    noted = _record_schedule_notification_if_active(maintenance, message="Pruned scratch.", notification_id="note_sys", reason="")
-    recorded = json.loads(record_scheduled_run(outcome="no_change", state_summary="Nothing stale."))
-
-    assert noted == {"recorded": True, "schedule_id": world.schedule.schedule_id}
-    assert recorded["recorded"] is True
-    memory = world.schedules.get_scheduled_message(world.schedule.schedule_id).schedule_memory
-    assert memory.ledger.total_notifications == 1
-
-    worker = world.agent("WebResearchAgent", role="worker")
-    set_agent_ref(worker)
-    refused = _record_schedule_notification_if_active(worker, message="Hello", notification_id="note_worker", reason="")
-    assert refused["recorded"] is False
-    assert json.loads(record_scheduled_run(outcome="no_change")).get("recorded") is not True

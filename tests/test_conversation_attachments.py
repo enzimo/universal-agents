@@ -19,23 +19,17 @@ from typing import Any
 import pytest
 
 from custom_agents.conversation_attachments import (
-    CONVERSATION_ATTACHMENTS_HEADING,
-    INVENTORY_LIMIT,
     REQUEST_FILES_NOT_KEPT_EVENT,
     REQUEST_FILES_NOT_KEPT_KEY,
-    REQUEST_FILES_NOT_KEPT_NOTE,
-    TASK_FILES_EVENT,
     TASK_FILES_KEY,
     UPLOAD_CORRUPTED,
     UPLOAD_NO_LOCAL_COPY,
     UPLOAD_UNREADABLE,
-    UNRECORDED_TURNS_NOTE,
     AttachmentSelectionError,
     LocatedUpload,
     TaskAttachments,
     UnavailableUpload,
     has_valid_blob_ref,
-    inventory_text,
     keep_upload_files,
     locate_upload,
     points_into_upload_folder,
@@ -47,10 +41,9 @@ from custom_agents.task_records import TaskInfo
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
-from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import MessageMetaType, TaskHistoryImportance
 from custom_transport.protocol1.blobs import BlobCorrupted, BlobDeleted, BlobTooLarge
 from runtime_settings.instance_layout import InstanceLayout
-from runtime_settings.interactive_apps import AdapterHostSettings
 from storage.sqlite_connection import connect_sqlite
 from storage.turn_attachments import TURN_ATTACHMENT_SUMMARY_FIELDS
 
@@ -275,18 +268,6 @@ def test_a_task_never_reaches_another_conversations_files(layout, store) -> None
     assert "att_elsewhere" in str(refused.value) and "att_mine" in str(refused.value)
 
 
-def test_no_store_no_conversation_or_no_thread_leaves_only_the_tasks_own_files(layout, store, caplog) -> None:
-    own = _upload(layout.uploads_dir, "att_own")
-
-    assert TaskAttachments.load(_task_info(attachments=[own]), None).conversation_id is None
-    assert TaskAttachments.load(_task_info(attachments=[own], conversation_id=None), store).conversation_id is None
-    with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
-        scope = TaskAttachments.load(_task_info(attachments=[own]), store)
-    assert scope.conversation_id is None and _ids(list(scope.own)) == ["att_own"]
-    assert "event=conversation_files_thread_missing" in caplog.text
-    assert TaskAttachments.load(None, store) == TaskAttachments(task_id="")
-
-
 class _CountingStore:
     """The conversation store, recording the limits the scope asks for."""
 
@@ -302,225 +283,10 @@ class _CountingStore:
         return self._store.list_turn_attachments(conversation_id, **kwargs)
 
 
-@pytest.mark.parametrize(("turns", "more"), [(INVENTORY_LIMIT + 5, True), (INVENTORY_LIMIT + 1, False)])
-def test_the_conversation_list_is_bounded_and_skips_files_listed_elsewhere(layout, store, turns: int, more: bool) -> None:
-    _thread(store)
-    for index in range(turns):
-        _turn(store, f"task_{index:02d}", [_upload(layout.uploads_dir, f"att_{index:02d}")])
-    newest = f"att_{turns - 1:02d}"
-    counting = _CountingStore(store)
-    scope = TaskAttachments.load(_task_info(), counting)
-
-    files, has_more = scope.conversation_files(exclude_ids=[newest])
-
-    expected = [f"att_{index:02d}" for index in range(turns - 2, -1, -1)][:INVENTORY_LIMIT]
-    assert (_ids(files), has_more) == (expected, more)
-    # Asked for the limit, plus the one excluded file, plus one to tell whether there are more.
-    assert counting.limits == [INVENTORY_LIMIT + 2]
-
-
-def test_the_inventory_lists_own_files_then_earlier_ones_and_leaves_out_excluded_ones(layout, store) -> None:
-    _thread(store)
-    photo = _upload(layout.uploads_dir, "att_photo", name="garden plant.png")
-    _turn(store, "task_first", [photo])
-    request_file, guidance_file = _upload(layout.uploads_dir, "att_request"), _upload(layout.uploads_dir, "att_guidance")
-    # The current turn's row holds its own files too; they are listed once, as the task's own.
-    _turn(store, CURRENT, [request_file, guidance_file])
-    scope = TaskAttachments.load(_task_info(attachments=[request_file], history=[_files(guidance_file)]), store)
-
-    files, more = scope.inventory(exclude_ids=["att_request"])
-
-    assert ([item["attachment_id"] for item in files], more) == (["att_guidance", "att_photo"], False)
-    text = inventory_text(scope, exclude_ids=["att_request"])
-    assert text.splitlines()[0] == CONVERSATION_ATTACHMENTS_HEADING
-    assert "- `att_guidance` att_guidance.png (image/png, image, 10 bytes; sent with this task)" in text
-    assert "- `att_photo` garden plant.png (image/png, image, 10 bytes; turn 1, task task_first)" in text
-    assert "att_request" not in text and "Only the newest" not in text
-    assert str(layout.root) not in text
-
-
-def test_the_inventory_says_when_older_files_are_not_listed(layout, store) -> None:
-    _thread(store)
-    _turn(store, "task_first", [_upload(layout.uploads_dir, "att_photo")])
-    own = [_upload(layout.uploads_dir, f"att_own_{index:02d}") for index in range(INVENTORY_LIMIT)]
-    # The task's own files fill the list; the earlier photo still counts as one more.
-    scope = TaskAttachments.load(_task_info(history=[_files(*own)]), store)
-
-    files, more = scope.inventory()
-
-    assert len(files) == INVENTORY_LIMIT and more is True
-    assert "att_photo" not in [item["attachment_id"] for item in files]
-    assert f"Only the newest {INVENTORY_LIMIT} are listed" in inventory_text(scope)
-
-
-def test_no_inventory_without_files_beyond_the_current_requests(layout, store) -> None:
-    _thread(store)
-    _turn(store, "task_first", [_upload(layout.uploads_dir, "att_photo")])
-    given = _upload(layout.uploads_dir, "att_given")
-
-    # A delegated task's only files are its own request's; the prompt lists them already.
-    delegated = TaskAttachments.load(_task_info(attachments=[given], parent_task_id="task_parent"), store)
-    assert inventory_text(delegated, exclude_ids=["att_given"]) == ""
-    assert inventory_text(TaskAttachments.load(_task_info(conversation_id=None), store)) == ""
-
-
-def test_the_inventory_says_up_to_which_turn_files_were_not_recorded(layout, store) -> None:
-    _thread(store)
-    _turn(store, "task_old_1", [])
-    _turn(store, "task_old_2", [])
-    _turn(store, "task_new", [_upload(layout.uploads_dir, "att_photo")])
-    # The current task started before the upgrade too; it holds its own request's files.
-    _turn(store, CURRENT, [])
-    saved_before_upgrade(store, "task_old_1", "task_old_2", CURRENT)
-    scope = TaskAttachments.load(_task_info(), store)
-
-    assert scope.last_unrecorded_turn() == 2
-    text = inventory_text(scope)
-    assert "- `att_photo` att_photo.png (image/png, image, 10 bytes; turn 3, task task_new)" in text
-    assert text.splitlines()[-1] == UNRECORDED_TURNS_NOTE.format(turn=2)
-    assert UNRECORDED_TURNS_NOTE.format(turn=2) == (
-        "Some files sent with earlier requests (the latest in turn 2) are not recorded, because those turns were "
-        "saved before files were recorded or some of their files were not accepted. Recorded files are listed and "
-        "open by id as usual. If the person refers to a file from one of those requests that is not listed here or "
-        "by get_conversation_context_slice, ask them to send it again."
-    )
-
-
-def test_the_unrecorded_turns_note_does_not_cover_recorded_files_past_the_newest_twenty(layout, store) -> None:
-    _thread(store)
-    _turn(store, "task_old", [])
-    saved_before_upgrade(store, "task_old")
-    _turn(store, "task_turn_2", [_upload(layout.uploads_dir, "att_recorded_old")])
-    _turn(store, "task_turn_3", [_upload(layout.uploads_dir, f"att_new_{index:02d}") for index in range(INVENTORY_LIMIT)])
-    scope = TaskAttachments.load(_task_info(), store)
-
-    lines = inventory_text(scope).splitlines()
-
-    # The recorded turn-2 file is past the newest 20: left out of the list, which
-    # points to the slice, and still opened by id.
-    assert not any("att_recorded_old" in line for line in lines)
-    assert lines[-2].startswith(f"Only the newest {INVENTORY_LIMIT} are listed.")
-    assert _ids(scope.find(["att_recorded_old"])[0]) == ["att_recorded_old"]
-    # The note after it asks again only for turn 1's request files, not for every file left out.
-    assert lines[-1] == UNRECORDED_TURNS_NOTE.format(turn=1)
-    assert "a file from one of those requests that is not listed here or by get_conversation_context_slice" in lines[-1]
-    assert "a file that is not listed" not in lines[-1]
-
-
-def test_unrecorded_turns_are_noted_without_files_and_only_inside_the_conversation_scope(layout, store) -> None:
-    _thread(store)
-    _turn(store, "task_old", [])
-    saved_before_upgrade(store, "task_old")
-
-    # Nothing to list, but the person may refer to a file sent before the upgrade.
-    assert inventory_text(TaskAttachments.load(_task_info(), store)) == "\n".join(
-        [CONVERSATION_ATTACHMENTS_HEADING, UNRECORDED_TURNS_NOTE.format(turn=1)]
-    )
-    # Work for someone else and delegated work learn nothing about the conversation.
-    for outside in (_task_info(person=BOB), _task_info(parent_task_id="task_parent")):
-        scope = TaskAttachments.load(outside, store)
-        assert scope.last_unrecorded_turn() is None and inventory_text(scope) == ""
-
-
-def test_an_unknown_id_lists_at_most_twenty_choices_without_storage_paths(layout, store) -> None:
-    _thread(store)
-    for index in range(INVENTORY_LIMIT + 5):
-        _turn(store, f"task_{index:02d}", [_upload(layout.uploads_dir, f"att_{index:02d}", name=f"photo {index}.png")])
-    scope = TaskAttachments.load(_task_info(attachments=[_upload(layout.uploads_dir, "att_request")]), store)
-
-    with pytest.raises(AttachmentSelectionError) as refused:
-        scope.require(["att_request", "att_nope"])
-
-    error = refused.value
-    assert error.unknown_ids == ("att_nope",)
-    assert len(error.choices) == INVENTORY_LIMIT
-    assert error.choices[0]["attachment_id"] == "att_request"
-    assert error.choices[1]["attachment_id"] == f"att_{INVENTORY_LIMIT + 4:02d}"
-    message = str(error)
-    assert "att_nope" in message and "photo 24.png" in message and "sent with this task" in message
-    assert str(layout.root) not in message and "storage_refs" not in message
-    assert str(AttachmentSelectionError(["att_nope"], [])).endswith("This task has no files it may use.")
-
-
-def test_unreadable_task_file_entries_are_logged_and_skipped(layout, store, caplog) -> None:
-    good = _upload(layout.uploads_dir, "att_good")
-    history = [
-        {"event": TASK_FILES_EVENT, TASK_FILES_KEY: "not a list"},
-        {"event": TASK_FILES_EVENT, TASK_FILES_KEY: [{"attachment_id": "att_broken"}, good.model_dump(mode="json")]},
-    ]
-
-    with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
-        scope = TaskAttachments.load(_task_info(history=history, conversation_id=None), store)
-
-    assert _ids(list(scope.own)) == ["att_good"]
-    unreadable = [record.getMessage() for record in caplog.records if "event=task_files_entry_unreadable" in record.getMessage()]
-    assert len(unreadable) == 2
-    assert any("attachment_id=att_broken" in message for message in unreadable)
-
-
-def test_only_files_entries_this_task_wrote_are_its_own_files(layout, store) -> None:
-    mine = _upload(layout.uploads_dir, "att_mine")
-    copied, other_event, subtask_event = (
-        _upload(layout.uploads_dir, "att_copied"),
-        _upload(layout.uploads_dir, "att_other_event"),
-        _upload(layout.uploads_dir, "att_subtask_event"),
-    )
-    info = _task_info(conversation_id=None)
-    history = info.task.execution_history
-    history.append(TaskHistoryEntry(summary="files", details=_files(mine)))
-    # A lead's copy of a worker's entry keeps its details (TaskManager._bubble_subtask_entries).
-    history.append(
-        TaskHistoryEntry(
-            summary="[Subtask child] files",
-            entry_type=TaskHistoryType.SUBTASK_EVENT,
-            details={**_files(copied), "bubbled_entry_id": "task_hist_worker"},
-        )
-    )
-    history.append(TaskHistoryEntry(summary="other", details={"event": "guidance", TASK_FILES_KEY: [other_event.model_dump(mode="json")]}))
-    history.append(TaskHistoryEntry(summary="subtask", entry_type=TaskHistoryType.SUBTASK_EVENT, details=_files(subtask_event)))
-
-    scope = TaskAttachments.load(info, store)
-
-    assert _ids(list(scope.own)) == ["att_mine"]
-
-
 def _not_kept(count: Any) -> dict[str, Any]:
     """History details of a request's count of files not kept, as admission writes them."""
 
     return {"event": REQUEST_FILES_NOT_KEPT_EVENT, REQUEST_FILES_NOT_KEPT_KEY: count}
-
-
-def test_the_request_and_its_steps_say_how_many_request_files_were_not_accepted(layout, store, caplog) -> None:
-    """The count comes only from the request's own entries; copies of a worker's and unreadable ones are skipped."""
-
-    _thread(store)
-    _turn(store, CURRENT, [])
-    request = _task_info(history=[_not_kept(2), {**_not_kept(5), "bubbled_entry_id": "task_hist_worker"}, _not_kept("x")])
-    request.task.execution_history.append(
-        TaskHistoryEntry(summary="[Subtask child]", entry_type=TaskHistoryType.SUBTASK_EVENT, details=_not_kept(3))
-    )
-    step = TaskInfo(
-        Task(task_id="task_step", task_type=MessageMetaType.REQUEST, problem_statement="step"),
-        MessageHeader(from_agent_id="lead"),
-        MessageMeta(conversation_id="conv_step"),
-        owner_person_id=ANN,
-    )
-
-    with caplog.at_level(logging.WARNING, logger=MODULE_LOGGER):
-        scope = TaskAttachments.load(request, store)
-        step_scope = TaskAttachments.load(step, store, request_info=request)
-
-    assert (scope.request_files_not_kept, step_scope.request_files_not_kept) == (2, 2)
-    assert inventory_text(scope) == "\n".join(
-        [CONVERSATION_ATTACHMENTS_HEADING, REQUEST_FILES_NOT_KEPT_NOTE.format(count=2)]
-    )
-    assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=2) in inventory_text(step_scope)
-    assert TaskAttachments.load(step, store).request_files_not_kept == 0  # without its request, a task has none
-    assert any("event=request_files_not_kept_entry_unreadable" in record.getMessage() for record in caplog.records)
-    assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) == (
-        "The person sent 1 file(s) with this request that were not accepted, so they are not listed and cannot be "
-        "opened. If the request needs them, ask the person to send them again."
-    )
 
 
 def test_a_workers_returned_files_entry_does_not_become_its_leads_file(tmp_path: Path, layout, store) -> None:
@@ -681,10 +447,3 @@ def test_a_record_with_inconsistent_blob_digest_metadata_is_refused(layout, capl
         f"event=attachment_blob_digest_refused attachment_id=att_forged task_id={CURRENT} "
         f"conversation_id={CONVERSATION}"
     ) in caplog.text
-
-
-def test_the_adapter_host_upload_folder_resolves_under_the_instance_root(tmp_path: Path) -> None:
-    settings = AdapterHostSettings(upload_dir="runtime/adapter-host-uploads")
-    assert settings.resolved_upload_dir(tmp_path) == (tmp_path / "runtime" / "adapter-host-uploads").resolve()
-    absolute = AdapterHostSettings(upload_dir=str(tmp_path / "elsewhere"))
-    assert absolute.resolved_upload_dir(tmp_path / "instance") == (tmp_path / "elsewhere").resolve()

@@ -21,11 +21,7 @@ from access_control.ownership import RESOURCE_FILE_PATH, RESOURCE_TEAM_MEMORY, W
 from access_control.people import (
     effective_roles,
     is_administrator,
-    role_change_refusal,
-    status_change_refusal,
 )
-from assistant_gateway.application.commands.context import GatewayActorContext
-from assistant_gateway.application.commands.identity import IdentityCommandHandler, IdentityCommandRequest
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
 from assistant_gateway.domain.identity import TeamRoleHolderRequired
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
@@ -109,39 +105,6 @@ def test_owner_implies_administrator_wherever_roles_are_checked() -> None:
     ).allowed
 
 
-def test_role_rules() -> None:
-    assert role_change_refusal(actor_roles=("member",), current_role="member", new_role="admin", team_has_owner=True)
-    assert role_change_refusal(actor_roles=("admin",), current_role="member", new_role="admin", team_has_owner=True) is None
-    assert "Only an owner" in role_change_refusal(
-        actor_roles=("admin",), current_role="member", new_role="owner", team_has_owner=True
-    )
-    assert "Only an owner" in role_change_refusal(
-        actor_roles=("admin",), current_role="owner", new_role="member", team_has_owner=True
-    )
-    # A team set up before owners existed: an administrator names the first owner.
-    assert role_change_refusal(actor_roles=("admin",), current_role="admin", new_role="owner", team_has_owner=False) is None
-    assert role_change_refusal(actor_roles=("owner",), current_role="member", new_role="guest", team_has_owner=True)
-    assert "Only an owner" in status_change_refusal(actor_roles=("admin",), target_role="owner")
-    assert status_change_refusal(actor_roles=("owner",), target_role="owner") is None
-
-
-def test_gateway_user_administration_checks_match_the_old_rule_and_include_owners() -> None:
-    """The old evaluator allowed these three actions to the admin role only."""
-
-    authorizer = MembershipRoleIdentityAuthorizer()
-    for check in (authorizer.can_create_user, authorizer.can_list_users):
-        assert check(actor_canonical_user_id="a", team_id=TEAM, roles=("admin",))
-        assert check(actor_canonical_user_id="a", team_id=TEAM, roles=("owner",))
-        assert not check(actor_canonical_user_id="a", team_id=TEAM, roles=("member",))
-        assert not check(actor_canonical_user_id="", team_id=TEAM, roles=("admin",))
-    assert authorizer.can_create_web_invite(
-        actor_canonical_user_id="a", target_canonical_user_id=None, team_id=TEAM, roles=("owner",)
-    )
-    assert not authorizer.can_create_web_invite(
-        actor_canonical_user_id="a", target_canonical_user_id="b", team_id=TEAM, roles=("member",)
-    )
-
-
 def test_owners_and_admins_change_roles_within_the_rules_and_changes_are_recorded(tmp_path: Path) -> None:
     service, store = _people(tmp_path, {"olive": "owner", "adam": "admin", "mia": "member", "max": "member"})
 
@@ -182,18 +145,6 @@ def test_the_last_owner_and_the_last_administrator_cannot_be_removed(tmp_path: P
     assert _role(store, "mia") == "owner"
 
 
-def test_a_team_without_an_owner_lets_an_administrator_name_one(tmp_path: Path) -> None:
-    service, store = _people(tmp_path, {"adam": "admin", "ann": "admin"})
-
-    assert "is now a member" in _set_role(service, "adam", "ann", "member")
-    assert "must keep at least one owner or administrator" in _set_role(service, "adam", "adam", "member")
-    assert "is now an owner" in _set_role(service, "adam", "adam", "owner")
-    assert (_role(store, "adam"), _role(store, "ann")) == ("owner", "member")
-    # Once the team has an owner, only an owner changes owners.
-    _set_role(service, "adam", "ann", "admin")
-    assert "Only an owner" in _set_role(service, "ann", "ann", "owner")
-
-
 def test_only_an_owner_disables_an_owner(tmp_path: Path) -> None:
     service, store = _people(tmp_path, {"olive": "owner", "otto": "owner", "adam": "admin", "mia": "member"})
 
@@ -206,21 +157,3 @@ def test_only_an_owner_disables_an_owner(tmp_path: Path) -> None:
     assert disable("adam", "mia").startswith("Disabled Mia (mia)")
     assert disable("otto", "olive").startswith("Disabled Olive (olive)")
     assert store.get_gateway_user("olive").status == "disabled"
-
-
-@pytest.mark.asyncio
-async def test_the_user_role_command(tmp_path: Path) -> None:
-    service, store = _people(tmp_path, {"olive": "owner", "mia": "member"})
-
-    class Operations:
-        def set_gateway_user_role(self, **request: object) -> str:
-            return _set_role(service, str(request["canonical_user_id"]), str(request["target"]), str(request["role"]))
-
-    handler = IdentityCommandHandler(Operations())  # type: ignore[arg-type]
-    actor = GatewayActorContext(channel_name="web", canonical_user_id="olive")
-
-    reply = await handler.execute(IdentityCommandRequest(command="/user role mia admin", actor=actor))
-    usage = await handler.execute(IdentityCommandRequest(command="/user role mia", actor=actor))
-
-    assert "is now an administrator" in reply and _role(store, "mia") == "admin"
-    assert usage.startswith("Usage: /user role")

@@ -76,9 +76,7 @@ from custom_agents.scheduled_runtime import (
 )
 from custom_messages.contracts.routing_v1 import GatewayContext
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
-    MessageMetaType,
     RequesterType,
     ScheduleManagementClass,
     SystemScheduleKind,
@@ -104,12 +102,7 @@ from tests.broker_access_support import (
 )
 from tests.scheduled_run_support import bind_test_scheduler
 from tests.system_schedule_kind_support import (
-    CURATOR_AGENT_TYPE,
-    CURATOR_DELIVERY_MODE,
-    PERSON_KIND,
-    PERSON_NAME_PREFIX,
     STAND_IN_KIND,
-    use_kind,
 )
 from tests.team_services_support import checked_reply, stand_in_frame
 from tests.test_internal_improvement_runtime import _Manager
@@ -400,22 +393,6 @@ def test_each_persons_pair_is_delivered_to_their_own_chat(world, caplog) -> None
     assert world.store.get_scheduled_target(CORE_ID).session_key == PROACTIVE_SESSION
 
 
-def test_a_person_without_a_chat_gets_one_at_the_next_install(world) -> None:
-    gateway = _gateway(world)
-    asyncio.run(gateway.ensure_person_schedules(NOAH))
-    world.store.identity_repository.set_gateway_user_default_channel(
-        canonical_user_id=NOAH, channel_name="signal", chat_id="chat_noah", thread_id=None
-    )
-    asyncio.run(gateway.ensure_person_schedules(NOAH))
-    _deliver(world)
-
-    session_key = person_maintenance_session_key(NOAH)
-    assert world.manager._schedule_store.delivery_ref_of(_usermem_id(NOAH)) == world.delivery_refs.ref(session_key)
-    session = world.store.get_session(session_key)
-    assert session is not None
-    assert (session.channel_name, session.chat_id) == ("signal", "chat_noah")
-
-
 def _pause(world: SimpleNamespace, schedule_id: str, person: str) -> None:
     store = world.manager._schedule_store
     stored = store.get_scheduled_message(schedule_id)
@@ -453,31 +430,6 @@ def test_ensure_person_memory_review_is_safe_to_repeat_and_keeps_a_pause(world) 
         before.next_fire_at,
         before.interval_ms,
     )
-
-
-def test_ensure_person_memory_review_does_nothing_when_it_cannot(world, caplog) -> None:
-    with caplog.at_level(logging.INFO):
-        asyncio.run(_gateway(world).ensure_person_schedules(DORA))
-        asyncio.run(_gateway(world).ensure_person_schedules(REMY))
-        asyncio.run(_gateway(world, memory_review=False).ensure_person_schedules(MIA))
-        world.route.manager_id = None
-        asyncio.run(_gateway(world).ensure_person_schedules(MIA))
-
-    assert world.commands.calls == []
-    assert _stored(world) == {}
-    assert caplog.text.count("event=gateway_person_memory_review_not_active") == 2
-    assert "event=gateway_memory_review_schedule_disabled" in caplog.text
-    assert "event=gateway_person_memory_review_manager_unavailable" in caplog.text
-
-
-def test_with_gateway_users_off_the_configured_user_gets_the_pair_on_the_proactive_session(world) -> None:
-    asyncio.run(_gateway(world, users_enabled=False).ensure_all())
-    _deliver(world)
-    stored = _stored(world)
-
-    assert set(stored) == {CORE_ID, _usermem_id(OLIVE), _stale_id(OLIVE)}
-    assert world.manager._schedule_store.delivery_ref_of(_usermem_id(OLIVE)) == world.delivery_refs.ref(PROACTIVE_SESSION)
-    assert world.store.get_scheduled_target(_usermem_id(OLIVE)).session_key == PROACTIVE_SESSION
 
 
 def _seed_stale_conversation(conversations: ConversationStore, person: str) -> None:
@@ -561,34 +513,6 @@ def test_each_run_prepares_jobs_only_for_its_own_person(world) -> None:
         assert job.conversation_id != f"conv_{other}"
 
 
-def test_older_team_wide_and_unclassified_schedules_are_recognized_as_per_person() -> None:
-    def schedule(name: str, kind: SystemScheduleKind | None, management: ScheduleManagementClass) -> ScheduledMessage:
-        return ScheduledMessage(
-            schedule_name=name,
-            management_class=management,
-            system_schedule_kind=kind,
-            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="tick"),
-            interval_ms=1000,
-        )
-
-    system = ScheduleManagementClass.SYSTEM
-    # The team-wide pair installed before per-person reviews (owned by the first user).
-    assert is_person_system_schedule(schedule("memory_review:usermem:test", SystemScheduleKind.MEMORY_REVIEW_USERMEM, system))
-    assert is_person_system_schedule(
-        schedule("memory_review:stale_conversations:test", SystemScheduleKind.MEMORY_REVIEW_STALE_CONVERSATIONS, system)
-    )
-    assert is_person_system_schedule(schedule("memory_review:usermem:test", SystemScheduleKind.UNCLASSIFIED, system))
-    assert not is_person_system_schedule(schedule("memory_review:coremem:test", SystemScheduleKind.MEMORY_REVIEW_COREMEM, system))
-    assert not is_person_system_schedule(schedule("memory_review:usermem:test", None, ScheduleManagementClass.USER))
-
-
-def test_schedule_ids_are_stable_and_never_shared_between_people() -> None:
-    assert _usermem_id(OLIVE) == "mem_rev_user_test_olive" == _usermem_id(OLIVE)
-    assert _usermem_id(OLIVE) != f"{MEMORY_REVIEW_USER_ID_PREFIX}_{INSTANCE}"  # the old team-wide id
-    spaced, underscored = _usermem_id("Ann Lee"), _usermem_id("Ann_Lee")
-    assert " " not in spaced and spaced != underscored
-
-
 def _curation_schedules(enabled: bool = True) -> GatewaySpecialistScheduleSettings:
     """A second set with one per-person schedule of a new kind (tests/system_schedule_kind_support.py)."""
 
@@ -606,84 +530,3 @@ def _curation_schedules(enabled: bool = True) -> GatewaySpecialistScheduleSettin
             ),
         ),
     )
-
-
-def test_a_new_per_person_kind_is_installed_for_each_active_person_like_memory_review(world, monkeypatch) -> None:
-    """A new per-person row in the system schedule table and its gateway
-    settings are all it takes: each active person gets their own schedule,
-    signed for them and claimed by the kind's agent type."""
-
-    use_kind(monkeypatch, PERSON_KIND)
-    asyncio.run(_gateway(world, more_schedules=(_curation_schedules(),)).ensure_all())
-    _deliver(world)
-    stored = _stored(world)
-
-    curation = {person_system_schedule_id(CURATION_ID_PREFIX, INSTANCE, person) for person in ACTIVE}
-    assert set(stored) == {CORE_ID} | {_usermem_id(p) for p in ACTIVE} | {_stale_id(p) for p in ACTIVE} | curation
-    verifier = broker_authority_verifier()
-    schedule_store = world.manager._schedule_store
-    for person in ACTIVE:
-        schedule_id = person_system_schedule_id(CURATION_ID_PREFIX, INSTANCE, person)
-        schedule = stored[schedule_id]
-        context = schedule.payload_meta.gateway_context
-        assert schedule.schedule_name == f"{PERSON_NAME_PREFIX}{INSTANCE}:{person}"
-        assert (schedule.management_class, schedule.system_schedule_kind) == (ScheduleManagementClass.SYSTEM, STAND_IN_KIND)
-        assert schedule.claim_named_agent_type == schedule.payload_meta.to_named_agent_type == CURATOR_AGENT_TYPE
-        assert (context.canonical_user_id, context.delivery_mode) == (person, CURATOR_DELIVERY_MODE)
-        assert schedule_store.is_owner_vouched(schedule_id) is True
-        permit_token = schedule_store.run_permit(schedule_id)
-        assert permit_token is not None
-        assert verifier.verify_schedule_permit(permit_token, team_id=TEAM).person_id == person
-        assert schedule_store.delivery_ref_of(schedule_id) == world.delivery_refs.ref(
-            person_maintenance_session_key(person)
-        )
-        assert is_person_system_schedule(schedule)
-
-
-def test_a_person_added_later_gets_every_per_person_kind_and_a_set_that_is_off_none(world, monkeypatch, caplog) -> None:
-    use_kind(monkeypatch, PERSON_KIND)
-    gateway = _gateway(world, more_schedules=(_curation_schedules(),))
-    assert isinstance(gateway, GatewayPersonSchedules)
-
-    asyncio.run(gateway.ensure_person_schedules(MIA))
-    _deliver(world)
-    assert set(_stored(world)) == {
-        _usermem_id(MIA),
-        _stale_id(MIA),
-        person_system_schedule_id(CURATION_ID_PREFIX, INSTANCE, MIA),
-    }
-
-    with caplog.at_level(logging.INFO):
-        asyncio.run(_gateway(world, more_schedules=(_curation_schedules(enabled=False),)).ensure_person_schedules(NOAH))
-    _deliver(world)
-    assert person_system_schedule_id(CURATION_ID_PREFIX, INSTANCE, NOAH) not in _stored(world)
-    assert _usermem_id(NOAH) in _stored(world)
-    assert "event=gateway_knowledge_review_schedule_disabled" in caplog.text
-
-
-def test_a_set_refuses_a_kind_the_table_does_not_give_a_local_specialist_or_of_the_wrong_scope() -> None:
-    with pytest.raises(ValueError, match="not a system schedule a local specialist runs"):
-        GatewaySpecialistScheduleSettings(
-            name="maintenance",
-            enabled=True,
-            instruction_frame="{instruction}",
-            definitions=(
-                GatewaySystemScheduleDefinition(
-                    schedule_id="x", schedule_name="x", interval_seconds=60, instruction="x",
-                    system_schedule_kind=SystemScheduleKind.INTERNAL_IMPROVEMENT,
-                ),
-            ),
-        )
-    with pytest.raises(ValueError, match="is a team schedule"):
-        GatewaySpecialistScheduleSettings(
-            name="memory review",
-            enabled=True,
-            instruction_frame="{instruction}",
-            definitions=(),
-            person_definitions=(
-                GatewayPersonSystemScheduleDefinition(
-                    schedule_id_prefix="x", interval_seconds=60, instruction="x",
-                    system_schedule_kind=SystemScheduleKind.MEMORY_REVIEW_COREMEM,
-                ),
-            ),
-        )

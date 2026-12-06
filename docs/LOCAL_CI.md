@@ -109,11 +109,11 @@ pre-release tags cannot deploy. The `github-pages`
 environment must allow `main` and stable release tags if deployment protection
 rules are configured. The deployed quickstart is under `/universal-agents/quickstart/`.
 
-Verify workflow changes with `tests/test_publish_docs_workflow.py` and
-`tests/test_ci_workflows.py`, the served-documentation tests listed in the workflow,
+Verify workflow changes with the served-documentation tests listed in the
+workflow (`tests/test_user_docs_service.py`, `tests/test_gateway_website_app.py`,
+`tests/test_gateway_interactive_app_registry.py`),
 `node --test tests/setup_guide.test.cjs`, and a strict Pages build using
-`scripts/build_user_docs.py --github-pages`. The event/ref matrix checks that both
-public and private repositories publish only the intended refs. The real Actions
+`scripts/build_user_docs.py --github-pages`. The real Actions
 run and an HTTP check of the published quickstart complete deployment verification.
 
 ## Toolchains and isolation

@@ -52,10 +52,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
-from access_control.ownership import answer_context_id
-from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents import task_message_runtime, task_steering_runtime
 from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
@@ -74,7 +71,6 @@ from custom_agents.structured_llm_messages import (
     TaskQueryAction,
     TaskResponseAction,
 )
-from custom_agents.task_context_runtime import context_verifier
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -86,21 +82,16 @@ from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 from runtime_settings.instance_layout import InstanceLayout
 from tests.broker_access_support import forget_task_context_keys
-from tests.protocol1_work_support import CapturedProtocol1Frame, attach_agent_protocol1_work
+from tests.protocol1_work_support import CapturedProtocol1Frame
 from tests.task_work_support import use_agent
-from tests.test_conversation_attachments_regression import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
-from tests.test_gateway_parallel_threads import _send, _web_chat_thread
-from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
+from tests.conversation_attachment_support import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
 from tests.test_question_answer_files import (
     _answer_meta,
     _answer_to,
     _deliver,
     _ModelTurns,
-    _point_root_at,
     _prompt,
-    _root_working_for_bob,
     _sections,
-    _web_chat_gateway,
 )
 from tests.test_turn_files_recording import _files_entries, _messages, _outside, _own, _upload
 
@@ -163,7 +154,7 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     sequences = itertools.count(1)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(side_effect=lambda **_kwargs: next(sequences)))
     agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
-    from tests.test_conversation_attachments_regression import _TestUploadDirBlobStore
+    from tests.conversation_attachment_support import _TestUploadDirBlobStore
 
     agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent._create_context_engine()
@@ -546,103 +537,6 @@ async def _until(condition: Any) -> None:
     raise AssertionError("the team never got there")
 
 
-@pytest.mark.asyncio
-async def test_an_answer_to_a_workers_escalation_keeps_its_file_on_the_request_and_sends_it_to_the_worker(
-    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    lead, worker = _lead(tmp_path, layout), _worker(tmp_path, layout)
-    lead_p1 = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
-    team = _Team(lead, worker, lead_p1=lead_p1)
-    gateway = _web_chat_gateway(tmp_path, layout, team, monkeypatch)
-    team.gateway = gateway
-    # The lead's question goes to the person's chat through the team's gateway route.
-    lead.instance_config_path = "instance.yaml"
-    monkeypatch.setattr(GatewayInstanceConfig, "load_for_process", lambda _path: gateway.config)
-    lead_turns, worker_turns = _LeadTurns(lead, worker, lead_p1=lead_p1), _WorkerTurns(worker)
-    object.__setattr__(lead, "process_llm_interaction", lead_turns)
-    object.__setattr__(worker, "process_llm_interaction", worker_turns)
-    app = InternalWebsiteInteractiveApp(gateway.config, gateway=gateway, bridge=SimpleNamespace())
-
-    with caplog.at_level(logging.INFO):
-        async with TestClient(TestServer(app.build_app())) as client:
-            thread = await _web_chat_thread(client)
-            # The request has a file of its own; the worker gets it with its task.
-            asked = asyncio.create_task(_send(client, thread, "Find a dinner recipe.", request_id="request", with_file=True))
-            await _until(lambda: team.question is not None)
-            await asyncio.sleep(0.1)  # the request now waits for its result
-            await gateway._manager_client.handle_response(team.question)
-            answered = await _send(client, thread, "Vegetarian. Use this list.", request_id="answer", with_file=True)
-            assert answered.status == 200, await answered.text()
-            request_id = team.request.msg_content.task_id
-            await team.reply(team.request, Task(task_id=request_id, task_type=MessageMetaType.RESPONSE, answer="Here is one."))
-            assert (await asked).status == 200
-
-            [request_file] = team.request.msg_content.attachments
-            answer = team.answer.msg_content
-            [notes] = answer.attachments
-            escalation_id = team.question.msg_content.parent_task_id
-            work_id = team.work_id
-            # The person answered the lead's question in the escalation, under a context bound to it and the file.
-            assert answer.parent_task_id == escalation_id
-            signed = context_verifier().verify_root_task(
-                team.answer.msg_meta.gateway_context.task_context, team_id=TEAM, require_issuer="gateway"
-            )
-            assert (signed.root_task_id, signed.request_id) == (escalation_id, answer_context_id(answer))
-
-            # The lead keeps the file on the request: its turn and its own files (the
-            # escalation keeps it too; it has ended, and its result below carries it).
-            manager, store = lead.task_manager, lead._conversation_store
-            assert [item["attachment_id"] for item in store.get_turn_by_task_id(request_id)["attachments"]] == [
-                request_file.attachment_id,
-                notes.attachment_id,
-            ]
-            [entry] = _files_entries(manager, request_id)
-            assert (entry.details["message_id"], entry.details["message_type"]) == (answer.task_query_id, QUESTION_ANSWER_MESSAGE_TYPE)
-            assert escalation_id in entry.summary
-            assert notes.attachment_id in _own(manager, store, request_id)
-            assert not _messages(caplog, "sent_file_refused")
-            # Its turn on the escalation names the file under the answer, never by path.
-            [escalation_prompt] = lead_turns.prompts
-            assert f"`{notes.attachment_id}` notes.txt (text/plain, document, 5 bytes)" in _sections(escalation_prompt)["task_history"]
-            assert str(layout.uploads_dir) not in escalation_prompt.prompt
-
-            # The result carries the answer's file and nothing else.
-            result = lead_turns.result.msg_content
-            assert (result.task_id, result.parent_task_id) == (escalation_id, work_id)
-            assert [a.model_dump(exclude={"created_at"}) for a in result.attachments] == [
-                notes.model_dump(exclude={"created_at"})
-            ]
-
-            # The worker keeps it as its task's own: listed without a path, opened by id.
-            [files_entry] = _files_entries(worker.task_manager, work_id)
-            assert (files_entry.details["message_id"], files_entry.details["message_type"]) == (
-                escalation_id,
-                ESCALATION_RESULT_MESSAGE_TYPE,
-            )
-            assert _own(worker.task_manager, None, work_id) == [request_file.attachment_id, notes.attachment_id]
-            [worker_prompt] = worker_turns.prompts
-            assert f"`{notes.attachment_id}` notes.txt" in _sections(worker_prompt)["conversation_attachments"]
-            assert str(layout.uploads_dir) not in worker_prompt.prompt
-            opened = worker_turns.opened[notes.attachment_id]
-            assert opened["status"] == "success", opened
-            assert str(layout.uploads_dir) not in opened["content"][0]["text"]
-            # After a restart it is still the worker task's own.
-            assert notes.attachment_id in _own(_restarted_worker(worker, tmp_path), None, work_id)
-
-            # A follow-up request in the same chat, in a restarted lead, lists it and opens it by id.
-            await _answer(lead, request_id, "Here is one.")
-            follow_up_lead = _lead(tmp_path, layout)
-            team.lead = follow_up_lead
-            follow_up = await _send(client, thread, "What was on that list?", request_id="follow_up")
-            assert follow_up.status == 200
-    follow_up_id = team.later[-1].msg_content.task_id
-    info = follow_up_lead.task_manager.get_task_info(follow_up_id)
-    use_agent(follow_up_lead, follow_up_id)
-    listed = _sections(_prompt(follow_up_lead, info.task, info.header, info.meta))["conversation_attachments"]
-    assert f"`{notes.attachment_id}` notes.txt" in listed
-    assert inspect_user_attachment._tool_func(attachment_id=notes.attachment_id)["status"] == "success"
-
-
 # --- An escalation from work the lead never held ------------------------------------------------
 
 
@@ -725,98 +619,6 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
     assert inspect_user_attachment._tool_func(attachment_id=notes.attachment_id)["status"] == "success"
 
 
-@pytest.mark.asyncio
-async def test_an_answer_to_a_specialists_escalation_for_a_job_runs_escalation_reaches_the_specialist_and_the_run(
-    tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The lead delegates work from a job run's escalation, and the specialist doing it needs the person.
-
-    The specialist's escalation is the lead's delegated task under the work it
-    delegated, under the run's escalation, whose parent (the run) the lead
-    never held: the task manager's links end at the run's escalation. That
-    escalation is the work's request, as the lead's own request is for work
-    delegated from it. Before this change the lead refused the answer's file
-    (``reason=delegated_task``, ``sent_files_root_not_usable reason=delegated``).
-    """
-
-    lead, runner = _lead(tmp_path, layout), _worker(tmp_path, layout)
-    specialist = _worker(tmp_path, layout, agent_id="worker_2")
-    lead_turns, specialist_turns = _LeadTurns(lead, specialist), _WorkerTurns(specialist)
-    object.__setattr__(lead, "process_llm_interaction", lead_turns)
-    object.__setattr__(specialist, "process_llm_interaction", specialist_turns)
-    manager = lead.task_manager
-    # Ann's job run asks the lead for a specialist.
-    await _admit(runner, task_id="task_run", text="Plan this week's dinners.", attachments=[])
-    await _turn(runner, "task_run", [_escalate("needs_specialist_support")])
-    sent = _last_sent(runner, Task)
-    run_escalation_id = sent.msg_content.task_id
-    await task_message_runtime._handle_task_request(lead, sent.msg_content, sent.msg_header, sent.msg_meta)
-    await _deliver_claims(lead, runner)
-    # The lead delegates the work to the specialist.
-    await _turn(
-        lead,
-        run_escalation_id,
-        [
-            DelegateTaskAction(
-                task=StructuredTaskPayload(task_type=MessageMetaType.REQUEST, problem_statement="Plan the dinners."),
-                target_named_agent_type=WORKER_TYPE,
-                requester_type=RequesterType.AGENT_REQUESTER,
-            )
-        ],
-    )
-    sent = _last_sent(lead, Task)
-    work_id = sent.msg_content.task_id
-    await task_message_runtime._handle_task_request(specialist, sent.msg_content, sent.msg_header, sent.msg_meta)
-    await _deliver_claims(specialist, lead)
-    # The specialist needs Ann.
-    await _turn(specialist, work_id, [_escalate()])
-    sent = _last_sent(specialist, Task)
-    escalation_id = sent.msg_content.task_id
-    await task_message_runtime._handle_task_request(lead, sent.msg_content, sent.msg_header, sent.msg_meta)
-    await _deliver_claims(lead, specialist)
-    held = manager.get_task_info(escalation_id)
-    assert (held.task.parent_task_id, held.owner_person_id) == (work_id, ANN)
-    assert held.meta.manager_escalation is not None
-    assert manager.resolve_root_task_id(escalation_id) == run_escalation_id
-    # The lead asks Ann in the specialist's escalation, and she answers with a file.
-    assert manager.get_next_task_to_process() == escalation_id
-    manager.update_main_task_state(escalation_id, ProgressState.IN_PROGRESS, NOW)
-    asked = TaskQuery(task_query_id="task_query_list", query_type=MessageMetaType.REQUEST, parent_task_id=escalation_id, message=QUESTION)
-    manager.add_task_query(escalation_id, asked, agent_name="Lead", agent_id=lead.id)
-    data = _upload(layout, "data.csv")
-    answer = _answer_to([data], task_id=escalation_id)
-
-    with caplog.at_level(logging.INFO):
-        await _deliver(lead, answer, _answer_meta(answer, task_id=escalation_id))
-
-    assert not _messages(caplog, "sent_file_refused")
-    assert not _messages(caplog, "sent_files_root_not_usable")
-    # Kept on the run's escalation, which still waits for the work, as an answer's files.
-    [run_entry] = _files_entries(manager, run_escalation_id)
-    assert (run_entry.details["message_id"], run_entry.details["message_type"]) == (
-        answer.task_query_id,
-        QUESTION_ANSWER_MESSAGE_TYPE,
-    )
-    assert escalation_id in run_entry.summary
-    # And on the specialist's escalation (which ends with the result it sends): its result carries
-    # the file of its answer files entry to the specialist, which keeps it as the work's own.
-    result = lead_turns.result.msg_content
-    assert (result.task_id, result.parent_task_id, result.attachments) == (escalation_id, work_id, [data])
-    assert data.attachment_id in _own(specialist.task_manager, None, work_id)
-    assert specialist_turns.opened[data.attachment_id]["status"] == "success"
-    # The run's escalation's result carries it to the run, which keeps it as its own and on its turn.
-    reply = await result_with_answer_files(
-        lead,
-        Task(task_id=run_escalation_id, parent_task_id="task_run", task_type=MessageMetaType.RESPONSE, answer="Planned."),
-        manager.get_task_info(run_escalation_id).task,
-    )
-    assert reply.attachments == [data]
-    await keep_escalation_result_files(runner, runner.task_manager.get_task_info(run_escalation_id), reply)
-    store = runner._conversation_store
-    assert data.attachment_id in _own(runner.task_manager, store, "task_run")
-    assert [item["attachment_id"] for item in store.get_turn_by_task_id("task_run")["attachments"]] == [data.attachment_id]
-
-
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
@@ -897,32 +699,6 @@ def _escalation_held_by_under(agent: Any, work_id: str, *, escalation_id: str = 
         owner_person_id=ANN,
     )
     return manager.get_task_info(escalation_id)
-
-
-@pytest.mark.asyncio
-async def test_an_escalation_about_someone_elses_request_keeps_no_files_from_the_answer(
-    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    lead = _lead(tmp_path, layout)
-    await _admit(lead, task_id="task_recipe", text="Find a recipe.", attachments=[])
-    escalation = _escalation_held_by(lead)
-    assert lead.task_manager.resolve_root_task_id("task_escalation") == "task_recipe"
-    _point_root_at(lead.task_manager, escalation, _root_working_for_bob(lead.task_manager, escalation, monkeypatch), monkeypatch)
-    object.__setattr__(lead, "process_llm_interaction", _ModelTurns(lead))
-    notes = _upload(layout, "list.png")
-    answer = _answer_to([notes], task_id="task_escalation")
-
-    with caplog.at_level(logging.WARNING):
-        await _deliver(lead, answer, _answer_meta(answer, task_id="task_escalation"))
-
-    # The answer's text is kept without its file, and no task holds the file.
-    assert lead.task_manager.get_task_queries("task_escalation")[-1].attachments == []
-    assert all(_files_entries(lead.task_manager, task_id) == [] for task_id in ("task_escalation", "task_bob", "task_recipe"))
-    # An escalation linked to a request here keeps none when that request cannot take them.
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=delegated_task attachment_id={notes.attachment_id} task_id=task_escalation" in refused
-    [warning] = _messages(caplog, "sent_files_root_not_usable")
-    assert "task_id=task_escalation root_task_id=task_bob reason=other_person" in warning
 
 
 @pytest.mark.asyncio

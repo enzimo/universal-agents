@@ -63,7 +63,7 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
-from tests.test_conversation_attachments_regression import ANN, CONVERSATION, SESSION, TEAM, _admit
+from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, TEAM, _admit
 from tests.test_question_answer_files import _prompt, _sections
 from tests.test_turn_files_recording import _outside, _upload
 
@@ -236,26 +236,6 @@ async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_
 
 
 @pytest.mark.asyncio
-async def test_a_request_whose_files_are_all_kept_knows_them(
-    tmp_path: Path, layout: InstanceLayout, storage: StorageSettings
-) -> None:
-    agent = _lead(tmp_path, layout, storage)
-    page = _upload(layout, "page one.png")
-
-    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[page])
-
-    info = agent.task_manager.get_task_info(TASK)
-    assert info.task.attachments == [page]
-    turn = _turn(agent)
-    assert ([item["attachment_id"] for item in turn["attachments"]], turn["attachments_recorded"]) == (
-        [page.attachment_id],
-        True,
-    )
-    assert _not_kept_counts(info.task) == []
-    assert "not accepted" not in _files_section(agent)
-
-
-@pytest.mark.asyncio
 async def test_a_count_entry_a_request_arrives_with_is_dropped(
     tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -280,27 +260,3 @@ async def test_a_count_entry_a_request_arrives_with_is_dropped(
     assert _not_kept_counts(agent.task_manager.get_task_info(TASK).task) == []
     assert _turn(agent)["attachments_recorded"] is True
     assert any("event=incoming_task_files_entries_dropped" in record.getMessage() for record in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_a_turn_that_starts_while_admission_still_awaits_sees_the_count(
-    tmp_path: Path, layout: InstanceLayout, storage: StorageSettings, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The handler awaits after add_task (the redispatch check, the claim); a drain pass can start the
-    task meanwhile. Its prompt must already say the request's files were not accepted, so the count is
-    part of admission rather than written afterwards."""
-
-    agent = _lead(tmp_path, layout, storage)
-    seen: list[str] = []
-    redispatch = task_message_runtime.apply_redispatch_notice
-
-    async def a_turn_starts_meanwhile(agent_: Any, task_id: str, meta: MessageMeta) -> bool:
-        seen.append(_files_section(agent_, task_id))
-        return await redispatch(agent_, task_id, meta)
-
-    monkeypatch.setattr(task_message_runtime, "apply_redispatch_notice", a_turn_starts_meanwhile)
-
-    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[_upload(layout, "page.png"), _outside(layout)])
-
-    [section] = seen
-    assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in section

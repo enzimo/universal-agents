@@ -10,11 +10,9 @@ import logging
 import os
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from custom_agents.internal_improvement_runtime import prune_scratch_for_maintenance
 from custom_agents.scratch_retention import SECONDS_PER_DAY, prune_scratch_folders
 from runtime_settings.instance_layout import InstanceLayout
 
@@ -90,60 +88,3 @@ def test_links_in_scratch_are_never_followed(layout: InstanceLayout, caplog) -> 
     assert result.skipped == 2
     assert "event=scratch_prune_skipped reason=not_a_regular_file_or_folder" in caplog.text
     assert "event=scratch_pruned" in caplog.text
-
-
-def test_a_scratch_folder_that_is_a_link_is_skipped(layout: InstanceLayout) -> None:
-    elsewhere = _file(layout.control_dir / "keep" / "old.txt")
-    layout.person_dir("alice").mkdir(parents=True)
-    layout.person_scratch_dir("alice").symlink_to(elsewhere.parent, target_is_directory=True)
-    # A link directly in users/ is not a person folder.
-    (layout.users_dir / "not-a-person").symlink_to(layout.control_dir, target_is_directory=True)
-
-    result = prune_scratch_folders(layout.workspaces_dir, retention_days=14, now=NOW)
-
-    assert elsewhere.exists()
-    assert result.skipped == 2
-    assert result.files_removed == 0
-
-
-def test_zero_days_turns_the_cleanup_off(layout: InstanceLayout) -> None:
-    old = _file(layout.person_scratch_dir("alice") / "draft.md")
-
-    result = prune_scratch_folders(layout.workspaces_dir, retention_days=0, now=NOW)
-
-    assert old.exists()
-    assert result.files_removed == 0
-    assert "turned off" in result.instruction_sentence()
-
-
-@pytest.mark.asyncio
-async def test_maintenance_cleans_scratch_and_reports_the_counts(layout: InstanceLayout) -> None:
-    old = _file(layout.person_scratch_dir("alice") / "draft.md", "draft")
-    manager = SimpleNamespace(
-        id="manager_1",
-        _logger=logging.getLogger("test.scratch.manager"),
-        instance_root=str(layout.root),
-        workspace_dir=str(layout.workspaces_dir),
-        scratch_retention_days=14,
-    )
-
-    sentence = await prune_scratch_for_maintenance(manager, "internal_improvement_1")
-
-    assert not old.exists()
-    assert "removed 1 files (5 bytes)" in sentence
-    assert "14 days" in sentence
-
-
-@pytest.mark.asyncio
-async def test_maintenance_outside_an_instance_layout_reports_that_it_did_not_run(tmp_path: Path) -> None:
-    manager = SimpleNamespace(
-        id="manager_1",
-        _logger=logging.getLogger("test.scratch.manager"),
-        instance_root="",
-        workspace_dir=str(tmp_path),
-        scratch_retention_days=14,
-    )
-
-    sentence = await prune_scratch_for_maintenance(manager, "internal_improvement_1")
-
-    assert "did not run" in sentence

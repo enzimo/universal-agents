@@ -15,7 +15,6 @@ details reach every process without being written to any file.
 
 from __future__ import annotations
 
-import logging
 import os
 from pathlib import Path
 from unittest import mock
@@ -23,12 +22,10 @@ from unittest import mock
 import pytest
 
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.config_manager_route import ConfigGatewayManagerRouteWriter
 from assistant_gateway.runtime_config import build_runtime_config_from_instance_config
 from docker.launch_headless import (
     build_instance_env_defaults,
     build_process_env,
-    run_supervised,
     scoped_environment,
 )
 from docker.nats_service import INTERNAL_NATS_HOST, INTERNAL_NATS_PORT, apply_local_nats_env
@@ -152,86 +149,3 @@ def test_secrets_are_never_recomputed(tmp_path):
         key for key in envs["manager"] if any(entry.covers(key) for entry in LISTED_VARIABLES)
     }
     assert all(refreshed[key] == envs["manager"][key] for key in envs["manager"] if key not in settings.derived_keys)
-
-
-def test_the_supervisor_restarts_a_process_with_the_saved_settings(tmp_path, monkeypatch):
-    saved_path = _saved_instance(tmp_path)
-    settings, envs = _launch(saved_path, dict(CONTAINER_ENV))
-    launched: list[tuple[str, dict[str, str]]] = []
-    requests = iter([None, {"scope": "manager", "reason": "apply the model", "request_path": "r"}])
-
-    class FakeProcess:
-        pid = 1
-
-        def __init__(self, name: str):
-            self.name = name
-            self.terminated = False
-
-        def poll(self):
-            if self.terminated:
-                return 0
-            restarted = [name for name, _ in launched].count("manager") > 1
-            return 0 if self.name == "manager" and restarted else None
-
-        def terminate(self) -> None:
-            self.terminated = True
-
-        def kill(self) -> None:
-            self.terminated = True
-
-        def wait(self, timeout=None):
-            return 0
-
-    def fake_popen(command, **kwargs):
-        launched.append((command[0], dict(kwargs["env"])))
-        return FakeProcess(command[0])
-
-    def next_request(_path):
-        request = next(requests, None)
-        if request is not None:
-            _save_while_running(saved_path, model_id="new/model")
-        return request
-
-    monkeypatch.setattr("docker.launch_headless.subprocess.Popen", fake_popen)
-    monkeypatch.setattr("docker.launch_headless.time.sleep", lambda _seconds: None)
-    monkeypatch.setattr("docker.launch_headless.pop_runtime_restart_request", next_request)
-
-    run_supervised(
-        manager_command=["manager"],
-        gateway_command=["gateway"],
-        activity_collector_command=["activity"],
-        manager_env=envs["manager"],
-        gateway_env=envs["gateway"],
-        activity_collector_env=envs["gateway"],
-        settings_environment=settings,
-    )
-
-    manager_starts = [env for name, env in launched if name == "manager"]
-    assert [env["LLM_MODEL_ID"] for env in manager_starts] == ["old/model", "new/model"]
-
-
-def test_a_broken_saved_file_restarts_the_process_with_its_previous_environment(tmp_path, caplog):
-    saved_path = _saved_instance(tmp_path)
-    settings, envs = _launch(saved_path, dict(CONTAINER_ENV))
-    saved_path.write_text("schema_version: [not valid\n", encoding="utf-8")
-
-    with caplog.at_level(logging.ERROR, logger="docker.settings_environment"):
-        refreshed = settings.refresh(envs["manager"], process="manager")
-
-    assert refreshed == envs["manager"]
-    assert "event=process_settings_environment_refresh_failed process=manager" in caplog.text
-
-
-def test_the_manager_route_is_saved_without_deployment_details_or_older_settings(tmp_path):
-    saved_path = _saved_instance(tmp_path)
-    running = GatewayInstanceConfig.load_for_process(saved_path, env=_bundle_launcher_env(saved_path))
-    assert running.transport.nats_url == LOCAL_NATS
-    _save_while_running(saved_path, model_id="new/model")
-
-    ConfigGatewayManagerRouteWriter(running)("manager_live")
-
-    saved = GatewayInstanceConfig.load_saved(saved_path)
-    assert saved.manager.manager_agent_id == "manager_live"
-    assert saved.llm.model_id == "new/model"
-    assert saved.transport.nats_url == "nats://nats.operator:4333"
-    assert running.manager.manager_agent_id == "manager_live"

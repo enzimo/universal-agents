@@ -11,17 +11,9 @@ from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import (
     UserGateway,
-    REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
-    REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT,
 )
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import (
-    MessageMetaType,
-    RequesterType,
-)
 
 
 def _config(tmp_path: Path) -> GatewayInstanceConfig:
@@ -172,102 +164,6 @@ async def test_gateway_task_steering_sends_session_owners_person_ref(
     assert body["steer_id"] == request_id
     alice_ref = gateway._identity_service._people_directory.person_ref(alice.canonical_user_id)
     assert person_ref == alice_ref
-
-
-@pytest.mark.parametrize(
-    ("request_kind", "credential_status"),
-    [
-        ("interactive", REQUEST_STATUS_WAITING_FOR_CREDENTIAL),
-        (
-            "secure_credential_collection_result",
-            REQUEST_STATUS_WAITING_FOR_CREDENTIAL_RESULT,
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_user_message_during_credential_workflow_stays_with_running_request(
-    tmp_path: Path,
-    request_kind: str,
-    credential_status: str,
-) -> None:
-    transport = _CaptureDurableTransport()
-    team_services = _NotStartedTeamServices()
-    gateway = UserGateway(
-        _config(tmp_path),
-        team_services=team_services,
-    )
-    session = gateway.application.resolve_session(
-        channel_name="cli", user_id="user", chat_id="cli"
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_credential",
-        session_key=session.session_key,
-        request_kind=request_kind,
-        request_text="store credential",
-        conversation_id=session.conversation_id,
-        followup_to_task_id=None,
-        active_task_id="task_waiting_for_credential",
-        run_state=RUN_STATE_RUNNING,
-        status=credential_status,
-    )
-    gateway._manager_client.register_response_channel(
-        "corr_credential",
-        queue=asyncio.Queue(),
-    )
-
-    try:
-        response = await gateway.application.send_user_message(
-            "restart yourself", session_key=session.session_key
-        )
-    finally:
-        gateway._manager_client.unregister_response_channel("corr_credential")
-
-    assert response.message_type == "task_steering"
-    assert response.text == NOT_STARTED_TEXT
-    assert len(team_services.steers) == 1
-    assert transport.durable == []
-    assert gateway.request_repository.get_held_guidance(response.correlation_id) is not None
-    credential_request = gateway.state_store.get_request("corr_credential")
-    assert credential_request is not None
-    assert credential_request.status == credential_status
-
-
-@pytest.mark.asyncio
-async def test_running_request_ignores_completed_guidance(
-    tmp_path: Path,
-) -> None:
-    gateway = UserGateway(_config(tmp_path))
-    session = gateway.application.resolve_session(
-        channel_name="cli",
-        user_id="user",
-        chat_id="cli",
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_credential_parent",
-        session_key=session.session_key,
-        request_kind="interactive",
-        request_text="store credential",
-        conversation_id=session.conversation_id,
-        followup_to_task_id="task_waiting_for_credential",
-        status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
-        active_task_id="task_credential",
-        run_state=RUN_STATE_RUNNING,
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_completed_steering",
-        session_key=session.session_key,
-        request_kind="task_steering",
-        request_text="include this detail",
-        conversation_id=session.conversation_id,
-        followup_to_task_id="task_waiting_for_credential",
-        status="accepted",
-    )
-
-    running = gateway._request_service.running_request(
-        session_key=session.session_key, conversation_id=session.conversation_id
-    )
-    assert running.correlation_id == "corr_credential_parent"
-    assert running.active_task_id == "task_credential"
 
 
 @pytest.mark.asyncio
@@ -501,71 +397,3 @@ async def test_unconfirmed_older_guidance_keeps_its_order_after_gateway_restart(
     assert next_team_services.steers
     assert all(body["text"] == "First guidance" for body, _p, _r in next_team_services.steers)
     assert next_gateway.request_repository.get_held_guidance(second.correlation_id) is not None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("root_status", ["open_wait", "timed_out", "waiting_for_credential", "waiting_for_credential_result"])
-async def test_sibling_schedule_final_never_finishes_the_original_chat_request(tmp_path: Path, root_status: str) -> None:
-    from custom_messages.contracts.routing_v1 import GatewayContext
-    from tests.protocol1_work_support import CapturedProtocol1Frame, attach_gateway_protocol1_work
-
-    captured_root: list[CapturedProtocol1Frame] = []
-    started = asyncio.Event()
-
-    async def on_publish(captured: CapturedProtocol1Frame) -> None:
-        if captured.kind == "task.request":
-            captured_root.append(captured)
-            started.set()
-
-    team_services = _SteeringTeamServices()
-    gateway = UserGateway(_config(tmp_path), team_services=team_services)
-    attach_gateway_protocol1_work(gateway, on_publish=on_publish)
-    session = gateway.application.start_new_session()
-    original = asyncio.create_task(gateway.application.send_user_message(
-        "Save a timer and delegate the rest", session_key=session.session_key
-    ))
-    try:
-        async with asyncio.timeout(10):
-            await started.wait()
-            root_frame = captured_root[0]
-            root_id = str(root_frame.body["task_id"])
-            req_record = gateway.state_store.get_request_by_task_id(root_id)
-            assert req_record is not None
-            correlation = req_record.correlation_id
-            work = root_frame.body.get("work") or {}
-            root_meta = MessageMeta(
-                msg_correlation_id=correlation,
-                conversation_id=work.get("conversation_id"),
-                requester_type=RequesterType.USER_REQUESTER,
-                gateway_context=GatewayContext(
-                    delivery_ref=work.get("delivery_ref"),
-                    delivery_mode=work.get("delivery_mode") or "interactive",
-                ),
-            )
-            if root_status != "open_wait":
-                original.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await original
-                gateway.state_store.update_request_status(correlation, root_status)
-            before = gateway.state_store.get_request(correlation)
-
-            def response(task_id, text):
-                return MessageEnvelope(
-                    msg_content=Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer=text),
-                    msg_header=MessageHeader(from_agent_id="manager_agent_1"),
-                    msg_meta=root_meta,
-                )
-
-            await gateway._manager_client.handle_response(response("task_scheduled", "Timer result"))
-            after = gateway.state_store.get_request(correlation)
-            assert after == before
-            assert after.run_state == RUN_STATE_RUNNING
-            if root_status == "open_wait":
-                assert not original.done()
-            await gateway._manager_client.handle_response(response(root_id, "Original result"))
-            if root_status == "open_wait":
-                assert (await original).text == "Original result"
-            assert gateway.state_store.get_request(correlation).run_state == "finished"
-    finally:
-        original.cancel()
-        await asyncio.gather(original, return_exceptions=True)

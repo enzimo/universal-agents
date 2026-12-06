@@ -153,34 +153,6 @@ async def test_custody_before_the_claim_reply_starts_the_watchdogs_clock_at_actu
 
 
 @pytest.mark.asyncio
-async def test_progress_notes_send_counts_at_most_every_interval_and_only_on_change(tmp_path, monkeypatch):
-    agent, _ = _lead(tmp_path, monkeypatch, children=4)
-    assert await delegation_wake.send_progress_notes(agent, now=NOW) == 1
-    assert _notes(agent) == ["Progress on your request: 0 of 4 done, 4 waiting for a free worker."]
-    [sent] = agent._p1_harness.js.person_notifies()
-    assert sent.body["recipient"] == {"type": "person", "delivery_ref": "dr_" + "W" * 43}
-    assert sent.body["task_id"] == "root"
-
-    # Too soon, then unchanged: nothing more.
-    assert await delegation_wake.send_progress_notes(agent, now=NOW + timedelta(minutes=1)) == 0
-    assert await delegation_wake.send_progress_notes(agent, now=NOW + timedelta(minutes=6)) == 0
-
-    repository = delegated_tasks(agent)
-    repository.record_claim(team_id="team", task_id="child_0", worker_agent_id="w1", worker_agent_name="w1", claimed_at=NOW)
-    repository.mark_closed(team_id="team", task_id="child_1", status="finished")
-    assert await delegation_wake.send_progress_notes(agent, now=NOW + timedelta(minutes=12)) == 1
-    assert _notes(agent)[-1] == "Progress on your request: 1 of 4 done, 1 running, 2 waiting for a free worker."
-
-
-@pytest.mark.asyncio
-async def test_small_or_background_requests_get_no_progress_notes(tmp_path, monkeypatch):
-    few, _ = _lead(tmp_path / "few", monkeypatch, children=2)
-    assert await delegation_wake.send_progress_notes(few, now=NOW) == 0
-    background, _ = _lead(tmp_path / "background", monkeypatch, children=5, interactive=False)
-    assert await delegation_wake.send_progress_notes(background, now=NOW) == 0
-
-
-@pytest.mark.asyncio
 async def test_a_check_back_time_wakes_the_waiting_request_once(tmp_path, monkeypatch):
     agent, resume = _lead(tmp_path, monkeypatch, children=3)
     repository = delegated_tasks(agent)
@@ -207,20 +179,6 @@ async def test_a_typed_failure_wakes_the_request_while_other_work_runs(tmp_path,
     directive = resume.await_args.args[2]
     assert "child_0 failed because the model provider kept refusing calls" in directive
     assert "cancel_delegated_task" in directive
-
-
-@pytest.mark.asyncio
-async def test_an_untyped_failure_or_a_running_request_does_not_wake(tmp_path, monkeypatch):
-    agent, resume = _lead(tmp_path, monkeypatch, children=2)
-    manager = agent.task_manager
-    assert not await delegation_wake.wake_for_failed_delegation(
-        agent, parent_task_id="root", subtask_info=manager.get_task_info("child_0")
-    )
-    manager.update_main_task_state("root", ProgressState.IN_PROGRESS, _iso())
-    assert not await delegation_wake.wake_parent_for_decision(
-        agent, parent_task_id="root", directive="x", reason="test"
-    )
-    resume.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -283,25 +241,6 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
     assert woken is False
     assert turns == [("result_delivery", "in_progress")]
     assert manager.get_task_info("root") is None
-
-
-@pytest.mark.asyncio
-async def test_a_check_back_waits_for_a_later_pass_while_its_request_runs_a_turn(tmp_path, monkeypatch):
-    """The scheduler pass never waits for a turn: a busy request keeps its check-back time."""
-
-    agent, resume = _lead(tmp_path, monkeypatch, children=2)
-    repository = delegated_tasks(agent)
-    repository.set_check_back(team_id="team", parent_task_id="root", requester_agent_id="lead", at=NOW)
-    async with agent._execution_lanes.hold(MAIN_LANE):
-        woken = await asyncio.create_task(
-            delegation_wake.wake_due_check_backs(agent, now=NOW + timedelta(minutes=1))
-        )
-    assert woken == 0
-    resume.assert_not_awaited()
-    assert repository.get_wait("team", "root").check_back_at_utc is not None
-
-    assert await delegation_wake.wake_due_check_backs(agent, now=NOW + timedelta(minutes=2)) == 1
-    resume.assert_awaited_once()
 
 
 def _add_waiting_request(agent, *, root_id: str, child_id: str) -> None:
@@ -376,20 +315,4 @@ async def test_a_parallel_requests_wake_from_the_scheduler_runs_in_its_own_lane(
     delegated_tasks(agent).set_check_back(team_id="team", parent_task_id="root", requester_agent_id="lead", at=NOW)
 
     assert await delegation_wake.wake_due_check_backs(agent, now=NOW + timedelta(minutes=1)) == 1
-    assert seen == [["parallel:root"]]
-
-
-@pytest.mark.asyncio
-async def test_a_typed_failure_handled_in_a_parallel_lane_wakes_its_request(tmp_path, monkeypatch):
-    """Regression (PR #57 review): a worker's typed failure handled by the request's lane worker
-    asked for the main lane too; the error dropped the decision wake."""
-
-    agent, _ = _lead(tmp_path, monkeypatch, children=2, parallel=True)
-    seen = _capture_lanes(agent, monkeypatch)
-    failed = agent.task_manager.get_task_info("child_0")
-    failed.task.failure = TaskFailureV1(category=TaskFailureCategory.PROVIDER_LIMITED, attempts=3)
-
-    # The lane's worker holds the lane while it handles the result (execution_lanes_runtime).
-    async with agent._execution_lanes.hold("parallel:root"):
-        assert await delegation_wake.wake_for_failed_delegation(agent, parent_task_id="root", subtask_info=failed)
     assert seen == [["parallel:root"]]

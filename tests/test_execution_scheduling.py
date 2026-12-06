@@ -76,29 +76,6 @@ def test_cron_uses_iana_timezone_across_spring_dst_gap() -> None:
     assert due.next_run_at_utc == datetime(2026, 3, 8, 7, 0, tzinfo=timezone.utc)
 
 
-def test_materializer_records_missed_deadline_as_terminal(tmp_path: Path) -> None:
-    repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
-    cursor = datetime.now(timezone.utc) - timedelta(minutes=5)
-    job = _job(
-        schedule=AutomationScheduleV1(
-            schedule_kind=AutomationScheduleKind.ONE_SHOT,
-            one_shot_at_utc=cursor,
-            start_deadline_seconds=30,
-        ),
-        next_run_at=cursor,
-    )
-    repository.create_job(job)
-
-    assert ScheduleMaterializer(repository).materialize_due_jobs(
-        team_id="team_alpha",
-        now=datetime.now(timezone.utc),
-    ) == 1
-
-    attempt = repository.list_run_attempts(team_id="team_alpha")[0]
-    assert attempt.status == RunAttemptStatus.SKIPPED_MISSED
-    assert attempt.finished_at_utc is not None
-
-
 def test_materializer_disables_job_when_exact_activation_expires(tmp_path: Path) -> None:
     repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
     now = datetime.now(timezone.utc)

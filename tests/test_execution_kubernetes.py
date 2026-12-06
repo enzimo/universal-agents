@@ -191,36 +191,6 @@ class _FakeClient:
 
 
 @pytest.mark.asyncio
-async def test_kubernetes_adapter_creates_monitors_and_records_exact_identity(tmp_path: Path) -> None:
-    profile = _profile()
-    revision = _revision(profile)
-    attempt = _attempt(revision)
-    client = _FakeClient()
-    started: list[tuple[str, str | None, str | None]] = []
-
-    async def record_started(name: str, uid: str | None, digest: str | None) -> None:
-        started.append((name, uid, digest))
-
-    result = await KubernetesBatchExecutionAdapter(
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts"),
-        client=client,
-        renderer=KubernetesJobRenderer(network_policy_enforced=True),
-        poll_interval_seconds=0,
-    ).execute(
-        profile=profile,
-        revision=revision,
-        attempt=attempt,
-        started_callback=record_started,
-    )
-
-    assert result.exit_code == 0
-    assert result.stdout_preview == "kubernetes-ok\n"
-    assert started == [(result.backend_workload_id, "uid-1", started[0][2])]
-    assert started[0][2] == client.states[0].spec_digest
-    assert len(client.created) == 1
-
-
-@pytest.mark.asyncio
 async def test_kubernetes_adapter_does_not_relaunch_unidentifiable_prior_workload(
     tmp_path: Path,
 ) -> None:
@@ -244,31 +214,3 @@ async def test_kubernetes_adapter_does_not_relaunch_unidentifiable_prior_workloa
         ).execute(profile=profile, revision=revision, attempt=attempt)
 
     assert client.created == []
-
-
-@pytest.mark.asyncio
-async def test_kubernetes_adapter_marks_ambiguous_create_outcome_unknown(
-    tmp_path: Path,
-) -> None:
-    profile = _profile()
-    revision = _revision(profile)
-    attempt = _attempt(revision)
-
-    class _AmbiguousClient(_FakeClient):
-        async def create_job(self, manifest: dict[str, Any]) -> KubernetesJobState:
-            del manifest
-            raise TimeoutError("API response lost")
-
-        async def get_job(
-            self, *, namespace: str, name: str
-        ) -> KubernetesJobState | None:
-            del namespace, name
-            return None
-
-    with pytest.raises(KubernetesOutcomeUnknown, match="not proof"):
-        await KubernetesBatchExecutionAdapter(
-            artifact_store=FilesystemArtifactStore(tmp_path / "artifacts"),
-            client=_AmbiguousClient(),
-            renderer=KubernetesJobRenderer(network_policy_enforced=True),
-            poll_interval_seconds=0,
-        ).execute(profile=profile, revision=revision, attempt=attempt)

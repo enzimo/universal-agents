@@ -152,10 +152,32 @@ async def test_a_draining_team_lead_starts_no_worker(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_a_draining_agent_says_in_its_status_that_it_takes_no_work(tmp_path) -> None:
-    from custom_messages.enums import ControlType
-    from tests.test_runtime_repair_anomalies import _make_agent
+    from unittest.mock import MagicMock, patch
 
-    agent = _make_agent(tmp_path)
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.enums import ControlType
+
+    task_manager = TaskManager(
+        db_path=str(tmp_path / "runtime_repair.db"),
+        logger=logging.getLogger("TaskManager.runtime_repair"),
+    )
+    with (
+        patch("custom_agents.strands_agent.Agent"),
+        patch(
+            "custom_agents.strands_agent.UniversalAgent._configure_model",
+            return_value=MagicMock(),
+        ),
+    ):
+        agent = UniversalAgent(
+            role="Manager",
+            tools=[],
+            team_id="team_1",
+            named_agent_type="TeamArchitect",
+            is_team_lead=True,
+            task_manager=task_manager,
+            instance_root=str(tmp_path / "instance"),
+        )
     assert agent.get_self_status(info_type=ControlType.STATUS_REQUEST_FULL).accepting_work is True
     await drain_agent(agent, REASON)
     assert agent.get_self_status(info_type=ControlType.STATUS_REQUEST_FULL).accepting_work is False
