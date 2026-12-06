@@ -2580,13 +2580,13 @@ def _has_active_one_time_folder_grant(grants: Sequence[GrantV1]) -> bool:
     )
 
 
-def _select_agent_grant(
+def _select_side_grant(
     result: _SideResult,
     grants: list[GrantV1],
     *,
     held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
 ) -> _SideRequirement | None:
-    """Return the one-time grant requirement for an allowed agent side, or ``None`` if no one-time use is needed.
+    """Return the one-time grant requirement for an allowed side, or ``None`` if no one-time use is needed.
 
     - Any grant id in ``result.grant_ids`` missing from ``grants`` fails closed
       (raises ``MissingEvaluatedGrantsError``).
@@ -2595,8 +2595,8 @@ def _select_agent_grant(
     - Any matched grant without a use limit (``uses_remaining is None``,
       including standard role grants and lasting/task grants) or synthetic
       shared-folder copy (``SHARED_GRANT_PREFIX``) means consume nothing.
-    - Otherwise every matched permit is an agent-side one-time grant; record the
-      full matched set with priorities (preferring grants already held by
+    - Otherwise every matched permit is a one-time grant; record the full
+      matched set with priorities (preferring grants already held by
       ``operation_id`` first) so batch minimization can pick one minimal cover.
     """
 
@@ -2641,7 +2641,7 @@ def _build_allowed_evaluation(
 ) -> _EvaluatedDecision:
     try:
         agent_req = (
-            _select_agent_grant(agent_result, agent_grants, held_ids_loader=held_ids_loader)
+            _select_side_grant(agent_result, agent_grants, held_ids_loader=held_ids_loader)
             if agent_result is not None
             else None
         )
