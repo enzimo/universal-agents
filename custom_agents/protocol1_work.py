@@ -1664,6 +1664,7 @@ class AgentProtocol1WorkBridge:
         runtime_state_store: Optional[Any] = None,
         team_view_reader: Optional[Any] = None,
         team_view_reader_provider: Optional[Callable[[], Any]] = None,
+        team_lead_id_provider: Optional[Callable[[], Optional[str]]] = None,
         task_info_lookup: Optional[Callable[[str], Any]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
@@ -1740,6 +1741,7 @@ class AgentProtocol1WorkBridge:
         self._runtime_state_store = runtime_state_store
         self._team_view_reader = team_view_reader
         self._team_view_reader_provider = team_view_reader_provider
+        self._team_lead_id_provider = team_lead_id_provider
         self._task_info_lookup = task_info_lookup
         self._clock = clock
         self._logger = logger
@@ -1794,6 +1796,33 @@ class AgentProtocol1WorkBridge:
                 pass
         return "worker"
 
+    def _current_team_lead_id(self) -> Optional[str]:
+        """Resolve the current verified team lead id from TeamViewReader or provider (C20)."""
+
+        reader = self._current_team_view_reader()
+        if reader is not None:
+            snapshot_fn = getattr(reader, "snapshot", None)
+            if callable(snapshot_fn):
+                try:
+                    snap = snapshot_fn()
+                    roster = getattr(snap, "roster", None)
+                    if isinstance(roster, Mapping):
+                        for aid, entry in roster.items():
+                            if str(getattr(entry, "role", "") or "").strip().lower() == "lead":
+                                cleaned = str(aid).strip()
+                                if cleaned:
+                                    return cleaned
+                except Exception:
+                    pass
+        if self._team_lead_id_provider is not None:
+            try:
+                resolved = self._team_lead_id_provider()
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip()
+            except Exception:
+                return None
+        return None
+
     def _enforce_outbound_before_publish(
         self,
         *,
@@ -1802,8 +1831,9 @@ class AgentProtocol1WorkBridge:
         audience: Mapping[str, Any],
         agent: Optional[str] = None,
         correlation: Optional[Mapping[str, Any]] = None,
+        routing_context: Optional[Any] = None,
     ) -> None:
-        """Single Layer 2 send-side topology gate covering every bridge publish site (C03)."""
+        """Single Layer 2 send-side topology gate covering every bridge publish site (C03, C20)."""
 
         if not agent:
             return
@@ -1816,11 +1846,14 @@ class AgentProtocol1WorkBridge:
         decision = classify_outbound_publish(
             kind=kind,
             sender_role=sender_role,
+            sender_agent_id=agent,
             audience=audience,
             body=body,
             correlation=correlation,
             thread_store=self._thread_record_store(),
+            routing_context=routing_context,
             team_view_reader=self._current_team_view_reader(),
+            resolved_team_lead_id=self._current_team_lead_id(),
             task_info_lookup=self._task_info_lookup,
             team_id=self.team_id,
         )
@@ -1830,6 +1863,46 @@ class AgentProtocol1WorkBridge:
             sender_id=agent,
             task_id=task_id,
             logger=self._logger,
+        )
+
+    async def _enforce_outbound_before_publish_async(
+        self,
+        *,
+        kind: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Async Layer 2 send-side gate that loads thread routing context off the event loop (C22)."""
+
+        if not agent:
+            return
+        from custom_agents.protocol1_routing import load_routing_context_async
+
+        task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+        if task_id is None and isinstance(correlation, Mapping):
+            raw_corr_task = correlation.get("task_id")
+            if isinstance(raw_corr_task, str) and raw_corr_task.strip():
+                task_id = raw_corr_task.strip()
+        question_id = str(body.get("question_id") or "").strip() or None
+        if question_id is None and isinstance(correlation, Mapping):
+            raw_corr_q = correlation.get("question_id")
+            if isinstance(raw_corr_q, str) and raw_corr_q.strip():
+                question_id = raw_corr_q.strip()
+
+        routing_ctx = await load_routing_context_async(
+            self._thread_record_store(),
+            task_id=task_id,
+            question_id=question_id,
+        )
+        self._enforce_outbound_before_publish(
+            kind=kind,
+            body=body,
+            audience=audience,
+            agent=agent,
+            correlation=correlation,
+            routing_context=routing_ctx,
         )
 
     async def _enqueue_and_publish_checked(
@@ -1843,9 +1916,9 @@ class AgentProtocol1WorkBridge:
         correlation: Optional[Mapping[str, Any]] = None,
         **kwargs: Any,
     ) -> PublishAttemptResult:
-        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03)."""
+        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03, C22)."""
 
-        self._enforce_outbound_before_publish(
+        await self._enforce_outbound_before_publish_async(
             kind=kind,
             body=body,
             audience=audience,
@@ -1870,11 +1943,11 @@ class AgentProtocol1WorkBridge:
         build_entry: Callable[[], Awaitable[Any]],
         **kwargs: Any,
     ) -> PublishAttemptResult:
-        """Checked wrapper around ``self._outbox.publish_or_enqueue_idempotent`` enforcing Layer 2 (C03)."""
+        """Checked wrapper around ``self._outbox.publish_or_enqueue_idempotent`` enforcing Layer 2 (C03, C22)."""
 
         async def _checked_build_entry() -> Any:
             built = await build_entry()
-            self._enforce_outbound_before_publish(
+            await self._enforce_outbound_before_publish_async(
                 kind=kind,
                 body=built.body,
                 audience=built.audience,
@@ -5371,6 +5444,7 @@ def create_agent_protocol1_work_bridge(
     runtime_state_store: Optional[Any] = None,
     team_view_reader: Optional[Any] = None,
     team_view_reader_provider: Optional[Callable[[], Any]] = None,
+    team_lead_id_provider: Optional[Callable[[], Optional[str]]] = None,
     task_info_lookup: Optional[Callable[[str], Any]] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
@@ -5457,6 +5531,7 @@ def create_agent_protocol1_work_bridge(
         runtime_state_store=runtime_state_store,
         team_view_reader=team_view_reader,
         team_view_reader_provider=team_view_reader_provider,
+        team_lead_id_provider=team_lead_id_provider,
         task_info_lookup=task_info_lookup,
         clock=clock,
         logger=logger,
@@ -8025,6 +8100,28 @@ def build_agent_protocol1_work_bridge(
 
         return team_view()
 
+    def _resolve_team_lead_id() -> Optional[str]:
+        from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+
+        known = getattr(getattr(agent, "known_agents", None), "agent_map", None)
+        if isinstance(known, Mapping):
+            for candidate_id, entry in sorted(known.items()):
+                if getattr(entry, "is_team_lead", False) or getattr(entry, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
+                    cleaned = str(candidate_id).strip()
+                    if cleaned:
+                        return cleaned
+        team_agents = getattr(host, "team_agents", None)
+        if team_agents is not None and hasattr(team_agents, "live"):
+            try:
+                for item_id, item in sorted(team_agents.live().items()):
+                    if getattr(item, "is_lead", False) or getattr(item, "agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
+                        cleaned = str(item_id).strip()
+                        if cleaned:
+                            return cleaned
+            except Exception:
+                pass
+        return None
+
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -8075,6 +8172,7 @@ def build_agent_protocol1_work_bridge(
         allowed_topologies_provider=_resolve_allowed_topologies,
         runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
         team_view_reader_provider=_resolve_team_view_reader,
+        team_lead_id_provider=_resolve_team_lead_id,
         task_info_lookup=getattr(agent.task_manager, "get_task_info", None),
         clock=clock,
         logger=agent_logger,

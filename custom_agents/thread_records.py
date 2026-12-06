@@ -29,6 +29,7 @@ from storage.thread_record_sql import (
     ThreadAuthorityUpdate,
     ThreadDelegationHolderUpdate,
     ThreadRecordChanges,
+    ThreadRoutingContext,
 )
 
 DEFAULT_THREAD_TOPOLOGY = "hub_and_spoke"
@@ -765,6 +766,51 @@ class ThreadRecordStore:
         )
         return row if isinstance(row, TaskThreadQuestionRow) else None
 
+    def get_routing_context(
+        self,
+        *,
+        task_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+    ) -> ThreadRoutingContext:
+        """Fetch record, child delegation, question, and optional parent topology in one DB round trip (C22)."""
+
+        getter = getattr(self._store, "get_task_thread_routing_context", None)
+        if callable(getter):
+            result = getter(
+                team_id=self._team_id,
+                owner_agent_id=self._owner_agent_id,
+                task_id=task_id,
+                question_id=question_id,
+            )
+            if isinstance(result, ThreadRoutingContext):
+                return result
+        record = (
+            self._store.get_task_thread_record(
+                team_id=self._team_id,
+                owner_agent_id=self._owner_agent_id,
+                task_id=task_id,
+            )
+            if task_id
+            else None
+        )
+        delegation = self.get_delegation_by_child(task_id) if task_id else None
+        question = self.get_question(question_id) if question_id else None
+        parent_topology: Optional[str] = None
+        if record is None and delegation is not None:
+            parent_row = self._store.get_task_thread_record(
+                team_id=self._team_id,
+                owner_agent_id=self._owner_agent_id,
+                task_id=delegation.parent_task_id,
+            )
+            if parent_row is not None:
+                parent_topology = parent_row.topology
+        return ThreadRoutingContext(
+            record=record,
+            delegation=delegation,
+            question=question,
+            parent_topology=parent_topology,
+        )
+
     def build_delegation_row(
         self,
         *,
@@ -832,6 +878,7 @@ __all__ = [
     "ThreadDelegationHolderUpdate",
     "ThreadRecordChanges",
     "ThreadRecordStore",
+    "ThreadRoutingContext",
     "build_custody_confirmed_authority_changes",
     "build_subtask_thread_changes",
     "build_task_query_thread_changes",

@@ -1431,3 +1431,254 @@ def test_task_probe_preserves_requester_kinds_fixed_rule_1(tmp_path: Path) -> No
     task_info = fake_agent.task_manager.get_task_info("sub_probe_1")
     assert _may_probe_task(fake_agent, lead_probe, "sub_probe_1", task_info) is True
     assert _may_probe_task(fake_agent, w2_probe, "sub_probe_1", task_info) is False
+
+
+# ---------------------------------------------------------------------------
+# 8. C20: Schedule-run & system-work worker report/escalation to lead vs sideways refusal
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c20_schedule_and_system_work_worker_report_and_escalation_to_lead_allowed_but_worker_refused(
+    tmp_path: Path,
+) -> None:
+    """C20: schedule_run and system_work workers sending task.report (worker_result) or task.question
+    (needs_user_input) to their team lead via send_agent_outbound are classified 'up' and allowed,
+    while the same frames sent to another worker are classified 'sideways' and refused."""
+
+    from custom_agents.protocol1_work import send_agent_outbound
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import (
+        ManagerEscalationContext,
+        MessageHeader,
+    )
+
+    clock = _Clock(NOW)
+    ids = _build_trust_identities(clock)
+    worker_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c20_worker.db"))
+    _seed_thread_record(
+        worker_store,
+        owner_agent_id="worker_1",
+        task_id="sched_c20",
+        root_task_id="sched_c20",
+        parent_task_id=None,
+        origin="schedule_run",
+        requester_target="edge",
+        requester_id="web",
+        requester_role="scheduler",
+    )
+    _seed_thread_record(
+        worker_store,
+        owner_agent_id="worker_1",
+        task_id="sys_c20",
+        root_task_id="sys_c20",
+        parent_task_id=None,
+        origin="system_work",
+        requester_target="edge",
+        requester_id="web",
+        requester_role="scheduler",
+    )
+
+    roster_reader = SimpleNamespace(
+        roster_agent=lambda aid: SimpleNamespace(
+            agent_id=aid,
+            role="lead" if aid == "lead_1" else "worker",
+        )
+        if aid in {"lead_1", "worker_1", "worker_2"}
+        else None,
+        snapshot=lambda: SimpleNamespace(
+            roster={
+                "lead_1": SimpleNamespace(agent_id="lead_1", role="lead"),
+                "worker_1": SimpleNamespace(agent_id="worker_1", role="worker"),
+                "worker_2": SimpleNamespace(agent_id="worker_2", role="worker"),
+            }
+        ),
+    )
+
+    worker_bridge, worker_js, _ = _make_bridge(
+        tmp_path,
+        name="c20_bridge.db",
+        agent_id="worker_1",
+        agent_role="worker",
+        identity=ids["w1"],
+        clock=clock,
+        runtime_state_store=worker_store,
+        team_view_reader=roster_reader,
+    )
+
+    worker_agent = SimpleNamespace(
+        id="worker_1",
+        team_id=TEAM,
+        is_team_lead=False,
+        named_agent_type="Researcher",
+        named_agent_type_queue_map={"TeamArchitect": f"{TEAM}_TeamArchitect"},
+        known_agents=SimpleNamespace(
+            agent_map={
+                "lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect"),
+            }
+        ),
+        _protocol1_work_bridge=worker_bridge,
+        team_comms=None,
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+    )
+
+    for source_task_id, esc_prefix in (("sched_c20", "sched"), ("sys_c20", "sys")):
+        # 1. worker_result -> task.report to lead_1 via send_agent_outbound -> ALLOWED ('up')
+        report_task = Task(
+            task_id=f"rep_{esc_prefix}_1",
+            parent_task_id=source_task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=f"Maintenance report for {source_task_id}",
+        )
+        report_meta = MessageMeta(
+            manager_escalation=ManagerEscalationContext(
+                escalation_type="worker_result",
+                source_task_id=source_task_id,
+                source_agent_id="worker_1",
+            )
+        )
+        await send_agent_outbound(
+            worker_agent,
+            routing_key=f"{TEAM}_TeamArchitect",
+            message=MessageEnvelope(
+                msg_header=MessageHeader(
+                    from_agent_id="worker_1",
+                    to_routing_path=f"{TEAM}_TeamArchitect",
+                    team_id=TEAM,
+                ),
+                msg_content=report_task,
+                msg_meta=report_meta,
+            ),
+        )
+
+        # 2. needs_user_input -> task.question to lead_1 via send_agent_outbound -> ALLOWED ('up')
+        esc_task = Task(
+            task_id=f"esc_{esc_prefix}_1",
+            parent_task_id=source_task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=f"Need user decision for {source_task_id}",
+        )
+        esc_meta = MessageMeta(
+            manager_escalation=ManagerEscalationContext(
+                escalation_type="needs_user_input",
+                source_task_id=source_task_id,
+                source_agent_id="worker_1",
+            )
+        )
+        await send_agent_outbound(
+            worker_agent,
+            routing_key=f"{TEAM}_TeamArchitect",
+            message=MessageEnvelope(
+                msg_header=MessageHeader(
+                    from_agent_id="worker_1",
+                    to_routing_path=f"{TEAM}_TeamArchitect",
+                    team_id=TEAM,
+                ),
+                msg_content=esc_task,
+                msg_meta=esc_meta,
+            ),
+        )
+
+    published_kinds = [hdrs.get("UA-Kind") for _s, _b, hdrs in worker_js.published]
+    assert published_kinds == ["task.report", "task.question", "task.report", "task.question"]
+
+    # 3. Same frames sent to another worker (worker_2) are STILL refused ('sideways')!
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await worker_bridge.send_task_report(
+            recipient_agent_id="worker_2",
+            worker_result_task=Task(
+                task_id="rep_sideways",
+                parent_task_id="sched_c20",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Sideways report",
+            ),
+            source_task_id="sched_c20",
+            summary="Sideways report",
+        )
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await worker_bridge.send_agent_task_question(
+            recipient_agent_id="worker_2",
+            query=TaskQuery(
+                task_query_id="q_sched_sideways",
+                parent_task_id="sched_c20",
+                query_type=MessageMetaType.REQUEST,
+                message="Sideways question",
+            ),
+            task_id="sched_c20",
+        )
+
+
+# ---------------------------------------------------------------------------
+# 9. C22: Single-connection batched routing-context lookup
+# ---------------------------------------------------------------------------
+
+
+def test_c22_batched_routing_context_loads_in_one_call_and_only_reads_parent_when_needed(
+    tmp_path: Path,
+) -> None:
+    """C22: ThreadRecordStore.get_routing_context fetches record, delegation, and question in one
+    connection and reads parent topology only when the task's own record is absent."""
+
+    store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c22.db"))
+    _seed_thread_record(
+        store,
+        owner_agent_id="lead_1",
+        task_id="root_c22",
+        root_task_id="root_c22",
+        origin="person_request",
+        requester_target="edge",
+        requester_id="web",
+        requester_role="gateway",
+    )
+    now_iso = format_timestamp(NOW)
+    store.save_task_runtime(
+        owner_agent_id="lead_1",
+        owner_agent_name="lead_1",
+        team_id=TEAM,
+        owner_named_agent_type="TeamArchitect",
+        runtime_state_json=RuntimeSnapshotV3(schema_version=3).model_dump_json(),
+        expect_existing=True,
+        thread_changes=ThreadRecordChanges(
+            upsert_delegations=(
+                TaskThreadDelegationRow(
+                    team_id=TEAM,
+                    owner_agent_id="lead_1",
+                    child_task_id="child_c22",
+                    parent_task_id="root_c22",
+                    target_kind="pool",
+                    target_id="Researcher",
+                    holder_agent_id="worker_1",
+                    status="open",
+                    opened_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            ),
+            upsert_questions=(
+                TaskThreadQuestionRow(
+                    team_id=TEAM,
+                    owner_agent_id="lead_1",
+                    question_id="q_c22",
+                    task_id="root_c22",
+                    direction="inbound",
+                    peer_target="agent",
+                    peer_id="worker_1",
+                    status="open",
+                    opened_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            ),
+        ),
+    )
+
+    ts = ThreadRecordStore(store, team_id=TEAM, owner_agent_id="lead_1")
+    ctx_root = ts.get_routing_context(task_id="root_c22", question_id="q_c22")
+    assert ctx_root.record is not None and ctx_root.record.task_id == "root_c22"
+    assert ctx_root.question is not None and ctx_root.question.question_id == "q_c22"
+    assert ctx_root.parent_topology is None
+
+    # Child task has no own record on lead_1, so get_routing_context resolves delegation + parent_topology in 1 connection.
+    ctx_child = ts.get_routing_context(task_id="child_c22")
+    assert ctx_child.record is None
+    assert ctx_child.delegation is not None and ctx_child.delegation.holder_agent_id == "worker_1"
+    assert ctx_child.parent_topology == DEFAULT_THREAD_TOPOLOGY
+

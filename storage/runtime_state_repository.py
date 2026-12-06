@@ -67,6 +67,7 @@ from .thread_record_sql import (
     ThreadAuthorityUpdate as ThreadAuthorityUpdate,
     ThreadDelegationHolderUpdate as ThreadDelegationHolderUpdate,
     ThreadRecordChanges as ThreadRecordChanges,
+    ThreadRoutingContext as ThreadRoutingContext,
     apply_thread_record_changes_on_conn,
     close_thread_delegation_on_conn,
     close_thread_question_on_conn,
@@ -77,6 +78,7 @@ from .thread_record_sql import (
     get_thread_delegation_by_child_on_conn,
     get_thread_question_on_conn,
     get_thread_record_on_conn,
+    get_thread_routing_context_on_conn,
     list_thread_delegations_on_conn,
     list_thread_questions_on_conn,
     list_thread_records_on_conn,
@@ -507,6 +509,15 @@ class RuntimeStateRepository(Protocol):
         owner_agent_id: str,
         question_id: str,
     ) -> Optional[TaskThreadQuestionRow]: ...
+
+    def get_task_thread_routing_context(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+    ) -> ThreadRoutingContext: ...
 
     def list_task_thread_questions(
         self,
@@ -2792,6 +2803,24 @@ class _RelationalRuntimeStateRepository:
                 self._dialect,
                 team_id=team_id,
                 owner_agent_id=owner_agent_id,
+                question_id=question_id,
+            )
+
+    def get_task_thread_routing_context(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+    ) -> ThreadRoutingContext:
+        with self._connect() as conn:
+            return get_thread_routing_context_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
                 question_id=question_id,
             )
 

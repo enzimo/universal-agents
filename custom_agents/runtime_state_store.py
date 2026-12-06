@@ -28,6 +28,7 @@ from storage.thread_record_sql import (
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
     ThreadRecordChanges,
+    ThreadRoutingContext,
 )
 
 
@@ -488,6 +489,21 @@ class RuntimeStateStore:
         return self._repository.get_task_thread_question(
             team_id=team_id,
             owner_agent_id=owner_agent_id,
+            question_id=question_id,
+        )
+
+    def get_task_thread_routing_context(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+    ) -> ThreadRoutingContext:
+        return self._repository.get_task_thread_routing_context(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
             question_id=question_id,
         )
 

@@ -1005,3 +1005,70 @@ def apply_thread_record_changes_on_conn(
                 owner_agent_id=owner_agent_id,
                 task_ids=changes.delete_task_ids,
             )
+
+
+@dataclass(frozen=True)
+class ThreadRoutingContext:
+    """Single-connection snapshot of thread-record rows needed by Layer 2/3 topology checks (C22)."""
+
+    record: Optional[TaskThreadRecordRow] = None
+    delegation: Optional[TaskThreadDelegationRow] = None
+    question: Optional[TaskThreadQuestionRow] = None
+    parent_topology: Optional[str] = None
+
+
+def get_thread_routing_context_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    task_id: Optional[str] = None,
+    question_id: Optional[str] = None,
+) -> ThreadRoutingContext:
+    """Fetch record, child delegation, question, and (only if needed) parent topology in one connection (C22)."""
+
+    record: Optional[TaskThreadRecordRow] = None
+    delegation: Optional[TaskThreadDelegationRow] = None
+    question: Optional[TaskThreadQuestionRow] = None
+    parent_topology: Optional[str] = None
+
+    if task_id:
+        record = get_thread_record_on_conn(
+            conn,
+            dialect,
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+        )
+        delegation = get_thread_delegation_by_child_on_conn(
+            conn,
+            dialect,
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            child_task_id=task_id,
+        )
+    if question_id:
+        question = get_thread_question_on_conn(
+            conn,
+            dialect,
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            question_id=question_id,
+        )
+    if record is None and delegation is not None:
+        b = dialect.bind
+        row = conn.execute(
+            f"SELECT topology FROM agent_task_thread_records "
+            f"WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}",
+            (team_id, owner_agent_id, delegation.parent_task_id),
+        ).fetchone()
+        if row is not None and row[0] is not None:
+            parent_topology = str(row[0])
+
+    return ThreadRoutingContext(
+        record=record,
+        delegation=delegation,
+        question=question,
+        parent_topology=parent_topology,
+    )

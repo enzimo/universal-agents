@@ -17,19 +17,24 @@ Three enforcement layers:
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from functools import lru_cache
 import inspect
 import logging
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 import yaml
 
 from custom_agents.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     ResolvedTarget,
+    TaskThreadDelegationRow,
+    TaskThreadQuestionRow,
     TaskThreadRecord,
+    TaskThreadRecordRow,
     ThreadRecordStore,
+    ThreadRoutingContext,
     effective_step2_topology,
     verified_sender_role_from_frame,
 )
@@ -227,7 +232,7 @@ def _extract_question_id_from_body(
 
 
 def _is_direct_person_given_record(
-    record: Optional[TaskThreadRecord],
+    record: Optional[TaskThreadRecord | TaskThreadRecordRow],
     *,
     kind: str,
     task_info: Any = None,
@@ -237,7 +242,9 @@ def _is_direct_person_given_record(
     if kind not in _DIRECT_PERSON_OUTPUT_KINDS:
         return False
     if record is not None:
-        return record.is_direct_person_given_work
+        if isinstance(record, TaskThreadRecord):
+            return record.is_direct_person_given_work
+        return record.parent_task_id is None and record.origin in {"schedule_run", "system_work"}
     if task_info is not None:
         origin = str(getattr(task_info, "protocol1_origin", "") or "").strip()
         parent_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
@@ -246,19 +253,137 @@ def _is_direct_person_given_record(
     return False
 
 
+async def load_routing_context_async(
+    thread_store: Optional[ThreadRecordStore],
+    *,
+    task_id: Optional[str] = None,
+    question_id: Optional[str] = None,
+) -> ThreadRoutingContext:
+    """Load thread-record routing context in one batched DB call off the event loop (C22)."""
+
+    if thread_store is None or (not task_id and not question_id):
+        return ThreadRoutingContext()
+    return await asyncio.to_thread(
+        thread_store.get_routing_context,
+        task_id=task_id,
+        question_id=question_id,
+    )
+
+
+def _classify_agent_to_agent_edge(
+    *,
+    kind: str,
+    direction_context: Literal["outbound", "inbound"],
+    sender_role: str,
+    sender_agent_id: str,
+    target_agent_id: str,
+    target_role: Optional[str],
+    record: Optional[TaskThreadRecordRow],
+    delegation: Optional[TaskThreadDelegationRow],
+    question_row: Optional[TaskThreadQuestionRow],
+    custody_requester_matches: bool = False,
+) -> str:
+    """Single shared agent-to-agent edge classifier used by both Layer 2 and Layer 3 (C20).
+
+    Having one classifier keeps send-side and receive-side rules identical:
+    - In ``hub_and_spoke``, a worker sending an upward requester kind (``task.report``, ``task.result``,
+      etc.) or ``task.question`` to its team lead (``target_role == 'lead'``) is ALWAYS ``'up'``,
+      including for ``schedule_run`` and ``system_work`` tasks whose requester is ``edge``/``scheduler``.
+    - Sending those same frames to another worker (``target_role == 'worker'``) is ``'sideways'``
+      unless that worker is the verified requester/delegator of the task.
+    """
+
+    if kind == "task.request":
+        return DOWN if sender_role == "lead" else "sideways"
+
+    if _is_upward_requester_kind(kind) or kind == "task.question":
+        if target_role == "lead":
+            return "up"
+        if direction_context == "inbound":
+            if delegation is not None or custody_requester_matches:
+                return "up"
+            return "sideways"
+        # Outbound to non-lead or unknown-role target:
+        if record is not None:
+            if record.requester_target == "agent" and record.requester_id == target_agent_id:
+                return "up"
+            return "sideways"
+        if target_role == "worker":
+            return "sideways"
+        # Minimal unit-test send without thread record or roster; Layer 3 still verifies on receive.
+        return "up"
+
+    if kind == "task.answer":
+        if direction_context == "outbound":
+            if (
+                question_row is not None
+                and question_row.direction == "inbound"
+                and question_row.peer_id == target_agent_id
+            ):
+                return DOWN
+            if delegation is not None and (
+                delegation.holder_agent_id == target_agent_id
+                or delegation.target_id == target_agent_id
+            ):
+                return DOWN
+            if (
+                record is not None
+                and record.requester_target == "agent"
+                and record.requester_id == target_agent_id
+            ):
+                return "up"
+            return DOWN if sender_role == "lead" else "sideways"
+        # Inbound:
+        if (
+            question_row is not None
+            and question_row.direction == "outbound"
+            and question_row.peer_target == "agent"
+            and question_row.peer_id == sender_agent_id
+        ):
+            return DOWN if sender_role == "lead" else "up"
+        if (
+            record is not None
+            and record.requester_target == "agent"
+            and record.requester_id == sender_agent_id
+        ):
+            return DOWN
+        return DOWN if sender_role == "lead" else "sideways"
+
+    if _is_downward_control_kind(kind):
+        if sender_role == "lead":
+            return DOWN
+        if direction_context == "outbound":
+            return DOWN if delegation is not None else "sideways"
+        if (
+            (
+                record is not None
+                and record.requester_target == "agent"
+                and record.requester_id == sender_agent_id
+            )
+            or custody_requester_matches
+        ):
+            return DOWN
+        return "sideways"
+
+    return "sideways"
+
+
 def classify_outbound_publish(
     *,
     kind: str,
     sender_role: str,
     audience: Mapping[str, Any],
     body: Mapping[str, Any],
+    sender_agent_id: str = "",
     correlation: Optional[Mapping[str, Any]] = None,
     thread_store: Optional[ThreadRecordStore] = None,
+    routing_context: Optional[ThreadRoutingContext] = None,
     team_view_reader: Any = None,
+    resolved_team_lead_id: Optional[str] = None,
     task_info_lookup: Any = None,
     team_id: Optional[str] = None,
 ) -> RoutingDecision:
-    """Classify the topology edge for one outbound Protocol 1 frame at the Layer 2 publish gate (C03)."""
+    """Classify the topology edge for one outbound Protocol 1 frame at the Layer 2 publish gate (C03, C20)."""
 
     if kind not in KINDS:
         raise KeyError(f"Unknown protocol 1 kind {kind!r} in registry KINDS.")
@@ -278,24 +403,22 @@ def classify_outbound_publish(
     task_id = _extract_task_id_from_body(body, correlation)
     question_id = _extract_question_id_from_body(body, correlation)
 
-    record = thread_store.get(task_id) if (thread_store is not None and task_id) else None
-    delegation = (
-        thread_store.get_delegation_by_child(task_id)
-        if (thread_store is not None and task_id)
-        else None
-    )
-    question_row = (
-        thread_store.get_question(question_id)
-        if (thread_store is not None and question_id)
-        else None
-    )
+    ctx = routing_context
+    if ctx is None:
+        if thread_store is not None and (task_id or question_id):
+            ctx = thread_store.get_routing_context(task_id=task_id, question_id=question_id)
+        else:
+            ctx = ThreadRoutingContext()
+    record = ctx.record
+    delegation = ctx.delegation
+    question_row = ctx.question
     task_info = task_info_lookup(task_id) if (callable(task_info_lookup) and task_id) else None
 
-    topology = record.topology if record is not None else DEFAULT_THREAD_TOPOLOGY
-    if record is None and delegation is not None and thread_store is not None:
-        parent_rec = thread_store.get(delegation.parent_task_id)
-        if parent_rec is not None:
-            topology = parent_rec.topology
+    topology = (
+        record.topology
+        if record is not None
+        else (ctx.parent_topology or DEFAULT_THREAD_TOPOLOGY)
+    )
 
     given_by_person = _is_direct_person_given_record(record, kind=kind, task_info=task_info)
 
@@ -309,54 +432,25 @@ def classify_outbound_publish(
     elif target == "pool":
         edge = DOWN
     elif target == "agent":
-        target_roster = _read_roster_entry(team_view_reader, target_id) if (team_view_reader is not None and target_id) else None
-        target_roster_role = str(getattr(target_roster, "role", "") or "").strip().lower() if target_roster is not None else ""
-        if kind == "task.request":
-            edge = DOWN if sender_role == "lead" else "sideways"
-        elif _is_upward_requester_kind(kind):
-            if record is not None:
-                edge = (
-                    "up"
-                    if (record.requester_target == "agent" and record.requester_id == target_id)
-                    else "sideways"
-                )
-            elif target_roster_role == "worker":
-                edge = "sideways"
-            else:
-                # Without a local thread record (e.g. direct unit-test bridge send), treat agent-bound
-                # requester kinds as 'up' unless roster proves target is a worker; Layer 3 still verifies on receive.
-                edge = "up"
-        elif kind == "task.question":
-            if record is not None:
-                edge = (
-                    "up"
-                    if (record.requester_target == "agent" and record.requester_id == target_id)
-                    else "sideways"
-                )
-            elif target_roster_role == "worker":
-                edge = "sideways"
-            else:
-                edge = "up"
-        elif kind == "task.answer":
-            if question_row is not None and question_row.direction == "inbound" and question_row.peer_id == target_id:
-                edge = DOWN
-            elif delegation is not None and (
-                delegation.holder_agent_id == target_id or delegation.target_id == target_id
-            ):
-                edge = DOWN
-            elif record is not None and record.requester_target == "agent" and record.requester_id == target_id:
-                edge = "up"
-            elif sender_role == "lead":
-                edge = DOWN
-            else:
-                edge = "sideways"
-        elif _is_downward_control_kind(kind):
-            if delegation is not None or sender_role == "lead":
-                edge = DOWN
-            else:
-                edge = "sideways"
-        else:
-            edge = "sideways"
+        target_role: Optional[str] = None
+        if team_view_reader is not None and target_id:
+            target_roster = _read_roster_entry(team_view_reader, target_id)
+            raw_role = str(getattr(target_roster, "role", "") or "").strip().lower() if target_roster is not None else ""
+            if raw_role in {"lead", "worker"}:
+                target_role = raw_role
+        if target_role is None and resolved_team_lead_id and target_id == resolved_team_lead_id:
+            target_role = "lead"
+        edge = _classify_agent_to_agent_edge(
+            kind=kind,
+            direction_context="outbound",
+            sender_role=sender_role,
+            sender_agent_id=sender_agent_id,
+            target_agent_id=target_id,
+            target_role=target_role,
+            record=record,
+            delegation=delegation,
+            question_row=question_row,
+        )
     else:
         edge = "sideways"
 
@@ -562,41 +656,59 @@ async def enforce_inbound_topology_on_agent(
     resolved_task_id = task_id or _extract_task_id_from_body(body_map)
     resolved_question_id = question_id or _extract_question_id_from_body(body_map)
 
-    record = (
-        thread_store.get(resolved_task_id)
-        if (thread_store is not None and resolved_task_id)
-        else None
+    ctx = await load_routing_context_async(
+        thread_store,
+        task_id=resolved_task_id,
+        question_id=resolved_question_id,
     )
-    delegation = (
-        thread_store.get_delegation_by_child(resolved_task_id)
-        if (thread_store is not None and resolved_task_id)
-        else None
-    )
-    question_row = (
-        thread_store.get_question(resolved_question_id)
-        if (thread_store is not None and resolved_question_id)
-        else None
-    )
+    record = ctx.record
+    delegation = ctx.delegation
+    question_row = ctx.question
 
-    topology = record.topology if record is not None else DEFAULT_THREAD_TOPOLOGY
-    if record is None and delegation is not None and thread_store is not None:
-        parent_rec = thread_store.get(delegation.parent_task_id)
-        if parent_rec is not None:
-            topology = parent_rec.topology
+    topology = (
+        record.topology
+        if record is not None
+        else (ctx.parent_topology or DEFAULT_THREAD_TOPOLOGY)
+    )
 
     norm_receiver_role = "lead" if str(receiver_role or "").strip().lower() == "lead" else "worker"
-    edge = _classify_inbound_agent_edge(
+    custody_requester_matches = False
+    if team_custody_repo is not None and team_id and resolved_task_id:
+        need_upward_custody = (
+            (_is_upward_requester_kind(kind) or kind == "task.question")
+            and norm_receiver_role != "lead"
+            and delegation is None
+        )
+        need_downward_custody = (
+            _is_downward_control_kind(kind)
+            and sender_role != "lead"
+            and not (
+                record is not None
+                and record.requester_target == "agent"
+                and record.requester_id == sender_agent_id
+            )
+        )
+        if need_upward_custody or need_downward_custody:
+            custody_row = await asyncio.to_thread(team_custody_repo.get, team_id, resolved_task_id)
+            expected_req = receiver_agent_id if need_upward_custody else sender_agent_id
+            if (
+                custody_row is not None
+                and custody_row.requester_target == "agent"
+                and custody_row.requester_id == expected_req
+            ):
+                custody_requester_matches = True
+
+    edge = _classify_agent_to_agent_edge(
         kind=kind,
+        direction_context="inbound",
         sender_role=sender_role,
         sender_agent_id=sender_agent_id,
-        receiver_agent_id=receiver_agent_id,
-        receiver_role=norm_receiver_role,
+        target_agent_id=receiver_agent_id,
+        target_role=norm_receiver_role,
         record=record,
         delegation=delegation,
         question_row=question_row,
-        team_custody_repo=team_custody_repo,
-        team_id=team_id,
-        task_id=resolved_task_id,
+        custody_requester_matches=custody_requester_matches,
     )
 
     active_topology = effective_step2_topology(topology, logger=logger, task_id=resolved_task_id)
@@ -624,80 +736,6 @@ async def enforce_inbound_topology_on_agent(
         topology=active_topology,
         sender_role=sender_role,
     )
-
-
-def _classify_inbound_agent_edge(
-    *,
-    kind: str,
-    sender_role: str,
-    sender_agent_id: str,
-    receiver_agent_id: str,
-    receiver_role: str,
-    record: Optional[TaskThreadRecord],
-    delegation: Any,
-    question_row: Any,
-    team_custody_repo: Any,
-    team_id: Optional[str],
-    task_id: Optional[str],
-) -> str:
-    if kind == "task.request":
-        return DOWN if sender_role == "lead" else "sideways"
-
-    if _is_upward_requester_kind(kind) or kind == "task.question":
-        if delegation is not None:
-            return "up"
-        if receiver_role == "lead":
-            # Lead receiving a worker result/report/question for a task delegated by this lead
-            # (or an earlier lead it replaced); holder/delegation authorization still runs next.
-            return "up"
-        if team_custody_repo is not None and team_id and task_id:
-            custody_row = team_custody_repo.get(team_id, task_id)
-            if (
-                custody_row is not None
-                and custody_row.requester_target == "agent"
-                and custody_row.requester_id == receiver_agent_id
-            ):
-                return "up"
-        return "sideways"
-
-    if kind == "task.answer":
-        if (
-            question_row is not None
-            and question_row.direction == "outbound"
-            and question_row.peer_target == "agent"
-            and question_row.peer_id == sender_agent_id
-        ):
-            return DOWN if sender_role == "lead" else "up"
-        if (
-            record is not None
-            and record.requester_target == "agent"
-            and record.requester_id == sender_agent_id
-        ):
-            return DOWN
-        if sender_role == "lead":
-            return DOWN
-        return "sideways"
-
-    if _is_downward_control_kind(kind):
-        if (
-            record is not None
-            and record.requester_target == "agent"
-            and record.requester_id == sender_agent_id
-        ):
-            return DOWN
-        if team_custody_repo is not None and team_id and task_id:
-            custody_row = team_custody_repo.get(team_id, task_id)
-            if (
-                custody_row is not None
-                and custody_row.requester_target == "agent"
-                and custody_row.requester_id == sender_agent_id
-            ):
-                return DOWN
-        if sender_role == "lead":
-            return DOWN
-        return "sideways"
-
-    return "sideways"
 
 
 async def enforce_inbound_topology_on_gateway(
@@ -905,6 +943,7 @@ __all__ = [
     "enforce_inbound_topology_on_agent",
     "enforce_inbound_topology_on_gateway",
     "enforce_outbound_topology",
+    "load_routing_context_async",
     "load_topology_contact_texts",
     "render_topology_contact_paragraph",
     "resolve_rule_target",
