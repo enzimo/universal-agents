@@ -901,7 +901,7 @@ def test_c30_new_task_cursor_anchoring_newest_first_display_and_sql_scoped_event
 
 @pytest.mark.asyncio
 async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancelled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """C31: When worker W asks lead L about child C and then finishes (task.result) or is
     cancelled (cancel_delegated_task) without L answering, owed_question:<qid> closes so L's
@@ -1006,7 +1006,8 @@ async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancell
     s2 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="child-can-2", task_id="root-c31")
     assert s2 is not None and s2.state == "cancelled"
 
-    # 4. C31 outbound close fails closed on persistent storage failure instead of silently leaving wait open
+    # 4. C36: Outbound ledger effect failure after publish NEVER raises (prevents duplicate wire sends);
+    # it retries once, logs agent_work_ledger_outbound_effect_failed at ERROR, and returns the real PublishAttemptResult.
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
     from custom_transport.protocol1.durable_outbox import PublishAttemptResult
 
@@ -1028,32 +1029,32 @@ async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancell
     br._blob_store = None
     br._identity_provider = lambda: SimpleNamespace(installation="inst-1", runtime="rt-lead")  # type: ignore[assignment,return-value]
 
+    pub_calls = {"count": 0}
+
     async def _ok_pub(**_k: Any) -> PublishAttemptResult:
+        pub_calls["count"] += 1
         return PublishAttemptResult(entry=SimpleNamespace(message_id="m-out"), status="published", published=True)  # type: ignore[arg-type]
 
     br._enqueue_and_publish_checked = _ok_pub  # type: ignore[method-assign]
-    orig_apply = store.apply_work_ledger_changes
+    apply_calls = {"count": 0}
 
     def _always_fail(*_a: Any, **_k: Any) -> Any:
+        apply_calls["count"] += 1
         raise RuntimeError("sqlite_busy_outbound")
 
     monkeypatch.setattr(store, "apply_work_ledger_changes", _always_fail)
-    with pytest.raises(RuntimeError, match="sqlite_busy_outbound"):
-        await br.send_task_answer(
+    with caplog.at_level(logging.ERROR):
+        pub_res = await br.send_task_answer(
             recipient_agent_id="worker-1",
             question_id="q-out-fail",
             task_id="child-res-1",
             text="Here is the answer",
         )
-    # After DB recovers, retry closes owed_question:q-out-fail cleanly!
-    monkeypatch.setattr(store, "apply_work_ledger_changes", orig_apply)
-    await br.send_task_answer(
-        recipient_agent_id="worker-1",
-        question_id="q-out-fail",
-        task_id="child-res-1",
-        text="Here is the answer",
-    )
-    assert ledger.list_waits(task_id="root-c31", open_only=True) == []
+    assert pub_res.published is True
+    assert pub_calls["count"] == 1
+    assert apply_calls["count"] == 2
+    assert "agent_work_ledger_outbound_effect_failed" in caplog.text
+    assert any(r.levelno == logging.ERROR and "agent_work_ledger_outbound_effect_failed" in r.getMessage() for r in caplog.records)
 
 
 def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_and_digest_sources(
@@ -1164,3 +1165,181 @@ def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_a
     with caplog.at_level(logging.WARNING):
         build_work_ledger_digest_for_agent(fake_agent, req_obj)
     assert "work_ledger_root_task_resolve_failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_retry_on_bad_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C37: Verify _execute_turn_action_record resolves DelegateTaskAction(attachment_ids=['A1'])
+    to the raw attachment id when calling _create_subtask_request, and _schedule_turn_action_recovery
+    treats LabelIntentError as non-retryable while surfacing valid_labels in failure_report."""
+
+    from custom_agents.label_intent import LabelIntentError
+    from custom_agents.turn_action_outbox_runtime import (
+        _execute_turn_action_record,
+        _schedule_turn_action_recovery,
+    )
+    from custom_agents.structured_llm_messages import DelegateTaskAction, StructuredTaskPayload
+    from custom_messages.contracts.envelope_v1 import CommsMessage
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "c37.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+    ledger.register_task(task_id="root-1", root_task_id="root-1", person_ref="person-a")
+    ledger.allocate_label(
+        task_id="root-1",
+        label_kind=LABEL_KIND_ATTACHMENT,
+        record_id="att-img-1",
+        summary="chart.png",
+    )
+
+    class _SyncOps:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    seen_attachment_ids: list[Any] = []
+    captured_failure_reports: list[dict[str, Any]] = []
+
+    class _StopAfterCreate(RuntimeError):
+        pass
+
+    async def _fake_create_subtask(_comms: Any, *, attachment_ids: Any = None) -> Any:
+        seen_attachment_ids.append(attachment_ids)
+        raise _StopAfterCreate("captured")
+
+    action_ok = DelegateTaskAction(
+        target_named_agent_type="ResearchAgent",
+        task=StructuredTaskPayload(task_type=MessageMetaType.REQUEST, problem_statement="Analyze chart"),
+        attachment_ids=["A1"],
+    )
+    incoming_task = Task(task_id="root-1", task_type=MessageMetaType.REQUEST, problem_statement="Parent")
+    outgoing_task = Task(
+        task_id="sub-tmp",
+        parent_task_id="root-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Analyze chart",
+    )
+    comms = CommsMessage(
+        header=MessageHeader(from_agent_id="lead-1", to_routing_path="ResearchAgent", agent_signature=""),
+        msg_content=outgoing_task,
+        msg_meta=MessageMeta(to_named_agent_type="ResearchAgent"),
+    )
+
+    def _make_record(action: DelegateTaskAction) -> Any:
+        return SimpleNamespace(
+            action_id="act-1",
+            batch_id="batch-1",
+            source_task_id="root-1",
+            action_index=0,
+            action_type="delegate_task",
+            phase="persist",
+            attempt_count=1,
+            recoverability="automatic_retry",
+            target_route="ResearchAgent",
+            message_id="msg-1",
+            side_effects={},
+            action_payload_json=action.model_dump_json(),
+        )
+
+    async def _noop_suppress(**_k: Any) -> None:
+        return None
+
+    async def _identity_defaults(c: Any, _inc: Any) -> Any:
+        return c
+
+    fake_tm = SimpleNamespace(
+        runtime_state_store=store,
+        operations_runtime=_SyncOps(),
+        resolve_root_task_id=lambda tid: tid,
+        mark_turn_action_record=lambda *a, **k: captured_failure_reports.append(k.get("failure_report"))
+        if k.get("failure_report") is not None
+        else None,
+        get_turn_action_record=lambda _aid: _make_record(action_ok),
+        block_turn_actions_after=lambda *_a, **_k: None,
+        mark_turn_action_batch_status=lambda *_a, **_k: None,
+        append_history_entry=lambda *_a, **_k: None,
+        update_main_task_state=lambda *_a, **_k: None,
+        enqueue_turn_action_recovery_prompt=lambda *_a, **_k: None,
+    )
+    fake_self = SimpleNamespace(
+        id="lead-1",
+        name="Lead",
+        team_id="team-1",
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        instance_config_path=None,
+        named_agent_type_queue_map={"ResearchAgent": "work.pool.ResearchAgent"},
+        _agent_id_by_name={},
+        task_manager=fake_tm,
+        _logger=logging.getLogger("test.c37"),
+        _comms_message_from_turn_action=lambda _act: comms,
+        _apply_runtime_content_defaults=_identity_defaults,
+        _validate_task_turn_llm_output=lambda **_k: None,
+        _parsed_comms_routing_snapshot=lambda _c, _h: {},
+        _validate_outbound_request_routing=lambda **_k: None,
+        _suppress_post_activation_plan_bypass=_noop_suppress,
+        _create_subtask_request=_fake_create_subtask,
+        _turn_action_outbox_int=lambda _k, default: default,
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
+
+    # 1. Valid short label A1 resolves to att-img-1 before _create_subtask_request!
+    with pytest.raises(_StopAfterCreate):
+        await _execute_turn_action_record(
+            fake_self,
+            record_id="act-1",
+            action=action_ok,
+            incoming_content=incoming_task,
+            incoming_header=MessageHeader(from_agent_id="edge-1", to_routing_path="lead-1", agent_signature=""),
+            incoming_meta=MessageMeta(),
+        )
+    assert seen_attachment_ids == [["att-img-1"]]
+
+    # 2. Unknown label A99 raises LabelIntentError with valid_labels=['A1']
+    action_bad = DelegateTaskAction(
+        target_named_agent_type="ResearchAgent",
+        task=StructuredTaskPayload(task_type=MessageMetaType.REQUEST, problem_statement="Analyze chart"),
+        attachment_ids=["A99"],
+    )
+    with pytest.raises(LabelIntentError) as exc_info:
+        await _execute_turn_action_record(
+            fake_self,
+            record_id="act-1",
+            action=action_bad,
+            incoming_content=incoming_task,
+            incoming_header=MessageHeader(from_agent_id="edge-1", to_routing_path="lead-1", agent_signature=""),
+            incoming_meta=MessageMeta(),
+        )
+    assert "A1" in exc_info.value.valid_labels
+
+    # 3. _schedule_turn_action_recovery skips automatic_retry for LabelIntentError, routes
+    # directly into model_recovery, and includes valid_labels in failure_report!
+    from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+
+    marked_statuses: list[str] = []
+    marked_recoverabilities: list[str] = []
+    fake_tm.mark_turn_action_record = lambda _aid, **k: (
+        marked_statuses.append(str(k.get("status") or "")),
+        marked_recoverabilities.append(str(k.get("recoverability") or "")),
+        captured_failure_reports.append(k["failure_report"]) if "failure_report" in k else None,
+    )
+    fake_tm.get_turn_action_batch = lambda _bid: SimpleNamespace(inline_recovery_attempt_count=0)
+    fake_tm.build_turn_action_recovery_brief = lambda _bid: "recovery brief"
+    fake_tm.append_runtime_resume_directive = lambda *_a, **_k: None
+    fake_tm.get_task_plan_id = lambda _tid: None
+    fake_tm.enqueue_task = lambda *_a, **_k: None
+    with pytest.raises(TurnActionRecoveryScheduled):
+        await _schedule_turn_action_recovery(
+            fake_self,
+            batch_id="batch-1",
+            action_id="act-1",
+            exc=exc_info.value,
+        )
+    assert "retry_scheduled" not in marked_statuses
+    assert "failed_recoverable" in marked_statuses
+    assert "model_recovery" in marked_recoverabilities
+    assert any(
+        r.get("valid_labels") == ["A1"] and r.get("error_code") == "unknown_label"
+        for r in captured_failure_reports
+        if isinstance(r, dict)
+    )

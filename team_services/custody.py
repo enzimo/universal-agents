@@ -33,7 +33,7 @@ import contextlib
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.encoding import format_timestamp
@@ -959,6 +959,32 @@ class TeamCustodyService:
                     return (fact_entry,)
             return ()
 
+        def _build_pending_withdrawals(
+            rec: TeamTaskCustodyRecord,
+            access_request_ids: Sequence[str],
+        ) -> Sequence[NewDurableOutboxEntry]:
+            # C34: Deliver deferred access.decision(withdrawn, by='lead') atomically upon claim.
+            out_entries: list[NewDurableOutboxEntry] = []
+            for req_id in access_request_ids:
+                out_entries.append(
+                    outbox.prepare_entry(
+                        kind="access.decision",
+                        team=self._team_id,
+                        body={
+                            "request_id": req_id,
+                            "task_id": rec.task_id,
+                            "status": {"state": "withdrawn", "by": "lead"},
+                        },
+                        audience=audience,
+                        correlation={
+                            "request_id": req_id,
+                            "task_id": rec.task_id,
+                            "holder_agent_id": claimant_agent_id,
+                        },
+                    )
+                )
+            return out_entries
+
         def _build_moved(rec: TeamTaskCustodyRecord, reason: str) -> NewDurableOutboxEntry:
             moved_body: dict[str, Any] = {
                 "task_id": rec.task_id,
@@ -1006,6 +1032,7 @@ class TeamCustodyService:
             replay_admission=delivery.admission,
             build_confirmed_outbox=_build_confirmed,
             build_confirmed_extra_outbox=_build_confirmed_extra,
+            build_pending_withdrawal_outbox=_build_pending_withdrawals,
             build_moved_outbox=_build_moved,
         )
 

@@ -1663,6 +1663,8 @@ class TaskOperations:
             return _message_reply("not_found", "Access request storage is unavailable.")
 
         access_repo = self._access_repository
+        cmd_request_id = str(body["request_id"]).strip()
+        withdraw_tag = f"[lead_withdraw:{cmd_request_id}]"
 
         def _load_and_withdraw() -> tuple[dict[str, Any], Optional[Any]]:
             req = access_repo.get_request(access_request_id)
@@ -1698,16 +1700,23 @@ class TaskOperations:
                     None,
                 )
             if req.status is not AccessRequestStatus.WAITING:
+                # C34: Recognize an interrupted retry of THIS exact request_id so delivery
+                # completes before once.final stores the reply.
+                if req.status is AccessRequestStatus.WITHDRAWN and str(req.decision_note or "").startswith(
+                    withdraw_tag
+                ):
+                    return ({"outcome": "ok", "state": "withdrawn"}, req)
                 decided = _ACCESS_DECIDED_STATES.get(req.status, "withdrawn")
                 return (
                     {"outcome": "ok", "state": "already_decided", "decided_state": decided},
                     None,
                 )
             now_dt = self._clock()
+            tagged_note = f"{withdraw_tag} {reason}"[:500]
             withdrawn_req = req.model_copy(
                 update={
                     "status": AccessRequestStatus.WITHDRAWN,
-                    "decision_note": reason,
+                    "decision_note": tagged_note,
                     "decided_at_utc": now_dt,
                 }
             )
@@ -1715,6 +1724,12 @@ class TaskOperations:
                 finished = access_repo.finish_request(withdrawn_req)
             except AccessStoreConflict:
                 latest = access_repo.get_request(access_request_id)
+                if (
+                    latest is not None
+                    and latest.status is AccessRequestStatus.WITHDRAWN
+                    and str(latest.decision_note or "").startswith(withdraw_tag)
+                ):
+                    return ({"outcome": "ok", "state": "withdrawn"}, latest)
                 latest_state = (
                     _ACCESS_DECIDED_STATES.get(latest.status, "withdrawn")
                     if latest is not None
@@ -1727,12 +1742,13 @@ class TaskOperations:
             return ({"outcome": "ok", "state": "withdrawn"}, finished)
 
         reply, withdrawn_record = await asyncio.to_thread(_load_and_withdraw)
-        final_reply = await asyncio.to_thread(once.final, reply)
+        # C34: Deliver access.decision + ledger.fact BEFORE storing once.final so a failure
+        # or crash leaves the command unstored and a retry with the same request_id delivers both!
         if withdrawn_record is not None and self._access_decisions is not None:
             deliver_fn = getattr(self._access_decisions, "deliver_lead_withdrawal", None)
             if callable(deliver_fn):
                 await deliver_fn(withdrawn_record, lead_agent_id=lead_agent_id)
-        return final_reply
+        return await asyncio.to_thread(once.final, reply)
 
 
 __all__ = [

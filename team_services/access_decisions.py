@@ -753,14 +753,20 @@ class TeamAccessDecisionService:
                 request.request_id,
             )
             return 0
+        unclaimed_task_id: Optional[str] = None
         try:
             resolved = await self._resolve_waiting_holder(request)
         except DeferDelivery as exc:
-            self._logger.warning(
-                "Waiting task for withdrawn access request is temporarily unclaimed; skipping immediate access.decision. "
-                "event=team_access_withdraw_holder_unclaimed team=%s request_id=%s reason=%s",
+            # C34: Do not drop access.decision when the task is QUEUED or HANDED_BACK; persist a
+            # durable pending-withdrawal marker so TeamCustodyService.handle_task_claimed delivers
+            # access.decision(withdrawn, by='lead') atomically the moment a holder claims the task.
+            unclaimed_task_id = valid_record_id(request.task_id) if request.task_id else None
+            self._logger.info(
+                "Waiting task for withdrawn access request is currently unclaimed; persisting durable pending delivery until next claim. "
+                "event=team_access_withdraw_holder_deferred team=%s request_id=%s task_id=%s reason=%s",
                 self._team_id,
                 request.request_id,
+                unclaimed_task_id or "-",
                 exc.reason,
             )
             resolved = None
@@ -795,6 +801,14 @@ class TeamAccessDecisionService:
                     },
                 )
             )
+        elif unclaimed_task_id is not None:
+            await asyncio.to_thread(
+                self._custody_repository.record_pending_access_withdrawal,
+                team_id=self._team_id,
+                access_request_id=request.request_id,
+                task_id=unclaimed_task_id,
+                lead_agent_id=lead_agent_id,
+            )
         valid_lead = valid_agent_id(lead_agent_id)
         if valid_lead is not None:
             fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
@@ -811,12 +825,16 @@ class TeamAccessDecisionService:
 
         if not entries_to_commit:
             return 0
-        stored_entries = await asyncio.to_thread(outbox.repository.enqueue_many, entries_to_commit)
+        stored_entries = await asyncio.to_thread(
+            outbox.repository.enqueue_many,
+            entries_to_commit,
+            deduplicate_unsent=True,
+        )
         publish_entry = getattr(outbox, "publish_entry", None)
         if callable(publish_entry):
             for stored in stored_entries:
                 try:
-                    await publish_entry(stored)
+                    await publish_entry(stored.message_id)
                 except Exception as exc:
                     self._logger.warning(
                         "Immediate publish failed after atomic access.withdraw outbox commit; drainer will retry. "

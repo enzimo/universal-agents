@@ -1034,12 +1034,21 @@ async def _schedule_turn_action_recovery(
     )
 
     # Another attempt would meet the same refusal (custom_agents.turn_action_refusal or Layer 2 topology guard, C28).
+    # Short-label intent errors (C37) cannot succeed on blind automatic_retry either, so skip automatic_retry
+    # and go directly into model recovery with ``valid_labels`` attached to ``failure_report``.
+    from custom_agents.label_intent import LabelIntentError
     from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
+
+    is_label_intent_error = isinstance(exc, LabelIntentError)
+    if is_label_intent_error:
+        failure_report["error_code"] = exc.code
+        failure_report["valid_labels"] = list(exc.valid_labels)
 
     refused = isinstance(exc, (TurnActionRefused, TopologyEdgeNotAllowedError))
     automatic_retry_phases = {"persist", "publish", "post_publish_finalize"}
     if (
         not refused
+        and not is_label_intent_error
         and record.recoverability == "automatic_retry"
         and record.phase in automatic_retry_phases
         and record.attempt_count < max_auto_attempts

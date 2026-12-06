@@ -2788,11 +2788,14 @@ class AgentProtocol1WorkBridge:
         event_id: str,
         task_id: Optional[str] = None,
     ) -> None:
-        """Apply an outbound Step 3 registry-driven WorkLedger effect fail-closed with bounded retry (C26, C31).
+        """Apply an outbound Step 3 registry-driven WorkLedger effect with bounded retry (C26, C31, C36).
 
-        Outbound outbox entries are idempotent by correlation/idempotency key, so propagating
-        persistent storage errors lets the caller retry without duplicating wire frames instead
-        of silently leaving an ``owed_question`` wait stuck open forever.
+        Called only after the outbound wire frame has already been published (or accepted by the
+        outbox), so this helper must never raise into the sender: propagating an exception after
+        publish could cause a caller to retry with a fresh idempotency key and emit duplicate wire
+        frames. On transient SQLite errors we retry once, then log at ERROR with full context and
+        return cleanly so callers receive the real ``PublishAttemptResult``; any still-open
+        ``owed_question`` wait is subsequently closed when the child finishes or is cancelled (C31).
         """
 
         from custom_agents.work_ledger_effects import build_ledger_effect_changes
@@ -2823,17 +2826,16 @@ class AgentProtocol1WorkBridge:
                 last_exc = exc
                 if attempt == 0:
                     await asyncio.sleep(0.05)
-        self._logger.warning(
-            "WorkLedger outbound registry effect failed after retry; propagating for caller retry. "
-            "event=agent_work_ledger_outbound_effect_failed agent_id=%s kind=%s task_id=%s event_id=%s error=%s",
+        self._logger.error(
+            "WorkLedger outbound registry effect failed after retry; keeping published wire result "
+            "without re-sending. event=agent_work_ledger_outbound_effect_failed agent_id=%s "
+            "kind=%s task_id=%s event_id=%s error=%s",
             self.agent_id,
             kind,
             task_id or "-",
             event_id,
             last_exc,
         )
-        assert last_exc is not None
-        raise last_exc
 
     async def _handle_delegated_task_result(
         self,

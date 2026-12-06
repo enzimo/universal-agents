@@ -542,15 +542,39 @@ class Protocol1DurableOutboxRepository:
     def enqueue_many(
         self,
         entries: Sequence[NewDurableOutboxEntry],
+        *,
+        deduplicate_unsent: bool = False,
     ) -> list[DurableOutboxEntry]:
-        """Atomically persist multiple outbox entries in a single transaction (C07)."""
+        """Atomically persist multiple outbox entries in a single transaction (C07, C34)."""
 
         if not entries:
             return []
+        p = self.dialect.bind
         stored: list[DurableOutboxEntry] = []
         with self._connect() as conn:
             conn.begin_write()
             for item in entries:
+                if deduplicate_unsent:
+                    existing = conn.execute(
+                        f"""SELECT {_SELECT_COLUMNS}
+                            FROM protocol1_durable_outbox
+                            WHERE owner_scope = {p} AND team_id = {p} AND kind = {p}
+                              AND primary_idempotency_key = {p}
+                              AND status IN ({p}, {p})
+                            ORDER BY created_at_utc ASC, message_id ASC
+                            LIMIT 1""",
+                        (
+                            item.owner_scope,
+                            item.team_id,
+                            item.kind,
+                            item.primary_idempotency_key,
+                            _ACTIVE_STATUSES[0],
+                            _ACTIVE_STATUSES[1],
+                        ),
+                    ).fetchone()
+                    if existing is not None:
+                        stored.append(_row_to_entry(existing))
+                        continue
                 stored.append(self._insert_entry_on_conn(conn, item))
             conn.commit()
         return stored

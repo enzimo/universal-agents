@@ -73,6 +73,7 @@ TEAM_EARLY_REFUSALS_TABLE = "team_services_early_refusals"
 # kept so a holder's ``delivery.refused`` for that ``task.steer`` turns into one notice for the
 # person, with an excerpt of the guidance, instead of the guidance disappearing silently.
 TEAM_PERSON_STEERS_TABLE = "team_services_person_steers"
+TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE = "team_services_pending_access_withdrawals"
 # Longer than a ``task.steer`` frame lives (registry ``expiry_seconds``: 7 days), so a refusal
 # that arrives late still finds its record; older records are deleted when a new one is stored.
 PERSON_STEER_RETENTION = timedelta(days=8)
@@ -737,6 +738,20 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_person "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, person_ref)"
+    )
+    conn.execute(
+        f"""CREATE TABLE IF NOT EXISTS {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE} (
+            team_id TEXT NOT NULL,
+            access_request_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            lead_agent_id TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (team_id, access_request_id)
+        )"""
+    )
+    conn.execute(
+        f"CREATE INDEX IF NOT EXISTS idx_{TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}_task "
+        f"ON {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}(team_id, task_id)"
     )
     conn.execute(
         f"""CREATE TABLE IF NOT EXISTS {TEAM_EARLY_STOPS_TABLE} (
@@ -1880,6 +1895,9 @@ class TeamCustodyRepository:
         build_confirmed_extra_outbox: Optional[
             Callable[[TeamTaskCustodyRecord], Sequence[NewDurableOutboxEntry]]
         ] = None,
+        build_pending_withdrawal_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord, Sequence[str]], Sequence[NewDurableOutboxEntry]]
+        ] = None,
         build_moved_outbox: Optional[Callable[[TeamTaskCustodyRecord, str], NewDurableOutboxEntry]] = None,
     ) -> CustodyClaimOutcome:
         """Atomically resolve a ``task.claimed`` frame under row lock with outbox persistence."""
@@ -2191,13 +2209,30 @@ class TeamCustodyRepository:
                     if build_confirmed_outbox is not None
                     else None
                 )
+                extra_specs: list[NewDurableOutboxEntry] = list(
+                    build_confirmed_extra_outbox(updated)
+                    if build_confirmed_extra_outbox is not None
+                    else ()
+                )
+                # C34: Atomically deliver any deferred lead access withdrawals once a new holder claims task_id.
+                if build_pending_withdrawal_outbox is not None:
+                    pending_rows = conn.execute(
+                        f"""SELECT access_request_id FROM {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}
+                            WHERE team_id = {p} AND task_id = {p}
+                            ORDER BY created_at ASC, access_request_id ASC""",
+                        (team_id, task_id),
+                    ).fetchall()
+                    pending_req_ids = [str(r[0]) for r in pending_rows]
+                    if pending_req_ids:
+                        extra_specs.extend(build_pending_withdrawal_outbox(updated, pending_req_ids))
+                        conn.execute(
+                            f"""DELETE FROM {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}
+                                WHERE team_id = {p} AND task_id = {p}""",
+                            (team_id, task_id),
+                        )
                 extra_entries = tuple(
                     insert_outbox_entry_in_tx(conn, self.dialect, extra_spec)
-                    for extra_spec in (
-                        build_confirmed_extra_outbox(updated)
-                        if build_confirmed_extra_outbox is not None
-                        else ()
-                    )
+                    for extra_spec in extra_specs
                 )
                 conn.commit()
                 return CustodyClaimOutcome(
@@ -4525,6 +4560,47 @@ class TeamCustodyRepository:
                 raise
             conn.commit()
             return reply, row.request_id
+
+    def record_pending_access_withdrawal(
+        self,
+        *,
+        team_id: str,
+        access_request_id: str,
+        task_id: str,
+        lead_agent_id: str,
+        now: Optional[datetime] = None,
+    ) -> None:
+        """Persist a deferred ``access.decision(withdrawn, by='lead')`` until a worker claims ``task_id`` (C34)."""
+
+        p = self.dialect.bind
+        now_text = _iso_utc(now or datetime.now(timezone.utc))
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""INSERT INTO {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}
+                    (team_id, access_request_id, task_id, lead_agent_id, created_at)
+                    VALUES ({p}, {p}, {p}, {p}, {p})
+                    ON CONFLICT (team_id, access_request_id) DO NOTHING""",
+                (team_id, access_request_id, task_id, lead_agent_id, now_text),
+            )
+            conn.commit()
+
+    def list_pending_access_withdrawals(
+        self,
+        team_id: str,
+        task_id: str,
+    ) -> list[str]:
+        """List pending lead-withdrawn access_request_ids awaiting a holder claim on ``task_id`` (C34)."""
+
+        p = self.dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT access_request_id FROM {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}
+                    WHERE team_id = {p} AND task_id = {p}
+                    ORDER BY created_at ASC, access_request_id ASC""",
+                (team_id, task_id),
+            ).fetchall()
+            return [str(r[0]) for r in rows]
 
 
 __all__ = [

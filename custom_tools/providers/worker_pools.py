@@ -456,34 +456,6 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
             )
         )
     reached = await stop_delegated_task(agent, parent_task_id=parent_id, subtask_info=info, reason=reason.strip())
-    # A4 (C04): Withdraw any open access waits for the cancelled subtask via svc.team access.withdraw.
-    if bool(getattr(agent, "is_team_lead", False)) and ledger is not None:
-        from custom_agents.agent_requests import process_host
-        from custom_agents.lead_request_controls import withdraw_request_access
-
-        if process_host() is not None:
-            open_access_waits = [
-                w
-                for w in await run(partial(ledger.list_waits, task_id=task_id, open_only=True))
-                if w.wait_kind == "access" and w.target_id
-            ]
-            for wait_row in open_access_waits:
-                try:
-                    await withdraw_request_access(
-                        agent,
-                        access_request_id=str(wait_row.target_id),
-                        root_task_id=root,
-                        reason=f"Subtask cancelled: {reason.strip()}",
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to withdraw pending access request for cancelled subtask via svc.team. "
-                        "event=cancel_delegated_access_withdraw_failed agent_id=%s task_id=%s access_request_id=%s error=%s",
-                        getattr(agent, "id", None),
-                        task_id,
-                        wait_row.target_id,
-                        exc,
-                    )
     return json.dumps({"task_id": task_id, "status": "cancelled", "worker_told": reached})
 
 
