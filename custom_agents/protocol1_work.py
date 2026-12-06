@@ -8778,8 +8778,18 @@ def build_agent_protocol1_work_bridge(
                 if custody_rec is not None and custody_rec.is_open:
                     subtask_still_open_in_custody = True
                 else:
+                    # F3: Trust ONLY the explicit atomic decision_ahead_result_forwarded marker
+                    # written by team_services when forward_specs were actually enqueued, never
+                    # inferring forwarding from terminal state alone (a lead-reporting schedule_run
+                    # whose forward declined still marks state='completed' and MUST be admitted).
                     root_custody = await asyncio.to_thread(team_custody_repo.get, team_id, owner_root_tid)
-                    if root_custody is not None and root_custody.state in ("completed", "partial"):
+                    if (
+                        (custody_rec is not None and bool(getattr(custody_rec, "decision_ahead_result_forwarded", False)))
+                        or (
+                            root_custody is not None
+                            and bool(getattr(root_custody, "decision_ahead_result_forwarded", False))
+                        )
+                    ):
                         root_already_closed_by_da = True
             else:
                 local_root_info = await _run_task_manager_op(

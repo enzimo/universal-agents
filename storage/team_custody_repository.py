@@ -247,7 +247,8 @@ _SELECT_COLUMNS = """
     request_paused,
     request_paused_at,
     request_pause_reason,
-    decisions_ahead_json
+    decisions_ahead_json,
+    decision_ahead_forwarded_at
 """
 
 
@@ -325,6 +326,12 @@ class TeamTaskCustodyRecord:
     request_paused_at: Optional[datetime] = None
     request_pause_reason: Optional[str] = None
     decisions_ahead_json: Optional[str] = None
+    decision_ahead_forwarded_at: Optional[datetime] = None
+
+    @property
+    def decision_ahead_result_forwarded(self) -> bool:
+        """True iff team_services atomically enqueued a forward_result_to_person frame for this task/root (F3)."""
+        return self.decision_ahead_forwarded_at is not None
 
     @property
     def decisions_ahead(self) -> tuple[dict[str, Any], ...]:
@@ -538,6 +545,7 @@ def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
         decisions_ahead_json=(
             None if row["decisions_ahead_json"] is None else str(row["decisions_ahead_json"])
         ),
+        decision_ahead_forwarded_at=_opt_parse_utc(row["decision_ahead_forwarded_at"]),
     )
 
 
@@ -731,6 +739,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             request_paused_at TEXT,
             request_pause_reason TEXT,
             decisions_ahead_json TEXT,
+            decision_ahead_forwarded_at TEXT,
             PRIMARY KEY (team_id, task_id)
         )"""
     )
@@ -741,6 +750,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused_at", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "request_pause_reason", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "decisions_ahead_json", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "decision_ahead_forwarded_at", "TEXT")
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_holder "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, holder_agent_id)"
@@ -2580,7 +2590,8 @@ class TeamCustodyRepository:
                                             team_view_dirty = 1,
                                             team_view_delete_after = {p},
                                             ended_at = {p},
-                                            updated_at = {p}
+                                            updated_at = {p},
+                                            decision_ahead_forwarded_at = {p}
                                         WHERE team_id = {p} AND task_id = {p}""",
                                     (
                                         outcome_state,
@@ -2588,10 +2599,20 @@ class TeamCustodyRepository:
                                         _iso_utc(root_delete_after),
                                         now_text,
                                         now_text,
+                                        now_text,
                                         team_id,
                                         root_row.task_id,
                                     ),
                                 )
+                                conn.execute(
+                                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                                        SET decision_ahead_forwarded_at = {p}
+                                        WHERE team_id = {p} AND task_id = {p}""",
+                                    (now_text, team_id, updated.task_id),
+                                )
+                                refreshed_sub = self._select_one(conn, team_id, updated.task_id)
+                                if refreshed_sub is not None:
+                                    updated = refreshed_sub
                                 self._delete_pending_access_withdrawals_on_conn(conn, team_id, root_row.task_id)
                                 updated_root = self._select_one(conn, team_id, root_row.task_id)
                                 if updated_root is not None:
@@ -2606,8 +2627,9 @@ class TeamCustodyRepository:
                     and bool(updated.requester_id)
                     and bool(updated.delivery_ref)
                 ):
-                    # C35: Only forward lead-reporting schedule runs (requester_target == 'agent');
+                    # C35 / F3: Only forward lead-reporting schedule runs (requester_target == 'agent');
                     # edge-replying schedule runs already send task.result straight to the gateway.
+                    # Mark decision_ahead_forwarded_at atomically ONLY when forward_specs are enqueued.
                     other_open_row = conn.execute(
                         f"""SELECT COUNT(*) FROM {TEAM_CUSTODY_TABLE}
                             WHERE team_id = {p}
@@ -2626,8 +2648,19 @@ class TeamCustodyRepository:
                     other_open_count = int(other_open_row[0]) if other_open_row is not None else 0
                     if other_open_count == 0:
                         forward_specs = tuple(build_decision_ahead_forward_outbox(updated, updated))
-                        for spec in forward_specs:
-                            extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
+                        if forward_specs:
+                            conn.execute(
+                                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                                    SET decision_ahead_forwarded_at = {p},
+                                        updated_at = {p}
+                                    WHERE team_id = {p} AND task_id = {p}""",
+                                (now_text, now_text, team_id, updated.task_id),
+                            )
+                            refreshed_run = self._select_one(conn, team_id, updated.task_id)
+                            if refreshed_run is not None:
+                                updated = refreshed_run
+                            for spec in forward_specs:
+                                extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
             conn.commit()
             return CustodyTransitionResult(
                 True,

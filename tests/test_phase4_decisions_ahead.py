@@ -1896,10 +1896,11 @@ async def test_c45_lead_reporting_schedule_run_defers_and_takes_zero_lead_turns_
     assert defer_exc.value.reason == "awaiting_decision_ahead_verdict"
     assert admitted == []
 
-    # 2) team_services processes work.team copy -> forwards to edge_main and marks run completed!
+    # 2) team_services processes work.team copy -> forwards to edge_main and marks run completed + forwarded!
     await custody_svc.handle_task_result_copy(team_delivery)
     rec_after = custody_repo.get(TEAM_EX, run_id)
     assert rec_after is not None and rec_after.state == "completed"
+    assert rec_after.decision_ahead_result_forwarded is True
     res_frames = [frame for _s, frame in published]
     assert any(
         f["kind"] == "task.result"
@@ -1913,6 +1914,143 @@ async def test_c45_lead_reporting_schedule_run_defers_and_takes_zero_lead_turns_
     st = await bridge._handle_delegated_task_result(lead_delivery)
     assert st is ReplayStatus.NEW
     assert admitted == []
+
+
+@pytest.mark.asyncio
+async def test_f3_declined_lead_reporting_schedule_run_forward_is_still_admitted_to_lead(
+    tmp_path: Path,
+) -> None:
+    """F3: When forward_result_to_person declines forwarding on a lead-reporting schedule_run
+    (e.g. missing delivery_ref), decision_ahead_result_forwarded stays False and the lead STILL admits the result."""
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    settings, custody_repo, custody_svc, published = _make_outbox_harness(
+        tmp_path,
+        "f3_declined_sched.db",
+        now,
+    )
+    custody_svc._edges_fn = lambda: ("edge_main",)
+
+    run_id = "sched_run_declined_f3"
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM_EX,
+            task_id=run_id,
+            root_task_id=run_id,
+            parent_task_id=None,
+            request_id="req_sched_f3",
+            task_number=1,
+            origin="schedule_run",
+            requester_id="lead_1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id=_uuid7_like(),
+            authority_token=None,
+            person_ref="pref_alice",
+            schedule_id="sched_f3",
+            objective_id=None,
+            delivery_ref=None,  # Missing delivery_ref -> team_services MUST decline forwarding!
+            conversation_id="conv_sched_f3",
+            copy_expires_at=now + timedelta(days=7),
+            now=now,
+            decisions_ahead_json=json.dumps([{"decision_id": "da_f3_res", "kind": DECISION_FORWARD_RESULT}]),
+        )
+    )
+    custody_repo.process_claim(
+        team_id=TEAM_EX,
+        task_id=run_id,
+        claimant_agent_id="worker_sched_1",
+        claimant_runtime_id="rt_worker",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_w1",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+
+    manager = TaskManager(storage_settings=settings)
+    admitted: list[Any] = []
+
+    class _FakeInbox:
+        async def admit_with_replay(self, env: Any, *, replay_admission: Any) -> ReplayStatus:
+            _ = replay_admission
+            admitted.append(env)
+            return ReplayStatus.NEW
+
+    lead_id = example_identity("team-services-1", "test-services-key-1", 2)
+    fake_host = SimpleNamespace(
+        identity_provider=lambda: lead_id,
+        js=SimpleNamespace(publish=lambda *a, **k: None),
+        team_id=TEAM_EX,
+        storage_settings=settings,
+    )
+    agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM_EX,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        task_manager=manager,
+        deferred_inbox=_FakeInbox(),
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        agent,
+        host=fake_host,
+        on_admitted=lambda: None,
+        inbox_ready=lambda: True,
+        clock=lambda: now,
+    )
+    agent._protocol1_work_bridge = bridge
+
+    result_body = {
+        "task_id": run_id,
+        "sequence": 1,
+        "outcome": {
+            "state": "completed",
+            "custody_token": 1,
+            "answer": {"form": "text", "text": "Fallback report for lead."},
+        },
+    }
+    team_delivery = _fake_delivery(
+        kind="task.result",
+        body=result_body,
+        cert_roles=("worker_host",),
+        issuer_runtime="rt_worker",
+        issuer_agent="worker_sched_1",
+        agent_role="worker",
+        audience_target="team_services",
+        audience_id=TEAM_EX,
+        receiver_scope="team_services:work.team",
+        now=now,
+    )
+    lead_delivery = _fake_delivery(
+        kind="task.result",
+        body=result_body,
+        cert_roles=("worker_host",),
+        issuer_runtime="rt_worker",
+        issuer_agent="worker_sched_1",
+        agent_role="worker",
+        audience_target="agent",
+        audience_id="lead_1",
+        receiver_scope="agent:lead_1",
+        now=now,
+    )
+
+    # 1) team_services closes the schedule_run as completed, but declines forwarding (no delivery_ref)!
+    await custody_svc.handle_task_result_copy(team_delivery)
+    rec_after = custody_repo.get(TEAM_EX, run_id)
+    assert rec_after is not None and rec_after.state == "completed"
+    assert rec_after.decision_ahead_result_forwarded is False
+    assert published == []
+
+    # 2) Lead receives worker task.result -> sees decision_ahead_result_forwarded is False -> ADMITS to inbox!
+    st = await bridge._handle_delegated_task_result(lead_delivery)
+    assert st is ReplayStatus.NEW
+    assert len(admitted) == 1
+    assert admitted[0].msg_content.task_id == run_id
+
 
 
 
