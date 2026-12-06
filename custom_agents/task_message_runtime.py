@@ -1166,6 +1166,7 @@ async def _handle_task_query_for_parent(
         agent_name=getattr(incoming_msg_meta, "from_agent_name", None),
         agent_id=getattr(incoming_msg_header, "from_agent_id", None),
         timestamp=getattr(incoming_msg_header, "timestamp", None),
+        direction="inbound" if task_query_msg.query_type == MessageMetaType.REQUEST else None,
     )
     if self._conversation_store and getattr(
         parent_task_info.meta, "conversation_id", None

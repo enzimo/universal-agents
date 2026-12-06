@@ -438,8 +438,20 @@ def build_subtask_thread_changes(
     to_agent_id = str(getattr(header, "to_agent_id", "") or "").strip()
     to_named_agent_type = str(getattr(meta, "to_named_agent_type", "") or "").strip()
     if getattr(meta, "manager_escalation", None) is not None:
-        peer_id = to_agent_id or to_named_agent_type
-        if not peer_id:
+        if to_agent_id:
+            esc_peer_target = "agent"
+            esc_peer_id = to_agent_id
+        elif to_named_agent_type:
+            esc_peer_target = "pool"
+            esc_peer_id = to_named_agent_type
+        else:
+            _LOGGER.warning(
+                "Skipped thread question row for manager escalation with no resolved peer target. "
+                "event=thread_escalation_missing_peer task_id=%s question_id=%s owner_agent_id=%s",
+                parent_task_id,
+                subtask_id,
+                owner_agent_id,
+            )
             return None
         return ThreadRecordChanges(
             upsert_questions=(
@@ -449,8 +461,8 @@ def build_subtask_thread_changes(
                     question_id=subtask_id,
                     task_id=parent_task_id,
                     direction="outbound",
-                    peer_target="agent",
-                    peer_id=peer_id,
+                    peer_target=esc_peer_target,
+                    peer_id=esc_peer_id,
                     status=LINK_STATUS_OPEN,
                     opened_at=ts,
                     updated_at=ts,
@@ -492,9 +504,11 @@ def build_task_query_thread_changes(
     parent_task_id: str,
     task_query: Any,
     parent_task_info: Any,
+    agent_id: Optional[str] = None,
+    direction: Optional[str] = None,
     now: Optional[str] = None,
 ) -> Optional[ThreadRecordChanges]:
-    """Build transactional thread-record changes for ``TaskManager.add_task_query`` (open question / close on answer)."""
+    """Build transactional thread-record changes for ``TaskManager.add_task_query`` (open question / close on answer, C17)."""
 
     if not team_id or not owner_agent_id:
         return None
@@ -508,6 +522,42 @@ def build_task_query_thread_changes(
     if query_type != MessageMetaType.REQUEST:
         return None
 
+    cleaned_agent_id = str(agent_id or "").strip()
+    if direction in {"inbound", "outbound"}:
+        resolved_direction = direction
+    elif cleaned_agent_id and cleaned_agent_id != owner_agent_id:
+        resolved_direction = "inbound"
+    else:
+        resolved_direction = "outbound"
+
+    if resolved_direction == "inbound":
+        if not cleaned_agent_id or cleaned_agent_id == owner_agent_id:
+            _LOGGER.warning(
+                "Skipped inbound thread question row because asking peer agent_id is missing or self. "
+                "event=thread_question_missing_inbound_peer task_id=%s question_id=%s owner_agent_id=%s agent_id=%s",
+                parent_task_id,
+                question_id,
+                owner_agent_id,
+                cleaned_agent_id or "-",
+            )
+            return None
+        return ThreadRecordChanges(
+            upsert_questions=(
+                TaskThreadQuestionRow(
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    question_id=question_id,
+                    task_id=parent_task_id,
+                    direction="inbound",
+                    peer_target="agent",
+                    peer_id=cleaned_agent_id,
+                    status=LINK_STATUS_OPEN,
+                    opened_at=ts,
+                    updated_at=ts,
+                ),
+            )
+        )
+
     parent_header = getattr(parent_task_info, "header", None)
     parent_meta = getattr(parent_task_info, "meta", None)
     gw_ctx = getattr(parent_meta, "gateway_context", None)
@@ -515,11 +565,22 @@ def build_task_query_thread_changes(
     from_agent_id = str(getattr(parent_header, "from_agent_id", "") or "").strip()
     if getattr(gw_ctx, "delivery_ref", None):
         peer_target = "edge"
-        peer_id = response_route or from_agent_id or "gateway"
+        if response_route.startswith("edge:"):
+            peer_id = response_route.removeprefix("edge:").strip()
+        else:
+            peer_id = response_route or from_agent_id
     else:
         peer_target = "agent"
         peer_id = from_agent_id or response_route
-    if not peer_id:
+    if not peer_id or (peer_target == "agent" and peer_id == owner_agent_id):
+        _LOGGER.warning(
+            "Skipped outbound thread question row because parent task has no verified peer route (C17). "
+            "event=thread_question_missing_outbound_peer task_id=%s question_id=%s owner_agent_id=%s peer_target=%s",
+            parent_task_id,
+            question_id,
+            owner_agent_id,
+            peer_target,
+        )
         return None
     return ThreadRecordChanges(
         upsert_questions=(

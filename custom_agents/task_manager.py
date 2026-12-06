@@ -3252,11 +3252,38 @@ class TaskManager(
         agent_name: Optional[str] = None,
         agent_id: Optional[str] = None,
         timestamp: Optional[str] = None,
+        direction: Optional[str] = None,
     ):
         """Adds a TaskQuery to the parent task's query history and execution timeline."""
-        if parent_task_id not in self.task_state.task_to_taskquery_list:
+        created_bucket = parent_task_id not in self.task_state.task_to_taskquery_list
+        if created_bucket:
             self.task_state.task_to_taskquery_list[parent_task_id] = []
         self.task_state.task_to_taskquery_list[parent_task_id].append(task_query)
+        from custom_agents.thread_records import build_task_query_thread_changes
+
+        query_thread_changes = build_task_query_thread_changes(
+            team_id=self.identity.team_id,
+            owner_agent_id=self.identity.owner_agent_id,
+            parent_task_id=parent_task_id,
+            task_query=task_query,
+            parent_task_info=self.task_state.tasks.get(parent_task_id),
+            agent_id=agent_id,
+            direction=direction,
+            now=timestamp,
+        )
+        try:
+            # C18: Persist query + thread question delta atomically before history/activity;
+            # roll back in-memory list on save failure so snapshot and thread rows never drift.
+            self._persist_runtime_state(task_id=parent_task_id, thread_changes=query_thread_changes)
+        except Exception as error:
+            if _task_row_taken_over(error):
+                raise
+            bucket = self.task_state.task_to_taskquery_list.get(parent_task_id)
+            if bucket is not None and bucket and bucket[-1] is task_query:
+                bucket.pop()
+                if created_bucket and not bucket:
+                    self.task_state.task_to_taskquery_list.pop(parent_task_id, None)
+            raise
         summary = f"TaskQuery {task_query.query_type.value}: {task_query.message}"
         self.append_history_entry(
             parent_task_id,
@@ -3290,17 +3317,7 @@ class TaskManager(
                 detail=task_query.message,
                 details={"task_query_id": task_query.task_query_id},
             )
-        from custom_agents.thread_records import build_task_query_thread_changes
-
-        query_thread_changes = build_task_query_thread_changes(
-            team_id=self.identity.team_id,
-            owner_agent_id=self.identity.owner_agent_id,
-            parent_task_id=parent_task_id,
-            task_query=task_query,
-            parent_task_info=self.task_state.tasks.get(parent_task_id),
-            now=timestamp,
-        )
-        self._persist_runtime_state(task_id=parent_task_id, thread_changes=query_thread_changes)
+        self._persist_runtime_state(task_id=parent_task_id)
 
     def get_task_queries(self, parent_task_id: str) -> list:
         """Returns the list of TaskQuery objects for a given parent task."""

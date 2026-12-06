@@ -530,18 +530,30 @@ def update_thread_delegation_holder_on_conn(
     owner_agent_id: str,
     child_task_id: str,
     holder_agent_id: Optional[str],
+    expected_holder_agent_id: Optional[str] = None,
     now: Optional[str] = None,
 ) -> bool:
     b = dialect.bind
     ts = _utc_now_iso(now)
-    cursor = conn.execute(
-        f"""
-        UPDATE agent_task_thread_delegations
-        SET holder_agent_id = {b}, updated_at = {b}
-        WHERE team_id = {b} AND owner_agent_id = {b} AND child_task_id = {b}
-        """,
-        (holder_agent_id, ts, team_id, owner_agent_id, child_task_id),
-    )
+    if expected_holder_agent_id is not None:
+        cursor = conn.execute(
+            f"""
+            UPDATE agent_task_thread_delegations
+            SET holder_agent_id = {b}, updated_at = {b}
+            WHERE team_id = {b} AND owner_agent_id = {b} AND child_task_id = {b}
+              AND holder_agent_id = {b}
+            """,
+            (holder_agent_id, ts, team_id, owner_agent_id, child_task_id, expected_holder_agent_id),
+        )
+    else:
+        cursor = conn.execute(
+            f"""
+            UPDATE agent_task_thread_delegations
+            SET holder_agent_id = {b}, updated_at = {b}
+            WHERE team_id = {b} AND owner_agent_id = {b} AND child_task_id = {b}
+            """,
+            (holder_agent_id, ts, team_id, owner_agent_id, child_task_id),
+        )
     return bool(getattr(cursor, "rowcount", 0))
 
 
@@ -768,10 +780,11 @@ def transfer_thread_records_on_conn(
 
 @dataclass(frozen=True)
 class ThreadDelegationHolderUpdate:
-    """Transactional holder update for a delegated child task (C01 / C12)."""
+    """Transactional holder update for a delegated child task (C01 / C12 / C16)."""
 
     child_task_id: str
     holder_agent_id: Optional[str]
+    expected_holder_agent_id: Optional[str] = None
     updated_at: Optional[str] = None
 
 
@@ -951,6 +964,7 @@ def apply_thread_record_changes_on_conn(
                 owner_agent_id=owner_agent_id,
                 child_task_id=holder_update.child_task_id,
                 holder_agent_id=holder_update.holder_agent_id,
+                expected_holder_agent_id=holder_update.expected_holder_agent_id,
                 now=holder_update.updated_at,
             )
         for child_task_id, ts in changes.close_delegations:

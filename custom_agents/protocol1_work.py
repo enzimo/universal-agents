@@ -1733,6 +1733,7 @@ class AgentProtocol1WorkBridge:
             dict.fromkeys(str(t).strip() for t in allowed_topologies if str(t).strip())
         ) or ("hub_and_spoke",)
         self._allowed_topologies_provider = allowed_topologies_provider
+        self._logged_topology_provider_errors: set[str] = set()
         self._runtime_state_store = runtime_state_store
         self._clock = clock
         self._logger = logger
@@ -1744,8 +1745,17 @@ class AgentProtocol1WorkBridge:
                 cleaned = tuple(dict.fromkeys(str(t).strip() for t in provided if str(t).strip()))
                 if cleaned:
                     return cleaned
-            except Exception:
-                self._logger.debug("Falling back to configured allowed_topologies.", exc_info=True)
+            except Exception as exc:
+                err_key = f"{type(exc).__name__}:{exc}"
+                if err_key not in self._logged_topology_provider_errors:
+                    self._logged_topology_provider_errors.add(err_key)
+                    self._logger.warning(
+                        "Failed to read dynamic allowed_topologies from team view; falling back to configured allowed_topologies (C19). "
+                        "event=protocol1_allowed_topologies_fallback agent_id=%s fallback=%s error=%s",
+                        self.agent_id,
+                        list(self._allowed_topologies),
+                        exc,
+                    )
         return self._allowed_topologies
 
     @property
@@ -1941,25 +1951,8 @@ class AgentProtocol1WorkBridge:
             if self._custody_coordinator is not None:
                 coordinator = self._custody_coordinator
                 await self._invoke_on_agent_loop(lambda: coordinator.handle_custody_moved(decoded_moved))
-            if self._runtime_state_store is not None and hasattr(
-                self._runtime_state_store, "commit_protocol1_replay_with_thread_changes"
-            ):
-                from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
-
-                return await asyncio.to_thread(
-                    self._runtime_state_store.commit_protocol1_replay_with_thread_changes,
-                    team_id=self.team_id,
-                    owner_agent_id=self.agent_id,
-                    replay_admission=delivery.admission,
-                    thread_changes=ThreadRecordChanges(
-                        holder_updates=(
-                            ThreadDelegationHolderUpdate(
-                                child_task_id=decoded_moved.task_id,
-                                holder_agent_id=None,
-                            ),
-                        )
-                    ),
-                )
+            # C16: custody.moved goes to the former holder, whose snapshot drop removes its own
+            # thread record; the delegator updates holder_agent_id from the winner's task.claimed.
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.claimed":
             decoded_claimed = decode_task_claimed(delivery.verified)
@@ -7180,8 +7173,19 @@ def build_agent_protocol1_work_bridge(
                 decoded.claimant_agent_id,
                 outcome.handed_over,
             )
+        # C16: Update delegation holder ONLY when team_services custody confirmed this claimant
+        # as the active holder (non-None outcome with open record), taking the holder from outcome.record.
+        authoritative_holder = (
+            outcome.record.holder_agent_id
+            if outcome is not None and outcome.record is not None and not outcome.already_closed
+            else None
+        )
         runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
-        if runtime_store is not None and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes"):
+        if (
+            authoritative_holder
+            and runtime_store is not None
+            and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes")
+        ):
             from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
 
             return await asyncio.to_thread(
@@ -7193,7 +7197,7 @@ def build_agent_protocol1_work_bridge(
                     holder_updates=(
                         ThreadDelegationHolderUpdate(
                             child_task_id=decoded.task_id,
-                            holder_agent_id=decoded.claimant_agent_id,
+                            holder_agent_id=authoritative_holder,
                         ),
                     )
                 ),
@@ -7281,8 +7285,14 @@ def build_agent_protocol1_work_bridge(
                     custody_row=decision.custody_row,
                     delegated_already_requeued=decision.delegated_requeued,
                 )
+        # C16: Clear delegation holder ONLY when the handback is authoritative (should_process or
+        # delegated_requeued) AND only if the current holder matches the handback's sender.
         runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
-        if runtime_store is not None and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes"):
+        if (
+            (decision.should_process or decision.delegated_requeued)
+            and runtime_store is not None
+            and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes")
+        ):
             from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
 
             return await asyncio.to_thread(
@@ -7295,6 +7305,7 @@ def build_agent_protocol1_work_bridge(
                         ThreadDelegationHolderUpdate(
                             child_task_id=decoded.task_id,
                             holder_agent_id=None,
+                            expected_holder_agent_id=decoded.sender_agent_id,
                         ),
                     )
                 ),
@@ -7795,6 +7806,26 @@ def build_agent_protocol1_work_bridge(
             allow_while_draining=allow_while_draining,
         )
 
+    # C19: Load configured allowed_topologies once at bridge build time and log clearly on failure.
+    configured_allowed_topologies: tuple[str, ...] = ("hub_and_spoke",)
+    config_path = getattr(agent, "instance_config_path", None)
+    if config_path:
+        try:
+            cfg = GatewayInstanceConfig.load_for_process(config_path)
+            raw_topos = getattr(getattr(cfg, "agent", None), "allowed_topologies", None)
+            if raw_topos:
+                configured_allowed_topologies = tuple(
+                    dict.fromkeys(str(t).strip() for t in raw_topos if str(t).strip())
+                ) or ("hub_and_spoke",)
+        except Exception as exc:
+            agent_logger.warning(
+                "Could not load agent.allowed_topologies from instance config; falling back to ['hub_and_spoke'] (C19). "
+                "event=protocol1_allowed_topologies_config_fallback agent_id=%s config_path=%s error=%s",
+                agent_id,
+                config_path,
+                exc,
+            )
+
     def _resolve_allowed_topologies() -> Sequence[str]:
         from custom_agents.agent_requests import team_view
 
@@ -7804,15 +7835,7 @@ def build_agent_protocol1_work_bridge(
             topo_entry = getattr(snap, "topologies", None)
             if topo_entry is not None and getattr(topo_entry, "allowed", None):
                 return tuple(topo_entry.allowed)
-        config_path = getattr(agent, "instance_config_path", None)
-        if config_path:
-            try:
-                cfg = GatewayInstanceConfig.load_for_process(config_path)
-                if getattr(getattr(cfg, "agent", None), "allowed_topologies", None):
-                    return tuple(cfg.agent.allowed_topologies)
-            except Exception:
-                pass
-        return ("hub_and_spoke",)
+        return configured_allowed_topologies
 
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
@@ -7860,6 +7883,7 @@ def build_agent_protocol1_work_bridge(
         on_started=on_started,
         is_closing=is_closing,
         owns_outbox_drainer=owns_drainer,
+        allowed_topologies=configured_allowed_topologies,
         allowed_topologies_provider=_resolve_allowed_topologies,
         runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
         clock=clock,

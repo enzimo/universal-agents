@@ -1409,3 +1409,571 @@ def test_team_view_writer_publishes_configured_allowed_topologies() -> None:
     assert key == team_view_topologies_key("team-1")
     assert body["allowed"] == ["hub_and_spoke", "same_type_peers"]
     assert body["default"] == DEFAULT_THREAD_TOPOLOGY
+
+
+def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verdict(
+    tmp_path: Path,
+) -> None:
+    """C16: losing claimant, stale handback, and custody.moved must not corrupt delegation holder."""
+
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_messages.contracts.routing_v1 import ManagerEscalationContext
+    from storage.delegated_task_repository import DelegatedTaskRepository
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+    settings = _sqlite_settings(tmp_path, "c16_custody.db")
+    store = RuntimeStateStore(storage_settings=settings)
+    team_custody = TeamCustodyRepository(settings)
+    delegated_repo = DelegatedTaskRepository(settings)
+    tm = TaskManager(storage_settings=settings)
+    tm.set_owner_identity(
+        agent_id="lead-1",
+        agent_name="TeamLead",
+        team_id="team-1",
+        named_agent_type="TeamLead",
+    )
+    threads = ThreadRecordStore(store, team_id="team-1", owner_agent_id="lead-1")
+
+    # Admit parent task and open delegated subtask sub-c16.
+    v_parent, d_parent = _fake_verified_request_frame(
+        task_id="root-c16",
+        root_task_id="root-c16",
+        authority_token_id=None,
+    )
+    parent_row = build_thread_record_from_protocol1_request(
+        v_parent, d_parent, owner_agent_id="lead-1", team_id="team-1"
+    )
+    tm.add_task(
+        Task(task_id="root-c16", task_type=MessageMetaType.REQUEST, problem_statement="Parent"),
+        MessageHeader(
+            message_id="msg-root-c16",
+            from_agent_id="gateway-1",
+            to_agent_id="lead-1",
+            response_routing_key="edge:edge-gw-1",
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        ),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="usr_alice",
+        thread_record=parent_row,
+    )
+    sub = Task(
+        task_id="sub-c16",
+        parent_task_id="root-c16",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Child work",
+    )
+    tm.add_subtask(
+        "root-c16",
+        sub,
+        MessageHeader(
+            message_id="msg-sub-c16",
+            from_agent_id="lead-1",
+            to_agent_id="",
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="Researcher"),
+    )
+
+    now_dt = datetime.now(timezone.utc)
+    delegated_repo.record_published(
+        team_id="team-1",
+        task_id="sub-c16",
+        parent_task_id="root-c16",
+        root_task_id="root-c16",
+        requester_agent_id="lead-1",
+        named_agent_type="Researcher",
+        target_agent_name=None,
+        publish_sequence=1,
+    )
+    team_custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id="team-1",
+            task_id="sub-c16",
+            root_task_id="root-c16",
+            parent_task_id="root-c16",
+            request_id="root-c16",
+            task_number=2,
+            origin="delegation",
+            requester_id="lead-1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id="msg-sub-c16",
+            authority_token=None,
+            person_ref="pref-alice",
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=now_dt + timedelta(hours=1),
+            now=now_dt,
+            sender_roles=frozenset({"lead_host"}),
+            sender_agent_id="lead-1",
+            sender_session_role="lead",
+        )
+    )
+    team_custody.process_claim(
+        team_id="team-1",
+        task_id="sub-c16",
+        claimant_agent_id="worker-win",
+        claimant_runtime_id="host-win",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"expires_at": format_timestamp(now_dt + timedelta(hours=1))},
+        now=now_dt,
+    )
+
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        name="TeamLead",
+        team_id="team-1",
+        is_team_lead=True,
+        named_agent_type="TeamLead",
+        task_manager=tm,
+        _logger=logging.getLogger("test.c16"),
+    )
+    fake_host = SimpleNamespace(
+        team="team-1",
+        profile=SimpleNamespace(runtime="lead-host-1"),
+        host=None,
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        fake_agent,
+        fake_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+        emit_claim_on_admit=False,
+    )
+
+    def _claimed_delivery(claimant: str, msg_id: str) -> DurableDelivery:
+        verified = SimpleNamespace(
+            raw={
+                "body": {
+                    "claim_id": f"claim-{msg_id}",
+                    "task_id": "sub-c16",
+                    "parent_task_id": "root-c16",
+                    "recovered": False,
+                }
+            },
+            frame=SimpleNamespace(
+                message_id=msg_id,
+                idempotency_key=f"idem-{msg_id}",
+                kind="task.claimed",
+                issuer=SimpleNamespace(agent=claimant, runtime="host-1", installation="inst-1"),
+                audience=SimpleNamespace(target="agent", id="lead-1", team="team-1", installation="inst-1"),
+            ),
+            session=SimpleNamespace(agent_role="worker", agent_type="Researcher"),
+            certificate=SimpleNamespace(roles=("worker_host",)),
+            authority=None,
+        )
+        return DurableDelivery(
+            message=SimpleNamespace(),
+            verified=verified,
+            admission=_make_replay_admission(
+                receiver_scope="lead:team-1",
+                message_id=msg_id,
+                kind="task.claimed",
+                frame_digest=f"sha256:{msg_id}",
+            ),
+            arrived_on="control.agent.lead-1",
+            stored_at=now_dt,
+        )
+
+    # 1. Winner's task.claimed sets authoritative holder worker-win.
+    assert asyncio.run(bridge.handle_control_delivery(_claimed_delivery("worker-win", "msg-c-win"))) is ReplayStatus.NEW
+    assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-win"
+
+    # 2. Loser's task.claimed arriving after winner must NOT overwrite worker-win!
+    assert (
+        asyncio.run(bridge.handle_control_delivery(_claimed_delivery("worker-loser", "msg-c-lose")))
+        is ReplayStatus.NEW
+    )
+    assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-win"
+
+    # 3a. Unrelated worker-loser handback is refused with not_holder and leaves worker-win intact.
+    stale_hb_verified = SimpleNamespace(
+        raw={
+            "body": {
+                "handback_id": "hb-stale",
+                "task_id": "sub-c16",
+                "disposition": "not_started",
+                "launch_id": "launch-stale",
+                "reason": "shutting_down",
+            }
+        },
+        frame=SimpleNamespace(
+            message_id="msg-hb-stale",
+            idempotency_key="idem-hb-stale",
+            kind="task.handback",
+            issuer=SimpleNamespace(agent="worker-loser", runtime="host-2", installation="inst-1"),
+            audience=SimpleNamespace(target="agent", id="lead-1", team="team-1", installation="inst-1"),
+        ),
+        session=SimpleNamespace(agent_role="worker", agent_type="Researcher"),
+        certificate=SimpleNamespace(roles=("worker_host",)),
+        authority=None,
+    )
+    stale_hb_delivery = DurableDelivery(
+        message=SimpleNamespace(),
+        verified=stale_hb_verified,
+        admission=_make_replay_admission(
+            receiver_scope="lead:team-1",
+            message_id="msg-hb-stale",
+            kind="task.handback",
+            frame_digest="sha256:hb-stale",
+        ),
+        arrived_on="control.agent.lead-1",
+        stored_at=now_dt,
+    )
+    with pytest.raises(DeliveryRefused) as hb_refused:
+        asyncio.run(bridge.handle_control_delivery(stale_hb_delivery))
+    assert hb_refused.value.reason == "not_holder"
+    assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-win"
+
+    # 3b. Late handback from a prior holder (should_process=False) after reassignment leaves new holder intact!
+    team_custody.record_task_handback_copy(
+        team_id="team-1",
+        task_id="sub-c16",
+        sender_agent_id="worker-win",
+        disposition="not_started",
+        handback_custody_token=1,
+        now=now_dt + timedelta(seconds=3),
+        reason="shutting_down",
+        handback_id="hb-prior",
+        sender_roles=frozenset({"worker_host"}),
+        sender_agent_types=frozenset({"Researcher"}),
+        sender_agent_type="Researcher",
+        sender_session_role="worker",
+    )
+    team_custody.process_claim(
+        team_id="team-1",
+        task_id="sub-c16",
+        claimant_agent_id="worker-next",
+        claimant_runtime_id="host-next",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        custody_window={"expires_at": format_timestamp(now_dt + timedelta(hours=2))},
+        now=now_dt + timedelta(seconds=5),
+    )
+    assert (
+        asyncio.run(bridge.handle_control_delivery(_claimed_delivery("worker-next", "msg-c-next")))
+        is ReplayStatus.NEW
+    )
+    assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
+
+    prior_hb_verified = SimpleNamespace(
+        raw={
+            "body": {
+                "handback_id": "hb-prior",
+                "task_id": "sub-c16",
+                "disposition": "not_started",
+                "custody_token": 1,
+                "launch_id": "launch-prior",
+                "reason": "shutting_down",
+            }
+        },
+        frame=SimpleNamespace(
+            message_id="msg-hb-prior",
+            idempotency_key="idem-hb-prior",
+            kind="task.handback",
+            issuer=SimpleNamespace(agent="worker-win", runtime="host-win", installation="inst-1"),
+            audience=SimpleNamespace(target="agent", id="lead-1", team="team-1", installation="inst-1"),
+        ),
+        session=SimpleNamespace(agent_role="worker", agent_type="Researcher"),
+        certificate=SimpleNamespace(roles=("worker_host",)),
+        authority=None,
+    )
+    prior_hb_delivery = DurableDelivery(
+        message=SimpleNamespace(),
+        verified=prior_hb_verified,
+        admission=_make_replay_admission(
+            receiver_scope="lead:team-1",
+            message_id="msg-hb-prior",
+            kind="task.handback",
+            frame_digest="sha256:hb-prior",
+        ),
+        arrived_on="control.agent.lead-1",
+        stored_at=now_dt + timedelta(seconds=6),
+    )
+    assert asyncio.run(bridge.handle_control_delivery(prior_hb_delivery)) is ReplayStatus.NEW
+    assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
+
+    # 4. custody.moved delivered on control queue changes ZERO thread rows on the delegator!
+    moved_verified = SimpleNamespace(
+        raw={
+            "body": {
+                "task_id": "sub-c16",
+                "custody_token": 2,
+                "sequence": 2,
+                "reason": "reassigned",
+            }
+        },
+        frame=SimpleNamespace(
+            message_id="msg-moved-1",
+            idempotency_key="idem-moved-1",
+            kind="custody.moved",
+            issuer=SimpleNamespace(agent=None, runtime="ts-1", installation="inst-1"),
+            audience=SimpleNamespace(target="agent", id="lead-1", team="team-1", installation="inst-1"),
+        ),
+        session=None,
+        certificate=SimpleNamespace(roles=("team_services",)),
+        authority=None,
+    )
+    moved_delivery = DurableDelivery(
+        message=SimpleNamespace(),
+        verified=moved_verified,
+        admission=_make_replay_admission(
+            receiver_scope="lead:team-1",
+            message_id="msg-moved-1",
+            kind="custody.moved",
+            frame_digest="sha256:moved-1",
+        ),
+        arrived_on="control.agent.lead-1",
+        stored_at=now_dt + timedelta(seconds=7),
+    )
+    assert asyncio.run(bridge.handle_control_delivery(moved_delivery)) is ReplayStatus.NEW
+    assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
+
+    # 5. Conditional SQL clear ignores mismatched expected_holder_agent_id and clears only when matched.
+    cond_miss = _make_replay_admission(
+        receiver_scope="lead:team-1",
+        message_id="msg-cond-miss",
+        kind="task.handback",
+        frame_digest="sha256:cond-miss",
+    )
+    store.commit_protocol1_replay_with_thread_changes(
+        team_id="team-1",
+        owner_agent_id="lead-1",
+        replay_admission=cond_miss,
+        thread_changes=ThreadRecordChanges(
+            holder_updates=(
+                ThreadDelegationHolderUpdate(
+                    child_task_id="sub-c16",
+                    holder_agent_id=None,
+                    expected_holder_agent_id="worker-win",
+                ),
+            )
+        ),
+    )
+    assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
+
+    cond_hit = _make_replay_admission(
+        receiver_scope="lead:team-1",
+        message_id="msg-cond-hit",
+        kind="task.handback",
+        frame_digest="sha256:cond-hit",
+    )
+    store.commit_protocol1_replay_with_thread_changes(
+        team_id="team-1",
+        owner_agent_id="lead-1",
+        replay_admission=cond_hit,
+        thread_changes=ThreadRecordChanges(
+            holder_updates=(
+                ThreadDelegationHolderUpdate(
+                    child_task_id="sub-c16",
+                    holder_agent_id=None,
+                    expected_holder_agent_id="worker-next",
+                ),
+            )
+        ),
+    )
+    assert threads.require("root-c16").delegation_holder("sub-c16") is None
+
+    # Also verify C17 escalation peer_target uses 'pool' when only named type is known (not 'agent').
+    esc_sub = Task(
+        task_id="esc-c17",
+        parent_task_id="root-c16",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Need lead help",
+    )
+    tm.add_subtask(
+        "root-c16",
+        esc_sub,
+        MessageHeader(
+            message_id="msg-esc-c17",
+            from_agent_id="worker-1",
+            to_agent_id="",
+            timestamp=datetime.now(timezone.utc).isoformat(),
+        ),
+        MessageMeta(
+            requester_type=RequesterType.AGENT_REQUESTER,
+            to_named_agent_type="TeamLead",
+            manager_escalation=ManagerEscalationContext(
+                escalation_id="esc-c17",
+                escalation_type="needs_user_input",
+                source_task_id="root-c16",
+            ),
+        ),
+    )
+    esc_q = threads.get_question("esc-c17")
+    assert esc_q is not None
+    assert esc_q.direction == "outbound"
+    assert esc_q.peer_target == "pool"
+    assert esc_q.peer_id == "TeamLead"
+
+
+def test_question_direction_inbound_vs_outbound_rollback_and_topology_fallback_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C17 / C18 / C19: inbound vs outbound question rows, no 'gateway' literal guess, query rollback, warning log."""
+
+    from custom_messages.contracts.routing_v1 import GatewayContext
+
+    settings = _sqlite_settings(tmp_path, "c17_c18_c19.db")
+    store = RuntimeStateStore(storage_settings=settings)
+    tm = TaskManager(storage_settings=settings)
+    tm.set_owner_identity(
+        agent_id="lead-1",
+        agent_name="TeamLead",
+        team_id="team-1",
+        named_agent_type="TeamLead",
+    )
+    threads = ThreadRecordStore(store, team_id="team-1", owner_agent_id="lead-1")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    v1, d1 = _fake_verified_request_frame(
+        task_id="root-q",
+        root_task_id="root-q",
+        authority_token_id=None,
+    )
+    root_row = build_thread_record_from_protocol1_request(
+        v1, d1, owner_agent_id="lead-1", team_id="team-1"
+    )
+    tm.add_task(
+        Task(task_id="root-q", task_type=MessageMetaType.REQUEST, problem_statement="Root"),
+        MessageHeader(
+            message_id="msg-root-q",
+            from_agent_id="edge-gw-1",
+            to_agent_id="lead-1",
+            response_routing_key="edge:edge-gw-1",
+            timestamp=now_iso,
+        ),
+        MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(delivery_ref="dref-q1"),
+        ),
+        owner_person_id="usr_alice",
+        thread_record=root_row,
+    )
+    tm.add_subtask(
+        "root-q",
+        Task(
+            task_id="sub-q",
+            parent_task_id="root-q",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Subtask",
+        ),
+        MessageHeader(
+            message_id="msg-sub-q",
+            from_agent_id="lead-1",
+            to_agent_id="",
+            timestamp=now_iso,
+        ),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, to_named_agent_type="Researcher"),
+    )
+
+    # C17(a): Delegate's question to lead is recorded as inbound naming worker-7 (NOT outbound to lead-1).
+    tm.add_task_query(
+        "sub-q",
+        TaskQuery(
+            task_query_id="q-in-1",
+            parent_task_id="sub-q",
+            query_type=MessageMetaType.REQUEST,
+            message="Which dataset?",
+        ),
+        agent_id="worker-7",
+    )
+    q_in = threads.get_question("q-in-1")
+    assert q_in is not None
+    assert q_in.direction == "inbound"
+    assert q_in.peer_target == "agent"
+    assert q_in.peer_id == "worker-7"
+    assert q_in.task_id == "sub-q"
+
+    # C17(b): Lead's own question to person is recorded as outbound naming edge-gw-1 (stripped 'edge:' prefix).
+    tm.add_task_query(
+        "root-q",
+        TaskQuery(
+            task_query_id="q-out-1",
+            parent_task_id="root-q",
+            query_type=MessageMetaType.REQUEST,
+            message="Confirm deadline?",
+        ),
+        agent_id="lead-1",
+    )
+    q_out = threads.get_question("q-out-1")
+    assert q_out is not None
+    assert q_out.direction == "outbound"
+    assert q_out.peer_target == "edge"
+    assert q_out.peer_id == "edge-gw-1"
+
+    # C17(c): Outbound question with delivery_ref but NO route logs warning and does NOT invent 'gateway'.
+    tm.add_task(
+        Task(task_id="root-noroute", task_type=MessageMetaType.REQUEST, problem_statement="No route"),
+        MessageHeader(
+            message_id="msg-noroute",
+            from_agent_id="",
+            to_agent_id="lead-1",
+            response_routing_key="",
+            timestamp=now_iso,
+        ),
+        MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(delivery_ref="dref-noroute"),
+        ),
+        owner_person_id="usr_alice",
+    )
+    with caplog.at_level(logging.WARNING):
+        tm.add_task_query(
+            "root-noroute",
+            TaskQuery(
+                task_query_id="q-noroute",
+                parent_task_id="root-noroute",
+                query_type=MessageMetaType.REQUEST,
+                message="Should not guess gateway",
+            ),
+            agent_id="lead-1",
+        )
+    assert threads.get_question("q-noroute") is None
+    assert "thread_question_missing_outbound_peer" in caplog.text
+
+    # C18: Failed save during add_task_query rolls back task_to_taskquery_list in memory.
+    before_count = len(tm.get_task_queries("root-q"))
+
+    def _fail_save(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("simulated db locked during add_task_query")
+
+    monkeypatch.setattr(tm.runtime_snapshot_coordinator, "_persist_runtime_state", _fail_save)
+    with pytest.raises(RuntimeError, match="simulated db locked"):
+        tm.add_task_query(
+            "root-q",
+            TaskQuery(
+                task_query_id="q-rolled-back",
+                parent_task_id="root-q",
+                query_type=MessageMetaType.REQUEST,
+                message="Will roll back",
+            ),
+            agent_id="lead-1",
+        )
+    assert len(tm.get_task_queries("root-q")) == before_count
+    assert threads.get_question("q-rolled-back") is None
+
+    # C19: Failing allowed_topologies_provider logs a rate-limited WARNING and falls back safely.
+    caplog.clear()
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope="lead:team-1")
+    bridge = AgentProtocol1WorkBridge(
+        team_id="team-1",
+        agent_id="lead-1",
+        outbox=SimpleNamespace(),
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: SimpleNamespace(),
+        on_task_request=lambda *_a: None,  # type: ignore[arg-type]
+        allowed_topologies=("hub_and_spoke",),
+        allowed_topologies_provider=lambda: (_ for _ in ()).throw(RuntimeError("team view broken")),
+    )
+    with caplog.at_level(logging.WARNING):
+        assert bridge._current_allowed_topologies() == ("hub_and_spoke",)
+        assert bridge._current_allowed_topologies() == ("hub_and_spoke",)
+    warning_hits = [r for r in caplog.records if "protocol1_allowed_topologies_fallback" in r.message]
+    assert len(warning_hits) == 1
