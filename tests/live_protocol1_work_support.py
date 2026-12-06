@@ -1090,6 +1090,7 @@ async def start_live_agent_protocol1_work(
             owner_scope=f"host:{team_id}:{identity.runtime}",
             identity_provider=lambda: identity,
             on_task_request=_admit_request,
+            agent_role="lead" if is_lead else "worker",
             on_task_answer=_admit_deferred,
             on_task_question=_admit_question,
             on_task_steer=on_steer_cb,
@@ -1098,6 +1099,8 @@ async def start_live_agent_protocol1_work(
             person_resolver=_person_resolver,
             blob_store=resolved_blobs,
             outgoing_attachment_loader=_load_outgoing_attachment,
+            runtime_state_store=getattr(task_manager, "runtime_state_store", None),
+            task_info_lookup=getattr(task_manager, "get_task_info", None),
             partitions=partitions,
         )
     agent._protocol1_work_bridge = bridge

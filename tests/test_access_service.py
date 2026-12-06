@@ -725,8 +725,8 @@ def test_lasting_standard_and_builtin_grants_dominate_one_time_grant_on_agent_si
     assert decision.consumed_grant_ids == ()
     assert service.store.get(one_time.grant_id).uses_remaining == 1
 
-    # 2. Standard role grant (send_message) + one-time grant -> one-time grant stays unspent.
-    send_res = service.catalog.resolve_function("send_message")
+    # 2. Standard role grant (notify_user) + one-time grant -> one-time grant stays unspent.
+    send_res = service.catalog.resolve_function("notify_user")
     one_time_msg = service.store.create(
         spec(
             BOA_TYPE,

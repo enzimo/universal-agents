@@ -1033,8 +1033,10 @@ async def _schedule_turn_action_recovery(
         reason=f"Action {action_id} failed before later actions ran.",
     )
 
-    # Another attempt would meet the same refusal (custom_agents.turn_action_refusal).
-    refused = isinstance(exc, TurnActionRefused)
+    # Another attempt would meet the same refusal (custom_agents.turn_action_refusal or Layer 2 topology guard, C28).
+    from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
+
+    refused = isinstance(exc, (TurnActionRefused, TopologyEdgeNotAllowedError))
     automatic_retry_phases = {"persist", "publish", "post_publish_finalize"}
     if (
         not refused

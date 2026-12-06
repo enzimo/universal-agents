@@ -248,8 +248,12 @@ def _is_direct_person_given_record(
     *,
     kind: str,
     task_info: Any = None,
+    authority: Optional[Mapping[str, Any]] = None,
+    schedule_run: Any = None,
+    body: Optional[Mapping[str, Any]] = None,
+    task_id: Optional[str] = None,
 ) -> bool:
-    """Whether ``kind`` qualifies as direct person-given work output (fixed rule 3 / C04)."""
+    """Whether ``kind`` qualifies as direct person-given work output (fixed rule 3 / C04, C30)."""
 
     if kind not in _DIRECT_PERSON_OUTPUT_KINDS:
         return False
@@ -262,6 +266,98 @@ def _is_direct_person_given_record(
         parent_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
         if is_top_level_scheduled_or_system_work(origin, parent_id):
             return True
+        if parent_id is None:
+            gw_ctx = getattr(getattr(task_info, "meta", None), "gateway_context", None)
+            sched_job = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip() if gw_ctx is not None else ""
+            if sched_job:
+                return True
+    # Signed schedule-run authority token (root_task bound with schedule_id, or schedule permit)
+    # or explicit schedule_run context (e.g. a scheduled worker's cancellation reply or
+    # coalesced-fire notice when its active thread record is absent/archived, C30).
+    if isinstance(authority, Mapping):
+        raw_sched = str(authority.get("schedule_id") or "").strip()
+        bound = authority.get("bound_to")
+        bound_type = str(bound.get("type") or "").strip() if isinstance(bound, Mapping) else ""
+        bound_id = str(bound.get("id") or "").strip() if isinstance(bound, Mapping) else ""
+        if bound_type == "schedule" and bound_id:
+            return True
+        if raw_sched and bound_type == "root_task" and (not task_id or not bound_id or bound_id == task_id):
+            return True
+    if schedule_run is not None:
+        raw_sr_sched = (
+            str(schedule_run.get("schedule_id") or "").strip()
+            if isinstance(schedule_run, Mapping)
+            else str(getattr(schedule_run, "schedule_id", "") or "").strip()
+        )
+        if raw_sr_sched:
+            return True
+        permit = (
+            schedule_run.get("permit")
+            if isinstance(schedule_run, Mapping)
+            else getattr(schedule_run, "permit", None)
+        )
+        if permit is not None:
+            permit_sched = (
+                str(permit.get("schedule_id") or "").strip()
+                if isinstance(permit, Mapping)
+                else str(getattr(permit, "schedule_id", "") or "").strip()
+            )
+            if permit_sched:
+                return True
+            permit_bound = (
+                permit.get("bound_to")
+                if isinstance(permit, Mapping)
+                else getattr(permit, "bound_to", None)
+            )
+            p_type = (
+                str(permit_bound.get("type") or "").strip()
+                if isinstance(permit_bound, Mapping)
+                else str(getattr(permit_bound, "type", "") or "").strip()
+            )
+            p_id = (
+                str(permit_bound.get("id") or "").strip()
+                if isinstance(permit_bound, Mapping)
+                else str(getattr(permit_bound, "id", "") or "").strip()
+            )
+            if p_type == "schedule" and p_id:
+                return True
+    if kind == "person.notify" and isinstance(body, Mapping):
+        raw_reason = body.get("reason")
+        reason_code = (
+            str(raw_reason.get("code") or "").strip()
+            if isinstance(raw_reason, Mapping)
+            else str(raw_reason or "").strip()
+        )
+        if reason_code == "scheduled_fire_coalesced":
+            return True
+    return False
+
+
+def _topology_edge_permitted(
+    kind: str,
+    topology: str,
+    sender_role: str,
+    edge: str,
+    *,
+    given_by_person: bool = False,
+) -> bool:
+    """Check whether ``sender_role`` may send ``kind`` on ``edge`` in ``topology`` (C28).
+
+    Delegates to ``custom_messages.wire.topology.edge_allowed`` and additionally permits a team
+    lead's pre-Step-5 escalation replies (``task.claimed``, ``task.result``, ``task.question``,
+    etc.) traveling ``down`` to a worker it serves when ``down`` is an allowed lead edge in the
+    active topology.
+    """
+
+    if edge_allowed(kind, topology, sender_role, edge, given_by_person=given_by_person):
+        return True
+    if (
+        sender_role == "lead"
+        and edge == DOWN
+        and DOWN in TOPOLOGIES.get(topology, {}).get("lead", ())
+        and (_is_upward_requester_kind(kind) or kind == "task.question")
+    ):
+        return True
     return False
 
 
@@ -282,6 +378,26 @@ async def load_routing_context_async(
     )
 
 
+def _task_info_names_worker_target(task_info: Any, target_agent_id: str, sender_agent_id: str) -> bool:
+    """Return True when ``task_info`` records ``target_agent_id`` as the worker for this task (C28)."""
+
+    if task_info is None or not target_agent_id or target_agent_id == sender_agent_id:
+        return False
+    header = getattr(task_info, "header", None)
+    for attr in ("from_agent_id", "response_routing_key"):
+        val = str(getattr(header, attr, "") or "").strip() if header is not None else ""
+        if val == target_agent_id:
+            return True
+    meta = getattr(task_info, "meta", None)
+    esc = getattr(meta, "manager_escalation", None) if meta is not None else None
+    if esc is not None:
+        for attr in ("reply_worker_agent_id", "source_agent_id", "worker_agent_id"):
+            val = str(getattr(esc, attr, "") or "").strip()
+            if val == target_agent_id:
+                return True
+    return False
+
+
 def _classify_agent_to_agent_edge(
     *,
     kind: str,
@@ -294,6 +410,7 @@ def _classify_agent_to_agent_edge(
     delegation: Optional[TaskThreadDelegationRow],
     question_row: Optional[TaskThreadQuestionRow],
     custody_requester_matches: bool = False,
+    task_info: Any = None,
 ) -> str:
     """Single shared agent-to-agent edge classifier used by both Layer 2 and Layer 3 (C20).
 
@@ -305,22 +422,47 @@ def _classify_agent_to_agent_edge(
       unless that worker is the verified requester/delegator of the task.
     """
 
+    if sender_agent_id and target_agent_id and sender_agent_id == target_agent_id:
+        return NOT_CHECKED
+
     if kind == "task.request":
         return DOWN if sender_role == "lead" else "sideways"
 
     if _is_upward_requester_kind(kind) or kind == "task.question":
+        if sender_role == "lead":
+            # A lead has no agent above it: replying to a worker (roster worker, delegation,
+            # question peer, or the worker that requested an escalation task) travels 'down' (C28).
+            if target_role == "lead":
+                return "sideways"
+            if target_role == "worker":
+                return DOWN
+            if delegation is not None or custody_requester_matches:
+                return DOWN
+            if question_row is not None and question_row.peer_id == target_agent_id:
+                return DOWN
+            if (
+                record is not None
+                and record.requester_target == "agent"
+                and record.requester_id == target_agent_id
+            ):
+                return DOWN
+            if _task_info_names_worker_target(task_info, target_agent_id, sender_agent_id):
+                return DOWN
+            # Target is not in the roster and no thread, delegation, question, or task_info row
+            # explains it; refuse with a distinct edge label rather than guessing 'up' (C28).
+            return "unknown_target"
         if target_role == "lead":
             return "up"
         if direction_context == "inbound":
             if delegation is not None or custody_requester_matches:
                 return "up"
             return "sideways"
-        # Outbound to non-lead or unknown-role target:
+        # Outbound from worker to non-lead or unknown-role target:
+        if target_role == "worker":
+            return "sideways"
         if record is not None:
             if record.requester_target == "agent" and record.requester_id == target_agent_id:
                 return "up"
-            return "sideways"
-        if target_role == "worker":
             return "sideways"
         # Minimal unit-test send without thread record or roster; Layer 3 still verifies on receive.
         return "up"
@@ -394,6 +536,8 @@ def classify_outbound_publish(
     resolved_team_lead_id: Optional[str] = None,
     task_info_lookup: Any = None,
     team_id: Optional[str] = None,
+    authority: Optional[Mapping[str, Any]] = None,
+    schedule_run: Any = None,
 ) -> RoutingDecision:
     """Classify the topology edge for one outbound Protocol 1 frame at the Layer 2 publish gate (C03, C20)."""
 
@@ -432,7 +576,15 @@ def classify_outbound_publish(
         else (ctx.parent_topology or DEFAULT_THREAD_TOPOLOGY)
     )
 
-    given_by_person = _is_direct_person_given_record(record, kind=kind, task_info=task_info)
+    given_by_person = _is_direct_person_given_record(
+        record,
+        kind=kind,
+        task_info=task_info,
+        authority=authority,
+        schedule_run=schedule_run,
+        body=body,
+        task_id=task_id,
+    )
 
     # Outside-team or outside-installation edge adapter destination -> 'out'.
     if target == "team_services":
@@ -452,17 +604,36 @@ def classify_outbound_publish(
                 target_role = raw_role
         if target_role is None and resolved_team_lead_id and target_id == resolved_team_lead_id:
             target_role = "lead"
-        edge = _classify_agent_to_agent_edge(
-            kind=kind,
-            direction_context="outbound",
-            sender_role=sender_role,
-            sender_agent_id=sender_agent_id,
-            target_agent_id=target_id,
-            target_role=target_role,
-            record=record,
-            delegation=delegation,
-            question_row=question_row,
-        )
+        person_standin = False
+        if sender_role == "lead" and target_role is None and kind == "task.question" and task_info is not None:
+            from custom_agents.message_routing import person_chat_route
+
+            header_obj = getattr(task_info, "header", None)
+            meta_obj = getattr(task_info, "meta", None)
+            if header_obj is not None:
+                configured_person_route = person_chat_route(
+                    header_obj,
+                    instance_config_path=None,
+                    team_id=team_id,
+                    requester_type=getattr(meta_obj, "requester_type", None),
+                )
+                if configured_person_route and configured_person_route == target_id:
+                    person_standin = True
+        if person_standin:
+            edge = PERSON
+        else:
+            edge = _classify_agent_to_agent_edge(
+                kind=kind,
+                direction_context="outbound",
+                sender_role=sender_role,
+                sender_agent_id=sender_agent_id,
+                target_agent_id=target_id,
+                target_role=target_role,
+                record=record,
+                delegation=delegation,
+                question_row=question_row,
+                task_info=task_info,
+            )
     else:
         edge = "sideways"
 
@@ -491,7 +662,7 @@ def enforce_outbound_topology(
     if decision.sender_role in _SERVICE_SENDER_ROLES:
         return
     active_topology = effective_step2_topology(decision.topology, logger=logger, task_id=task_id)
-    allowed = edge_allowed(
+    allowed = _topology_edge_permitted(
         decision.kind,
         active_topology,
         decision.sender_role,
@@ -724,7 +895,7 @@ async def enforce_inbound_topology_on_agent(
     )
 
     active_topology = effective_step2_topology(topology, logger=logger, task_id=resolved_task_id)
-    if not edge_allowed(kind, active_topology, sender_role, edge, given_by_person=False):
+    if not _topology_edge_permitted(kind, active_topology, sender_role, edge, given_by_person=False):
         (logger or _LOGGER).warning(
             "Agent refused inbound protocol 1 frame because topology does not allow this edge (Layer 3). "
             "event=protocol1_inbound_topology_refused receiver_agent_id=%s receiver_role=%s "

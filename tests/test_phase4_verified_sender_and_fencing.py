@@ -1331,3 +1331,44 @@ def test_c25_system_work_subtask_names_lead_and_stored_schedule_fires_as_schedul
         assert "Scheduled run for Alice (id=alice)" in fired_line
         assert "Coder" not in fired_line
         assert "worker_1" not in fired_line
+
+
+# ---------------------------------------------------------------------------
+# 10. C32: Isolated turn Thread label never leaks raw internal task/context IDs
+# ---------------------------------------------------------------------------
+
+
+def test_c32_isolated_turn_sender_thread_label_hides_raw_internal_task_id() -> None:
+    """C32: Isolated plan-step and recovery turns whose prompt content.task_id is an alias
+    (e.g. current_plan_step_task) render the prompt-facing Thread label without exposing
+    raw internal task IDs."""
+
+    for alias_task_id, alias_conv_id, raw_internal_id in (
+        ("current_plan_step_task", "current_plan_step_conversation", "plan_step_task_999"),
+        ("current_recovery_task", "current_recovery_conversation", "recovery_internal_888"),
+    ):
+        resolved = resolve_verified_sender(
+            content=Task(
+                task_id=alias_task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Execute isolated step",
+            ),
+            header=MessageHeader(
+                from_agent_id="lead_1",
+                to_routing_path="lead_1",
+                verified_issuer_kind="agent",
+            ),
+            meta=MessageMeta(
+                conversation_id=alias_conv_id,
+                requester_type=RequesterType.AGENT_REQUESTER,
+            ),
+            thread_record=None,
+            team_id=TEAM,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+            task_id=raw_internal_id,
+        )
+        rendered = render_verified_sender_line(resolved)
+        assert f"Thread: task={alias_task_id}, conversation={alias_conv_id}" in rendered
+        assert raw_internal_id not in rendered
+

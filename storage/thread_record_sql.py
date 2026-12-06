@@ -100,6 +100,10 @@ def _utc_now_iso(now: Optional[str] = None) -> str:
 def ensure_thread_record_schema(conn: Any) -> None:
     """Create the three thread-record tables and indexes (SQLite + PostgreSQL compatible)."""
 
+    from storage.schema_setup import begin_schema_setup
+
+    # Take the module-scoped schema setup lock so concurrent startups serialize DDL (C31).
+    begin_schema_setup(conn, __name__)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS agent_task_thread_records (

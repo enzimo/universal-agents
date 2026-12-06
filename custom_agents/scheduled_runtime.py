@@ -305,6 +305,18 @@ async def _notify_user_of_coalesced_scheduled_fire(
     gateway_context = getattr(notification_meta, "gateway_context", None)
     if gateway_context is None:
         return
+    # Preserve schedule-run identity/authority from the active scheduled task when the fire
+    # notification metadata omitted it, so Layer 2/3 recognize this as direct schedule_run output (C30).
+    active_gw = getattr(getattr(active_task_info, "meta", None), "gateway_context", None)
+    gw_updates: dict[str, Any] = {}
+    if not getattr(gateway_context, "scheduled_job_id", None) and scheduled_job_id:
+        gw_updates["scheduled_job_id"] = scheduled_job_id
+    if getattr(gateway_context, "task_context", None) is None and getattr(active_gw, "task_context", None) is not None:
+        gw_updates["task_context"] = active_gw.task_context
+    if getattr(gateway_context, "schedule_run", None) is None and getattr(active_gw, "schedule_run", None) is not None:
+        gw_updates["schedule_run"] = active_gw.schedule_run
+    if gw_updates and hasattr(gateway_context, "model_copy"):
+        gateway_context = gateway_context.model_copy(update=gw_updates)
     routing_key = getattr(notification_header, "response_routing_key", None)
     if not routing_key:
         return

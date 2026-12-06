@@ -1465,7 +1465,8 @@ class UniversalAgent(BaseModel):
         )
         from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
 
-        self.system_prompt = ensure_agent_identity_and_topology_prompt(self, self.system_prompt)
+        if hasattr(self, "system_prompt"):
+            self.system_prompt = ensure_agent_identity_and_topology_prompt(self, self.system_prompt)
         if self._context_engine is not None:
             if hasattr(self._context_engine, "agent_id"):
                 self._context_engine.agent_id = self.id

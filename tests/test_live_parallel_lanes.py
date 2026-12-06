@@ -69,6 +69,7 @@ async def test_a_parallel_threads_request_runs_while_another_turn_is_held(tmp_pa
     manager = TaskManager(db_path=str(tmp_path / "tasks.db"), max_queued_top_level_tasks=10)
     manager.set_owner_identity("lead", "Lead", team, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=manager)
+    agent.is_team_lead = True
     agent.team_id = team
     agent.task_manager.set_owner_identity(agent.id, "Lead", team, "TeamArchitect")
     assert manager.parallel_lanes_enabled, "the team lead opens parallel lanes"

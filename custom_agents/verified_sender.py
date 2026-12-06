@@ -479,29 +479,49 @@ def resolve_verified_sender(
     4. Person fallback when no thread record exists and verified person/requester facts identify a person.
     """
 
+    prompt_task_id = str(getattr(content, "task_id", "") or "").strip() or None
+    prompt_parent_task_id = str(getattr(content, "parent_task_id", "") or "").strip() or None
+    prompt_root_task_id = str(getattr(content, "root_task_id", "") or "").strip() or None
+    prompt_conversation_id = str(getattr(meta, "conversation_id", "") or "").strip() or None
+
     resolved_task_id = (
         task_id
         or (thread_record.task_id if thread_record is not None else None)
-        or (str(getattr(content, "task_id", "") or "").strip() or None)
-        or (str(getattr(content, "parent_task_id", "") or "").strip() or None)
+        or prompt_task_id
+        or prompt_parent_task_id
     )
-    root_task_id = (
-        (thread_record.root_task_id if thread_record is not None else None)
-        or (str(getattr(content, "root_task_id", "") or "").strip() or None)
-    )
+    # Isolated plan-step and isolated-recovery turns intentionally replace internal task/conversation
+    # IDs with prompt-facing aliases (e.g. 'current_plan_step_task'). Never leak the raw internal
+    # task_id or thread_record IDs into the prompt-facing Thread: label when content carries an alias (C32).
+    is_aliased_prompt = bool(prompt_task_id and resolved_task_id and prompt_task_id != resolved_task_id)
+    if is_aliased_prompt:
+        display_task_id = prompt_task_id
+        display_root_task_id = prompt_root_task_id
+        display_parent_task_id = prompt_parent_task_id
+        display_conversation_id = prompt_conversation_id
+    else:
+        display_task_id = prompt_task_id or resolved_task_id
+        display_root_task_id = (
+            (thread_record.root_task_id if thread_record is not None else None)
+            or prompt_root_task_id
+        )
+        display_parent_task_id = (
+            (thread_record.parent_task_id if thread_record is not None else None)
+            or prompt_parent_task_id
+        )
+        display_conversation_id = (
+            prompt_conversation_id
+            or (thread_record.conversation_id if thread_record is not None else None)
+        )
     parent_task_id = (
         (thread_record.parent_task_id if thread_record is not None else None)
-        or (str(getattr(content, "parent_task_id", "") or "").strip() or None)
-    )
-    conversation_id = (
-        (thread_record.conversation_id if thread_record is not None else None)
-        or (str(getattr(meta, "conversation_id", "") or "").strip() or None)
+        or prompt_parent_task_id
     )
     thread_label = _build_thread_label(
-        task_id=resolved_task_id,
-        root_task_id=root_task_id,
-        parent_task_id=parent_task_id,
-        conversation_id=conversation_id,
+        task_id=display_task_id,
+        root_task_id=display_root_task_id,
+        parent_task_id=display_parent_task_id,
+        conversation_id=display_conversation_id,
     )
 
     header_from_id = str(getattr(header, "from_agent_id", "") or "").strip() or None

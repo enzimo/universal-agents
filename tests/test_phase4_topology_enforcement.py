@@ -1682,3 +1682,243 @@ def test_c22_batched_routing_context_loads_in_one_call_and_only_reads_parent_whe
     assert ctx_child.delegation is not None and ctx_child.delegation.holder_agent_id == "worker_1"
     assert ctx_child.parent_topology == DEFAULT_THREAD_TOPOLOGY
 
+
+# ---------------------------------------------------------------------------
+# 10. C28 & C30: Lead escalation replies, terminal outbox refusal, coalesced schedule notify
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_targets_are_terminal_refusals(
+    tmp_path: Path,
+) -> None:
+    """C28: Lead replying task.claimed / task.result / task.question down to a worker on an
+    escalation task classifies as edge='down' and is allowed at Layer 2 and Layer 3; unexplained
+    unknown targets classify as 'unknown_target' and fail terminally in turn-action outbox."""
+
+    from custom_agents.protocol1_routing import classify_outbound_publish, enforce_inbound_topology_on_agent
+    from custom_agents.turn_action_outbox_runtime import _schedule_turn_action_recovery
+
+    clock = _Clock(NOW)
+    ids = _build_trust_identities(clock)
+    lead_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c28_lead.db"))
+    worker_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c28_worker.db"))
+    _seed_thread_record(
+        lead_store,
+        owner_agent_id="lead_1",
+        task_id="esc_c28",
+        root_task_id="esc_c28",
+        origin="escalation",
+        requester_target="agent",
+        requester_id="worker_1",
+        requester_role="worker",
+    )
+    _seed_thread_record(
+        worker_store,
+        owner_agent_id="worker_1",
+        task_id="esc_c28",
+        root_task_id="esc_c28",
+        origin="escalation",
+        requester_target="agent",
+        requester_id="lead_1",
+        requester_role="lead",
+    )
+    lead_bridge, lead_js, _ = _make_bridge(
+        tmp_path,
+        name="c28_lead_bridge.db",
+        agent_id="lead_1",
+        agent_role="lead",
+        identity=ids["lead"],
+        clock=clock,
+        runtime_state_store=lead_store,
+    )
+
+    lead_thread_store = ThreadRecordStore(lead_store, team_id=TEAM, owner_agent_id="lead_1")
+    worker_thread_store = ThreadRecordStore(worker_store, team_id=TEAM, owner_agent_id="worker_1")
+
+    # 1. Lead -> worker_1 escalation replies classify as 'down' and pass Layer 2 + Layer 3.
+    esc_body_result = {"task_id": "esc_c28", "parent_task_id": "worker_root_1", "text": "Approved"}
+    for kind, body in (
+        ("task.claimed", {"task_id": "esc_c28", "worker_agent_id": "lead_1"}),
+        ("task.result", esc_body_result),
+        ("task.question", {"task_id": "esc_c28", "question_id": "q_esc_1", "text": "Which account?"}),
+    ):
+        audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"}
+        decision = classify_outbound_publish(
+            team_id=TEAM,
+            sender_agent_id="lead_1",
+            sender_role="lead",
+            kind=kind,
+            body=body,
+            audience=audience,
+            thread_store=lead_thread_store,
+            team_view_reader=None,
+        )
+        assert decision.edge == "down", (kind, decision)
+        lead_bridge._enforce_outbound_before_publish(
+            kind=kind,
+            body=body,
+            audience=audience,
+            agent="lead_1",
+        )
+        fake_verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind=kind,
+                issuer=SimpleNamespace(kind="agent", id="lead_1", agent="lead_1", team=TEAM),
+                audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="agent", id="worker_1"),
+            ),
+            session=SimpleNamespace(agent="lead_1", agent_role="lead", agent_type="TeamArchitect"),
+            raw={"kind": kind, "body": body, "team": TEAM},
+        )
+        inbound_decision = await enforce_inbound_topology_on_agent(
+            verified=fake_verified,  # type: ignore[arg-type]
+            kind=kind,
+            receiver_agent_id="worker_1",
+            receiver_role="worker",
+            thread_store=worker_thread_store,
+            team_view_reader=None,
+            team_id=TEAM,
+            task_id="esc_c28",
+            question_id=body.get("question_id"),
+        )
+        assert inbound_decision is not None and inbound_decision.edge == "down", (kind, inbound_decision)
+
+    # 2. Unexplained unknown target on lead classifies as 'unknown_target' and is refused (never 'up').
+    unknown_audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "ghost_99"}
+    unknown_decision = classify_outbound_publish(
+        team_id=TEAM,
+        sender_agent_id="lead_1",
+        sender_role="lead",
+        kind="task.result",
+        body={"task_id": "mystery_task_99", "text": "Reply"},
+        audience=unknown_audience,
+        thread_store=lead_thread_store,
+        team_view_reader=None,
+    )
+    assert unknown_decision.edge == "unknown_target"
+    with pytest.raises(TopologyEdgeNotAllowedError) as exc_info:
+        lead_bridge._enforce_outbound_before_publish(
+            kind="task.result",
+            body={"task_id": "mystery_task_99", "text": "Reply"},
+            audience=unknown_audience,
+            agent="lead_1",
+        )
+    assert exc_info.value.edge == "unknown_target"
+    assert lead_js.published == []
+
+    # 3. Turn-action outbox marks TopologyEdgeNotAllowedError as failed_terminal (zero retries scheduled).
+    marked_records: list[tuple[str, dict[str, Any]]] = []
+    marked_batches: list[tuple[str, str]] = []
+    history_entries: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _Ops:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    action_record = SimpleNamespace(
+        action_id="act_c28_topo",
+        batch_id="batch_c28_topo",
+        source_task_id="mystery_task_99",
+        action_index=0,
+        action_type="task_response",
+        phase="publish",
+        attempt_count=1,
+        recoverability="automatic_retry",
+        target_route="ghost_99",
+        message_id="msg_c28_topo",
+        side_effects={},
+    )
+    fake_tm = SimpleNamespace(
+        operations_runtime=_Ops(),
+        get_turn_action_record=lambda aid: action_record if aid == "act_c28_topo" else None,
+        block_turn_actions_after=lambda batch_id, idx, reason="": None,
+        mark_turn_action_record=lambda aid, **kw: marked_records.append((aid, kw)),
+        mark_turn_action_batch_status=lambda bid, status, **kw: marked_batches.append((bid, status)),
+        append_history_entry=lambda tid, summary, **kw: history_entries.append((tid, summary, kw)),
+    )
+    fake_agent = SimpleNamespace(
+        id="lead_1",
+        name="TeamLead",
+        team_id=TEAM,
+        task_manager=fake_tm,
+        _logger=logging.getLogger("test.c28.outbox"),
+        _turn_action_outbox_int=lambda _k, default: default,
+    )
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await _schedule_turn_action_recovery(
+            fake_agent,
+            batch_id="batch_c28_topo",
+            action_id="act_c28_topo",
+            exc=exc_info.value,
+        )
+    assert any(
+        kw.get("status") == "failed_terminal" and kw.get("recoverability") == "terminal"
+        for _, kw in marked_records
+    )
+    assert not any(kw.get("status") == "retry_scheduled" for _, kw in marked_records)
+    assert ("batch_c28_topo", "failed") in marked_batches
+    assert any(
+        tid == "mystery_task_99" and "refused for good" in summary
+        for tid, summary, _ in history_entries
+    )
+
+
+@pytest.mark.asyncio
+async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_spoke(
+    tmp_path: Path,
+) -> None:
+    """C30: A worker sending a coalesced scheduled-fire person.notify is allowed under hub_and_spoke,
+    whereas a worker holding a delegated task is still refused."""
+
+    clock = _Clock(NOW)
+    ids = _build_trust_identities(clock)
+    worker_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c30_worker.db"))
+    _seed_thread_record(
+        worker_store,
+        owner_agent_id="worker_1",
+        task_id="delegated_c30",
+        root_task_id="root_c30",
+        parent_task_id="root_c30",
+        origin="delegation",
+        requester_target="agent",
+        requester_id="lead_1",
+        requester_role="lead",
+    )
+    worker_bridge, worker_js, _ = _make_bridge(
+        tmp_path,
+        name="c30_bridge.db",
+        agent_id="worker_1",
+        agent_role="worker",
+        identity=ids["w1"],
+        clock=clock,
+        runtime_state_store=worker_store,
+    )
+
+    # 1. Coalesced scheduled-fire notice (even when no thread record exists for a non-persisted task) succeeds.
+    await worker_bridge.send_person_notify(
+        notification=UserNotification(
+            text="A scheduled run fired while this scheduled task was already running.",
+            source_task_id="sched_coalesced_c30",
+            reason="scheduled_fire_coalesced",
+        ),
+        reply_edge="web",
+        delivery_ref="dr_alice_0123456789abcdef",
+        schedule_run={"schedule_id": "sched_job_1", "fired_at": format_timestamp(NOW)},
+    )
+    assert len(worker_js.published) == 1
+    assert worker_js.published[0][2].get("UA-Kind") == "person.notify"
+
+    # 2. A delegated worker task STILL cannot bypass hub_and_spoke even with scheduled_fire_coalesced.
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await worker_bridge.send_person_notify(
+            notification=UserNotification(
+                text="Should be refused on delegated task",
+                source_task_id="delegated_c30",
+                reason="scheduled_fire_coalesced",
+            ),
+            reply_edge="web",
+            delivery_ref="dr_alice_0123456789abcdef",
+        )
+    assert len(worker_js.published) == 1
+
+

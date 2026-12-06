@@ -1891,8 +1891,10 @@ class AgentProtocol1WorkBridge:
         agent: Optional[str] = None,
         correlation: Optional[Mapping[str, Any]] = None,
         routing_context: Optional[Any] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
     ) -> None:
-        """Single Layer 2 send-side topology gate covering every bridge publish site (C03, C20)."""
+        """Single Layer 2 send-side topology gate covering every bridge publish site (C03, C20, C30)."""
 
         if not agent:
             return
@@ -1915,6 +1917,8 @@ class AgentProtocol1WorkBridge:
             resolved_team_lead_id=self._current_team_lead_id(),
             task_info_lookup=self._task_info_lookup,
             team_id=self.team_id,
+            authority=authority,
+            schedule_run=schedule_run,
         )
         task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
         enforce_outbound_topology(
@@ -1932,8 +1936,10 @@ class AgentProtocol1WorkBridge:
         audience: Mapping[str, Any],
         agent: Optional[str] = None,
         correlation: Optional[Mapping[str, Any]] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
     ) -> None:
-        """Async Layer 2 send-side gate that loads thread routing context off the event loop (C22)."""
+        """Async Layer 2 send-side gate that loads thread routing context off the event loop (C22, C30)."""
 
         if not agent:
             return
@@ -1962,6 +1968,8 @@ class AgentProtocol1WorkBridge:
             agent=agent,
             correlation=correlation,
             routing_context=routing_ctx,
+            authority=authority,
+            schedule_run=schedule_run,
         )
 
     async def _enqueue_and_publish_checked(
@@ -1973,16 +1981,20 @@ class AgentProtocol1WorkBridge:
         audience: Mapping[str, Any],
         agent: Optional[str] = None,
         correlation: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
         **kwargs: Any,
     ) -> PublishAttemptResult:
-        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03, C22)."""
+        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03, C22, C30)."""
 
+        authority_arg = kwargs.get("authority")
         await self._enforce_outbound_before_publish_async(
             kind=kind,
             body=body,
             audience=audience,
             agent=agent,
             correlation=correlation,
+            authority=authority_arg if isinstance(authority_arg, Mapping) else None,
+            schedule_run=schedule_run,
         )
         return await self._outbox.enqueue_and_publish(
             kind=kind,
@@ -2000,9 +2012,11 @@ class AgentProtocol1WorkBridge:
         kind: str,
         idempotency_key: str,
         build_entry: Callable[[], Awaitable[Any]],
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
         **kwargs: Any,
     ) -> PublishAttemptResult:
-        """Checked wrapper around ``self._outbox.publish_or_enqueue_idempotent`` enforcing Layer 2 (C03, C22)."""
+        """Checked wrapper around ``self._outbox.publish_or_enqueue_idempotent`` enforcing Layer 2 (C03, C22, C30)."""
 
         async def _checked_build_entry() -> Any:
             built = await build_entry()
@@ -2012,6 +2026,8 @@ class AgentProtocol1WorkBridge:
                 audience=built.audience,
                 agent=built.agent,
                 correlation=built.correlation,
+                authority=authority,
+                schedule_run=schedule_run,
             )
             return built
 
@@ -2992,6 +3008,8 @@ class AgentProtocol1WorkBridge:
                 kind="task.result",
                 idempotency_key=idem_key,
                 build_entry=_build_entry,
+                authority=authority,
+                schedule_run=schedule_run,
             )
         built = await _build_entry()
         return await self._enqueue_and_publish_checked(
@@ -3001,6 +3019,8 @@ class AgentProtocol1WorkBridge:
             audience=built.audience,
             agent=built.agent,
             correlation=built.correlation,
+            authority=authority,
+            schedule_run=schedule_run,
         )
 
     async def send_task_question(
@@ -3127,6 +3147,8 @@ class AgentProtocol1WorkBridge:
         precheck_body: dict[str, Any] = {}
         if notification.source_task_id:
             precheck_body["task_id"] = notification.source_task_id
+        if notification.reason:
+            precheck_body["reason"] = notification.reason
         if for_administrators:
             precheck_body["recipient"] = {"type": "administrators"}
         await self._enforce_outbound_before_publish_async(
@@ -3139,6 +3161,8 @@ class AgentProtocol1WorkBridge:
                 "agent_id": self.agent_id,
                 "reply_edge": reply_edge.strip(),
             },
+            authority=authority,
+            schedule_run=schedule_run,
         )
         wire_attachments: Sequence[Mapping[str, Any]] = attachments
         if not wire_attachments and notification.attachments:
@@ -3164,6 +3188,7 @@ class AgentProtocol1WorkBridge:
             audience=audience,
             agent=self.agent_id,
             authority=authority,
+            schedule_run=schedule_run,
             correlation={
                 "notice_id": body["notice_id"],
                 "task_id": notification.source_task_id,
@@ -3549,6 +3574,8 @@ class AgentProtocol1WorkBridge:
                 kind="task.result",
                 idempotency_key=idem_key,
                 build_entry=_build_entry,
+                authority=authority,
+                schedule_run=schedule_run,
             )
         built = await _build_entry()
         return await self._enqueue_and_publish_checked(
@@ -3558,6 +3585,8 @@ class AgentProtocol1WorkBridge:
             audience=built.audience,
             agent=built.agent,
             correlation=built.correlation,
+            authority=authority,
+            schedule_run=schedule_run,
         )
 
     async def send_task_claimed(

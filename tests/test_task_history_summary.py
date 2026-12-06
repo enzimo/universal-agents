@@ -28,7 +28,9 @@ def test_task_execution_summary_avoids_redundant_task_id_and_empty_metadata(tmp_
 
     assert summary.startswith("# Task Execution Summary: `task_summary_1`")
     assert "- **Task ID:**" not in top_level
-    assert top_level.index("- **Current State:**") < top_level.index("- **From Agent:**")
+    assert "- **Current State:**" in top_level
+    # Unverified message-supplied from_agent_name is omitted from task history summaries (Phase 4 Step 2).
+    assert "- **From Agent:**" not in top_level
     assert "- **To Agent:**" not in top_level
     assert "- **To Named Agent Type:**" not in top_level
     assert "- **Plan:** N/A" not in top_level
