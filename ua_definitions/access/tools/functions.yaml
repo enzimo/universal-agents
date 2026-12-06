@@ -637,6 +637,7 @@ tools:
       request_access: {level: write, pauses_task: true}
       restrict_access: write
       revoke_access: write
+      withdraw_access_request: write
 
   # Searching the catalog, inspecting tool inputs, adding tools that load on
   # request (on_request below) to the agent's tool list for its task, and

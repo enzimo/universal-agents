@@ -32,7 +32,7 @@ import re
 import threading
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, get_args
+from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, cast, get_args
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (
@@ -81,7 +81,7 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, idempotency_key
+from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.models import (
     CredentialFieldKind,
@@ -1782,6 +1782,9 @@ class AgentProtocol1WorkBridge:
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
         on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
         custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
+        access_withdraw_sender: Optional[
+            Callable[[dict[str, Any], Optional[Mapping[str, Any]], float], Awaitable[dict[str, Any]]]
+        ] = None,
         custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
         adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
         inbox_ready: Optional[Callable[[], Any]] = None,
@@ -1854,6 +1857,8 @@ class AgentProtocol1WorkBridge:
         self._on_control_delivery = on_control_delivery
         self._on_terminal_result_task_closed = on_terminal_result_task_closed
         self._custody_decide_sender = custody_decide_sender
+        self._access_withdraw_sender = access_withdraw_sender
+        self._pending_access_request_events: dict[str, tuple[asyncio.Event, list[dict[str, Any]]]] = {}
         self._custody_row_lookup = custody_row_lookup
         self._adopt_approved_takeover = adopt_approved_takeover
         self._inbox_ready = inbox_ready
@@ -2567,9 +2572,12 @@ class AgentProtocol1WorkBridge:
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "access.decision":
             decoded_decision = decode_access_decision(delivery.verified)
+            raw_body = delivery.verified.raw.get("body")
+            raw_status = raw_body.get("status") if isinstance(raw_body, Mapping) else None
+            status_payload = dict(raw_status) if isinstance(raw_status, Mapping) else {"state": decoded_decision.state}
             if self._on_access_decision is not None:
                 decision_handler = self._on_access_decision
-                return await self._invoke_on_agent_loop(
+                result_status = await self._invoke_on_agent_loop(
                     lambda: decision_handler(
                         decoded_decision,
                         delivery.verified,
@@ -2577,6 +2585,12 @@ class AgentProtocol1WorkBridge:
                         taken_over_from_agent_id,
                     )
                 )
+                self._notify_pending_access_request(decoded_decision.request_id, status_payload)
+                return result_status
+            cert = delivery.verified.certificate
+            cert_roles = set(cert.roles) if cert is not None else set()
+            if "team_services" in cert_roles and delivery.verified.session is None:
+                self._notify_pending_access_request(decoded_decision.request_id, status_payload)
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "ledger.fact":
             decoded_fact = decode_ledger_fact(delivery.verified)
@@ -4988,6 +5002,110 @@ class AgentProtocol1WorkBridge:
         await pool_rx.stop()
         return True
 
+    def _notify_pending_access_request(
+        self,
+        request_id: str,
+        status_payload: dict[str, Any],
+    ) -> None:
+        waiter = self._pending_access_request_events.get(request_id)
+        if waiter is None:
+            return
+        event, result_box = waiter
+        if not result_box:
+            result_box.append(dict(status_payload))
+        event.set()
+
+    async def send_access_request(
+        self,
+        *,
+        request_id: str,
+        task_id: str,
+        target_kind: str,
+        target_id: str,
+        level: str,
+        lifetime: str,
+        reason: str,
+        hand_on: bool = False,
+        hours: Optional[int] = None,
+        action_digest: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        wait_timeout_seconds: float = 5.0,
+    ) -> Optional[dict[str, Any]]:
+        """Send a signed durable ``access.request`` to ``team_services`` and wait boundedly for ``access.decision`` (A4, C03)."""
+
+        identity = self._identity_provider()
+        what: dict[str, Any] = {
+            "type": "access",
+            "target": {"kind": str(target_kind).strip(), "id": str(target_id).strip()},
+            "level": str(level).strip().lower(),
+            "lifetime": str(lifetime).strip().lower(),
+            "hand_on": bool(hand_on),
+        }
+        if what["lifetime"] == "until" and hours is not None:
+            what["hours"] = int(hours)
+        if action_digest and str(action_digest).strip():
+            what["action_digest"] = str(action_digest).strip()
+        body: dict[str, Any] = {
+            "request_id": str(request_id).strip(),
+            "task_id": str(task_id).strip(),
+            "reason": str(reason or "").strip() or "Access requested by task.",
+            "what": what,
+        }
+        adapter, _ = body_model("access.request")
+        validated = cast(dict[str, Any], adapter.validate_python(body).model_dump(mode="json", exclude_none=True))
+
+        event = asyncio.Event()
+        result_box: list[dict[str, Any]] = []
+        self._pending_access_request_events[validated["request_id"]] = (event, result_box)
+        try:
+            await self._outbox.enqueue_and_publish(
+                kind="access.request",
+                team=self.team_id,
+                body=validated,
+                audience={
+                    "installation": identity.certificate.installation,
+                    "team": self.team_id,
+                    "target": "team_services",
+                    "id": self.team_id,
+                },
+                agent=self.agent_id,
+                authority=dict(authority) if isinstance(authority, Mapping) else None,
+                correlation={"request_id": validated["request_id"], "task_id": validated["task_id"]},
+            )
+            timeout = max(0.05, float(wait_timeout_seconds))
+            try:
+                await asyncio.wait_for(event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                return None
+            return result_box[0] if result_box else None
+        finally:
+            self._pending_access_request_events.pop(validated["request_id"], None)
+
+    async def send_access_withdraw(
+        self,
+        *,
+        access_request_id: str,
+        reason: Optional[str] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Send a signed lead ``access.withdraw`` request to ``svc.team`` (A4)."""
+
+        if self._access_withdraw_sender is None:
+            raise RuntimeError(
+                f"Cannot send protocol 1 access.withdraw for agent {self.agent_id} without a team request sender."
+            )
+        body: dict[str, Any] = {
+            "request_id": new_id("aw"),
+            "access_request_id": str(access_request_id).strip(),
+        }
+        cleaned_reason = str(reason or "").strip()
+        if cleaned_reason:
+            body["reason"] = cleaned_reason[:500]
+        adapter, _ = body_model("access.withdraw")
+        validated = cast(dict[str, Any], adapter.validate_python(body).model_dump(mode="json", exclude_none=True))
+        return dict(await self._access_withdraw_sender(validated, authority, float(timeout)))
+
     async def request_custody_decide(
         self,
         *,
@@ -6288,6 +6406,9 @@ def create_agent_protocol1_work_bridge(
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
     on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
     custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
+    access_withdraw_sender: Optional[
+        Callable[[dict[str, Any], Optional[Mapping[str, Any]], float], Awaitable[dict[str, Any]]]
+    ] = None,
     custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
     adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
     inbox_ready: Optional[Callable[[], Any]] = None,
@@ -6384,6 +6505,7 @@ def create_agent_protocol1_work_bridge(
         on_control_delivery=on_control_delivery,
         on_terminal_result_task_closed=on_terminal_result_task_closed,
         custody_decide_sender=custody_decide_sender,
+        access_withdraw_sender=access_withdraw_sender,
         custody_row_lookup=custody_row_lookup,
         adopt_approved_takeover=adopt_approved_takeover,
         inbox_ready=inbox_ready,
@@ -9538,6 +9660,38 @@ def build_agent_protocol1_work_bridge(
 
         return await ask_team(agent, "custody.decide", body, timeout=timeout)
 
+    async def _send_access_withdraw_body(
+        body: dict[str, Any],
+        authority: Optional[Mapping[str, Any]],
+        timeout: float,
+    ) -> dict[str, Any]:
+        host_ask_team = getattr(host, "ask_team", None)
+        if callable(host_ask_team):
+            return dict(
+                await host_ask_team(
+                    "access.withdraw",
+                    body,
+                    sender_agent=agent_id,
+                    authority=authority,
+                    timeout=timeout,
+                )
+            )
+        inner_host = getattr(host, "host", None)
+        inner_ask_team = getattr(inner_host, "ask_team", None)
+        if callable(inner_ask_team):
+            return dict(
+                await inner_ask_team(
+                    "access.withdraw",
+                    body,
+                    sender_agent=agent_id,
+                    authority=authority,
+                    timeout=timeout,
+                )
+            )
+        from custom_agents.agent_requests import ask_team
+
+        return await ask_team(agent, "access.withdraw", body, authority=authority, timeout=timeout)
+
     async def _adopt_approved_takeover(
         takeover: Any,
         new_custody_token: int,
@@ -9656,6 +9810,7 @@ def build_agent_protocol1_work_bridge(
         handlers_apply_ledger_effects=True,
         on_terminal_result_task_closed=_on_terminal_result_task_closed,
         custody_decide_sender=_send_custody_decide_body,
+        access_withdraw_sender=_send_access_withdraw_body,
         custody_row_lookup=_lookup_custody_row,
         adopt_approved_takeover=_adopt_approved_takeover,
         inbox_ready=inbox_ready,

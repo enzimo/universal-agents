@@ -268,13 +268,18 @@ def _fake_delivery(
         if person_ref
         else None
     )
+    from datetime import timedelta
+    from custom_messages.wire.encoding import format_timestamp
+
     frame = SimpleNamespace(
         message_id=msg_id,
         kind=kind,
         issuer=SimpleNamespace(runtime=issuer_runtime, agent=issuer_agent, session="sess_1" if issuer_agent else None),
-        audience=SimpleNamespace(installation="install_a4", team=TEAM, target=audience_target, id=audience_id),
+        audience=SimpleNamespace(installation="install_example", team=TEAM, target=audience_target, id=audience_id),
         causation_id=None,
         idempotency_key=f"{kind}:{msg_id}",
+        issued_at=format_timestamp(moment),
+        expires_at=format_timestamp(moment + timedelta(hours=1)),
     )
     verified = SimpleNamespace(
         frame=frame,
@@ -807,3 +812,299 @@ async def test_gateway_access_review_wire_and_poll_c04_dedup(tmp_path: Path) -> 
     with pytest.raises(DeliveryRefused) as exc_bad:
         await bridge.handle_edge_delivery(d_bad_sender)
     assert exc_bad.value.reason == "edge_not_allowed"
+
+
+# -- A4.3: Wire-only request_access (C03) + production lead withdraw_access_request tool --
+
+
+@pytest.mark.asyncio
+async def test_agent_bridge_send_access_request_bounded_wait_and_withdraw(tmp_path: Path) -> None:
+    import asyncio
+    import json
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_messages.wire.frame import body_model
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "a43_bridge.db")}})
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, sessions={"worker-1": "sess_w1"})
+    js = _StubJetStream()
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope="agent:worker-1",
+        identity_provider=lambda: worker_id,
+        clock=lambda: now,
+    )
+    replay = Protocol1ReplayLedger(storage, receiver_scope="agent:worker-1")
+
+    withdraw_calls: list[tuple[dict[str, Any], Any, float]] = []
+
+    async def _fake_withdraw_sender(body: dict[str, Any], authority: Any, timeout: float) -> dict[str, Any]:
+        withdraw_calls.append((body, authority, timeout))
+        return {"outcome": "ok", "state": "withdrawn"}
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker-1",
+        outbox=outbox,
+        replay_ledger=replay,
+        identity_provider=lambda: worker_id,
+        on_task_request=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        access_withdraw_sender=_fake_withdraw_sender,
+        clock=lambda: now,
+    )
+
+    # 1. send_access_request resolves when verified team_services access.decision arrives
+    async def _deliver_reply() -> None:
+        await asyncio.sleep(0.03)
+        # First attempt spoofed sender (worker_host) -> must NOT wake waiter
+        spoof = _fake_delivery(
+            kind="access.decision",
+            body={"request_id": "ar_wire_1", "task_id": "sub-1", "status": {"state": "handed_down", "level": "write", "lifetime": "task"}},
+            cert_roles=("worker_host",),
+            issuer_runtime="rt_bad",
+            issuer_agent="worker-bad",
+            agent_role="worker",
+            audience_target="agent",
+            audience_id="worker-1",
+            receiver_scope="agent:worker-1",
+        )
+        await bridge.handle_control_delivery(spoof)
+        assert "ar_wire_1" in bridge._pending_access_request_events
+
+        # Real team_services decision wakes waiter
+        real = _fake_delivery(
+            kind="access.decision",
+            body={"request_id": "ar_wire_1", "task_id": "sub-1", "status": {"state": "waiting", "decider": "person"}},
+            cert_roles=("team_services",),
+            issuer_runtime="rt_ts",
+            issuer_agent=None,
+            agent_role=None,
+            audience_target="agent",
+            audience_id="worker-1",
+            receiver_scope="agent:worker-1",
+        )
+        await bridge.handle_control_delivery(real)
+
+    reply_task = asyncio.create_task(_deliver_reply())
+    status = await bridge.send_access_request(
+        request_id="ar_wire_1",
+        task_id="sub-1",
+        target_kind="tool",
+        target_id="fn:hosted_pages",
+        level="write",
+        lifetime="task",
+        reason="Need hosted page write",
+        wait_timeout_seconds=1.0,
+    )
+    await reply_task
+    assert status == {"state": "waiting", "decider": "person"}
+    assert "ar_wire_1" not in bridge._pending_access_request_events
+
+    sent = json.loads(js.published[0][1].decode("utf-8"))
+    assert sent["kind"] == "access.request"
+    body_model("access.request")[0].validate_python(sent["body"])
+
+    # 2. Bounded timeout returns None and cleans up waiter table
+    timed_out = await bridge.send_access_request(
+        request_id="ar_wire_timeout",
+        task_id="sub-1",
+        target_kind="tool",
+        target_id="fn:hosted_pages",
+        level="write",
+        lifetime="task",
+        reason="No reply expected",
+        wait_timeout_seconds=0.06,
+    )
+    assert timed_out is None
+    assert "ar_wire_timeout" not in bridge._pending_access_request_events
+
+    # 3. send_access_withdraw sends schema-valid access.withdraw body
+    reply = await bridge.send_access_withdraw(
+        access_request_id="ar_wire_1",
+        reason="Plan changed",
+        authority={"token": {"type": "root_task"}},
+    )
+    assert reply == {"outcome": "ok", "state": "withdrawn"}
+    assert len(withdraw_calls) == 1
+    body_model("access.withdraw")[0].validate_python(withdraw_calls[0][0])
+    assert withdraw_calls[0][0]["access_request_id"] == "ar_wire_1"
+
+
+def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from access_control.entities import AGENT_ROLE_TEAM_LEAD
+    from custom_messages.contracts.access_v2 import AccessLevel
+    from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
+    from custom_tools.providers.access import (
+        ACCESS_REQUEST_INTERRUPT_NAME,
+        ACCESS_TOOL_NAMES,
+        request_access,
+        withdraw_access_request,
+    )
+    from custom_tools.runtime_context import set_agent_ref
+
+    cedar_bin = _require_cedar()
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    try:
+        # 1. Verify catalog classification for withdraw_access_request
+        catalog = load_catalog(None)
+        resolved_w = catalog.resolve_function("withdraw_access_request", {"request_id": "ar_1"})
+        assert resolved_w is not None
+        assert resolved_w.tool_id == "fn:access"
+        assert resolved_w.level is AccessLevel.WRITE
+        assert "withdraw_access_request" in ACCESS_TOOL_NAMES
+
+        storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "a43_tool.db")}})
+        site_tool = catalog.resolve_function("publish_single_page_site", {"site_name": "q4"})
+        assert site_tool is not None
+
+        signed_context = signed_task_token(
+            OWNER.person_id,
+            team_id=TEAM,
+            roles=("admin",),
+            root_task_id="root-a43",
+        )
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed_context), conversation_id="conv-a43")
+        task_manager = SimpleNamespace(
+            storage_settings=storage,
+            current_task_id="sub-a43",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            terminal_callbacks=[],
+            release_callbacks=[],
+        )
+        task_manager.add_task_terminal_callback = task_manager.terminal_callbacks.append
+        task_manager.add_task_release_callback = task_manager.release_callbacks.append
+        bind_task("sub-a43")
+
+        # Assert C03: wire path NEVER directly writes to AccessRepository.create_request!
+        direct_writes: list[Any] = []
+        monkeypatch.setattr(
+            AccessRepository,
+            "create_request",
+            lambda self, req: direct_writes.append(req),
+        )
+
+        wire_calls: list[dict[str, Any]] = []
+        next_wire_status: list[dict[str, Any] | None] = [{"state": "handed_down", "level": "write", "lifetime": "task"}]
+        withdraw_wire_calls: list[dict[str, Any]] = []
+
+        class _MockBridge:
+            async def send_access_request(self, **kwargs: Any) -> dict[str, Any] | None:
+                wire_calls.append(kwargs)
+                return next_wire_status[0]
+
+            async def send_access_withdraw(self, **kwargs: Any) -> dict[str, Any]:
+                withdraw_wire_calls.append(kwargs)
+                return {"outcome": "ok", "state": "withdrawn"}
+
+        worker_agent = SimpleNamespace(
+            id="worker-a43",
+            named_agent_type="Researcher",
+            team_id=TEAM,
+            is_team_lead=False,
+            access_role=AGENT_ROLE_WORKER,
+            authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
+            task_manager=task_manager,
+            instance_root=None,
+            _runtime_loop=None,
+            _protocol1_work_bridge=_MockBridge(),
+        )
+        set_agent_ref(worker_agent)
+
+        class _PauseSignal(Exception):
+            def __init__(self, name: str, reason: Any) -> None:
+                self.name = name
+                self.reason = reason
+
+        class _FakeToolContext:
+            def __init__(self, tool_use_id: str) -> None:
+                self.tool_use = {"toolUseId": tool_use_id}
+
+            def interrupt(self, name: str, reason: Any = None) -> Any:
+                raise _PauseSignal(name, reason)
+
+        # 2. Immediate handed_down over wire -> returns granted with ZERO direct repo writes
+        res_hand = json.loads(
+            request_access(
+                level="write",
+                reason="Need publish",
+                tool_context=_FakeToolContext("tu_hand"),  # type: ignore[arg-type]
+                tool_id=site_tool.tool_id,
+                lifetime="one_time",
+                action_digest="abc_digest_123",
+            )
+        )
+        assert res_hand["status"] == "granted"
+        assert len(direct_writes) == 0
+        assert len(wire_calls) == 1
+        assert wire_calls[0]["action_digest"] == "abc_digest_123"
+        assert wire_calls[0]["authority"] is not None
+
+        # 3. Waiting over wire -> interrupts cleanly with ACCESS_REQUEST_INTERRUPT_KIND and ZERO direct repo writes
+        next_wire_status[0] = {"state": "waiting", "decider": "person"}
+        with pytest.raises(_PauseSignal) as exc_pause:
+            request_access(
+                level="write",
+                reason="Need approval",
+                tool_context=_FakeToolContext("tu_wait"),  # type: ignore[arg-type]
+                tool_id=site_tool.tool_id,
+                lifetime="task",
+            )
+        assert exc_pause.value.name == ACCESS_REQUEST_INTERRUPT_NAME
+        assert exc_pause.value.reason["kind"] == ACCESS_REQUEST_INTERRUPT_KIND
+        assert exc_pause.value.reason["access_request_id"] == wire_calls[1]["request_id"]
+        assert len(direct_writes) == 0
+
+        # 4. Refused over wire -> returns refused cleanly
+        next_wire_status[0] = {"state": "refused", "code": "blocked", "message": "Tool is blocked."}
+        res_ref = json.loads(
+            request_access(
+                level="write",
+                reason="Blocked tool",
+                tool_context=_FakeToolContext("tu_ref"),  # type: ignore[arg-type]
+                tool_id=site_tool.tool_id,
+                lifetime="task",
+            )
+        )
+        assert res_ref["status"] == "refused"
+        assert res_ref["code"] == "blocked"
+
+        # 5. Worker calling withdraw_access_request -> refused (lead-only!)
+        res_worker_w = json.loads(withdraw_access_request(request_id="ar_123", reason="No longer needed"))
+        assert res_worker_w["status"] == "refused"
+        assert "team lead" in str(res_worker_w.get("reason") or res_worker_w.get("message") or "").lower()
+
+        # 6. TeamLead calling withdraw_access_request over wire -> sends access.withdraw with authority
+        lead_agent = SimpleNamespace(
+            id="lead-a43",
+            named_agent_type="TeamArchitect",
+            team_id=TEAM,
+            is_team_lead=True,
+            access_role=AGENT_ROLE_TEAM_LEAD,
+            authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
+            task_manager=task_manager,
+            instance_root=None,
+            _runtime_loop=None,
+            _protocol1_work_bridge=_MockBridge(),
+        )
+        set_agent_ref(lead_agent)
+        res_lead_w = json.loads(withdraw_access_request(request_id="ar_123", reason="Plan changed"))
+        assert res_lead_w["status"] == "withdrawn"
+        assert res_lead_w["request_id"] == "ar_123"
+        assert len(withdraw_wire_calls) == 1
+        assert withdraw_wire_calls[0]["access_request_id"] == "ar_123"
+        assert withdraw_wire_calls[0]["reason"] == "Plan changed"
+        assert withdraw_wire_calls[0]["authority"] is not None
+    finally:
+        set_agent_ref(None)
+        forget_task_context_keys()
