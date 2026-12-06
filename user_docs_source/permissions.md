@@ -277,7 +277,9 @@ words. On an access request:
   a non-access reason (such as a command exiting with an error or the task
   being stopped). One use covers one tool call: a one-time `code:unconfined`
   grant covers one `shell` or `python_env` call (including all commands in that
-  call), and a one-time folder grant covers one tool call that may check or
+  call), a one-time `fn:execution_control` grant covers one allowed
+  broker-backed SSH tool call across both the agent check and the broker check,
+  and a one-time folder grant covers one tool call that may check or
   open several files in the folder, after which the next tool call is refused.
   A block or a removal still takes effect at once, even inside that call.
   Execution jobs and SSH sessions that rely on held access (including polling a

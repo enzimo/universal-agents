@@ -430,7 +430,7 @@ def test_revocation_after_eligibility_refuses_consumption(
 
         consume_all = repo.consume_all
 
-        def consume_all_after_revocation(grant_ids, *, at: datetime, operation_id: str | None = None):
+        def consume_all_after_revocation(grant_ids, *, at: datetime, operation_id: str | None = None, **kwargs):
             # Eligibility has already passed. Revoke from another writer before
             # consume_all acquires the write lock, so the status check under the
             # write lock must refuse both first uses and held uses.
@@ -442,7 +442,7 @@ def test_revocation_after_eligibility_refuses_consumption(
                 else:
                     assert grant_id in other_writer.end_task_grants(TEAM, [ua_agent.work_id], at=NOW)
                 assert other_writer.get(grant_id).status.value == "revoked"
-            return consume_all(grant_ids, at=at, operation_id=operation_id)
+            return consume_all(grant_ids, at=at, operation_id=operation_id, **kwargs)
 
         monkeypatch.setattr(repo, "consume_all", consume_all_after_revocation)
         result = decide_with(service, operation_id, ua_agent.work_id)

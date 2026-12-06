@@ -2813,8 +2813,17 @@ restart never resumes it, and its use stays spent. The use is still taken at
 the decision, before the call runs, because that guarded update is what stops
 two sibling calls from both passing on one use. Once a call passes its access
 checks, a later non-access failure (such as a command error or task stop) still
-uses up those one-time grants. The broker gate decides each broker request once
-without a hook call id. It skips calls the
+uses up those one-time grants. For broker-backed `fn:execution_control` SSH
+tools (`custom_tools/broker_execution_ssh.py`), trusted runtime code carries
+the active hook call's `operation_id` (`call_operation_id`, never model-chosen)
+in the broker request context. `secure_tool_broker/access_gate.py` still
+evaluates Cedar fresh (blocks, revocations, levels, and person side) and
+claims a matching hook-held `access_grant_uses` row (bound to team, agent,
+task, person, tool, and allowed operation) at most once (`broker_claimed_at`),
+so one-time `fn:execution_control` grants spend once across hook and broker
+while mismatched, forged, or replayed ids cannot reuse a held use (and direct
+broker callers without a hook continue to be decided normally). Other broker
+actions are decided once at the broker gate without a hook call id. It skips calls the
 broker decides, Strands' structured-output tool (the turn answer), and names the
 agent has no tool for: nothing runs for those, and Strands answers "Unknown
 tool", which the runtime guardrails extend with a hint when the name is a turn

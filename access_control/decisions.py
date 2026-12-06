@@ -89,7 +89,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from id_generation import new_id
-from storage.access_repository import AccessRepository, AccessStoreConflict
+from storage.access_repository import AccessRepository, AccessStoreConflict, GrantUseScope
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +317,9 @@ class AccessService:
         person_id: str | None,
         depth: int = 0,
         operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> bool:
         if depth > 8 or grant.status is not GrantStatus.ACTIVE:
             return False
@@ -326,7 +329,17 @@ class AccessService:
             return False
         if grant.expires_at_utc is not None and now >= grant.expires_at_utc:
             return False
-        if grant.uses_remaining is not None and grant.uses_remaining <= 0 and not self._use_held(grant, operation_id):
+        if (
+            grant.uses_remaining is not None
+            and grant.uses_remaining <= 0
+            and not self._use_held(
+                grant,
+                operation_id,
+                scope=use_scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_operations,
+            )
+        ):
             return False
         if grant.lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME} and grant.task_id != task_id:
             return False
@@ -346,10 +359,24 @@ class AccessService:
             depth=depth + 1,
         )
 
-    def _use_held(self, grant: GrantV1, operation_id: str | None) -> bool:
-        """Whether this tool call already took a use of the grant (``AccessRepository.consume``)."""
+    def _use_held(
+        self,
+        grant: GrantV1,
+        operation_id: str | None,
+        *,
+        scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
+    ) -> bool:
+        """Whether this tool call already took a matching use of the grant (``AccessRepository.consume``)."""
 
-        return operation_id is not None and self.store.use_held(grant.grant_id, operation_id)
+        return operation_id is not None and self.store.use_held(
+            grant.grant_id,
+            operation_id,
+            scope=scope,
+            require_unclaimed_broker=require_unclaimed_broker,
+            allowed_operations=allowed_operations,
+        )
 
     def valid_grants(
         self,
@@ -359,6 +386,9 @@ class AccessService:
         person_id: str | None = None,
         now: datetime | None = None,
         operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> list[GrantV1]:
         """Grants valid now for the subjects, on a task working for ``person_id``.
 
@@ -377,7 +407,16 @@ class AccessService:
         return standard + [
             grant
             for grant in self.store.for_subjects(self.team_id, wanted)
-            if self._valid(grant, now=moment, task_id=task_id, person_id=person_id, operation_id=operation_id)
+            if self._valid(
+                grant,
+                now=moment,
+                task_id=task_id,
+                person_id=person_id,
+                operation_id=operation_id,
+                use_scope=use_scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_operations,
+            )
         ]
 
     def _principal_grants(
@@ -387,11 +426,22 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> list[GrantV1]:
         """Valid grants of an agent (on work for ``person_id``) or of a person."""
 
         if isinstance(principal, AgentPrincipal):
-            return self.agent_grants(principal, task_id=task_id, person_id=person_id, operation_id=operation_id)
+            return self.agent_grants(
+                principal,
+                task_id=task_id,
+                person_id=person_id,
+                operation_id=operation_id,
+                use_scope=use_scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_operations,
+            )
         return self.valid_grants(principal.subjects(), task_id=task_id)
 
     def agent_grants(
@@ -402,6 +452,9 @@ class AccessService:
         person_id: str | None,
         now: datetime | None = None,
         operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> list[GrantV1]:
         """The grants an agent's current work counts ("access follows the work", owner's decision 2026-09-30).
 
@@ -422,7 +475,14 @@ class AccessService:
         return [
             grant
             for grant in self.valid_grants(
-                agent.subjects(), task_id=task_id, person_id=person_id, now=now, operation_id=operation_id
+                agent.subjects(),
+                task_id=task_id,
+                person_id=person_id,
+                now=now,
+                operation_id=operation_id,
+                use_scope=use_scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_operations,
             )
             if lead or not _lasting_consent(grant)
         ]
@@ -510,8 +570,20 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         operation_id: str | None = None,
+        *,
+        use_scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
-        grants = self._principal_grants(agent, task_id=task_id, person_id=person_id, operation_id=operation_id)
+        grants = self._principal_grants(
+            agent,
+            task_id=task_id,
+            person_id=person_id,
+            operation_id=operation_id,
+            use_scope=use_scope,
+            require_unclaimed_broker=require_unclaimed_broker,
+            allowed_operations=allowed_operations,
+        )
         resource, entities = target_entities(
             self.catalog, self.team_id, resolution, owner=self.person_owner(resolution.tool_id, person_id)
         )
@@ -551,6 +623,9 @@ class AccessService:
         hand_on_for_task: bool = False,
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
+        use_scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> _EvaluatedDecision:
         """Evaluate one operation on both sides without consuming grants or recording yet."""
 
@@ -582,7 +657,14 @@ class AccessService:
         agent_grants: list[GrantV1] = []
         if agent is not None:
             agent_result, agent_grants = self._agent_side(
-                agent, resolution, task_id, _person_id(person), operation_id
+                agent,
+                resolution,
+                task_id,
+                _person_id(person),
+                operation_id,
+                use_scope=use_scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_operations,
             )
             if (
                 hand_on_for_task
@@ -594,7 +676,14 @@ class AccessService:
                 is not None
             ):
                 agent_result, agent_grants = self._agent_side(
-                    agent, resolution, task_id, _person_id(person), operation_id
+                    agent,
+                    resolution,
+                    task_id,
+                    _person_id(person),
+                    operation_id,
+                    use_scope=use_scope,
+                    require_unclaimed_broker=require_unclaimed_broker,
+                    allowed_operations=allowed_operations,
                 )
             if not agent_result.allowed:
                 blocked = _blocks(agent_result.blocking)
@@ -701,6 +790,24 @@ class AccessService:
                 operation_id,
             )
 
+    def _use_scope(
+        self,
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        task_id: str | None,
+        tool_id: str | None = None,
+        operation: str | None = None,
+    ) -> GrantUseScope:
+        return GrantUseScope(
+            team_id=self.team_id,
+            agent_id=agent.agent_id if agent is not None else None,
+            task_id=task_id,
+            person_id=person.person_id if person is not None else None,
+            tool_id=tool_id,
+            operation=operation,
+        )
+
     def _commit_evaluated(
         self,
         evaluated: tuple[_EvaluatedDecision, ...],
@@ -712,6 +819,8 @@ class AccessService:
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
         before_consume: Callable[[frozenset[str]], AccessDecisionV1 | None] | None = None,
+        claim_broker_use: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> tuple[AccessDecisionV1, ...]:
         """Consume (or verify held) all selected agent-side one-time grants in one write, then record."""
 
@@ -735,9 +844,27 @@ class AccessService:
                 refusal = before_consume(pending)
                 if refusal is not None:
                     return (self._finish(refusal, agent, person, task_id),)
+            use_scopes: dict[str, GrantUseScope] | None = None
+            if operation_id is not None:
+                use_scopes = {}
+                for item in minimized:
+                    for grant_id in item.to_consume:
+                        if grant_id not in use_scopes:
+                            use_scopes[grant_id] = self._use_scope(
+                                agent=agent,
+                                person=person,
+                                task_id=task_id,
+                                tool_id=item.decision.tool_id,
+                                operation=item.decision.operation,
+                            )
             try:
                 _newly_consumed, kept = self.store.consume_all(
-                    to_consume, at=self.clock(), operation_id=operation_id
+                    to_consume,
+                    at=self.clock(),
+                    operation_id=operation_id,
+                    use_scopes=use_scopes,
+                    claim_broker_use=claim_broker_use,
+                    allowed_operations=allowed_operations,
                 )
             except AccessStoreConflict as exc:
                 refusal = self._already_used_decision(
@@ -749,7 +876,14 @@ class AccessService:
             minimized, consume=consume, agent=agent, person=person, task_id=task_id
         )
 
-    def _held_ids_loader(self, operation_id: str | None) -> Callable[[], frozenset[str]]:
+    def _held_ids_loader(
+        self,
+        operation_id: str | None,
+        *,
+        scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
+    ) -> Callable[[], frozenset[str]]:
         """Return a lazy per-call loader for grant ids already held by ``operation_id``."""
 
         if operation_id is None:
@@ -758,7 +892,14 @@ class AccessService:
 
         def _load() -> frozenset[str]:
             if not cached:
-                cached.append(self.store.held_grant_ids(operation_id))
+                cached.append(
+                    self.store.held_grant_ids(
+                        operation_id,
+                        scope=scope,
+                        require_unclaimed_broker=require_unclaimed_broker,
+                        allowed_operations=allowed_operations,
+                    )
+                )
             return cached[0]
 
         return _load
@@ -772,6 +913,7 @@ class AccessService:
         task_id: str | None,
         operation_id: str | None,
         held_ids_loader: Callable[[], frozenset[str]],
+        use_scope: GrantUseScope | None = None,
     ) -> _EvaluatedDecision:
         if isinstance(check, FolderCheck):
             return self._evaluate_folder_check(
@@ -781,6 +923,7 @@ class AccessService:
                 task_id=task_id,
                 operation_id=operation_id,
                 held_ids_loader=held_ids_loader,
+                use_scope=use_scope,
             )
         return self._evaluate_operation(
             agent=agent,
@@ -790,6 +933,7 @@ class AccessService:
             hand_on_for_task=check.hand_on_for_task,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
+            use_scope=use_scope,
         )
 
     def _evaluate_checks(
@@ -802,6 +946,7 @@ class AccessService:
         operation_id: str | None,
         held_ids_loader: Callable[[], frozenset[str]],
         evaluated: list[_EvaluatedDecision],
+        use_scope: GrantUseScope | None = None,
     ) -> _EvaluatedDecision | None:
         for check in checks:
             item = self._evaluate_check(
@@ -811,6 +956,7 @@ class AccessService:
                 task_id=task_id,
                 operation_id=operation_id,
                 held_ids_loader=held_ids_loader,
+                use_scope=use_scope,
             )
             evaluated.append(item)
             if not item.decision.allowed:
@@ -827,6 +973,8 @@ class AccessService:
         consume: bool = True,
         hand_on_for_task: bool = False,
         operation_id: str | None = None,
+        claim_broker_use: bool = False,
+        allowed_source_operations: Iterable[str] | None = None,
     ) -> AccessDecisionV1:
         """Decide one operation for an agent working for a person (or a person alone).
 
@@ -837,16 +985,40 @@ class AccessService:
 
         ``operation_id`` names the one tool call decided
         (``custom_agents.access_runtime.call_operation_id``). A one-time use
-        it takes is bound to it, and a decision of the same call again (a
-        paused call that Strands runs again as it resumes, or an in-tool check
-        after the hook) counts the grant whose use it holds and takes no second
-        use. ``consumed_grant_ids`` then names that grant too: the decision
-        rests on a one-time use. Without an id, each decision that relies on a
-        one-time grant takes its own use, as at the broker, where every request
-        is decided once.
+        it takes is bound to it (and to the agent, task, person, tool, and
+        operation), so a decision of the same call again (a paused call that
+        Strands runs again as it resumes, an in-tool check after the hook, or
+        a broker-backed ``fn:execution_control`` call carrying the hook's id)
+        counts the grant whose use it holds and takes no second use. When
+        ``claim_broker_use`` is True, the broker claims a matching unclaimed
+        hook-held use once and never creates a reusable use for a forged or
+        mismatched id. ``consumed_grant_ids`` names that grant too: the
+        decision rests on a one-time use. Without an id, each decision that
+        relies on a one-time grant takes its own use.
         """
 
-        held_ids_loader = self._held_ids_loader(operation_id)
+        use_scope = (
+            self._use_scope(
+                agent=agent,
+                person=person,
+                task_id=task_id,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+            )
+            if operation_id is not None
+            else None
+        )
+        allowed_ops = (
+            frozenset(allowed_source_operations)
+            if allowed_source_operations is not None
+            else (frozenset({resolution.operation}) if claim_broker_use else None)
+        )
+        held_ids_loader = self._held_ids_loader(
+            operation_id,
+            scope=use_scope,
+            require_unclaimed_broker=claim_broker_use,
+            allowed_operations=allowed_ops,
+        )
         evaluated = self._evaluate_operation(
             agent=agent,
             person=person,
@@ -855,6 +1027,9 @@ class AccessService:
             hand_on_for_task=hand_on_for_task,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
+            use_scope=use_scope,
+            require_unclaimed_broker=claim_broker_use,
+            allowed_operations=allowed_ops,
         )
         return self._commit_evaluated(
             (evaluated,),
@@ -864,6 +1039,8 @@ class AccessService:
             consume=consume,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
+            claim_broker_use=claim_broker_use,
+            allowed_operations=allowed_ops,
         )[0]
 
     def decide_all(
@@ -912,7 +1089,12 @@ class AccessService:
 
         if not checks:
             return ()
-        held_ids_loader = self._held_ids_loader(operation_id)
+        use_scope = (
+            self._use_scope(agent=agent, person=person, task_id=task_id)
+            if operation_id is not None
+            else None
+        )
+        held_ids_loader = self._held_ids_loader(operation_id, scope=use_scope)
         evaluated: list[_EvaluatedDecision] = []
         denied = self._evaluate_checks(
             checks,
@@ -922,6 +1104,7 @@ class AccessService:
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
             evaluated=evaluated,
+            use_scope=use_scope,
         )
         if (
             denied is None
@@ -937,6 +1120,7 @@ class AccessService:
                 operation_id=operation_id,
                 held_ids_loader=held_ids_loader,
                 evaluated=evaluated,
+                use_scope=use_scope,
             )
         if denied is not None:
             return self._commit_evaluated(
@@ -1176,9 +1360,14 @@ class AccessService:
         person_id: str | None,
         extra_grants: tuple[GrantV1, ...] = (),
         operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
         grants = self._principal_grants(
-            agent, task_id=task_id, person_id=person_id, operation_id=operation_id
+            agent,
+            task_id=task_id,
+            person_id=person_id,
+            operation_id=operation_id,
+            use_scope=use_scope,
         )
         grants += self.shared_with(agent, person, task_id)
         if extra_grants:
@@ -1210,6 +1399,7 @@ class AccessService:
         hand_on_for_task: bool,
         persist_hand_on: bool,
         operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
         result, grants = self._evaluate_agent_folder_once(
             agent,
@@ -1220,6 +1410,7 @@ class AccessService:
             task_id=task_id,
             person_id=person_id,
             operation_id=operation_id,
+            use_scope=use_scope,
         )
         if not hand_on_for_task or result.allowed or result.blocking or other_person:
             return result, grants
@@ -1236,6 +1427,7 @@ class AccessService:
                 task_id=task_id,
                 person_id=person_id,
                 operation_id=operation_id,
+                use_scope=use_scope,
             )
         # Answer as the real read would (hand_on_for_task checks the folder on
         # disk): a folder that has become a file is not readable here either.
@@ -1252,6 +1444,7 @@ class AccessService:
             person_id=person_id,
             extra_grants=(candidate,),
             operation_id=operation_id,
+            use_scope=use_scope,
         )
 
     def _evaluate_folder(
@@ -1266,6 +1459,7 @@ class AccessService:
         hand_on_for_task: bool,
         persist_hand_on: bool,
         operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
     ) -> _FolderVerdict:
         """Shared agent-and-person folder evaluation for ``decide_folder`` and ``can_read_folder``.
 
@@ -1307,6 +1501,7 @@ class AccessService:
                 hand_on_for_task=hand_on_for_task,
                 persist_hand_on=persist_hand_on,
                 operation_id=operation_id,
+                use_scope=use_scope,
             )
             if not agent_result.allowed:
                 return _FolderVerdict(
@@ -1370,6 +1565,7 @@ class AccessService:
         task_id: str | None,
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
+        use_scope: GrantUseScope | None = None,
     ) -> _EvaluatedDecision:
         """Evaluate one file or folder check on both sides without consuming grants or recording yet."""
 
@@ -1383,6 +1579,7 @@ class AccessService:
             hand_on_for_task=check.hand_on_for_task,
             persist_hand_on=True,
             operation_id=operation_id,
+            use_scope=use_scope,
         )
         chain = verdict.chain
         folder_id = verdict.folder_id

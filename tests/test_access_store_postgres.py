@@ -951,3 +951,123 @@ def test_rebind_requests_and_finish_request_guards_on_postgres(
     )
     all_waiting = repo.waiting_for_task_id(TEAM, "task_pg_race")
     assert {item.request_id for item in all_waiting} == {r_race.request_id, r_other_type.request_id}
+
+
+def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(settings: StorageSettings) -> None:
+    """F2: Under PostgreSQL write lock, a hook-held one-time use can be broker-claimed once and only for its scope."""
+
+    from storage.access_repository import GrantUseScope
+
+    first, second = AccessRepository(settings), AccessRepository(settings)
+    subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent")
+    g_once = first.create(
+        GrantV1(
+            grant_id="grant_pg_broker_claim_once",
+            team_id=TEAM,
+            subject=subject,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="work_pg_ssh",
+            uses_remaining=1,
+            for_person_id=PERSON,
+            granted_by=OWNER,
+            created_at_utc=NOW,
+        )
+    )
+    hook_scope = GrantUseScope(
+        team_id=TEAM,
+        agent_id="agent-worker-1",
+        task_id="work_pg_ssh",
+        person_id=PERSON,
+        tool_id="fn:execution_control",
+        operation="open_execution_ssh_session",
+    )
+    assert first.consume_all(
+        (g_once.grant_id,),
+        at=NOW,
+        operation_id="tool_call:pg-ssh-1",
+        use_scopes={g_once.grant_id: hook_scope},
+    ) == ((g_once.grant_id,), ())
+    assert first.held_grant_ids(
+        "tool_call:pg-ssh-1",
+        scope=hook_scope,
+        require_unclaimed_broker=True,
+        allowed_operations=("open_execution_ssh_session",),
+    ) == frozenset({g_once.grant_id})
+
+    # Mismatched agent, task, person, tool, or operation must not match broker claim.
+    for bad_scope in (
+        GrantUseScope(team_id=TEAM, agent_id="agent-worker-2", task_id="work_pg_ssh", person_id=PERSON, tool_id="fn:execution_control", operation="open_execution_ssh_session"),
+        GrantUseScope(team_id=TEAM, agent_id="agent-worker-1", task_id="work_pg_other", person_id=PERSON, tool_id="fn:execution_control", operation="open_execution_ssh_session"),
+        GrantUseScope(team_id=TEAM, agent_id="agent-worker-1", task_id="work_pg_ssh", person_id="other_user", tool_id="fn:execution_control", operation="open_execution_ssh_session"),
+        GrantUseScope(team_id=TEAM, agent_id="agent-worker-1", task_id="work_pg_ssh", person_id=PERSON, tool_id="fn:files", operation="open_execution_ssh_session"),
+        GrantUseScope(team_id=TEAM, agent_id="agent-worker-1", task_id="work_pg_ssh", person_id=PERSON, tool_id="fn:execution_control", operation="run_execution_ssh_command"),
+    ):
+        assert not first.use_held(
+            g_once.grant_id,
+            "tool_call:pg-ssh-1",
+            scope=bad_scope,
+            require_unclaimed_broker=True,
+            allowed_operations=(bad_scope.operation,),
+        )
+
+    # Concurrent race of two broker claims for the same hook-held use: exactly one wins, the other conflicts.
+    outcomes = _race(
+        first,
+        "FROM access_grants WHERE grant_id",
+        lambda: first.consume_all(
+            (g_once.grant_id,),
+            at=NOW,
+            operation_id="tool_call:pg-ssh-1",
+            use_scopes={g_once.grant_id: hook_scope},
+            claim_broker_use=True,
+            allowed_operations=("open_execution_ssh_session",),
+        ),
+        lambda: second.consume_all(
+            (g_once.grant_id,),
+            at=NOW,
+            operation_id="tool_call:pg-ssh-1",
+            use_scopes={g_once.grant_id: hook_scope},
+            claim_broker_use=True,
+            allowed_operations=("open_execution_ssh_session",),
+        ),
+    )
+    assert outcomes.count(((), (g_once.grant_id,))) == 1, outcomes
+    assert sum(isinstance(item, AccessStoreConflict) for item in outcomes) == 1, outcomes
+    assert first.get(g_once.grant_id).uses_remaining == 0
+
+    # Forged operation_id on a fresh grant decrements without recording a reusable access_grant_uses row.
+    g_forged = first.create(
+        GrantV1(
+            grant_id="grant_pg_broker_forged",
+            team_id=TEAM,
+            subject=subject,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="work_pg_ssh",
+            uses_remaining=1,
+            for_person_id=PERSON,
+            granted_by=OWNER,
+            created_at_utc=NOW,
+        )
+    )
+    assert first.consume_all(
+        (g_forged.grant_id,),
+        at=NOW,
+        operation_id="tool_call:forged-pg",
+        use_scopes={g_forged.grant_id: hook_scope},
+        claim_broker_use=True,
+        allowed_operations=("open_execution_ssh_session",),
+    ) == ((g_forged.grant_id,), ())
+    assert not first.use_held(g_forged.grant_id, "tool_call:forged-pg")
+    with pytest.raises(AccessStoreConflict):
+        first.consume_all(
+            (g_forged.grant_id,),
+            at=NOW,
+            operation_id="tool_call:forged-pg",
+            use_scopes={g_forged.grant_id: hook_scope},
+            claim_broker_use=True,
+            allowed_operations=("open_execution_ssh_session",),
+        )

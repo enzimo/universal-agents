@@ -266,6 +266,76 @@ class DecisionClaimLost(AccessStoreConflict):
     """The decision no longer holds its claim: the request was closed, or the claim ran out and was taken."""
 
 
+@dataclass(frozen=True)
+class GrantUseScope:
+    """Who and what one ``access_grant_uses`` row belongs to (for scope-checked reuse and broker claim)."""
+
+    team_id: str | None = None
+    agent_id: str | None = None
+    task_id: str | None = None
+    person_id: str | None = None
+    tool_id: str | None = None
+    operation: str | None = None
+
+
+_GRANT_USE_SCOPE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("agent_id", "TEXT"),
+    ("task_id", "TEXT"),
+    ("person_id", "TEXT"),
+    ("tool_id", "TEXT"),
+    ("operation", "TEXT"),
+    ("broker_claimed_at", "TEXT"),
+)
+
+
+def _use_row_matches_scope(
+    row: Any,
+    *,
+    scope: GrantUseScope | None,
+    require_unclaimed_broker: bool,
+    allowed_operations: Collection[str] | None,
+) -> bool:
+    """Whether an ``access_grant_uses`` row matches ``scope`` (and is unclaimed when claiming at the broker)."""
+
+    row_team_id = row["team_id"]
+    row_agent_id = row["agent_id"]
+    row_task_id = row["task_id"]
+    row_person_id = row["person_id"]
+    row_tool_id = row["tool_id"]
+    row_operation = row["operation"]
+    broker_claimed_at = row["broker_claimed_at"]
+    if require_unclaimed_broker:
+        if broker_claimed_at is not None or scope is None:
+            return False
+        if scope.team_id is None or row_team_id != scope.team_id:
+            return False
+        if scope.agent_id is None or row_agent_id != scope.agent_id:
+            return False
+        if scope.task_id is None or row_task_id != scope.task_id:
+            return False
+        if row_person_id != scope.person_id:
+            return False
+        if scope.tool_id is None or row_tool_id != scope.tool_id:
+            return False
+        if row_operation is None:
+            return False
+        if allowed_operations is not None:
+            return row_operation in allowed_operations
+        return scope.operation is not None and row_operation == scope.operation
+    if scope is None:
+        return True
+    if scope.team_id is not None and row_team_id != scope.team_id:
+        return False
+    if row_agent_id is not None:
+        if row_agent_id != scope.agent_id:
+            return False
+        if row_task_id != scope.task_id:
+            return False
+        if row_person_id != scope.person_id:
+            return False
+    return True
+
+
 def store_unavailable(error: BaseException) -> bool:
     """Whether ``error`` came from the database (busy, locked, connection lost), not from an access rule."""
 
@@ -323,12 +393,17 @@ class AccessRepository:
             )
             # Which call took each use of a grant with a use count (consume).
             # operation_id is the call's id from the access hook
-            # (custom_agents.access_runtime.call_operation_id). Uses end with
-            # their task, like one-time grants, and never travel in a team
-            # transfer.
+            # (custom_agents.access_runtime.call_operation_id). Scope columns
+            # bind each recorded use to the exact agent, task, person, tool,
+            # and operation that took it, and broker_claimed_at limits a
+            # broker-backed fn:execution_control call to claiming that hook-held
+            # use once. Uses end with their task, like one-time grants, and
+            # never travel in a team transfer.
             conn.execute("""CREATE TABLE IF NOT EXISTS access_grant_uses (
                 grant_id TEXT NOT NULL, operation_id TEXT NOT NULL, team_id TEXT NOT NULL,
                 used_at TEXT NOT NULL,
+                agent_id TEXT, task_id TEXT, person_id TEXT,
+                tool_id TEXT, operation TEXT, broker_claimed_at TEXT,
                 PRIMARY KEY (grant_id, operation_id)
             )""")
             conn.execute(
@@ -501,6 +576,7 @@ class AccessRepository:
             )
             conn.commit()
         self._approval_id_column()
+        self._grant_use_scope_columns()
         self._one_active_link_per_owner()
         self._people_references()
         self._proposal_recovery_effects()
@@ -579,6 +655,21 @@ class AccessRepository:
                     filled,
                 )
             conn.execute(f"CREATE INDEX IF NOT EXISTS {APPROVAL_ID_INDEX} ON access_grants(approval_id)")
+            conn.commit()
+
+    def _grant_use_scope_columns(self) -> None:
+        """Add scope-binding and broker-claim columns to ``access_grant_uses`` when opening an older store."""
+
+        wanted = {name for name, _ in _GRANT_USE_SCOPE_COLUMNS}
+        with self._connect() as conn:
+            if wanted.issubset(table_column_names(conn, "access_grant_uses")):
+                return
+        with self._connect() as conn:
+            conn.begin_write()
+            existing = table_column_names(conn, "access_grant_uses")
+            for name, column_type in _GRANT_USE_SCOPE_COLUMNS:
+                if name not in existing:
+                    ensure_column(conn, "access_grant_uses", name, column_type, logger=logger)
             conn.commit()
 
     def _people_references(self) -> None:
@@ -1522,8 +1613,15 @@ class AccessRepository:
         self._event(conn, self._new_event(grant, kind, actor, at))
 
     def _validate_consume_in(
-        self, conn: Any, targets: tuple[str, ...], *, operation_id: str | None
-    ) -> tuple[list[GrantV1], list[str]]:
+        self,
+        conn: Any,
+        targets: tuple[str, ...],
+        *,
+        operation_id: str | None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        claim_broker_use: bool = False,
+        allowed_operations: Collection[str] | None = None,
+    ) -> tuple[list[GrantV1], list[str], list[str]]:
         """Read and verify every target grant inside the write lock before any UPDATE runs.
 
         Checking every grant up front ensures all-or-nothing even when this call
@@ -1534,6 +1632,7 @@ class AccessRepository:
         p = self.dialect.bind
         to_decrement: list[GrantV1] = []
         kept: list[str] = []
+        to_claim_broker: list[str] = []
         for grant_id in targets:
             row = conn.execute(f"SELECT * FROM access_grants WHERE grant_id={p}", (grant_id,)).fetchone()
             if row is None:
@@ -1541,23 +1640,60 @@ class AccessRepository:
             grant = self._grant_from_row(row)
             if grant.status is not GrantStatus.ACTIVE:
                 raise AccessStoreConflict(f"Grant {grant_id} is no longer active.", grant_id=grant_id)
-            if operation_id is not None and self._use_held_in(conn, grant_id, operation_id):
+            scope = use_scopes.get(grant_id) if use_scopes is not None else None
+            if operation_id is not None and self._use_held_in(
+                conn,
+                grant_id,
+                operation_id,
+                scope=scope,
+                require_unclaimed_broker=claim_broker_use,
+                allowed_operations=allowed_operations,
+            ):
                 kept.append(grant_id)
+                if claim_broker_use:
+                    to_claim_broker.append(grant_id)
                 continue
             if grant.uses_remaining is None or grant.uses_remaining <= 0:
                 raise AccessStoreConflict(f"Grant {grant_id} has no uses left.", grant_id=grant_id)
             to_decrement.append(grant)
-        return to_decrement, kept
+        return to_decrement, kept, to_claim_broker
 
     def _apply_consume_in(
-        self, conn: Any, grants: list[GrantV1], *, at: datetime, operation_id: str | None
+        self,
+        conn: Any,
+        grants: list[GrantV1],
+        *,
+        at: datetime,
+        operation_id: str | None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        claim_broker_use: bool = False,
+        to_claim_broker: Sequence[str] = (),
     ) -> None:
-        """Apply guarded decrements, per-operation use records, events, and version bumps inside a write transaction."""
+        """Apply guarded decrements, broker claims, per-operation use records, events, and version bumps."""
 
-        if not grants:
+        if not grants and not to_claim_broker:
             return
         p = self.dialect.bind
-        detail = {"operation_id": operation_id} if operation_id is not None else {}
+        timestamp = _utc(at)
+        for grant_id in to_claim_broker:
+            assert operation_id is not None
+            claimed = conn.execute(
+                f"UPDATE access_grant_uses SET broker_claimed_at={p} "
+                f"WHERE grant_id={p} AND operation_id={p} AND broker_claimed_at IS NULL",
+                (timestamp, grant_id, operation_id),
+            )
+            if getattr(claimed, "rowcount", 1) != 1:
+                raise AccessStoreConflict(
+                    f"Grant {grant_id} one-time use for this call was already claimed.",
+                    grant_id=grant_id,
+                )
+        if not grants:
+            return
+        # A broker claim that falls back to spending a fresh grant (no valid
+        # unclaimed hook-held use matched) must never record a reusable
+        # access_grant_uses row for a caller-supplied operation_id.
+        record_op_id = None if claim_broker_use else operation_id
+        detail = {"operation_id": record_op_id} if record_op_id is not None else {}
         for grant in grants:
             updated = conn.execute(
                 f"UPDATE access_grants SET uses_remaining = uses_remaining - 1 "
@@ -1566,41 +1702,93 @@ class AccessRepository:
             )
             if getattr(updated, "rowcount", 1) != 1:
                 raise AccessStoreConflict(f"Grant {grant.grant_id} has no uses left.", grant_id=grant.grant_id)
-            if operation_id is not None:
+            if record_op_id is not None:
+                scope = use_scopes.get(grant.grant_id) if use_scopes is not None else None
                 conn.execute(
-                    f"INSERT INTO access_grant_uses(grant_id, operation_id, team_id, used_at) VALUES ({p},{p},{p},{p})",
-                    (grant.grant_id, operation_id, grant.team_id, _utc(at)),
+                    f"INSERT INTO access_grant_uses("
+                    f"grant_id, operation_id, team_id, used_at, "
+                    f"agent_id, task_id, person_id, tool_id, operation, broker_claimed_at"
+                    f") VALUES ({p},{p},{p},{p},{p},{p},{p},{p},{p},{p})",
+                    (
+                        grant.grant_id,
+                        record_op_id,
+                        grant.team_id,
+                        timestamp,
+                        scope.agent_id if scope is not None else None,
+                        scope.task_id if scope is not None else None,
+                        scope.person_id if scope is not None else None,
+                        scope.tool_id if scope is not None else None,
+                        scope.operation if scope is not None else None,
+                        None,
+                    ),
                 )
             self._event(conn, self._new_event(grant, "grant_consumed", None, at, **detail))
         for team_id in dict.fromkeys(grant.team_id for grant in grants):
             self._bump(conn, team_id)
 
     def consume_all(
-        self, grant_ids: Iterable[str], *, at: datetime, operation_id: str | None = None
+        self,
+        grant_ids: Iterable[str],
+        *,
+        at: datetime,
+        operation_id: str | None = None,
+        use_scopes: Mapping[str, GrantUseScope] | None = None,
+        claim_broker_use: bool = False,
+        allowed_operations: Iterable[str] | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Atomically consume (or verify held for ``operation_id``) every named active grant, or change nothing.
 
         All grant rows are verified under the write lock before any UPDATE runs,
         and every decrement is guarded by ``status = 'active' AND uses_remaining > 0``
         in one write transaction. A grant for which ``operation_id`` already
-        holds a use (``access_grant_uses``) is verified active and returned in
-        ``kept_ids`` without decrementing, re-recording a use, or emitting a
-        duplicate ``grant_consumed`` event. If any grant is missing, inactive,
-        or out of uses, nothing is changed and ``AccessStoreConflict`` is raised
-        carrying ``grant_id``. Returns ``(newly_consumed_ids, kept_ids)``.
+        holds a matching use (``access_grant_uses``) is verified active and
+        returned in ``kept_ids`` without decrementing, re-recording a use, or
+        emitting a duplicate ``grant_consumed`` event. When ``claim_broker_use``
+        is True (the broker claiming a hook-held use for one broker-backed tool
+        call), the row must match ``use_scopes`` and ``allowed_operations`` with
+        ``broker_claimed_at IS NULL``, and ``broker_claimed_at`` is atomically
+        stamped once; any fallback decrement records no reusable
+        ``access_grant_uses`` row. If any grant is missing, inactive, or out of
+        uses, nothing is changed and ``AccessStoreConflict`` is raised carrying
+        ``grant_id``. Returns ``(newly_consumed_ids, kept_ids)``.
         """
 
         targets = tuple(dict.fromkeys(grant_ids))
         if not targets:
             return (), ()
+        allowed_ops = frozenset(allowed_operations) if allowed_operations is not None else None
         with self._connect() as conn:
             conn.begin_write()
-            to_decrement, kept = self._validate_consume_in(conn, targets, operation_id=operation_id)
-            self._apply_consume_in(conn, to_decrement, at=at, operation_id=operation_id)
+            to_decrement, kept, to_claim_broker = self._validate_consume_in(
+                conn,
+                targets,
+                operation_id=operation_id,
+                use_scopes=use_scopes,
+                claim_broker_use=claim_broker_use,
+                allowed_operations=allowed_ops,
+            )
+            self._apply_consume_in(
+                conn,
+                to_decrement,
+                at=at,
+                operation_id=operation_id,
+                use_scopes=use_scopes,
+                claim_broker_use=claim_broker_use,
+                to_claim_broker=to_claim_broker,
+            )
             conn.commit()
         return tuple(grant.grant_id for grant in to_decrement), tuple(kept)
 
-    def consume(self, grant_id: str, *, at: datetime, operation_id: str | None = None) -> bool:
+    def consume(
+        self,
+        grant_id: str,
+        *,
+        at: datetime,
+        operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
+        claim_broker_use: bool = False,
+        allowed_operations: Iterable[str] | None = None,
+    ) -> bool:
         """Use one of a grant's remaining uses for one operation, or raise if none is left.
 
         Delegates to ``consume_all`` so single- and multi-grant consumption
@@ -1608,31 +1796,92 @@ class AccessRepository:
         taken now, or False when ``operation_id`` already held an active use.
         """
 
-        newly_consumed, _kept = self.consume_all((grant_id,), at=at, operation_id=operation_id)
+        use_scopes = {grant_id: use_scope} if use_scope is not None else None
+        newly_consumed, _kept = self.consume_all(
+            (grant_id,),
+            at=at,
+            operation_id=operation_id,
+            use_scopes=use_scopes,
+            claim_broker_use=claim_broker_use,
+            allowed_operations=allowed_operations,
+        )
         return bool(newly_consumed)
 
-    def held_grant_ids(self, operation_id: str) -> frozenset[str]:
-        """Ids of grants for which ``operation_id`` already holds a recorded use (``consume_all``)."""
+    def held_grant_ids(
+        self,
+        operation_id: str,
+        *,
+        scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
+    ) -> frozenset[str]:
+        """Ids of grants for which ``operation_id`` already holds a matching recorded use (``consume_all``)."""
 
         p = self.dialect.bind
+        allowed_ops = frozenset(allowed_operations) if allowed_operations is not None else None
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT grant_id FROM access_grant_uses WHERE operation_id={p}", (operation_id,)
+                f"SELECT grant_id, team_id, agent_id, task_id, person_id, tool_id, operation, broker_claimed_at "
+                f"FROM access_grant_uses WHERE operation_id={p}",
+                (operation_id,),
             ).fetchall()
-        return frozenset(str(row[0]) for row in rows)
+        matched: list[str] = []
+        for row in rows:
+            if _use_row_matches_scope(
+                row,
+                scope=scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_ops,
+            ):
+                matched.append(str(row["grant_id"]))
+        return frozenset(matched)
 
-    def use_held(self, grant_id: str, operation_id: str) -> bool:
-        """Whether the operation (one tool call) already took a use of the grant (``consume``)."""
+    def use_held(
+        self,
+        grant_id: str,
+        operation_id: str,
+        *,
+        scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
+    ) -> bool:
+        """Whether the operation (one tool call) already took a matching use of the grant (``consume``)."""
 
+        allowed_ops = frozenset(allowed_operations) if allowed_operations is not None else None
         with self._connect() as conn:
-            return self._use_held_in(conn, grant_id, operation_id)
+            return self._use_held_in(
+                conn,
+                grant_id,
+                operation_id,
+                scope=scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_ops,
+            )
 
-    def _use_held_in(self, conn: Any, grant_id: str, operation_id: str) -> bool:
+    def _use_held_in(
+        self,
+        conn: Any,
+        grant_id: str,
+        operation_id: str,
+        *,
+        scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Collection[str] | None = None,
+    ) -> bool:
         p = self.dialect.bind
         row = conn.execute(
-            f"SELECT 1 FROM access_grant_uses WHERE grant_id={p} AND operation_id={p}", (grant_id, operation_id)
+            f"SELECT team_id, agent_id, task_id, person_id, tool_id, operation, broker_claimed_at "
+            f"FROM access_grant_uses WHERE grant_id={p} AND operation_id={p}",
+            (grant_id, operation_id),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return False
+        return _use_row_matches_scope(
+            row,
+            scope=scope,
+            require_unclaimed_broker=require_unclaimed_broker,
+            allowed_operations=allowed_operations,
+        )
 
     def revoke_all(self, team_id: str, grant_ids: Iterable[str], *, actor: SubjectRefV1, at: datetime) -> list[str]:
         """Revoke several grants (one entry) and what was handed down from them, in one transaction."""
@@ -3536,5 +3785,6 @@ __all__ = [
     "AccessNoticePage",
     "AccessRepository",
     "AccessStoreConflict",
+    "GrantUseScope",
     "REQUEST_MOVED_REFUSAL",
 ]

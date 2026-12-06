@@ -674,10 +674,10 @@ def test_decide_all_lost_race_names_conflicting_check_and_preserves_other_grant(
 
     real_consume_all = service.store.consume_all
 
-    def steal_unconfined_before_consume(grant_ids, *, at, operation_id=None):
+    def steal_unconfined_before_consume(grant_ids, *, at, operation_id=None, **kwargs):
         # Simulate another call stealing g_unconf after Cedar evaluation but before consume_all.
         real_consume_all((g_unconf.grant_id,), at=clock(), operation_id="tool_call:competitor")
-        return real_consume_all(grant_ids, at=at, operation_id=operation_id)
+        return real_consume_all(grant_ids, at=at, operation_id=operation_id, **kwargs)
 
     monkeypatch.setattr(service.store, "consume_all", steal_unconfined_before_consume)
     result = service.decide_all(

@@ -1289,6 +1289,7 @@ def test_e2e_ssh_delegated_worker_revoked_holder_missing_session_and_bundle(
     cedar: CedarAccessClient | None = None
     try:
         instance, repo, cedar, service, exec_repo, lead, worker = _make_exec_env(tmp_path)
+        worker.task_manager.get_task_info("task-exec").meta.gateway_context.canonical_user_id = OWNER.person_id
         owner_scope = OwnerScopeV1(
             scope_kind=OwnerScopeKind.USER, owner_id=OWNER.person_id, team_id=TEAM
         )
@@ -3179,3 +3180,299 @@ def test_f9_e2e_aar_mid_call_knowledge_block_refuses_lesson_and_logs_unplanned(
     assert env.repo.get(g_know.grant_id).uses_remaining == 0
     assert "event=unplanned_in_tool_decision" in caplog.text
     assert "outcome=refused" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_f2_e2e_strands_ssh_tools_through_real_broker_http_spend_one_time_grant_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2 end-to-end: Strands Agent + AccessDecisionHook + real broker_execution_ssh HTTP + real BrokerAccessGate."""
+
+    from aiohttp.test_utils import TestServer
+
+    from access_catalog.catalog import CatalogSource
+    from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
+    from custom_tools import broker_web_requests
+    from custom_tools.runtime_context import task_work
+    from custom_tools.secure_cli_tool import trusted_broker_context
+    from secure_tool_broker import service as broker_service_mod
+    from secure_tool_broker.access_gate import BrokerAccessGate
+    from secure_tool_broker.service import SecureToolBrokerService
+
+    forget_task_context_keys()
+    verifier = use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    folder_access.forget_kept_answers()
+    _data_folder_cache.clear()
+    drop_active_tool_calls()
+    cedar: CedarAccessClient | None = None
+    broker_cedar: CedarAccessClient | None = None
+    server: TestServer | None = None
+    try:
+        instance, repo, cedar, service, exec_repo, lead, worker = _make_exec_env(tmp_path)
+        worker.task_manager.get_task_info("task-exec").meta.gateway_context.canonical_user_id = OWNER.person_id
+        owner_scope = OwnerScopeV1(
+            scope_kind=OwnerScopeKind.USER, owner_id=OWNER.person_id, team_id=TEAM
+        )
+        target = SSHConnectionTargetV1(
+            host="ops.internal",
+            port=22,
+            username="automation",
+            host_key_algorithm="ssh-ed25519",
+            host_key_fingerprint=host_key_fingerprint(),
+            credential_binding_id="ssh_binding_primary",
+        )
+        holder = AccessHolderV1(
+            agent_id=lead.id,
+            agent_type=LEAD_TYPE,
+            person_id=OWNER.person_id,
+            person_roles=OWNER.roles,
+            task_id=lead.work_id,
+        )
+        connect_act = ActivationRecordV2.build(
+            kind=ExecutionActivationKind.SSH_CONNECT,
+            resource_id="sess-f2-http",
+            resource_digest=target.calculate_digest(),
+            generation=1,
+            owner=owner_scope,
+            operation="fn:execution_control#create_execution_ssh_session",
+            holder=holder,
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.HELD_ACCESS,
+                approved_by=LEAD_TYPE,
+                approved_at_utc=NOW,
+            ),
+            activated_at_utc=NOW,
+        )
+        session = InteractiveSessionV1(
+            session_id="sess-f2-http",
+            owner=owner_scope,
+            target=target,
+            target_digest=target.calculate_digest(),
+            status=InteractiveSessionStatus.OPEN,
+            connect_activation=connect_act,
+        )
+        exec_repo.create_interactive_session(session)
+        bounds = SSHDelegationBoundsV1(
+            delegated_agent_type=WORKER_TYPE,
+            delegated_task_id=lead.work_id,
+            allow_commands=True,
+            allow_typing=False,
+            allow_workspace_transfer=True,
+        )
+        interact_act = ActivationRecordV2.build(
+            kind=ExecutionActivationKind.SSH_INTERACT,
+            resource_id="sess-f2-http",
+            resource_digest=ssh_interaction_resource_digest(
+                target_digest=session.target_digest, bounds=bounds
+            ),
+            generation=1,
+            owner=owner_scope,
+            operation="fn:execution_control#plan_execution_ssh_interaction",
+            holder=holder,
+            approval=ChangeApprovalRecordV1(
+                mode=ChangeApprovalMode.PERSON_APPROVAL,
+                approved_by=OWNER.person_id,
+                approved_at_utc=NOW,
+                access_request_id="req-f2-http",
+            ),
+            activated_at_utc=NOW,
+            expires_at_utc=datetime.now(timezone.utc) + timedelta(hours=1),
+        )
+        exec_repo.put_ssh_interaction(interact_act, bounds=bounds)
+
+        # Lead holds task-bound write on fn:execution_control (needed by connect_activation).
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                task_id=lead.work_id,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+
+        # Start a real SecureToolBrokerService with a real BrokerAccessGate sharing the store.
+        broker_cedar = CedarAccessClient(binary=str(BINARY))
+        broker_access = AccessService(
+            store=repo, catalog=load_catalog(None), cedar=broker_cedar, team_id=TEAM
+        )
+        gate = BrokerAccessGate(
+            catalogs=CatalogSource(None),
+            verifier=verifier,
+            team_id=TEAM,
+            access=broker_access,
+            links=repo,
+        )
+        root_token = "f2-e2e-broker-root"
+        broker_svc = SecureToolBrokerService(
+            token=root_token,
+            access_gate=gate,
+        )
+        executed_actions: list[tuple[str, dict[str, Any]]] = []
+
+        async def _fake_exec_ssh(_runtime: Any, validated: Any, _context: Any) -> dict[str, Any]:
+            executed_actions.append((validated.action, dict(validated.params)))
+            return {
+                "status": "success",
+                "content": {"status": "ok", "action": validated.action, "session_id": validated.params.get("session_id")},
+            }
+
+        monkeypatch.setattr(broker_service_mod, "execute_ssh_broker_action", _fake_exec_ssh)
+        server = TestServer(broker_svc.build_app())
+        await server.start_server()
+        base_url = str(server.make_url("/")).rstrip("/")
+        monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", base_url)
+        monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", derive_caller_token(root_token, CALLER_MANAGER))
+
+        def _give_worker_exec(uses: int) -> GrantV1:
+            return service.grant_by_person(
+                OWNER,
+                GrantV1(
+                    grant_id="new",
+                    team_id=TEAM,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                    target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                    level=AccessLevel.WRITE,
+                    lifetime=GrantLifetime.ONE_TIME,
+                    task_id=worker.work_id,
+                    uses_remaining=uses,
+                    for_person_id=OWNER.person_id,
+                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                    created_at_utc=NOW,
+                ),
+            )
+
+        async def _run_async(tools_list: list[Any], steps_spec: list[list[tuple[str, str, dict[str, Any]]]]):
+            with task_work(worker.task_manager.current_task_id):
+                set_agent_ref(worker)
+                try:
+                    agent = Agent(
+                        model=_ScriptedModel(steps_spec),
+                        tools=tools_list,
+                        callback_handler=None,
+                        hooks=[AccessDecisionHook(worker)],
+                        tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+                    )
+                    await agent.invoke_async("run")
+                    return _step_results(agent)
+                finally:
+                    set_agent_ref(None)
+
+        # 1. 1-use grant + open_execution_ssh_session -> spends once and succeeds over real HTTP.
+        g_open = _give_worker_exec(1)
+        steps_open = await _run_async(
+            [exec_tools.open_execution_ssh_session],
+            [[("open_execution_ssh_session", "f2-open-1", {"session_id": "sess-f2-http"})]],
+        )
+        assert steps_open[0]["f2-open-1"]["status"] == "success"
+        assert json.loads(_result_text(steps_open[0]["f2-open-1"]))["action"] == "open_execution_ssh_session"
+        assert repo.get(g_open.grant_id).uses_remaining == 0
+        assert len([e for e in repo.events(TEAM, grant_id=g_open.grant_id) if e.kind == "grant_consumed"]) == 1
+
+        # 2. 2-use grant + read_execution_ssh_session then run_execution_ssh_command -> 1 use per call.
+        g_two = _give_worker_exec(2)
+        steps_read = await _run_async(
+            [exec_tools.read_execution_ssh_session],
+            [[("read_execution_ssh_session", "f2-read-1", {"session_id": "sess-f2-http"})]],
+        )
+        assert steps_read[0]["f2-read-1"]["status"] == "success"
+        assert repo.get(g_two.grant_id).uses_remaining == 1
+        assert len([e for e in repo.events(TEAM, grant_id=g_two.grant_id) if e.kind == "grant_consumed"]) == 1
+
+        steps_run = await _run_async(
+            [exec_tools.run_execution_ssh_command],
+            [[("run_execution_ssh_command", "f2-run-1", {"session_id": "sess-f2-http", "command": "echo hi"})]],
+        )
+        assert steps_run[0]["f2-run-1"]["status"] == "success"
+        assert repo.get(g_two.grant_id).uses_remaining == 0
+        assert len([e for e in repo.events(TEAM, grant_id=g_two.grant_id) if e.kind == "grant_consumed"]) == 2
+
+        # 3. Exhausted grant -> next call is refused at the hook before hitting the broker.
+        count_before_refused = len(executed_actions)
+        steps_denied = await _run_async(
+            [exec_tools.open_execution_ssh_session],
+            [[("open_execution_ssh_session", "f2-denied-1", {"session_id": "sess-f2-http"})]],
+        )
+        assert steps_denied[0]["f2-denied-1"]["status"] == "error"
+        assert "access_denied" in _result_text(steps_denied[0]["f2-denied-1"])
+        assert len(executed_actions) == count_before_refused
+
+        # 4. upload_execution_ssh_bundle with 1-use fn:execution_control + 1-use data/bundle -> spends each once and succeeds.
+        bundle_dir = tmp_path / "data_f2_bundle"
+        bundle_dir.mkdir()
+        (bundle_dir / "deploy.sh").write_text("echo ok\n", encoding="utf-8")
+        DataFolderRegistry(repo, TEAM).register(
+            OWNER,
+            name="f2bundle",
+            path=str(bundle_dir),
+            writable=False,
+            reason="f2 test",
+            protected=(),
+            now=NOW,
+        )
+        g_up_exec = _give_worker_exec(1)
+        g_up_folder = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/f2bundle"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=worker.work_id,
+                uses_remaining=1,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        steps_upload = await _run_async(
+            [exec_tools.upload_execution_ssh_bundle],
+            [
+                [
+                    (
+                        "upload_execution_ssh_bundle",
+                        "f2-upload-1",
+                        {
+                            "session_id": "sess-f2-http",
+                            "paths_json": json.dumps([str(bundle_dir / "deploy.sh")]),
+                            "remote_destination": "~/deploy",
+                        },
+                    )
+                ]
+            ],
+        )
+        assert steps_upload[0]["f2-upload-1"]["status"] == "success", _result_text(steps_upload[0]["f2-upload-1"])
+        assert json.loads(_result_text(steps_upload[0]["f2-upload-1"]))["action"] == "upload_execution_ssh_bundle"
+        assert repo.get(g_up_exec.grant_id).uses_remaining == 0
+        assert repo.get(g_up_folder.grant_id).uses_remaining == 0
+        assert len([e for e in repo.events(TEAM, grant_id=g_up_exec.grant_id) if e.kind == "grant_consumed"]) == 1
+        assert len([e for e in repo.events(TEAM, grant_id=g_up_folder.grant_id) if e.kind == "grant_consumed"]) == 1
+
+        # 5. Non-SSH broker context builders (trusted_broker_context / broker_web_requests) do not attach call_operation_id.
+        with task_work(worker.task_manager.current_task_id):
+            set_agent_ref(worker)
+            try:
+                assert "call_operation_id" not in (trusted_broker_context() or {})
+                assert "call_operation_id" not in broker_web_requests._task_context()
+            finally:
+                set_agent_ref(None)
+    finally:
+        if server is not None:
+            await server.close()
+        set_agent_ref(None)
+        drop_active_tool_calls()
+        if broker_cedar is not None:
+            broker_cedar.close()
+        if cedar is not None:
+            cedar.close()
+        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()

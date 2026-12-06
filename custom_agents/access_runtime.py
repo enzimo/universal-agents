@@ -480,6 +480,28 @@ def active_call_for(
     return active
 
 
+def active_call_operation_id(agent: Any) -> str | None:
+    """Return the active hook-decided call's ``operation_id`` when its task and verified identity match ``agent``."""
+
+    from custom_tools.runtime_context import active_tool_call
+
+    active = active_tool_call()
+    if active is None or active.operation_id is None:
+        return None
+    try:
+        access = runtime_access(agent)
+        principal, person, task_id = task_access(agent, access)
+    except (IdentityRejected, ValueError, RuntimeError):
+        return None
+    identity_key = tool_call_identity_key(
+        team_id=access.team_id,
+        principal=principal,
+        person=person,
+    )
+    matched = active_call_for(task_id, identity_key)
+    return matched.operation_id if matched is not None else None
+
+
 def _consumed_ids_of(decisions: Sequence[AccessDecisionV1]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(gid for decision in decisions for gid in decision.consumed_grant_ids))
 
@@ -1773,6 +1795,7 @@ __all__ = [
     "acting_agent",
     "AccessDecisionHook",
     "active_call_for",
+    "active_call_operation_id",
     "authorization_enabled",
     "AuthorizationOff",
     "RuntimeAccess",
