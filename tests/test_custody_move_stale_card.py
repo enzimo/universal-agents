@@ -24,14 +24,13 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
 
 import pytest
 
 from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService, HandDownRefused
-from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
+from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
 from custom_agents import access_request_runtime, access_runtime, tool_setup_run_runtime
 from custom_agents.access_workflows import (
@@ -82,13 +81,11 @@ from custom_messages.contracts.access_workflow_v2 import (
     WorkflowStepState,
     WorkflowToolAccessV2,
 )
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType
 from storage.access_repository import AccessRepository, AccessStoreConflict
 from storage.access_workflow_repository import AccessWorkflowRepository, WorkflowConflict
 from storage.config import resolve_storage_settings
-from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.team_custody_repository import TeamCustodyRepository
+from tests.custody_access_support import make_custody_agent, seed_custody_row
 from storage.tool_setup_run_repository import ToolSetupRunRepository
 from tests.broker_access_support import (
     forget_task_context_keys,
@@ -135,47 +132,20 @@ def _make_agent(
     task_id: str | None = None,
     awaiting_custody: bool = False,
 ) -> tuple[Any, TaskManager, Any]:
-    tm = TaskManager(db_path=str(db_path))
-    tm.set_owner_identity(agent_id, agent_type, TEAM, agent_type)
-    token = signed_task_token(PERSON.person_id, team_id=TEAM, roles=("admin",), root_task_id=task_id or "task-default")
-    if task_id is not None:
-        tm.add_task(
-            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="test"),
-            MessageHeader(from_agent_id="lead-1", to_routing_path=agent_id, agent_signature=""),
-            MessageMeta(
-                from_agent_name="lead-1",
-                to_named_agent_type=agent_type,
-                gateway_context=GatewayContext(
-                    task_context=token,
-                    delivery_ref="dr_" + "A" * 43,
-                    canonical_user_id=PERSON.person_id,
-                ),
-            ),
-            owner_person_id=PERSON.person_id,
-            protocol1_custody=True,
-            protocol1_root_task_id=task_id,
-            protocol1_origin="delegation",
-            awaiting_custody=awaiting_custody,
-            custody_token=1,
-            custody_sequence=1,
-        )
-    agent = SimpleNamespace(
-        id=agent_id,
-        name=agent_type,
-        named_agent_type=agent_type,
+    return make_custody_agent(
+        db_path,
+        agent_id=agent_id,
         team_id=TEAM,
-        is_team_lead=lead,
-        access_role=AGENT_ROLE_TEAM_LEAD if lead else AGENT_ROLE_WORKER,
-        authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
-        task_manager=tm,
-        instance_root=None,
-        _interrupted_turn_sessions={},
-        _logger=logging.getLogger("test.custody_move"),
-        paused=True,
-        _should_exit=SimpleNamespace(is_set=lambda: False),
+        person_id=PERSON.person_id,
+        roles=("admin",),
+        cedar_binary=BINARY,
+        agent_type=agent_type,
+        lead=lead,
+        task_id=task_id,
+        awaiting_custody=awaiting_custody,
+        problem_statement="test",
+        logger_name="test.custody_move",
     )
-    access_runtime.register_task_access_cleanup(agent)
-    return agent, tm, token
 
 
 def _seed_claimed_custody(
@@ -185,42 +155,15 @@ def _seed_claimed_custody(
     holder_agent_id: str,
     agent_type: str = "WebResearchAgent",
 ) -> None:
-    custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id=task_id,
-            root_task_id=task_id,
-            parent_task_id=None,
-            request_id=f"req_{task_id}",
-            task_number=1,
-            origin="delegation",
-            requester_id="lead-1",
-            requester_target="agent",
-            target_kind="pool",
-            target_id=agent_type,
-            dispatch_message_id=str(uuid4()),
-            authority_token=None,
-            person_ref=PERSON.person_id,
-            schedule_id=None,
-            objective_id=None,
-            copy_expires_at=NOW + timedelta(days=7),
-            now=NOW,
-        )
-    )
-    claim = custody_repo.process_claim(
+    seed_custody_row(
+        custody_repo,
         team_id=TEAM,
-        task_id=task_id,
-        claimant_agent_id=holder_agent_id,
-        claimant_runtime_id="worker-host-1",
-        claimant_agent_type=agent_type,
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({agent_type}),
-        claimant_session_role="worker",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
+        person_id=PERSON.person_id,
         now=NOW,
-        claimant_session_id="s-worker-1",
+        task_id=task_id,
+        holder_agent_id=holder_agent_id,
+        agent_type=agent_type,
     )
-    assert claim.decision == "confirmed"
 
 
 def _make_requests(db_path: Path) -> tuple[AccessRepository, AccessRequests, CedarAccessClient]:

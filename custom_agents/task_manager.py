@@ -202,6 +202,9 @@ class TaskManager(
         # Called once when protocol 1 custody first confirms for a task
         # (``add_task_custody_confirmed_callback``).
         self._task_custody_confirmed_callbacks: list[Callable[[str], None]] = []
+        # Called once after a task is archived to completed_tasks and before it
+        # is removed from memory (``add_task_archive_callback``).
+        self._task_archive_callbacks: list[Callable[[str, str], None]] = []
         self._db_path = (
             storage_settings.sqlite_path
             if storage_settings and storage_settings.sqlite_path

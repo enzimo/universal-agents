@@ -108,6 +108,13 @@ CUSTODY_MOVE_WITHDRAWAL_REASON = (
     "Withdrawn because the task moved to another agent; the new agent asks again if it needs this access."
 )
 CUSTODY_MOVE_WITHDRAWAL_CODE = "task_moved"
+# Stored as decision_note when a set_up_tools call rolls back requests it just submitted
+# before persisting its ToolSetupRunV1. Distinct from task-ended withdrawals so an aborted
+# setup attempt never permanently blocks an existing or sibling workflow step.
+SETUP_ABORTED_WITHDRAWAL_REASON = (
+    "Withdrawn because the tool setup call could not start; the agent asks again if it still needs this access."
+)
+SETUP_ABORTED_WITHDRAWAL_CODE = "setup_aborted"
 
 
 def is_custody_move_withdrawal(request: AccessRequestV1) -> bool:
@@ -117,6 +124,16 @@ def is_custody_move_withdrawal(request: AccessRequestV1) -> bool:
         request.status is AccessRequestStatus.WITHDRAWN
         and request.kind in {AccessRequestKind.ACCESS, AccessRequestKind.CHANGE}
         and request.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+    )
+
+
+def is_setup_aborted_withdrawal(request: AccessRequestV1) -> bool:
+    """Whether ``request`` was withdrawn because a ``set_up_tools`` call aborted before starting."""
+
+    return (
+        request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind is AccessRequestKind.ACCESS
+        and request.decision_note == SETUP_ABORTED_WITHDRAWAL_REASON
     )
 # What people may block: an agent type, one agent, a person, a role or the
 # whole team, from a tool set, a tool, one of its operations, a folder or a
@@ -566,7 +583,7 @@ class AccessRequests:
             raise ValueError(f"Access for a limited time needs hours between 1 and {MAX_REQUEST_HOURS}.")
         return self.service.clock() + timedelta(hours=hours) if lifetime is GrantLifetime.UNTIL and hours else None
 
-    def submit(
+    def _prepare_submit(
         self,
         *,
         requester: AgentPrincipal,
@@ -580,13 +597,8 @@ class AccessRequests:
         conversation_id: str | None = None,
         tool_use_id: str | None = None,
         hand_on: bool = False,
-    ) -> RequestOutcome:
-        """Ask for access for the requester's agent type (see module docstring).
-
-        ``task_id`` is the asking agent's own task (it pauses and resumes);
-        access for one task is bound to the request it works on
-        (``requester.work_id``).
-        """
+    ) -> tuple[AccessRequestV1 | None, RequestOutcome | None, bool, bool]:
+        """Validate and draft an access request without storing it or notifying anyone."""
 
         work_id = requester.work_id
         expires_at = self._check_request(target, lifetime, work_id, hours)
@@ -623,8 +635,11 @@ class AccessRequests:
             include_one_time=allow_one_time,
         )
         if agent_holds and person_holds_now:
-            return RequestOutcome(
-                f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
+            return (
+                None,
+                RequestOutcome(f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True),
+                False,
+                can_read_parent,
             )
         person_lacks = person is not None and not self.service.holds(
             person, target, level, task_id=work_id, include_one_time=False
@@ -651,6 +666,77 @@ class AccessRequests:
             created_at_utc=self.service.clock(),
         )
         self._check(request)
+        return request, None, person_lacks, can_read_parent
+
+    def check_submit(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        reason: str,
+        lifetime: GrantLifetime = GrantLifetime.UNTIL_REVOKED,
+        hours: int | None = None,
+        task_id: str | None = None,
+        conversation_id: str | None = None,
+        tool_use_id: str | None = None,
+        hand_on: bool = False,
+    ) -> None:
+        """Run every pre-submission check (including workflow step denial checks) without side effects."""
+
+        self._prepare_submit(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            reason=reason,
+            lifetime=lifetime,
+            hours=hours,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+            hand_on=hand_on,
+        )
+
+    def submit(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        reason: str,
+        lifetime: GrantLifetime = GrantLifetime.UNTIL_REVOKED,
+        hours: int | None = None,
+        task_id: str | None = None,
+        conversation_id: str | None = None,
+        tool_use_id: str | None = None,
+        hand_on: bool = False,
+    ) -> RequestOutcome:
+        """Ask for access for the requester's agent type (see module docstring).
+
+        ``task_id`` is the asking agent's own task (it pauses and resumes);
+        access for one task is bound to the request it works on
+        (``requester.work_id``).
+        """
+
+        request, already_held, person_lacks, can_read_parent = self._prepare_submit(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            reason=reason,
+            lifetime=lifetime,
+            hours=hours,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+            hand_on=hand_on,
+        )
+        if already_held is not None:
+            return already_held
+        assert request is not None
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
             # A worker that cannot read the folder holding a folder or file
             # target gets only a hand-down that waits for approval (checked
@@ -2024,6 +2110,9 @@ __all__ = [
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
     "RequestWatcher",
+    "SETUP_ABORTED_WITHDRAWAL_CODE",
+    "SETUP_ABORTED_WITHDRAWAL_REASON",
     "is_custody_move_withdrawal",
+    "is_setup_aborted_withdrawal",
     "refused_when_applied_text",
 ]

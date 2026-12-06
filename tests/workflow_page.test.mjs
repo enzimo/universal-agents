@@ -20,6 +20,7 @@ test("request status words follow the access store's outcome", () => {
   assert.equal(requestStatusLabel(change("denied")), "Denied");
   assert.equal(requestStatusLabel(change("withdrawn")), "Withdrawn: the task ended first");
   assert.equal(requestStatusLabel(change("task_moved")), "Withdrawn: the task moved to another agent");
+  assert.equal(requestStatusLabel(change("setup_aborted")), "Withdrawn: the setup call could not start");
   assert.equal(requestStatusLabel({}), "No longer available");
 });
 
