@@ -61,22 +61,67 @@ def test_team_steering_settings_defaults_and_projection(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("field_name", "valid_low", "valid_high"),
+    ("overrides", "expected_field", "expected_value"),
     [
-        ("steering_account_wait_seconds", MIN_STEERING_ACCOUNT_WAIT_SECONDS, MAX_STEERING_ACCOUNT_WAIT_SECONDS),
-        ("steering_hold_seconds", MIN_STEERING_HOLD_SECONDS, MAX_STEERING_HOLD_SECONDS),
-        ("steering_hold_margin_seconds", MIN_STEERING_HOLD_MARGIN_SECONDS, MAX_STEERING_HOLD_MARGIN_SECONDS),
+        (
+            {"steering_account_wait_seconds": MIN_STEERING_ACCOUNT_WAIT_SECONDS},
+            "steering_account_wait_seconds",
+            MIN_STEERING_ACCOUNT_WAIT_SECONDS,
+        ),
+        (
+            {"steering_account_wait_seconds": MAX_STEERING_ACCOUNT_WAIT_SECONDS},
+            "steering_account_wait_seconds",
+            MAX_STEERING_ACCOUNT_WAIT_SECONDS,
+        ),
+        (
+            {"steering_account_wait_seconds": 1, "steering_hold_seconds": MIN_STEERING_HOLD_SECONDS},
+            "steering_hold_seconds",
+            MIN_STEERING_HOLD_SECONDS,
+        ),
+        (
+            {"steering_hold_seconds": MAX_STEERING_HOLD_SECONDS},
+            "steering_hold_seconds",
+            MAX_STEERING_HOLD_SECONDS,
+        ),
+        (
+            {"steering_hold_margin_seconds": MIN_STEERING_HOLD_MARGIN_SECONDS},
+            "steering_hold_margin_seconds",
+            MIN_STEERING_HOLD_MARGIN_SECONDS,
+        ),
+        (
+            {"steering_hold_margin_seconds": MAX_STEERING_HOLD_MARGIN_SECONDS},
+            "steering_hold_margin_seconds",
+            MAX_STEERING_HOLD_MARGIN_SECONDS,
+        ),
     ],
 )
 def test_team_steering_settings_accept_inclusive_bounds(
-    field_name: str,
-    valid_low: int,
-    valid_high: int,
+    overrides: dict[str, int],
+    expected_field: str,
+    expected_value: int,
 ) -> None:
-    low_cfg = AgentRuntimeDefaultsSettings(**{field_name: valid_low})
-    high_cfg = AgentRuntimeDefaultsSettings(**{field_name: valid_high})
-    assert getattr(low_cfg, field_name) == valid_low
-    assert getattr(high_cfg, field_name) == valid_high
+    cfg = AgentRuntimeDefaultsSettings(**overrides)
+    assert getattr(cfg, expected_field) == expected_value
+
+
+def test_team_steering_settings_reject_account_wait_gte_hold_seconds() -> None:
+    """C12: steering_account_wait_seconds must be strictly less than steering_hold_seconds."""
+
+    with pytest.raises(
+        ValidationError,
+        match=r"steering_account_wait_seconds.*steering_hold_seconds",
+    ):
+        AgentRuntimeDefaultsSettings(steering_account_wait_seconds=15, steering_hold_seconds=15)
+
+    with pytest.raises(
+        ValidationError,
+        match=r"steering_account_wait_seconds.*steering_hold_seconds",
+    ):
+        AgentRuntimeDefaultsSettings(steering_account_wait_seconds=15, steering_hold_seconds=10)
+
+    smallest = AgentRuntimeDefaultsSettings(steering_account_wait_seconds=1, steering_hold_seconds=2)
+    assert smallest.steering_account_wait_seconds == 1
+    assert smallest.steering_hold_seconds == 2
 
 
 @pytest.mark.parametrize(
@@ -90,6 +135,7 @@ def test_team_steering_settings_accept_inclusive_bounds(
         ("steering_account_wait_seconds", "15.5"),
         ("steering_account_wait_seconds", "abc"),
         ("steering_hold_seconds", 0),
+        ("steering_hold_seconds", 1),
         ("steering_hold_seconds", MAX_STEERING_HOLD_SECONDS + 1),
         ("steering_hold_seconds", False),
         ("steering_hold_margin_seconds", 0),

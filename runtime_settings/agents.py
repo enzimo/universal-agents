@@ -341,6 +341,12 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     @model_validator(mode="after")
     def _valid_wait_limits(self) -> "AgentRuntimeDefaultsSettings":
         self.timed_wait_limits()
+        if self.steering_account_wait_seconds >= self.steering_hold_seconds:
+            raise ValueError(
+                "agent.steering_account_wait_seconds "
+                f"({self.steering_account_wait_seconds}) must be less than "
+                f"agent.steering_hold_seconds ({self.steering_hold_seconds})."
+            )
         return self
 
     def timed_wait_limits(self) -> TimedWaitLimits:
