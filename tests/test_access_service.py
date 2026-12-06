@@ -1865,3 +1865,234 @@ def test_decide_all_broker_claimable_prefers_backing_scope_for_tool_set_and_mixe
     assert refused[0].tool_id == "http:exa"
     assert service.store.get(g_fn_only.grant_id).uses_remaining == 1
     assert service.store.get(g_set_mixed.grant_id).uses_remaining == 1
+
+
+def test_concurrent_person_one_time_conflict_retry_preserves_broker_claimable(world, monkeypatch):
+    """Concurrent-spend retry through _drop_grant_candidate preserves broker_claimable backing scope."""
+
+    import threading
+
+    from access_catalog.http_routes import classify_http_request
+    from access_control.standard_grants import INTERNET_SET, standard_grants as real_standard_grants
+
+    service, clock = world
+    monkeypatch.setattr(
+        "access_control.decisions.standard_grants",
+        lambda team_id: [
+            g
+            for g in real_standard_grants(team_id)
+            if not (g.target.kind is TargetKind.TOOL_SET and g.target.id == INTERNET_SET)
+        ],
+    )
+    task_id = "task-exa-race"
+    internet_target = TargetRefV1(kind=TargetKind.TOOL_SET, id=INTERNET_SET)
+    lead = AgentPrincipal("agent_lead", "TeamArchitect", "team_lead", TEAM, work_id=task_id)
+    worker = AgentPrincipal("agent_boa", "BackgroundOperationsAgent", "worker", TEAM, work_id=task_id)
+    # Agents hold reusable access; BOB holds two unbound one-time grants on tool_set:internet.
+    service.grant_by_person(
+        ALICE,
+        spec(LEAD_TYPE, internet_target, READ, lifetime=GrantLifetime.UNTIL_REVOKED, for_person_id=BOB.person_id),
+    )
+    service.grant_by_person(
+        ALICE,
+        spec(
+            BOA_TYPE,
+            internet_target,
+            READ,
+            lifetime=GrantLifetime.TASK,
+            task_id=task_id,
+            for_person_id=BOB.person_id,
+        ),
+    )
+    user_bob = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    p1 = service.store.create(
+        GrantV1(
+            grant_id="grant-bob-internet-1",
+            team_id=TEAM,
+            subject=user_bob,
+            target=internet_target,
+            level=READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=task_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+        )
+    )
+    clock.now += timedelta(seconds=1)
+    # Two uses on the fallback grant make any accidental second decrement by the broker observable.
+    p2 = service.store.create(
+        GrantV1(
+            grant_id="grant-bob-internet-2",
+            team_id=TEAM,
+            subject=user_bob,
+            target=internet_target,
+            level=READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=task_id,
+            uses_remaining=2,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+        )
+    )
+    fn_res = service.catalog.resolve_function("exa_search")
+    exa_res = classify_http_request(service.catalog.tools["http:exa"], "POST", "/search")
+    checks = (
+        OperationCheck(fn_res, hand_on_for_task=True),
+        OperationCheck(exa_res, hand_on_for_task=True, broker_claimable=True),
+    )
+
+    # Synchronize both calls right before consume_all so both pick p1 first; one loses and retries onto p2.
+    barrier = threading.Barrier(2, timeout=10)
+    first_wave_done = threading.Event()
+    orig_consume_all = service.store.consume_all
+    conflicts = 0
+    conflict_lock = threading.Lock()
+
+    def gated_consume_all(*args, **kwargs):
+        nonlocal conflicts
+        if not first_wave_done.is_set():
+            if barrier.wait() == 0:
+                first_wave_done.set()
+        try:
+            return orig_consume_all(*args, **kwargs)
+        except AccessStoreConflict:
+            with conflict_lock:
+                conflicts += 1
+            raise
+
+    service.store.consume_all = gated_consume_all  # type: ignore[method-assign]
+    results: dict[str, tuple] = {}
+    calls = (
+        ("lead", lead, "tool_call:exa-race-lead"),
+        ("worker", worker, "tool_call:exa-race-worker"),
+    )
+
+    def run(name: str, agent: AgentPrincipal, op_id: str) -> None:
+        results[name] = service.decide_all(
+            agent=agent,
+            person=BOB,
+            checks=checks,
+            task_id=task_id,
+            operation_id=op_id,
+        )
+
+    try:
+        threads = [threading.Thread(target=run, args=call) for call in calls]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(15)
+    finally:
+        service.store.consume_all = orig_consume_all  # type: ignore[method-assign]
+
+    assert conflicts == 1
+    assert len(results["lead"]) == 2 and all(d.allowed for d in results["lead"])
+    assert len(results["worker"]) == 2 and all(d.allowed for d in results["worker"])
+
+    by_grant = {
+        results[name][0].consumed_grant_ids: (agent, op_id) for name, agent, op_id in calls
+    }
+    assert set(by_grant) == {(p1.grant_id,), (p2.grant_id,)}
+    winner_agent, winner_op_id = by_grant[(p1.grant_id,)]
+    retried_agent, retried_op_id = by_grant[(p2.grant_id,)]
+    assert service.store.get(p1.grant_id).uses_remaining == 0
+    assert service.store.get(p2.grant_id).uses_remaining == 1
+
+    # Both the first winner and the _drop_grant_candidate retry recorded the backing broker scope.
+    with service.store._connect() as conn:
+        winner_row = conn.execute(
+            "SELECT tool_id, operation, broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (p1.grant_id, winner_op_id),
+        ).fetchone()
+        retried_row = conn.execute(
+            "SELECT tool_id, operation, broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (p2.grant_id, retried_op_id),
+        ).fetchone()
+    assert winner_row is not None
+    assert (winner_row["tool_id"], winner_row["operation"], winner_row["broker_claimed_at"]) == (
+        "http:exa",
+        "route:search",
+        None,
+    )
+    assert retried_row is not None
+    assert (retried_row["tool_id"], retried_row["operation"], retried_row["broker_claimed_at"]) == (
+        "http:exa",
+        "route:search",
+        None,
+    )
+
+    # Broker claims the retried call's hook-held use once without decrementing p2 a second time.
+    broker_retried = service.decide(
+        agent=retried_agent,
+        person=BOB,
+        resolution=exa_res,
+        task_id=task_id,
+        operation_id=retried_op_id,
+        claim_broker_use=True,
+    )
+    assert broker_retried.allowed
+    assert broker_retried.consumed_grant_ids == (p2.grant_id,)
+    assert service.store.get(p2.grant_id).uses_remaining == 1
+    with service.store._connect() as conn:
+        retried_claimed_ts = conn.execute(
+            "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (p2.grant_id, retried_op_id),
+        ).fetchone()["broker_claimed_at"]
+    assert retried_claimed_ts is not None
+
+    # Broker claims the winning call's hook-held use on p1 once without touching p2's remaining use.
+    broker_winner = service.decide(
+        agent=winner_agent,
+        person=BOB,
+        resolution=exa_res,
+        task_id=task_id,
+        operation_id=winner_op_id,
+        claim_broker_use=True,
+    )
+    assert broker_winner.allowed
+    assert broker_winner.consumed_grant_ids == (p1.grant_id,)
+    assert service.store.get(p1.grant_id).uses_remaining == 0
+    assert service.store.get(p2.grant_id).uses_remaining == 1
+    with service.store._connect() as conn:
+        winner_claimed_ts = conn.execute(
+            "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (p1.grant_id, winner_op_id),
+        ).fetchone()["broker_claimed_at"]
+    assert winner_claimed_ts is not None
+
+    # Replaying the retried call's op_id cannot claim a second time: it spends p2's remaining use, then refuses.
+    clock.now += timedelta(seconds=10)
+    broker_retried_replay = service.decide(
+        agent=retried_agent,
+        person=BOB,
+        resolution=exa_res,
+        task_id=task_id,
+        operation_id=retried_op_id,
+        claim_broker_use=True,
+    )
+    assert broker_retried_replay.allowed
+    assert service.store.get(p2.grant_id).uses_remaining == 0
+    with service.store._connect() as conn:
+        retried_claimed_ts_after = conn.execute(
+            "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+            (p2.grant_id, retried_op_id),
+        ).fetchone()["broker_claimed_at"]
+    assert retried_claimed_ts_after == retried_claimed_ts
+
+    assert not service.decide(
+        agent=retried_agent,
+        person=BOB,
+        resolution=exa_res,
+        task_id=task_id,
+        operation_id=retried_op_id,
+        claim_broker_use=True,
+    ).allowed
+    assert not service.decide(
+        agent=winner_agent,
+        person=BOB,
+        resolution=exa_res,
+        task_id=task_id,
+        operation_id=winner_op_id,
+        claim_broker_use=True,
+    ).allowed
