@@ -1884,3 +1884,143 @@ def test_f12_tst5_send_resolution_defensive_branches(harness: Harness) -> None:
     harness.protocol1.error = RuntimeError("host unavailable")
     assert asyncio.run(harness.inbox.send_resolution(decided)) is False
     harness.protocol1.error = None
+
+
+def test_c09_gateway_inbox_person_roles_of_controls_may_decide_and_admin_fallback(tmp_path: Path) -> None:
+    """C09: GatewayAccessInbox wires memberships.roles_of into AccessRequests.person_roles_of for may_decide and _approve."""
+
+    from custom_messages.contracts.access_v2 import GrantV1, SubjectKind, SubjectRefV1
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
+    identity = Identity({"owner-1": "owner", "admin-2": "admin", "member-1": "member"})
+    sessions = {
+        "conv-1": session("owner-1", "conv-1", "s-owner"),
+        "conv-2": session("member-1", "conv-2", "s-member"),
+    }
+    protocol1 = FakeProtocol1Work()
+    person_refs = {
+        "owner-1": OWNER_REF,
+        "admin-2": "p-Admin00000000000000002",
+        "member-1": MEMBER_REF,
+    }
+
+    async def emit(_event: Any) -> None:
+        return None
+
+    inbox = GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=TEAM,
+            instance_name="test",
+            lead_agent_type=LEAD,
+            inbox_url="https://ua.example/webchat",
+            instance_root=None,
+            storage_settings=storage,
+            cedar_binary=str(BINARY),
+            authorization_enabled=True,
+        ),
+        memberships=MembershipRoles(identity),
+        session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
+        proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
+        emit_delivery_event=emit,
+        protocol1_work=protocol1,
+        person_ref_resolver=person_refs.get,
+    )
+    service = AccessService(
+        store=AccessRepository(storage),
+        catalog=load_catalog(None),
+        cedar=CedarAccessClient(binary=str(BINARY)),
+        team_id=TEAM,
+        agent_role_of=agent_role_resolver(LEAD),
+    )
+    agents = AccessRequests(service=service, inbox=StoredAccessInbox(service.store), lead_agent_type=LEAD)
+    try:
+        # 1. Active owner (no access_people row, holds cli:x solely via live 'owner' role from person_roles_of):
+        #    only owner-1 may decide; another administrator cannot.
+        admin2 = PersonPrincipal("admin-2", TEAM, ("admin",))
+        owner_req = agents.submit(
+            requester=AgentPrincipal("agent-web", "WebResearchAgent", "worker", TEAM, work_id="work-c09-owner"),
+            person=OWNER,
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            reason="owner read",
+            lifetime=GrantLifetime.TASK,
+            task_id="tm-c09-owner",
+            conversation_id="conv-1",
+        ).request
+        assert owner_req is not None and not owner_req.person_lacks_access
+        assert inbox.requests().may_decide(OWNER, owner_req)
+        owner_review = asyncio.run(inbox.review("owner-1", owner_req.request_id))
+        assert owner_review is not None and owner_review["can_decide"] is True
+        assert not inbox.requests().may_decide(admin2, owner_req)
+        assert asyncio.run(inbox.review("admin-2", owner_req.request_id)) is None
+
+        # 2. Active member holding reusable access -> only member-1 may decide, owner-1 may not.
+        member = PersonPrincipal("member-1", TEAM, ("member",))
+        # Also record an active access_people row so disabling in identity proves person_roles_of takes precedence.
+        service.store.record_person(
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=member.person_id,
+                person_ref=MEMBER_REF,
+                standing=PersonStanding.ACTIVE,
+                roles=("member",),
+                changed_at_utc=service.clock(),
+            )
+        )
+        member_task_grant = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+                target=X_POSTS,
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.TASK,
+                task_id="work-c09-member",
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=service.clock(),
+            ),
+        )
+        member_req = agents.submit(
+            requester=AgentPrincipal("agent-web", "WebResearchAgent", "worker", TEAM, work_id="work-c09-member"),
+            person=member,
+            target=X_POSTS,
+            level=AccessLevel.READ,
+            reason="member read",
+            lifetime=GrantLifetime.UNTIL_REVOKED,
+            task_id="tm-c09-member",
+            conversation_id="conv-2",
+        ).request
+        assert member_req is not None and not member_req.person_lacks_access
+        assert inbox.requests().may_decide(member, member_req)
+        member_review = asyncio.run(inbox.review("member-1", member_req.request_id))
+        assert member_review is not None and member_review["can_decide"] is True
+        assert not inbox.requests().may_decide(OWNER, member_req)
+        assert asyncio.run(inbox.review("owner-1", member_req.request_id)) is None
+        with pytest.raises(HandDownRefused, match="Only the person this work is for decides this request"):
+            asyncio.run(inbox.decide("owner-1", member_req.request_id, "approve"))
+
+        # 3. Same member disabled in gateway identity (roles_of returns None): owner-1 may now decide,
+        #    and approving creates a new lasting USER grant for member-1.
+        identity.roles.pop("member-1")
+        assert inbox.requests().may_decide(OWNER, member_req)
+        owner_fallback_review = asyncio.run(inbox.review("owner-1", member_req.request_id))
+        assert owner_fallback_review is not None and owner_fallback_review["can_decide"] is True
+        decided_view = asyncio.run(inbox.decide("owner-1", member_req.request_id, "approve"))
+        assert decided_view["status"] == "granted"
+        stored = service.store.get_request(member_req.request_id)
+        assert stored is not None
+        person_grants = [
+            grant
+            for gid in stored.grant_ids
+            if (grant := service.store.get(gid)) is not None
+            and grant.subject == SubjectRefV1(kind=SubjectKind.USER, id=member.person_id)
+        ]
+        assert len(person_grants) == 1
+        assert person_grants[0].grant_id != member_task_grant.grant_id
+        assert person_grants[0].lifetime is GrantLifetime.UNTIL_REVOKED
+        assert person_grants[0].target == X_POSTS
+        assert person_grants[0].level is AccessLevel.READ
+    finally:
+        inbox.close()
+        service.cedar.close()
