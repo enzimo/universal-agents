@@ -75,7 +75,7 @@ from tests.test_terminalization_protocol1_custody import (
     _sqlite_settings,
 )
 
-_BASE_UTC = datetime.now(timezone.utc) + timedelta(seconds=10)
+_BASE_UTC = datetime.now(timezone.utc) + timedelta(hours=1)
 
 
 def _utc(offset_seconds: int = 0) -> str:
@@ -448,11 +448,16 @@ def test_f3_sync_existing_step_task_never_reverts_completed_step_after_save_fail
             return False
         return orig_save_plan(p)
 
+    step_created_at = datetime.fromisoformat(step_links[0].created_at)
+
+    def _step_utc(offset_seconds: int) -> str:
+        return (step_created_at + timedelta(seconds=offset_seconds)).isoformat()
+
     mgr.plan_coordinator._save_plan = _flaky_save_plan  # type: ignore[method-assign]
     try:
         with pytest.raises(RuntimeError):
-            mgr.fail_task(step1_id, "transient timeout", _utc(10))
-        res2 = mgr.finish_task_terminalization(step1_id, timestamp=_utc(11), spaced_pass=False)
+            mgr.fail_task(step1_id, "transient timeout", _step_utc(10))
+        res2 = mgr.finish_task_terminalization(step1_id, timestamp=_step_utc(11), spaced_pass=False)
         assert res2 is not None and res2.archived is False
     finally:
         mgr.plan_coordinator._save_plan = orig_save_plan  # type: ignore[method-assign]
@@ -466,14 +471,14 @@ def test_f3_sync_existing_step_task_never_reverts_completed_step_after_save_fail
     retry2_id = retry_ids[0]
 
     # Plan DB recovers; retry2 executes and completes before step1's 30s spaced pass.
-    mgr.complete_task(retry2_id, _utc(20))
+    mgr.complete_task(retry2_id, _step_utc(20))
     plan_after_retry2 = mgr.get_plan(plan.plan_id)
     assert plan_after_retry2 is not None
     assert plan_after_retry2.plan_steps[0].status == ExecutionPlanItemStatus.COMPLETED
     assert retry2_id in plan_after_retry2.plan_steps[0].step_task_ids
 
     # Now at t+45s, spaced sweep finishes step1_id.
-    mgr.finish_pending_terminalizations(now_ts=_utc(45), spaced_pass=True)
+    mgr.finish_pending_terminalizations(now_ts=_step_utc(45), spaced_pass=True)
     plan_after_sweep = mgr.get_plan(plan.plan_id)
     assert plan_after_sweep is not None
     step_after = plan_after_sweep.plan_steps[0]
@@ -1314,18 +1319,21 @@ async def test_c16_cancellation_lookup_error_leaves_requester_notified_false_for
     # Restore store: next pass succeeds and sends the owed reply for task_c16_store_err.
     monkeypatch.setattr(mgr.runtime_state_store, "get_task_cancellation", orig_get_cancel)
 
-    # 2. Direct monkeypatch where is_execution_cancelled itself raises (even as a 1-arg callable).
+    # 2. Direct monkeypatch where is_execution_cancelled itself raises.
     orig_is_cancelled = mgr.is_execution_cancelled
+    seen_fail_closed: list[bool] = []
 
-    def _raise_for_second(tid: str) -> bool:
+    def _raise_for_second(tid: str, *, fail_closed: bool = True) -> bool:
+        seen_fail_closed.append(fail_closed)
         if tid == "task_c16_fn_err":
             raise RuntimeError("connection dropped")
-        return orig_is_cancelled(tid, fail_closed=False)
+        return orig_is_cancelled(tid, fail_closed=fail_closed)
 
     monkeypatch.setattr(mgr, "is_execution_cancelled", _raise_for_second)
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
+    assert seen_fail_closed and all(flag is False for flag in seen_fail_closed)
     assert agent._send_task_error_response.await_count == 1
     assert agent._send_task_error_response.await_args.args[0].task_id == "task_c16_store_err"
     assert mgr.get_task_info("task_c16_store_err") is None
@@ -1653,3 +1661,169 @@ async def test_c17_direct_finish_task_terminalization_awaiting_timeout_still_emi
     assert outcome == "stale"
     assert coord.buffered_event_count == 0
     assert late_results == [("t-c17-direct", "direct timeout boom", 12)]
+
+
+@pytest.mark.asyncio
+async def test_c19_pr277_confirm_callbacks_and_release_reason_coexist_with_c17_terminal_custody(
+    tmp_path: Path,
+) -> None:
+    """C19: Merged PR #277 confirm-time callbacks and release_reason coexist with C17 late-confirm closing."""
+    from custom_agents.task_manager_ports import (
+        CUSTODY_MOVED_REASSIGNED,
+        add_task_custody_confirmed_callback,
+    )
+
+    settings = _sqlite_settings(tmp_path, "c19_pr277_c17")
+    mgr = _manager_with_settings(settings, owner_id="agent-b")
+
+    confirmed_callbacks: list[str] = []
+    released_callbacks: list[tuple[str, str | None]] = []
+    add_task_custody_confirmed_callback(mgr, confirmed_callbacks.append)
+    mgr.add_task_release_callback(lambda tid, reason: released_callbacks.append((tid, reason)))
+
+    # 1. Live awaiting task: custody.confirmed clears awaiting_custody and fires #277 confirm callback,
+    #    then custody.moved(reassigned) passes release_reason="reassigned" to release callbacks.
+    info_live = _add_task(
+        mgr,
+        "t-live-277",
+        response_requested=True,
+        custody_token=1,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    info_live.protocol1_origin = "system_work"
+    mgr._persist_runtime_state()
+
+    # 2. Terminal awaiting task that times out and archives before late custody.confirmed arrives.
+    _add_task(
+        mgr,
+        "t-term-c17",
+        response_requested=True,
+        custody_token=2,
+        protocol1_custody=True,
+        awaiting_custody=True,
+        awaiting_custody_since=_utc(0),
+    )
+    assert (
+        mgr.fail_task(
+            "t-term-c17", "c17 timeout", _utc(1), defer_archive_until_notified=True
+        )
+        is True
+    )
+
+    late_results: list[tuple[str, str, int]] = []
+
+    async def _on_late_terminal(
+        task: Any, _hdr: Any, _meta: Any, reason: str, _state: Any, token: int
+    ) -> None:
+        late_results.append((task.task_id, reason, token))
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    coord = Protocol1CustodyCoordinator(
+        agent_id="agent-b",
+        task_manager=mgr,
+        on_timeout_handback=_noop,
+        on_confirmed=_noop,
+        on_late_terminal_custody_confirmed=_on_late_terminal,
+        ack_wait_seconds=60.0,
+    )
+
+    # Confirm the live task: fires #277 confirm callback once.
+    live_confirmed = DecodedCustodyConfirmed(
+        task_id="t-live-277",
+        custody_token=5,
+        sequence=5,
+        reason="claimed",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        authority_token=None,
+        authority_token_record=None,
+        authority_person_ref=None,
+        authority_root_task_id=None,
+        access_list=None,
+    )
+    assert (
+        await coord.handle_custody_confirmed(
+            live_confirmed,
+            verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
+            host_connection_class="connected",
+        )
+        == "confirmed"
+    )
+    assert confirmed_callbacks == ["t-live-277"]
+
+    # Move the live confirmed task as reassigned: forwards release_reason="reassigned".
+    live_moved = DecodedCustodyMoved(
+        task_id="t-live-277",
+        custody_token=5,
+        sequence=6,
+        reason=CUSTODY_MOVED_REASSIGNED,
+    )
+    assert await coord.handle_custody_moved(live_moved) == "dropped"
+    assert released_callbacks == [("t-live-277", CUSTODY_MOVED_REASSIGNED)]
+
+    # Force-archive the awaiting-custody terminal task via direct finish_task_terminalization.
+    for idx in range(1, MAX_SPACED_TERMINALIZATION_ATTEMPTS):
+        res = mgr.finish_task_terminalization(
+            "t-term-c17",
+            timestamp=_utc(idx * int(MIN_SPACED_RETRY_INTERVAL_SECONDS + 5)),
+            spaced_pass=True,
+            defer_archive_until_notified=True,
+        )
+        assert res is not None and res.archived is False
+    res_final = mgr.finish_task_terminalization(
+        "t-term-c17",
+        timestamp=_utc(int(MIN_FORCE_ARCHIVE_AGE_SECONDS + 10)),
+        spaced_pass=True,
+        defer_archive_until_notified=True,
+    )
+    assert res_final is not None and res_final.archived is True
+
+    # Late custody.confirmed for the archived terminal task emits exactly one closing result
+    # without firing #277's confirm callback or leaving anything buffered.
+    late_confirmed = DecodedCustodyConfirmed(
+        task_id="t-term-c17",
+        custody_token=9,
+        sequence=10,
+        reason="takeover_confirmed",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        authority_token=None,
+        authority_token_record=None,
+        authority_person_ref=None,
+        authority_root_task_id=None,
+        access_list=None,
+    )
+    assert (
+        await coord.handle_custody_confirmed(
+            late_confirmed,
+            verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
+            host_connection_class="connected",
+        )
+        == "stale"
+    )
+    assert late_results == [("t-term-c17", "c17 timeout", 9)]
+    assert confirmed_callbacks == ["t-live-277"]
+    assert coord.buffered_event_count == 0
+    # A duplicate late confirmation emits nothing more.
+    assert (
+        await coord.handle_custody_confirmed(
+            DecodedCustodyConfirmed(
+                task_id="t-term-c17",
+                custody_token=10,
+                sequence=11,
+                reason="takeover_confirmed",
+                custody_window={"renewed_by": "host_record", "seconds": 300},
+                authority_token=None,
+                authority_token_record=None,
+                authority_person_ref=None,
+                authority_root_task_id=None,
+                access_list=None,
+            ),
+            verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
+            host_connection_class="connected",
+        )
+        == "stale"
+    )
+    assert late_results == [("t-term-c17", "c17 timeout", 9)]

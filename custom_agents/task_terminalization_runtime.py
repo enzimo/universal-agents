@@ -22,7 +22,6 @@ import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
-import inspect
 import logging
 from typing import Any, Collection, Iterator
 
@@ -89,7 +88,7 @@ async def lookup_durable_cancellation(
     manager: Any,
     task_id: str,
 ) -> bool | None:
-    """Look up a durable cancellation tombstone without failing closed (C16).
+    """Look up a durable cancellation tombstone without failing closed (C16, C20).
 
     Returns ``True`` when a tombstone is confirmed, ``False`` when confirmed
     absent, and ``None`` when the lookup raised so callers leave the task
@@ -99,20 +98,11 @@ async def lookup_durable_cancellation(
     if not callable(is_cancelled_fn):
         return False
     try:
-        sig = inspect.signature(is_cancelled_fn)
-        supports_fail_closed = "fail_closed" in sig.parameters or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            for param in sig.parameters.values()
+        return bool(
+            await manager.operations_runtime.run(
+                partial(is_cancelled_fn, task_id, fail_closed=False)
+            )
         )
-    except (TypeError, ValueError):
-        supports_fail_closed = False
-    call = (
-        partial(is_cancelled_fn, task_id, fail_closed=False)
-        if supports_fail_closed
-        else partial(is_cancelled_fn, task_id)
-    )
-    try:
-        return bool(await manager.operations_runtime.run(call))
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - never fail closed on reply suppression
