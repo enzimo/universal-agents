@@ -177,6 +177,7 @@ class TeamAccessRequestService:
         outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
+        authorization_enabled_fn: Callable[[], bool] = lambda: True,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -187,6 +188,7 @@ class TeamAccessRequestService:
         self._outbox_fn = outbox_fn
         self._installation_fn = installation_fn
         self._replay_ledger = replay_ledger
+        self._authorization_enabled_fn = authorization_enabled_fn
         self._clock = clock
         self._logger = logger
 
@@ -214,18 +216,34 @@ class TeamAccessRequestService:
         access_role = AGENT_ROLE_TEAM_LEAD if session_role == "lead" else AGENT_ROLE_WORKER
         return agent_id, agent_type, access_role
 
+    def _extract_authority_claims(self, verified: VerifiedFrame) -> tuple[Optional[str], Optional[str]]:
+        """Extract ``(bound_root_task_id, token_person_ref)`` from verified ``root_task`` authority (C30)."""
+
+        if verified.authority is None:
+            return None, None
+        token = getattr(verified.authority, "token", None)
+        if token is None:
+            return None, None
+        bound_to = getattr(token, "bound_to", None)
+        raw_root = getattr(bound_to, "id", None) if bound_to is not None else None
+        token_root_id = str(raw_root).strip() if isinstance(raw_root, str) and raw_root.strip() else None
+        raw_person = getattr(token, "person", None)
+        token_person_ref = str(raw_person).strip() if isinstance(raw_person, str) and raw_person.strip() else None
+        return token_root_id, token_person_ref
+
     def _resolve_person(
         self,
-        verified: VerifiedFrame,
+        *,
         custody_row: Optional[TeamTaskCustodyRecord],
+        token_person_ref: Optional[str],
     ) -> Optional[PersonPrincipal]:
+        """Resolve the person strictly from ``custody_row`` when present, else from verified authority (C30)."""
+
         person_ref: Optional[str] = None
-        if verified.authority is not None:
-            raw_person = getattr(verified.authority.token, "person", None)
-            if isinstance(raw_person, str) and raw_person.strip():
-                person_ref = raw_person.strip()
-        if not person_ref and custody_row is not None and custody_row.person_ref:
+        if custody_row is not None and custody_row.person_ref:
             person_ref = custody_row.person_ref
+        elif custody_row is None and token_person_ref:
+            person_ref = token_person_ref
         if not person_ref:
             return None
         now_person = self._people.person_by_ref(person_ref)
@@ -236,6 +254,174 @@ class TeamAccessRequestService:
             team_id=self._team_id,
             roles=tuple(now_person.roles),
         )
+
+    def _build_replies_from_stored_request(
+        self,
+        stored_req: AccessRequestV1,
+        *,
+        outbox: Protocol1DurableOutbox,
+        installation: str,
+        task_id: str,
+        sender_agent_id: str,
+        custody_row: Optional[TeamTaskCustodyRecord],
+        root_row: Optional[TeamTaskCustodyRecord],
+        requests_svc: AccessRequests,
+        now: datetime,
+    ) -> tuple[dict[str, Any], list[NewDurableOutboxEntry]]:
+        """Rebuild ``access.decision``, optional ``access.review``, and ``ledger.fact`` from a stored request (C31)."""
+
+        extra_entries: list[NewDurableOutboxEntry] = []
+        lead_agent_id = (
+            root_row.holder_agent_id
+            if root_row is not None and root_row.holder_agent_id
+            else (
+                custody_row.requester_id
+                if custody_row is not None and custody_row.requester_target == "agent"
+                else None
+            )
+        )
+        fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+
+        if stored_req.status is AccessRequestStatus.GRANTED:
+            first_grant = (
+                requests_svc.service.store.get(stored_req.grant_ids[0])
+                if stored_req.grant_ids
+                else None
+            )
+            grant_level = first_grant.level.value if first_grant is not None else stored_req.level.value
+            grant_lifetime = (
+                first_grant.lifetime.value if first_grant is not None else GrantLifetime.TASK.value
+            )
+            handed_down = (
+                stored_req.decided_by is not None
+                and stored_req.decided_by.kind.value == "agent_type"
+            )
+            state_name = "handed_down" if handed_down else "granted"
+            status_obj: dict[str, Any] = {
+                "state": state_name,
+                "level": grant_level,
+                "lifetime": grant_lifetime,
+            }
+            if state_name == "granted" and grant_lifetime == GrantLifetime.UNTIL.value:
+                exp = (
+                    first_grant.expires_at_utc
+                    if first_grant is not None and first_grant.expires_at_utc is not None
+                    else stored_req.expires_at_utc
+                )
+                if exp is not None:
+                    status_obj["expires_at"] = format_timestamp(exp.astimezone(timezone.utc))
+            decision_body: dict[str, Any] = {
+                "request_id": stored_req.request_id,
+                "task_id": task_id,
+                "status": status_obj,
+            }
+            if lead_agent_id and lead_agent_id != sender_agent_id:
+                f_req = fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=lead_agent_id,
+                    fact_id=normalize_fact_id("access_requested", stored_req.request_id),
+                    task_id=task_id,
+                    fact=access_requested_fact(
+                        request_id=stored_req.request_id,
+                        by=sender_agent_id,
+                        target_kind=stored_req.target.kind.value,
+                        target_id=stored_req.target.id,
+                        level=stored_req.level.value,
+                    ),
+                )
+                f_dec = fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=lead_agent_id,
+                    fact_id=normalize_fact_id("access_decided", stored_req.request_id, state_name),
+                    task_id=task_id,
+                    fact=access_decided_fact(request_id=stored_req.request_id, status=state_name),
+                )
+                if f_req is not None:
+                    extra_entries.append(f_req)
+                if f_dec is not None:
+                    extra_entries.append(f_dec)
+            return decision_body, extra_entries
+
+        if stored_req.status is AccessRequestStatus.DENIED:
+            status_obj = {"state": "denied"}
+            note = str(stored_req.decision_note or "").strip()[:_NOTE_MAX_CHARS]
+            if note:
+                status_obj["note"] = note
+            return {"request_id": stored_req.request_id, "task_id": task_id, "status": status_obj}, extra_entries
+
+        if stored_req.status is AccessRequestStatus.REFUSED:
+            msg = str(stored_req.apply_error or stored_req.decision_note or "Access request refused.").strip()[:_NOTE_MAX_CHARS]
+            return {
+                "request_id": stored_req.request_id,
+                "task_id": task_id,
+                "status": {"state": "refused", "code": "not_allowed", "message": msg},
+            }, extra_entries
+
+        if stored_req.status is AccessRequestStatus.WITHDRAWN:
+            return {
+                "request_id": stored_req.request_id,
+                "task_id": task_id,
+                "status": {"state": "withdrawn", "by": "task_ended"},
+            }, extra_entries
+
+        # WAITING
+        decider_label = "administrator" if stored_req.person_lacks_access else "person"
+        decision_body = {
+            "request_id": stored_req.request_id,
+            "task_id": task_id,
+            "status": {"state": "waiting", "decider": decider_label},
+        }
+        edge_id = (
+            root_row.requester_id
+            if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id
+            else None
+        )
+        delivery_ref = (
+            (root_row.delivery_ref if root_row is not None else None)
+            or (custody_row.delivery_ref if custody_row is not None else None)
+        )
+        if edge_id:
+            review_body = build_access_review_open_body(
+                stored_req,
+                task_id=task_id,
+                requester_agent=sender_agent_id,
+                delivery_ref=delivery_ref,
+                now=now,
+            )
+            extra_entries.append(
+                outbox.prepare_entry(
+                    kind=ACCESS_REVIEW_KIND,
+                    team=self._team_id,
+                    body=review_body,
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "edge",
+                        "id": edge_id,
+                    },
+                    correlation={"request_id": stored_req.request_id, "task_id": task_id},
+                )
+            )
+        if lead_agent_id:
+            f_req = fact_pub.prepare_entry(
+                outbox,
+                installation=installation,
+                recipient_agent_id=lead_agent_id,
+                fact_id=normalize_fact_id("access_requested", stored_req.request_id),
+                task_id=task_id,
+                fact=access_requested_fact(
+                    request_id=stored_req.request_id,
+                    by=sender_agent_id,
+                    target_kind=stored_req.target.kind.value,
+                    target_id=stored_req.target.id,
+                    level=stored_req.level.value,
+                ),
+            )
+            if f_req is not None:
+                extra_entries.append(f_req)
+        return decision_body, extra_entries
 
     async def handle_access_request(self, delivery: DurableDelivery) -> ReplayStatus:
         """Process one verified durable ``access.request`` on ``work.team``."""
@@ -254,16 +440,102 @@ class TeamAccessRequestService:
 
         outbox = self._outbox_fn()
         installation = self._installation_fn()
+        if outbox is None or not installation:
+            raise DeferDelivery(delay_seconds=0.5, reason="team_services_access_requests_not_ready")
+
+        # C33: If authorization is disabled on this team, refuse cleanly instead of deferring forever.
+        if not self._authorization_enabled_fn():
+            return await self._commit_and_publish(
+                delivery,
+                outbox=outbox,
+                installation=installation,
+                request_id=request_id,
+                task_id=task_id,
+                sender_agent_id=sender_agent_id,
+                decision_body={
+                    "request_id": request_id,
+                    "task_id": task_id,
+                    "status": {
+                        "state": "refused",
+                        "code": "not_allowed",
+                        "message": "Authorization is disabled on this team.",
+                    },
+                },
+                extra_entries=(),
+            )
+
         requests_svc = self._requests_fn()
-        if outbox is None or not installation or requests_svc is None:
+        if requests_svc is None:
             raise DeferDelivery(delay_seconds=0.5, reason="team_services_access_requests_not_ready")
 
         custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, task_id)
-        if custody_row is not None:
+        token_root_id, token_person_ref = self._extract_authority_claims(verified)
+
+        # C30: Bind authority token to the task's custody row (root_task_id and person_ref);
+        # refuse untracked task_ids unless the verified root_task authority token is bound to task_id.
+        if custody_row is None:
+            if token_root_id != task_id:
+                return await self._commit_and_publish(
+                    delivery,
+                    outbox=outbox,
+                    installation=installation,
+                    request_id=request_id,
+                    task_id=task_id,
+                    sender_agent_id=sender_agent_id,
+                    decision_body={
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "status": {
+                            "state": "refused",
+                            "code": "not_allowed",
+                            "message": "Task is not tracked in team custody and carries no matching root_task authority.",
+                        },
+                    },
+                    extra_entries=(),
+                )
+        else:
             if custody_row.is_terminal:
                 raise DeliveryRefused("task_closed", task_id=task_id)
             if custody_row.state != STATE_CLAIMED or custody_row.holder_agent_id != sender_agent_id:
                 raise DeliveryRefused("not_holder", task_id=task_id)
+            if token_root_id is not None and token_root_id != custody_row.root_task_id:
+                return await self._commit_and_publish(
+                    delivery,
+                    outbox=outbox,
+                    installation=installation,
+                    request_id=request_id,
+                    task_id=task_id,
+                    sender_agent_id=sender_agent_id,
+                    decision_body={
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "status": {
+                            "state": "refused",
+                            "code": "not_allowed",
+                            "message": "Authority token root_task does not match this task's root.",
+                        },
+                    },
+                    extra_entries=(),
+                )
+            if token_person_ref is not None and custody_row.person_ref and token_person_ref != custody_row.person_ref:
+                return await self._commit_and_publish(
+                    delivery,
+                    outbox=outbox,
+                    installation=installation,
+                    request_id=request_id,
+                    task_id=task_id,
+                    sender_agent_id=sender_agent_id,
+                    decision_body={
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "status": {
+                            "state": "refused",
+                            "code": "not_allowed",
+                            "message": "Authority token person does not match this task's owner.",
+                        },
+                    },
+                    extra_entries=(),
+                )
 
         root_task_id = custody_row.root_task_id if custody_row is not None else task_id
         root_row = (
@@ -291,10 +563,33 @@ class TeamAccessRequestService:
             or (root_row.conversation_id if root_row is not None else None)
         )
 
-        # Idempotency check: if replay already recorded, do not re-submit.
+        # C31: Crash-retry recovery. If replay was NOT yet recorded but submit() already persisted
+        # AccessRequestV1 before an outbox commit failure, rebuild and enqueue the exact replies
+        # through _commit_and_publish (replay ledger + outbox idempotency make repeats harmless).
         existing_req = await asyncio.to_thread(requests_svc.service.store.get_request, request_id)
         if existing_req is not None:
-            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+            rebuilt_decision, rebuilt_extra = await asyncio.to_thread(
+                self._build_replies_from_stored_request,
+                existing_req,
+                outbox=outbox,
+                installation=installation,
+                task_id=task_id,
+                sender_agent_id=sender_agent_id,
+                custody_row=custody_row,
+                root_row=root_row,
+                requests_svc=requests_svc,
+                now=self._clock(),
+            )
+            return await self._commit_and_publish(
+                delivery,
+                outbox=outbox,
+                installation=installation,
+                request_id=request_id,
+                task_id=task_id,
+                sender_agent_id=sender_agent_id,
+                decision_body=rebuilt_decision,
+                extra_entries=tuple(rebuilt_extra),
+            )
 
         what_type = str(what.get("type") or "").strip()
         if what_type != "access":
@@ -318,7 +613,11 @@ class TeamAccessRequestService:
                 extra_entries=(),
             )
 
-        person = await asyncio.to_thread(self._resolve_person, verified, custody_row)
+        person = await asyncio.to_thread(
+            self._resolve_person,
+            custody_row=custody_row,
+            token_person_ref=token_person_ref,
+        )
         principal = AgentPrincipal(
             agent_id=sender_agent_id,
             agent_type=sender_agent_type,
@@ -378,121 +677,26 @@ class TeamAccessRequestService:
             )
 
         now = self._clock()
-        extra_entries: list[NewDurableOutboxEntry] = []
-        lead_agent_id = (
-            root_row.holder_agent_id
-            if root_row is not None and root_row.holder_agent_id
-            else (
-                custody_row.requester_id
-                if custody_row is not None and custody_row.requester_target == "agent"
-                else None
-            )
-        )
-        fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
-
         if outcome.already_held or outcome.request is None:
             decision_body = {
                 "request_id": request_id,
                 "task_id": task_id,
                 "status": {"state": "already_held"},
             }
-        elif outcome.request.status is AccessRequestStatus.GRANTED:
-            grant_level = outcome.grant.level.value if outcome.grant is not None else outcome.request.level.value
-            grant_lifetime = (
-                outcome.grant.lifetime.value if outcome.grant is not None else GrantLifetime.TASK.value
-            )
-            decision_body = {
-                "request_id": request_id,
-                "task_id": task_id,
-                "status": {
-                    "state": "handed_down",
-                    "level": grant_level,
-                    "lifetime": grant_lifetime,
-                },
-            }
-            if lead_agent_id and lead_agent_id != sender_agent_id:
-                f_req = fact_pub.prepare_entry(
-                    outbox,
-                    installation=installation,
-                    recipient_agent_id=lead_agent_id,
-                    fact_id=normalize_fact_id("access_requested", request_id),
-                    task_id=task_id,
-                    fact=access_requested_fact(
-                        request_id=request_id,
-                        by=sender_agent_id,
-                        target_kind=outcome.request.target.kind.value,
-                        target_id=outcome.request.target.id,
-                        level=outcome.request.level.value,
-                    ),
-                )
-                f_dec = fact_pub.prepare_entry(
-                    outbox,
-                    installation=installation,
-                    recipient_agent_id=lead_agent_id,
-                    fact_id=normalize_fact_id("access_decided", request_id, "handed_down"),
-                    task_id=task_id,
-                    fact=access_decided_fact(request_id=request_id, status="handed_down"),
-                )
-                if f_req is not None:
-                    extra_entries.append(f_req)
-                if f_dec is not None:
-                    extra_entries.append(f_dec)
+            extra_entries: list[NewDurableOutboxEntry] = []
         else:
-            stored_req = outcome.request
-            decider_label = "administrator" if stored_req.person_lacks_access else "person"
-            decision_body = {
-                "request_id": request_id,
-                "task_id": task_id,
-                "status": {"state": "waiting", "decider": decider_label},
-            }
-            edge_id = (
-                root_row.requester_id
-                if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id
-                else None
+            decision_body, extra_entries = await asyncio.to_thread(
+                self._build_replies_from_stored_request,
+                outcome.request,
+                outbox=outbox,
+                installation=installation,
+                task_id=task_id,
+                sender_agent_id=sender_agent_id,
+                custody_row=custody_row,
+                root_row=root_row,
+                requests_svc=requests_svc,
+                now=now,
             )
-            delivery_ref = (
-                (root_row.delivery_ref if root_row is not None else None)
-                or (custody_row.delivery_ref if custody_row is not None else None)
-            )
-            if edge_id:
-                review_body = build_access_review_open_body(
-                    stored_req,
-                    task_id=task_id,
-                    requester_agent=sender_agent_id,
-                    delivery_ref=delivery_ref,
-                    now=now,
-                )
-                extra_entries.append(
-                    outbox.prepare_entry(
-                        kind=ACCESS_REVIEW_KIND,
-                        team=self._team_id,
-                        body=review_body,
-                        audience={
-                            "installation": installation,
-                            "team": self._team_id,
-                            "target": "edge",
-                            "id": edge_id,
-                        },
-                        correlation={"request_id": request_id, "task_id": task_id},
-                    )
-                )
-            if lead_agent_id:
-                f_req = fact_pub.prepare_entry(
-                    outbox,
-                    installation=installation,
-                    recipient_agent_id=lead_agent_id,
-                    fact_id=normalize_fact_id("access_requested", request_id),
-                    task_id=task_id,
-                    fact=access_requested_fact(
-                        request_id=request_id,
-                        by=sender_agent_id,
-                        target_kind=stored_req.target.kind.value,
-                        target_id=stored_req.target.id,
-                        level=stored_req.level.value,
-                    ),
-                )
-                if f_req is not None:
-                    extra_entries.append(f_req)
 
         return await self._commit_and_publish(
             delivery,

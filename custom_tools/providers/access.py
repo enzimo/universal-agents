@@ -34,7 +34,6 @@ from strands import tool
 from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
-from access_control.action_binding import validate_action_digest
 from access_control.decisions import HandDownRefused
 from access_control.entities import AGENT_ROLE_TEAM_LEAD
 from access_control.folders import FolderIdError, grantable_folder_id
@@ -74,15 +73,16 @@ def _wire_request_id(task_id: str | None, tool_use_id: str | None) -> str:
 
 
 def _extract_wire_authority(meta: Any) -> dict[str, Any] | None:
-    """Extract the task's protocol 1 signed authority token as a wire dict when present."""
+    """Extract the task's protocol 1 signed ``root_task`` authority token as a wire dict (C30).
+
+    Never falls back to ``schedule_run.permit`` (the wire registry refuses schedule permit tokens
+    on every kind except ``schedules.install``).
+    """
 
     gateway_context = getattr(meta, "gateway_context", None)
     if gateway_context is None:
         return None
     token = getattr(gateway_context, "task_context", None)
-    if token is None:
-        schedule_run = getattr(gateway_context, "schedule_run", None)
-        token = getattr(schedule_run, "permit", None) if schedule_run is not None else None
     if token is None:
         return None
     if hasattr(token, "model_dump"):
@@ -100,7 +100,16 @@ def _run_bridge_coro(agent: Any, coro: Any, *, timeout: float) -> Any:
         from custom_tools.providers._runtime import _run_agent_coroutine
 
         return _run_agent_coroutine(agent, coro, timeout=timeout)
-    return asyncio.run(coro)
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    import concurrent.futures
+    import contextvars
+
+    ctx = contextvars.copy_context()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(ctx.run, asyncio.run, coro).result(timeout=timeout)
 
 
 def _format_wire_access_status(
@@ -367,7 +376,6 @@ def request_access(
     lifetime: str = "until_revoked",
     hours: int = 0,
     hand_on: bool = False,
-    action_digest: str = "",
 ) -> str:
     """Ask for access to a tool, a tool set, or a folder, at a level (read, write or full).
 
@@ -386,76 +394,58 @@ def request_access(
     """
 
     def run() -> str:
-        agent, requests, principal, person, task_id = _context()
+        from custom_agents.access_runtime import latest_refused_action
+
+        agent, requests, _principal, _person, task_id = _context()
         clean_reason = str(reason or "").strip()
         if not clean_reason:
             raise ValueError("Give the reason people will read.")
-        validated_digest = validate_action_digest(action_digest)
         target = _target(tool_id, "", folder)
         parsed_level = _level(level)
         parsed_lifetime = _lifetime(lifetime)
         parsed_hours = int(hours) or None
         tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
 
-        # C03: When a Protocol 1 work bridge is active, agents send access.request strictly
-        # over the wire to team_services (no direct AccessRepository writes from the agent).
+        # C03 & C28: Wire-only path for agents. Never write AccessRequestV1 directly from an
+        # agent process; refuse cleanly if the team's message bridge is absent.
         bridge = getattr(agent, "_protocol1_work_bridge", None)
         wire_sender = getattr(bridge, "send_access_request", None) if bridge is not None else None
-        if callable(wire_sender):
-            return _request_access_over_wire(
-                agent=agent,
-                requests=requests,
-                wire_sender=wire_sender,
-                tool_context=tool_context,
-                task_id=task_id,
-                tool_use_id=tool_use_id,
-                target=target,
-                level=parsed_level,
-                lifetime=parsed_lifetime,
-                hours=parsed_hours,
-                reason=clean_reason,
-                hand_on=bool(hand_on),
-                action_digest=validated_digest,
+        if not callable(wire_sender):
+            logger.warning(
+                "Refused request_access because the team's protocol 1 message connection is not running (C03, C28). "
+                "event=access_request_bridge_missing agent_id=%s task_id=%s",
+                getattr(agent, "id", "-"),
+                task_id or "-",
             )
+            return _refused("Access requests need the team's message connection; it is not running.")
 
-        request = (
-            requests.service.store.request_for_tool_use(
-                team_id=requests.service.team_id, agent_id=principal.agent_id, task_id=task_id, tool_use_id=tool_use_id
-            )
-            if tool_use_id
-            else None
+        # C02 & C27: Compute action_digest strictly in trusted code from the refused tool call
+        # recorded by the pre-tool hook (never model-supplied) and show its safe summary in reason.
+        trusted_digest: str | None = None
+        enriched_reason = clean_reason
+        if parsed_lifetime is GrantLifetime.ONE_TIME and target.kind is TargetKind.TOOL:
+            binding = latest_refused_action(agent, task_id, target.id)
+            if binding is not None:
+                trusted_digest = binding.action_digest
+                action_tag = f"[Action: {binding.summary}]"
+                if action_tag not in enriched_reason:
+                    enriched_reason = f"{enriched_reason} {action_tag}"[:2000]
+
+        return _request_access_over_wire(
+            agent=agent,
+            requests=requests,
+            wire_sender=wire_sender,
+            tool_context=tool_context,
+            task_id=task_id,
+            tool_use_id=tool_use_id,
+            target=target,
+            level=parsed_level,
+            lifetime=parsed_lifetime,
+            hours=parsed_hours,
+            reason=enriched_reason,
+            hand_on=bool(hand_on),
+            action_digest=trusted_digest,
         )
-        if request is None:
-            _meta_task, meta = _active_meta(agent)
-            outcome = requests.submit(
-                requester=principal,
-                person=person,
-                target=target,
-                level=parsed_level,
-                reason=clean_reason,
-                lifetime=parsed_lifetime,
-                hours=parsed_hours,
-                task_id=task_id,
-                conversation_id=getattr(meta, "conversation_id", None),
-                tool_use_id=tool_use_id,
-                hand_on=bool(hand_on),
-                action_digest=validated_digest,
-            )
-            if outcome.request is None:
-                return _json({"status": "already_held", "message": outcome.message})
-            request = outcome.request
-        if request.status is AccessRequestStatus.WAITING:
-            tool_context.interrupt(
-                ACCESS_REQUEST_INTERRUPT_NAME,
-                reason={
-                    "kind": ACCESS_REQUEST_INTERRUPT_KIND,
-                    "access_request_id": request.request_id,
-                    "summary": f"Waiting for {LEVEL_WORDS[request.level]} access to "
-                    f"{requests.target_name(request.target)}.",
-                },
-            )
-            request = requests.service.store.get_request(request.request_id) or request
-        return _request_result(request, requests)
 
     return _guarded(run)
 
@@ -645,7 +635,7 @@ def withdraw_access_request(request_id: str, reason: str = "") -> str:
     """
 
     def run() -> str:
-        agent, requests, principal, _person, _task_id = _context()
+        agent, _requests, principal, _person, task_id = _context()
         if principal.role != AGENT_ROLE_TEAM_LEAD or not getattr(agent, "is_team_lead", False):
             raise HandDownRefused("Only the team lead may withdraw a task's access request.")
         cleaned_id = str(request_id or "").strip()
@@ -653,72 +643,53 @@ def withdraw_access_request(request_id: str, reason: str = "") -> str:
             raise ValueError("Give the request_id of the waiting access request to withdraw.")
         cleaned_reason = str(reason or "").strip()
 
+        # C03 & C28: Wire-only withdrawal through team_services (no direct store writes).
         bridge = getattr(agent, "_protocol1_work_bridge", None)
         wire_withdraw = getattr(bridge, "send_access_withdraw", None) if bridge is not None else None
-        if callable(wire_withdraw):
-            _meta_task, meta = _active_meta(agent)
-            authority = _extract_wire_authority(meta)
-            reply = _run_bridge_coro(
-                agent,
-                wire_withdraw(
-                    access_request_id=cleaned_id,
-                    reason=cleaned_reason or None,
-                    authority=authority,
-                ),
-                timeout=15.0,
+        if not callable(wire_withdraw):
+            logger.warning(
+                "Refused withdraw_access_request because the team's protocol 1 message connection is not running (C03, C28). "
+                "event=access_withdraw_bridge_missing agent_id=%s task_id=%s request_id=%s",
+                getattr(agent, "id", "-"),
+                task_id or "-",
+                cleaned_id,
             )
-            outcome = str(reply.get("outcome") or "").strip()
-            if outcome == "ok":
-                state = str(reply.get("state") or "withdrawn")
-                return _json(
-                    {
-                        "status": state,
-                        "request_id": cleaned_id,
-                        "decided_state": reply.get("decided_state"),
-                        "message": (
-                            "Withdrew the waiting access request."
-                            if state == "withdrawn"
-                            else f"Access request was already decided ({reply.get('decided_state') or state})."
-                        ),
-                    }
-                )
-            return _json(
-                {
-                    "status": STATUS_REFUSED,
-                    "outcome": outcome or "refused",
-                    "request_id": cleaned_id,
-                    "message": str(reply.get("message") or "Could not withdraw the access request."),
-                }
-            )
+            return _refused("Access requests need the team's message connection; it is not running.")
 
-        stored = requests.service.store.get_request(cleaned_id)
-        if stored is None or stored.team_id != requests.service.team_id:
+        _meta_task, meta = _active_meta(agent)
+        authority = _extract_wire_authority(meta)
+        if authority is None:
+            return _refused("Withdrawing an access request requires an active request authority token.")
+        reply = _run_bridge_coro(
+            agent,
+            wire_withdraw(
+                access_request_id=cleaned_id,
+                reason=cleaned_reason or None,
+                authority=authority,
+            ),
+            timeout=15.0,
+        )
+        outcome = str(reply.get("outcome") or "").strip()
+        if outcome == "ok":
+            state = str(reply.get("state") or "withdrawn")
             return _json(
                 {
-                    "status": STATUS_REFUSED,
-                    "outcome": "not_found",
+                    "status": state,
                     "request_id": cleaned_id,
-                    "message": f"Access request {cleaned_id} was not found.",
+                    "decided_state": reply.get("decided_state"),
+                    "message": (
+                        "Withdrew the waiting access request."
+                        if state == "withdrawn"
+                        else f"Access request was already decided ({reply.get('decided_state') or state})."
+                    ),
                 }
             )
-        owner_work_id = stored.work_id or stored.task_id
-        if principal.work_id and owner_work_id != principal.work_id:
-            raise HandDownRefused("A team lead may withdraw access requests only for its own request.")
-        if stored.status is not AccessRequestStatus.WAITING:
-            return _json(
-                {
-                    "status": "already_decided",
-                    "request_id": cleaned_id,
-                    "decided_state": stored.status.value,
-                    "message": f"Access request was already decided ({stored.status.value}).",
-                }
-            )
-        withdrawn = requests.withdraw(cleaned_id, why=cleaned_reason or "Withdrawn by team lead.")
         return _json(
             {
-                "status": withdrawn.status.value,
-                "request_id": withdrawn.request_id,
-                "message": "Withdrew the waiting access request.",
+                "status": STATUS_REFUSED,
+                "outcome": outcome or "refused",
+                "request_id": cleaned_id,
+                "message": str(reply.get("message") or "Could not withdraw the access request."),
             }
         )
 

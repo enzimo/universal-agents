@@ -932,6 +932,21 @@ class AccessService:
                 pending = frozenset(grant_id for grant_id in to_consume if grant_id not in held)
                 refusal = before_consume(pending)
                 if refusal is not None:
+                    # If before_consume rejected one specific candidate grant (e.g. C02 action_digest
+                    # or custody_token mismatch on an earlier one-time grant), try remaining Cedar
+                    # candidates before refusing so a stale one-time grant cannot shadow a fresh one.
+                    rejected_ids = [
+                        gid for gid in refusal.blocking_policy_ids if gid in pending and gid not in excluded
+                    ]
+                    if rejected_ids:
+                        fallback_current: Any = current
+                        for bad_id in rejected_ids:
+                            excluded.add(bad_id)
+                            if fallback_current is not None:
+                                fallback_current = _drop_grant_candidate(fallback_current, bad_id)
+                        if fallback_current is not None:
+                            current = fallback_current
+                            continue
                     return (self._finish(refusal, agent, person, task_id),)
             use_scopes = (
                 self._build_use_scopes(minimized, agent=agent, person=person, task_id=task_id)

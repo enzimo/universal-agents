@@ -628,33 +628,46 @@ def team_operations(
             logger=_LOGGER,
         )
         access_requests_holder: list[Any] = [None]
+        access_catalog_holder: list[Any] = [None]
 
         def _get_access_requests_service() -> Any:
-            if access_requests_holder[0] is not None:
-                return access_requests_holder[0]
             if not getattr(config.authorization, "enabled", False):
                 return None
-            from access_catalog.catalog import load_catalog
+            from access_catalog.catalog import CatalogSource
             from access_control.cedar import CedarAccessClient
+            from access_control.data_folders import folder_roots_provider
             from access_control.decisions import AccessService
+            from access_control.entities import agent_role_resolver
             from access_control.inbox import StoredAccessInbox
             from access_control.requests import AccessRequests
+            from runtime_settings.services import web_service_urls
 
-            cedar_path = getattr(config.authorization, "cedar_binary_path", None)
-            if not cedar_path:
-                return None
-            service = AccessService(
-                store=access_repo,
-                catalog=load_catalog(config.instance_root_path),
-                cedar=CedarAccessClient(binary=str(cedar_path)),
-                team_id=team_id,
-                clock=clock,
-            )
-            access_requests_holder[0] = AccessRequests(
-                service,
-                StoredAccessInbox(access_repo),
-                lead_agent_type=config.manager.named_agent_type,
-            )
+            if access_catalog_holder[0] is None:
+                service_urls = web_service_urls(config.web_services) if hasattr(config, "web_services") else None
+                access_catalog_holder[0] = CatalogSource(config.instance_root_path, service_urls=service_urls)
+            catalogs = access_catalog_holder[0]
+            if access_requests_holder[0] is None:
+                cedar_path = getattr(config.authorization, "cedar_binary_path", None)
+                service = AccessService(
+                    store=access_repo,
+                    catalog=catalogs.current(),
+                    cedar=CedarAccessClient(binary=str(cedar_path) if cedar_path else None),
+                    team_id=team_id,
+                    agent_role_of=agent_role_resolver(config.manager.named_agent_type),
+                    lead_agent_type=config.manager.named_agent_type,
+                    folder_roots=folder_roots_provider(config.instance_root_path, access_repo, team_id),
+                    clock=clock,
+                )
+                access_requests_holder[0] = AccessRequests(
+                    service,
+                    StoredAccessInbox(access_repo),
+                    lead_agent_type=config.manager.named_agent_type,
+                )
+            else:
+                # C33: Refresh the catalog on each request just like gateway & agent processes.
+                current_catalog = catalogs.current()
+                if access_requests_holder[0].service.catalog is not current_catalog:
+                    access_requests_holder[0].service.catalog = current_catalog
             return access_requests_holder[0]
 
         access_requests = TeamAccessRequestService(
@@ -665,6 +678,7 @@ def team_operations(
             outbox_fn=lambda: shared_outbox,
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             replay_ledger=replay_ledger,
+            authorization_enabled_fn=lambda: bool(getattr(config.authorization, "enabled", False)),
             clock=clock,
             logger=_LOGGER,
         )

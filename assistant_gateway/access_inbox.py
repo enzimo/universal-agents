@@ -1383,11 +1383,13 @@ class GatewayAccessInbox:
         return True
 
     async def handle_wire_access_review(self, review_body: Mapping[str, Any]) -> bool:
-        """Handle a verified protocol 1 ``access.review`` frame from ``team_services`` (A4, C04).
+        """Handle a verified protocol 1 ``access.review`` frame from ``team_services`` (A4, C04, C33).
 
         Atomically claims the request via ``claim_unannounced_request`` so wire
         ``access.review(open)`` and the background ``claim_unannounced`` maintenance
-        poll never double-announce the same review card.
+        poll never double-announce the same review card. Terminal/status states
+        (``decided``, ``closed``, ``refused``) are logged; the store-driven Inbox
+        view reflects the updated ``AccessRequestV1`` state directly on render.
         """
 
         request_id = str(review_body.get("request_id") or "").strip()

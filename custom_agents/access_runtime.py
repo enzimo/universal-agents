@@ -39,7 +39,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from typing import Any, cast
 
@@ -132,6 +132,20 @@ def _default_agent_trust_source() -> Any:
     return None
 
 
+_MAX_REFUSED_ACTIONS = 256
+
+
+@dataclass(frozen=True)
+class RefusedActionBinding:
+    """Trusted-code record of the latest refused call for ``(task_id, tool_id)`` (C02, C27)."""
+
+    tool_id: str
+    operation: str
+    level: str
+    action_digest: str
+    summary: str
+
+
 @dataclass
 class RuntimeAccess:
     """Access decisions for one team in this process (shared by its agents)."""
@@ -143,6 +157,8 @@ class RuntimeAccess:
     service: AccessService | None
     # Live checks of scheduled runs that carry a schedule permit (task_identity).
     schedule_runs: ScheduleRunLookup | None = None
+    # Trusted-code refused-action bindings keyed by (task_id, tool_id) for one-time requests (C02, C27).
+    _refused_actions: dict[tuple[str, str], RefusedActionBinding] = field(default_factory=dict)
 
     @property
     def catalog(self) -> ToolCatalog:
@@ -150,6 +166,63 @@ class RuntimeAccess:
         if self.service is not None and self.service.catalog is not catalog:
             self.service.catalog = catalog
         return catalog
+
+
+def record_refused_action(
+    access: RuntimeAccess,
+    *,
+    task_id: str,
+    tool_id: str,
+    operation: str,
+    level: str,
+    action_digest: str,
+    summary: str,
+) -> RefusedActionBinding:
+    """Record a refused tool call's trusted-code digest + safe summary for ``(task_id, tool_id)`` (C27)."""
+
+    key = (str(task_id).strip(), str(tool_id).strip())
+    binding = RefusedActionBinding(
+        tool_id=key[1],
+        operation=str(operation).strip(),
+        level=str(level).strip().lower(),
+        action_digest=action_digest,
+        summary=summary,
+    )
+    access._refused_actions.pop(key, None)
+    access._refused_actions[key] = binding
+    while len(access._refused_actions) > _MAX_REFUSED_ACTIONS:
+        oldest = next(iter(access._refused_actions))
+        access._refused_actions.pop(oldest, None)
+    return binding
+
+
+def latest_refused_action(agent: Any, task_id: str | None, tool_id: str | None) -> RefusedActionBinding | None:
+    """Return the trusted-code refused action binding for ``(task_id, tool_id)``, if any (C27)."""
+
+    tid = str(task_id or "").strip()
+    tool = str(tool_id or "").strip()
+    if not tid or not tool:
+        return None
+    try:
+        access = runtime_access(agent)
+    except Exception:
+        return None
+    return access._refused_actions.get((tid, tool))
+
+
+def clear_refused_actions_for_task(agent: Any, task_id: str | None) -> None:
+    """Drop all recorded refused-action bindings for an ended or released task (C27)."""
+
+    tid = str(task_id or "").strip()
+    if not tid:
+        return
+    try:
+        access = runtime_access(agent)
+    except Exception:
+        return
+    stale = [key for key in access._refused_actions if key[0] == tid]
+    for key in stale:
+        access._refused_actions.pop(key, None)
 
 
 @lru_cache(maxsize=8)
@@ -826,6 +899,7 @@ def _decide_call_outcome(
                             f"Call request_access(tool_id={resolution.tool_id!r}, "
                             f"level={resolution.level.value!r}, reason=...) for this exact action."
                         ),
+                        blocking_policy_ids=(grant_id,),
                     )
         if guard_check is not None:
             return guard_check(pending_grant_ids=pending)
@@ -847,12 +921,38 @@ def _decide_call_outcome(
         observe_in_tool_decisions(active=active, decisions=decisions)
     denied = next((decision for decision in decisions if not decision.allowed), None)
     if denied is not None:
+        refusal_code = invalid_path_reason_code[-1] if invalid_path_reason_code else None
+        if task_id and refusal_code is None and denied.tool_id == resolution.tool_id:
+            from access_control.action_binding import (
+                compute_action_digest,
+                summarize_refused_action,
+            )
+
+            record_refused_action(
+                access,
+                task_id=task_id,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+                level=resolution.level.value,
+                action_digest=compute_action_digest(
+                    tool_id=resolution.tool_id,
+                    operation=resolution.operation,
+                    level=resolution.level.value,
+                    arguments=arguments,
+                ),
+                summary=summarize_refused_action(
+                    tool_id=resolution.tool_id,
+                    operation=resolution.operation,
+                    level=resolution.level.value,
+                    arguments=arguments,
+                ),
+            )
         return _CallDecisionOutcome(
             decision=denied,
             task_id=task_id,
             identity_key=identity_key,
             operation_id=effective_op_id,
-            refusal_reason_code=invalid_path_reason_code[-1] if invalid_path_reason_code else None,
+            refusal_reason_code=refusal_code,
         )
     return _CallDecisionOutcome(
         decision=decisions[0],
@@ -864,27 +964,12 @@ def _decide_call_outcome(
 
 
 def live_custody_token_for_task(agent: Any, task_id: str | None) -> int | None:
-    """Return the active task's live protocol 1 custody_token (if held/recorded), else ``None`` (C02)."""
+    """Return the active task's live protocol 1 custody_token via real custody APIs, else ``None`` (C02, C27)."""
 
     tid = str(task_id or "").strip()
     if not tid:
         return None
     bridge = getattr(agent, "_protocol1_work_bridge", None)
-    coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
-    if coord is None:
-        coord = getattr(agent, "_protocol1_custody_coordinator", None)
-    if coord is not None:
-        token_fn = getattr(coord, "custody_token_for", None)
-        if callable(token_fn):
-            raw = token_fn(tid)
-            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
-                return raw
-        held = getattr(coord, "held_custody", None)
-        if callable(held):
-            rec = held(tid)
-            raw = getattr(rec, "custody_token", None) if rec is not None else None
-            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
-                return raw
     custody_repo = getattr(bridge, "team_custody_repo", None) if bridge is not None else None
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     if custody_repo is not None and team_id and callable(getattr(custody_repo, "get", None)):
@@ -892,6 +977,15 @@ def live_custody_token_for_task(agent: Any, task_id: str | None) -> int | None:
         row_token = getattr(row, "custody_token", None) if row is not None else None
         if isinstance(row_token, int) and not isinstance(row_token, bool) and row_token >= 1:
             return row_token
+    coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
+    if coord is None:
+        coord = getattr(agent, "_protocol1_custody_coordinator", None)
+    if coord is not None:
+        last_token = getattr(coord, "last_custody_token", None)
+        if callable(last_token):
+            raw = last_token(tid)
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+                return raw
     return None
 
 
@@ -1764,6 +1858,7 @@ def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None)
         why=why,
         expected_requester_agent_id=agent.id,
     )
+    clear_refused_actions_for_task(agent, task_id)
 
 
 def _withdraw_waiting_requests(
@@ -1863,6 +1958,7 @@ def register_task_access_cleanup(agent: Any) -> None:
     if callback is None:
 
         def callback(task_id: str, state: ProgressState, _timestamp: str) -> None:
+            clear_refused_actions_for_task(agent, task_id)
             _clean_up_ended_task(agent, task_id, state)
 
         agent._task_access_terminal_callback = callback

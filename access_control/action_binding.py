@@ -24,6 +24,54 @@ from typing import Any, Mapping, Optional
 from custom_messages.contracts.access_v2 import GrantLifetime, GrantV1
 
 ACTION_DIGEST_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SENSITIVE_KEY_PARTS = ("secret", "token", "password", "passwd", "api_key", "apikey", "auth", "cookie", "credential", "private_key")
+_SUMMARY_MAX_CHARS = 240
+_VALUE_PREVIEW_CHARS = 48
+
+
+def summarize_refused_action(
+    *,
+    tool_id: str,
+    operation: str,
+    level: str,
+    arguments: Mapping[str, Any] | None = None,
+) -> str:
+    """Build a safe, bounded human-readable summary of a refused tool call for Inbox review cards (C02, C27)."""
+
+    op_label = str(operation or tool_id or "action").strip()
+    lvl_label = str(level or "").strip().lower()
+    parts: list[str] = []
+    if isinstance(arguments, Mapping):
+        for key in sorted(arguments.keys(), key=str):
+            k_str = str(key).strip()
+            if not k_str:
+                continue
+            val = arguments[key]
+            lower_k = k_str.lower()
+            if any(part in lower_k for part in _SENSITIVE_KEY_PARTS):
+                parts.append(f"{k_str}=<redacted>")
+                continue
+            if isinstance(val, str):
+                cleaned = " ".join(val.split())
+                if len(cleaned) > _VALUE_PREVIEW_CHARS:
+                    parts.append(f"{k_str}=<{len(val)} chars>")
+                else:
+                    parts.append(f"{k_str}={cleaned!r}")
+            elif isinstance(val, (int, float, bool)) or val is None:
+                parts.append(f"{k_str}={val!r}")
+            elif isinstance(val, (list, tuple, set)):
+                parts.append(f"{k_str}=<{len(val)} items>")
+            elif isinstance(val, Mapping):
+                parts.append(f"{k_str}=<{len(val)} keys>")
+            else:
+                parts.append(f"{k_str}=<{type(val).__name__}>")
+    header = f"{op_label} ({lvl_label})" if lvl_label else op_label
+    if not parts:
+        return header[:_SUMMARY_MAX_CHARS]
+    summary = f"{header}: " + ", ".join(parts)
+    if len(summary) > _SUMMARY_MAX_CHARS:
+        return summary[: _SUMMARY_MAX_CHARS - 3].rstrip() + "..."
+    return summary
 
 
 def compute_action_digest(
@@ -88,6 +136,7 @@ def verify_one_time_grant_binding(
 __all__ = [
     "ACTION_DIGEST_RE",
     "compute_action_digest",
+    "summarize_refused_action",
     "validate_action_digest",
     "verify_one_time_grant_binding",
 ]

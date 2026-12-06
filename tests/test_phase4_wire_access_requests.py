@@ -173,8 +173,53 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
             verify_one_time_grant_binding(grant, expected_action_digest=bound_digest, live_custody_token=4) or ""
         )
 
-        # Wire a real agent runtime context pointing at custody_token=3.
-        live_token = [3]
+        # Wire a real TeamCustodyRepository on the bridge (C27: real API, no fake coordinator methods).
+        from datetime import timedelta
+        from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+        custody_repo = TeamCustodyRepository(storage)
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="sub-task-1",
+                root_task_id="root-task-1",
+                parent_task_id="root-task-1",
+                request_id=signed_context.bound_to.request_id,
+                task_number=2,
+                origin="delegation",
+                requester_id="lead-1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Researcher",
+                dispatch_message_id=_uuid7_like(),
+                authority_token=None,
+                person_ref="pref_alice",
+                schedule_id=None,
+                objective_id=None,
+                delivery_ref="dr_0123456789abcdef",
+                conversation_id="c1",
+                copy_expires_at=now + timedelta(days=7),
+                now=now,
+            )
+        )
+        custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="sub-task-1",
+            claimant_agent_id="worker-1",
+            claimant_runtime_id="rt_w1",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            claimant_session_id="sess_w1",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now,
+        )
+        # Re-update grant's custody_token to match real custody_token=1 from the claim.
+        claim_row = custody_repo.get(TEAM, "sub-task-1")
+        assert claim_row is not None and claim_row.custody_token == 1
+
+        # Rebuild the request + grant bound to real custody_token=1 via trusted-code refusal flow (C27):
         meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed_context), conversation_id="c1")
         task_manager = SimpleNamespace(
             storage_settings=storage,
@@ -186,6 +231,11 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
         task_manager.add_task_terminal_callback = task_manager.terminal_callbacks.append
         task_manager.add_task_release_callback = task_manager.release_callbacks.append
         bind_task("sub-task-1")
+
+        # Drop the earlier grant so the initial pre-tool hook refuses the call and records the digest!
+        from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1
+
+        repo.revoke(grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=now)
         agent = SimpleNamespace(
             id="worker-1",
             named_agent_type="Researcher",
@@ -195,30 +245,135 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
+            _runtime_loop=None,
             _protocol1_work_bridge=SimpleNamespace(
-                _custody_coordinator=SimpleNamespace(custody_token_for=lambda _tid: live_token[0]),
-                team_custody_repo=None,
+                _custody_coordinator=None,
+                team_custody_repo=custody_repo,
             ),
         )
+
+        # 0. Pre-tool hook refuses the ungranted call and records trusted-code action_digest + safe summary (C27).
+        from custom_agents.access_runtime import latest_refused_action
+        from custom_tools.providers.access import request_access
+        from custom_tools.runtime_context import set_agent_ref
+        import inspect
+
+        assert "action_digest" not in inspect.signature(request_access).parameters
+        d_initial = decide_call(agent, target_fn, approved_args, operation_id="op-init")
+        assert d_initial is not None and not d_initial.allowed
+        recorded = latest_refused_action(agent, "sub-task-1", resolved.tool_id)
+        assert recorded is not None
+        assert recorded.action_digest == bound_digest
+        assert "publish_single_page_site" in recorded.summary
+        assert "q4-report" in recorded.summary
+
+        # request_access (with NO action_digest argument!) attaches trusted digest + safe summary to wire request!
+        captured_wire: list[dict[str, Any]] = []
+
+        async def _capture_send(**kwargs: Any) -> dict[str, Any]:
+            captured_wire.append(kwargs)
+            return {"state": "waiting", "decider": "person"}
+
+        agent._protocol1_work_bridge.send_access_request = _capture_send
+        set_agent_ref(agent)
+        try:
+            class _WaitSig(Exception):
+                pass
+
+            class _Ctx:
+                tool_use = {"toolUseId": "tu_c27"}
+
+                def interrupt(self, _name: str, reason: Any = None) -> Any:
+                    raise _WaitSig(reason)
+
+            with pytest.raises(_WaitSig):
+                request_access(
+                    level="write",
+                    reason="Publish approved report",
+                    tool_context=_Ctx(),  # type: ignore[arg-type]
+                    tool_id=resolved.tool_id,
+                    lifetime="one_time",
+                )
+        finally:
+            set_agent_ref(None)
+
+        assert len(captured_wire) == 1
+        assert captured_wire[0]["action_digest"] == bound_digest
+        assert "[Action: publish_single_page_site" in captured_wire[0]["reason"]
+
+        # Create & approve the request using the exact captured trusted digest + real custody_token=1!
+        outcome2 = requests.submit(
+            requester=worker_principal,
+            person=OWNER,
+            target=TargetRefV1(kind=TargetKind.TOOL, id=resolved.tool_id),
+            level=resolved.level,
+            reason=captured_wire[0]["reason"],
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="sub-task-1",
+            request_id="req_c02_real",
+            action_digest=captured_wire[0]["action_digest"],
+            custody_token=claim_row.custody_token,
+        )
+        assert outcome2.request is not None
+        decided2 = requests.decide("req_c02_real", reviewer=OWNER, choice=AccessReviewChoice.APPROVE)
+        grant2 = repo.get(decided2.grant_ids[0])
+        assert grant2 is not None and grant2.custody_token == 1 and grant2.action_digest == bound_digest
 
         # 1. Substituted arguments (action_digest mismatch) -> REFUSED without spending the one-time grant!
         d_sub = decide_call(agent, target_fn, substituted_args, operation_id="op-sub")
         assert d_sub is not None and not d_sub.allowed
         assert "action_digest" in d_sub.reason
-        assert repo.get(grant.grant_id).uses_remaining == 1  # type: ignore[union-attr]
+        assert repo.get(grant2.grant_id).uses_remaining == 1  # type: ignore[union-attr]
 
-        # 2. Stale custody token (task moved from token 3 -> 4) -> REFUSED without spending the one-time grant!
-        live_token[0] = 4
+        # 2. Stale custody token in real TeamCustodyRepository (handback + worker-2 claim -> custody_token=2) -> REFUSED!
+        custody_repo.record_task_handback_copy(
+            team_id=TEAM,
+            task_id="sub-task-1",
+            sender_agent_id="worker-1",
+            disposition="release",
+            handback_custody_token=1,
+            now=now + timedelta(seconds=5),
+            reason="requeue",
+        )
+        reclaim = custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="sub-task-1",
+            claimant_agent_id="worker-2",
+            claimant_runtime_id="rt_w2",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            claimant_session_id="sess_w2",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now + timedelta(seconds=10),
+        )
+        assert reclaim.record is not None and reclaim.record.custody_token == 2
         d_stale = decide_call(agent, target_fn, approved_args, operation_id="op-stale")
         assert d_stale is not None and not d_stale.allowed
         assert "custody token" in d_stale.reason
-        assert repo.get(grant.grant_id).uses_remaining == 1  # type: ignore[union-attr]
+        assert repo.get(grant2.grant_id).uses_remaining == 1  # type: ignore[union-attr]
 
-        # 3. Matching action_digest AND matching custody_token=3 -> ALLOWED and spends the one-time grant!
-        live_token[0] = 3
+        # 3. Matching action_digest AND matching real custody_token=2 -> ALLOWED and spends the one-time grant!
+        outcome3 = requests.submit(
+            requester=worker_principal,
+            person=OWNER,
+            target=TargetRefV1(kind=TargetKind.TOOL, id=resolved.tool_id),
+            level=resolved.level,
+            reason="Re-approved after custody move",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="sub-task-1",
+            request_id="req_c02_real2",
+            action_digest=bound_digest,
+            custody_token=2,
+        )
+        assert outcome3.request is not None
+        decided3 = requests.decide("req_c02_real2", reviewer=OWNER, choice=AccessReviewChoice.APPROVE)
+        grant3 = repo.get(decided3.grant_ids[0])
+        assert grant3 is not None and grant3.custody_token == 2
         d_ok = decide_call(agent, target_fn, approved_args, operation_id="op-ok")
         assert d_ok is not None and d_ok.allowed
-        assert repo.get(grant.grant_id).uses_remaining == 0  # type: ignore[union-attr]
+        assert repo.get(grant3.grant_id).uses_remaining == 0  # type: ignore[union-attr]
 
         # 4. Second call with a new operation_id is denied because the one-time use is spent!
         d_second = decide_call(agent, target_fn, approved_args, operation_id="op-second")
@@ -274,7 +429,13 @@ def _fake_delivery(
     frame = SimpleNamespace(
         message_id=msg_id,
         kind=kind,
-        issuer=SimpleNamespace(runtime=issuer_runtime, agent=issuer_agent, session="sess_1" if issuer_agent else None),
+        issuer=SimpleNamespace(
+            installation="install_example",
+            team=TEAM,
+            runtime=issuer_runtime,
+            agent=issuer_agent,
+            session="sess_1" if issuer_agent else None,
+        ),
         audience=SimpleNamespace(installation="install_example", team=TEAM, target=audience_target, id=audience_id),
         causation_id=None,
         idempotency_key=f"{kind}:{msg_id}",
@@ -284,7 +445,7 @@ def _fake_delivery(
     verified = SimpleNamespace(
         frame=frame,
         raw={"body": body, "kind": kind, "message_id": msg_id},
-        certificate=SimpleNamespace(roles=cert_roles),
+        certificate=SimpleNamespace(installation="install_example", roles=cert_roles),
         session=session,
         authority=authority,
     )
@@ -874,7 +1035,10 @@ async def test_agent_bridge_send_access_request_bounded_wait_and_withdraw(tmp_pa
             audience_id="worker-1",
             receiver_scope="agent:worker-1",
         )
-        await bridge.handle_control_delivery(spoof)
+        from custom_messages.wire.refusals import FrameRefused
+
+        with pytest.raises(FrameRefused):
+            await bridge.handle_control_delivery(spoof)
         assert "ar_wire_1" in bridge._pending_access_request_events
 
         # Real team_services decision wakes waiter
@@ -1033,7 +1197,7 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
             def interrupt(self, name: str, reason: Any = None) -> Any:
                 raise _PauseSignal(name, reason)
 
-        # 2. Immediate handed_down over wire -> returns granted with ZERO direct repo writes
+        # 2. Immediate handed_down over wire -> returns granted with ZERO direct repo writes (C03, C27: no model action_digest param)
         res_hand = json.loads(
             request_access(
                 level="write",
@@ -1041,13 +1205,12 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
                 tool_context=_FakeToolContext("tu_hand"),  # type: ignore[arg-type]
                 tool_id=site_tool.tool_id,
                 lifetime="one_time",
-                action_digest="abc_digest_123",
             )
         )
         assert res_hand["status"] == "granted"
         assert len(direct_writes) == 0
         assert len(wire_calls) == 1
-        assert wire_calls[0]["action_digest"] == "abc_digest_123"
+        assert wire_calls[0]["action_digest"] is None
         assert wire_calls[0]["authority"] is not None
 
         # 3. Waiting over wire -> interrupts cleanly with ACCESS_REQUEST_INTERRUPT_KIND and ZERO direct repo writes
@@ -1105,6 +1268,336 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
         assert withdraw_wire_calls[0]["access_request_id"] == "ar_123"
         assert withdraw_wire_calls[0]["reason"] == "Plan changed"
         assert withdraw_wire_calls[0]["authority"] is not None
+
+        # 7. C28: Missing Protocol 1 bridge refuses both request_access and withdraw_access_request with ZERO store writes!
+        no_bridge_lead = SimpleNamespace(
+            id="lead-no-bridge",
+            named_agent_type="TeamArchitect",
+            team_id=TEAM,
+            is_team_lead=True,
+            access_role=AGENT_ROLE_TEAM_LEAD,
+            authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
+            task_manager=task_manager,
+            instance_root=None,
+            _runtime_loop=None,
+            _protocol1_work_bridge=None,
+        )
+        set_agent_ref(no_bridge_lead)
+        res_nb_req = json.loads(
+            request_access(
+                level="write",
+                reason="No bridge",
+                tool_context=_FakeToolContext("tu_nb"),  # type: ignore[arg-type]
+                tool_id=site_tool.tool_id,
+                lifetime="task",
+            )
+        )
+        assert res_nb_req["status"] == "refused"
+        assert "message connection" in str(res_nb_req.get("reason") or "").lower()
+        res_nb_w = json.loads(withdraw_access_request(request_id="ar_123", reason="No bridge"))
+        assert res_nb_w["status"] == "refused"
+        assert "message connection" in str(res_nb_w.get("reason") or "").lower()
+        assert len(direct_writes) == 0
+
+        # 8. C30: _extract_wire_authority never falls back to schedule_run.permit
+        from custom_tools.providers.access import _extract_wire_authority
+
+        permit_only_meta = SimpleNamespace(
+            gateway_context=SimpleNamespace(
+                task_context=None,
+                schedule_run=SimpleNamespace(permit={"token": {"type": "schedule_permit"}}),
+            )
+        )
+        assert _extract_wire_authority(permit_only_meta) is None
     finally:
         set_agent_ref(None)
         forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_c29_handed_down_wakes_live_waiter_even_with_production_control_handler(tmp_path: Path) -> None:
+    """C29: Production on_access_decision (control_coordinator -> access_request_runtime) must NOT DeferDelivery
+    before waking a live request_access waiter on immediate handed_down."""
+
+    import asyncio
+
+    from custom_agents.protocol1_control_work import Protocol1ControlCoordinator
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_messages.wire.refusals import FrameRefused
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c29.db")}})
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, sessions={"worker-1": "sess_w1"})
+    js = _StubJetStream()
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope="agent:worker-1",
+        identity_provider=lambda: worker_id,
+        clock=lambda: now,
+    )
+    replay = Protocol1ReplayLedger(storage, receiver_scope="agent:worker-1")
+    control_coord = Protocol1ControlCoordinator(agent_id="worker-1")
+
+    resume_handler_calls: list[str] = []
+
+    async def _prod_on_access_decision(decoded: Any, verified: Any, admission: Any, taken_over: Any = None) -> ReplayStatus:
+        resume_handler_calls.append(decoded.request_id)
+        # In production, calling control_coordinator.handle_access_decision while task is executing
+        # with no staged interrupt raises DeferDelivery('access_wait_not_staged')!
+        await control_coord.handle_access_decision(
+            decoded,
+            verified,
+            agent=SimpleNamespace(id="worker-1", task_manager=None, _interrupted_turn_sessions={}),
+            team_id=TEAM,
+            taken_over_from_agent_id=taken_over,
+        )
+        return replay.record_standalone(admission)
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker-1",
+        outbox=outbox,
+        replay_ledger=replay,
+        identity_provider=lambda: worker_id,
+        on_task_request=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        on_access_decision=_prod_on_access_decision,
+        clock=lambda: now,
+    )
+
+    async def _deliver_handed_down() -> None:
+        await asyncio.sleep(0.03)
+        # Spoofed non-team_services sender is refused and does NOT wake waiter
+        spoof = _fake_delivery(
+            kind="access.decision",
+            body={"request_id": "ar_c29_1", "task_id": "sub-1", "status": {"state": "handed_down", "level": "write", "lifetime": "task"}},
+            cert_roles=("worker_host",),
+            issuer_runtime="rt_bad",
+            issuer_agent="worker-bad",
+            agent_role="worker",
+            audience_target="agent",
+            audience_id="worker-1",
+            receiver_scope="agent:worker-1",
+        )
+        with pytest.raises(FrameRefused):
+            await bridge.handle_control_delivery(spoof)
+        assert "ar_c29_1" in bridge._pending_access_request_events
+
+        # Real team_services handed_down wakes waiter immediately WITHOUT invoking paused-turn resume handler!
+        real = _fake_delivery(
+            kind="access.decision",
+            body={"request_id": "ar_c29_1", "task_id": "sub-1", "status": {"state": "handed_down", "level": "write", "lifetime": "task"}},
+            cert_roles=("team_services",),
+            issuer_runtime="rt_ts",
+            issuer_agent=None,
+            agent_role=None,
+            audience_target="agent",
+            audience_id="worker-1",
+            receiver_scope="agent:worker-1",
+        )
+        st = await bridge.handle_control_delivery(real)
+        assert st is ReplayStatus.NEW
+
+    t = asyncio.create_task(_deliver_handed_down())
+    status = await bridge.send_access_request(
+        request_id="ar_c29_1",
+        task_id="sub-1",
+        target_kind="tool",
+        target_id="fn:hosted_pages",
+        level="write",
+        lifetime="task",
+        reason="Immediate hand-down test",
+        wait_timeout_seconds=1.0,
+    )
+    await t
+    assert status == {"state": "handed_down", "level": "write", "lifetime": "task"}
+    assert resume_handler_calls == []
+
+
+@pytest.mark.asyncio
+async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C30 (mismatched root, mismatched person, untracked task), C31 (crash after submit -> retry emits decision),
+    and C33 (authorization disabled refuses immediately instead of deferring forever)."""
+
+    import json
+    from datetime import timedelta
+
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from team_services.access_requests import TeamAccessRequestService
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    cedar_bin = _require_cedar()
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c30_c31.db")}})
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    repo = AccessRepository(storage)
+    service = AccessService(
+        store=repo,
+        catalog=load_catalog(None),
+        cedar=CedarAccessClient(binary=str(cedar_bin)),
+        team_id=TEAM,
+        clock=lambda: now,
+    )
+    requests_svc = AccessRequests(service, StoredAccessInbox(repo), lead_agent_type="TeamArchitect")
+    site_tool = service.catalog.resolve_function("publish_single_page_site", {"site_name": "q4"})
+    assert site_tool is not None
+
+    custody_repo = TeamCustodyRepository(storage)
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope="team_services:work.team")
+    js = _StubJetStream()
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: ts_id,
+        clock=lambda: now,
+    )
+    people = _StubPeopleDirectory(
+        {
+            "pref_alice": SimpleNamespace(person_id=OWNER.person_id, person_ref="pref_alice", roles=("admin",), active=True),
+            "pref_bob": SimpleNamespace(person_id="user-bob", person_ref="pref_bob", roles=("member",), active=True),
+        }
+    )
+
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub-c30",
+            root_task_id="root-A",
+            parent_task_id="root-A",
+            request_id="req-A",
+            task_number=2,
+            origin="delegation",
+            requester_id="lead-1",
+            requester_target="agent",
+            target_kind="agent",
+            target_id="worker-1",
+            dispatch_message_id=_uuid7_like(),
+            authority_token=None,
+            person_ref="pref_alice",
+            schedule_id=None,
+            objective_id=None,
+            delivery_ref="dr_0123456789abcdef",
+            conversation_id="conv-A",
+            copy_expires_at=now + timedelta(days=7),
+            now=now,
+        )
+    )
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub-c30",
+        claimant_agent_id="worker-1",
+        claimant_runtime_id="rt_w1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_w1",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+
+    auth_enabled = [True]
+    svc = TeamAccessRequestService(
+        team_id=TEAM,
+        requests_fn=lambda: requests_svc if auth_enabled[0] else None,
+        people=people,  # type: ignore[arg-type]
+        custody_repository=custody_repo,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: "install_example",
+        replay_ledger=replay_ledger,
+        authorization_enabled_fn=lambda: auth_enabled[0],
+        clock=lambda: now,
+    )
+
+    def _delivery_with_auth(*, req_id: str, tid: str, bound_root: str | None, person_ref: str | None):
+        d = _fake_delivery(
+            kind="access.request",
+            body={
+                "request_id": req_id,
+                "task_id": tid,
+                "reason": "Test C30",
+                "what": {
+                    "type": "access",
+                    "target": {"kind": "tool", "id": site_tool.tool_id},
+                    "level": "write",
+                    "lifetime": "task",
+                    "hand_on": False,
+                },
+            },
+            cert_roles=("worker_host",),
+        )
+        if bound_root is not None or person_ref is not None:
+            d.verified.authority = SimpleNamespace(  # type: ignore[attr-defined]
+                token=SimpleNamespace(
+                    person=person_ref,
+                    schedule_id=None,
+                    bound_to=SimpleNamespace(type="root_task", id=bound_root) if bound_root else None,
+                )
+            )
+        return d
+
+    # C30.1: Mismatched root_task authority -> refused(not_allowed)
+    js.published.clear()
+    await svc.handle_access_request(_delivery_with_auth(req_id="ar_bad_root", tid="sub-c30", bound_root="root-B", person_ref="pref_alice"))
+    f1 = json.loads(js.published[0][1].decode("utf-8"))
+    assert f1["body"]["status"]["state"] == "refused" and f1["body"]["status"]["code"] == "not_allowed"
+    assert repo.get_request("ar_bad_root") is None
+
+    # C30.2: Mismatched person_ref on authority -> refused(not_allowed)
+    js.published.clear()
+    await svc.handle_access_request(_delivery_with_auth(req_id="ar_bad_person", tid="sub-c30", bound_root="root-A", person_ref="pref_bob"))
+    f2 = json.loads(js.published[0][1].decode("utf-8"))
+    assert f2["body"]["status"]["state"] == "refused" and f2["body"]["status"]["code"] == "not_allowed"
+    assert repo.get_request("ar_bad_person") is None
+
+    # C30.3: Untracked task_id with no matching root_task authority -> refused(not_allowed)
+    js.published.clear()
+    await svc.handle_access_request(_delivery_with_auth(req_id="ar_untracked", tid="ghost-task", bound_root=None, person_ref=None))
+    f3 = json.loads(js.published[0][1].decode("utf-8"))
+    assert f3["body"]["status"]["state"] == "refused" and f3["body"]["status"]["code"] == "not_allowed"
+    assert repo.get_request("ar_untracked") is None
+
+    # C31: Crash between AccessRequests.submit() and outbox commit -> redelivery rebuilds and publishes access.decision!
+    js.published.clear()
+    real_enqueue = outbox.enqueue_and_publish_with_replay_ledger
+    fail_once = [True]
+
+    async def _flaky_enqueue(*args: Any, **kwargs: Any) -> Any:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("simulated crash after submit before outbox commit")
+        return await real_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(outbox, "enqueue_and_publish_with_replay_ledger", _flaky_enqueue)
+    d_c31 = _delivery_with_auth(req_id="ar_c31_crash", tid="sub-c30", bound_root="root-A", person_ref="pref_alice")
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await svc.handle_access_request(d_c31)
+    assert repo.get_request("ar_c31_crash") is not None
+    assert len(js.published) == 0
+
+    # Redelivery finds existing_req and rebuilds + publishes access.decision!
+    st_retry = await svc.handle_access_request(d_c31)
+    assert st_retry is ReplayStatus.NEW
+    retry_frames = [json.loads(p.decode("utf-8")) for _s, p in js.published]
+    assert any(f["kind"] == "access.decision" and f["body"]["request_id"] == "ar_c31_crash" for f in retry_frames)
+
+    # C33: Authorization disabled -> refuses immediately instead of raising DeferDelivery
+    js.published.clear()
+    auth_enabled[0] = False
+    st_off = await svc.handle_access_request(
+        _delivery_with_auth(req_id="ar_auth_off", tid="sub-c30", bound_root="root-A", person_ref="pref_alice")
+    )
+    assert st_off is ReplayStatus.NEW
+    f_off = json.loads(js.published[0][1].decode("utf-8"))
+    assert f_off["body"]["status"]["state"] == "refused"
+    assert "disabled" in f_off["body"]["status"]["message"].lower()

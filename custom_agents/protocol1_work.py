@@ -106,6 +106,7 @@ from custom_agents.protocol1_control_work import (
     decode_task_steer,
     decode_task_stop,
     send_compensating_cancelled_result,
+    verify_access_decision_sender_and_audience,
 )
 from custom_agents.protocol1_custody_runtime import (
     PerTaskLockRegistry,
@@ -2575,9 +2576,24 @@ class AgentProtocol1WorkBridge:
             raw_body = delivery.verified.raw.get("body")
             raw_status = raw_body.get("status") if isinstance(raw_body, Mapping) else None
             status_payload = dict(raw_status) if isinstance(raw_status, Mapping) else {"state": decoded_decision.state}
+            # C29: If request_access is actively awaiting the initial verdict for this request_id,
+            # verify sender/audience, wake the waiter directly, record replay, and skip the paused-turn
+            # resume handler (otherwise handed_down hits DeferDelivery('access_wait_not_staged') while
+            # the tool is still executing).
+            if decoded_decision.request_id in self._pending_access_request_events:
+                expected_agent_id = taken_over_from_agent_id or self.agent_id
+                verify_access_decision_sender_and_audience(
+                    decoded_decision,
+                    delivery.verified,
+                    expected_agent_id=expected_agent_id,
+                    team_id=self.team_id,
+                    logger=self._logger,
+                )
+                self._notify_pending_access_request(decoded_decision.request_id, status_payload)
+                return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
             if self._on_access_decision is not None:
                 decision_handler = self._on_access_decision
-                result_status = await self._invoke_on_agent_loop(
+                return await self._invoke_on_agent_loop(
                     lambda: decision_handler(
                         decoded_decision,
                         delivery.verified,
@@ -2585,12 +2601,6 @@ class AgentProtocol1WorkBridge:
                         taken_over_from_agent_id,
                     )
                 )
-                self._notify_pending_access_request(decoded_decision.request_id, status_payload)
-                return result_status
-            cert = delivery.verified.certificate
-            cert_roles = set(cert.roles) if cert is not None else set()
-            if "team_services" in cert_roles and delivery.verified.session is None:
-                self._notify_pending_access_request(decoded_decision.request_id, status_payload)
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "ledger.fact":
             decoded_fact = decode_ledger_fact(delivery.verified)
