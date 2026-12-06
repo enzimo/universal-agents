@@ -4457,6 +4457,8 @@ class AgentProtocol1WorkBridge:
         recipient_agent_id: str,
         lessons_report: Optional[AfterActionReport] = None,
         worker_result_task: Optional[Task] = None,
+        notice_task: Optional[Task] = None,
+        notice_urgency: str = "normal",
         source_task_id: Optional[str] = None,
         summary: Optional[str] = None,
         for_person: bool = True,
@@ -4465,13 +4467,29 @@ class AgentProtocol1WorkBridge:
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
     ) -> PublishAttemptResult:
-        """Send a ``task.report`` (``lessons`` or ``worker_result``) to ``work.control.<recipient_agent_id>``."""
+        """Send a ``task.report`` (``lessons``, ``worker_result``, or ``notice``) to ``work.control.<recipient_agent_id>``."""
 
         cleaned_recipient = str(recipient_agent_id or "").strip()
         if not cleaned_recipient:
             raise ValueError("send_task_report requires a non-empty recipient_agent_id")
         if lessons_report is not None:
             body = build_lessons_report_body(lessons_report)
+            report_id = body["report_id"]
+        elif notice_task is not None:
+            from custom_agents.worker_mediation import build_notice_report_body
+
+            resolved_source = str(source_task_id or notice_task.parent_task_id or "").strip()
+            encoded_attachments = self._encode_task_attachments(notice_task.attachments or ())
+            report_text = str(notice_task.problem_statement or "").strip()
+            body = build_notice_report_body(
+                report_id=notice_task.task_id,
+                task_id=resolved_source,
+                summary=(summary or report_text[:_SHORT_TEXT_MAX] or "Worker notice").strip()[:_SHORT_TEXT_MAX],
+                text=report_text or "Worker notice.",
+                for_person=bool(for_person),
+                urgency=str(notice_urgency or "normal"),
+                attachments=encoded_attachments,
+            )
             report_id = body["report_id"]
         elif worker_result_task is not None:
             resolved_source = str(source_task_id or worker_result_task.parent_task_id or "").strip()
@@ -4486,7 +4504,7 @@ class AgentProtocol1WorkBridge:
             )
             report_id = body["report_id"]
         else:
-            raise ValueError("send_task_report requires either lessons_report or worker_result_task")
+            raise ValueError("send_task_report requires lessons_report, notice_task, or worker_result_task")
         identity = self._identity_provider()
         audience = {
             "installation": identity.installation,
@@ -7225,6 +7243,20 @@ async def dispatch_agent_protocol1_outbound(
                 routing_key=routing_key,
                 fallback_task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
             )
+            # F7: Non-blocking for_person notices travel on task.report(kind='notice') rather than task.question.
+            if bool(getattr(esc, "for_person", False)) and not bool(getattr(meta, "is_response_requested", True)):
+                await bridge.send_task_report(
+                    recipient_agent_id=lead_id,
+                    notice_task=content,
+                    notice_urgency=str(getattr(esc, "notice_urgency", None) or "normal"),
+                    source_task_id=getattr(esc, "source_task_id", None) or content.parent_task_id,
+                    summary=str(content.problem_statement or "")[:_SHORT_TEXT_MAX],
+                    for_person=True,
+                    authority=authority,
+                    schedule_run=schedule_run,
+                    person_id=person_id,
+                )
+                return True
             await bridge.send_agent_task_question(
                 recipient_agent_id=lead_id,
                 escalation_task=content,
@@ -7277,23 +7309,30 @@ async def dispatch_agent_protocol1_outbound(
             # materialize root_request.json once and persist it onto the root thread record; if
             # UA1_BLOBS is transiently unavailable for a short root, log and continue delegating
             # instead of stalling every delegation in outbox recovery.
-            thread_store = getattr(bridge, "thread_store", None)
+            _ts_getter = getattr(bridge, "_thread_record_store", None)
+            thread_store = _ts_getter() if callable(_ts_getter) else getattr(bridge, "thread_store", None)
             owner_agent_id = str(getattr(bridge, "agent_id", None) or getattr(agent, "id", "") or "").strip()
             bridge_team_id = str(getattr(bridge, "team_id", None) or getattr(agent, "team_id", "") or "").strip()
-            if (
-                thread_store is not None
-                and bridge_team_id
-                and owner_agent_id
-                and callable(getattr(thread_store, "get_task_thread_record", None))
-            ):
+            if thread_store is not None:
                 try:
-                    root_thread = await asyncio.to_thread(
-                        thread_store.get_task_thread_record,
-                        team_id=bridge_team_id,
-                        owner_agent_id=owner_agent_id,
-                        task_id=root_task_id,
-                    )
-                    raw_ref_json = getattr(root_thread, "root_request_ref_json", None) if root_thread is not None else None
+                    raw_ref_json: Any = None
+                    if callable(getattr(thread_store, "get_root_request_ref_json", None)):
+                        raw_ref_json = await asyncio.to_thread(
+                            thread_store.get_root_request_ref_json,
+                            root_task_id,
+                        )
+                    elif (
+                        bridge_team_id
+                        and owner_agent_id
+                        and callable(getattr(thread_store, "get_task_thread_record", None))
+                    ):
+                        root_thread = await asyncio.to_thread(
+                            thread_store.get_task_thread_record,
+                            team_id=bridge_team_id,
+                            owner_agent_id=owner_agent_id,
+                            task_id=root_task_id,
+                        )
+                        raw_ref_json = getattr(root_thread, "root_request_ref_json", None) if root_thread is not None else None
                     if isinstance(raw_ref_json, str) and raw_ref_json.strip():
                         parsed_ref = json.loads(raw_ref_json)
                         if isinstance(parsed_ref, Mapping):
@@ -7334,20 +7373,27 @@ async def dispatch_agent_protocol1_outbound(
                         )
                     else:
                         propagated_root_blob = dict(stored_ref)
-                        if (
-                            thread_store is not None
-                            and bridge_team_id
-                            and owner_agent_id
-                            and callable(getattr(thread_store, "set_task_thread_root_request_ref", None))
-                        ):
+                        if thread_store is not None:
+                            serialized_ref = json.dumps(stored_ref, sort_keys=True, separators=(",", ":"))
                             try:
-                                await asyncio.to_thread(
-                                    thread_store.set_task_thread_root_request_ref,
-                                    team_id=bridge_team_id,
-                                    owner_agent_id=owner_agent_id,
-                                    task_id=root_task_id,
-                                    root_request_ref_json=json.dumps(stored_ref, sort_keys=True, separators=(",", ":")),
-                                )
+                                if callable(getattr(thread_store, "set_root_request_ref", None)):
+                                    await asyncio.to_thread(
+                                        thread_store.set_root_request_ref,
+                                        root_task_id,
+                                        serialized_ref,
+                                    )
+                                elif (
+                                    bridge_team_id
+                                    and owner_agent_id
+                                    and callable(getattr(thread_store, "set_task_thread_root_request_ref", None))
+                                ):
+                                    await asyncio.to_thread(
+                                        thread_store.set_task_thread_root_request_ref,
+                                        team_id=bridge_team_id,
+                                        owner_agent_id=owner_agent_id,
+                                        task_id=root_task_id,
+                                        root_request_ref_json=serialized_ref,
+                                    )
                             except Exception:
                                 _LOGGER.warning(
                                     "Could not persist root_request_ref_json onto thread record (C26). "

@@ -161,6 +161,10 @@ class TaskThreadRecord:
         return self.row.intent_version
 
     @property
+    def root_request_ref_json(self) -> Optional[str]:
+        return self.row.root_request_ref_json
+
+    @property
     def conversation_id(self) -> Optional[str]:
         return self.row.conversation_id
 
@@ -809,6 +813,24 @@ class ThreadRecordStore:
             delegation=delegation,
             question=question,
             parent_topology=parent_topology,
+        )
+
+    def get_root_request_ref_json(self, task_id: str) -> Optional[str]:
+        """Return the persisted ``root_request_ref_json`` for ``task_id``, if any (F6)."""
+
+        rec = self.get(task_id)
+        return rec.root_request_ref_json if rec is not None else None
+
+    def set_root_request_ref(self, task_id: str, root_request_ref_json: str) -> bool:
+        """Persist ``root_request_ref_json`` onto an existing thread record row (F6)."""
+
+        return bool(
+            self._store.set_task_thread_root_request_ref(
+                team_id=self._team_id,
+                owner_agent_id=self._owner_agent_id,
+                task_id=task_id,
+                root_request_ref_json=root_request_ref_json,
+            )
         )
 
     def build_delegation_row(

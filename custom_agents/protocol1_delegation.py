@@ -1065,12 +1065,34 @@ def build_escalation_task_question_body(
     escalation: ManagerEscalationContext,
     sequence: int = 1,
 ) -> dict[str, Any]:
-    """Encode a blocking worker ``ManagerEscalationContext`` into a protocol 1 ``task.question`` body."""
+    """Encode a blocking worker ``ManagerEscalationContext`` into a protocol 1 ``task.question`` body (F7)."""
+
+    from custom_agents.worker_mediation import build_worker_need_question_body
 
     esc_type = escalation.escalation_type
     purpose: dict[str, Any]
+    explicit_purpose_type = str(getattr(escalation, "question_purpose_type", None) or "").strip()
+    purpose_details = (
+        dict(getattr(escalation, "question_purpose_details", None) or {})
+        if isinstance(getattr(escalation, "question_purpose_details", None), Mapping)
+        else {}
+    )
     target_specialist = (escalation.target_specialist_type or "").strip()
-    if esc_type == "needs_specialist_support" and target_specialist:
+    allow_free_text = (
+        bool(escalation.allow_free_text)
+        if getattr(escalation, "allow_free_text", None) is not None
+        else True
+    )
+    if explicit_purpose_type:
+        purpose = {"type": explicit_purpose_type, **purpose_details}
+        if explicit_purpose_type == "input":
+            purpose.setdefault("allow_free_text", allow_free_text)
+            encoded_choices = _encode_escalation_choices(escalation.choices)
+            if encoded_choices and "choices" not in purpose:
+                purpose["choices"] = encoded_choices
+                if escalation.choice_mode in {"single", "multiple"} and "choice_mode" not in purpose:
+                    purpose["choice_mode"] = escalation.choice_mode
+    elif esc_type == "needs_specialist_support" and target_specialist:
         purpose = {
             "type": "help",
             "agent_type": target_specialist,
@@ -1096,20 +1118,28 @@ def build_escalation_task_question_body(
             purpose["proposed_changes"] = changes
     else:
         encoded_choices = _encode_escalation_choices(escalation.choices)
-        purpose = {"type": "input", "allow_free_text": True}
+        purpose = {"type": "input", "allow_free_text": allow_free_text}
         if encoded_choices:
             purpose["choices"] = encoded_choices
             if escalation.choice_mode in {"single", "multiple"}:
                 purpose["choice_mode"] = escalation.choice_mode
 
-    return {
-        "question_id": question_id.strip(),
-        "task_id": task_id.strip(),
-        "sequence": max(1, int(sequence)),
-        "text": (text or "Worker requires manager guidance.").strip()[:LONG_TEXT_MAX],
-        "can_answer": "lead",
-        "purpose": purpose,
-    }
+    explicit_can_answer = str(getattr(escalation, "can_answer", None) or "").strip()
+    if explicit_can_answer in {"person", "lead"}:
+        resolved_can_answer = explicit_can_answer
+    elif esc_type == "needs_user_input":
+        resolved_can_answer = "person"
+    else:
+        resolved_can_answer = "lead"
+
+    return build_worker_need_question_body(
+        question_id=question_id.strip(),
+        task_id=task_id.strip(),
+        sequence=max(1, int(sequence)),
+        text=(text or "Worker requires manager guidance.").strip()[:LONG_TEXT_MAX],
+        can_answer=resolved_can_answer,
+        purpose=purpose,
+    )
 
 
 def build_setup_task_question_body(

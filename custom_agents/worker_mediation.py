@@ -51,11 +51,30 @@ def coordination_wait_id(worker_question_id: str) -> str:
 
 @dataclass(frozen=True)
 class SubtaskHolderResolution:
-    """Resolved live holder for a delegated subtask at answer/close send time (C06)."""
+    """Resolved live holder for a delegated subtask at answer/close send time (C06, F2)."""
 
     status: Literal["claimed", "unclaimed", "terminal", "unknown"]
     holder_agent_id: Optional[str] = None
     reason: str = ""
+    custody_token: Optional[int] = None
+
+
+def _is_same_asking_run(meta: Mapping[str, Any], holder: SubtaskHolderResolution) -> bool:
+    """True when ``holder`` matches the exact custody run (agent + custody_token) that asked the question (F2)."""
+
+    asking_holder = str(meta.get("asking_holder_agent_id") or "").strip() or None
+    raw_asking_token = meta.get("asking_custody_token")
+    asking_token: Optional[int] = (
+        int(raw_asking_token)
+        if isinstance(raw_asking_token, int) and not isinstance(raw_asking_token, bool) and raw_asking_token >= 1
+        else None
+    )
+    if asking_token is not None:
+        if holder.custody_token is None or int(holder.custody_token) != asking_token:
+            return False
+    if asking_holder is not None and holder.holder_agent_id != asking_holder:
+        return False
+    return True
 
 
 def _bridge_thread_store(bridge: Any) -> Any:
@@ -114,7 +133,13 @@ def resolve_current_subtask_holder(
             row = None
         if row is not None:
             if row.state == STATE_CLAIMED and row.holder_agent_id:
-                return SubtaskHolderResolution(status="claimed", holder_agent_id=str(row.holder_agent_id))
+                row_tok = getattr(row, "custody_token", None)
+                live_tok = row_tok if isinstance(row_tok, int) and not isinstance(row_tok, bool) and row_tok >= 1 else None
+                return SubtaskHolderResolution(
+                    status="claimed",
+                    holder_agent_id=str(row.holder_agent_id),
+                    custody_token=live_tok,
+                )
             if row.state in {STATE_QUEUED, STATE_HANDED_BACK}:
                 return SubtaskHolderResolution(status="unclaimed", reason=f"custody_state={row.state}")
             if row.state in TERMINAL_CUSTODY_STATES:
@@ -536,7 +561,19 @@ async def relay_worker_question_to_person(
     resolved_lead_qid = str(lead_question_id or "").strip() or new_id("q_relay")
     deadline = str(meta.get("deadline") or "").strip() or None
 
-    # Commit the durable relay link keyed to worker_task_id BEFORE publishing (C06).
+    # Commit the durable relay link keyed to worker_task_id BEFORE publishing (C06, F2).
+    # Snapshot the asking subtask's current holder & custody_token so a later handback+re-claim
+    # before the person answers delivers as guidance rather than an invalid task.answer for a
+    # question_id the new run never asked.
+    effective_custody = getattr(active_bridge, "team_custody_repo", None)
+    asking_holder = await asyncio.to_thread(
+        resolve_current_subtask_holder,
+        team_id=active_bridge.team_id,
+        subtask_id=worker_task_id,
+        root_task_id=root_task_id,
+        custody_repo=effective_custody,
+        thread_store=_bridge_thread_store(active_bridge),
+    )
     now_iso = _utc_now_iso()
     wait_row_id = relay_wait_id(resolved_lead_qid)
     await asyncio.to_thread(
@@ -557,6 +594,8 @@ async def relay_worker_question_to_person(
                         "worker_question_label": q_row.label,
                         "worker_task_id": worker_task_id,
                         "fallback_worker_agent_id": fallback_worker_agent_id,
+                        "asking_holder_agent_id": asking_holder.holder_agent_id or fallback_worker_agent_id,
+                        "asking_custody_token": asking_holder.custody_token,
                         "root_task_id": root_task_id,
                         "reply_edge": reply_edge,
                     },
@@ -786,18 +825,42 @@ async def try_forward_relayed_task_answer(
         )
         return True
 
-    await bridge.send_task_answer(
-        recipient_agent_id=holder.holder_agent_id,
-        question_id=worker_question_id,
-        task_id=worker_task_id,
-        text=raw_text,
-        wire_text_file=raw_text_file,
-        wire_attachments=raw_attachments,
-        selected_choice_ids=selected_choice_ids,
-        decision=decision,
-        passed_on_from="person",
-        passed_on_message_id=verified.frame.message_id,
-    )
+    if _is_same_asking_run(meta, holder):
+        await bridge.send_task_answer(
+            recipient_agent_id=holder.holder_agent_id,
+            question_id=worker_question_id,
+            task_id=worker_task_id,
+            text=raw_text,
+            wire_text_file=raw_text_file,
+            wire_attachments=raw_attachments,
+            selected_choice_ids=selected_choice_ids,
+            decision=decision,
+            passed_on_from="person",
+            passed_on_message_id=verified.frame.message_id,
+        )
+    else:
+        # F2: Subtask was handed back and re-claimed by a different custody run before the
+        # person answered; deliver as guidance with all preserved wire attachments/text_file
+        # so the new holder is never sent a task.answer for a question_id it did not ask.
+        q_label = str(meta.get("worker_question_label") or worker_question_id or "Q").strip()
+        steer_payload: dict[str, Any] = {
+            "text": raw_text,
+            "wire_text_file": raw_text_file,
+            "wire_attachments": [dict(a) for a in raw_attachments],
+            "selected_choice_ids": list(selected_choice_ids),
+            "decision": decision,
+        }
+        wire_items = _pending_wire_attachments(steer_payload, worker_qid=worker_question_id)
+        guidance_text = _format_pending_guidance_text(steer_payload, wire_items)
+        await bridge.send_task_steer(
+            holder_agent_id=holder.holder_agent_id,
+            task_id=worker_task_id,
+            steer_id=new_id("steer_med"),
+            action_type="guidance",
+            guidance_source="person",
+            guidance_text=f"Answer for prior run's question {q_label}:\n{guidance_text}",
+            attachments=wire_items,
+        )
     await asyncio.to_thread(
         ledger.apply_changes,
         WorkLedgerChanges(
@@ -910,14 +973,28 @@ async def try_propagate_relayed_question_closed(
             )
             return True
         if holder.status == "claimed" and holder.holder_agent_id and worker_question_id:
-            await bridge.send_question_closed(
-                question_id=worker_question_id,
-                task_id=worker_task_id,
-                reason=reason,
-                recipient_target="agent",
-                recipient_id=holder.holder_agent_id,
-                deduplicate_unsent=True,
-            )
+            if _is_same_asking_run(meta, holder):
+                await bridge.send_question_closed(
+                    question_id=worker_question_id,
+                    task_id=worker_task_id,
+                    reason=reason,
+                    recipient_target="agent",
+                    recipient_id=holder.holder_agent_id,
+                    deduplicate_unsent=True,
+                )
+            else:
+                # F2: New custody run never asked worker_question_id; skip stale question.closed.
+                _LOGGER.info(
+                    "Skipped question.closed for relayed question because subtask custody moved to a new run (F2). "
+                    "event=relayed_question_closed_skipped_new_run worker_question_id=%s worker_task_id=%s "
+                    "asking_holder=%s asking_token=%s current_holder=%s current_token=%s",
+                    worker_question_id,
+                    worker_task_id,
+                    meta.get("asking_holder_agent_id") or "-",
+                    meta.get("asking_custody_token"),
+                    holder.holder_agent_id,
+                    holder.custody_token,
+                )
     else:
         if lead_question_id and root_task_id and reply_edge:
             await bridge.send_question_closed(
@@ -1152,9 +1229,60 @@ async def answer_coordination_from_subtask(
         thread_store=_bridge_thread_store(active_bridge),
     )
     if holder.status == "unclaimed":
-        raise RuntimeError(
-            f"Asking subtask {worker_task_id!r} is currently unclaimed ({holder.reason}); retry when claimed."
+        # F8: Persist pending_delivery on the durable coordination wait instead of raising RuntimeError
+        # when the asking subtask is temporarily unclaimed/handed back.
+        from custom_agents.work_ledger import WorkLedgerWaitUpsert
+
+        now_iso = _utc_now_iso()
+        pending_payload: dict[str, Any] = {
+            "kind": "task_answer",
+            "question_id": worker_question_id,
+            "task_id": worker_task_id,
+            "text": text,
+            "wire_text_file": dict(wire_text_file) if isinstance(wire_text_file, Mapping) else None,
+            "wire_attachments": [dict(a) for a in result_artifacts],
+            "selected_choice_ids": [],
+            "decision": None,
+            "passed_on_from": "lead" if result_message_id else None,
+            "passed_on_message_id": result_message_id,
+        }
+        wait_row_id = coordination_wait_id(worker_question_id)
+        await asyncio.to_thread(
+            ledger.apply_changes,
+            WorkLedgerChanges(
+                wait_upserts=(
+                    WorkLedgerWaitUpsert(
+                        wait_id=wait_row_id,
+                        task_id=root_task_id,
+                        wait_kind=COORDINATION_WAIT_KIND,
+                        target_id=source_subtask_id,
+                        state="open",
+                        summary=f"Pending coordination answer from {s_row.label} for {q_row.label}",
+                        metadata={
+                            "worker_question_id": worker_question_id,
+                            "worker_question_label": q_row.label,
+                            "worker_task_id": worker_task_id,
+                            "root_task_id": root_task_id,
+                            "dependency_subtask_id": source_subtask_id,
+                            "dependency_label": s_row.label,
+                            "note": str(note or "").strip() or None,
+                            "pending_delivery": pending_payload,
+                        },
+                        now=now_iso,
+                    ),
+                ),
+            ),
+            durable=True,
         )
+        return {
+            "worker_question_id": worker_question_id,
+            "worker_task_id": worker_task_id,
+            "source_subtask_id": source_subtask_id,
+            "source_subtask_label": s_row.label,
+            "delivered": False,
+            "pending_delivery": True,
+            "wait_id": wait_row_id,
+        }
     if holder.status in {"terminal", "unknown"} or not holder.holder_agent_id:
         raise ValueError(f"Asking subtask {worker_task_id!r} has no active holder (status={holder.status}).")
 
@@ -1269,6 +1397,30 @@ async def link_coordination_wait_to_subtask(
     )
     if dep_subtask_id == worker_task_id:
         raise ValueError("A subtask cannot wait on itself for coordination.")
+    # F10: Reject circular coordination waits (e.g. S1 -> S2 -> S1) across open waits in this request.
+    open_coord_waits = await asyncio.to_thread(ledger.list_waits, task_id=root_task_id, open_only=True)
+    wait_edges: dict[str, set[str]] = {}
+    for existing_wait in open_coord_waits:
+        if existing_wait.wait_kind != COORDINATION_WAIT_KIND:
+            continue
+        w_meta = dict(existing_wait.metadata or {})
+        w_src = str(w_meta.get("worker_task_id") or "").strip()
+        w_dst = str(existing_wait.target_id or w_meta.get("dependency_subtask_id") or "").strip()
+        if w_src and w_dst:
+            wait_edges.setdefault(w_src, set()).add(w_dst)
+    frontier = [dep_subtask_id]
+    visited: set[str] = set()
+    while frontier:
+        cur = frontier.pop()
+        if cur == worker_task_id:
+            raise ValueError(
+                f"Circular coordination wait detected: subtask {worker_task_id!r} cannot wait on "
+                f"{dependency_subtask_label!r} ({dep_subtask_id!r})."
+            )
+        if cur in visited:
+            continue
+        visited.add(cur)
+        frontier.extend(wait_edges.get(cur, ()))
     s_row = ledger.get_label_by_record_id(
         label_kind=LABEL_KIND_SUBTASK,
         record_id=dep_subtask_id,
@@ -1333,6 +1485,14 @@ async def link_coordination_wait_to_subtask(
             "closed_immediately": True,
         }
 
+    asking_holder = await asyncio.to_thread(
+        resolve_current_subtask_holder,
+        team_id=active_bridge.team_id,
+        subtask_id=worker_task_id,
+        root_task_id=root_task_id,
+        custody_repo=effective_custody,
+        thread_store=_bridge_thread_store(active_bridge),
+    )
     now_iso = _utc_now_iso()
     wait_row_id = coordination_wait_id(worker_question_id)
     cleaned_note = str(note or "").strip() or None
@@ -1352,6 +1512,8 @@ async def link_coordination_wait_to_subtask(
                         "worker_question_label": q_row.label,
                         "worker_task_id": worker_task_id,
                         "fallback_worker_agent_id": fallback_worker_agent_id,
+                        "asking_holder_agent_id": asking_holder.holder_agent_id or fallback_worker_agent_id,
+                        "asking_custody_token": asking_holder.custody_token,
                         "root_task_id": root_task_id,
                         "dependency_subtask_id": dep_subtask_id,
                         "dependency_label": s_row.label,
@@ -1488,31 +1650,63 @@ async def deliver_coordination_waits_for_subtask(
             continue
 
         if holder.status == "claimed" and holder.holder_agent_id and worker_qid:
+            same_run = _is_same_asking_run(meta, holder)
             if outcome_state in {"completed", "partial"}:
                 text, wire_text_file = _extract_answer_payload_for_forwarding(result_answer, note=note)
                 if not text and wire_text_file is None and not result_artifacts:
                     text = f"Subtask {dep_label} finished ({outcome_state})."
-                await bridge.send_task_answer(
-                    recipient_agent_id=holder.holder_agent_id,
-                    question_id=worker_qid,
-                    task_id=worker_tid,
-                    text=text,
-                    wire_text_file=wire_text_file,
-                    wire_attachments=result_artifacts,
-                    passed_on_from="lead" if result_message_id else None,
-                    passed_on_message_id=result_message_id,
-                )
+                if same_run:
+                    await bridge.send_task_answer(
+                        recipient_agent_id=holder.holder_agent_id,
+                        question_id=worker_qid,
+                        task_id=worker_tid,
+                        text=text,
+                        wire_text_file=wire_text_file,
+                        wire_attachments=result_artifacts,
+                        passed_on_from="lead" if result_message_id else None,
+                        passed_on_message_id=result_message_id,
+                    )
+                else:
+                    # F2: Asking subtask was handed back & re-claimed by a different run before the
+                    # dependency finished; deliver as trusted guidance with preserved wire attachments/text_file.
+                    q_label = str(meta.get("worker_question_label") or worker_qid or "Q").strip()
+                    steer_payload: dict[str, Any] = {
+                        "text": text,
+                        "wire_text_file": dict(wire_text_file) if isinstance(wire_text_file, Mapping) else None,
+                        "wire_attachments": [dict(a) for a in result_artifacts],
+                        "selected_choice_ids": [],
+                        "decision": None,
+                    }
+                    wire_items = _pending_wire_attachments(steer_payload, worker_qid=worker_qid)
+                    guidance_text = _format_pending_guidance_text(steer_payload, wire_items)
+                    await bridge.send_task_steer(
+                        holder_agent_id=holder.holder_agent_id,
+                        task_id=worker_tid,
+                        steer_id=new_id("steer_med"),
+                        action_type="guidance",
+                        guidance_source="lead",
+                        guidance_text=f"Answer for prior run's question {q_label}:\n{guidance_text}",
+                        attachments=wire_items,
+                    )
                 next_state = "answered"
                 wait_state = "resolved"
             else:
-                await bridge.send_question_closed(
-                    question_id=worker_qid,
-                    task_id=worker_tid,
-                    reason="request_ended",
-                    recipient_target="agent",
-                    recipient_id=holder.holder_agent_id,
-                    deduplicate_unsent=True,
-                )
+                if same_run:
+                    await bridge.send_question_closed(
+                        question_id=worker_qid,
+                        task_id=worker_tid,
+                        reason="request_ended",
+                        recipient_target="agent",
+                        recipient_id=holder.holder_agent_id,
+                        deduplicate_unsent=True,
+                    )
+                else:
+                    _LOGGER.info(
+                        "Skipped question.closed for coordination wait because asking subtask moved to a new run (F2). "
+                        "event=coordination_question_closed_skipped_new_run worker_question_id=%s worker_task_id=%s",
+                        worker_qid,
+                        worker_tid,
+                    )
                 next_state = "closed"
                 wait_state = "closed"
         else:

@@ -912,15 +912,22 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
     and a UA1_BLOBS outage on a short root logs a warning and continues delegating cleanly."""
 
     from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
+    from custom_agents.runtime_state_store import RuntimeStateStore
+    from custom_agents.thread_records import ThreadRecordStore
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from storage.config import SqliteStorageSettings, StorageSettings
-    from storage.runtime_state_repository import create_runtime_state_repository
     from storage.thread_record_sql import TaskThreadRecordRow, ThreadRecordChanges
 
-    repo = create_runtime_state_repository(
-        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c26.db")))
+    state_store = RuntimeStateStore(
+        storage_settings=StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c26.db")))
+    )
+    repo = state_store._repository
+    real_thread_store = ThreadRecordStore(
+        state_store,
+        team_id="team-1",
+        owner_agent_id="lead-1",
     )
     from datetime import timedelta
     from storage.protocol1_replay_ledger import ReplayAdmission
@@ -1013,7 +1020,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
         bridge = SimpleNamespace(
             agent_id="lead-1",
             team_id="team-1",
-            thread_store=repo,
+            _thread_record_store=lambda: real_thread_store,
             _blob_store=blob_store,
             send_delegated_task_request=_send_del,
         )
