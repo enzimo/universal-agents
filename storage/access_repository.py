@@ -299,12 +299,11 @@ class HeldUseMatch:
       ``allowed_operations`` when set, otherwise ``scope.operation``).
     - With ``broker_claim=False`` (in-process reuse): matches any row when
       ``scope`` is ``None``; otherwise checks ``team_id`` when
-      ``scope.team_id`` is set, and checks ``agent_id``, ``task_id``, and
-      ``person_id`` only on rows that carry a non-null ``agent_id`` (a row with
-      ``agent_id IS NULL`` matches any scope in the same team).
-
-    Person-side one-time grant consumption must define how person-only rows
-    (``agent_id IS NULL``) match before recording them.
+      ``scope.team_id`` is set, and when the row records any of ``agent_id``,
+      ``task_id``, or ``person_id``, requires all three to match ``scope``
+      exactly (including person-only rows where ``agent_id`` is ``None``). A
+      row with ``agent_id``, ``task_id``, and ``person_id`` all ``None``
+      matches any scope in the same team.
     """
 
     scope: GrantUseScope | None = None
@@ -355,7 +354,7 @@ class HeldUseMatch:
             return True
         if scope.team_id is not None and row_team_id != scope.team_id:
             return False
-        if row_agent_id is not None:
+        if row_agent_id is not None or row_task_id is not None or row_person_id is not None:
             if row_agent_id != scope.agent_id:
                 return False
             if row_task_id != scope.task_id:

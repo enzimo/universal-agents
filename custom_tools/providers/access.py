@@ -202,11 +202,21 @@ def _held_level(
     principal: Any,
     target: TargetRefV1,
     task_id: str | None,
-    grants: list[GrantV1],
+    grants: list[GrantV1] | None,
     person_id: str | None,
+    *,
+    agent_type: str | None = None,
 ) -> AccessLevel | None:
     for level in LEVELS_HIGH_FIRST:
-        if requests.service.holds(principal, target, level, task_id=task_id, person_id=person_id, grants=grants):
+        if requests.service.holds(
+            principal,
+            target,
+            level,
+            task_id=task_id,
+            person_id=person_id,
+            agent_type=agent_type,
+            grants=grants,
+        ):
             return level
     return None
 

@@ -105,6 +105,16 @@ def test_a_higher_level_for_one_task_sits_beside_lasting_access() -> None:
             grant("b", AccessLevel.READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
             True,
         ),
+        (
+            grant("a", AccessLevel.FULL, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
+            grant("b", AccessLevel.READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
+            False,
+        ),
+        (
+            grant("a", AccessLevel.FULL),
+            grant("b", AccessLevel.READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
+            True,
+        ),
         # Handing on
         (grant("a"), grant("b", delegation_depth=1), False),
         (
@@ -148,3 +158,57 @@ def test_pending_hand_downs_and_blocks_are_stored_as_they_are() -> None:
     plan = plan_grants([pending, block], [full], tools_in_set)
 
     assert [item.grant_id for item in plan.new] == ["pending", "block"] and not plan.covered
+
+
+def test_concurrent_one_time_grants_keep_each_use_while_reusable_grant_replaces_them() -> None:
+    first = grant("once-1", AccessLevel.READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1)
+    second = grant("once-2", AccessLevel.READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1)
+
+    concurrent = plan_grants([second], [first], tools_in_set)
+    assert [item.grant_id for item in concurrent.new] == ["once-2"]
+    assert concurrent.covered == {}
+    assert concurrent.replaced == {}
+
+    reusable = task("task-grant", AccessLevel.READ, task_id="task-1")
+    upgraded = plan_grants([reusable], [first, second], tools_in_set)
+    assert [item.grant_id for item in upgraded.new] == ["task-grant"]
+    assert upgraded.replaced == {"once-1": "task-grant", "once-2": "task-grant"}
+
+
+def test_for_agent_type_bound_person_one_time_grants_stay_distinct_and_reusable_replaces_them() -> None:
+    user = SubjectRefV1(kind=SubjectKind.USER, id="member-1")
+    g_lead = grant(
+        "p-lead",
+        AccessLevel.READ,
+        subject=user,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+        uses_remaining=1,
+        for_person_id=None,
+        for_agent_type="TeamArchitect",
+    )
+    g_worker = grant(
+        "p-worker",
+        AccessLevel.READ,
+        subject=user,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+        uses_remaining=1,
+        for_person_id=None,
+        for_agent_type="WebResearchAgent",
+    )
+    both = plan_grants([g_worker], [g_lead], tools_in_set)
+    assert [item.grant_id for item in both.new] == ["p-worker"]
+    assert both.replaced == {} and both.covered == {}
+
+    reusable = grant(
+        "p-task",
+        AccessLevel.READ,
+        subject=user,
+        lifetime=GrantLifetime.TASK,
+        task_id="task-1",
+        for_person_id=None,
+    )
+    upgraded = plan_grants([reusable], [g_lead, g_worker], tools_in_set)
+    assert [item.grant_id for item in upgraded.new] == ["p-task"]
+    assert upgraded.replaced == {"p-lead": "p-task", "p-worker": "p-task"}

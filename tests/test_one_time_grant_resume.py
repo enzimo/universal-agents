@@ -62,10 +62,16 @@ ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
 TEAM = "team-1"
 OWNER = PersonPrincipal("user-1", TEAM, ("owner",))
+MEMBER = PersonPrincipal("user-2", TEAM, ("member",))
+RESTRICTED_PERSON = PersonPrincipal("user-3", TEAM, ())
 NOW = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
 WORKER_TYPE = "WebResearchAgent"
 WORKER_ID = f"agent-{WORKER_TYPE}"
-TOOL_IDS = {"set_up_tools": "fn:tool_setup", "apply_change": "fn:changes"}
+TOOL_IDS = {
+    "set_up_tools": "fn:tool_setup",
+    "apply_change": "fn:changes",
+    "open_execution_ssh_session": "fn:execution_control",
+}
 
 pytestmark = pytest.mark.skipif(not BINARY.is_file(), reason="build ua-cedar-authorizer first (cargo build)")
 
@@ -93,6 +99,12 @@ def set_up_tools(tool_context: ToolContext) -> str:
 def apply_change(tool_context: ToolContext) -> str:
     """Apply a staged change once a person approves it."""
     return _wait_for_a_person("apply_change", tool_context)
+
+
+@tool(context=True)
+def open_execution_ssh_session(tool_context: ToolContext) -> str:
+    """Open an SSH session (pauses inside itself for hook/resume testing)."""
+    return _wait_for_a_person("open_execution_ssh_session", tool_context)
 
 
 class ScriptedModel(Model):
@@ -135,20 +147,20 @@ def storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     forget_task_context_keys()
 
 
-def worker(storage: Any) -> SimpleNamespace:
-    """A worker running one task for OWNER, with the task's signed context (as in production)."""
+def worker(storage: Any, *, person: PersonPrincipal = OWNER, task_id: str = "task-1") -> SimpleNamespace:
+    """A worker running one task for ``person``, with the task's signed context (as in production)."""
 
-    signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-1")
+    signed = signed_task_token(person.person_id, team_id=TEAM, roles=person.roles, root_task_id=task_id)
     meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv-1")
     task_manager = SimpleNamespace(
         storage_settings=storage,
-        current_task_id="task-1",
+        current_task_id=task_id,
         get_task_info=lambda _task_id: SimpleNamespace(meta=meta),
         add_task_terminal_callback=lambda _callback: None,
         add_task_release_callback=lambda _callback: None,
     )
     # The turn's calls work for this task; asyncio.run copies the binding (tests.task_work_support).
-    bind_task("task-1")
+    bind_task(task_id)
     return SimpleNamespace(
         id=WORKER_ID,
         named_agent_type=WORKER_TYPE,
@@ -165,17 +177,25 @@ def worker(storage: Any) -> SimpleNamespace:
 def strands_agent(ua_agent: SimpleNamespace, steps: list[list[tuple[str, str]]]) -> Agent:
     return Agent(
         model=ScriptedModel(steps),
-        tools=[set_up_tools, apply_change],
+        tools=[set_up_tools, apply_change, open_execution_ssh_session],
         callback_handler=None,
         hooks=[AccessDecisionHook(ua_agent)],
         tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
     )
 
 
-def give_one_use_tool(
-    storage: Any, ua_agent: SimpleNamespace, tool_id: str, *, level: AccessLevel = AccessLevel.WRITE
+def give_grant(
+    storage: Any,
+    *,
+    subject: SubjectRefV1,
+    tool_id: str,
+    level: AccessLevel = AccessLevel.WRITE,
+    lifetime: GrantLifetime = GrantLifetime.ONE_TIME,
+    task_id: str | None = None,
+    uses: int | None = 1,
+    for_person_id: str | None = None,
 ) -> GrantV1:
-    """The person gives the worker's task one use of ``tool_id``."""
+    """Create a grant on ``tool_id`` as OWNER through AccessService."""
 
     service = AccessService(
         store=AccessRepository(storage), catalog=load_catalog(None), cedar=CedarAccessClient(binary=str(BINARY)), team_id=TEAM
@@ -186,19 +206,36 @@ def give_one_use_tool(
             GrantV1(
                 grant_id="new",
                 team_id=TEAM,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                subject=subject,
                 target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
                 level=level,
-                lifetime=GrantLifetime.ONE_TIME,
-                task_id=ua_agent.work_id,
-                uses_remaining=1,
-                for_person_id=OWNER.person_id,
+                lifetime=lifetime,
+                task_id=task_id if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK} else None,
+                uses_remaining=uses if lifetime is GrantLifetime.ONE_TIME else None,
+                for_person_id=for_person_id,
                 granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
                 created_at_utc=datetime.now(timezone.utc),
             ),
         )
     finally:
         service.cedar.close()
+
+
+def give_one_use_tool(
+    storage: Any, ua_agent: SimpleNamespace, tool_id: str, *, level: AccessLevel = AccessLevel.WRITE
+) -> GrantV1:
+    """The person gives the worker's task one use of ``tool_id``."""
+
+    return give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id=tool_id,
+        level=level,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=OWNER.person_id,
+    )
 
 
 def give_one_use(storage: Any, ua_agent: SimpleNamespace, function: str) -> GrantV1:
@@ -319,6 +356,132 @@ def test_after_a_restart_the_tasks_fresh_call_cannot_use_what_the_paused_call_to
     assert refused(result), result
     assert RAN == ["apply_change:call-1:start"]
     assert uses_taken(storage, grant) == 1
+
+
+@pytest.mark.parametrize(
+    ("function", "person"),
+    [
+        pytest.param("open_execution_ssh_session", MEMBER, id="member-execution-control"),
+        pytest.param("apply_change", RESTRICTED_PERSON, id="apply-change-person-one-time"),
+    ],
+)
+def test_person_one_time_grant_through_hook_spends_once_resumes_and_refuses_second(
+    storage, function: str, person: PersonPrincipal
+) -> None:
+    """A1/A2: Through the real hook and executor, a person one-time grant is spent once, kept on resume, and refused next."""
+
+    RAN.clear()
+    ua_agent = worker(storage, person=person)
+    tool_id = TOOL_IDS[function]
+    give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.TASK,
+        task_id=ua_agent.work_id,
+        uses=None,
+        for_person_id=person.person_id,
+    )
+    person_grant = give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=person.person_id),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+    )
+    agent = strands_agent(ua_agent, [[(function, "call-1")], [(function, "call-2")]])
+
+    paused = asyncio.run(agent.invoke_async("go"))
+
+    assert paused.stop_reason == "interrupt"
+    assert RAN == [f"{function}:call-1:start"]
+    assert AccessRepository(storage).get(person_grant.grant_id).uses_remaining == 0
+
+    resume(agent, paused)
+
+    assert RAN == [f"{function}:call-1:start", f"{function}:call-1:start", f"{function}:call-1:approved"]
+    first_step, later_step = step_results(agent)
+    assert first_step["call-1"]["status"] == "success", first_step["call-1"]
+    assert refused(later_step["call-2"]), later_step["call-2"]
+    assert uses_taken(storage, person_grant) == 1
+
+
+def test_person_one_time_grant_through_hook_refused_spends_nothing_and_lasting_dominates(storage) -> None:
+    """A1: Through the real hook and executor, refusal on either side spends nothing and a lasting person grant dominates."""
+
+    RAN.clear()
+    ua_agent = worker(storage, person=MEMBER)
+    tool_id = TOOL_IDS["open_execution_ssh_session"]
+    worker_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}")
+    member_subject = SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id)
+
+    # 1. Agent lacks access, person holds one-time -> refused, person one-time stays unspent.
+    person_once = give_grant(
+        storage,
+        subject=member_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+    )
+    agent_denied = strands_agent(ua_agent, [[("open_execution_ssh_session", "call-agent-denied")]])
+    asyncio.run(agent_denied.invoke_async("go"))
+    assert refused(step_results(agent_denied)[0]["call-agent-denied"])
+    assert AccessRepository(storage).get(person_once.grant_id).uses_remaining == 1
+    assert uses_taken(storage, person_once) == 0
+
+    # 2. Person lacks access, agent holds one-time -> refused, agent one-time stays unspent.
+    AccessRepository(storage).revoke(
+        person_once.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW
+    )
+    agent_once = give_grant(
+        storage,
+        subject=worker_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=MEMBER.person_id,
+    )
+    person_denied = strands_agent(ua_agent, [[("open_execution_ssh_session", "call-person-denied")]])
+    asyncio.run(person_denied.invoke_async("go"))
+    assert refused(step_results(person_denied)[0]["call-person-denied"])
+    assert AccessRepository(storage).get(agent_once.grant_id).uses_remaining == 1
+    assert uses_taken(storage, agent_once) == 0
+
+    # 3. Lasting person-side (TEAM) grant dominates: person one-time grant stays unspent while call succeeds.
+    person_once_2 = give_grant(
+        storage,
+        subject=member_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+    )
+    give_grant(
+        storage,
+        subject=SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.UNTIL_REVOKED,
+        uses=None,
+    )
+    give_grant(
+        storage,
+        subject=worker_subject,
+        tool_id=tool_id,
+        lifetime=GrantLifetime.TASK,
+        task_id=ua_agent.work_id,
+        uses=None,
+        for_person_id=MEMBER.person_id,
+    )
+    allowed_agent = strands_agent(ua_agent, [[("open_execution_ssh_session", "call-lasting")]])
+    paused = asyncio.run(allowed_agent.invoke_async("go"))
+    assert paused.stop_reason == "interrupt"
+    resume(allowed_agent, paused)
+    assert step_results(allowed_agent)[0]["call-lasting"]["status"] == "success"
+    assert AccessRepository(storage).get(person_once_2.grant_id).uses_remaining == 1
+    assert uses_taken(storage, person_once_2) == 0
 
 
 # -- the store and the access service, on SQLite and PostgreSQL ------------------------------------
@@ -538,3 +701,56 @@ def test_consume_all_atomicity_held_uses_and_concurrent_race(store_settings) -> 
         assert repo.get(g_shared.grant_id).uses_remaining == 0
         assert repo.held_grant_ids("tool_call:a") == frozenset()
         assert repo.held_grant_ids("tool_call:b") == frozenset({g_shared.grant_id})
+
+
+def test_person_and_agent_one_time_grants_consume_atomically_across_stores(store_settings) -> None:
+    """A1/A2: Both SQLite and PostgreSQL atomically consume agent + person one-time grants and keep them on operation_id."""
+
+    from access_control.entities import AgentPrincipal
+
+    ua_agent = worker(store_settings, person=MEMBER)
+    tool_id = "fn:execution_control"
+    agent_grant = give_grant(
+        store_settings,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+        for_person_id=MEMBER.person_id,
+    )
+    person_grant = give_grant(
+        store_settings,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+        tool_id=tool_id,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=ua_agent.work_id,
+        uses=1,
+    )
+    cedar = CedarAccessClient(binary=str(BINARY))
+    try:
+        service = AccessService(
+            store=AccessRepository(store_settings), catalog=load_catalog(None), cedar=cedar, team_id=TEAM
+        )
+        principal = AgentPrincipal(WORKER_ID, WORKER_TYPE, "worker", TEAM, work_id=ua_agent.work_id)
+        resolution = service.catalog.resolve_function("open_execution_ssh_session", {})
+
+        first = service.decide(
+            agent=principal, person=MEMBER, resolution=resolution, task_id=ua_agent.work_id, operation_id="tool_call:both-1"
+        )
+        replay = service.decide(
+            agent=principal, person=MEMBER, resolution=resolution, task_id=ua_agent.work_id, operation_id="tool_call:both-1"
+        )
+        second = service.decide(
+            agent=principal, person=MEMBER, resolution=resolution, task_id=ua_agent.work_id, operation_id="tool_call:both-2"
+        )
+
+        assert first.allowed and set(first.consumed_grant_ids) == {agent_grant.grant_id, person_grant.grant_id}
+        assert replay.allowed and set(replay.consumed_grant_ids) == {agent_grant.grant_id, person_grant.grant_id}
+        assert not second.allowed and not second.consumed_grant_ids
+        assert uses_taken(store_settings, agent_grant) == 1
+        assert uses_taken(store_settings, person_grant) == 1
+        assert AccessRepository(store_settings).get(agent_grant.grant_id).uses_remaining == 0
+        assert AccessRepository(store_settings).get(person_grant.grant_id).uses_remaining == 0
+    finally:
+        cedar.close()

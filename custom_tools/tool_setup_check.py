@@ -102,14 +102,22 @@ def _level(level: str) -> AccessLevel:
 # -- access (authorization on) ---------------------------------------------------------
 
 
-def _side_state(service: Any, principal: Any, target: TargetRefV1, level: AccessLevel, task_id: str | None,
-                person_id: str | None) -> str:
+def _side_state(
+    service: Any,
+    principal: Any,
+    target: TargetRefV1,
+    level: AccessLevel,
+    task_id: str | None,
+    person_id: str | None,
+    *,
+    agent_type: str | None = None,
+) -> str:
     if isinstance(principal, AgentPrincipal):
         if service.holds(principal, target, level, task_id=task_id, person_id=person_id):
             return ALLOWED
         blocked = service.blocks_on(principal, target, task_id=task_id, person_id=person_id)
         return BLOCKED if blocked else NEEDS_REQUEST
-    if service.holds(principal, target, level, task_id=task_id):
+    if service.holds(principal, target, level, task_id=task_id, agent_type=agent_type):
         return ALLOWED
     return BLOCKED if service.blocks_on(principal, target, task_id=task_id) else MISSING
 
@@ -123,9 +131,10 @@ def _access(context: dict[str, Any], tool_id: str, level: AccessLevel, worker_ty
     lead: AgentPrincipal = context["principal"]
     # Access for one task is bound to the request the task works on.
     work_id = lead.work_id
+    person_agent_type = worker_type or lead.agent_type
     access: dict[str, Any] = {
         "team_lead": _side_state(service, lead, target, level, work_id, person.person_id),
-        "person": _side_state(service, person, target, level, work_id, None),
+        "person": _side_state(service, person, target, level, work_id, None, agent_type=person_agent_type),
     }
     if worker_type:
         # The worker's tasks get it from TeamLead, so TeamLead must be able to hand it on.

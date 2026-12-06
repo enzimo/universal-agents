@@ -487,3 +487,65 @@ async def test_gate_tool_setup_check_reports_missing_outdated_and_configured_gat
     assert ready_report["ready"] is True
     assert ready_report["gate"] == {"state": "configured"}
     assert ready_report["known_state"]["state"] == "ready"
+
+
+def test_agent_bound_person_one_time_grant_in_setup_check_and_held_level(world) -> None:
+    """Status lookups pass agent_type so an agent-bound person one-time grant shows as allowed for its agent only."""
+
+    from datetime import datetime, timezone
+
+    from access_control.entities import AgentPrincipal, PersonPrincipal
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_tools.providers.access import _held_level
+    from custom_tools.tool_setup_check import ALLOWED, MISSING, _access, _side_state
+
+    owner = PersonPrincipal("owner-1", TEAM, ("owner",))
+    member = PersonPrincipal("member-1", TEAM, ("member",))
+    lead = AgentPrincipal("agent-lead", "TeamArchitect", "team_lead", TEAM, work_id="work-bound-status")
+    target = TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control")
+
+    worker_bound = world.service.grant_by_person(
+        owner,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+            target=target,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=lead.work_id,
+            uses_remaining=1,
+            for_agent_type="WebResearchAgent",
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner.person_id),
+            created_at_utc=datetime(2026, 11, 2, tzinfo=timezone.utc),
+        ),
+    )
+
+    # _side_state honors agent_type without spending the grant.
+    assert _side_state(world.service, member, target, AccessLevel.WRITE, lead.work_id, None, agent_type="WebResearchAgent") == ALLOWED
+    assert _side_state(world.service, member, target, AccessLevel.WRITE, lead.work_id, None, agent_type="TeamArchitect") == MISSING
+    assert _side_state(world.service, member, target, AccessLevel.WRITE, lead.work_id, None) == MISSING
+
+    # _access uses worker_type when given, otherwise lead.agent_type.
+    ctx = {"service": world.service, "person": member, "principal": lead}
+    for_worker = _access(ctx, "fn:execution_control", AccessLevel.WRITE, "WebResearchAgent")
+    for_lead = _access(ctx, "fn:execution_control", AccessLevel.WRITE, "")
+    assert for_worker["person"] == ALLOWED
+    assert for_lead["person"] == MISSING
+
+    # _held_level passes agent_type to service.holds when evaluating person grants.
+    requests = SimpleNamespace(service=world.service)
+    assert _held_level(requests, member, target, lead.work_id, None, None, agent_type="WebResearchAgent") is AccessLevel.WRITE
+    assert _held_level(requests, member, target, lead.work_id, None, None, agent_type="TeamArchitect") is None
+    assert _held_level(requests, member, target, lead.work_id, None, None) is None
+
+    # Status lookups never consume the one-time grant.
+    assert world.store.get(worker_bound.grant_id).uses_remaining == 1

@@ -602,6 +602,7 @@ class ExecutionAccessGuard:
                 resolution=resolution,
                 task_id=task_id,
                 consume=False,  # a re-check never uses up a one-time grant
+                include_one_time=False,  # held access requires reusable access, never one-time grants
             )
         except ExecutionAuthorizationDenied:
             raise

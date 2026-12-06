@@ -832,3 +832,55 @@ def test_access_v3_section_converts_links_to_account_purpose_on_import(
     assert imported is not None
     assert imported.link_id == "link_github_ana"
     assert imported.purpose is LinkPurpose.ACCOUNT
+
+
+def test_access_v4_transfer_upgrades_to_v5_and_checks_for_agent_type(tmp_path: Path) -> None:
+    """F7: version 4 access exports upgrade to version 5, and unknown for_agent_type is refused."""
+
+    from custom_messages.contracts.access_v2 import GrantLifetime
+    from team_transfer.access import AccessSection as CurrentAccessSection, _check_grant, _Known
+
+    config_path, _datasets = _old_instance(tmp_path)
+
+    class AccessAsV4(CurrentAccessSection):
+        schema_version = 4
+
+    out = tmp_path / "v4.uatransfer"
+    export_team(
+        export_source(config_path),
+        out,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=(SettingsSection(), PeopleSection(), AccessAsV4()),
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+    target = tmp_path / "new"
+    with TransferReader.open(out, PASSPHRASE) as reader:
+        plan = import_team(reader, target, dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "access"}
+    assert outcomes["account_link/link_github_ana"].outcome is RecordOutcome.IMPORT
+
+    known = _Known(
+        tools={"cli:google"},
+        release_tools={},
+        tool_definitions={},
+        tool_sets=set(),
+        agent_types={"TeamArchitect", "WebResearchAgent"},
+        people={"usr_ana", "usr_ben"},
+        protected=(),
+    )
+    bound_unknown = GrantV1(
+        grant_id="g_ot_unknown_agent",
+        team_id=TEAM,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id="usr_ben"),
+        target=TargetRefV1(kind=TargetKind.TOOL, id="cli:google"),
+        level=AccessLevel.READ,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="req-1",
+        uses_remaining=1,
+        granted_by=OWNER,
+        created_at_utc=NOW,
+        for_agent_type="MissingAgent",
+    )
+    assert "MissingAgent" in _check_grant(bound_unknown.model_dump(mode="json"), known)

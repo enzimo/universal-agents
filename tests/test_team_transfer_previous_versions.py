@@ -74,6 +74,9 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # and for 25 taking the default ['hub_and_spoke'] for agent.allowed_topologies.
         if name == "settings":
             allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25))
+        # Access version 4 has a real export/import case in test_team_transfer_access.
+        if name == "access":
+            allowed.add(4)
         assert version in allowed, f"the conversion step from {name} version {version} has no supported export case"
         assert target == sections[name].schema_version
     for name, raw in fixtures.items():

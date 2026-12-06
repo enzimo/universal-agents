@@ -116,7 +116,7 @@
     {
       "filename": "GrantV1.schema.json",
       "model": "GrantV1",
-      "sha256": "603a41505c1d6e10e814e7890d43cc88b1b20878f595a06491277358e1c33e97"
+      "sha256": "3bf0130dade9a81755fc208bc3dc6364b82a9974e521cfd47a2e249bf4e58da6"
     },
     {
       "filename": "DataFolderRecordV1.schema.json",
@@ -282,7 +282,7 @@
         "AccountSharingV1"
       ],
       "record_model": "AccessRecordV1",
-      "schema_version": 4
+      "schema_version": 5
     },
     {
       "name": "objectives",
