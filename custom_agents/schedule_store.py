@@ -1939,6 +1939,7 @@ class ScheduleStore:
         team_id: Optional[str] = None,
         now: Optional[datetime] = None,
         claim_ttl_seconds: int = DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
+        exclude_schedule_ids: tuple[str, ...] = (),
     ) -> Optional[dict]:
         """Claim the earliest due ``fixed_message`` schedule for 0-turn delivery from team_services (A5, C07)."""
 
@@ -1955,6 +1956,7 @@ class ScheduleStore:
                 claimer_id=claimer_id,
                 claim_token=claim_token,
                 team_id=team_id,
+                exclude_schedule_ids=exclude_schedule_ids,
             )
         except Exception as exc:
             self._logger.error(f"Failed to claim next due fixed_message schedule: {exc}")

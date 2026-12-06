@@ -181,7 +181,7 @@ from custom_transport.protocol1.work_blobs import (
     validate_protocol1_media_type,
 )
 from storage.protocol1_durable_repository import DurableOutboxEntry, Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -3050,6 +3050,33 @@ class GatewayProtocol1WorkBridge:
         delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+        raw_notice_id = body.get("notice_id")
+        notice_id = str(raw_notice_id).strip() if isinstance(raw_notice_id, str) and raw_notice_id.strip() else ""
+        notice_admission: Optional[ReplayAdmission] = None
+        if notice_id:
+            # C38: Deduplicate person.notify by deterministic notice_id across retried frames
+            # (e.g. team_services crash between outbox enqueue and update_after_fire).
+            notice_admission = ReplayAdmission(
+                receiver_scope=delivery.admission.receiver_scope,
+                installation=delivery.admission.installation,
+                runtime="notice_dedupe",
+                membership_epoch=0,
+                message_id=f"person.notify:notice:{notice_id}",
+                kind="person.notify.notice",
+                frame_digest=delivery.admission.frame_digest,
+                idempotency_key=f"person.notify:notice:{notice_id}",
+                admitted_at_utc=delivery.admission.admitted_at_utc,
+                keep_until_utc=delivery.admission.keep_until_utc,
+            )
+            if self._replay_ledger.lookup(notice_admission.replay_key) is not None:
+                self._logger.info(
+                    "Gateway skipped duplicate person.notify with already-delivered notice_id. "
+                    "event=gateway_edge_person_notify_duplicate_notice notice_id=%s message_id=%s",
+                    notice_id,
+                    verified.frame.message_id,
+                )
+                self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+                return ReplayStatus.DUPLICATE
         is_lead, is_team_services, _ = _sender_role_flags(verified)
         reason_obj = body.get("reason")
         if (
@@ -3181,6 +3208,8 @@ class GatewayProtocol1WorkBridge:
             attachments=staged_attachments,
         )
         await self._manager_client.handle_response(envelope)
+        if notice_admission is not None:
+            self._replay_ledger.record_standalone(notice_admission)
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
     def _verify_lead_person_request(

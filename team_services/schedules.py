@@ -153,6 +153,7 @@ class ScheduleOperations:
         self._logger = logger
         self._blobs = blobs
         self._on_schedule_installed = on_schedule_installed
+        self._on_fixed_message_changed: Optional[Callable[[], None]] = None
         self._conversations = conversations
         self._install_defaults = install_defaults or ScheduleInstallDefaults()
         storage_settings = getattr(store, "_storage_settings", None)
@@ -170,6 +171,11 @@ class ScheduleOperations:
                 else None
             )
         )
+
+    def set_on_fixed_message_changed(self, callback: Optional[Callable[[], None]]) -> None:
+        """Register a wake callback triggered when a ``fixed_message`` schedule is installed or resumed (C34)."""
+
+        self._on_fixed_message_changed = callback
 
     def family(self) -> OperationFamily:
         return OperationFamily({kind: self.handle for kind in SCHEDULE_KINDS}, frozenset(SCHEDULE_KINDS),
@@ -274,8 +280,11 @@ class ScheduleOperations:
                                        person.person_id)
                 return _message("runtime_error", "The schedules could not be listed.")
         assert once is not None
-        return once.run(lambda: self._change(person, action, body, once.outcome, cancelled),
-                        refusal_for=lambda error: self._refusal(person, action, body, error))
+        reply = once.run(lambda: self._change(person, action, body, once.outcome, cancelled),
+                         refusal_for=lambda error: self._refusal(person, action, body, error))
+        if action == "resume" and reply.get("outcome") == "ok" and self._on_fixed_message_changed is not None:
+            self._on_fixed_message_changed()
+        return reply
 
     # -- install ----------------------------------------------------------------------
 
@@ -578,7 +587,32 @@ class ScheduleOperations:
                 raise ScheduleInstallRefused("invalid_request", "Fixed reminder text must not be empty.")
             raw_attachments = action_spec.get("attachments")
             if isinstance(raw_attachments, list) and raw_attachments:
-                fixed_message_attachments = [dict(item) for item in raw_attachments if isinstance(item, dict)]
+                candidate_attachments = [dict(item) for item in raw_attachments if isinstance(item, dict)]
+                if len(candidate_attachments) != len(raw_attachments):
+                    raise ScheduleInstallRefused(
+                        "invalid_request",
+                        "Each fixed_message attachment must be a valid attachment object.",
+                    )
+                # C37: Validate attachments against person.notify schema at install time so
+                # malformed attachments are refused up front and can never break the runner.
+                try:
+                    notify_adapter, _ = body_model("person.notify")
+                    notify_adapter.validate_python(
+                        {
+                            "notice_id": "validate_attachment",
+                            "recipient": {"type": "person", "delivery_ref": "validate_ref"},
+                            "text": "validate",
+                            "urgency": "normal",
+                            "reason": {"source": "code", "code": "fixed_reminder"},
+                            "attachments": candidate_attachments,
+                        }
+                    )
+                except Exception as exc:
+                    raise ScheduleInstallRefused(
+                        "invalid_request",
+                        f"Invalid fixed_message attachment: {exc}",
+                    ) from exc
+                fixed_message_attachments = candidate_attachments
             instruction = fixed_message_text.strip()
         else:
             instruction_content = action_spec["instruction"]
@@ -927,6 +961,8 @@ class ScheduleOperations:
             command_outcome=_capturing(outcome, replies),
         )
         captured.append(result)
+        if schedule.action_type == "fixed_message" and self._on_fixed_message_changed is not None:
+            self._on_fixed_message_changed()
         self._logger.info(
             "Installed schedule via schedules.install. event=team_schedule_installed schedule_id=%s "
             "mode=%s state=%s person=%s from_gateway=%s owner_vouched=%s",

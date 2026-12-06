@@ -536,8 +536,8 @@ class GatewayScheduleApplication:
                 worker_payload["agent_id"] = str(current.worker["agent_id"])
             if worker_payload:
                 body["worker"] = worker_payload
-        elif caller.session is not None and self._delivery_refs is not None:
-            body["deliver_to"] = {"delivery_ref": self._delivery_refs.ref(caller.session.session_key)}
+        # C39: Leave deliver_to out of the toggle body so team_services preserves the schedule's
+        # original delivery_ref (toggling from another chat/web session never reroutes the schedule).
         reply = await self._team_commands.request("schedules.install", body, person_id=caller.person)
         if reply.get("outcome") != "ok":
             raise ScheduleControlRefused(

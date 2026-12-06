@@ -118,6 +118,14 @@ class StructuredScheduledMessagePayload(BaseModel):
         description="The new schedule's id, assigned by the runtime; never chosen by a model.",
     )
     payload: StructuredTaskPayload = Field(description="Required. The task to run when the schedule fires.")
+    action_type: Literal["task", "fixed_message"] = Field(
+        default="task",
+        description="'fixed_message' for 0-turn plain reminders or 'task' for agent turns.",
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Plain reminder text sent directly by team_services when action_type='fixed_message'.",
+    )
     interval_ms: Optional[int] = Field(
         default=None,
         description="Optional fixed repeat interval in milliseconds.",
@@ -206,6 +214,10 @@ Choose exactly the action that matches the turn:
 - To create a schedule, use `action_type="schedule_message"` with
   `actions[].scheduled_message`, followed by `task_response` to confirm it,
   or an action that waits for a result. A schedule cannot finish a task turn.
+  For plain reminders that need no model turn (for example, "remind me to call
+  the bank at 9"), set `fixed_message_text` (defaults `action_type` to
+  `"fixed_message"` with 0 model turns; omit `payload`). Use `action_type="task"`
+  with `payload` only when an agent must inspect, search, or act when fired.
   This action only creates a new schedule. To change, pause, resume, turn off
   or remove an existing one, use the schedule tools.
 {credential_guidance}
@@ -870,7 +882,21 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
 
     model_config = ConfigDict(extra="forbid")
 
-    payload: ModelTaskRequestPayload = Field(description="Task to run when fired.")
+    payload: Optional[ModelTaskRequestPayload] = Field(
+        default=None,
+        description="Task to run when fired (required when action_type='task'; omit for plain fixed_message reminders).",
+    )
+    action_type: Optional[Literal["task", "fixed_message"]] = Field(
+        default=None,
+        description=(
+            "Use 'fixed_message' for plain reminders that need no model turn (default when "
+            "fixed_message_text is provided without payload); use 'task' when an agent turn must run."
+        ),
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Plain reminder text delivered directly with 0 model turns when action_type='fixed_message'.",
+    )
     interval_ms: Optional[int] = Field(
         default=None,
         description="Repeat interval in ms.",
@@ -897,6 +923,26 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         description="Optional team-lead pre-approved code-only decisions for runs of this schedule.",
     )
 
+    @model_validator(mode="after")
+    def _validate_schedule_action(self) -> "ModelScheduledMessagePayload":
+        resolved_type = self._resolved_action_type()
+        if resolved_type == "fixed_message":
+            text = (self.fixed_message_text or "").strip() or (
+                self.payload.problem_statement.strip() if self.payload is not None else ""
+            )
+            if not text:
+                raise ValueError("fixed_message schedules require non-empty fixed_message_text.")
+        elif self.payload is None:
+            raise ValueError("task schedules require payload (or provide fixed_message_text for a plain reminder).")
+        return self
+
+    def _resolved_action_type(self) -> Literal["task", "fixed_message"]:
+        if self.action_type is not None:
+            return self.action_type
+        if (self.fixed_message_text or "").strip() and self.payload is None:
+            return "fixed_message"
+        return "task"
+
     def to_structured_scheduled_message_payload(self) -> StructuredScheduledMessagePayload:
         # The runtime names the new schedule before the outbox saves the action,
         # so running the saved action again finds the schedule it created
@@ -906,9 +952,38 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         normalized_decisions = (
             normalize_model_decisions_ahead(self.decisions_ahead) if self.decisions_ahead else None
         )
+        resolved_type = self._resolved_action_type()
+        if resolved_type == "fixed_message":
+            reminder_text = (self.fixed_message_text or "").strip() or (
+                self.payload.problem_statement.strip() if self.payload is not None else ""
+            )
+            task_payload = (
+                self.payload.to_structured_task_payload()
+                if self.payload is not None
+                else StructuredTaskPayload(
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement=reminder_text,
+                )
+            )
+            return StructuredScheduledMessagePayload(
+                schedule_id=new_schedule_id(),
+                payload=task_payload,
+                action_type="fixed_message",
+                fixed_message_text=reminder_text,
+                interval_ms=self.interval_ms,
+                cron_expression=self.cron_expression,
+                repeat_count=self.repeat_count,
+                next_fire_at=self.next_fire_at,
+                created_at=self.created_at,
+                enabled=self.enabled,
+                decisions_ahead=normalized_decisions or None,
+            )
+        assert self.payload is not None
         return StructuredScheduledMessagePayload(
             schedule_id=new_schedule_id(),
             payload=self.payload.to_structured_task_payload(),
+            action_type="task",
+            fixed_message_text=None,
             interval_ms=self.interval_ms,
             cron_expression=self.cron_expression,
             repeat_count=self.repeat_count,

@@ -979,21 +979,27 @@ class SqliteScheduleRepository(_RelationalScheduleRepository):
         claimer_id: str,
         claim_token: str,
         team_id: Optional[str] = None,
+        exclude_schedule_ids: tuple[str, ...] = (),
     ) -> Optional[dict[str, Any]]:
         """Atomically claim the earliest due ``fixed_message`` schedule for 0-turn delivery in team_services (A5, C07)."""
 
-        params: tuple[Any, ...] = (now_iso, now_iso, now_iso, now_iso)
+        params: list[Any] = [now_iso, now_iso, now_iso, now_iso]
+        where_sql = self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)
         if team_id is not None:
-            params = (*params, team_id)
+            params.append(team_id)
+        if exclude_schedule_ids:
+            placeholders = ", ".join(self._dialect.bind for _ in exclude_schedule_ids)
+            where_sql = f"{where_sql} AND schedule_id NOT IN ({placeholders})"
+            params.extend(exclude_schedule_ids)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 f"""
                 SELECT * FROM scheduled_messages
-                 WHERE {self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)}
+                 WHERE {where_sql}
                  ORDER BY next_fire_at ASC LIMIT 1
                 """,
-                params,
+                tuple(params),
             ).fetchone()
             if row is None:
                 conn.commit()
@@ -1183,21 +1189,27 @@ class PostgresScheduleRepository(_RelationalScheduleRepository):
         claimer_id: str,
         claim_token: str,
         team_id: Optional[str] = None,
+        exclude_schedule_ids: tuple[str, ...] = (),
     ) -> Optional[dict[str, Any]]:
         """Atomically claim the earliest due ``fixed_message`` schedule for 0-turn delivery in team_services (A5, C07)."""
 
-        params: tuple[Any, ...] = (now_iso, now_iso, now_iso, now_iso)
+        params: list[Any] = [now_iso, now_iso, now_iso, now_iso]
+        where_sql = self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)
         if team_id is not None:
-            params = (*params, team_id)
+            params.append(team_id)
+        if exclude_schedule_ids:
+            placeholders = ", ".join(self._dialect.bind for _ in exclude_schedule_ids)
+            where_sql = f"{where_sql} AND schedule_id NOT IN ({placeholders})"
+            params.extend(exclude_schedule_ids)
         with self._connect() as conn:
             row = conn.execute(
                 f"""
                 SELECT * FROM scheduled_messages
-                 WHERE {self._fixed_message_claim_eligibility_sql(filter_team=team_id is not None)}
+                 WHERE {where_sql}
                  ORDER BY next_fire_at ASC LIMIT 1
                  FOR UPDATE SKIP LOCKED
                 """,
-                params,
+                tuple(params),
             ).fetchone()
             if row is None:
                 conn.commit()

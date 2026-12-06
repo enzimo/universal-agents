@@ -840,7 +840,7 @@ async def test_gateway_schedule_action_type_toggle_preserves_long_text_and_enfor
         sessions=SimpleNamespace(),  # type: ignore[arg-type]
         request_context=_FakeReqContext(),  # type: ignore[arg-type]
         delivery=SimpleNamespace(),  # type: ignore[arg-type]
-        manager=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_id="lead-1"),  # type: ignore[arg-type]
         team_commands=_DirectTeamCommands(),  # type: ignore[arg-type]
         id_generator=SimpleNamespace(),  # type: ignore[arg-type]
     )
@@ -901,3 +901,469 @@ def test_create_scheduled_job_explicit_action_type_and_plain_reminder_default() 
         assert isinstance(res_bad, dict) and "action_type must be" in json.dumps(res_bad)
     finally:
         set_agent_ref(prev_agent)
+
+
+@pytest.mark.asyncio
+async def test_c34_fixed_message_runner_dedicated_loop_fires_promptly_via_scheduler_family(tmp_path: Path) -> None:
+    """C34: FixedMessageScheduleRunner runs on its own SchedulerOperations.family().runners loop (not 30-min upkeep)."""
+    import asyncio
+    from team_services.scheduler import SchedulerOperations
+
+    storage = _sqlite_settings(tmp_path, "c34_loop.db")
+    store = ScheduleStore(storage_settings=storage)
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    past = (now - timedelta(seconds=10)).isoformat()
+
+    sched = ScheduledMessage(
+        schedule_id="sched_c34_fast",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Prompt reminder!",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Prompt reminder!"),
+        payload_meta=MessageMeta(
+            conversation_id="conv_c34",
+            gateway_context=GatewayContext(delivery_ref=DELIVERY_REF_EX, canonical_user_id="user-alice"),
+        ),
+        repeat_count=1,
+        next_fire_at=past,
+        claim_team_id=TEAM_EX,
+    )
+    store.add(sched)
+
+    js = _FakeJetStream()
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_id,
+        clock=lambda: now,
+    )
+    scheduler_ops = SchedulerOperations(
+        store,
+        SimpleNamespace(),  # type: ignore[arg-type]
+        TEAM_EX,
+        identity_fn=lambda: ts_id,
+        verifier_fn=lambda: None,
+        heartbeat_store_fn=lambda: SimpleNamespace(),  # type: ignore[arg-type]
+        clock=lambda: now,
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, exception=lambda *a, **k: None),  # type: ignore[arg-type]
+    )
+    runner = FixedMessageScheduleRunner(
+        store=store,
+        team_id=TEAM_EX,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        edges_fn=lambda: ("edge_main",),
+        clock=lambda: now,
+        poll_interval_seconds=0.05,
+    )
+    scheduler_ops.set_fixed_message_runner(runner)
+
+    fam = scheduler_ops.family()
+    assert fam.run is not None
+
+    stop = asyncio.Event()
+    task = asyncio.create_task(fam.run(stop))
+    try:
+        for _ in range(40):
+            if js.published:
+                break
+            await asyncio.sleep(0.02)
+        assert len(js.published) == 1
+        frame = json.loads(js.published[0][1].decode("utf-8"))
+        assert frame["kind"] == "person.notify"
+        assert frame["body"]["text"] == "Prompt reminder!"
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_c37_broken_fixed_message_row_does_not_starve_good_row_and_bad_attachments_refused(tmp_path: Path) -> None:
+    """C37: One broken fixed_message row (earlier due time, missing delivery_ref) never blocks later valid reminders."""
+    storage = _sqlite_settings(tmp_path, "c37_iso.db")
+    store = ScheduleStore(storage_settings=storage)
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+
+    # Broken row due EARLIER (missing delivery_ref)
+    broken = ScheduledMessage(
+        schedule_id="sched_c37_broken",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Broken reminder with no route",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Broken reminder with no route"),
+        payload_meta=MessageMeta(
+            conversation_id="conv_broken",
+            gateway_context=GatewayContext(delivery_ref=None, canonical_user_id="user-alice"),
+        ),
+        repeat_count=1,
+        next_fire_at=(now - timedelta(minutes=5)).isoformat(),
+        claim_team_id=TEAM_EX,
+    )
+    # Valid row due LATER
+    good = ScheduledMessage(
+        schedule_id="sched_c37_good",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Valid reminder still fires!",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Valid reminder still fires!"),
+        payload_meta=MessageMeta(
+            conversation_id="conv_good",
+            gateway_context=GatewayContext(delivery_ref=DELIVERY_REF_EX, canonical_user_id="user-alice"),
+        ),
+        repeat_count=1,
+        next_fire_at=(now - timedelta(minutes=1)).isoformat(),
+        claim_team_id=TEAM_EX,
+    )
+    store.add(broken)
+    store.add(good)
+
+    js = _FakeJetStream()
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_id,
+        clock=lambda: now,
+    )
+    runner = FixedMessageScheduleRunner(
+        store=store,
+        team_id=TEAM_EX,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        edges_fn=lambda: ("edge_main",),
+        clock=lambda: now,
+    )
+    delivered = await runner.run_due_pass()
+    assert delivered == ["sched_c37_good"]
+    assert len(js.published) == 1
+    frame = json.loads(js.published[0][1].decode("utf-8"))
+    assert frame["body"]["text"] == "Valid reminder still fires!"
+
+    # Also verify malformed fixed_message attachments are refused at schedules.install time!
+    ops = ScheduleOperations(
+        store,
+        SimpleNamespace(),  # type: ignore[arg-type]
+        None,
+        lambda _p: True,
+        lambda: now,
+        SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None),  # type: ignore[arg-type]
+        install_defaults=ScheduleInstallDefaults(instance_name="inst", lead_agent_type="TeamArchitect"),
+    )
+    person = CommandPerson(person_id="user-alice", team_id=TEAM_EX, roles=("member",))
+    actor = InstallActorCheck(
+        person=person,
+        person_id="user-alice",
+        from_gateway=True,
+        from_agent=False,
+        is_lead_host=False,
+        session_agent_role=None,
+        owner_vouched=True,
+        reason="",
+    )
+    bad_attach_body: dict[str, Any] = {
+        "request_id": "req_bad_att",
+        "schedule_id": "sched_bad_att",
+        "mode": "create",
+        "management_class": "user",
+        "timing": {"kind": "interval", "interval_ms": 3600_000},
+        "enabled": True,
+        "action": {
+            "type": "fixed_message",
+            "text": {"type": "inline", "text": "Hi"},
+            "attachments": [{"not_a_valid_field": 123}],
+        },
+        "deliver_to": {"delivery_ref": DELIVERY_REF_EX, "time_zone": "UTC"},
+    }
+    with pytest.raises(ScheduleInstallRefused) as att_exc:
+        ops._build_schedule_from_install(actor, bad_attach_body, resolved_instruction=None)
+    assert att_exc.value.outcome == "invalid_request"
+
+
+@pytest.mark.asyncio
+async def test_c38_crash_before_update_after_fire_deduplicates_at_gateway_by_notice_id(tmp_path: Path) -> None:
+    """C38: Crash after outbox enqueue before update_after_fire yields a retry frame with same notice_id; gateway delivers ONCE."""
+    storage = _sqlite_settings(tmp_path, "c38_dedupe.db")
+    store = ScheduleStore(storage_settings=storage)
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    past = (now - timedelta(minutes=1)).isoformat()
+
+    sched = ScheduledMessage(
+        schedule_id="sched_c38_once",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Exactly-once reminder!",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Exactly-once reminder!"),
+        payload_meta=MessageMeta(
+            conversation_id="conv_c38",
+            gateway_context=GatewayContext(delivery_ref=DELIVERY_REF_EX, canonical_user_id="user-alice"),
+        ),
+        repeat_count=1,
+        next_fire_at=past,
+        claim_team_id=TEAM_EX,
+    )
+    store.add(sched)
+
+    js = _FakeJetStream()
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_id,
+        clock=lambda: now,
+    )
+
+    # Crash simulation: first pass fails right at update_after_fire AFTER enqueue_and_publish succeeded!
+    orig_update = store.update_after_fire
+    crashed = {"done": False}
+
+    def _crash_once(*args: Any, **kwargs: Any) -> Any:
+        if not crashed["done"]:
+            crashed["done"] = True
+            # Release claim to simulate claim expiry after crash without advancing next_fire_at.
+            store.release_claim(
+                "sched_c38_once",
+                claim_token=kwargs.get("claim_token"),
+                claimer_agent_id=kwargs.get("claimer_agent_id"),
+            )
+            raise RuntimeError("simulated crash before advance")
+        return orig_update(*args, **kwargs)
+
+    store.update_after_fire = _crash_once  # type: ignore[method-assign]
+    runner = FixedMessageScheduleRunner(
+        store=store,
+        team_id=TEAM_EX,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        edges_fn=lambda: ("edge_main",),
+        clock=lambda: now,
+    )
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await runner.run_due_pass()
+
+    # Second pass retries and advances; both published frames carry identical deterministic notice_id.
+    delivered = await runner.run_due_pass()
+    assert delivered == ["sched_c38_once"]
+    assert len(js.published) == 2
+    f1 = json.loads(js.published[0][1].decode("utf-8"))
+    f2 = json.loads(js.published[1][1].decode("utf-8"))
+    assert f1["message_id"] != f2["message_id"]
+    assert f1["body"]["notice_id"] == f2["body"]["notice_id"]
+
+    # Deliver BOTH frames through GatewayProtocol1WorkBridge -> person receives EXACTLY ONE reminder!
+    gw_replay = Protocol1ReplayLedger(storage, receiver_scope="gateway:c38_edge")
+    delivered_envelopes: list[Any] = []
+
+    class _FakeManagerClient:
+        async def handle_response(self, envelope: Any) -> None:
+            delivered_envelopes.append(envelope)
+
+    from assistant_gateway.domain.sessions import SessionRecord
+
+    session_rec = SessionRecord(
+        session_key="webchat:alice",
+        session_alias="alice",
+        conversation_id="conv_c38",
+        last_task_id=None,
+        manager_agent_id=None,
+        channel_name="webchat",
+        user_id="alice",
+        chat_id="chat-1",
+        thread_id=None,
+        status="active",
+        created_at=now.isoformat(),
+        updated_at=now.isoformat(),
+        owner_canonical_user_id="user-alice",
+    )
+    resolved_target = ResolvedProtocol1Delivery(
+        session_key="webchat:alice",
+        session=session_rec,
+        delivery_ref=DELIVERY_REF_EX,
+        conversation_id="conv_c38",
+        correlation_id="corr-c38",
+        scheduled_job_id="sched_c38_once",
+        original_message_id=None,
+        owner_canonical_user_id="user-alice",
+        request_record=None,
+    )
+    bridge = GatewayProtocol1WorkBridge(
+        team_id=TEAM_EX,
+        edge_ids=("edge_main",),
+        outbox=outbox,
+        replay_ledger=gw_replay,
+        projection=SimpleNamespace(resolve_protocol1_delivery=lambda **_k: resolved_target),  # type: ignore[arg-type]
+        requests=SimpleNamespace(get_by_task_id=lambda _tid: None),  # type: ignore[arg-type]
+        manager_client=_FakeManagerClient(),  # type: ignore[arg-type]
+        identity_provider=lambda: ts_id,
+        admin_targets_resolver=lambda: (),
+        clock=lambda: now,
+    )
+
+    def _to_delivery(raw_frame: dict[str, Any]) -> DurableDelivery:
+        mid = raw_frame["message_id"]
+        frame = SimpleNamespace(
+            message_id=mid,
+            kind="person.notify",
+            issuer=SimpleNamespace(installation=INSTALL_EX, team=TEAM_EX, runtime="rt_ts", agent=None, session=None),
+            audience=SimpleNamespace(installation=INSTALL_EX, team=TEAM_EX, target="edge", id="edge_main"),
+            causation_id=None,
+            idempotency_key=f"person.notify:{mid}",
+            issued_at=format_timestamp(now),
+            expires_at=format_timestamp(now + timedelta(hours=1)),
+        )
+        verified = SimpleNamespace(
+            frame=frame,
+            raw=raw_frame,
+            certificate=SimpleNamespace(installation=INSTALL_EX, roles=("team_services",)),
+            session=None,
+            authority=None,
+        )
+        admission = ReplayAdmission(
+            receiver_scope="gateway:c38_edge",
+            installation=INSTALL_EX,
+            runtime="rt_ts",
+            membership_epoch=1,
+            message_id=mid,
+            kind="person.notify",
+            frame_digest="0" * 64,
+            idempotency_key=f"person.notify:{mid}",
+            admitted_at_utc=now,
+            keep_until_utc=now + timedelta(hours=1),
+        )
+        return DurableDelivery(verified=verified, admission=admission, message=None, stored_at=now, arrived_on="work.edge.edge_main")  # type: ignore[arg-type]
+
+    assert await bridge.handle_edge_delivery(_to_delivery(f1)) is ReplayStatus.NEW
+    assert await bridge.handle_edge_delivery(_to_delivery(f2)) is ReplayStatus.DUPLICATE
+    assert len(delivered_envelopes) == 1
+
+
+@pytest.mark.asyncio
+async def test_c39_toggle_from_different_session_preserves_original_delivery_ref(tmp_path: Path) -> None:
+    """C39: Toggling a chat-app schedule from a different web session never overwrites its original delivery_ref."""
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.schedule_management import GatewayScheduleApplication, GatewayScheduleSettings
+    from custom_agents.schedule_store import schedule_record_digest
+    from storage.operation_outcomes import CommandOutcome
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    store = ScheduleStore(storage_settings=_sqlite_settings(tmp_path, "c39_dref.db"))
+    ops = ScheduleOperations(
+        store,
+        SimpleNamespace(),  # type: ignore[arg-type]
+        None,
+        lambda _p: True,
+        lambda: now,
+        SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None),  # type: ignore[arg-type]
+        install_defaults=ScheduleInstallDefaults(instance_name="inst", lead_agent_type="TeamArchitect"),
+    )
+    alice = CommandPerson(person_id="user-alice", team_id=TEAM_EX, roles=("member",))
+    orig_ref = "dr_OriginalTelegramChatRef"
+    web_ref = "dr_DifferentWebChatRef"
+
+    store.add(
+        ScheduledMessage(
+            schedule_id="sched_c39_1",
+            management_class=ScheduleManagementClass.USER,
+            action_type="task",
+            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Check calendar"),
+            payload_meta=MessageMeta(
+                conversation_id="conv_telegram",
+                gateway_context=GatewayContext(delivery_ref=orig_ref, canonical_user_id="user-alice"),
+            ),
+            interval_ms=3600_000,
+            next_fire_at=(now + timedelta(hours=1)).isoformat(),
+            claim_team_id=TEAM_EX,
+            claim_named_agent_type="TeamArchitect",
+        )
+    )
+
+    class _DirectTeamCommands:
+        async def request(self, kind: str, body: dict[str, Any], *, person_id: str) -> dict[str, Any]:
+            if kind == "schedules.list":
+                rows = [ops._wire_schedule(s, alice) for s in store.list_scheduled_messages(team_id=TEAM_EX)]
+                return {"outcome": "ok", "schedules": rows, "total": len(rows)}
+            if kind == "schedules.install":
+                assert "deliver_to" not in body, "C39: toggle must not send deliver_to"
+                actor = InstallActorCheck(
+                    person=alice,
+                    person_id=alice.person_id,
+                    from_gateway=True,
+                    from_agent=False,
+                    is_lead_host=False,
+                    session_agent_role=None,
+                    owner_vouched=True,
+                    reason="",
+                )
+                outcome = CommandOutcome(
+                    team_id=TEAM_EX,
+                    retry_key=f"req_{uuid.uuid4().hex[:8]}",
+                    person_id=alice.person_id,
+                    kind="schedules.install",
+                    body_digest="0" * 64,
+                    now=now,
+                    reply_for=lambda write: {"outcome": "ok", "schedule_id": write.result.schedule_id, "state": write.result.state},
+                )
+                return ops._install(actor, body, outcome, None, resolved_instruction=None, captured=[])
+            raise AssertionError(kind)
+
+    web_session = SimpleNamespace(
+        session_key="webchat:alice",
+        channel_name="webchat",
+        user_id="alice",
+        chat_id="web",
+        thread_id=None,
+        owner_canonical_user_id="user-alice",
+    )
+    app = GatewayScheduleApplication(
+        settings=GatewayScheduleSettings(
+            instance_name="inst",
+            response_route="gw",
+            user_display_name="Alice",
+            request_timezone="UTC",
+            default_session_key="webchat:alice",
+            default_owner_canonical_user_id="user-alice",
+            manager_unavailable_text="down",
+        ),
+        sessions=SimpleNamespace(resolve_session=lambda **_k: web_session),  # type: ignore[arg-type]
+        request_context=SimpleNamespace(
+            users_enabled=True,
+            canonical_user_id=lambda route: route.canonical_user_id,
+            manager_principal=lambda route: SimpleNamespace(canonical_user_id=route.canonical_user_id),
+        ),  # type: ignore[arg-type]
+        delivery=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(manager_id="lead-1"),  # type: ignore[arg-type]
+        team_commands=_DirectTeamCommands(),  # type: ignore[arg-type]
+        id_generator=SimpleNamespace(),  # type: ignore[arg-type]
+        delivery_refs=SimpleNamespace(ref=lambda _sk: web_ref),  # type: ignore[arg-type]
+    )
+    route = GatewayRequestRoute(channel_name="webchat", user_id="alice", canonical_user_id="user-alice")
+    digest = schedule_record_digest(store.get_scheduled_message("sched_c39_1"))  # type: ignore[arg-type]
+    assert await app.switch_to_fixed_message(
+        "sched_c39_1", route=route, session_key="webchat:alice", expected_record_digest=digest
+    )
+    updated = store.get_scheduled_message("sched_c39_1")
+    assert updated is not None
+    assert updated.action_type == "fixed_message"
+    assert updated.payload_meta is not None and updated.payload_meta.gateway_context is not None
+    assert updated.payload_meta.gateway_context.delivery_ref == orig_ref
+
+
+def test_c40_structured_schedule_message_action_defaults_plain_reminder_to_fixed_message() -> None:
+    """C40: ModelScheduledMessagePayload creates a 0-turn fixed_message ScheduledMessage for plain reminders."""
+    from custom_agents.structured_llm_messages import ModelScheduledMessagePayload
+
+    model_payload = ModelScheduledMessagePayload(
+        fixed_message_text="Call the bank at 9:00 AM.",
+        cron_expression="0 9 * * *",
+        repeat_count=1,
+    )
+    structured = model_payload.to_structured_scheduled_message_payload()
+    assert structured.action_type == "fixed_message"
+    assert structured.fixed_message_text == "Call the bank at 9:00 AM."
+    sched = structured.to_scheduled_message()
+    assert sched.action_type == "fixed_message"
+    assert sched.fixed_message_text == "Call the bank at 9:00 AM."
+    assert sched.payload.problem_statement == "Call the bank at 9:00 AM."

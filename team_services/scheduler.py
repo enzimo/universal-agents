@@ -159,7 +159,7 @@ class SchedulerOperations:
         self._fixed_message_runner: Optional["FixedMessageScheduleRunner"] = None
 
     def set_fixed_message_runner(self, runner: Optional["FixedMessageScheduleRunner"]) -> None:
-        """Attach the 0-turn fixed-message schedule runner executed on scheduler upkeep passes (A5, C07)."""
+        """Attach the dedicated 0-turn fixed-message runner loop (A5, C07, C34)."""
 
         self._fixed_message_runner = runner
 
@@ -169,15 +169,22 @@ class SchedulerOperations:
             side_by_side=frozenset(SCHEDULER_KINDS),
             upkeep=self.maintain_permits,
             prepare=self.maintain_permits,
+            run=self._run_fixed_messages,
             address=SCHEDULER_ADDRESS,
         )
 
+    async def _run_fixed_messages(self, stop: asyncio.Event) -> None:
+        """Dedicated background loop for 0-turn ``fixed_message`` reminders (C34)."""
+
+        if self._fixed_message_runner is None:
+            await stop.wait()
+            return
+        await self._fixed_message_runner.run(stop)
+
     async def maintain_permits(self) -> None:
-        """Issue or renew standing schedule permits and deliver due 0-turn fixed_message schedules."""
+        """Issue or renew standing schedule permits (isolated from fixed_message reminders, C34)."""
 
         await asyncio.to_thread(self.renew_permits)
-        if self._fixed_message_runner is not None:
-            await self._fixed_message_runner.run_due_pass()
 
     async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
         cancelled = Event()
@@ -718,14 +725,18 @@ class SchedulerOperations:
         )
 
 
-class FixedMessageScheduleRunner:
-    """Delivers due ``action_type='fixed_message'`` schedules directly from ``team_services`` (A5, C07).
+FIXED_MESSAGE_POLL_INTERVAL_SECONDS = 2.0
 
-    Sends a signed durable ``person.notify`` (``reason={"source": "code", "code": "fixed_reminder"}``)
+
+class FixedMessageScheduleRunner:
+    """Delivers due ``action_type='fixed_message'`` schedules directly from ``team_services`` (A5, C07, C34).
+
+    Runs on its own short-interval loop (independent of 30-minute permit renewal),
+    sends a signed durable ``person.notify`` (``reason={"source": "code", "code": "fixed_reminder"}``)
     to the schedule's ``delivery_ref`` without issuing a ``task.request``, starting any agent,
-    or taking any model turn. Reuses the shared stopped/retimed/inactive-owner firing checks
-    with deterministic ``notice_id`` per ``(schedule_id, next_fire_at)`` enqueued BEFORE
-    ``update_after_fire`` so retries are idempotent at the outbox and gateway replay ledger.
+    or taking any model turn. Reuses the shared stopped/retimed/inactive-owner firing checks,
+    isolates broken rows per row (C37), and pairs deterministic ``notice_id`` with gateway
+    ``notice_id`` deduplication and ``update_after_fire`` outcome logging (C38).
     """
 
     def __init__(
@@ -738,6 +749,7 @@ class FixedMessageScheduleRunner:
         edges_fn: Callable[[], tuple[str, ...]],
         people: Optional[PeopleDirectory] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        poll_interval_seconds: float = FIXED_MESSAGE_POLL_INTERVAL_SECONDS,
         logger: Optional[logging.Logger] = None,
     ) -> None:
         self._store = store
@@ -747,7 +759,58 @@ class FixedMessageScheduleRunner:
         self._edges_fn = edges_fn
         self._people = people
         self._clock = clock
+        self._poll_interval_seconds = max(0.05, float(poll_interval_seconds))
+        self._wake_event: Optional[asyncio.Event] = None
+        self._wake_loop: Optional[asyncio.AbstractEventLoop] = None
         self._logger = logger or logging.getLogger(__name__)
+
+    def wake(self) -> None:
+        """Wake the dedicated loop promptly when a fixed_message schedule is installed or resumed (C34)."""
+
+        event = self._wake_event
+        loop = self._wake_loop
+        if event is None or loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            pass
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Poll due ``fixed_message`` schedules on a short interval until ``stop`` is set (C34)."""
+
+        wake_event = asyncio.Event()
+        self._wake_event = wake_event
+        self._wake_loop = asyncio.get_running_loop()
+        try:
+            while not stop.is_set():
+                wake_event.clear()
+                try:
+                    await self.run_due_pass()
+                except Exception:
+                    self._logger.exception(
+                        "Fixed-message schedule pass failed; retrying on next interval. "
+                        "event=team_fixed_message_pass_failed team=%s",
+                        self._team_id,
+                    )
+                if stop.is_set():
+                    break
+                stop_wait = asyncio.create_task(stop.wait())
+                wake_wait = asyncio.create_task(wake_event.wait())
+                try:
+                    await asyncio.wait(
+                        {stop_wait, wake_wait},
+                        timeout=self._poll_interval_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for task in (stop_wait, wake_wait):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
+        finally:
+            self._wake_event = None
+            self._wake_loop = None
 
     async def run_due_pass(self, *, max_batch: int = 50) -> list[str]:
         """Claim, verify shared firing checks, emit ``person.notify(fixed_reminder)``, and advance."""
@@ -759,8 +822,12 @@ class FixedMessageScheduleRunner:
         installation = self._installation_fn()
         if outbox is None or not installation:
             return []
+        edges = tuple(dict.fromkeys(str(e).strip() for e in self._edges_fn() if str(e).strip()))
+        if not edges:
+            return []
         claimer_id = f"team_services:{self._team_id}"
         delivered: list[str] = []
+        skipped_ids: list[str] = []
         for _ in range(max(1, int(max_batch))):
             now = self._clock().astimezone(timezone.utc)
             claimed = await asyncio.to_thread(
@@ -768,6 +835,7 @@ class FixedMessageScheduleRunner:
                 claimer_id=claimer_id,
                 team_id=self._team_id,
                 now=now,
+                exclude_schedule_ids=tuple(skipped_ids),
             )
             if claimed is None:
                 break
@@ -782,6 +850,7 @@ class FixedMessageScheduleRunner:
                     claim_token=claim_token,
                     claimer_agent_id=claimer_id,
                 )
+                skipped_ids.append(schedule_id)
                 continue
             # C07 shared firing checks: stopped (paused/disabled/ended), retimed occurrence, inactive owner.
             stopped = schedule_stopped_reason(schedule, now)
@@ -799,6 +868,7 @@ class FixedMessageScheduleRunner:
                     claim_token=claim_token,
                     claimer_agent_id=claimer_id,
                 )
+                skipped_ids.append(schedule_id)
                 continue
             if claimed_occurrence_changed(claimed, schedule.next_fire_at, now):
                 self._logger.info(
@@ -815,6 +885,7 @@ class FixedMessageScheduleRunner:
                     claim_token=claim_token,
                     claimer_agent_id=claimer_id,
                 )
+                skipped_ids.append(schedule_id)
                 continue
             if self._people is not None:
                 owner_id = owner_canonical_user_id_for_schedule(schedule)
@@ -839,24 +910,24 @@ class FixedMessageScheduleRunner:
                 str(claimed.get("delivery_ref") or "").strip()
                 or str(getattr(getattr(schedule.payload_meta, "gateway_context", None), "delivery_ref", "") or "").strip()
             )
-            edges = tuple(dict.fromkeys(str(e).strip() for e in self._edges_fn() if str(e).strip()))
-            edge_id = (schedule.fixed_message_edge_id or "").strip() or (edges[0] if edges else "")
-            if not delivery_ref or not edge_id:
+            edge_id = (schedule.fixed_message_edge_id or "").strip() or edges[0]
+            if not delivery_ref:
+                # C37: A broken row missing delivery_ref must never starve other due reminders.
                 self._logger.warning(
-                    "Skipping fixed_message schedule without delivery_ref or configured gateway edge. "
-                    "event=team_fixed_message_missing_route team=%s schedule_id=%s has_delivery_ref=%s has_edge=%s",
+                    "Skipping broken fixed_message schedule without delivery_ref and advancing past this occurrence. "
+                    "event=team_fixed_message_broken_row_skipped team=%s schedule_id=%s reason=missing_delivery_ref",
                     self._team_id,
                     schedule_id,
-                    bool(delivery_ref),
-                    bool(edge_id),
                 )
                 await asyncio.to_thread(
-                    self._store.release_claim,
+                    self._store.update_after_fire,
                     schedule_id,
                     claim_token=claim_token,
                     claimer_agent_id=claimer_id,
+                    due_at=due_at,
                 )
-                break
+                skipped_ids.append(schedule_id)
+                continue
             reminder_text = str(
                 schedule.fixed_message_text or getattr(schedule.payload, "problem_statement", "") or ""
             ).strip()
@@ -882,30 +953,78 @@ class FixedMessageScheduleRunner:
                 notify_body["conversation_id"] = conv_id.strip()
             if schedule.fixed_message_attachments:
                 notify_body["attachments"] = [dict(att) for att in schedule.fixed_message_attachments]
-            adapter, _ = body_model("person.notify")
-            validated = adapter.validate_python(notify_body).model_dump(mode="json", exclude_none=True)
-            # C07: enqueue person.notify with deterministic notice_id BEFORE advancing the schedule.
-            await outbox.enqueue_and_publish(
-                kind="person.notify",
-                team=self._team_id,
-                body=validated,
-                audience={
-                    "installation": installation,
-                    "team": self._team_id,
-                    "target": "edge",
-                    "id": edge_id,
-                },
-                agent=None,
-                authority=None,
-                correlation={"schedule_id": schedule_id, "notice_id": notice_id},
-            )
-            await asyncio.to_thread(
+            try:
+                adapter, _ = body_model("person.notify")
+                validated = adapter.validate_python(notify_body).model_dump(mode="json", exclude_none=True)
+            except Exception as exc:
+                # C37: Schema-invalid reminder row advances past this occurrence so other reminders proceed.
+                self._logger.error(
+                    "Skipping schema-invalid fixed_message schedule and advancing past this occurrence. "
+                    "event=team_fixed_message_broken_row_skipped team=%s schedule_id=%s error=%s",
+                    self._team_id,
+                    schedule_id,
+                    exc,
+                )
+                await asyncio.to_thread(
+                    self._store.update_after_fire,
+                    schedule_id,
+                    claim_token=claim_token,
+                    claimer_agent_id=claimer_id,
+                    due_at=due_at,
+                )
+                skipped_ids.append(schedule_id)
+                continue
+            # C07/C38: enqueue person.notify with deterministic notice_id BEFORE advancing the schedule.
+            try:
+                await outbox.enqueue_and_publish(
+                    kind="person.notify",
+                    team=self._team_id,
+                    body=validated,
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "edge",
+                        "id": edge_id,
+                    },
+                    agent=None,
+                    authority=None,
+                    correlation={"schedule_id": schedule_id, "notice_id": notice_id},
+                    deduplicate_unsent=True,
+                )
+            except Exception:
+                self._logger.exception(
+                    "Failed to enqueue fixed_message person.notify; releasing claim and continuing batch. "
+                    "event=team_fixed_message_enqueue_failed team=%s schedule_id=%s notice_id=%s",
+                    self._team_id,
+                    schedule_id,
+                    notice_id,
+                )
+                await asyncio.to_thread(
+                    self._store.release_claim,
+                    schedule_id,
+                    claim_token=claim_token,
+                    claimer_agent_id=claimer_id,
+                )
+                skipped_ids.append(schedule_id)
+                continue
+            advance = await asyncio.to_thread(
                 self._store.update_after_fire,
                 schedule_id,
                 claim_token=claim_token,
                 claimer_agent_id=claimer_id,
                 due_at=due_at,
             )
+            if advance is None or not getattr(advance, "applied", False):
+                self._logger.warning(
+                    "Fixed-message reminder was enqueued but update_after_fire did not apply (claim lost or retimed). "
+                    "event=team_fixed_message_claim_lost_after_enqueue team=%s schedule_id=%s notice_id=%s outcome=%s",
+                    self._team_id,
+                    schedule_id,
+                    notice_id,
+                    getattr(advance, "reason", None),
+                )
+                skipped_ids.append(schedule_id)
+                continue
             delivered.append(schedule_id)
             self._logger.info(
                 "Delivered 0-turn fixed_message schedule via person.notify(fixed_reminder). "
@@ -919,6 +1038,7 @@ class FixedMessageScheduleRunner:
 
 
 __all__ = [
+    "FIXED_MESSAGE_POLL_INTERVAL_SECONDS",
     "FixedMessageScheduleRunner",
     "PASS_LIMIT",
     "PermitPassResult",

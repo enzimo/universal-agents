@@ -553,18 +553,18 @@ def team_operations(
             logger=_LOGGER,
         )
         if scheduler is not None:
-            scheduler.set_fixed_message_runner(
-                FixedMessageScheduleRunner(
-                    store=schedule_store,
-                    team_id=team_id,
-                    outbox_fn=lambda: shared_outbox,
-                    installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
-                    edges_fn=_gateway_edges,
-                    people=people,
-                    clock=clock,
-                    logger=_LOGGER,
-                )
+            fixed_message_runner = FixedMessageScheduleRunner(
+                store=schedule_store,
+                team_id=team_id,
+                outbox_fn=lambda: shared_outbox,
+                installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+                edges_fn=_gateway_edges,
+                people=people,
+                clock=clock,
+                logger=_LOGGER,
             )
+            scheduler.set_fixed_message_runner(fixed_message_runner)
+            schedules.set_on_fixed_message_changed(fixed_message_runner.wake)
         objective_repository = create_objective_repository(storage_settings=storage, logger=_LOGGER)
         team_view_writer = TeamViewWriter(
             team_id=team_id,
