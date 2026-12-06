@@ -1789,7 +1789,13 @@ class AgentProtocol1WorkBridge:
         if self._team_view_reader_provider is not None:
             try:
                 return self._team_view_reader_provider()
-            except Exception:
+            except Exception as exc:
+                self._logger.warning(
+                    "[%s] Failed to obtain team view reader from provider. "
+                    "event=protocol1_team_view_reader_provider_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
                 return None
         return None
 
@@ -1812,22 +1818,6 @@ class AgentProtocol1WorkBridge:
         explicit = str(self._agent_role or "").strip().lower()
         if explicit in {"lead", "worker"}:
             return explicit
-        try:
-            identity = self._identity_provider()
-        except Exception as exc:
-            _LOGGER.warning(
-                "[%s] Failed to read host identity while resolving topology role; falling back to team view. "
-                "event=protocol1_topology_role_lookup_failed source=identity error=%s",
-                self.agent_id,
-                exc,
-            )
-            identity = None
-        cert = getattr(identity, "certificate", None) if identity is not None else None
-        cert_roles = frozenset(getattr(cert, "roles", ()) or ()) if cert is not None else frozenset()
-        if "lead_host" in cert_roles:
-            return "lead"
-        if "worker_host" in cert_roles:
-            return "worker"
         reader = self._current_team_view_reader()
         if reader is not None and hasattr(reader, "roster_agent"):
             try:
@@ -1842,6 +1832,8 @@ class AgentProtocol1WorkBridge:
                     self.agent_id,
                     exc,
                 )
+        # Never infer 'lead' from a lead_host certificate role because a lead host may also
+        # host specialist workers; fail closed to 'worker' (F8).
         return "worker"
 
     def _current_team_lead_id(self) -> Optional[str]:
@@ -1938,33 +1930,36 @@ class AgentProtocol1WorkBridge:
         correlation: Optional[Mapping[str, Any]] = None,
         authority: Optional[Mapping[str, Any]] = None,
         schedule_run: Any = None,
-    ) -> None:
-        """Async Layer 2 send-side gate that loads thread routing context off the event loop (C22, C30)."""
+        routing_context: Optional[Any] = None,
+    ) -> Optional[Any]:
+        """Async Layer 2 send-side gate that loads thread routing context off the event loop (C22, C30, F8)."""
 
         if not agent:
-            return
+            return None
         from custom_agents.protocol1_routing import (
             load_routing_context_async,
             resolve_local_execution_task_id,
         )
 
-        raw_task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
-        if raw_task_id is None and isinstance(correlation, Mapping):
-            raw_corr_task = correlation.get("task_id")
-            if isinstance(raw_corr_task, str) and raw_corr_task.strip():
-                raw_task_id = raw_corr_task.strip()
-        task_id = resolve_local_execution_task_id(raw_task_id, task_info_lookup=self._task_info_lookup)
-        question_id = str(body.get("question_id") or "").strip() or None
-        if question_id is None and isinstance(correlation, Mapping):
-            raw_corr_q = correlation.get("question_id")
-            if isinstance(raw_corr_q, str) and raw_corr_q.strip():
-                question_id = raw_corr_q.strip()
+        routing_ctx = routing_context
+        if routing_ctx is None:
+            raw_task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+            if raw_task_id is None and isinstance(correlation, Mapping):
+                raw_corr_task = correlation.get("task_id")
+                if isinstance(raw_corr_task, str) and raw_corr_task.strip():
+                    raw_task_id = raw_corr_task.strip()
+            task_id = resolve_local_execution_task_id(raw_task_id, task_info_lookup=self._task_info_lookup)
+            question_id = str(body.get("question_id") or "").strip() or None
+            if question_id is None and isinstance(correlation, Mapping):
+                raw_corr_q = correlation.get("question_id")
+                if isinstance(raw_corr_q, str) and raw_corr_q.strip():
+                    question_id = raw_corr_q.strip()
 
-        routing_ctx = await load_routing_context_async(
-            self._thread_record_store(),
-            task_id=task_id,
-            question_id=question_id,
-        )
+            routing_ctx = await load_routing_context_async(
+                self._thread_record_store(),
+                task_id=task_id,
+                question_id=question_id,
+            )
         self._enforce_outbound_before_publish(
             kind=kind,
             body=body,
@@ -1975,6 +1970,7 @@ class AgentProtocol1WorkBridge:
             authority=authority,
             schedule_run=schedule_run,
         )
+        return routing_ctx
 
     async def _enqueue_and_publish_checked(
         self,
@@ -1986,9 +1982,10 @@ class AgentProtocol1WorkBridge:
         agent: Optional[str] = None,
         correlation: Optional[Mapping[str, Any]] = None,
         schedule_run: Any = None,
+        routing_context: Optional[Any] = None,
         **kwargs: Any,
     ) -> PublishAttemptResult:
-        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03, C22, C30)."""
+        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03, C22, C30, F8)."""
 
         authority_arg = kwargs.get("authority")
         await self._enforce_outbound_before_publish_async(
@@ -1999,6 +1996,7 @@ class AgentProtocol1WorkBridge:
             correlation=correlation,
             authority=authority_arg if isinstance(authority_arg, Mapping) else None,
             schedule_run=schedule_run,
+            routing_context=routing_context,
         )
         return await self._outbox.enqueue_and_publish(
             kind=kind,
@@ -2043,15 +2041,11 @@ class AgentProtocol1WorkBridge:
         )
 
     async def _enforce_inbound_topology(self, delivery: DurableDelivery) -> None:
-        """Layer 3 receive-side topology guard across inbox, pool, and control deliveries (11A.2, C02)."""
+        """Layer 3 receive-side topology guard across inbox, pool, and control deliveries (11A.2, C02, F8)."""
 
         from custom_agents.protocol1_routing import enforce_inbound_topology_on_agent
 
-        receiver_role = (
-            "lead"
-            if str(self._agent_role or "").strip().lower() == "lead"
-            else "worker"
-        )
+        receiver_role = self._self_topology_role()
         await enforce_inbound_topology_on_agent(
             verified=delivery.verified,
             kind=delivery.verified.frame.kind,
@@ -2243,11 +2237,11 @@ class AgentProtocol1WorkBridge:
     ) -> ReplayStatus:
         """Admit one verified protocol 1 frame from ``control~<agent>`` (always-ready queue)."""
 
+        await self._enforce_inbound_topology(delivery)
         if self._on_control_delivery is not None:
             control_handler = self._on_control_delivery
             return await self._invoke_on_agent_loop(lambda: control_handler(delivery))
         kind = delivery.verified.frame.kind
-        await self._enforce_inbound_topology(delivery)
         if kind == "custody.confirmed":
             connection_class = self._host_connection_class()
             decoded_confirmed = decode_custody_confirmed(
@@ -3144,22 +3138,37 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
+        # F3: Map local plan-step / isolated-recovery task IDs to their owning task ID before
+        # building the wire person.notify body so Gateway Layer 3 sees the real scheduled root task
+        # matching UA1_TEAM_VIEW_<team> and authority.bound_to.id.
+        from custom_agents.protocol1_routing import resolve_local_execution_task_id
+
+        wire_task_id = resolve_local_execution_task_id(
+            notification.source_task_id,
+            task_info_lookup=self._task_info_lookup,
+        )
+        wire_notification = (
+            notification.model_copy(update={"source_task_id": wire_task_id})
+            if wire_task_id and wire_task_id != notification.source_task_id
+            else notification
+        )
+
         # Enforce Layer 2 topology before uploading attachments or validating delivery_ref:
         # delegated worker tasks carry no delivery_ref, so checking topology first guarantees
         # notify_user receives TopologyEdgeNotAllowedError instead of a wire delivery_ref ValueError
         # and avoids uploading unused attachment blobs on refused sends.
         precheck_body: dict[str, Any] = {}
-        if notification.source_task_id:
-            precheck_body["task_id"] = notification.source_task_id
+        if wire_task_id:
+            precheck_body["task_id"] = wire_task_id
         if for_administrators:
             precheck_body["recipient"] = {"type": "administrators"}
-        await self._enforce_outbound_before_publish_async(
+        routing_ctx = await self._enforce_outbound_before_publish_async(
             kind="person.notify",
             body=precheck_body,
             audience=audience,
             agent=self.agent_id,
             correlation={
-                "task_id": notification.source_task_id,
+                "task_id": wire_task_id,
                 "agent_id": self.agent_id,
                 "reply_edge": reply_edge.strip(),
             },
@@ -3167,16 +3176,16 @@ class AgentProtocol1WorkBridge:
             schedule_run=schedule_run,
         )
         wire_attachments: Sequence[Mapping[str, Any]] = attachments
-        if not wire_attachments and notification.attachments:
+        if not wire_attachments and wire_notification.attachments:
             wire_attachments = await self._upload_notify_attachments(
-                notification.attachments,
+                wire_notification.attachments,
                 authority=authority,
                 schedule_run=schedule_run,
                 blob_owner=blob_owner,
                 person_id=person_id,
             )
         body = build_person_notify_body(
-            notification=notification,
+            notification=wire_notification,
             delivery_ref=delivery_ref,
             for_administrators=for_administrators,
             conversation_id=conversation_id,
@@ -3191,9 +3200,10 @@ class AgentProtocol1WorkBridge:
             agent=self.agent_id,
             authority=authority,
             schedule_run=schedule_run,
+            routing_context=routing_ctx,
             correlation={
                 "notice_id": body["notice_id"],
-                "task_id": notification.source_task_id,
+                "task_id": wire_task_id,
                 "agent_id": self.agent_id,
                 "reply_edge": reply_edge.strip(),
             },

@@ -2712,6 +2712,7 @@ async def _prepare_same_runtime_takeover_pair(
         return await env["custody_ops"].handle(verified)
 
     bridge._custody_decide_sender = _send
+    bridge._team_lead_id_provider = lambda: "lead_1"
     bridge._session_ready = True
     worker_2._protocol1_work_bridge = bridge
     worker_2._protocol1_host = w2_host

@@ -38,7 +38,8 @@ from custom_messages.enums import MessageMetaType, RequesterType
 
 _LOGGER = logging.getLogger(__name__)
 
-_CONTROL_OR_NEWLINE_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+_CONTROL_OR_NEWLINE_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f\x85\u2028\u2029]+")
+_UNICODE_LINE_SEP_RE = re.compile(r"\r\n|[\r\n\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 _MULTI_SPACE_RE = re.compile(r" {2,}")
 
 VERIFIED_IDENTITY_START_MARKER = "<!-- UA:VERIFIED_IDENTITY_START -->"
@@ -85,7 +86,7 @@ def render_fenced_message_content(
     if not raw.strip():
         quoted_lines = [f"> {empty_placeholder}"]
     else:
-        normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+        normalized = _UNICODE_LINE_SEP_RE.sub("\n", raw)
         quoted_lines = [f"> {line}" if line else ">" for line in normalized.split("\n")]
     return "\n".join(
         [
@@ -262,7 +263,7 @@ def _is_initial_task_request(content: Any, meta: Any) -> bool:
         "ToolSetupResultV1",
     }:
         return False
-    if hasattr(content, "query_id") or hasattr(content, "query_type"):
+    if hasattr(content, "task_query_id") or hasattr(content, "query_id") or hasattr(content, "query_type"):
         return False
     if hasattr(content, "task_type"):
         task_type = getattr(content, "task_type", None)
@@ -794,7 +795,13 @@ def build_verified_sender_line_for_agent(
         or (str(getattr(content, "parent_task_id", "") or "").strip() or None)
     )
     resolved_question_id = (
-        str(getattr(content, "query_id", "") or getattr(content, "question_id", "") or "").strip() or None
+        str(
+            getattr(content, "task_query_id", "")
+            or getattr(content, "query_id", "")
+            or getattr(content, "question_id", "")
+            or ""
+        ).strip()
+        or None
     )
 
     thread_record: Optional[TaskThreadRecordRow] = None

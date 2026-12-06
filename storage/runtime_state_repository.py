@@ -750,6 +750,29 @@ class _RelationalRuntimeStateRepository:
                         team_id=replacement.team_id,
                         task_ids=adopted_ids,
                     )
+                # F4: Clean up thread records left behind for retired/excluded tasks or emptied source snapshots.
+                if remaining_source is None or remaining_parts is None:
+                    delete_thread_records_for_owners_on_conn(
+                        conn,
+                        self._dialect,
+                        [source.owner_agent_id],
+                    )
+                elif source.team_id:
+                    previous_source_task_ids = set(
+                        parse_storage_header(raw_headers[source.owner_agent_id])["task_order"]
+                    )
+                    remaining_task_ids = set(
+                        parse_storage_header(remaining_parts.header_json)["task_order"]
+                    )
+                    retired_source_ids = previous_source_task_ids - remaining_task_ids - set(adopted_ids)
+                    if retired_source_ids:
+                        delete_thread_records_for_tasks_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=source.team_id,
+                            owner_agent_id=source.owner_agent_id,
+                            task_ids=sorted(retired_source_ids),
+                        )
                 conn.commit()
         except RuntimeCustodyLost as lost:
             self._log_custody_refused(lost)

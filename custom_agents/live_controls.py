@@ -249,7 +249,7 @@ def _may_probe_task(agent: Any, verified: VerifiedFrame, task_id: str, task_info
     """
 
     from custom_agents.protocol1_routing import check_task_probe_topology
-    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, ThreadRecordStore
+    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY
 
     if verified.session is None:
         return verified.certificate is not None and _TEAM_SERVICES_ROLE in verified.certificate.roles
@@ -260,11 +260,12 @@ def _may_probe_task(agent: Any, verified: VerifiedFrame, task_id: str, task_info
 
     runtime_store = getattr(getattr(agent, "task_manager", None), "runtime_state_store", None)
     if runtime_store is not None and hasattr(runtime_store, "get_task_thread_record"):
-        thread_rec = ThreadRecordStore(
-            runtime_store,
+        # F8: Single-query row lookup instead of loading delegations + questions via ThreadRecordStore.get().
+        thread_rec = runtime_store.get_task_thread_record(
             team_id=str(agent.team_id),
             owner_agent_id=str(agent.id),
-        ).get(task_id)
+            task_id=task_id,
+        )
         if thread_rec is not None:
             topology = thread_rec.topology
             if thread_rec.requester_target == "agent" and thread_rec.requester_id == sender_agent_id:

@@ -886,6 +886,7 @@ def test_send_task_result_copy_before_primary_and_gateway_roundtrip(tmp_path: Pa
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=agent_replay,
         identity_provider=lambda: env["lead_id"],
@@ -1563,6 +1564,7 @@ def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_pa
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=agent_replay,
         identity_provider=lambda: env["lead_id"],
@@ -1800,6 +1802,7 @@ def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> No
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=agent_replay,
         identity_provider=lambda: env["lead_id"],
@@ -3428,6 +3431,7 @@ async def test_f14_agent_outbox_on_expired_closes_waiting_question_and_enqueues_
     bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=outbox,
         replay_ledger=replay_ledger,
         identity_provider=lambda: lead_id,
@@ -3620,6 +3624,7 @@ async def test_f14_c76_agent_outbox_expired_uses_live_session_omits_expired_auth
     bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=outbox,
         replay_ledger=replay_ledger,
         identity_provider=lambda: active_identity["id"],

@@ -333,6 +333,7 @@ async def test_pool_delegation_decision43_and_custody_confirmed_handshake(tmp_pa
         identity_provider=lambda: worker_id,
         on_task_request=_admit_worker_task,
         person_resolver=lambda pref: "usr_alice" if pref == "p-alice11111111111111111" else None,
+        team_lead_id_provider=lambda: lead_agent,
         clock=clock,
     )
     worker_bridge_holder.append(worker_bridge)
@@ -542,6 +543,7 @@ async def test_early_custody_buffer_moved_drop_timeout_handback_and_startup_rear
         identity_provider=lambda: worker_id,
         on_task_request=_admit,
         person_resolver=lambda _p: "usr_alice",
+        team_lead_id_provider=lambda: "lead_1",
         clock=clock,
     )
     worker_bridge_holder.append(worker_bridge)
@@ -950,6 +952,7 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
         owner_scope=f"host:{TEAM}:worker-host-1",
         identity_provider=lambda: worker_id,
         on_task_request=lambda _d, _a: asyncio.sleep(0, result=ReplayStatus.NEW),
+        team_lead_id_provider=lambda: lead_agent,
         clock=clock,
     )
 
@@ -1692,6 +1695,7 @@ async def test_c25_late_custody_after_drop_does_not_corrupt_or_strand_redispatch
         identity_provider=lambda: worker_id,
         on_task_request=_admit,
         person_resolver=lambda pref: "usr_alice" if pref == "p-alice11111111111111111" else None,
+        team_lead_id_provider=lambda: lead_agent,
         clock=clock,
     )
 
@@ -2896,6 +2900,7 @@ async def test_f12_f24_timeout_handback_cancels_claim_handles_early_queued_compe
         replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:worker_1"),
         identity_provider=lambda: worker_id,
         on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        team_lead_id_provider=lambda: "lead_1",
         owns_outbox_drainer=False,
         clock=clock,
     )
@@ -3222,6 +3227,7 @@ async def test_f19_delegated_blob_offloading_respects_utf8_byte_budget_on_reques
         identity_provider=lambda: worker_id,
         on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
         blob_store=blob_store,  # type: ignore[arg-type]
+        team_lead_id_provider=lambda: lead_agent,
         owns_outbox_drainer=False,
         clock=clock,
     )

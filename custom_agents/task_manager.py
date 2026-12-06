@@ -2583,10 +2583,16 @@ class TaskManager(
         if not entries:
             return "No execution history available."
 
+        from custom_agents.verified_sender import sanitize_single_line_metadata
+
         recent_entries = entries[-max_entries:]
         lines = []
         for entry in recent_entries:
-            actor = entry.agent_name or entry.agent_id or entry.source.value
+            actor = sanitize_single_line_metadata(
+                entry.agent_name or entry.agent_id or entry.source.value,
+                fallback="system",
+                max_chars=120,
+            )
             summary = sanitize_history_summary_for_prompt(entry.summary)
             if summary.startswith("Task received and queued:"):
                 continue

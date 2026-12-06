@@ -310,7 +310,7 @@ class BudgetedThreadContextRenderer:
                 f"- Summarized through turn: {epoch.get('through_turn_index')}",
                 f"- Preserved suffix starts at turn: {epoch.get('preserved_suffix_start_turn')}",
                 "Epoch summary:",
-                summary,
+                render_fenced_message_content(summary, label="CONTEXT EPOCH SUMMARY"),
             ]
         )
 

@@ -1977,3 +1977,126 @@ def test_question_direction_inbound_vs_outbound_rollback_and_topology_fallback_w
         assert bridge._current_allowed_topologies() == ("hub_and_spoke",)
     warning_hits = [r for r in caplog.records if "protocol1_allowed_topologies_fallback" in r.message]
     assert len(warning_hits) == 1
+
+
+def test_f4_commit_incremental_task_adoption_cleans_retired_and_emptied_source_thread_records(
+    tmp_path: Path,
+) -> None:
+    """F4: commit_incremental_task_adoption deletes thread records for retired/excluded tasks on
+    partial retirement and deletes leftover source owner thread records when the source snapshot
+    is emptied."""
+
+    from custom_agents.runtime_state_store import TaskRuntimeSnapshotRow
+
+    settings = _sqlite_settings(tmp_path, "f4_adoption.db")
+    store = RuntimeStateStore(storage_settings=settings)
+    now_iso = format_timestamp(datetime.now(timezone.utc))
+
+    def _snap(task_ids: list[str]) -> str:
+        tasks_list = [
+            {
+                "task_id": tid,
+                "state": "accepted",
+                "task": {"task_id": tid, "task_type": "request", "problem_statement": f"Task {tid}"},
+                "header": {"from_agent_id": "gateway", "to_routing_path": "agent-old"},
+                "meta": {"requester_type": "user_req"},
+                "owner_person_id": "usr_alice",
+            }
+            for tid in task_ids
+        ]
+        return RuntimeSnapshotV3(
+            schema_version=3,
+            tasks=tasks_list,
+            task_queue=list(task_ids),
+        ).model_dump_json()
+
+    def _row(owner: str, tid: str) -> TaskThreadRecordRow:
+        return TaskThreadRecordRow(
+            team_id="team-f4",
+            owner_agent_id=owner,
+            task_id=tid,
+            requester_target="edge",
+            requester_id="web",
+            requester_role="gateway",
+            person_ref="pref-alice",
+            delivery_ref=f"dr_{tid}",
+            delivery_edge="web",
+            root_task_id=tid,
+            parent_task_id=None,
+            origin="person_request",
+            authority_token_id=None,
+            authority_bound_type=None,
+            authority_bound_id=None,
+            authority_schedule_id=None,
+            topology=DEFAULT_THREAD_TOPOLOGY,
+            intent_version=1,
+            conversation_id=f"conv_{tid}",
+            status="open",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+
+    # Seed source owner with 3 tasks (t_keep, t_adopt, t_retire) and 3 thread records.
+    initial_json = _snap(["t_keep", "t_adopt", "t_retire"])
+    store.save_task_runtime(
+        owner_agent_id="agent-old",
+        owner_agent_name="OldAgent",
+        team_id="team-f4",
+        owner_named_agent_type="TeamArchitect",
+        runtime_state_json=initial_json,
+        expect_existing=False,
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                _row("agent-old", "t_keep"),
+                _row("agent-old", "t_adopt"),
+                _row("agent-old", "t_retire"),
+            )
+        ),
+    )
+
+    # 1. Partial adoption + retirement: t_adopt moves to agent-new, t_keep stays on agent-old,
+    #    t_retire is dropped from source -> t_retire's thread record must be deleted!
+    source_row_1 = store.load_task_runtime_by_owner("agent-old")[0]
+    remaining_row_1 = TaskRuntimeSnapshotRow(
+        owner_agent_id="agent-old",
+        owner_agent_name="OldAgent",
+        team_id="team-f4",
+        owner_named_agent_type="TeamArchitect",
+        runtime_state_json=_snap(["t_keep"]),
+        updated_at=now_iso,
+    )
+    replacement_row_1 = TaskRuntimeSnapshotRow(
+        owner_agent_id="agent-new",
+        owner_agent_name="NewAgent",
+        team_id="team-f4",
+        owner_named_agent_type="TeamArchitect",
+        runtime_state_json=_snap(["t_adopt"]),
+        updated_at=now_iso,
+    )
+    store.commit_incremental_task_adoption(
+        source=source_row_1,
+        remaining_source=remaining_row_1,
+        replacement=replacement_row_1,
+        adopted_task_ids=("t_adopt",),
+        expect_replacement_existing=False,
+    )
+    old_threads = ThreadRecordStore(store, team_id="team-f4", owner_agent_id="agent-old")
+    new_threads = ThreadRecordStore(store, team_id="team-f4", owner_agent_id="agent-new")
+    assert old_threads.get("t_keep") is not None
+    assert old_threads.get("t_adopt") is None
+    assert old_threads.get("t_retire") is None
+    assert new_threads.get("t_adopt") is not None
+
+    # 2. Emptied source snapshot (remaining_source=None): t_keep is retired without adoption ->
+    #    all remaining thread records for agent-old must be deleted!
+    source_row_2 = store.load_task_runtime_by_owner("agent-old")[0]
+    store.commit_incremental_task_adoption(
+        source=source_row_2,
+        remaining_source=None,
+        replacement=None,
+        adopted_task_ids=(),
+        expect_replacement_existing=False,
+    )
+    assert old_threads.list_records() == []
+    assert new_threads.get("t_adopt") is not None
+

@@ -516,8 +516,8 @@ def _classify_agent_to_agent_edge(
             if record.requester_target == "agent" and record.requester_id == target_agent_id:
                 return "up"
             return "sideways"
-        # Minimal unit-test send without thread record or roster; Layer 3 still verifies on receive.
-        return "up"
+        # Fail closed when neither roster role nor thread record confirms a lead/requester target (F5).
+        return "unknown_target"
 
     if kind == "task.answer":
         if direction_context == "outbound":
@@ -1082,16 +1082,21 @@ async def _gateway_worker_given_by_person(
     recipient = body.get("recipient")
     if isinstance(recipient, Mapping) and str(recipient.get("type") or "").strip() == "administrators":
         return False
-    # A task registered as a gateway-originated interactive request is never a worker's direct scheduled run.
-    if task_id and callable(is_gateway_request) and is_gateway_request(task_id):
-        return False
 
     authority = getattr(verified, "authority", None)
     token = getattr(authority, "token", None) if authority is not None else None
     raw_sched = getattr(token, "schedule_id", None) if token is not None else None
     has_schedule_id = isinstance(raw_sched, str) and bool(raw_sched.strip())
-    bound_to = getattr(token, "bound_to", None) if token is not None else None
-    bound_id = str(getattr(bound_to, "id", "") or "").strip() if bound_to is not None else ""
+    bound_type, bound_id = _authority_bound_to(token)
+    # F1: When body.task_id is omitted on person.notify, derive the lookup task id from a
+    # root_task authority binding so delegated workers under a lead's scheduled run cannot
+    # skip is_gateway_request or team_view_tasks holder/root verification.
+    lookup_task_id = task_id or (bound_id if bound_type == "root_task" and bound_id else None)
+
+    # A task registered as a gateway-originated interactive request is never a worker's direct scheduled run.
+    if lookup_task_id and callable(is_gateway_request) and is_gateway_request(lookup_task_id):
+        return False
+
     delivery_ref = (
         str(recipient.get("delivery_ref") or "").strip()
         if isinstance(recipient, Mapping)
@@ -1105,11 +1110,11 @@ async def _gateway_worker_given_by_person(
         and is_registered_scheduled_target(delivery_ref, conv_id)
     )
 
-    if team_view_tasks is not None and task_id:
+    if team_view_tasks is not None and lookup_task_id:
         lookup = getattr(team_view_tasks, "lookup_task", None)
         tv_task = None
         if callable(lookup):
-            res = lookup(task_id, refresh=True)
+            res = lookup(lookup_task_id, refresh=True)
             tv_task = await res if inspect.isawaitable(res) else res
         if tv_task is not None:
             is_holder = str(getattr(tv_task, "holder", "") or "") == sender_agent_id
@@ -1126,13 +1131,15 @@ async def _gateway_worker_given_by_person(
             is_root = str(getattr(tv_task, "task_id", "")) == str(getattr(tv_task, "request_id", "")) or (
                 int(getattr(tv_task, "number", 0) or 0) == 1 and requester_is_edge_or_scheduler
             )
-            if bound_id and bound_id != task_id:
+            if bound_type == "root_task" and bound_id and bound_id != lookup_task_id:
                 is_root = False
             return bool(is_root and is_holder and not requester_is_agent)
         # If the frame already carries a verified authority token without a schedule_id (e.g. a
         # gateway interactive root_task token) or bound to a different root task, it is definitely
         # not a worker's direct scheduled run — refuse immediately instead of deferring on cache miss.
-        if verified.authority is not None and (not has_schedule_id or (bound_id and bound_id != task_id)):
+        if verified.authority is not None and (
+            not has_schedule_id or (bound_type == "root_task" and bound_id and bound_id != lookup_task_id)
+        ):
             return False
         if has_schedule_id or targets_registered_schedule:
             # C02: fast schedule run finished before UA1_TEAM_VIEW task entry caught up — defer cleanly!
@@ -1143,22 +1150,23 @@ async def _gateway_worker_given_by_person(
                 "event=gateway_topology_task_view_cold sender_agent_id=%s task_id=%s schedule_id=%s "
                 "registered_scheduled_target=%s",
                 sender_agent_id,
-                task_id,
+                lookup_task_id,
                 raw_sched or "-",
                 targets_registered_schedule,
             )
             raise DeferDelivery(
                 delay_seconds=0.5,
-                reason=f"gateway_topology_task_view_cold:{task_id}",
+                reason=f"gateway_topology_task_view_cold:{lookup_task_id}",
             )
         return False
 
-    # No team_view_tasks attached (or task_id omitted on person.notify): rely strictly on signed
-    # schedule authority bound to this root task, or a registered gateway_scheduled_targets ref
-    # when team_view_tasks is inactive.
+    # No team_view_tasks attached (or genuinely taskless schedule permit): rely strictly on signed
+    # schedule authority bound to this exact task_id, a schedule-bound permit (bound_type == 'schedule')
+    # when task_id is omitted, or a registered gateway_scheduled_targets ref when team_view_tasks is
+    # inactive. Never accept an unverified root_task token with omitted task_id (F1).
     if has_schedule_id and task_id and (not bound_id or bound_id == task_id):
         return True
-    if has_schedule_id and not task_id:
+    if has_schedule_id and not task_id and bound_type == "schedule" and bound_id:
         return True
     if team_view_tasks is None and targets_registered_schedule:
         return True

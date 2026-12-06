@@ -2343,11 +2343,13 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     real_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="worker_1",
+        agent_role="worker",
         outbox=worker_outbox,
         replay_ledger=Protocol1ReplayLedger(storage, receiver_scope="agent~worker_1"),
         identity_provider=lambda: w1_id,
         on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
         custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        team_lead_id_provider=lambda: "lead_1",
         owns_outbox_drainer=False,
         clock=clock,
     )

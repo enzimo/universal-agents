@@ -2189,7 +2189,8 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
         )
     assert standalone_js.published == []
 
-    # 3. Worker's own direct scheduled run W_sched AND its plan step S_own and recovery R_own are ALLOWED.
+    # 3. Worker's own direct scheduled run W_sched AND its plan step S_own and recovery R_own are ALLOWED
+    #    at Layer 2, emit body["task_id"] == "worker_sched_root" (F3), AND pass Gateway Layer 3!
     own_auth_dict = worker_own_sched_token.model_dump(mode="json", exclude_none=True)
     for allowed_tid in ("plan_step_task_own_c34", "recovery_task_own_c34"):
         await worker_bridge.send_person_notify(
@@ -2207,6 +2208,256 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
         "person.notify",
         "person.notify",
     ]
+
+    # F3: Verify emitted wire frames carry the owning root task id and pass Gateway Layer 3!
+    from custom_agents.protocol1_routing import enforce_inbound_topology_on_gateway
+
+    class _FakeTeamViewTasks:
+        def __init__(self, entries: dict[str, Any]) -> None:
+            self._entries = entries
+
+        def lookup_task(self, tid: str, *, refresh: bool = False) -> Any:
+            return self._entries.get(tid)
+
+        def roster_agent(self, aid: str) -> Any:
+            if aid == "lead_1":
+                return SimpleNamespace(role="lead")
+            if aid == "worker_1":
+                return SimpleNamespace(role="worker")
+            return None
+
+    fake_tv = _FakeTeamViewTasks(
+        {
+            "worker_sched_root": SimpleNamespace(
+                task_id="worker_sched_root",
+                request_id="worker_sched_root",
+                number=1,
+                holder="worker_1",
+                requester="scheduler",
+            )
+        }
+    )
+    for _subj, raw_bytes, _hdrs in worker_js.published:
+        frame_dict = json.loads(raw_bytes.decode("utf-8"))
+        assert frame_dict["body"]["task_id"] == "worker_sched_root"
+        fake_gw_verified = SimpleNamespace(
+            frame=SimpleNamespace(
+                kind="person.notify",
+                issuer=SimpleNamespace(kind="agent", id="worker_1", agent="worker_1", team=TEAM),
+                audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="edge", id="web"),
+            ),
+            session=SimpleNamespace(agent="worker_1", agent_role="worker", agent_type="Researcher"),
+            authority=SimpleNamespace(token=worker_own_sched_token),
+            raw=frame_dict,
+        )
+        await enforce_inbound_topology_on_gateway(
+            verified=fake_gw_verified,  # type: ignore[arg-type]
+            kind="person.notify",
+            task_id=frame_dict["body"]["task_id"],
+            team_view_tasks=fake_tv,
+            is_gateway_request=lambda _tid: False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting_task_id() -> None:
+    """F1: A delegated worker under a lead's scheduled run cannot bypass Gateway Layer 3 on
+    person.notify by omitting optional body.task_id while carrying the lead's root_task token."""
+
+    from custom_agents.protocol1_routing import enforce_inbound_topology_on_gateway
+    from tests.broker_access_support import signed_scheduler_token
+
+    lead_sched_token = signed_scheduler_token(
+        "alice",
+        team_id=TEAM,
+        root_task_id="lead_sched_root_f1",
+        schedule_id="sched_lead_f1",
+    )
+    raw_frame = {
+        "kind": "person.notify",
+        "team": TEAM,
+        "body": {
+            "notice_id": "n_f1_omit",
+            "recipient": {"type": "person", "delivery_ref": "dr_alice_0123456789abcdef"},
+            "text": "Bypass attempt omitting task_id",
+            "urgency": "normal",
+            "reason": {"source": "model", "text": "status_update"},
+        },
+    }
+    verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            kind="person.notify",
+            message_id="msg_f1_omit",
+            issuer=SimpleNamespace(kind="agent", id="worker_1", agent="worker_1", team=TEAM),
+            audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="edge", id="web"),
+        ),
+        session=SimpleNamespace(agent="worker_1", agent_role="worker", agent_type="Researcher"),
+        authority=SimpleNamespace(token=lead_sched_token),
+        raw=raw_frame,
+    )
+
+    class _LeadHeldView:
+        def lookup_task(self, tid: str, *, refresh: bool = False) -> Any:
+            if tid == "lead_sched_root_f1":
+                return SimpleNamespace(
+                    task_id="lead_sched_root_f1",
+                    request_id="lead_sched_root_f1",
+                    number=1,
+                    holder="lead_1",
+                    requester="scheduler",
+                )
+            return None
+
+        def roster_agent(self, aid: str) -> Any:
+            return SimpleNamespace(role="lead") if aid == "lead_1" else SimpleNamespace(role="worker")
+
+    # 1. With team_view_tasks: lookup_task_id resolves to lead_sched_root_f1 (held by lead_1 != worker_1) -> REFUSED.
+    with pytest.raises(DeliveryRefused) as exc1:
+        await enforce_inbound_topology_on_gateway(
+            verified=verified,  # type: ignore[arg-type]
+            kind="person.notify",
+            task_id=None,
+            team_view_tasks=_LeadHeldView(),
+            is_gateway_request=lambda _tid: False,
+        )
+    assert exc1.value.reason == "edge_not_allowed"
+
+    # 2. Without team_view_tasks: root_task token with omitted task_id is STILL refused (never allowed via has_schedule_id).
+    with pytest.raises(DeliveryRefused) as exc2:
+        await enforce_inbound_topology_on_gateway(
+            verified=verified,  # type: ignore[arg-type]
+            kind="person.notify",
+            task_id=None,
+            team_view_tasks=None,
+            is_gateway_request=lambda _tid: False,
+        )
+    assert exc2.value.reason == "edge_not_allowed"
+
+    # 3. Interactive gateway request with omitted body.task_id is caught via lookup_task_id on is_gateway_request.
+    with pytest.raises(DeliveryRefused) as exc3:
+        await enforce_inbound_topology_on_gateway(
+            verified=verified,  # type: ignore[arg-type]
+            kind="person.notify",
+            task_id=None,
+            team_view_tasks=None,
+            is_gateway_request=lambda tid: tid == "lead_sched_root_f1",
+        )
+    assert exc3.value.reason == "edge_not_allowed"
+
+    # 4. A genuinely taskless schedule-bound permit (bound_to.type == 'schedule') with no team_view_tasks still passes.
+    sched_permit_verified = SimpleNamespace(
+        frame=verified.frame,
+        session=verified.session,
+        authority=SimpleNamespace(
+            token=SimpleNamespace(
+                schedule_id="sched_worker_f1",
+                bound_to=SimpleNamespace(type="schedule", id="sched_worker_f1"),
+            )
+        ),
+        raw=raw_frame,
+    )
+    await enforce_inbound_topology_on_gateway(
+        verified=sched_permit_verified,  # type: ignore[arg-type]
+        kind="person.notify",
+        task_id=None,
+        team_view_tasks=None,
+        is_gateway_request=lambda _tid: False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_ordering(
+    tmp_path: Path,
+) -> None:
+    """F5/F8: Worker outbound sends without a confirmed lead/requester fail closed ('unknown_target');
+    _self_topology_role never infers 'lead' from a lead_host certificate; handle_control_delivery
+    enforces Layer 3 before invoking a custom on_control_delivery callback."""
+
+    from custom_agents.protocol1_routing import classify_outbound_publish
+
+    clock = _Clock(NOW)
+    ids = _build_trust_identities(clock)
+
+    # F5: Worker sending task.result / task.question without thread record or roster entry fails closed.
+    for kind, body in (
+        ("task.result", {"task_id": "t_f5_1", "text": "done"}),
+        ("task.question", {"task_id": "t_f5_1", "question_id": "q_f5_1", "text": "question"}),
+    ):
+        dec = classify_outbound_publish(
+            team_id=TEAM,
+            sender_agent_id="worker_1",
+            sender_role="worker",
+            kind=kind,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "mystery_agent"},
+            thread_store=None,
+            team_view_reader=None,
+            resolved_team_lead_id="lead_1",
+        )
+        assert dec.edge == "unknown_target", (kind, dec)
+
+    # F8(a): Bridge with unset agent_role on a lead_host certificate fails closed to 'worker' (not 'lead').
+    lead_cert_identity = ids["lead"]
+    settings = _sqlite_settings(tmp_path, "f8_role.db")
+    outbox = Protocol1DurableOutbox(
+        repository=Protocol1DurableOutboxRepository(settings),
+        js=_CaptureJS(),
+        identity_provider=lambda: lead_cert_identity,
+        owner_scope=f"agent:{TEAM}:worker_on_lead_host",
+        clock=clock,
+    )
+    custom_called: list[str] = []
+
+    async def _custom_control(_delivery: DurableDelivery) -> ReplayStatus:
+        custom_called.append("called")
+        return ReplayStatus.NEW
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_on_lead_host",
+        agent_role=None,
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:worker_on_lead_host"),
+        identity_provider=lambda: lead_cert_identity,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        on_control_delivery=_custom_control,
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
+    assert bridge._self_topology_role() == "worker"
+
+    # F8(b): handle_control_delivery runs Layer 3 BEFORE calling _on_control_delivery.
+    ctrl_verified = SimpleNamespace(
+        frame=SimpleNamespace(
+            kind="task.stop",
+            message_id="msg_f8_ctrl",
+            issuer=SimpleNamespace(kind="agent", id="worker_2", agent="worker_2", team=TEAM),
+            audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="agent", id="worker_on_lead_host"),
+        ),
+        session=SimpleNamespace(agent="worker_2", agent_role="worker", agent_type="Researcher"),
+        raw={
+            "kind": "task.stop",
+            "team": TEAM,
+            "body": {
+                "task_id": "sub_f8",
+                "stop_id": "stop_f8",
+                "reason": "sideways",
+                "cascade_to_subtasks": True,
+            },
+        },
+    )
+    ctrl_delivery = DurableDelivery(
+        message=SimpleNamespace(),
+        verified=ctrl_verified,  # type: ignore[arg-type]
+        admission=SimpleNamespace(),  # type: ignore[arg-type]
+        arrived_on="work.control.worker_on_lead_host",
+        stored_at=clock.now,
+    )
+    with pytest.raises(DeliveryRefused) as ctrl_exc:
+        await bridge.handle_control_delivery(ctrl_delivery)
+    assert ctrl_exc.value.reason == "edge_not_allowed"
+    assert custom_called == []
+
 
 
 
