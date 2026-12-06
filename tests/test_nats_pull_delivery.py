@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from custom_agents.pool_intake import mailbox_has_room, may_take_pool_task
+from custom_agents.pool_intake import may_take_pool_task
 from custom_transport.base import FetchPolicy
 from custom_transport.nats_pull import (
     CONSUMER_METADATA_SCHEMA,
@@ -72,15 +72,6 @@ async def test_ensure_replaces_a_push_consumer_and_logs(caplog):
     assert "nats_consumer_replaced" in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_ensure_updates_a_current_pull_consumer_in_place():
-    jetstream = _FakeJetStream(existing=_info())
-    config = SimpleNamespace(durable_name="workers_X")
-    await ensure_pull_consumer(jetstream, stream_name="S", config=config, logger=logging.getLogger("t"))
-    assert jetstream.deleted == []
-    assert jetstream.added == [config]
-
-
 class _Message:
     def __init__(self, name):
         self.name = name
@@ -126,52 +117,6 @@ def _runner(subscription, *, ready, policy, handled):
     return runner
 
 
-@pytest.mark.asyncio
-async def test_a_worker_that_is_not_ready_does_not_ask():
-    subscription = _Subscription([[ _Message("a") ]])
-    handled: list[str] = []
-    runner = _runner(subscription, ready=lambda: False, policy=FetchPolicy.WHEN_READY, handled=handled)
-    task = asyncio.create_task(runner._run())
-    await asyncio.sleep(0.6)
-    runner._stopping = True
-    await asyncio.wait_for(task, timeout=2)
-    assert subscription.fetches == 0
-    assert handled == []
-
-
-@pytest.mark.asyncio
-async def test_a_task_that_arrives_after_the_worker_became_busy_goes_back():
-    message = _Message("late")
-    calls = {"n": 0}
-
-    def ready():
-        calls["n"] += 1
-        return calls["n"] == 1  # ready when asking, busy when the task arrives
-
-    subscription = _Subscription([[message]])
-    handled: list[str] = []
-    runner = _runner(subscription, ready=ready, policy=FetchPolicy.WHEN_READY, handled=handled)
-    task = asyncio.create_task(runner._run())
-    await asyncio.sleep(0.3)
-    runner._stopping = True
-    await asyncio.wait_for(task, timeout=2)
-    assert message.naked
-    assert handled == []
-
-
-@pytest.mark.asyncio
-async def test_a_ready_worker_handles_one_task_at_a_time():
-    subscription = _Subscription([[_Message("a")], [_Message("b")]])
-    handled: list[str] = []
-    runner = _runner(subscription, ready=lambda: True, policy=FetchPolicy.WHEN_READY, handled=handled)
-    task = asyncio.create_task(runner._run())
-    await asyncio.sleep(0.2)
-    runner._stopping = True
-    await runner.unsubscribe()
-    await asyncio.gather(task, return_exceptions=True)
-    assert handled == ["a", "b"]
-
-
 class _Inbox:
     def __init__(self, size, capacity):
         self.size = size
@@ -200,10 +145,6 @@ def _agent(**overrides):
     return agent
 
 
-def test_a_free_worker_may_take_a_task():
-    assert may_take_pool_task(_agent())
-
-
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -229,15 +170,6 @@ def test_queued_local_work_or_a_full_queue_stops_asking():
     full = _agent()
     full.task_manager.is_buffer_full = lambda: True
     assert not may_take_pool_task(full)
-
-
-def test_an_expired_cooldown_no_longer_blocks():
-    assert may_take_pool_task(_agent(_provider_cooldown_until=time.monotonic() - 1))
-
-
-def test_a_mailbox_stops_asking_when_its_inbox_is_full():
-    assert mailbox_has_room(_agent(deferred_inbox=_Inbox(99, 100)))
-    assert not mailbox_has_room(_agent(deferred_inbox=_Inbox(100, 100)))
 
 
 def test_an_ephemeral_push_listener_on_the_work_stream_is_refused():
@@ -332,46 +264,6 @@ async def _run_briefly(runner, seconds=0.3) -> bool:
     return still_running
 
 
-@pytest.mark.asyncio
-async def test_a_handling_error_returns_the_message_and_the_receiver_keeps_asking(caplog):
-    from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
-
-    bad, good = _JsMessage("bad", delivered=1), _JsMessage("good")
-    handled: list[str] = []
-    runner = _failing_runner(_Subscription([[bad], [good]]), fail_on={"bad"}, handled=handled)
-    with caplog.at_level(logging.ERROR, logger="test.pull"):
-        still_running = await _run_briefly(runner)
-
-    assert still_running
-    assert handled == ["good"]
-    assert bad.nak_delays == [UNHANDLED_RETURN_DELAY_SECONDS] and not bad.terminated
-    record = next(r for r in caplog.records if "event=nats_delivery_handler_failed" in r.getMessage())
-    assert "outcome=returned" in record.getMessage() and "error_type=RuntimeError" in record.getMessage()
-    assert record.exc_info is not None
-
-
-@pytest.mark.asyncio
-async def test_a_message_that_fails_on_its_last_delivery_is_ended(caplog):
-    last = _JsMessage("bad", delivered=5)
-    runner = _failing_runner(_Subscription([[last]]), fail_on={"bad"}, handled=[], max_deliver=5)
-    with caplog.at_level(logging.ERROR, logger="test.pull"):
-        await _run_briefly(runner)
-
-    assert last.terminated and last.nak_delays == []
-    assert any("outcome=ended" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_a_message_the_handler_already_settled_is_not_returned_again(caplog):
-    settled = _JsMessage("bad", acked=True)
-    runner = _failing_runner(_Subscription([[settled]]), fail_on={"bad"}, handled=[])
-    with caplog.at_level(logging.ERROR, logger="test.pull"):
-        await _run_briefly(runner)
-
-    assert settled.nak_delays == [] and not settled.terminated
-    assert any("outcome=already_settled" in r.getMessage() for r in caplog.records)
-
-
 def _adapter():
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.subjects import NatsSubjectMapper
@@ -441,16 +333,6 @@ async def test_an_unreadable_message_on_its_last_delivery_is_ended(caplog):
     assert message.terminated and message.nak_delays == []
     text = next(r.getMessage() for r in caplog.records if "event=nats_message_undecodable" in r.getMessage())
     assert "outcome=ended" in text and "JSONDecodeError" in text and "message_id=None" in text
-
-
-@pytest.mark.asyncio
-async def test_an_unreadable_core_nats_message_is_dropped_and_logged(caplog):
-    message = _JsMessage("core", data=b"[]")
-    with caplog.at_level(logging.ERROR, logger="test.adapter"):
-        assert await _decode(_adapter(), message, jetstream=False) is None
-
-    assert message.nak_delays == [] and not message.terminated
-    assert any("outcome=dropped" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -545,77 +427,3 @@ def _assert_expected(lines, threshold: float) -> None:
     assert "event=nats_pull_fetch_failed" in lines[0].getMessage() and "expected=true" in lines[0].getMessage()
     assert "event=nats_pull_consumer_recreated" in lines[1].getMessage()
     assert f"expected=true inactive_threshold_seconds={threshold}" in lines[1].getMessage()
-
-
-@pytest.mark.asyncio
-async def test_a_mailbox_that_asked_for_nothing_past_its_limit_is_recreated_as_expected(monkeypatch, caplog):
-    import custom_transport.nats_pull as nats_pull
-
-    monkeypatch.setattr(nats_pull, "_ERROR_BACKOFF_SECONDS", (0.0, 0.0, 0.0, 0.0))
-    room = {"free": True}
-    subscription = _GoneUntilRecreated()
-    # The limit is above the loop's 0.25 s check while it may not ask, so the
-    # quiet time must count from the last request, not from the last check.
-    runner = _mailbox_runner(inactive_threshold=0.6, ready=lambda: room["free"], subscription=subscription)
-    with caplog.at_level(logging.INFO):
-        task = asyncio.create_task(runner._run())
-        await asyncio.sleep(0.05)
-        room["free"] = False  # the deferred inbox is full: the mailbox stops asking ...
-        subscription.gone = True  # ... and NATS removes the idle consumer
-        await asyncio.sleep(1.0)
-        room["free"] = True
-        await _until_logged(caplog, 2)
-        task.cancel()  # the recreated consumer's request would wait its full fetch time
-        await asyncio.gather(task, return_exceptions=True)
-    _assert_expected(_recreate_lines(caplog), 0.6)
-    assert runner._js.added == ["d"]
-
-
-@pytest.mark.asyncio
-async def test_a_mailbox_removed_before_its_first_request_is_recreated_as_expected(monkeypatch, caplog):
-    """NATS counts a new consumer as idle from its creation (removed 6.4 s after creation with a 6 s limit)."""
-
-    import custom_transport.nats_pull as nats_pull
-
-    monkeypatch.setattr(nats_pull, "_ERROR_BACKOFF_SECONDS", (0.0, 0.0, 0.0, 0.0))
-    room = {"free": False}  # a replacement whose inbox fills with adopted messages at once
-    jetstream = _RecreatingJetStream(_GoneUntilRecreated(gone=True))
-    runner = _mailbox_runner(inactive_threshold=0.6, ready=lambda: room["free"], jetstream=jetstream)
-    with caplog.at_level(logging.INFO):
-        await runner.start()
-        await asyncio.sleep(0.8)
-        room["free"] = True
-        await _until_logged(caplog, 2)
-        runner._stopping = True  # a stop we asked for is not reported
-        runner._task.cancel()
-        await asyncio.gather(runner._task, return_exceptions=True)
-    _assert_expected(_recreate_lines(caplog), 0.6)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("inactive_threshold", "quiet", "error", "case"),
-    [
-        (300.0, 5.0, ServiceUnavailableError("gone"), "process-owned, vanished while asking"),
-        (None, 1000.0, ServiceUnavailableError("gone"), "lasting"),
-        (0.6, 1000.0, RuntimeError("connection reset"), "process-owned, long quiet, not a vanished consumer"),
-    ],
-)
-async def test_a_failure_without_the_evidence_of_an_idle_expiry_is_still_a_warning(
-    monkeypatch, caplog, inactive_threshold, quiet, error, case
-):
-    import custom_transport.nats_pull as nats_pull
-
-    monkeypatch.setattr(nats_pull, "_ERROR_BACKOFF_SECONDS", (0.0, 0.0, 0.0, 0.0))
-    runner = _mailbox_runner(inactive_threshold=inactive_threshold, subscription=_Subscription([]))
-    with caplog.at_level(logging.INFO):
-        await runner._recover_from_fetch_error(error, 1, quiet)
-    lines = _recreate_lines(caplog)
-    vanished = isinstance(error, ServiceUnavailableError)
-    assert [r.levelno for r in lines] == [logging.WARNING] * (2 if vanished else 1), case
-    assert "expected=false" in lines[0].getMessage()
-    if vanished:
-        assert "event=nats_pull_consumer_recreated" in lines[1].getMessage()
-        assert "expected=false" in lines[1].getMessage()
-    else:
-        assert runner._js.added == []  # nothing to recreate

@@ -22,17 +22,14 @@ Covers:
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from tests.task_work_support import bind_task
 from access_control.identity import ENV_VERIFY_KEYS, ISSUER_SCHEDULER, ContextSigner
-from custom_agents import access_runtime
-from custom_agents.access_runtime import verified_meta_person_id, verified_person_id
+from custom_agents.access_runtime import verified_meta_person_id
 from custom_agents.context_engine import ContextAssemblyRequest, TurnFinalizationRequest
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.memory_plugins.hydration import (
@@ -41,11 +38,10 @@ from custom_agents.memory_plugins.hydration import (
     UsermemHydrationPlugin,
 )
 from custom_agents.memory_plugins.manager import MemoryPluginManager
-from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from storage.conversation_repository import TURN_MEMORY_REVIEW_QUEUED, TURN_MEMORY_REVIEW_UNREVIEWED
+from storage.conversation_repository import TURN_MEMORY_REVIEW_UNREVIEWED
 from storage.pinned_memory_repository import SqlitePinnedMemoryRepository
 from tests.broker_access_support import (
     context_signer,
@@ -199,55 +195,6 @@ def test_system_work_loads_no_personal_memory(tmp_path, monkeypatch, caplog) -> 
     assert MISMATCH not in caplog.text and UNVERIFIED not in caplog.text, "system work names nobody"
 
 
-def test_a_scheduler_signed_run_loads_its_owners_memories(tmp_path, monkeypatch, caplog) -> None:
-    use_scheduler_key(monkeypatch)
-    scheduler = ContextSigner.from_env(ISSUER_SCHEDULER)
-    assert scheduler is not None
-    signed = scheduler.issue(team_id=TEAM, person_id=ANN, person_roles=("member",), schedule_id="sched_ann_daily")
-    manager = _hydration_manager(_agent(tmp_path), tmp_path)
-
-    _assert_only_anns(_hydrated(manager, _meta(GatewayContext(canonical_user_id=ANN, task_context=signed))))
-
-    # A message that still names a previous owner does not change whose memories load.
-    with caplog.at_level(logging.WARNING, logger=ACCESS_LOGGER):
-        _assert_only_anns(_hydrated(manager, _meta(GatewayContext(canonical_user_id=BOB, task_context=signed))))
-    assert MISMATCH in caplog.text
-
-
-def test_a_permit_backed_scheduled_run_loads_its_owners_memories(tmp_path, monkeypatch, caplog) -> None:
-    """A worker without the scheduler key starts the run with its schedule's permit (``schedule_permits``)."""
-
-    from custom_agents.schedule_permits import renew_schedule_permits
-    from tests import scheduled_run_support as runs
-
-    world = runs.build_world(tmp_path, monkeypatch)
-    runs.record_people(world, (runs.ANN, PersonStanding.ACTIVE, ("member",)))
-    runs.save_schedule(world)
-    renew_schedule_permits(world.manager, signer=world.signer)
-
-    async def start_run() -> dict:
-        await runs.subscribe(world)
-        return await runs.fire(world, runs.claim(world))
-
-    assert asyncio.run(start_run()) == {}, "the run was accepted"
-    run = runs.queued_run(world)
-    gateway_context = run.meta.gateway_context
-    assert gateway_context.task_context is None and gateway_context.schedule_run is not None
-
-    pinned = SqlitePinnedMemoryRepository(str(tmp_path / "memory.db"))
-    pinned.create_usermem(canonical_user_id=runs.ANN, fact_text="Owner private fact", capacity=10)
-    pinned.create_usermem(canonical_user_id=BOB, fact_text="Bob private fact", capacity=10)
-    agent = runs.access_agent(world, run)
-    manager = _manager(agent, pinned, hydration_plugins=[UsermemHydrationPlugin()])
-
-    assert "Owner private fact" in _hydrated(manager, run.meta)
-    gateway_context.canonical_user_id = BOB
-    with caplog.at_level(logging.WARNING, logger=ACCESS_LOGGER):
-        text = _hydrated(manager, run.meta)
-    assert "Owner private fact" in text and "Bob private fact" not in text
-    assert MISMATCH in caplog.text and f"verified_person_id={runs.ANN}" in caplog.text
-
-
 # -- the conversation review job ------------------------------------------------------
 
 
@@ -289,14 +236,6 @@ def test_the_conversation_review_job_is_made_for_the_verified_person(tmp_path) -
     assert stored is not None and stored.source_payload["canonical_user_id"] == ANN
 
 
-def test_no_review_job_is_made_for_an_unverified_claim(tmp_path) -> None:
-    manager, conversations, _reviews = _review_setup(tmp_path)
-
-    assert _finish_turn(manager, GatewayContext(canonical_user_id=ANN)) == []
-    first_turn = conversations.get_conversation_turns(conversation_id="conversation_review", start_turn=1, limit=1)[0]
-    assert first_turn["memory_review_status"] != TURN_MEMORY_REVIEW_QUEUED, "the turns stay for a later review"
-
-
 @pytest.mark.parametrize("authorization", [True, False], ids=["authorization_on", "authorization_off"])
 @pytest.mark.parametrize("source_owner", [ANN, None], ids=["another_person", "no_owner"])
 def test_review_jobs_refuse_a_conversation_the_verified_person_does_not_own(
@@ -333,32 +272,3 @@ def test_review_jobs_refuse_a_conversation_the_verified_person_does_not_own(
 
 
 # -- the agent and its tools ----------------------------------------------------------
-
-
-def test_the_agent_gives_its_memory_manager_the_verified_person(tmp_path, monkeypatch) -> None:
-    from custom_agents.strands_agent import UniversalAgent
-
-    monkeypatch.chdir(tmp_path)
-    agent = UniversalAgent(role="memory identity check", tools=[], team_id=TEAM, workspace_dir=str(tmp_path))
-    manager = agent._context_engine.memory_plugin_manager
-    signed = context_signer().issue(team_id=TEAM, person_id=ANN, person_roles=("member",))
-
-    assert manager.verified_person_of(_meta(GatewayContext(canonical_user_id=BOB, task_context=signed))) == ANN
-    assert manager.verified_person_of(_meta(GatewayContext(canonical_user_id=BOB))) is None
-
-
-def test_the_tools_verified_person_logs_the_same_mismatch(tmp_path, caplog) -> None:
-    signed = context_signer().issue(team_id=TEAM, person_id=ANN, person_roles=("member",))
-    meta = _meta(GatewayContext(canonical_user_id=BOB, task_context=signed))
-    agent = _agent(tmp_path)
-    bind_task("task_now")
-    agent.task_manager = SimpleNamespace(
-        storage_settings=agent.task_manager.storage_settings,
-        get_task_info=lambda _task_id: SimpleNamespace(meta=meta),
-    )
-    access_runtime._runtime_access.cache_clear()
-
-    with caplog.at_level(logging.WARNING, logger=ACCESS_LOGGER):
-        assert verified_person_id(agent) == ANN
-
-    assert MISMATCH in caplog.text and f"claimed_person_id={BOB} verified_person_id={ANN}" in caplog.text

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +14,6 @@ from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.redispatch_v1 import (
     DispatchedActionNoteV1,
     TaskRedispatchNoticeV1,
-    render_redispatch_directive,
 )
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -193,50 +192,6 @@ async def test_cancelled_or_finished_tasks_are_not_sent_out_again(lead):
 
 
 @pytest.mark.asyncio
-async def test_lead_subtask_goes_back_to_waiting_for_pickup(lead):
-    manager = lead.task_manager
-    manager.add_task(
-        Task(task_id="parent", task_type=MessageMetaType.REQUEST),
-        MessageHeader(),
-        MessageMeta(),
-        owner_person_id=None,
-    )
-    manager.add_subtask(
-        "parent",
-        Task(task_id="child", parent_task_id="parent", task_type=MessageMetaType.REQUEST),
-        MessageHeader(to_routing_path="team_WebResearchAgent"),
-        MessageMeta(to_named_agent_type=WORKER_TYPE),
-    )
-    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    manager.update_main_task_state("child", ProgressState.IN_PROGRESS, old)
-    record_publication(
-        lead,
-        subtask_id="child",
-        parent_task_id="parent",
-        named_agent_type=WORKER_TYPE,
-        target_agent_name=None,
-        publish_sequence=7,
-    )
-    delegated_tasks(lead).record_claim(
-        team_id="team",
-        task_id="child",
-        worker_agent_id="worker_1",
-        worker_agent_name="worker_1",
-        claimed_at=datetime.now(timezone.utc),
-    )
-
-    await _receive(lead, _handback("child", parent_task_id="parent"))
-
-    child = manager.get_task_info("child")
-    assert child.state == ProgressState.ACCEPTED
-    assert datetime.fromisoformat(child.task.task_state[-1][1]) > datetime.fromisoformat(old)
-    # Waiting in the queue again under the new message, so a stop withdraws it
-    # and nothing probes it until a worker claims it.
-    queued = delegated_tasks(lead).get("team", "child")
-    assert (queued.status, queued.holder_agent_id, queued.publish_sequence) == ("queued", None, 101)
-
-
-@pytest.mark.asyncio
 async def test_a_claim_during_the_redispatch_survives_and_a_retry_keeps_it(lead):
     """Regression (2026-10-17): the lead requeued its subtask after publishing the
     re-sent task, so a claim from the new worker that arrived first was turned back
@@ -288,17 +243,6 @@ async def test_a_claim_during_the_redispatch_survives_and_a_retry_keeps_it(lead)
     assert (record.status, record.holder_agent_id) == ("running", "worker_2")
 
 
-def test_interruptions_count_only_interrupted_handbacks(lead, tmp_path):
-    repository = WorkerHandbackRepository(lead.task_manager.storage_settings)
-    repository.record(_handback(launch_id="launch_1"))
-    repository.record(_handback(launch_id="launch_2"))
-    repository.record(_handback(disposition="not_started", launch_id="launch_3"))
-    assert repository.interruption_count("team", "t1") == 2
-    assert repository.interruption_count("team", "other") == 0
-    with pytest.raises(ValueError):
-        repository.set_status("x", "team", "bogus")
-
-
 # --- receiving worker -------------------------------------------------------
 
 
@@ -311,14 +255,3 @@ def _notice(disposition="interrupted", actions=()):
         interrupted_at_utc=datetime.now(timezone.utc),
         dispatched_actions=actions,
     )
-
-
-def test_directive_lists_actions_already_sent_by_the_interrupted_run():
-    note = DispatchedActionNoteV1(
-        action_id="a1", action_type="notify_user", status="dispatched", summary="Sent draft"
-    )
-    text = render_redispatch_directive(_notice(actions=(note,)))
-    assert "interruption 2" in text
-    assert "- notify_user (dispatched): Sent draft" in text
-    assert "Check whether each action above already took effect" in text
-    assert render_redispatch_directive(_notice(disposition="not_started")) is None

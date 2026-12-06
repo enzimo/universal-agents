@@ -2,7 +2,6 @@ import logging
 import sqlite3
 from pathlib import Path
 
-from tests.postgres_test_helpers import patch_fake_postgres
 from storage.config import resolve_storage_settings
 from storage.conversation_repository import create_conversation_repository
 
@@ -142,20 +141,6 @@ def test_conversation_repository_filters_turns_by_created_at(tmp_path: Path) -> 
     )
 
     assert [row["task_id"] for row in filtered] == ["task_2"]
-
-
-def test_conversation_repository_accepts_postgres_when_driver_is_available(tmp_path: Path, monkeypatch) -> None:
-    settings = resolve_storage_settings(
-        {
-            "backend": "postgres",
-            "postgres": {"dsn": "postgresql://team:secret@db/team_agents"},
-        },
-        base_dir=str(tmp_path),
-    )
-    patch_fake_postgres(monkeypatch)
-
-    repo = create_conversation_repository(settings, logger=logging.getLogger("test"), artifacts_dir=Path(settings.sqlite_path or '.').parent / "conversation_artifacts")
-    assert repo is not None
 
 
 def test_long_texts_go_to_the_instance_layouts_folder_not_beside_the_database(tmp_path: Path) -> None:

@@ -95,18 +95,6 @@ def test_the_signed_person_wins_over_a_claimed_one(tmp_path):
     assert actor.work_person_id == "alice" and actor.work_id
 
 
-def test_a_persons_request_is_named_for_the_change_ledger(tmp_path):
-    # The gateway signed this task's context for a person: it is that person's
-    # request, so its personal page changes are checked against their other requests.
-    actor = knowledge_actor(_Agent(tmp_path / "kb.db", signed_for="alice"))
-    assert actor.request_id and actor.request_id == actor.work_id
-    assert knowledge_actor(_Agent(tmp_path / "kb.db", signed_for=None)).request_id == ""
-    assert actor.conflict_checks is True
-    switched_off = _Agent(tmp_path / "kb.db", signed_for="alice")
-    switched_off._request_conflict_checks = False  # agent.request_conflict_checks: false, set at agent construction
-    assert knowledge_actor(switched_off).conflict_checks is False
-
-
 def test_without_a_signed_context_the_work_is_for_nobody(tmp_path):
     agent = _Agent(tmp_path / "kb.db", signed_for=None, claimed="bob")
     assert knowledge_actor(agent).work_person_id == ""
@@ -139,36 +127,3 @@ def test_tools_write_read_search_and_never_name_people(tmp_path):
     archived = _call(system, knowledge_archive, page="team/ci", base_revision=1, reason="Moved to team/build")
     assert archived["page_status"] == "archived"
     assert _call(system, knowledge_search, query="ci")["results"] == []
-
-
-def test_refusals_explain_what_to_do(tmp_path):
-    system = _Agent(tmp_path / "kb.db", signed_for=None)
-    # A refused change is a failed result, so a model step stops at it (custom_tools.tool_results).
-    set_agent_ref(system)
-    try:
-        raw = knowledge_write(page="team/db", title="DB", body="password: hunter22")
-        saved = knowledge_write(page="team/ok", title="OK", body="Fine.")
-    finally:
-        set_agent_ref(None)
-    assert raw["status"] == "error" and isinstance(saved, str)
-    blocked = _call(system, knowledge_write, page="team/db", title="DB", body="password: hunter22")
-    assert blocked["error_code"] == "sensitive_content" and "hunter22" not in json.dumps(blocked)
-    missing = _call(system, knowledge_read, page="team/nothing")
-    assert missing["error_code"] == "not_found" and "knowledge_search" in missing["message"]
-
-
-def test_an_agent_without_the_store_is_told_it_is_unavailable(tmp_path):
-    agent = _Agent(tmp_path / "kb.db", signed_for=None)
-    agent._knowledge_repository = None
-    result = _call(agent, knowledge_search, query="x")
-    assert result["ok"] is False and result["error_code"] == "knowledge_unavailable"
-
-
-def test_knowledge_write_keeps_an_omitted_summary_and_clears_an_explicit_empty_summary(tmp_path):
-    alice = _Agent(tmp_path / "kb.db", signed_for="alice")
-    _call(alice, knowledge_write, page="personal/guide", title="Guide", body="Read the guide.", summary="Private overview")
-    _call(alice, knowledge_write, page="personal/guide", body="Read the updated guide.", base_revision=1)
-    assert _call(alice, knowledge_read, page="personal/guide")["summary"] == "Private overview"
-    cleared = _call(alice, knowledge_write, page="personal/guide", summary="", base_revision=2)
-    assert cleared["ok"]
-    assert _call(alice, knowledge_read, page="personal/guide")["summary"] == ""

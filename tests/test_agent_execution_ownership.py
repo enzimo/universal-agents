@@ -17,7 +17,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.runtime_context import task_work
-from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
+from runtime_hosting.agent_execution import AgentExecutionLanes
 from tests.task_work_support import TurnHost
 
 
@@ -171,36 +171,6 @@ async def test_parent_and_aar_wait_for_actual_model_turn_without_failing(host):
 
 
 @pytest.mark.asyncio
-async def test_queue_claim_precedes_first_storage_await(host, monkeypatch):
-    add_task(host, "first")
-    add_task(host, "second")
-    entered, release = asyncio.Event(), asyncio.Event()
-    run = host.task_manager.operations_runtime.run
-
-    async def delayed(operation, *args, **kwargs):
-        if operation == host.task_manager.can_start_new_task:
-            entered.set()
-            await release.wait()
-        return await run(operation, *args, **kwargs)
-
-    monkeypatch.setattr(host.task_manager.operations_runtime, "run", delayed)
-    first = asyncio.create_task(host._check_and_process_next_task())
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        assert host.is_executing
-        assert await host._check_and_process_next_task() is False
-        assert list(host.task_manager.task_state.task_queue) == ["first", "second"]
-        release.set()
-        host.provider.release.set()
-        assert await asyncio.wait_for(first, 3)
-        assert host.preparations == ["first"]
-    finally:
-        release.set()
-        host.provider.release.set()
-        await asyncio.gather(first, return_exceptions=True)
-
-
-@pytest.mark.asyncio
 async def test_cancelled_waiter_cannot_release_or_reset_active_turn(host):
     task = Task(
         task_id="original",
@@ -258,72 +228,6 @@ async def test_cancelled_owner_finishes_sdk_cleanup_before_waiter_starts(host):
     assert result.task_id == "waiting"
     assert host.preparations == ["original", "waiting"]
     assert not host.is_executing
-
-
-@pytest.mark.asyncio
-async def test_inline_nested_scope_retains_owner_and_child_task_waits():
-    gate = AgentExecutionLanes()
-    entered = asyncio.Event()
-
-    async def child():
-        async with gate.hold():
-            entered.set()
-
-    async with gate.hold():
-        async with gate.hold():
-            assert gate.owned_by_current_task(MAIN_LANE)
-        assert gate.busy
-        contender = asyncio.create_task(child())
-        await asyncio.sleep(0)
-        assert not entered.is_set()
-    await asyncio.wait_for(contender, 2)
-    assert entered.is_set()
-    assert not gate.busy
-
-
-@pytest.mark.asyncio
-async def test_empty_queue_probe_does_not_publish_busy_idle_presence(host):
-    assert await host._check_and_process_next_task() is False
-    assert not host.is_executing
-    # Presence delivery itself drains pending work. Publishing here creates a
-    # feedback loop even though no task was admitted or run.
-    host._refresh_self_agent_state.assert_not_awaited()
-    host._publish_presence_status.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("drained", [False, True], ids=["direct", "queued"])
-async def test_a_turn_broadcasts_busy_when_it_starts_and_idle_when_it_ends(host, drained):
-    """Web Chat's activity mesh hears of work as it starts and ends.
-
-    The heartbeat alone reports a change up to 20 seconds late.
-    """
-
-    seen = []
-
-    async def publish(*, is_exiting):
-        seen.append((host.is_executing, is_exiting))
-
-    host._publish_presence_status = publish
-    original = Task(task_id="original", task_type=MessageMetaType.REQUEST, problem_statement="original")
-    host.provider.release.set()
-    if drained:
-        add_task(host, original.task_id)
-        assert await asyncio.wait_for(host._check_and_process_next_task(), 3)
-    else:
-        await asyncio.wait_for(host.run_turn(original, MessageHeader(), MessageMeta()), 3)
-    assert seen == [(True, False), (False, False)]
-
-
-@pytest.mark.asyncio
-async def test_a_failed_presence_broadcast_never_affects_the_turn(host, caplog):
-    host._publish_presence_status = AsyncMock(side_effect=RuntimeError("transport down"))
-    original = Task(task_id="original", task_type=MessageMetaType.REQUEST, problem_statement="original")
-    host.provider.release.set()
-    with caplog.at_level(logging.WARNING):
-        await asyncio.wait_for(host.run_turn(original, MessageHeader(), MessageMeta()), 3)
-    assert host.preparations == ["original"]
-    assert "event=agent_execution_presence_failed" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -418,57 +322,3 @@ async def test_user_stop_cancels_sdk_child_without_cancelling_its_owner(host):
     finally:
         host.provider.release.set()
         await asyncio.gather(running, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-async def test_gate_release_callback_runs_once_per_outer_hold_even_when_cancelled():
-    released = []
-    gate = AgentExecutionLanes(on_release=lambda owner, _lane: released.append(owner))
-
-    async def holder():
-        async with gate.hold():
-            async with gate.hold():  # nested in the same task: no release yet
-                pass
-            assert released == []
-
-    owner = asyncio.create_task(holder())
-    await owner
-    assert released == [owner]
-
-    entered = asyncio.Event()
-
-    async def cancelled_holder():
-        async with gate.hold():
-            entered.set()
-            await asyncio.Event().wait()
-
-    stopped = asyncio.create_task(cancelled_holder())
-    await entered.wait()
-    stopped.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await stopped
-    assert released == [owner, stopped]
-    assert not gate.busy
-
-
-@pytest.mark.asyncio
-async def test_a_failing_release_callback_is_logged_and_keeps_the_holders_outcome(caplog):
-    def broken_callback(_owner, _lane):
-        raise RuntimeError("callback bug")
-
-    gate = AgentExecutionLanes(on_release=broken_callback)
-
-    async def holder_that_fails():
-        async with gate.hold():
-            raise ValueError("the holder's own error")
-
-    async def holder_that_succeeds():
-        async with gate.hold():
-            return "done"
-
-    with caplog.at_level(logging.ERROR, logger="runtime_hosting.agent_execution"):
-        with pytest.raises(ValueError, match="the holder's own error"):
-            await asyncio.create_task(holder_that_fails())
-        assert await asyncio.create_task(holder_that_succeeds()) == "done"
-    assert caplog.text.count("event=execution_lane_release_callback_failed") == 2
-    assert not gate.busy

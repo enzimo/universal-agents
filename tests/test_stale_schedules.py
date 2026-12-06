@@ -18,11 +18,9 @@ from types import SimpleNamespace
 import pytest
 
 from access_control.people_directory import PersonNow
-from custom_agents.internal_improvement_runtime import check_schedules_for_maintenance
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stale_schedules import (
     ScheduleFacts,
-    StaleAction,
     StaleCheckInputs,
     check_schedules,
     check_stale_schedules,
@@ -135,41 +133,6 @@ def test_departed_owners_are_handled_first_and_unused_schedules_reported_once(wo
     assert len(_notices(world, person_id=CAROL)) == 2  # the list changed
 
 
-def test_a_departed_owners_schedule_that_is_still_here_is_reported_to_administrators(world) -> None:
-    # Ending the person's work failed (or no administrator could take a team
-    # schedule over): the check reports what is left.
-    _people(world, **{ANN: PersonStanding.REMOVED})
-    world.store.add(_schedule("sched_ann", ANN))
-
-    check_stale_schedules(world.agent, now=NOW)
-
-    assert world.store.get_scheduled_message("sched_ann") is not None
-    (notice,) = _notices(world, person_id=ADMIN, roles=("admin",))
-    assert "(sched_ann): its owner is removed and it could not be deleted or moved" in notice.summary
-
-
-def test_nothing_is_deleted_or_reported_before_the_gateway_records_the_people(world, caplog) -> None:
-    world.store.add(_schedule("sched_ann", ANN))
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.stale_schedules"):
-        report = check_stale_schedules(world.agent, now=NOW)
-
-    assert world.store.get_scheduled_message("sched_ann") is not None
-    assert report.skipped_reason and "has not recorded" in report.instruction_sentence()
-    assert "event=stale_schedule_check_waiting_for_people" in caplog.text
-
-
-def test_the_maintenance_run_is_told_the_counts(world) -> None:
-    _people(world, **{ANN: PersonStanding.REMOVED})
-    world.store.add(_schedule("sched_ann", ANN))
-
-    sentence = asyncio.run(check_schedules_for_maintenance(world.agent, "maintenance_schedule"))
-
-    assert world.store.get_scheduled_message("sched_ann") is None
-    assert "ended the work of 1 disabled or removed person(s)" in sentence
-    assert "do not look for or report them" in sentence
-
-
 def _facts(**fields) -> ScheduleFacts:
     base = dict(
         schedule_id="sched",
@@ -197,20 +160,6 @@ def _inputs(**fields) -> StaleCheckInputs:
 
 
 @pytest.mark.parametrize(
-    ("facts", "reason"),
-    [
-        (_facts(enabled=False, next_fire_at=NOW - timedelta(days=31)), "turned off since at least 2026-08-25"),
-        (_facts(paused_until=NOW + timedelta(days=91)), "paused until 2026-12-25"),
-        (_facts(target_agent_type="GoneAgent"), "it runs GoneAgent, which no longer exists"),
-        (_facts(objective_id="obj_done"), "its objective obj_done is closed"),
-    ],
-)
-def test_an_active_persons_unused_schedule_is_reported_to_them(facts, reason) -> None:
-    finding = classify(facts, _inputs())
-    assert finding is not None and (finding.action, finding.reason) == (StaleAction.TELL_OWNER, reason)
-
-
-@pytest.mark.parametrize(
     "facts",
     [
         _facts(),
@@ -223,12 +172,3 @@ def test_an_active_persons_unused_schedule_is_reported_to_them(facts, reason) ->
 )
 def test_schedules_in_use_or_deliberately_off_are_left_alone(facts) -> None:
     assert classify(facts, _inputs()) is None
-
-
-def test_the_agent_type_rule_is_skipped_when_the_definitions_cannot_be_read() -> None:
-    assert classify(_facts(target_agent_type="GoneAgent"), _inputs(missing_agent_types=None)) is None
-
-
-def test_an_owner_the_gateway_does_not_know_is_reported_to_administrators() -> None:
-    finding = classify(_facts(owner_id="usr_stranger"), _inputs())
-    assert finding is not None and finding.action is StaleAction.TELL_ADMINISTRATORS

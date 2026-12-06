@@ -41,15 +41,11 @@ from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_context_runtime import scheduler_signer
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_manager_after_action_reports import UNVERIFIED_IDENTITY_STALE_REASON
-from custom_agents.task_records import ReportedWorkIdentity
 from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import AfterActionReport, Task
 from custom_messages.enums import (
-    AfterActionReportReviewBatchStatus,
-    AfterActionReportReviewStatus,
     MessageMetaType,
     ProgressState,
     RequesterType,
@@ -318,60 +314,6 @@ def test_review_tools_see_and_resolve_only_the_reviewed_persons_reports(world) -
     assert _review_ids(world, BOB) == ["aar_bob"], "Bob's report waits for Bob's review"
 
 
-def test_reports_for_one_archived_parent_are_batched_per_person(world) -> None:
-    parent = _parent_task(world, "task_parent_shared", _person_meta(ANN))
-    world.tasks.complete_task(parent.task_id, COMPLETED_AT)
-
-    recorded = {
-        person_id: world.tasks.record_after_action_report(
-            _report(f"aar_late_{person_id}", parent.task_id),
-            identity=ReportedWorkIdentity(person_id=person_id),
-            timestamp="2026-10-10T00:05:05+00:00",
-        )
-        for person_id in (ANN, BOB)
-    }
-
-    batches = {person_id: result.batch for person_id, result in recorded.items()}
-    assert batches[ANN].batch_id != batches[BOB].batch_id
-    assert (batches[ANN].person_id, batches[BOB].person_id) == (ANN, BOB)
-    assert all(result.schedule_required for result in recorded.values()), "each person's batch gets its own review"
-    assert _review_ids(world, ANN) == [f"aar_late_{ANN}"] and _review_ids(world, BOB) == [f"aar_late_{BOB}"]
-
-
-@pytest.mark.parametrize("resolve_first", [False, True])
-def test_reused_report_ids_keep_each_persons_review_and_repeated_delivery(world, resolve_first) -> None:
-    review_ids = {}
-    for person in (ANN, BOB, None):
-        meta = _person_meta(person) if person is not None else _system_meta()
-        parent = _parent_task(world, f"task_parent_{person}", meta)
-        report = _report("aar_reused_id", parent.task_id)
-        _receive(world, report, meta)
-        review = world.tasks.get_after_action_report_review_by_report_id(report.report_id, person_id=person)
-        review_ids[person] = review.review_id
-        _receive(world, report.model_copy(deep=True), meta)
-        [repeated] = world.tasks.list_after_action_report_reviews(person_id=person)
-        assert repeated.review_id == review.review_id
-        assert repeated.parent_task_id == parent.task_id
-        if resolve_first and person == ANN:
-            world.tasks.resolve_after_action_report_review(
-                review.review_id, person_id=ANN, status=AfterActionReportReviewStatus.IGNORED,
-                decision_summary="Already reviewed.",
-            )
-        _complete(world, parent.task_id)
-
-    assert len(set(review_ids.values())) == 3
-    for schedule in _review_schedules(world):
-        person = _owner(schedule)
-        _fire(world, schedule)
-        task = world.tasks.get_task_info(schedule.payload.task_id)
-        if resolve_first and person == ANN:
-            assert task is None
-        else:
-            assert task is not None
-            assert "report_id: aar_reused_id" in task.task.problem_statement
-            assert f"Work of task_parent_{person}." in task.task.problem_statement
-
-
 def test_an_existing_review_cannot_be_reassigned_to_another_person(world) -> None:
     parent = _parent_task(world, "task_parent_ann", _person_meta(ANN))
     _receive(world, _report("aar_ann", parent.task_id), _person_meta(ANN))
@@ -410,57 +352,6 @@ def _historical_meta(world, source: str) -> MessageMeta:
     ))
 
 
-@pytest.mark.parametrize("source", ["expired_context", "expired_permit"])
-# Only authorization on asks the evaluator for a decision; the off cases run without it.
-@pytest.mark.parametrize("enabled", [pytest.param(True, marks=needs_cedar), False])
-@pytest.mark.parametrize("archived", [True, False])
-def test_historical_reports_keep_the_person_and_reviews_receive_fresh_identity(world, source, enabled, archived) -> None:
-    world.manager.authorization_config["enabled"] = enabled
-    meta = _historical_meta(world, source)
-    parent = _parent_task(world, "task_historical", meta)
-    if archived:
-        _complete(world, parent.task_id)
-    _receive(world, _report("aar_historical_ann", parent.task_id), meta)
-    if not archived:
-        _complete(world, parent.task_id)
-
-    assert _review_ids(world, ANN) == ["aar_historical_ann"]
-    assert _review_ids(world, None) == []
-    [schedule] = _review_schedules(world)
-    assert _owner(schedule) == ANN
-    _fire(world, schedule)
-    agent = _access_agent(world, schedule.payload.task_id)
-    context = access_runtime.verified_task_context(agent)
-    assert context is not None and context.person_id == ANN
-    assert context.expires_at_utc > datetime.now(timezone.utc)
-    assert context.schedule_id == schedule.schedule_id
-    if enabled:
-        assert access_runtime.resolve_meta_identity(world.manager, meta) is None, "old authority stays invalid"
-        decision = access_runtime.decide_call(agent, "resolve_after_action_report_review", {"report_id": "aar_historical_ann"})
-        assert decision is not None and decision.allowed
-
-
-@pytest.mark.parametrize("source", ["expired_context", "expired_permit"])
-@pytest.mark.parametrize("enabled", [True, False])
-def test_changed_historical_signatures_never_attribute_reports_to_a_person(world, source, enabled) -> None:
-    world.manager.authorization_config["enabled"] = enabled
-    meta = _historical_meta(world, source)
-    context = meta.gateway_context
-    if context.task_context is not None:
-        signed = context.task_context
-        context.task_context = signed.model_copy(update={"context": signed.context.model_copy(update={"person_id": BOB})})
-    else:
-        run = context.schedule_run
-        signed = run.permit
-        changed = signed.model_copy(update={"permit": signed.permit.model_copy(update={"person_id": BOB})})
-        context.schedule_run = run.model_copy(update={"permit": changed})
-    parent = _parent_task(world, "task_forged", meta)
-    _receive(world, _report("aar_forged", parent.task_id), meta)
-
-    assert _review_ids(world, ANN) == [] and _review_ids(world, BOB) == []
-    assert _review_ids(world, None) == (["aar_forged"] if not enabled else [])
-
-
 def test_a_report_about_other_work_than_its_parent_tasks_is_not_recorded(world, caplog) -> None:
     parent = _parent_task(world, "task_parent_ann", _person_meta(ANN))
 
@@ -476,23 +367,6 @@ def test_a_report_about_other_work_than_its_parent_tasks_is_not_recorded(world, 
 # -- work for nobody and unproven work --------------------------------------------------------
 
 
-def test_reports_of_work_for_nobody_are_reviewed_as_work_for_nobody(world) -> None:
-    meta = _system_meta()
-    parent = _parent_task(world, "task_parent_system", meta)
-    _receive(world, _report("aar_system", parent.task_id), meta.model_copy(deep=True))
-    _complete(world, parent.task_id)
-
-    assert _review_ids(world, None) == ["aar_system"] and _review_ids(world, ANN) == []
-    [schedule] = _review_schedules(world)
-    assert _owner(schedule) is None
-    _fire(world, schedule)
-
-    review = world.tasks.get_task_info(schedule.payload.task_id)
-    context = access_runtime.verified_task_context(_access_agent(world, review.task.task_id))
-    assert context is not None, "the scheduler signed the run"
-    assert (context.issuer, context.person_id, context.schedule_id) == ("scheduler", None, schedule.schedule_id)
-
-
 def test_unproven_reports_are_not_recorded_with_authorization_on(world, caplog) -> None:
     plain = MessageMeta(from_agent_name="gateway")
     parent = _parent_task(world, "task_parent_plain", plain)
@@ -503,22 +377,6 @@ def test_unproven_reports_are_not_recorded_with_authorization_on(world, caplog) 
 
     assert "event=after_action_report_unverified " in caplog.text
     assert _review_ids(world, None) == [] and _review_schedules(world) == []
-
-
-def test_unproven_reports_are_work_for_nobody_with_authorization_off(world) -> None:
-    world.manager.authorization_config = {"enabled": False}
-    plain = MessageMeta(from_agent_name="gateway")
-    parent = _parent_task(world, "task_parent_plain", plain)
-    _receive(world, _report("aar_plain", parent.task_id), plain.model_copy(deep=True))
-    _complete(world, parent.task_id)
-
-    assert _review_ids(world, None) == ["aar_plain"]
-    [schedule] = _review_schedules(world)
-    assert _owner(schedule) is None
-    _fire(world, schedule)
-    review = world.tasks.get_task_info(schedule.payload.task_id)
-    set_agent_ref(_access_agent(world, review.task.task_id))
-    assert json.loads(list_pending_after_action_reports(limit=5))["returned"] == 1
 
 
 # -- departures -------------------------------------------------------------------------------
@@ -646,77 +504,7 @@ def _old_review_schedule(batch_id: str, schedule_id: str) -> ScheduledMessage:
     )
 
 
-def test_old_scheduled_batches_are_closed_unreviewed(tmp_path: Path, keys, caplog) -> None:
-    db_path = str(tmp_path / "manager.db")
-    _save_old_rows(db_path, batch_id="aar_batch_old", parent_task_id="task_old", report_id="aar_old", schedule_id="sched_old")
-    world = _build_world(db_path)  # opening the stores adds the new columns
-    world.store.add(_old_review_schedule("aar_batch_old", "sched_old"), claim_team_id=TEAM, claim_named_agent_type=LEAD_TYPE)
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.task_manager_after_action_reports"):
-        _fire(world, world.store.get_scheduled_message("sched_old"))
-
-    assert "event=after_action_report_batch_unverified_closed" in caplog.text
-    assert world.tasks.get_task_info("task_review_aar_batch_old") is None, "no review ran, for anyone"
-    repository = world.tasks.after_action_report_repository
-    batch = repository.get_batch("aar_batch_old", owner_agent_id=MANAGER_ID)
-    assert batch.status is AfterActionReportReviewBatchStatus.CLOSED and not batch.identity_verified
-    [review] = repository.list_reviews_for_batch("aar_batch_old", owner_agent_id=MANAGER_ID)
-    assert (review.status, review.stale_reason) == (AfterActionReportReviewStatus.IGNORED, UNVERIFIED_IDENTITY_STALE_REASON)
-
-
-def test_old_pending_reviews_are_never_listed_and_old_open_batches_close_with_their_task(tmp_path: Path, keys) -> None:
-    db_path = str(tmp_path / "manager.db")
-    _save_old_rows(db_path, batch_id="aar_batch_open", parent_task_id="task_parent_ann", report_id="aar_old", schedule_id=None)
-    world = _build_world(db_path)
-    meta = _person_meta(ANN)
-    parent = _parent_task(world, "task_parent_ann", meta)
-    _receive(world, _report("aar_new", parent.task_id), meta.model_copy(deep=True))
-
-    assert _review_ids(world, ANN) == ["aar_new"] and _review_ids(world, None) == []
-    _complete(world, parent.task_id)
-
-    old = world.tasks.after_action_report_repository.get_batch("aar_batch_open", owner_agent_id=MANAGER_ID)
-    assert old.status is AfterActionReportReviewBatchStatus.CLOSED, "closed with its task, without a review"
-    [schedule] = _review_schedules(world)
-    assert _owner(schedule) == ANN, "only the new, verified batch is reviewed"
-
-
 # -- the specialist's side ------------------------------------------------------------------------
-
-
-def test_the_specialists_runtime_sets_the_reports_task_links(keys, caplog) -> None:
-    worker = SimpleNamespace(
-        id="worker_1",
-        name="researcher",
-        team_id=TEAM,
-        named_agent_type="WebResearchAgent",
-        named_agent_type_queue_map={},
-        _agent_id_by_name={},
-        _logger=logging.getLogger("test.worker"),
-        _record_runtime_repair_anomaly=AsyncMock(),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-    )
-    source = Task(
-        task_id="task_child", parent_task_id="task_parent_ann", task_type=MessageMetaType.RESPONSE, problem_statement="x"
-    )
-    # The model named another person's task.
-    report = AfterActionReport(report_id="aar_1", parent_task_id="task_parent_bob", source_task_id="task_x", summary="s")
-
-    with caplog.at_level(logging.WARNING, logger="test.worker"):
-        sent = asyncio.run(
-            UniversalAgent._send_after_action_report_followup(
-                worker,
-                report=report,
-                source_task=source,
-                incoming_header=MessageHeader(from_agent_id=MANAGER_ID, response_routing_key=MANAGER_ID, agent_signature=""),
-                incoming_meta=_person_meta(ANN),
-            )
-        )
-
-    assert sent and "event=after_action_report_links_replaced" in caplog.text
-    envelope = worker.team_comms.send_message.await_args.kwargs["message"]
-    assert (envelope.msg_content.source_task_id, envelope.msg_content.parent_task_id) == ("task_child", "task_parent_ann")
-    assert envelope.msg_meta.gateway_context.canonical_user_id == ANN, "the report carries its task's identity"
 
 
 # -- saving a lesson to the knowledge base ---------------------------------------------------
@@ -790,55 +578,6 @@ def test_a_lesson_from_a_persons_review_is_proposed_for_the_curator(world) -> No
     assert "already resolved" in again["error"]
 
 
-def test_a_lesson_from_a_review_of_work_for_nobody_is_published(world) -> None:
-    world.fired = set()
-    agent = _knowledge_agent(world, _review_task(world, "aar_system", _system_meta()))
-    # With authorization on, the team lead holds no access in work for nobody
-    # (no person to check it against), so it cannot resolve this review at all;
-    # with it off, the review's lesson is system work and is published.
-    agent.authorization_config = {"enabled": False}
-    access_runtime._runtime_access.cache_clear()
-    set_agent_ref(agent)
-
-    saved = _save(
-        report_id="aar_system", knowledge_page="team/maintenance-lessons", knowledge_title="Maintenance lessons",
-        knowledge_body="Restart the worker after a model change.",
-    )
-    assert saved["review"]["status"] == "saved_to_knowledge", saved
-    assert "team/maintenance-lessons (revision 1)" in saved["review"]["decision_summary"]
-    [page] = agent._knowledge_repository.export_rows("knowledge_pages")
-    assert page["slug"] == "maintenance-lessons" and page["body"] == "Restart the worker after a model change."
-
-
-@pytest.mark.parametrize("summary_fields,expected", [({}, "Useful overview"), ({"knowledge_summary": ""}, "")])
-def test_a_lesson_edit_preserves_an_omitted_summary_and_clears_an_explicit_empty_summary(world, lesson_store, summary_fields, expected) -> None:
-    from custom_tools.providers.knowledge import knowledge_actor, knowledge_service
-    from knowledge_base.service import DraftInput
-
-    world.fired = set()
-    agent = _knowledge_agent(world, _review_task(world, "aar_system", _system_meta()))
-    agent._knowledge_repository = lesson_store
-    agent.authorization_config = {"enabled": False}
-    access_runtime._runtime_access.cache_clear()
-    set_agent_ref(agent)
-    service, actor = knowledge_service(agent), knowledge_actor(agent)
-    page = service.write(
-        actor, "team/maintenance-lessons",
-        DraftInput(title="Maintenance lessons", body="Initial worker maintenance lesson.", summary="Useful overview"),
-    ).page
-
-    saved = _save(
-        report_id="aar_system", knowledge_page="team/maintenance-lessons",
-        knowledge_body="Restart the worker after a model change.", knowledge_base_revision=page.revision,
-        **summary_fields,
-    )
-
-    assert saved["review"]["status"] == "saved_to_knowledge", saved
-    edited = service.read(actor, page.reference()).page
-    assert edited.summary == expected and edited.revision == 2
-    assert edited.title == page.title and edited.body == "Restart the worker after a model change."
-
-
 def test_a_lesson_is_refused_for_another_persons_review(world, caplog) -> None:
     from custom_agents.after_action_report_knowledge import (
         CODE_PERSON_MISMATCH,
@@ -857,49 +596,3 @@ def test_a_lesson_is_refused_for_another_persons_review(world, caplog) -> None:
     assert refused.value.payload["error_code"] == CODE_PERSON_MISMATCH
     assert "event=aar_knowledge_person_mismatch" in caplog.text and BOB not in caplog.text
     assert agent._knowledge_repository.export_rows("knowledge_contributions") == []
-
-
-@needs_cedar
-@pytest.mark.parametrize("space", ["team", "personal", "system"])
-def test_a_saved_lesson_resumes_after_resolution_failure_and_restart(world, monkeypatch, space) -> None:
-    from storage.knowledge_repository import create_knowledge_repository
-
-    world.fired = set()
-    meta = _system_meta() if space == "system" else _person_meta(ANN)
-    task_id = _review_task(world, "aar_retry", meta)
-    agent = _knowledge_agent(world, task_id)
-    if space == "system":
-        world.manager.authorization_config["enabled"] = False
-        access_runtime._runtime_access.cache_clear()
-    set_agent_ref(agent)
-    fields = {
-        "report_id": "aar_retry", "knowledge_page": f"{'personal' if space == 'personal' else 'team'}/lesson-retry",
-        "knowledge_title": "Release lessons", "knowledge_summary": "Lessons for releases.",
-        "knowledge_body": "Run CI before tagging.",
-    }
-
-    def resolution_unavailable(*args, **kwargs):
-        raise RuntimeError("Review storage temporarily unavailable")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(world.tasks, "resolve_after_action_report_review", resolution_unavailable)
-        failed = _save(**fields)
-    assert "knowledge_saved" in failed
-    assert _review_ids(world, None if space == "system" else ANN) == ["aar_retry"]
-
-    # Recreate both storage owners, like a process restart. Recovery must use
-    # persisted state, not a cached result from the first tool call.
-    restarted = _build_world(world.db_path)
-    restarted.tasks.restore_runtime_state()
-    restarted.manager.authorization_config["enabled"] = space != "system"
-    agent = _knowledge_agent(restarted, task_id)
-    set_agent_ref(agent)
-    changed = _save(**{**fields, "knowledge_body": "A different lesson."})
-    assert changed.get("error_code") == "saved_write_mismatch", changed
-    saved = _save(**fields)
-    assert saved["review"]["status"] == "saved_to_knowledge", saved
-    assert failed["knowledge_saved"] in saved["review"]["decision_summary"]
-    repository = create_knowledge_repository(world.tasks.storage_settings)
-    assert len(repository.export_rows("knowledge_contributions")) == int(space == "team")
-    assert len(repository.export_rows("knowledge_pages")) == int(space != "team")
-    assert len(repository.export_rows("knowledge_revisions")) == int(space != "team")

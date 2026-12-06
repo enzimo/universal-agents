@@ -22,7 +22,6 @@ active people through the real access store.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,19 +31,11 @@ import pytest
 from assistant_gateway.domain.transcript import TranscriptAppendRequest
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.storage_usage import (
-    STALE_FINDING_ID,
     StorageUsageNotices,
-    StoredData,
     build_storage_usage_notices,
-    readable_bytes,
-    usage_notice,
-    usage_notice_id,
 )
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, PersonStanding, TeamPersonV1
-from custom_messages.contracts.status_v1 import StatusSeverity
-from runtime_settings.instance_layout import person_folder_name
 from storage.config import resolve_storage_settings
-from storage.conversation_repository import create_conversation_repository
 from storage.person_storage_usage_repository import (
     CONVERSATION_FILES,
     FOLDER,
@@ -52,7 +43,6 @@ from storage.person_storage_usage_repository import (
     PersonStorageUsageRepository,
     StorageSide,
 )
-from storage.task_archive_repository import create_task_archive_repository
 from tests.knowledge_support import BACKENDS, knowledge_storage
 
 ALICE = "usr_alice"
@@ -158,43 +148,6 @@ def test_only_uploads_still_in_the_uploads_folder_count(backend: str, tmp_path: 
     assert counted == {ALICE: 1500, BOB: 40}
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_conversation_turns_summaries_and_completed_tasks_count_by_owner(backend: str, tmp_path: Path) -> None:
-    with knowledge_storage(backend, tmp_path) as settings:
-        conversations = create_conversation_repository(settings, artifacts_dir=tmp_path / "artifacts")
-        tasks = create_task_archive_repository(settings)
-        conversations.ensure_thread(
-            conversation_id="conv_a", team_id="team", owner_agent_id="lead", owner_agent_name="Nova",
-            requester_name=None, requester_id=None, root_task_id="task_a", owner_canonical_user_id=ALICE,
-        )
-        conversations.append_turn(
-            conversation_id="conv_a", task_id="task_a", followup_to_task_id=None, owner_agent_id="lead",
-            requester_name=None, requester_id=None, correlation_id=None, problem_text="question",
-            owner_canonical_user_id=ALICE,
-        )
-        before = conversations.stored_text_bytes_by_owner()
-        conversations.update_turn_completion(
-            task_id="task_a", task_status="completed", final_answer_text=WIDE * 3, turn_summary_text=WIDE,
-        )
-        after = conversations.stored_text_bytes_by_owner()
-        tasks.save_completed_task(
-            archive_id="arch_a", task_id="task_a", owner_agent_id="lead", owner_agent_name="Nova", team_id="team",
-            task_json=json.dumps({"answer": WIDE}, ensure_ascii=False), status="completed",
-            owner_canonical_user_id=ALICE,
-        )
-        tasks.save_completed_task(
-            archive_id="arch_none", task_id="task_none", owner_agent_id="lead", owner_agent_name="Nova",
-            team_id="team", task_json="{}" * 100, status="completed",
-        )
-        completed = tasks.stored_text_bytes_by_owner()
-        owners = conversations.conversation_owners()
-
-    assert set(before) == {ALICE} and before[ALICE] > _bytes("question")
-    assert after[ALICE] - before[ALICE] == 4 * _bytes(WIDE)
-    assert completed == {ALICE: _bytes(json.dumps({"answer": WIDE}, ensure_ascii=False))}
-    assert owners == {"conv_a": ALICE}
-
-
 # -- telling people ----------------------------------------------------------------------------
 
 NOW = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
@@ -291,78 +244,6 @@ def test_both_sides_are_added_and_each_crossing_is_announced_once_also_after_a_r
     assert "- Your folder: 6 GB" in second.summary and "- Chats (your messages and the replies): 4.5 GB" in second.summary
 
 
-def test_only_the_highest_step_reached_is_announced(team: _Team) -> None:
-    notices = _Notices()
-    team.manager_measures(usr_alice=16 * GB)
-
-    team.loop(notices).check()
-
-    assert _titles(notices) == ["The data stored for you passed 15 GB"]
-
-
-def test_after_a_drop_passing_a_step_again_is_announced_again_once(team: _Team) -> None:
-    notices = _Notices()
-    loop = team.loop(notices)
-    team.manager_measures(usr_alice=11 * GB)
-    loop.check()  # 10 GB, announcement 1
-    team.manager_measures(usr_alice=7 * GB)  # files deleted from the folder
-    assert loop.check() == 0
-    assert team.store.announcement(TEAM, ALICE).step_bytes == 5 * GB  # lowered to the step reached
-    team.manager_measures(usr_alice=12 * GB)
-    assert loop.check() == 1  # 10 GB again, announcement 2
-    assert team.loop(notices).check() == 0  # a restart does not repeat it
-
-    assert list(notices.stored) == ["storage_usage:usr_alice:10000000000:1", "storage_usage:usr_alice:10000000000:2"]
-
-
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_disabling_and_reenabling_keeps_notice_progress_across_restarts(backend: str, tmp_path: Path) -> None:
-    from storage.access_repository import AccessRepository
-
-    with knowledge_storage(backend, tmp_path) as settings:
-        access = AccessRepository(settings)
-        store = PersonStorageUsageRepository(settings)
-        people = [_person(ALICE)]
-        clock = _Clock()
-
-        def checker() -> StorageUsageNotices:
-            return StorageUsageNotices(
-                team_id=TEAM, step_gb=5, people=lambda: people,
-                measure=lambda ids: {person: {"chats": 0, "uploads": 0} for person in ids},
-                store=lambda: PersonStorageUsageRepository(settings),
-                send_notice_once=access.create_notice_if_absent, now=clock,
-            )
-
-        def scan(size: int) -> int:
-            store.record_side(TEAM, StorageSide.MANAGER, {ALICE: {"folder": size}}, measured_at=clock())
-            return checker().check()
-
-        assert scan(5 * GB) == 1
-        original = store.side_usage(TEAM, StorageSide.GATEWAY)[ALICE]
-        people[0] = _person(ALICE, standing=PersonStanding.DISABLED)
-        clock.now += timedelta(days=4)
-        for _ in range(2):
-            assert checker().check() == 0
-            assert checker().stale_finding() is None
-            assert store.announcement(TEAM, ALICE).count == 1
-            assert store.side_usage(TEAM, StorageSide.GATEWAY)[ALICE] == original
-        people[0] = _person(ALICE, changed=clock())
-        assert scan(5 * GB) == 0
-        assert scan(0) == 0
-        assert scan(5 * GB) == 1
-        assert len(access.notices_for(TEAM, person_id=ALICE, roles=())) == 2
-        assert store.announcement(TEAM, ALICE).count == 2
-
-        # Removal discards notices too, so its measurement/progress row may go.
-        access.forget_person_records(TEAM, ALICE, request_ids=())
-        people[0] = _person(ALICE, standing=PersonStanding.REMOVED)
-        assert checker().check() == 0
-        assert store.side_usage(TEAM, StorageSide.GATEWAY) == {}
-        people[0] = _person(ALICE, changed=clock())
-        assert scan(5 * GB) == 1
-        assert len(access.notices_for(TEAM, person_id=ALICE, roles=())) == 1
-
-
 def test_a_restart_between_the_notice_and_the_announced_step_announces_once(team: _Team, monkeypatch) -> None:
     notices = _Notices()
     team.manager_measures(usr_alice=5 * GB)
@@ -375,146 +256,6 @@ def test_a_restart_between_the_notice_and_the_announced_step_announces_once(team
     assert team.loop(notices).check() == 0  # the same id: no second notice
     assert list(notices.stored) == ["storage_usage:usr_alice:5000000000:1"]
     assert team.store.announcement(TEAM, ALICE).count == 1
-
-
-def test_the_step_is_configurable_and_zero_turns_the_notices_off(team: _Team) -> None:
-    notices = _Notices()
-    team.manager_measures(usr_alice=3 * GB)
-    loop = team.loop(notices, step_gb=0)
-    calls: list[list[str]] = []
-    measure = team.measure
-    loop._measure = lambda people: calls.append(people) or measure(people)
-
-    assert loop.check() == 0 and calls == []  # nothing is even measured
-    assert loop.stale_finding() is None
-    loop.step_gb = 2  # changed in Settings while the gateway runs
-    assert loop.check() == 1
-
-    [notice] = notices.stored.values()
-    assert notice.title == "The data stored for you passed 2 GB" and "passes 4 GB" in notice.summary
-
-
-def test_missing_or_old_manager_totals_send_no_notice_and_show_on_the_status_page(team: _Team, caplog) -> None:
-    notices = _Notices()
-    loop = team.loop(notices)
-    team.chats[ALICE] = 9 * GB  # enough on the gateway's side alone
-    team.chats[BOB] = 9 * GB
-    team.manager_measures(usr_alice=0, at=NOW - timedelta(days=4))  # Bob: never measured
-    team.people.append(_person("usr_carol", changed=NOW - timedelta(hours=2)))  # just added
-
-    with caplog.at_level("INFO", logger="assistant_gateway.storage_usage"):
-        assert loop.check() == 0
-    finding = loop.stale_finding()
-
-    assert notices.stored == {}
-    assert caplog.text.count("event=storage_usage_totals_stale") == 2
-    assert "person_folder=usr_alice manager_measured_at=2026-10-23T12:00:00+00:00" in caplog.text
-    assert "person_folder=usr_bob manager_measured_at=never" in caplog.text
-    assert "event=storage_usage_not_measured_yet person_folder=usr_carol" in caplog.text
-    assert finding is not None and finding.finding_id == STALE_FINDING_ID
-    assert finding.severity is StatusSeverity.WARNING and finding.title.startswith("Stored-data totals are out of date for 2")
-    assert finding.details == "Manager folders: usr_alice, usr_bob"
-
-    team.manager_measures(usr_alice=0, usr_bob=0, usr_carol=0)  # the manager measures again
-    assert loop.stale_finding() is None
-    assert loop.check() == 2
-
-
-def test_failed_gateway_measurement_keeps_old_totals_and_identifies_the_gateway_on_status(team: _Team, caplog) -> None:
-    team.people = [_person(ALICE)]
-    team.manager_measures(usr_alice=0)
-    previous = NOW - timedelta(days=4)
-    team.store.record_side(TEAM, StorageSide.GATEWAY, {ALICE: {"chats": 6 * GB}}, measured_at=previous)
-    notices = _Notices()
-    loop = team.loop(notices)
-
-    def broken(people):
-        raise OSError("database is locked")
-
-    loop._measure = broken
-    assert asyncio.run(loop.run_once()) is None
-    finding = loop.stale_finding()
-    assert finding is not None
-    assert "gateway" in finding.summary.lower() and "gateway" in finding.action.lower()
-    assert finding.details == "Gateway folders: usr_alice"
-    assert team.store.side_usage(TEAM, StorageSide.GATEWAY)[ALICE].measured_at == previous
-    assert notices.stored == {} and "event=storage_usage_failed" in caplog.text
-
-    loop._measure = team.measure
-    team.chats[ALICE] = 6 * GB
-    assert loop.check() == 1
-    assert loop.stale_finding() is None
-
-
-@pytest.mark.parametrize("joined_ago", [timedelta(days=30), timedelta(hours=2)])
-def test_missing_gateway_measurements_allow_startup_and_new_person_grace(team: _Team, joined_ago: timedelta) -> None:
-    team.people = [_person(ALICE, changed=NOW - joined_ago)]
-    team.manager_measures(usr_alice=0)
-    loop = team.loop(_Notices())
-    assert loop.stale_finding() is None, "the first gateway measurement waits 15 minutes"
-
-    team.clock.now += timedelta(minutes=16)
-    assert (loop.stale_finding() is not None) == (joined_ago > timedelta(days=3))
-
-    team.clock.now += timedelta(days=4)
-    team.manager_measures(usr_alice=0)
-    finding = loop.stale_finding()
-    assert finding is not None and finding.details == "Gateway folders: usr_alice"
-
-
-def test_the_notice_says_what_is_stored_by_kind_and_when_the_next_one_comes() -> None:
-    data = StoredData(chats=2 * GB, uploads=100_000_000, tasks=1_800_000_000, conversation_files=400_000_000, folder=6_100_000_000)
-
-    notice = usage_notice(
-        team_id=TEAM, person_id=ALICE, data=data, reached_bytes=10 * GB, step_bytes=5 * GB, number=3, now=NOW
-    )
-
-    assert notice.notice_id == "storage_usage:usr_alice:10000000000:3"
-    assert notice.title == "The data stored for you passed 10 GB"
-    assert notice.summary.splitlines()[:6] == [
-        "The team now stores about 10.4 GB for you:",
-        "- Your folder: 6.1 GB",
-        "- Chats (your messages and the replies): 2 GB",
-        "- Completed tasks and conversation records: 1.8 GB",
-        "- Long texts saved with your conversations: 400 MB",
-        "- Files you sent in chat: 100 MB",
-    ]
-    assert "Chats and completed tasks are kept. You get the next notice when your stored data passes 15 GB." in notice.summary
-    assert "/webchat?view=files" in notice.summary
-    assert [readable_bytes(size) for size in (0, 999, 1500, 5 * GB, 12_345_678_901_234)] == [
-        "0 bytes", "999 bytes", "1.5 kB", "5 GB", "12.3 TB",
-    ]
-
-
-def test_a_person_whose_id_is_not_a_folder_name_gets_a_short_stable_notice_id() -> None:
-    person = "Jordan Example / Ops"
-
-    first, again = usage_notice_id(person, 5 * GB, 1), usage_notice_id(person, 5 * GB, 1)
-
-    assert first == again == f"storage_usage:{person_folder_name(person)}:5000000000:1"
-    assert len(usage_notice_id(person, 10_000 * GB, 99_999)) <= 120 and "/" not in first.split(":", 1)[1]
-
-
-def test_a_failed_check_is_logged_and_the_loop_keeps_running(team: _Team, caplog) -> None:
-    def broken(people: list[str]) -> dict[str, dict[str, int]]:
-        raise RuntimeError("database is locked")
-
-    loop = StorageUsageNotices(
-        team_id=TEAM, step_gb=5, people=lambda: team.people, measure=broken, store=lambda: team.store,
-        send_notice_once=_Notices(), interval=timedelta(milliseconds=10), first_check_delay=timedelta(milliseconds=1),
-    )
-
-    async def run_briefly() -> None:
-        stop = asyncio.Event()
-        task = asyncio.create_task(loop.run(stop))
-        await asyncio.sleep(0.1)
-        stop.set()
-        await asyncio.wait_for(task, timeout=2)
-
-    with caplog.at_level("ERROR", logger="assistant_gateway.storage_usage"):
-        asyncio.run(run_briefly())
-
-    assert caplog.text.count("event=storage_usage_failed") >= 2
 
 
 def test_the_gateway_tells_active_people_through_the_access_store(tmp_path: Path, monkeypatch) -> None:

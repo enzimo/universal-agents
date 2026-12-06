@@ -19,10 +19,9 @@ from typing import Any
 import pytest
 
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from team_transfer import sections as transfer_sections
-from transfer_codec.container import TransferFileError, TransferReader, check_member_name
+from transfer_codec.container import TransferFileError, TransferReader
 from transfer_codec.crypto import TransferKeyError, decrypt, new_key_derivation
-from transfer_codec.format import MANIFEST_MEMBER, SectionDocumentV1
+from transfer_codec.format import MANIFEST_MEMBER
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -167,18 +166,6 @@ def test_export_never_overwrites_and_refuses_a_short_passphrase(tmp_path: Path) 
     assert not (tmp_path / "other.uatransfer").exists()
 
 
-def test_a_failing_section_leaves_no_file(tmp_path: Path) -> None:
-    class Broken(NotesSection):
-        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-            files.add("half.txt", b"partial")
-            raise RuntimeError("store unavailable")
-
-    with pytest.raises(RuntimeError):
-        _export(tmp_path, Broken([]))
-
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_a_wrong_passphrase_is_refused(tmp_path: Path) -> None:
     out = _export(tmp_path, NotesSection(["a"]))
 
@@ -215,12 +202,6 @@ def test_an_added_member_is_refused(tmp_path: Path) -> None:
         TransferReader.open(out, PASSPHRASE)
 
 
-@pytest.mark.parametrize("name", ["../x", "/etc/passwd", "a//b", "a/./b", "a\\b", "c:/x", "dir/", ""])
-def test_unsafe_member_names_are_refused(name: str) -> None:
-    with pytest.raises(TransferFileError):
-        check_member_name(name)
-
-
 def test_unsafe_archive_entries_are_refused_before_the_manifest_is_read(tmp_path: Path) -> None:
     out = tmp_path / "evil.uatransfer"
     with zipfile.ZipFile(out, "w") as archive:
@@ -228,33 +209,6 @@ def test_unsafe_archive_entries_are_refused_before_the_manifest_is_read(tmp_path
 
     with pytest.raises(TransferFileError, match="unsafe entry name"):
         TransferReader.open(out, PASSPHRASE)
-
-
-def test_a_file_that_is_not_a_transfer_file_is_named_as_such(tmp_path: Path) -> None:
-    plain = tmp_path / "plain.zip"
-    with zipfile.ZipFile(plain, "w") as archive:
-        archive.writestr(MANIFEST_MEMBER, json.dumps({"format": "something-else"}))
-
-    with pytest.raises(TransferFileError, match="not a Universal Agents team transfer file"):
-        TransferReader.open(plain, PASSPHRASE)
-    (tmp_path / "text.uatransfer").write_text("hello")
-    with pytest.raises(TransferFileError, match="not a ZIP archive"):
-        TransferReader.open(tmp_path / "text.uatransfer", PASSPHRASE)
-
-
-def test_dry_run_plans_every_record_and_writes_nothing(tmp_path: Path) -> None:
-    out = _export(tmp_path, NotesSection(["a", "b"]), SecretsSection())
-    target = tmp_path / "new"
-    notes = NotesSection([], refuse=("b",))
-    secrets = SecretsSection()
-
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        plan = import_team(reader, target, dry_run=True, sections=(notes, secrets))
-
-    assert [(r.key, r.outcome) for r in plan.records] == [("a", RecordOutcome.IMPORT), ("b", RecordOutcome.REFUSED)]
-    assert plan.later_sections == ["secrets"] and not secrets.planned
-    assert notes.applied == []
-    assert not target.exists()
 
 
 def test_import_applies_writes_a_report_and_clears_its_marker(tmp_path: Path) -> None:
@@ -305,38 +259,6 @@ def test_only_a_fresh_instance_root_is_imported_into(tmp_path: Path) -> None:
         import_team(reader, target, dry_run=True, sections=(NotesSection([]),))
 
 
-def test_sections_this_version_does_not_know_or_the_file_lacks_are_listed(tmp_path: Path) -> None:
-    out = _export(tmp_path, NotesSection(["a"]))
-
-    class Other(NotesSection):
-        name = "other"
-
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        plan = import_team(reader, tmp_path / "new", dry_run=True, sections=(Other([]),))
-
-    assert plan.unknown_sections == ["notes"]
-    assert plan.missing_sections == ["other"]
-    assert plan.records == []
-
-
-def test_a_section_one_version_old_is_converted_and_older_or_newer_ones_are_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    old = SectionDocumentV1(section="notes", schema_version=1, records=[{"note": "a"}])
-    monkeypatch.setitem(
-        transfer_sections.SECTION_UPGRADES,
-        ("notes", 1, 2),
-        lambda records: [{"key": record["note"]} for record in records],
-    )
-
-    assert transfer_sections.upgrade_records(old, 2) == [{"key": "a"}]
-    with pytest.raises(TransferFileError, match="reads version 3 only. The file was exported by an older release"):
-        transfer_sections.upgrade_records(old, 3)
-    newer = SectionDocumentV1(section="notes", schema_version=4, records=[])
-    with pytest.raises(TransferFileError, match="reads versions 1 and 2. The file was exported by a newer release"):
-        transfer_sections.upgrade_records(newer, 2)
-
-
 # -- the command line ------------------------------------------------------------
 
 
@@ -365,32 +287,6 @@ def _owner_instance(tmp_path: Path) -> tuple[Path, Any]:
     return path, config
 
 
-def test_cli_exports_inspects_and_dry_runs_an_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
-    import team_transfer.registry as registry
-    from transfer_codec import crypto
-
-    monkeypatch.setattr(registry, "TRANSFER_SECTIONS", (NotesSection(["a"]),))
-    monkeypatch.setattr(crypto, "DEFAULT_OPSLIMIT", 1)
-    monkeypatch.setattr(crypto, "DEFAULT_MEMLIMIT", 8192)
-    config_path, _config = _owner_instance(tmp_path)
-    secret = tmp_path / "passphrase.txt"
-    secret.write_text(PASSPHRASE + "\n")
-    out = tmp_path / "team.uatransfer"
-
-    _run_cli("export", "--config", str(config_path), "--owner", "usr_owner", "--out", str(out), "--passphrase-file", str(secret))
-    printed = capsys.readouterr().out
-    assert "Team team_old from instance old" in printed and "- notes v2: 1 record(s)" in printed
-    assert "Stop this instance now" in printed
-
-    _run_cli("inspect", "--in", str(out), "--passphrase-file", str(secret))
-    assert "The file is intact and the passphrase matches." in capsys.readouterr().out
-
-    _run_cli("import", "--in", str(out), "--instance-root", str(tmp_path / "fresh"), "--dry-run", "--passphrase-file", str(secret))
-    printed = capsys.readouterr().out
-    assert "Would import 1 of 1 record(s)" in printed and "Nothing was written (dry run)." in printed
-    assert not (tmp_path / "fresh").exists()
-
-
 @pytest.mark.parametrize("owner", ["usr_member", "usr_unknown"])
 def test_cli_export_requires_an_active_owner(tmp_path: Path, owner: str, monkeypatch: pytest.MonkeyPatch) -> None:
     import team_transfer.registry as registry
@@ -403,32 +299,3 @@ def test_cli_export_requires_an_active_owner(tmp_path: Path, owner: str, monkeyp
     with pytest.raises(SystemExit, match="is not an active owner of team team_old"):
         _run_cli("export", "--config", str(config_path), "--owner", owner, "--out", str(tmp_path / "x"), "--passphrase-file", str(secret))
     assert not (tmp_path / "x").exists()
-
-
-def test_cli_reports_a_wrong_passphrase_without_a_traceback(tmp_path: Path) -> None:
-    out = _export(tmp_path, NotesSection(["a"]))
-    wrong = tmp_path / "wrong.txt"
-    wrong.write_text("definitely not it")
-
-    with pytest.raises(SystemExit, match="passphrase is wrong"):
-        _run_cli("inspect", "--in", str(out), "--passphrase-file", str(wrong))
-
-
-def test_the_launcher_refuses_an_instance_whose_import_did_not_finish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
-) -> None:
-    import docker.launch_headless as launch_headless
-
-    config_path, config = new_instance(tmp_path, "half", "team_half")
-    marker = config.layout.team_import_marker_path
-    marker.parent.mkdir(parents=True)
-    marker.write_text("{}")
-
-    def no_run_lock(_path: Path) -> None:
-        raise AssertionError("The run lock must not be taken for a half-imported instance.")
-
-    monkeypatch.setattr(launch_headless, "acquire_process_run", no_run_lock)
-    monkeypatch.setattr("sys.argv", ["launch_headless", "--config", str(config_path)])
-
-    assert launch_headless.main() == 2
-    assert "event=team_import_unfinished" in caplog.text

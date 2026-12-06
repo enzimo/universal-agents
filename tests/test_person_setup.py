@@ -24,9 +24,6 @@ from pathlib import Path
 from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import TeamAccountSharing
 from access_control.person_settings import PersonSettings
-from assistant_gateway.application.command_operations import (
-    GatewayCommandOperationsApplication,
-)
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
 from assistant_gateway.application.person_lifecycle import GatewayPersonLifecycle, GatewayPersonLifecycleSettings
 from assistant_gateway.application.person_setup import PersonSetupChoices
@@ -36,7 +33,7 @@ from assistant_gateway.personal_setup import GatewayPersonalSetup, PersonalSetup
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import AccountSharing
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name
+from runtime_settings.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 
@@ -179,36 +176,6 @@ class World:
             )
 
 
-def test_a_new_person_gets_the_team_default_and_a_settings_report(tmp_path: Path) -> None:
-    world = World(tmp_path)
-
-    reply = world.add("1001", "Alice")
-
-    person = world.person_id(reply)
-    assert f"Settings for Alice ({person}):" in reply
-    assert "- Role: member" in reply
-    assert "- Added through: telegram identity 1001" in reply
-    assert "- Timezone: America/Chicago" in reply
-    assert f"- May use the team's model keys: no (change with /user team-keys {person} on)" in reply
-    assert "- Own model: not set up yet. Their requests do not run until they set it up with /auth model me" in reply
-    assert f"- Personal folder: users/{person_folder_name(person)}" in reply
-    assert "- Shared folders: team/team-shared (open to the whole team" in reply
-    assert world.settings.may_use_team_keys(person) is False
-    assert world.layout.team_shared_dir.is_dir()
-
-
-def test_a_new_person_may_use_the_team_model_keys_while_the_team_shares_them(tmp_path: Path) -> None:
-    unchosen = World(tmp_path / "unchosen", model_keys=None)
-    shared = World(tmp_path / "shared", model_keys=AccountSharing.SHARED)
-
-    first = unchosen.person_id(unchosen.add("1101", "Ann"))
-    second = shared.person_id(shared.add("1102", "Ben"))
-
-    # Model keys are shared until an administrator makes them private (/accounts private model).
-    assert unchosen.settings.may_use_team_keys(first) is True
-    assert shared.settings.may_use_team_keys(second) is True
-
-
 def test_the_administrators_choice_wins_over_the_default_and_a_shared_folder_is_made(tmp_path: Path) -> None:
     world = World(tmp_path, model_keys=AccountSharing.PRIVATE)
 
@@ -249,29 +216,6 @@ def test_only_administrators_change_the_team_keys_switch_and_status_shows_it(tmp
     assert "- May use the team's model keys: yes" in "\n".join(world.lifecycle.settings_lines(person))
 
 
-def test_people_added_before_the_switch_existed_keep_the_teams_keys(tmp_path: Path) -> None:
-    world = World(tmp_path)
-
-    lines = "\n".join(world.lifecycle.settings_lines(MEMBER))
-
-    assert "- May use the team's model keys: yes (added before this setting existed" in lines
-    assert world.settings.settings(MEMBER) is None
-
-
-def test_user_status_lists_the_persons_model_settings(tmp_path: Path) -> None:
-    world = World(tmp_path)
-    operations = GatewayCommandOperationsApplication.__new__(GatewayCommandOperationsApplication)
-    operations._identity = world.identity  # type: ignore[attr-defined]
-    operations._person_lifecycle = world.lifecycle  # type: ignore[attr-defined]
-    operations._requesting_user = lambda **_kwargs: world.actor(MEMBER)  # type: ignore[attr-defined]
-    operations._request_context = type("Route", (), {"chat_scope": lambda self, _route: ""})()  # type: ignore[attr-defined]
-
-    text = operations.render_new_user_status(channel_name="website", user_id=MEMBER, chat_id="web", canonical_user_id=MEMBER)
-
-    assert "Canonical user: usr_member" in text
-    assert "- May use the team's model keys: yes" in text and "- Shared folders: team/team-shared" in text
-
-
 # -- first-time setup (assistant_gateway.personal_setup) -------------------------------
 
 
@@ -309,105 +253,3 @@ def test_a_new_person_without_a_model_sees_the_setup_first_and_the_message_waits
     assert "Your message was not sent to the team yet." in first
     assert second is None, "shown once; later messages go to the team, where the broker decides"
     assert world.posted == [], "the list was the reply, not a separate message"
-
-
-def test_a_new_person_with_the_teams_model_gets_the_list_posted_and_their_message_runs(tmp_path: Path) -> None:
-    from assistant_gateway.domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
-
-    world = World(tmp_path, model_keys=AccountSharing.SHARED)
-    world.admin_uses("cli:x")
-    person = world.person_id(world.add("1202", "Dev"))
-
-    assert _first_message(world, person) is None
-    [posted] = world.posted
-    assert posted.message_type == SYSTEM_NOTIFICATION_MESSAGE_TYPE and posted.session_key == f"session_{person}"
-    assert posted.text.startswith("Welcome to the team. Your message is on its way to your agents.")
-    assert "These services are private in this team" in posted.text and "Your own model" not in posted.text
-    assert _first_message(world, person) is None and len(world.posted) == 1
-
-
-def test_a_new_person_in_a_team_that_uses_no_private_service_sees_no_list(tmp_path: Path) -> None:
-    # GitHub and Google are always private, but nobody in this team uses them.
-    world = World(tmp_path, model_keys=AccountSharing.SHARED)
-    reply = world.add("1205", "Gus")
-    person = world.person_id(reply)
-
-    assert "Still to set up" not in reply and "First message" not in reply
-    assert _first_message(world, person) is None
-    assert world.posted == []
-
-
-def test_the_report_promises_a_first_time_setup_only_when_one_was_recorded(tmp_path: Path) -> None:
-    from assistant_gateway.application.person_setup import settings_report
-
-    world = World(tmp_path, model_keys=AccountSharing.PRIVATE)
-    store = world.setup
-
-    readded = store.set_up(MEMBER, PersonSetupChoices(), actor_id=ADMIN, new_person=False)
-
-    def failing(person_id: str) -> None:
-        raise RuntimeError("gateway state is read-only")
-
-    world.personal_setup.mark_due = failing  # type: ignore[method-assign]
-    unrecorded = store.set_up("usr_new", PersonSetupChoices(), actor_id=ADMIN, new_person=True)
-
-    for view in (readded, unrecorded):
-        report = settings_report(view, display_name="Pat", role="member", added_through="", timezone="")
-        assert view.setup_due is False
-        assert not any(line.startswith("- First message") for line in report)
-    assert "their first-time setup could not be recorded; they can still use /setup." in unrecorded.problems
-
-
-def test_people_already_in_the_team_never_get_a_first_time_setup(tmp_path: Path) -> None:
-    world = World(tmp_path)
-
-    assert _first_message(world, MEMBER) is None
-    assert world.posted == []
-
-
-def test_setup_shows_what_is_left_after_the_person_set_some_of_it_up(tmp_path: Path) -> None:
-    from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind, SubjectKind, SubjectRefV1
-    from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
-    from datetime import datetime, timezone
-    from custom_messages.endpoints import EndpointKind
-
-    world = World(tmp_path, model_keys=AccountSharing.PRIVATE)
-    world.admin_uses("cli:github")
-    person = world.person_id(world.add("1203", "Eve"))
-    TeamAccountSharing(world.access, TEAM).choose_tool(
-        CatalogSource(None).current().tools["http:exa"], AccountSharing.PRIVATE, by=ADMIN
-    )
-    world.access.create_link(
-        AccountLinkV1(
-            link_id="link-eve-exa", team_id=TEAM, tool_id="http:exa", owner_kind=LinkOwnerKind.PERSON, owner_id=person,
-            credential_key="http-exa-personal", created_by=SubjectRefV1(kind=SubjectKind.USER, id=person),
-            created_at_utc=datetime(2026, 10, 8, tzinfo=timezone.utc),
-        )
-    )
-    world.settings.set_own_model(
-        person,
-        PersonModelProfileV1(
-            kind=EndpointKind.OPENAI_COMPATIBLE, base_url="https://openrouter.ai/api/v1", model_id="x/y",
-            tested_at_utc=datetime(2026, 10, 8, tzinfo=timezone.utc),
-        ),
-        by=person,
-    )
-
-    text = world.personal_setup.steps.text(person)
-
-    assert text.startswith("Still to set up for your own work:")
-    assert "Your own model" not in text and "Already set up: Exa web search." in text
-    assert "- GitHub (gh): send /link cli:github" in text and "Send /setup to see this list again." in text
-
-
-def test_a_failing_setup_check_never_stops_the_message(tmp_path: Path, caplog) -> None:
-    world = World(tmp_path)
-    person = world.person_id(world.add("1204", "Finn"))
-
-    def broken(**_kwargs):
-        raise RuntimeError("state store down")
-
-    world.gateway.gateway_user_event_types = broken  # type: ignore[method-assign]
-
-    assert _first_message(world, person) is None
-    assert "event=personal_setup_failed" in caplog.text

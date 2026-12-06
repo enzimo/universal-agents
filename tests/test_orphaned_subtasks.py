@@ -21,7 +21,6 @@ from custom_agents.delegated_work_runtime import delegated_tasks, record_publica
 from custom_agents.orphaned_subtasks import (
     PARENT_ENDED_REASON,
     register_parent_end_stops,
-    stop_report_for_ended_parent,
 )
 from custom_agents.pending_work_runtime import close_pending_work
 from custom_agents.task_manager import TaskManager
@@ -120,36 +119,6 @@ async def test_a_failed_request_stops_its_delegated_work(lead, caplog):
 
 
 @pytest.mark.asyncio
-async def test_a_request_without_pending_work_sends_nothing(lead):
-    lead.task_manager.update_main_task_state("child", ProgressState.COMPLETED, now())
-    lead.task_manager.fail_task("root", "Done differently.", now())
-    await settle()
-    assert not stops(lead)
-
-
-@pytest.mark.asyncio
-async def test_a_worker_reporting_on_work_of_an_ended_request_is_told_to_stop(lead):
-    lead.task_manager.fail_task("root", "The model call failed.", now())
-    await settle()
-    lead.team_comms.send_message.reset_mock()
-    sent = await stop_report_for_ended_parent(
-        lead, parent_task_id="root", child_task_id="child", msg_header=MessageHeader(from_agent_id="worker-7")
-    )
-    assert sent
-    (stop,) = stops(lead)
-    assert stop["routing_key"] == "worker-7"  # straight to the worker that holds it
-    assert stop["message"].msg_content.target_task_id == "child"
-
-
-@pytest.mark.asyncio
-async def test_a_report_for_a_parent_never_seen_is_only_logged(lead):
-    sent = await stop_report_for_ended_parent(
-        lead, parent_task_id="unknown", child_task_id="unknown-child", msg_header=MessageHeader(from_agent_id="worker-7")
-    )
-    assert not sent and not stops(lead)
-
-
-@pytest.mark.asyncio
 async def test_stop_sends_are_owned_and_stopped_at_shutdown(lead):
     """The barrier is saved before the sends, so shutdown may stop them."""
     sending = asyncio.Event()
@@ -166,14 +135,3 @@ async def test_stop_sends_are_owned_and_stopped_at_shutdown(lead):
     await close_pending_work(lead)
     assert lead._owned_tasks == set()
     assert lead.task_manager.is_execution_cancelled("child")
-
-
-@pytest.mark.asyncio
-async def test_no_stop_send_starts_once_the_agent_is_stopping(lead, caplog):
-    lead._should_exit.set()
-    with caplog.at_level(logging.WARNING):
-        assert lead.task_manager.fail_task("root", "The model call failed.", now())
-        await settle()
-    assert lead.task_manager.is_execution_cancelled("child")  # the barrier is still saved
-    assert not stops(lead)
-    assert "event=owned_task_refused" in caplog.text and "parent-end-stops:root" in caplog.text

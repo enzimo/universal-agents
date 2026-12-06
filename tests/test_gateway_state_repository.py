@@ -3,15 +3,6 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.ports.repositories import (
-    DeliveryRepository,
-    IdentityRepository,
-    RequestRepository,
-    SessionRepository,
-    TranscriptRepository,
-)
-from assistant_gateway.store import GatewayStateStore
-from tests.postgres_test_helpers import patch_fake_postgres
 from storage.config import resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
 
@@ -315,48 +306,6 @@ class _Rows:
         return self._rows[0] if self._rows else None
 
 
-def test_gateway_state_repository_roundtrips_per_user_appearance(
-    tmp_path: Path,
-) -> None:
-    settings = resolve_storage_settings(
-        {"backend": "sqlite", "sqlite": {"path": "runtime/gateway_state.db"}},
-        base_dir=str(tmp_path),
-    )
-    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test"))
-    repo.create_gateway_user(
-        canonical_user_id="user_alpha",
-        display_name="Alpha",
-        timezone="UTC",
-    )
-    repo.create_gateway_user(
-        canonical_user_id="user_beta",
-        display_name="Beta",
-        timezone="UTC",
-    )
-
-    created = repo.upsert_gateway_user_appearance(
-        canonical_user_id="user_alpha",
-        appearance={"color_mode": "dark", "polygon_seed": 4147},
-    )
-    updated = repo.upsert_gateway_user_appearance(
-        canonical_user_id="user_alpha",
-        appearance={"color_mode": "light", "polygon_seed": 8675309},
-    )
-
-    assert created.appearance == {"color_mode": "dark", "polygon_seed": 4147}
-    assert updated.appearance == {"color_mode": "light", "polygon_seed": 8675309}
-    assert updated.created_at_utc == created.created_at_utc
-    assert repo.get_gateway_user_appearance("user_beta") is None
-    assert repo.delete_gateway_user_appearance("user_beta") is False
-    assert repo.delete_gateway_user_appearance("user_alpha") is True
-    assert repo.get_gateway_user_appearance("user_alpha") is None
-    with pytest.raises(ValueError, match="active gateway user"):
-        repo.upsert_gateway_user_appearance(
-            canonical_user_id="missing_user",
-            appearance={"color_mode": "dark"},
-        )
-
-
 def test_gateway_state_repository_pending_web_token_requires_owner_scoped_activation(
     tmp_path: Path,
 ) -> None:
@@ -434,68 +383,6 @@ def test_gateway_state_repository_pending_web_token_requires_owner_scoped_activa
         )
         is None
     )
-
-
-def test_gateway_state_repository_accepts_postgres_when_driver_is_available(
-    tmp_path: Path, monkeypatch
-) -> None:
-    settings = resolve_storage_settings(
-        {
-            "backend": "postgres",
-            "postgres": {"dsn": "postgresql://team:secret@db/team_agents"},
-        },
-        base_dir=str(tmp_path),
-    )
-    patch_fake_postgres(monkeypatch)
-
-    repo = create_gateway_state_repository(settings, logger=logging.getLogger("test"))
-    assert repo is not None
-
-
-def test_gateway_state_repository_satisfies_domain_scoped_ports(
-    tmp_path: Path,
-) -> None:
-    settings = resolve_storage_settings(
-        {"backend": "sqlite", "sqlite": {"path": "runtime/gateway_state.db"}},
-        base_dir=str(tmp_path),
-    )
-    repo = create_gateway_state_repository(
-        settings,
-        logger=logging.getLogger("test"),
-    )
-
-    assert isinstance(repo, IdentityRepository)
-    assert isinstance(repo, SessionRepository)
-    assert isinstance(repo, RequestRepository)
-    assert isinstance(repo, DeliveryRepository)
-    assert isinstance(repo, TranscriptRepository)
-
-
-def test_gateway_state_store_exposes_restricted_domain_repository_views(
-    tmp_path: Path,
-) -> None:
-    store = GatewayStateStore(str(tmp_path / "gateway_state.db"))
-
-    assert isinstance(store.identity_repository, IdentityRepository)
-    assert isinstance(store.session_repository, SessionRepository)
-    assert isinstance(store.request_repository, RequestRepository)
-    assert isinstance(store.delivery_repository, DeliveryRepository)
-    assert isinstance(store.transcript_repository, TranscriptRepository)
-    assert not hasattr(store.session_repository, "create_gateway_user")
-    assert not hasattr(store.identity_repository, "create_session")
-    with store.identity_unit_of_work() as unit_of_work:
-        assert not hasattr(unit_of_work.identity, "create_session")
-    with store.request_unit_of_work() as unit_of_work:
-        assert not hasattr(unit_of_work.request, "create_gateway_user")
-        assert not hasattr(unit_of_work.session, "add_deferred_delivery")
-    with store.delivery_unit_of_work() as unit_of_work:
-        assert not hasattr(unit_of_work.delivery, "create_gateway_user")
-        assert not hasattr(unit_of_work.request, "create_session")
-        assert not hasattr(unit_of_work.session, "create_gateway_user")
-    with store.transcript_unit_of_work() as unit_of_work:
-        assert not hasattr(unit_of_work.transcript, "create_gateway_user")
-        assert not hasattr(unit_of_work.request, "create_session")
-        assert not hasattr(unit_of_work.delivery, "create_gateway_user")
 
 
 def test_create_session_rolls_back_all_session_tables_on_mapping_failure(

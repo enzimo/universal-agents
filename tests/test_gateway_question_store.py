@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import os
-import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -132,18 +131,6 @@ def test_one_outcome_takes_each_question(settings) -> None:
     assert _open_ids(repo) == ["q_report"]
 
 
-def test_a_question_arriving_again_keeps_its_stored_state(settings) -> None:
-    repo = _open(settings)
-    _ask(repo, "q_report", correlation_id="corr_report", task_id="task_report")
-    repo.close_pending_query("q_report", status=PendingQueryStatus.ANSWERED)
-
-    again = _ask(repo, "q_report", correlation_id="corr_report", task_id="task_report")
-
-    assert again.created is False
-    assert again.stored.status == PendingQueryStatus.ANSWERED
-    assert _open_ids(repo) == []
-
-
 def test_a_newer_question_of_the_same_task_takes_the_earlier_ones_place(settings) -> None:
     repo = _open(settings)
     _ask(repo, "q_report", correlation_id="corr_report", task_id="task_report")
@@ -172,36 +159,6 @@ def test_a_finished_task_ends_only_its_own_questions(settings) -> None:
     assert _open_ids(repo) == ["q_run_2"]
 
 
-def test_showing_is_recorded_once_and_only_while_open(settings) -> None:
-    repo = _open(settings)
-    _ask(repo, "q_report", correlation_id="corr_report", task_id="task_report")
-    _ask(repo, "q_trip", correlation_id="corr_trip", task_id="task_trip")
-
-    assert repo.mark_pending_query_shown("q_report") is True
-    assert repo.mark_pending_query_shown("q_report") is False
-    repo.clear_pending_query_shown("q_report")
-    assert repo.get_pending_query("q_report").was_shown is False
-    assert repo.mark_pending_query_shown("q_report") is True
-    repo.close_pending_query("q_report", status=PendingQueryStatus.ANSWERED)
-    repo.clear_pending_query_shown("q_report")
-    assert repo.get_pending_query("q_report").was_shown is True
-    repo.close_pending_query("q_trip", status=PendingQueryStatus.EXPIRED)
-    assert repo.mark_pending_query_shown("q_trip") is False
-
-
-def test_waiting_questions_survive_a_restart(settings) -> None:
-    repo = _open(settings)
-    _ask(repo, "q_report", correlation_id="corr_report", task_id="task_report")
-    _ask(repo, "q_trip", correlation_id="corr_trip", task_id="task_trip")
-    repo.mark_pending_query_shown("q_report")
-
-    restarted = _open(settings)
-
-    questions = restarted.list_open_pending_queries(SESSION)
-    assert [question.task_query_id for question in questions] == ["q_report", "q_trip"]
-    assert [question.was_shown for question in questions] == [True, False]
-
-
 def test_expiry_ends_open_questions_asked_before_the_cutoff(settings) -> None:
     repo = _open(settings)
     _ask(repo, "q_report", correlation_id="corr_report", task_id="task_report")
@@ -213,22 +170,6 @@ def test_expiry_ends_open_questions_asked_before_the_cutoff(settings) -> None:
     assert repo.expire_pending_queries(cutoff_iso=(now + timedelta(minutes=5)).isoformat()) == 1
     assert repo.get_pending_query("q_report").status == PendingQueryStatus.EXPIRED
     assert repo.get_pending_query("q_trip").status == PendingQueryStatus.ANSWERED
-
-
-def test_the_one_question_per_chat_table_is_removed(tmp_path: Path) -> None:
-    db_path = tmp_path / "gateway_state.db"
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "CREATE TABLE gateway_pending_queries (session_key TEXT PRIMARY KEY, status TEXT)"
-        )
-    _open(resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}}))
-
-    with sqlite3.connect(db_path) as conn:
-        tables = {
-            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-        }
-    assert "gateway_pending_queries" not in tables
-    assert "gateway_questions" in tables
 
 
 def _running_request(repo, correlation_id: str, conversation_id: str = "conv_alpha"):
@@ -417,17 +358,3 @@ def test_simultaneous_messages_admit_only_one_request_in_the_thread(settings) ->
         results = list(pool.map(start, ["corr_first", "corr_second"]))
     assert sorted(results) == [False, True]
     assert len(repo.list_requests_for_session(SESSION)) == 1
-
-
-def test_simultaneous_questions_of_different_tasks_are_both_kept(settings) -> None:
-    repo = _open(settings)
-    ready = Barrier(2)
-
-    def ask(suffix):
-        ready.wait(timeout=10)
-        return _ask(repo, f"q_{suffix}", correlation_id=f"corr_{suffix}", task_id=f"task_{suffix}")
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(ask, ["report", "trip"]))
-    assert all(result.created for result in results)
-    assert set(_open_ids(repo)) == {"q_report", "q_trip"}

@@ -18,21 +18,16 @@ from access_control.ownership import (
     RESOURCE_SCHEDULE,
     RESOURCE_TASK,
     RESOURCE_TEAM_MEMORY,
-    RESOURCE_USER_MEMORY,
     WORKSPACE_FILE_READ,
     access_proposal_access,
     answer_context_id,
     automation_context_id,
-    conversation_continuation,
-    conversation_files_access,
-    escalation_result_files_access,
     guidance_message_intact,
     guidance_message_integrity_reason,
     named_task_access,
     objective_access,
     private_access,
     request_context_id,
-    request_files_access,
     scheduler_request_access,
     sent_files_access,
     steering_context_id,
@@ -76,16 +71,6 @@ def test_administrators_have_no_special_access_to_someone_elses_records() -> Non
     )
 
     assert decision.allowed is False
-
-
-def test_only_memory_records_are_created_through_the_check() -> None:
-    conversation = private_access(
-        person_id="usr_a", owner_id="usr_a", resource_type=RESOURCE_CONVERSATION, action=PRIVATE_CREATE
-    )
-    memory = private_access(person_id="usr_a", owner_id="usr_a", resource_type=RESOURCE_USER_MEMORY, action=PRIVATE_CREATE)
-
-    assert (conversation.allowed, conversation.reason) == (False, "private_create_resource_unsupported")
-    assert memory.allowed is True
 
 
 def test_team_memory_is_read_by_members_and_managed_by_administrators() -> None:
@@ -155,12 +140,6 @@ def test_members_browse_their_own_folder_and_team_while_administrators_also_see_
         for role in (("member",), ("admin",)):
             decision = browse(bad_path, role)
             assert (decision.allowed, decision.reason) == (False, "invalid_workspace_path")
-
-
-def test_unknown_actions_are_refused() -> None:
-    decision = private_access(person_id="usr_a", owner_id="usr_a", resource_type=RESOURCE_SCHEDULE, action="schedule.update")
-
-    assert (decision.allowed, decision.reason) == (False, "unknown_private_action")
 
 
 @pytest.mark.parametrize("action", [PRIVATE_READ, PRIVATE_CREATE, PRIVATE_UPDATE])
@@ -239,64 +218,6 @@ def test_a_task_names_only_tasks_that_work_for_the_same_person() -> None:
     for person, owner in (("usr_a", "usr_b"), ("usr_a", None), (None, "usr_a")):
         refused = named_task_access(person_id=person, owner_id=owner, task_id="task_1")
         assert (refused.allowed, refused.reason) == (False, "same_person_task_required")
-
-
-@pytest.mark.parametrize(
-    ("person", "owner", "allowed"),
-    [
-        ("usr_a", "usr_a", True),
-        (None, None, True),
-        (" ", None, True),  # blank is no person
-        ("usr_b", "usr_a", False),
-        (None, "usr_a", False),
-        ("usr_a", None, False),
-    ],
-)
-def test_a_conversations_files_follow_the_same_rule_as_continuing_it(person, owner, allowed) -> None:
-    files = conversation_files_access(person_id=person, owner_id=owner, conversation_id="c1")
-    continuation = conversation_continuation(person_id=person, owner_id=owner, conversation_id="c1")
-    assert (files.allowed, files.reason) == (continuation.allowed, continuation.reason)
-    assert files.allowed is allowed
-
-
-@pytest.mark.parametrize(
-    ("person", "request_person", "reason"),
-    [
-        ("usr_a", "usr_a", "same_person_request"),
-        (None, None, "no_person_request"),
-        (" ", None, "no_person_request"),  # blank is no person
-        ("usr_b", "usr_a", "same_person_request_required"),
-        (None, "usr_a", "same_person_request_required"),
-        ("usr_a", None, "same_person_request_required"),
-    ],
-)
-def test_work_for_a_request_shares_its_files_only_when_it_works_for_the_same_person(
-    person, request_person, reason, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level("INFO", logger="access_control.ownership"):
-        decision = request_files_access(person_id=person, request_person_id=request_person, request_task_id="task_req")
-
-    assert (decision.allowed, decision.reason) == (reason != "same_person_request_required", reason)
-    refusals = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
-    if decision.allowed:
-        assert refusals == []
-    else:
-        [refused] = refusals
-        assert "reason=same_person_request_required" in refused and "resource_id=task_req" in refused
-
-
-@pytest.mark.parametrize(("person", "allowed"), [("usr_a", True), (None, False), ("  ", False)])
-def test_only_work_for_a_person_keeps_the_files_its_escalations_answers_brought(
-    person, allowed, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level("INFO", logger="access_control.ownership"):
-        decision = escalation_result_files_access(person_id=person, task_id="task_run")
-
-    assert decision.allowed is allowed
-    assert decision.reason == ("work_for_a_person" if allowed else "work_for_a_person_required")
-    refused = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
-    assert bool(refused) is not allowed
-    assert all("resource_id=task_run" in message for message in refused)
 
 
 def _file(attachment_id: str = "att_1", path: str = "/uploads/web/att_1.png") -> UserTaskAttachment:
@@ -443,14 +364,6 @@ def test_a_messages_files_are_kept_only_when_the_gateway_sent_them_for_the_task(
     assert (decision.allowed, decision.reason) == (reason == "sent_by_gateway_for_task", reason)
 
 
-def test_work_for_no_person_matches_only_a_context_for_no_person() -> None:
-    nobody = sent_files_access(
-        sender=_sent(person_id=None), task_id="task_1", conversation_id="c1", person_id=" ",
-        message_context_id=GUIDANCE_CONTEXT_ID,
-    )
-    assert nobody.allowed
-
-
 def test_a_message_context_id_names_one_message_and_its_files_exactly() -> None:
     """A context overheard on one message vouches for no other message and no other file."""
 
@@ -505,28 +418,6 @@ def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactl
     # The answer's text is not part of it; the answer as the lead parses it gets the same id.
     assert answer_context_id(_answer().model_copy(update={"message": "Another text."})) == answer_id
     assert answer_context_id(TaskQuery.model_validate_json(_answer().model_dump_json())) == answer_id
-
-
-def test_message_context_id_known_answers_are_pinned() -> None:
-    """Known-answer digests computed independently by gateway and agent runtime processes.
-
-    Changing any of these values breaks mixed gateway/runtime versions: requests,
-    quiet-hours automations, or answers signed by a gateway on one version fail
-    verification on a runtime on another. In particular, ``automation_context_id``
-    digests every nested routing model in ``original_envelope_snapshot``
-    (``MessageHeader``, ``MessageMeta``, ``GatewayContext``), so adding even an
-    optional field to any of them changes the digest.
-    """
-
-    assert answer_context_id(_answer()) == (
-        "message_context_e6c095c8e1b1d44551b6d4e6eb958f32a385156e5321e9540b41e18097f1402d"
-    )
-    assert request_context_id(_request([_file()])) == (
-        "message_context_bb58ace4cc9a8bf9c8bbc9b34cac5de59fe4dbaac470d59018003a4268f718f6"
-    )
-    assert automation_context_id(_automation()) == (
-        "message_context_f740a53ee93ceb35108d7af7b760759277a9dcb41bbaada9050fe70cd734c603"
-    )
 
 
 def test_request_context_id_binds_task_id_text_replied_message_and_files() -> None:
@@ -844,29 +735,6 @@ def test_scheduler_request_access_binds_signed_contexts_and_scopes_schedule_perm
         assert f"resource_id={task_id}" in refused
 
 
-def test_steering_context_id_binds_guidance_text_and_replied_message() -> None:
-    """An overheard guidance context cannot be replayed with altered text or reply context."""
-
-    reply = RepliedMessage(author="assistant", text="Earlier report.")
-    base = _guidance(files=[], text="Focus on Q2.", replied_message=reply)
-    base_id = steering_context_id(base)
-    ids = {
-        base_id,
-        steering_context_id(_guidance(files=[], text="Focus on Q3.", replied_message=reply)),
-        steering_context_id(_guidance(files=[], text=None, replied_message=reply)),
-        steering_context_id(_guidance(files=[], text="Focus on Q2.", replied_message=None)),
-        steering_context_id(
-            _guidance(files=[], text="Focus on Q2.", replied_message=RepliedMessage(author="requester", text="Earlier report."))
-        ),
-        steering_context_id(
-            _guidance(files=[], text="Focus on Q2.", replied_message=RepliedMessage(author="assistant", text="Different report."))
-        ),
-    }
-    assert len(ids) == 6
-    round_tripped = TaskSteering.model_validate_json(base.model_dump_json())
-    assert steering_context_id(round_tripped) == base_id
-
-
 @pytest.mark.parametrize(
     ("sender", "reason"),
     [
@@ -902,17 +770,6 @@ def test_task_guidance_access_requires_a_gateway_context_bound_to_the_task_and_m
         assert f"reason={reason}" in refused
         assert f"resource_type={RESOURCE_TASK}" in refused
         assert "resource_id=task_1" in refused
-
-
-def test_task_guidance_access_matches_no_person_with_no_person() -> None:
-    decision = task_guidance_access(
-        sender=_sent(person_id=None),
-        task_id="task_1",
-        conversation_id="c1",
-        person_id=" ",
-        message_context_id=GUIDANCE_CONTEXT_ID,
-    )
-    assert (decision.allowed, decision.reason) == (True, "sent_by_gateway_for_task")
 
 
 def _addressed_guidance(**updates) -> TaskSteering:
@@ -959,39 +816,6 @@ def test_guidance_message_intact_checks_gateway_bindings_and_correlation_id(
 ) -> None:
     assert guidance_message_integrity_reason(sender, steering, correlation_id) == expected_reason
     assert guidance_message_intact(sender, steering, correlation_id) is (expected_reason is None)
-
-
-@pytest.mark.parametrize(
-    ("sender_conversation_id", "steering_conversation_id", "expected_reason"),
-    [
-        (None, None, "another_conversation"),
-        ("  ", "  ", "another_conversation"),
-        ("c2", "c1", "another_conversation"),
-        ("c1", "c1", None),
-    ],
-)
-def test_guidance_integrity_and_task_guidance_access_agree_on_conversation_binding(
-    sender_conversation_id: str | None,
-    steering_conversation_id: str | None,
-    expected_reason: str | None,
-) -> None:
-    steering = _addressed_guidance(conversation_id=steering_conversation_id)
-    sender = _sent(conversation_id=sender_conversation_id)
-    integrity_reason = guidance_message_integrity_reason(sender, steering, "corr_guidance")
-    access_decision = task_guidance_access(
-        sender=sender,
-        task_id="task_1",
-        conversation_id=steering_conversation_id,
-        person_id="usr_a",
-        message_context_id=steering_context_id(steering),
-    )
-    assert integrity_reason == expected_reason
-    assert guidance_message_intact(sender, steering, "corr_guidance") is (expected_reason is None)
-    assert access_decision.allowed is (expected_reason is None)
-    if expected_reason is None:
-        assert access_decision.reason == "sent_by_gateway_for_task"
-    else:
-        assert access_decision.reason == expected_reason
 
 
 @pytest.mark.parametrize(

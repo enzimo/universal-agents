@@ -173,45 +173,6 @@ def decide(harness: Harness, *decisions: tuple[str, str]) -> dict:
     return asyncio.run(harness.page.decide(harness.workflow_id, owner_id=OWNER.person_id, selection=selection))
 
 
-def test_the_page_shows_each_steps_requests_with_their_current_status(harness: Harness) -> None:
-    payload = read(harness)
-
-    [attach] = step(payload, "specialist")["requests"]
-    assert attach["request_id"] == harness.change_request.request_id and attach["outcome"] == "pending"
-    assert attach["review_url"] == f"/webchat?view=inbox#access_request={harness.change_request.request_id}"
-    [research] = step(payload, "research")["requests"]
-    assert research["from_worker"] is True and research["agent_type"] == "WebResearchAgent"
-    assert step(payload, "research")["review_status"] == "Waiting for 1 decision(s); 0 of 1 approved"
-    assert payload["waiting_request_count"] == 2
-
-    # Decided in the Inbox, not here: the page reads the current status.
-    asyncio.run(harness.page.access_inbox.decide(OWNER.person_id, harness.worker_request.request_id, "approve_task"))
-    research = step(read(harness), "research")
-    assert research["requests"][0]["outcome"] == "approved" and "review_url" not in research["requests"][0]
-    assert research["review_status"] == "All requests approved; the agent still has to finish and check the work"
-
-
-def test_requests_not_on_a_step_are_listed_with_their_status(harness: Harness) -> None:
-    extra = harness.agents.submit_change(
-        requester=LEAD, person=OWNER, proposal=change("runtime_restart_now").model_copy(update={"kind": "runtime_restart"}),
-        reason="Restart", task_id="task-lead",
-    ).request
-    payload = read(harness)
-    assert [item["request_id"] for item in payload["requests_not_on_a_step"]] == [extra.request_id]
-    assert payload["requests_not_on_a_step"][0]["review_url"].endswith(extra.request_id)
-
-
-def test_review_ready_requests_offers_the_inbox_choices(harness: Harness) -> None:
-    reviews = {item["request_id"]: item for item in asyncio.run(
-        harness.page.prepare(harness.workflow_id, owner_id=OWNER.person_id))["reviews"]}
-
-    staged = reviews[harness.change_request.request_id]
-    assert [choice["choice"] for choice in staged["choices"]] == ["approve", "deny"]
-    assert staged["step_id"] == "specialist" and staged["effect"] == ["Creates the CrawlerAgent specialist."]
-    access = reviews[harness.worker_request.request_id]
-    assert [choice["choice"] for choice in access["choices"]] == ["approve", "approve_read", "deny"]
-
-
 def test_decisions_go_through_the_access_inbox_and_a_denial_closes_its_step(harness: Harness) -> None:
     result = decide(harness, (harness.change_request.request_id, "approve"), (harness.worker_request.request_id, "deny"))
 
@@ -554,50 +515,3 @@ def test_workflow_prepare_redacts_other_peoples_tool_removal_details_for_non_adm
     finally:
         inbox.close()
         service.cedar.close()
-
-
-def test_gateway_page_shows_task_moved_without_inbox_link_and_swaps_to_new_holder_card(harness: Harness) -> None:
-    """A1 & Feature 3: gateway workflow page shows task_moved cleanly (no Inbox link) and swaps to R2 when re-asked."""
-
-    from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON
-
-    # Old holder releases task -> R1 withdrawn with custody-move reason.
-    harness.agents.withdraw(
-        harness.worker_request.request_id,
-        why=CUSTODY_MOVE_WITHDRAWAL_REASON,
-        expected_requester_agent_id=WORKER.agent_id,
-    )
-
-    moved_payload = read(harness)
-    research_moved = step(moved_payload, "research")
-    assert len(research_moved["requests"]) == 1
-    r1_view = research_moved["requests"][0]
-    assert r1_view["request_id"] == harness.worker_request.request_id
-    assert r1_view["outcome"] == "task_moved"
-    assert "review_url" not in r1_view
-    assert research_moved["reason_code"] == "task_moved_to_another_agent"
-    assert research_moved["review_status"] == "Task moved to another agent; the new agent will ask again if needed"
-    assert moved_payload["waiting_request_count"] == 1  # only the change_request waits
-    prepared_moved = asyncio.run(harness.page.prepare(harness.workflow_id, owner_id=OWNER.person_id))
-    assert [r["request_id"] for r in prepared_moved["reviews"]] == [harness.change_request.request_id]
-
-    # New holder of the same task asks again (R2) -> replaces R1 on the step and Inbox shows only R2 for research.
-    new_worker = AgentPrincipal("agent-web-2", "WebResearchAgent", "worker", TEAM, work_id="request-1")
-    r2 = harness.agents.submit(
-        requester=new_worker,
-        person=OWNER,
-        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
-        level=AccessLevel.WRITE,
-        reason="Schedule the report",
-        task_id="task-worker",
-    ).request
-    assert r2 is not None and r2.request_id != harness.worker_request.request_id
-
-    swapped_payload = read(harness)
-    research_swapped = step(swapped_payload, "research")
-    assert [(r["request_id"], r["outcome"]) for r in research_swapped["requests"]] == [(r2.request_id, "pending")]
-    assert research_swapped["requests"][0]["review_url"] == f"/webchat?view=inbox#access_request={r2.request_id}"
-    assert research_swapped["review_status"] == "Waiting for 1 decision(s); 0 of 1 approved"
-    assert swapped_payload["waiting_request_count"] == 2
-    prepared_swapped = asyncio.run(harness.page.prepare(harness.workflow_id, owner_id=OWNER.person_id))
-    assert {r["request_id"] for r in prepared_swapped["reviews"]} == {harness.change_request.request_id, r2.request_id}

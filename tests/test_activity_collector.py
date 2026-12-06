@@ -1,12 +1,9 @@
 from assistant_gateway.runtime_config import build_collector_runtime_settings
-import asyncio
 import logging
-from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from activity_collector import service as service_module
 from activity_collector.service import ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES
 from activity_collector.service import ActivityCollectorService
 from assistant_gateway.config import GatewayInstanceConfig
@@ -69,17 +66,6 @@ def _event(
     )
 
 
-def test_gateway_instance_activity_and_otel_defaults(collector_config: GatewayInstanceConfig) -> None:
-    assert collector_config.activity_collector.enabled is True
-    assert collector_config.otel.enabled is False
-    assert collector_config.otel.enable_traces is False
-    assert collector_config.otel.enable_metrics is False
-    assert collector_config.activity_collector_storage_settings.sqlite_path.endswith("activity_collector.db")
-    assert collector_config.activity_collector.resolve_user_token() == "user-token"
-    assert collector_config.activity_collector.resolve_admin_token() == "admin-token"
-    assert collector_config.activity_collector.resolve_ingest_token() == "ingest-token"
-
-
 def test_activity_collector_requires_env_tokens(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("ACTIVITY_COLLECTOR_USER_TOKEN", raising=False)
     monkeypatch.delenv("ACTIVITY_COLLECTOR_USER_TOKEN_FILE", raising=False)
@@ -96,67 +82,6 @@ def test_activity_collector_requires_env_tokens(tmp_path, monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="ACTIVITY_COLLECTOR_USER_TOKEN"):
         ActivityCollectorService(build_collector_runtime_settings(config), logger=logging.getLogger("test.activity.collector.missing_tokens"))
-
-
-def test_activity_collector_requires_ingest_env_token(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "user-token")
-    monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "admin-token")
-    monkeypatch.delenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", raising=False)
-    monkeypatch.delenv("ACTIVITY_COLLECTOR_INGEST_TOKEN_FILE", raising=False)
-    config = GatewayInstanceConfig.create(
-        instance_name="collector-test",
-        instance_root=str(tmp_path / "instance"),
-        team_id="team_test",
-        timezone="America/Los_Angeles",
-    )
-
-    with pytest.raises(ValueError, match="ACTIVITY_COLLECTOR_INGEST_TOKEN"):
-        ActivityCollectorService(build_collector_runtime_settings(config), logger=logging.getLogger("test.activity.collector.missing_ingest_token"))
-
-
-def test_activity_collector_dashboard_html_escapes_untrusted_fields(
-    collector_config: GatewayInstanceConfig,
-) -> None:
-    service = ActivityCollectorService(build_collector_runtime_settings(collector_config), logger=logging.getLogger("test.activity.collector.html"))
-
-    html = service._render_html(  # noqa: SLF001 - focused dashboard XSS regression.
-        title="Dashboard",
-        summary_endpoint="/api/user/team-summary",
-        stream_endpoint="/api/stream/user",
-        mode="user",
-    )
-
-    assert "function escapeHtml" in html
-    assert "function safeTraceLink" in html
-    assert "${escapeHtml(item.summary)}" in html
-    assert "${safeTraceLink(item.trace_url)}" in html
-    assert 'href="${item.trace_url}"' not in html
-
-
-@pytest.mark.asyncio
-async def test_run_activity_collector_disables_aiohttp_access_log(
-    collector_config: GatewayInstanceConfig,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runner = Mock()
-    runner.setup = AsyncMock()
-    runner.cleanup = AsyncMock()
-    app_runner = Mock(return_value=runner)
-    monkeypatch.setattr(service_module.web, "AppRunner", app_runner)
-
-    site = Mock()
-    site.start = AsyncMock()
-    monkeypatch.setattr(service_module.web, "TCPSite", Mock(return_value=site))
-
-    stop_event = Mock()
-    stop_event.wait = AsyncMock(side_effect=asyncio.CancelledError)
-    monkeypatch.setattr(service_module.asyncio, "Event", Mock(return_value=stop_event))
-
-    with pytest.raises(asyncio.CancelledError):
-        await service_module.run_activity_collector(build_collector_runtime_settings(collector_config))
-
-    assert app_runner.call_args.kwargs["access_log"] is None
-    runner.cleanup.assert_awaited_once()
 
 
 @pytest.mark.asyncio

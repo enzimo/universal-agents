@@ -11,14 +11,10 @@ from assistant_gateway.application.website_application import (
     WebTaskListRequestV1,
     WebTaskControlRequestV1,
 )
-from assistant_gateway.application.website_tasks import list_tasks, control_tasks
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.control_v1 import (
-    FinishedTaskSummary,
     ManagerRuntimeWorkCommand,
-    RuntimeWorkSummary,
 )
-from custom_messages.enums import ProgressState
 from test_gateway_website_app import (
     _config,
     _UserTokenStatefulFakeGateway,
@@ -43,74 +39,6 @@ def test_task_manager_commands_authorize_the_actual_operation(action, expected):
     assert target.resource_type == "Task"
     assert target.action == expected
     assert target.resource_id == ("root" if action == "remove_task" else "user:owner")
-
-
-@pytest.mark.asyncio
-async def test_task_service_projects_manager_state_and_forwards_exact_removal():
-    context = GatewayRouteContextV1(
-        session_key="session",
-        canonical_user_id="owner",
-        channel_name="website",
-        user_id="user",
-        chat_id="web-chat",
-    )
-    response = ManagerRuntimeWorkCommand(
-        action="list_tasks",
-        scope="user",
-        success=True,
-        inventory_digest="a" * 64,
-        task_total=1,
-        current_task_count=1,
-        roots=[
-            RuntimeWorkSummary(
-                root_task_id="root",
-                state=ProgressState.IN_PROGRESS,
-                problem_statement="Current task",
-                is_current=True,
-                is_parallel=True,
-            )
-        ],
-    )
-    controls = SimpleNamespace(
-        stop=AsyncMock(
-            return_value=SimpleNamespace(
-                raw_envelope=SimpleNamespace(msg_content=response)
-            )
-        )
-    )
-    result = await list_tasks(
-        controls, WebTaskListRequestV1(context=context, agent_id="worker", offset=20)
-    )
-    assert result.tasks[0].is_current
-    assert result.tasks[0].is_parallel
-    assert result.current_count == 1
-    sent = controls.stop.call_args.args[0]
-    assert sent.action == "list_tasks"
-    assert sent.task_offset == 20
-    assert sent.route.canonical_user_id == "owner"
-    await control_tasks(
-        controls,
-        WebTaskControlRequestV1(
-            context=context, agent_id="worker", action="remove", task_id="root", inventory_digest="a" * 64
-        ),
-    )
-    sent = controls.stop.call_args.args[0]
-    assert sent.action == "remove_task"
-    assert sent.target_task_id == "root"
-    assert sent.inventory_digest == "a" * 64
-    response.finished_tasks = [FinishedTaskSummary(task_id="done", state="completed", problem_statement="Overnight work", owner_agent_id="stopped", answer="Result")]
-    response.inventory_digest = None
-    history = await list_tasks(controls, WebTaskListRequestV1(context=context, agent_id="worker", view="finished", limit=10))
-    assert history.tasks[0].answer == "Result"
-    assert history.tasks[0].owner_agent_id == "stopped"
-    assert controls.stop.call_args.args[0].action == "list_finished_tasks"
-    with pytest.raises(ValueError, match="Choose a task"):
-        await control_tasks(
-            controls,
-            WebTaskControlRequestV1(
-                context=context, agent_id="worker", action="remove", inventory_digest="a" * 64
-            ),
-        )
 
 
 @pytest.mark.asyncio

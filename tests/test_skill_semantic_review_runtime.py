@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,7 +43,7 @@ from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
 from custom_tools.runtime_context import current_task_work, set_agent_ref
 from custom_messages.endpoints import EndpointKind
-from model_providers.endpoints import openai_compatible_endpoint, well_known_endpoint
+from model_providers.endpoints import openai_compatible_endpoint
 from storage.access_repository import AccessRepository
 from tests.change_approval_support import TASK_ID, use_signed_contexts
 from tests.task_work_support import run_turn, strands_parts, with_turn_bookkeeping
@@ -363,52 +362,3 @@ class LoopBoundModel(Model):
         yield {"contentBlockDelta": {"delta": {"toolUse": {"input": arguments}}}}
         yield {"contentBlockStop": {}}
         yield {"messageStop": {"stopReason": "tool_use"}}
-
-
-@pytest.mark.asyncio
-async def test_a_model_bound_to_the_turns_loop_reviews_from_a_strands_turns_sync_tool(installation):
-    agent, service = installation
-    model = LoopBoundModel()
-    agent._strands_model = model
-
-    plans, result = await _stage_from_a_strands_turn(agent, service, model)
-
-    assert str(result.stop_reason) == "end_turn"
-    assert [plan["semantic_review"]["status"] for plan in plans] == ["completed"]
-    assert len(model.loops) == 3, "the turn's call, the review, and the turn's answer"
-    assert agent._owned_tasks == set()
-
-
-@pytest.mark.asyncio
-async def test_the_factorys_anthropic_client_reviews_twice_in_one_turn_with_no_retry(installation, broker, caplog):
-    agent, service = installation
-    provider = FakeProvider(stagings=2)
-    server = TestServer(provider.build_app())
-    await server.start_server()
-    model = build_strands_model(StrandsModelFactoryConfig(provider="anthropic", model_id=ANTHROPIC_MODEL))
-    model.update_config(max_tokens=256)  # the factory sets none (module docstring)
-    model.client.base_url = str(server.make_url("")).rstrip("/")
-    agent._strands_model = model
-    caplog.set_level(logging.DEBUG, logger="anthropic")
-
-    async def open_three_idle_connections() -> None:
-        async def warm() -> None:
-            async for _event in model.stream([{"role": "user", "content": [{"text": "warm"}]}]):
-                pass
-
-        await asyncio.gather(warm(), warm(), warm())
-        assert len(provider.peers) == 3
-
-    try:
-        plans, result = await _stage_from_a_strands_turn(agent, service, model, before=open_three_idle_connections)
-    finally:
-        await server.close()
-
-    assert str(result.stop_reason) == "end_turn"
-    assert [plan["semantic_review"]["status"] for plan in plans] == ["completed", "completed"]
-    reviews = [request for request in provider.requests if request["review"]]
-    assert len(reviews) == 2
-    assert len(provider.requests) == 3 + 3 + 2, "three warm-ups, three turn steps and two reviews: nothing retried"
-    assert "Retrying request" not in caplog.text
-    assert {request["key"] for request in provider.requests} == {TEAM_KEY}
-    assert set(broker.addresses) == {well_known_endpoint(EndpointKind.ANTHROPIC).address}

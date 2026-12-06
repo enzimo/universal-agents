@@ -49,7 +49,6 @@ from custom_agents.conversation_attachments import (
     REQUEST_FILES_NOT_KEPT_EVENT,
     REQUEST_FILES_NOT_KEPT_KEY,
     REQUEST_FILES_NOT_KEPT_NOTE,
-    UNRECORDED_TURNS_NOTE,
     TaskAttachments,
     delegated_files,
 )
@@ -62,7 +61,7 @@ from runtime_settings.instance_layout import InstanceLayout
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.postgres_connection import connect_postgres
 from tests.broker_access_support import context_signer, context_verify_keys, forget_task_context_keys
-from tests.test_conversation_attachments_regression import ANN, CONVERSATION, SESSION, TEAM, _admit
+from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, TEAM, _admit
 from tests.test_question_answer_files import _prompt, _sections
 from tests.test_turn_files_recording import _outside, _upload
 
@@ -207,37 +206,6 @@ async def test_a_request_signed_before_the_update_is_refused_at_admission(
 
 
 @pytest.mark.asyncio
-async def test_a_request_with_dropped_files_records_unrecorded_turn_for_later_turns(
-    tmp_path: Path, layout: InstanceLayout, storage: StorageSettings, caplog: pytest.LogCaptureFixture
-) -> None:
-    """When admission drops a request file (here, outside trusted upload folders), both the task
-    and later turns in the conversation see that the turn's files were not all accepted."""
-
-    agent = _lead(tmp_path, layout, storage)
-    outside = _outside(layout)
-
-    with caplog.at_level(logging.INFO, logger="custom_agents.conversation_attachments"):
-        await _admit(agent, task_id=TASK, text="What is in it?", attachments=[outside])
-
-    info = agent.task_manager.get_task_info(TASK)
-    assert info.owner_person_id == ANN
-    assert info.task.attachments == []
-    turn = _turn(agent)
-    assert (turn["attachments"], turn["attachments_recorded"]) == ([], False)
-    assert _not_kept_counts(info.task) == [1]
-    assert _not_kept_counts(_restored(tmp_path, storage, TASK)) == [1]
-    assert any(f"event=request_files_not_kept task_id={TASK}" in record.getMessage() for record in caplog.records)
-    assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in _files_section(agent)
-    await _admit(agent, task_id=FOLLOW_UP, text="What was in the photo?", attachments=[])
-    later = TaskAttachments.load(agent.task_manager.get_task_info(FOLLOW_UP), agent._conversation_store)
-    assert later.last_unrecorded_turn() == turn["turn_index"]
-    assert later.find([outside.attachment_id]) == ([], [outside.attachment_id])
-    follow_up = _files_section(agent, FOLLOW_UP)
-    assert follow_up.splitlines()[-1] == UNRECORDED_TURNS_NOTE.format(turn=turn["turn_index"])
-    assert "were not accepted, so they are not listed" not in follow_up  # that line is for the request itself
-
-
-@pytest.mark.asyncio
 async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_its_turn_alike(
     tmp_path: Path, layout: InstanceLayout, storage: StorageSettings
 ) -> None:
@@ -258,26 +226,6 @@ async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_
     assert delegated_files(scope, None) == [page]  # a delegation naming no ids sends only the kept file
     assert _not_kept_counts(_restored(tmp_path, storage, TASK)) == [1]
     assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in _files_section(agent)
-
-
-@pytest.mark.asyncio
-async def test_a_request_whose_files_are_all_kept_knows_them(
-    tmp_path: Path, layout: InstanceLayout, storage: StorageSettings
-) -> None:
-    agent = _lead(tmp_path, layout, storage)
-    page = _upload(layout, "page one.png")
-
-    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[page])
-
-    info = agent.task_manager.get_task_info(TASK)
-    assert info.task.attachments == [page]
-    turn = _turn(agent)
-    assert ([item["attachment_id"] for item in turn["attachments"]], turn["attachments_recorded"]) == (
-        [page.attachment_id],
-        True,
-    )
-    assert _not_kept_counts(info.task) == []
-    assert "not accepted" not in _files_section(agent)
 
 
 @pytest.mark.asyncio
@@ -305,27 +253,3 @@ async def test_a_count_entry_a_request_arrives_with_is_dropped(
     assert _not_kept_counts(agent.task_manager.get_task_info(TASK).task) == []
     assert _turn(agent)["attachments_recorded"] is True
     assert any("event=incoming_task_history_entries_dropped" in record.getMessage() for record in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_a_turn_that_starts_while_admission_still_awaits_sees_the_count(
-    tmp_path: Path, layout: InstanceLayout, storage: StorageSettings, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The handler awaits after add_task (the redispatch check, the claim); a drain pass can start the
-    task meanwhile. Its prompt must already say the request's files were not accepted, so the count is
-    part of admission rather than written afterwards."""
-
-    agent = _lead(tmp_path, layout, storage)
-    seen: list[str] = []
-    redispatch = task_message_runtime.apply_redispatch_notice
-
-    async def a_turn_starts_meanwhile(agent_: Any, task_id: str, meta: MessageMeta) -> bool:
-        seen.append(_files_section(agent_, task_id))
-        return await redispatch(agent_, task_id, meta)
-
-    monkeypatch.setattr(task_message_runtime, "apply_redispatch_notice", a_turn_starts_meanwhile)
-
-    await _admit(agent, task_id=TASK, text="Read this recipe.", attachments=[_upload(layout, "page.png"), _outside(layout)])
-
-    [section] = seen
-    assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in section

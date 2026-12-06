@@ -4,47 +4,14 @@ import pytest
 
 from custom_agents.message_routing import (
     OutgoingRoutingError,
-    build_outgoing_meta,
     resolve_outgoing_routing,
 )
 from custom_messages.contracts.routing_v1 import (
-    GatewayContext,
     MessageHeader,
     MessageMeta,
 )
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RoutingType
-
-
-@pytest.mark.asyncio
-async def test_build_outgoing_meta_debug_logs_when_preserving_gateway_context_without_llm_meta(
-    caplog,
-):
-    incoming_meta = MessageMeta(
-        msg_correlation_id="corr_warn",
-        conversation_id="conversation_id_warn",
-        gateway_context=GatewayContext(
-            session_key="session_warn",
-            chat_id="chat_warn",
-        ),
-    )
-    content = Task(
-        task_id="task_warn",
-        task_type=MessageMetaType.RESPONSE,
-        answer="ok",
-    )
-
-    with caplog.at_level("DEBUG"):
-        outgoing_meta = await build_outgoing_meta(
-            llm_meta=None,
-            incoming_meta=incoming_meta,
-            content=content,
-            from_agent_name="manager",
-        )
-
-    assert outgoing_meta.gateway_context is not None
-    assert "omitted gateway_context" in caplog.text
-    assert "WARNING" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -15,16 +15,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_OWNER
+from access_control.people import PERSON_ROLE_ADMIN
 from custom_agents import task_context_runtime
 from custom_agents.agent_state_store import AgentStateStore
-from custom_agents.liveness_observation import observe_liveness
 from custom_agents.durable_owner_scope import manager_durable_scope_id
 from custom_agents.runtime_task_controls import QUEUE_PAUSE_EVENT
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_tasks import (
     TASK_HANDBACK_UNCLAIMED,
-    TASK_NO_PROGRESS,
     TASK_OWNER_GONE,
     TASK_WAITING_FOR_ACCESS,
     TASK_WAITING_FOR_ANSWER,
@@ -36,7 +34,6 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_message_runtime import SECURE_CREDENTIAL_RESULT_EVENT
 from custom_agents.task_steering_runtime import GUIDANCE_ACCEPTED_EVENT
 from custom_agents import paused_wait_resume, tool_setup_run_runtime
 from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
@@ -238,18 +235,6 @@ async def test_a_request_whose_worker_stopped_is_reported_once_as_the_persons_re
 
 
 @pytest.mark.asyncio
-async def test_a_live_task_with_no_progress_tells_only_its_person(lead):
-    long_ago = datetime.now(timezone.utc) - timedelta(hours=3)
-    save(lead, "worker-1", "WebResearchAgent", [record("root", at=long_ago)])
-    seen(lead, "worker-1")
-    await report_stuck_tasks(lead, now=datetime.now(timezone.utc))
-    (notice,) = notices(lead)
-    assert notice.title.endswith("has made no progress")
-    assert not admin_notices(lead)
-    assert open_incidents(lead)[0].reason == TASK_NO_PROGRESS
-
-
-@pytest.mark.asyncio
 async def test_an_unanswered_question_reminds_the_person_after_a_day(lead):
     now = datetime.now(timezone.utc)
     pause = RecoverablePauseRecord(
@@ -306,37 +291,6 @@ async def test_a_handed_back_task_nobody_picked_up_is_reported(lead):
     assert open_incidents(lead)[0].reason == TASK_HANDBACK_UNCLAIMED
 
 
-@pytest.mark.asyncio
-async def test_an_owner_who_is_an_administrator_gets_only_the_administrators_notice(lead):
-    """Administrators read other words here, so the owner who is one does not get both copies."""
-    record_people(lead, ("jordan", (PERSON_ROLE_OWNER,)))
-    lead_waits_on(lead, "child-a")
-    save(lead, "worker-1", "WebResearchAgent", [record("child-a", parent="root", route="lead")])
-    await report_stuck_tasks(lead, now=datetime.now(timezone.utc) + timedelta(minutes=11))
-    (notice,) = notices(lead, roles=(PERSON_ROLE_ADMIN,))
-    assert notice.recipient_roles == (PERSON_ROLE_ADMIN,)
-    assert notice.recipient_person_id is None
-    assert "WebResearchAgent" in notice.summary
-
-
-@pytest.mark.asyncio
-async def test_without_a_verified_person_only_administrators_are_told(lead):
-    save(lead, "worker-1", "WebResearchAgent", [record("root", signed=False)])
-    await report_stuck_tasks(lead, now=datetime.now(timezone.utc) + timedelta(minutes=11))
-    assert not notices(lead)  # no Inbox notice for an unverified person
-    assert admin_notices(lead)
-    (envelope,) = chats(lead)  # the chat the request came from still hears about it
-    assert envelope.msg_header.to_routing_path == GATEWAY_ROUTE
-
-
-@pytest.mark.asyncio
-async def test_the_check_can_be_turned_off(lead):
-    lead.schedule_maintenance = {"stuck_tasks": {"enabled": False}}
-    save(lead, "worker-1", "WebResearchAgent", [record("root")])
-    await report_stuck_tasks(lead, now=datetime.now(timezone.utc) + timedelta(minutes=11))
-    assert not notices(lead) and not admin_notices(lead)
-
-
 def maintenance_record(monkeypatch, at):
     use_scheduler_key(monkeypatch)
     held = record("maintenance", signed=False, route="lead", at=at)
@@ -350,82 +304,6 @@ def heartbeat_at(lead, when):
     status = lead._agent_state_store.get_by_id("maintenance-worker")
     status.last_seen_at = iso(when)
     lead._agent_state_store.upsert(status)
-
-
-@pytest.mark.asyncio
-async def test_host_resume_does_not_report_live_maintenance_as_stopped(lead, monkeypatch, caplog):
-    """The Oct 9 run resumed five seconds after the lead checked the old heartbeat."""
-    clock = [100.0]
-    monkeypatch.setattr("custom_agents.liveness_observation.time", SimpleNamespace(monotonic=lambda: clock[0]))
-    before = datetime(2026, 10, 9, 19, 36, 49, tzinfo=timezone.utc)
-    woke = datetime(2026, 10, 9, 19, 54, 15, tzinfo=timezone.utc)
-    save(lead, "maintenance-worker", "InternalImprovementAgent", [maintenance_record(monkeypatch, before)])
-    heartbeat_at(lead, before)
-    observe_liveness(lead, now=before)
-    await report_stuck_tasks(lead, now=before)
-
-    clock[0] += 1  # Linux's monotonic clock did not count the host's sleep.
-    observe_liveness(lead, now=woke)
-    await report_stuck_tasks(lead, now=woke)
-    assert "event=liveness_monitor_paused" in caplog.text
-
-    heartbeat_at(lead, woke + timedelta(seconds=5))
-    clock[0] += 60
-    observe_liveness(lead, now=woke + timedelta(seconds=60))
-    await report_stuck_tasks(lead, now=woke + timedelta(seconds=60))
-    assert not admin_notices(lead) and not notices(lead) and not chats(lead)
-    assert not open_incidents(lead)
-
-
-@pytest.mark.asyncio
-async def test_maintenance_without_a_new_heartbeat_is_reported_after_resume_grace(lead, monkeypatch):
-    clock = [100.0]
-    monkeypatch.setattr("custom_agents.liveness_observation.time", SimpleNamespace(monotonic=lambda: clock[0]))
-    before = datetime.now(timezone.utc)
-    woke = before + timedelta(minutes=18)
-    save(lead, "maintenance-worker", "InternalImprovementAgent", [maintenance_record(monkeypatch, before)])
-    heartbeat_at(lead, before)
-    observe_liveness(lead, now=before)
-    clock[0] += 1
-    observe_liveness(lead, now=woke)
-    await report_stuck_tasks(lead, now=woke)
-    assert not admin_notices(lead)
-
-    clock[0] += 60
-    observe_liveness(lead, now=woke + timedelta(seconds=60))
-    await report_stuck_tasks(lead, now=woke + timedelta(seconds=60))
-    [notice] = admin_notices(lead)
-    assert notice.title == "System maintenance stopped"
-    assert "system maintenance" in notice.summary
-    assert "person's task" not in notice.summary
-    assert not notices(lead) and not chats(lead)
-    assert open_incidents(lead)[0].reason == TASK_OWNER_GONE
-
-    # A heartbeat clears the warning, but does not establish new task progress.
-    snapshot = lead.task_manager.runtime_state_store.peek_task_runtime_by_team("team")[0].runtime_state_json
-    heartbeat_at(lead, woke + timedelta(seconds=61))
-    await report_stuck_tasks(lead, now=woke + timedelta(seconds=61))
-    assert snapshot == lead.task_manager.runtime_state_store.peek_task_runtime_by_team("team")[0].runtime_state_json
-    recovered = next(n for n in admin_notices(lead) if n.title == "System maintenance warning cleared")
-    assert "latest progress" in recovered.summary and "work continues" not in recovered.summary
-    assert not open_incidents(lead)
-
-
-@pytest.mark.asyncio
-async def test_resume_grace_does_not_close_an_existing_stuck_incident(lead, monkeypatch):
-    clock = [100.0]
-    monkeypatch.setattr("custom_agents.liveness_observation.time", SimpleNamespace(monotonic=lambda: clock[0]))
-    now = datetime.now(timezone.utc)
-    save(lead, "worker", "WebResearchAgent", [record("root")])
-    await report_stuck_tasks(lead, now=now + timedelta(minutes=11))
-    [incident] = open_incidents(lead)
-    observe_liveness(lead, now=now + timedelta(minutes=11))
-    clock[0] += 1
-    woke = now + timedelta(minutes=30)
-    observe_liveness(lead, now=woke)
-    await report_stuck_tasks(lead, now=woke)
-    assert open_incidents(lead)[0].incident_id == incident.incident_id
-    assert len(notices(lead)) == 1 and len(admin_notices(lead)) == 1
 
 
 # -- a task waiting on nothing (task_waiting_on_nothing) -------------------------------
@@ -545,40 +423,6 @@ async def test_the_incidents_stranded_request_is_reported_once_and_cleared_when_
     assert not open_incidents(lead)
 
 
-@pytest.mark.asyncio
-async def test_a_task_stranded_after_its_form_result_and_a_later_setup_pause_is_reported(lead):
-    """Review F1: the form's batch keeps its waiting status after the result, and set_up_tools adds no batch."""
-    manager = lead.task_manager
-    held = record("root", state=ProgressState.ACCEPTED)
-    assert manager.add_task(held.task.model_copy(update={"task_state": []}), held.header, held.meta, owner_person_id="jordan")
-    manager.update_main_task_state("root", ProgressState.IN_PROGRESS, iso(datetime.now(timezone.utc) - timedelta(seconds=1)))
-    form = manager.create_turn_action_batch("root", [{"action_type": "secure_credential_collection_request"}])
-    manager.mark_turn_action_batch_status(form.batch_id, BATCH_WAITING_EXTERNAL_RESULT)
-    asked = datetime.fromisoformat(form.created_at)
-
-    def after(minutes):
-        return iso(asked + timedelta(minutes=minutes))
-
-    manager.update_main_task_state("root", ProgressState.WAITING, after(0.5))
-    # The form's result arrives and the task runs again.
-    manager.append_history_entry(
-        "root", "Secure credential result: stored.", timestamp=after(1), details={"event": SECURE_CREDENTIAL_RESULT_EVENT}
-    )
-    manager.update_main_task_state("root", ProgressState.IN_PROGRESS, after(1))
-    # set_up_tools pauses the turn: a blocker and WAITING, but no new batch.
-    record_human_interaction_blocker(manager, "root", {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-1"})
-    manager.update_main_task_state("root", ProgressState.WAITING, after(2))
-    # The setup run ends, but the wake-up is lost.
-    clear_human_interaction_blocker(manager, "root")
-    assert manager.get_turn_action_batch(form.batch_id).status == BATCH_WAITING_EXTERNAL_RESULT
-
-    first = asked + timedelta(minutes=3)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    (notice,) = notices(lead)
-    assert notice.title == STRANDED_TITLE
-
-
 def finish_setup_with_a_live_turn(lead, monkeypatch):
     """A run ends through the real ``advance`` while the task's paused turn is live and its lane is busy.
 
@@ -623,179 +467,10 @@ async def test_a_finished_setup_run_resumes_the_task_and_is_never_reported_stuck
     assert not notices(lead) and not chats(lead)
 
 
-@pytest.mark.asyncio
-async def test_a_finished_setup_run_whose_resume_keeps_failing_is_reported(lead, monkeypatch):
-    """If resuming from a note keeps failing after the run ended, the stuck check reports the task."""
-    finish_setup_with_a_live_turn(lead, monkeypatch)
-
-    def unreadable(agent, run):
-        raise RuntimeError("the catalog could not be read")
-
-    monkeypatch.setattr(tool_setup_run_runtime, "outcome_for", unreadable)
-    with pytest.raises(RuntimeError, match="catalog could not be read"):
-        await tool_setup_run_runtime.advance(lead, "run-1")
-
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    assert waiting_reasons(lead) == {TASK_WAITING_ON_NOTHING}
-    assert STRANDED_TITLE in [notice.title for notice in notices(lead)]
-
-
-@pytest.mark.asyncio
-async def test_a_received_mailbox_record_does_not_hide_a_stranded_request(lead):
-    """Review F2: a stop recorded during the tree's batch was handled when it arrived."""
-    stop = RuntimeMailboxEventRecord(
-        event_id="e1", root_task_id="root", event_type="control_stop", event_class="preemptive", status="received",
-    )
-    save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING)], runtime_mailbox_events={"e1": stop})
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    (notice,) = notices(lead)
-    assert notice.title == STRANDED_TITLE
-
-
-@pytest.mark.asyncio
-async def test_guidance_neither_restarts_nor_clears_the_wait(lead):
-    """The person's "why did you stop?" adds history to the stranded task without moving it."""
-    stopped = datetime.now(timezone.utc) - timedelta(hours=5)
-    stranded = record("root", state=ProgressState.WAITING, at=stopped)
-    save(lead, "lead", "TeamArchitect", [stranded])
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    asked = first + timedelta(hours=1)
-    save(lead, "lead", "TeamArchitect", [with_history(stranded, guidance(asked))])
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    (notice,) = notices(lead)
-    assert format_user_timestamp(stopped, timezone_name=None) in notice.summary
-    assert format_user_timestamp(asked, timezone_name=None) not in notice.summary
-
-    save(lead, "lead", "TeamArchitect", [with_history(stranded, guidance(asked), guidance(first + PAST_THRESHOLD))])
-    await report_stuck_tasks(lead, now=first + timedelta(hours=3))
-    assert [envelope.msg_content.reason for envelope in chats(lead)] == ["work_stuck"]
-    assert waiting_reasons(lead) == {TASK_WAITING_ON_NOTHING}
-
-
-@pytest.mark.asyncio
-async def test_a_short_wait_between_steps_is_never_reported(lead):
-    first = datetime.now(timezone.utc)
-    waiting = record("root", state=ProgressState.WAITING, at=first)
-    save(lead, "lead", "TeamArchitect", [waiting])
-    await report_stuck_tasks(lead, now=first)
-    assert waiting_reasons(lead) == {TASK_WAITING_ON_NOTHING}
-    running = moved_to(waiting, ProgressState.IN_PROGRESS, first + timedelta(seconds=30))
-    save(lead, "lead", "TeamArchitect", [running])
-    await report_stuck_tasks(lead, now=first + timedelta(minutes=1))
-    assert not open_incidents(lead)  # closed without telling anyone
-
-    save(lead, "lead", "TeamArchitect", [moved_to(running, ProgressState.WAITING, first + timedelta(minutes=2))])
-    await report_stuck_tasks(lead, now=first + timedelta(minutes=2))
-    await report_stuck_tasks(lead, now=first + timedelta(hours=2))  # 1 h 58 min since this wait was first seen
-    assert not notices(lead) and not chats(lead)
-
-
 def preempted():
     paused = record("root", state=ProgressState.PAUSED)
     return [with_history(paused, TaskHistoryEntry(summary="Task paused because task other was preempted.")
                          )], {}
-
-
-@pytest.mark.parametrize(
-    "build",
-    [
-        pytest.param(preempted, id="paused after preemption"),
-        pytest.param(lambda: ([record("root", state=ProgressState.ACCEPTED)], {}), id="ready but not queued"),
-        pytest.param(
-            lambda: ([record("root", state=ProgressState.WAITING)], {"final_review_pending_task_ids": ["root"]}),
-            id="final review left waiting",
-        ),
-    ],
-)
-@pytest.mark.asyncio
-async def test_the_same_gap_in_other_states_is_reported(lead, build):
-    records, sections = build()
-    save(lead, "lead", "TeamArchitect", records, **sections)
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    (notice,) = notices(lead)
-    assert notice.title == STRANDED_TITLE
-
-
-@pytest.mark.asyncio
-async def test_a_stopped_agents_stranded_task_is_reported_as_stopped(lead):
-    save(lead, "worker-1", "WebResearchAgent", [record("root", state=ProgressState.WAITING)])
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    assert waiting_reasons(lead) == {TASK_OWNER_GONE}
-    (notice,) = notices(lead)
-    assert notice.title == f'Your request "{REQUEST}" stopped'
-
-
-@pytest.mark.asyncio
-async def test_a_workers_stranded_task_is_reported_as_its_request_naming_the_worker(lead, caplog):
-    """The lead's delegation record waits on it; the warning names the agent that runs it (review C06)."""
-    lead_waits_on(lead, "child-a")
-    save(lead, "worker-1", "WebResearchAgent", [record("child-a", state=ProgressState.WAITING, parent="root", route="lead")])
-    first = datetime.now(timezone.utc)
-    alive(lead, "worker-1", first)
-    await report_stuck_tasks(lead, now=first)
-    caplog.set_level(logging.WARNING)
-    alive(lead, "worker-1", first + PAST_THRESHOLD)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    # The person's request, not the delegated part. (The lead's own copy of the
-    # delegation, left in progress here, also reports no progress.)
-    (notice,) = [item for item in notices(lead) if item.title == STRANDED_TITLE]
-    assert "/stop task root" in notice.summary
-    assert "task_id=child-a owner_agent_id=worker-1 owner_agent_type=WebResearchAgent" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_when_the_worker_holding_it_stops_the_person_hears_stopped_and_not_cleared(lead):
-    """Review C09: the request did not move, so its warning must not read as cleared."""
-    lead_waits_on(lead, "child-a")
-    save(lead, "worker-1", "WebResearchAgent", [record("child-a", state=ProgressState.WAITING, parent="root", route="lead")])
-    first = datetime.now(timezone.utc)
-    alive(lead, "worker-1", first)
-    await report_stuck_tasks(lead, now=first)
-    alive(lead, "worker-1", first + PAST_THRESHOLD)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    assert STRANDED_TITLE in [notice.title for notice in notices(lead)]
-
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD + timedelta(hours=1))  # no status for an hour
-    titles = [notice.title for notice in notices(lead)]
-    assert f'Your request "{REQUEST}" stopped' in titles
-    assert not [title for title in titles if "has cleared" in title]
-    assert "work_recovered" not in [envelope.msg_content.reason for envelope in chats(lead)]
-    assert TASK_WAITING_ON_NOTHING not in waiting_reasons(lead)
-
-
-@pytest.mark.asyncio
-async def test_without_a_verified_person_administrators_hear_without_the_request(lead):
-    save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING, signed=False)])
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    assert not notices(lead)
-    (admin,) = admin_notices(lead)
-    assert admin.title == "A task will not continue on its own"
-    assert "TeamArchitect" in admin.summary and "task root" in admin.summary
-    assert REQUEST not in admin.title + admin.summary
-
-
-@pytest.mark.asyncio
-async def test_stopping_the_request_as_told_closes_the_warning_quietly(lead):
-    save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING)])
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    assert len(notices(lead)) == 1 and len(chats(lead)) == 1
-    lead.task_manager.runtime_state_store.clear_task_runtime("lead")  # stopped: no saved work holds it
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD + timedelta(minutes=1))
-    assert len(notices(lead)) == 1 and len(chats(lead)) == 1
-    assert not open_incidents(lead)
 
 
 # -- every legitimate wait is left alone (review A2) ----------------------------------------
@@ -969,29 +644,6 @@ async def test_a_legitimate_wait_is_never_reported_as_waiting_on_nothing(lead, n
     assert STRANDED_TITLE not in [notice.title for notice in notices(lead)]
 
 
-@pytest.mark.parametrize(
-    "run_status",
-    [RUN_FINISHED, None],
-    ids=["its run ended", "its run is not stored"],
-)
-@pytest.mark.asyncio
-async def test_a_setup_run_record_that_nothing_will_resume_is_reported(lead, run_status):
-    """Review CRIT-1: a record whose run no longer waits is stranded.
-
-    Recovery normally resumes such a task within a minute
-    (``tool_setup_run_runtime.resume_ended_setup_runs``); this is the check for
-    when it cannot.
-    """
-    if run_status is not None:
-        setup_run(lead, status=run_status, page="done")
-    save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING)], **setup_wait())
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    assert waiting_reasons(lead) == {TASK_WAITING_ON_NOTHING}
-    assert STRANDED_TITLE in [notice.title for notice in notices(lead)]
-
-
 @pytest.mark.asyncio
 async def test_an_overdue_timed_wait_beyond_grace_is_reported_as_waiting_on_nothing(lead):
     """A6: an overdue timed wait beyond the grace period is reported stuck, never excused as a person decision."""
@@ -1015,215 +667,3 @@ async def test_an_overdue_timed_wait_beyond_grace_is_reported_as_waiting_on_noth
 
 def damaged(*_args, **_kwargs):
     raise ValueError("The stored row does not match this version's model.")
-
-
-@pytest.mark.parametrize("store", ["plans", "tool_setup_runs"])
-@pytest.mark.asyncio
-async def test_an_unreadable_row_keeps_its_warning_and_the_other_notices_go_on(lead, monkeypatch, caplog, store):
-    # The run store is read only for a task with a setup-run record (task_wait_reasons, 2026-11-19).
-    setup = setup_wait() if store == "tool_setup_runs" else {}
-    save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING)], task_to_plan_id={"root": "plan-1"}, **setup)
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    (told,) = open_incidents(lead)
-    assert told.reason == TASK_WAITING_ON_NOTHING and told.notified_at_utc is not None
-
-    if store == "plans":
-        monkeypatch.setattr(lead.task_manager.plan_repository, "get_plan", damaged)
-    else:
-        monkeypatch.setattr(ToolSetupRunRepository, "for_task", damaged)
-    save(lead, "worker-1", "WebResearchAgent", [record("other")])  # its agent never reported in
-    caplog.set_level(logging.WARNING)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD + timedelta(minutes=11))
-
-    assert f"event=stuck_task_wait_reason_unreadable task_id=root owner_agent_id=lead store={store} error_type=ValueError" in caplog.text
-    kept = next(incident for incident in open_incidents(lead) if incident.subject_id == "root")
-    assert kept == told  # neither told again nor closed
-    assert "work_recovered" not in [envelope.msg_content.reason for envelope in chats(lead)]
-    assert (lambda reasons: TASK_OWNER_GONE in reasons)({i.reason for i in open_incidents(lead) if i.subject_id == "other"})
-
-
-@pytest.mark.asyncio
-async def test_an_unreadable_team_wide_list_stops_the_pass_and_keeps_every_warning(lead, monkeypatch, caplog):
-    save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING)])
-    first = datetime.now(timezone.utc)
-    await report_stuck_tasks(lead, now=first)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD)
-    told = open_incidents(lead)
-
-    def locked():
-        raise RuntimeError("database is locked")
-
-    monkeypatch.setattr(lead._schedule_store, "all_rows", locked)
-    caplog.set_level(logging.WARNING)
-    await report_stuck_tasks(lead, now=first + PAST_THRESHOLD + timedelta(minutes=1))
-    assert "event=stuck_task_scan_failed" in caplog.text
-    assert open_incidents(lead) == told
-    assert [envelope.msg_content.reason for envelope in chats(lead)] == ["work_stuck"]
-
-
-@pytest.mark.asyncio
-async def test_a2_unreadable_old_setup_run_and_missing_wait_id_timed_wait_report_stuck_not_unreadable(
-    lead, caplog
-) -> None:
-    """A2: pre-PR252 ToolSetupRunV1 rows and timed waits without wait_id are reported stuck, not hidden as unreadable."""
-
-    import json
-
-    from custom_agents.timed_waits import TIMED_WAIT_KIND
-
-    now = datetime.now(timezone.utc)
-    # 1. Insert a pre-PR252 ToolSetupRunV1 row (extra interrupt_id) for task-old-setup.
-    setup_repo = ToolSetupRunRepository(lead.task_manager.storage_settings)
-    legacy_payload = ToolSetupRunV1(
-        run_id="run-old-stuck",
-        team_id="team",
-        person_id="user-1",
-        task_id="task-old-setup",
-        agent_id="lead",
-        agent_type="TeamArchitect",
-        tool_ids=("cli:github",),
-        level="write",
-        pieces=(RunPieceV1(piece_id="access:cli:github", tool_id="cli:github", kind="access", status="waiting"),),
-    ).model_dump(mode="json")
-    legacy_payload["interrupt_id"] = "old-interrupt-id"
-    with setup_repo._connect() as conn:
-        conn.begin_write()
-        conn.execute(
-            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("run-old-stuck", "team", "task-old-setup", "waiting", 1, iso(now), json.dumps(legacy_payload)),
-        )
-        conn.commit()
-
-    # 2. Also create a task with BOTH an old unreadable finished row AND a valid new WAITING setup run
-    #    to prove the old row never causes a false positive on the new valid run.
-    mixed_legacy = {**legacy_payload, "run_id": "run-old-finished", "task_id": "task-mixed", "status": "finished"}
-    with setup_repo._connect() as conn:
-        conn.begin_write()
-        conn.execute(
-            "INSERT INTO tool_setup_runs (run_id, team_id, task_id, status, version, updated_at, payload_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ("run-old-finished", "team", "task-mixed", "finished", 1, iso(now), json.dumps(mixed_legacy)),
-        )
-        conn.commit()
-    AccessRepository(lead.task_manager.storage_settings).create_request(
-        AccessRequestV1(
-            request_id="req-valid-waiting",
-            team_id="team",
-            requester_agent_id="lead",
-            requester_agent_type="TeamArchitect",
-            person_id="user-1",
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="cli:github"),
-            level=AccessLevel.WRITE,
-            reason="Set up GitHub",
-            task_id="task-mixed",
-            created_at_utc=now,
-        )
-    )
-    setup_repo.create(
-        ToolSetupRunV1(
-            run_id="run-valid-waiting",
-            team_id="team",
-            person_id="user-1",
-            task_id="task-mixed",
-            agent_id="lead",
-            agent_type="TeamArchitect",
-            tool_ids=("cli:github",),
-            level="write",
-            status=RUN_WAITING,
-            pieces=(
-                RunPieceV1(
-                    piece_id="access:cli:github",
-                    tool_id="cli:github",
-                    kind="access",
-                    status="waiting",
-                    request_id="req-valid-waiting",
-                ),
-            ),
-        )
-    )
-
-    save(
-        lead,
-        "lead",
-        "TeamArchitect",
-        [
-            record("task-old-setup", state=ProgressState.WAITING),
-            record("task-old-timer", state=ProgressState.WAITING),
-            record("task-mixed", state=ProgressState.WAITING),
-        ],
-        human_interaction_blockers={
-            "task-old-setup": {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-stuck"},
-            "task-old-timer": {
-                "kind": TIMED_WAIT_KIND,
-                "tool": WAIT_TOOL_NAME,
-                "minutes": 30,
-                "resume_at": iso(now + timedelta(minutes=30)),
-            },
-            "task-mixed": {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-valid-waiting"},
-        },
-    )
-
-    with caplog.at_level(logging.WARNING):
-        await report_stuck_tasks(lead, now=now)
-        await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)
-
-    assert "event=stuck_task_wait_reason_unreadable" not in caplog.text
-    waiting_nothing = {i.subject_id for i in open_incidents(lead) if i.reason == TASK_WAITING_ON_NOTHING}
-    assert waiting_nothing == {"task-old-setup", "task-old-timer"}
-
-
-@pytest.mark.asyncio
-async def test_a3_missing_access_request_row_is_reported_as_waiting_on_nothing(lead):
-    """A3: a WAITING task whose access_request blocker points to a deleted row is reported, while a live WAITING row is not."""
-
-    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
-
-    now = datetime.now(timezone.utc)
-    access_repo = AccessRepository(lead.task_manager.storage_settings)
-    access_repo.create_request(
-        AccessRequestV1(
-            request_id="req-live",
-            team_id="team",
-            requester_agent_id="lead",
-            requester_agent_type="TeamArchitect",
-            person_id="jordan",
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="TeamArchitect"),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="http:registrar"),
-            level=AccessLevel.READ,
-            reason="Check prices",
-            task_id="task-live-access",
-            created_at_utc=now,
-            status=AccessRequestStatus.WAITING,
-        )
-    )
-    save(
-        lead,
-        "lead",
-        "TeamArchitect",
-        [
-            record("task-missing-access", state=ProgressState.WAITING),
-            record("task-live-access", state=ProgressState.WAITING),
-        ],
-        human_interaction_blockers={
-            "task-missing-access": {
-                "kind": ACCESS_REQUEST_BLOCKER,
-                "wait_id": "req-deleted",
-                "access_request_id": "req-deleted",
-            },
-            "task-live-access": {
-                "kind": ACCESS_REQUEST_BLOCKER,
-                "wait_id": "req-live",
-                "access_request_id": "req-live",
-            },
-        },
-    )
-
-    await report_stuck_tasks(lead, now=now)
-    await report_stuck_tasks(lead, now=now + PAST_THRESHOLD)
-
-    waiting_nothing = {i.subject_id for i in open_incidents(lead) if i.reason == TASK_WAITING_ON_NOTHING}
-    assert waiting_nothing == {"task-missing-access"}

@@ -124,6 +124,91 @@ def restore_process_environment_between_tests():
             os.environ.update(saved)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def share_cedar_evaluator_across_tests() -> Generator[None, None, None]:
+    """Reuse one real ``ua-cedar-authorizer`` process per (binary, schema, policy).
+
+    ``serve-access`` is stateless across requests (every call sends its own
+    entities, links, principal, action, resource, context, and optional
+    ``extra_policies``). Without sharing, pytest spawns and leaks hundreds of
+    Rust subprocesses + reader threads via ``atexit.register(self.close)``,
+    causing heavy cold-start overhead and sporadic 2s startup timeouts under
+    CI CPU load. Missing binaries and custom timeouts bypass the pool so error
+    paths behave identically.
+    """
+    import atexit
+    from access_control import cedar as cedar_mod
+    from access_control.cedar import CedarAccessClient
+
+    orig_post_init = CedarAccessClient.__post_init__
+    orig_decide = CedarAccessClient.decide
+    orig_close = CedarAccessClient.close
+    shared_pool: dict[tuple[str, Path, Path], CedarAccessClient] = {}
+    pool_lock = __import__("threading").Lock()
+
+    def _pool_key(client: CedarAccessClient) -> tuple[str, Path, Path] | None:
+        if client.timeout_seconds != 2.0:
+            return None
+        try:
+            binary = cedar_mod._resolve_binary(client.binary)
+        except cedar_mod.AccessEvaluationError:
+            return None
+        return (
+            str(Path(binary).resolve()),
+            Path(client.schema_path).resolve(),
+            Path(client.policy_path).resolve(),
+        )
+
+    def _get_shared(key: tuple[str, Path, Path]) -> CedarAccessClient:
+        with pool_lock:
+            existing = shared_pool.get(key)
+            if existing is None:
+                existing = object.__new__(CedarAccessClient)
+                CedarAccessClient.__init__(
+                    existing,
+                    binary=key[0],
+                    schema_path=key[1],
+                    policy_path=key[2],
+                    timeout_seconds=20.0,
+                )
+                shared_pool[key] = existing
+            return existing
+
+    def _pooled_post_init(self: CedarAccessClient) -> None:
+        if _pool_key(self) is None:
+            orig_post_init(self)
+
+    def _pooled_decide(self: CedarAccessClient, **kwargs: Any):
+        key = _pool_key(self)
+        if key is None:
+            return orig_decide(self, **kwargs)
+        shared = _get_shared(key)
+        decision = orig_decide(shared, **kwargs)
+        self.policy_digest = shared.policy_digest
+        return decision
+
+    def _pooled_close(self: CedarAccessClient) -> None:
+        if _pool_key(self) is None:
+            orig_close(self)
+
+    CedarAccessClient.__post_init__ = _pooled_post_init  # type: ignore[method-assign]
+    CedarAccessClient.decide = _pooled_decide  # type: ignore[method-assign]
+    CedarAccessClient.close = _pooled_close  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        CedarAccessClient.__post_init__ = orig_post_init  # type: ignore[method-assign]
+        CedarAccessClient.decide = orig_decide  # type: ignore[method-assign]
+        CedarAccessClient.close = orig_close  # type: ignore[method-assign]
+        for client in shared_pool.values():
+            try:
+                atexit.unregister(client.close)
+            except Exception:
+                pass
+            orig_close(client)
+        shared_pool.clear()
+
+
 @pytest.fixture
 def commands_without_agent():
     """Let the shell and Python tools run commands with no agent behind them.

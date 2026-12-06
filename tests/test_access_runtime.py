@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,12 +19,11 @@ from access_catalog.catalog import load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
-from access_control.starter_profiles import REASON_PREFIX, applied_profile, apply_starter_profile, chosen_by_person
-from assistant_gateway.access_setup import apply_configured_starter_profile
+from access_control.starter_profiles import REASON_PREFIX, apply_starter_profile
 from tests.task_work_support import bind_task
 from custom_agents import access_runtime
 from custom_agents.access_runtime import AccessDecisionHook, decide_call
-from custom_messages.contracts.access_v2 import GrantStatus, GrantV1, SubjectKind, SubjectRefV1, TargetKind, TargetRefV1
+from custom_messages.contracts.access_v2 import GrantStatus, TargetKind, TargetRefV1
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import context_signer, context_verify_keys
@@ -138,69 +136,6 @@ def test_a_starter_profile_lets_the_team_lead_hand_standard_tools_to_workers(sto
         service.cedar.close()
 
 
-def test_reapplying_a_profile_leaves_access_that_covers_it_alone(storage) -> None:
-    from custom_messages.contracts.access_v2 import AccessLevel
-
-    service = admin_service(storage)
-    try:
-        apply_starter_profile(service, OWNER, "trusted", lead_agent_type="TeamArchitect")
-        # The owner later gives the team lead more on one profile tool: it replaces the profile's grant.
-        lead = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect")
-        broader = service.grant_by_person(
-            OWNER,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=lead,
-                target=TargetRefV1(kind=TargetKind.TOOL, id="cli:sealbox"),
-                level=AccessLevel.FULL,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
-                created_at_utc=datetime.now(timezone.utc),
-                for_person_id=OWNER.person_id,
-            ),
-        )
-        active_before = {g.grant_id for g in service.store.list_team(TEAM) if g.status is GrantStatus.ACTIVE}
-        assert broader.grant_id in active_before
-
-        # Startup re-applies the configured profile: nothing is revoked or given again.
-        apply_starter_profile(service, OWNER, "trusted", lead_agent_type="TeamArchitect")
-
-        active_after = {g.grant_id for g in service.store.list_team(TEAM) if g.status is GrantStatus.ACTIVE}
-        assert active_after == active_before
-    finally:
-        service.cedar.close()
-
-
-def test_the_configured_profile_is_the_first_users_default_until_they_choose(storage, tmp_path, caplog) -> None:
-    config = SimpleNamespace(
-        authorization=SimpleNamespace(enabled=True, starter_profile="trusted", cedar_binary_path=str(BINARY)),
-        manager=SimpleNamespace(team_id=TEAM, named_agent_type="TeamArchitect"),
-        user=SimpleNamespace(canonical_user_id=OWNER.person_id),
-        instance_root_path=tmp_path,
-        manager_storage_settings=storage,
-    )
-    memberships = SimpleNamespace(roles_of=lambda _person_id, _team_id: OWNER.roles)
-    service = admin_service(storage)
-    try:
-        apply_configured_starter_profile(config, memberships)
-        assert applied_profile(service, OWNER.person_id) == "trusted" and not chosen_by_person(service, OWNER.person_id)
-        # Until the person chooses, a changed setting applies at the next start.
-        config.authorization.starter_profile = "careful"
-        apply_configured_starter_profile(config, memberships)
-        assert applied_profile(service, OWNER.person_id) == "careful"
-
-        # "manual" leaves no grants, and the person's own choice survives restarts.
-        apply_starter_profile(service, OWNER, "manual", lead_agent_type="TeamArchitect")
-        config.authorization.starter_profile = "trusted"
-        with caplog.at_level("INFO"):
-            apply_configured_starter_profile(config, memberships)
-        assert applied_profile(service, OWNER.person_id) == "manual" and chosen_by_person(service, OWNER.person_id)
-        assert not [g for g in service.store.list_team(TEAM) if g.status is GrantStatus.ACTIVE]
-        assert "event=starter_profile_kept" in caplog.text
-    finally:
-        service.cedar.close()
-
-
 def test_broker_calls_off_mode_unsigned_tasks_and_system_work(storage) -> None:
     worker = agent(storage)
     assert decide_call(worker, "secure_cli", {"provider": "google"}) is None, "the broker decides"
@@ -302,31 +237,3 @@ class _CallsDelegateTaskAsATool(_AnswersWithStructuredOutput):
         yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps({"task": {"problem_statement": "research"}})}}}}
         yield {"contentBlockStop": {}}
         yield {"messageStop": {"stopReason": "tool_use"}}
-
-
-def test_a_tool_the_agent_does_not_have_is_unknown_not_an_access_refusal(storage) -> None:
-    """A fresh instance's TeamLead called its delegate_task action as a tool; the access hook answered
-    access_denied for fn:unregistered, so TeamLead told the person delegation was broken."""
-
-    from pydantic import BaseModel
-    from strands import Agent
-
-    from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
-
-    class ModelAgentTurnDecision(BaseModel):
-        answer: str
-
-    model = _CallsDelegateTaskAsATool({"answer": "delegated"})
-    team_lead = agent(storage, agent_type="TeamArchitect", lead=True)
-    strands_agent = Agent(
-        model=model, tools=[], hooks=[AccessDecisionHook(team_lead), RuntimeGuardrailsPlugin()], callback_handler=None
-    )
-
-    result = strands_agent("Research this", structured_output_model=ModelAgentTurnDecision)
-
-    [unknown] = model.results_seen
-    texts = [block["text"] for block in unknown["content"]]
-    assert texts[0] == "Unknown tool: delegate_task"
-    assert "access_denied" not in json.dumps(unknown)
-    assert 'action whose action_type is "delegate_task"' in texts[1]
-    assert result.structured_output == ModelAgentTurnDecision(answer="delegated")

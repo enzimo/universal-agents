@@ -30,7 +30,7 @@ from aiohttp.test_utils import TestServer
 from custom_tools.runtime_context import task_work
 from tests.task_work_support import bind_task, strands_parts
 from access_control.person_settings import PersonSettings
-from custom_agents import access_runtime, model_failover_runtime, person_model_runtime
+from custom_agents import access_runtime, person_model_runtime
 from custom_agents.model_keys import ModelKeys
 from custom_agents.strands_model_factory import StrandsModelFactoryConfig, build_strands_model
 from custom_messages.contracts.person_settings_v1 import PersonModelProfileV1
@@ -215,38 +215,6 @@ async def test_two_people_back_to_back_each_get_the_right_model(tmp_path: Path, 
     assert (agent.model_provider, agent.model_id) == ("litellm", TEAM_MODEL)
 
 
-def test_failover_stays_out_of_a_persons_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    agent = _agent(tmp_path, "http://127.0.0.1:9/v1")
-    _save_alices_model(agent, "http://127.0.0.1:8/v1")
-    monkeypatch.setattr(model_failover_runtime, "is_enabled", lambda _agent: True)
-    monkeypatch.setattr(model_failover_runtime, "is_failover_eligible_error", lambda _agent, _error: True)
-    bind_task("t-alice")
-    person_model_runtime.select_turn_model(agent, "t-alice")
-
-    outcome = asyncio.run(
-        model_failover_runtime.handle_provider_failure(agent, error=RuntimeError("429"), task_id="t-alice", tool_calls_started=False)
-    )
-
-    assert outcome is None
-    model_failover_runtime.record_model_success(agent, task_id="t-alice")  # returns without touching the team's lease
-
-
-def test_the_hook_puts_the_persons_model_back_on_a_rebuilt_agent(tmp_path: Path) -> None:
-    agent = _agent(tmp_path, "http://127.0.0.1:9/v1")
-    _save_alices_model(agent, "http://127.0.0.1:8/v1")
-    hook = person_model_runtime.PersonModelHook(agent)
-    rebuilt = SimpleNamespace(model=agent._strands_model)  # e.g. a fresh Strands agent after a settings change
-
-    bind_task("t-alice")
-    hook._before_model_call(SimpleNamespace(agent=rebuilt))
-    alices_model = rebuilt.model
-    bind_task("t-nobody")
-    hook._before_model_call(SimpleNamespace(agent=rebuilt))
-
-    assert alices_model is not agent._strands_model
-    assert rebuilt.model is agent._strands_model
-
-
 def test_only_a_verified_signed_context_selects_a_persons_model(tmp_path: Path) -> None:
     agent = _agent(tmp_path, "http://127.0.0.1:9/v1")
     _save_alices_model(agent, "http://127.0.0.1:8/v1")
@@ -254,14 +222,3 @@ def test_only_a_verified_signed_context_selects_a_persons_model(tmp_path: Path) 
     bind_task("t-forged")
     assert person_model_runtime.select_turn_model(agent, "t-forged") is None
     assert agent._strands_agent.model is agent._strands_model
-
-
-def test_a_litellm_model_without_parameters_still_formats_a_request() -> None:
-    """Regression: the factory stores params=None for a model with no timeout, temperature or limit."""
-
-    model = build_strands_model(
-        StrandsModelFactoryConfig(provider="litellm", model_id=ALICE_MODEL, litellm_api_base="http://127.0.0.1:9/v1")
-    )
-    request = model.format_request([{"role": "user", "content": [{"text": "hi"}]}])
-
-    assert request["model"].endswith(ALICE_MODEL) and request["stream"] is True

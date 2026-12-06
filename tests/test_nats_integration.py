@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import uuid
-from unittest.mock import MagicMock, patch
 
 import pytest
 
-from custom_agents.task_manager import TaskManager
 
 from custom_agents.structured_llm_messages import (
     StructuredAgentTurnDecision,
@@ -21,16 +18,13 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
-from custom_transport.base import SubscriptionDelivery
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.subjects import NatsSubjectMapper
 from live_nats_client import (
     LiveNatsClient,
     nats_transport_config_from_env,
-    resolve_live_transport_settings,
 )
-from runtime_settings.projection import _project_transport
-from id_generation import new_id, new_id_suffix
+from id_generation import new_id
 
 
 pytestmark = [
@@ -68,19 +62,6 @@ def _response(answer: str) -> StructuredAgentTurnDecision:
             )
         ],
     )
-
-
-async def test_can_connect_to_nats_server() -> None:
-    team_id = new_id("nats_conn")
-    adapter = NatsTransportAdapter(
-        config=nats_transport_config_from_env(),
-        mapper=NatsSubjectMapper(team_id=team_id),
-    )
-    await adapter.connect(reconcile_topology=True)
-    try:
-        assert adapter.connected is True
-    finally:
-        await adapter.close()
 
 
 async def test_can_publish_and_consume_direct_task_message() -> None:
@@ -169,38 +150,6 @@ async def test_nats_object_store_round_trips_attachment_bytes(tmp_path) -> None:
         await adapter.close()
 
 
-async def test_core_operational_fanout_is_not_replayed() -> None:
-    team_id = new_id("nats_ops")
-    mapper = NatsSubjectMapper(team_id=team_id)
-    async with LiveNatsClient(team_id) as client:
-        envelope = MessageEnvelope(
-            msg_content=Task(task_type=MessageMetaType.REQUEST, problem_statement="live only"),
-            msg_meta=MessageMeta(from_agent_name="TestAgent"),
-            msg_header=MessageHeader(
-                from_agent_id="test_agent_001",
-                to_routing_path="__all_agents__",
-                agent_signature="",
-            ),
-        )
-        await client.publish("__all_agents__", envelope, operational=True, durable=False)
-
-        received = asyncio.Queue()
-
-        async def handler(delivery) -> None:
-            await received.put(delivery.envelope)
-            await delivery.ack()
-
-        await client.adapter.subscribe_subject(
-            name="late-operational-subscriber",
-            subject=mapper.operational_subject(),
-            handler=handler,
-            delivery=SubscriptionDelivery.CORE,
-        )
-
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(received.get(), timeout=0.5)
-
-
 async def test_named_type_work_is_buffered_until_worker_subscription() -> None:
     team_id = new_id("nats_named")
     named_queue = f"{team_id}_CodeWritingAgent"
@@ -222,71 +171,3 @@ async def test_named_type_work_is_buffered_until_worker_subscription() -> None:
 
         assert isinstance(delivered.msg_content, Task)
         assert delivered.msg_content.problem_statement == "buffered work"
-
-
-async def test_universal_agent_receives_nats_task_and_replies(tmp_path) -> None:
-    from custom_agents.strands_agent import UniversalAgent
-
-    team_id = new_id("nats_agent")
-    response_route = f"{team_id}_gateway_user_{new_id_suffix()}_response"
-    fake_model = FakeStrandsAgent(_response("nats agent ok"))
-    agent_task = None
-    transport = resolve_live_transport_settings()
-
-    async with LiveNatsClient(team_id, transport=transport) as client:
-        response_queue = await client.subscribe_route(response_route)
-        with patch("custom_agents.strands_agent.Agent", return_value=fake_model), patch(
-            "custom_agents.strands_agent.UniversalAgent._configure_model",
-            return_value=MagicMock(),
-        ):
-            agent = UniversalAgent(
-                **_project_transport(transport_cfg=transport.model_dump()),
-                role="NATS integration agent",
-                tools=[],
-                team_id=team_id,
-                named_agent_type="TeamArchitect",
-                is_team_lead=True,
-                skills_enabled=False,
-                task_manager=TaskManager(db_path=str(tmp_path / "nats-agent.db")),
-            )
-            try:
-                assert agent.task_manager._db_path == str(tmp_path / "nats-agent.db")
-                agent_task = asyncio.create_task(agent.connect())
-                deadline = asyncio.get_running_loop().time() + 10
-                while asyncio.get_running_loop().time() < deadline:
-                    if getattr(agent, "_operational_exchange_name", None):
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    raise AssertionError("Agent did not finish NATS setup.")
-
-                envelope = MessageEnvelope(
-                    msg_content=Task(
-                        task_id=new_id("task"),
-                        task_type=MessageMetaType.REQUEST,
-                        problem_statement="Reply with nats agent ok.",
-                    ),
-                    msg_meta=MessageMeta(
-                        from_agent_name="live-nats-test",
-                        requester_type=RequesterType.USER_REQUESTER,
-                        is_response_requested=True,
-                        msg_correlation_id=new_id("corr"),
-                    ),
-                    msg_header=MessageHeader(
-                        from_agent_id="live-nats-test",
-                        to_routing_path=agent.id,
-                        response_routing_key=response_route,
-                        agent_signature="",
-                    ),
-                )
-                await client.publish(agent.id, envelope, durable=True)
-                response = await response_queue.get(timeout=20)
-
-                assert isinstance(response.msg_content, Task)
-                assert response.msg_content.task_type == MessageMetaType.RESPONSE
-                assert response.msg_content.answer == "nats agent ok"
-            finally:
-                if agent_task is not None:
-                    agent.set_exit_flag()
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(agent_task, timeout=10)

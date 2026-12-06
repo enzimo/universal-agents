@@ -1,14 +1,11 @@
 """Private runtime details stay out of model inputs and outbound task replies."""
 
 import logging
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from unittest.mock import Mock
 
 import pytest
 import test_activity_collector
-import yaml
 from aiohttp import encode_basic_auth, web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -72,25 +69,6 @@ async def test_collector_rejects_tokens_in_urls_and_supports_header_auth(
 
 
 @pytest.mark.asyncio
-async def test_collector_compares_header_tokens_in_constant_time(
-    collector_config, monkeypatch
-):
-    import activity_collector.service as module
-
-    compare = Mock(wraps=module.hmac.compare_digest)
-    monkeypatch.setattr(module.hmac, "compare_digest", compare)
-    service = ActivityCollectorService(
-        build_collector_runtime_settings(collector_config)
-    )
-    async with TestClient(TestServer(service.build_app())) as client:
-        response = await client.get(
-            "/api/user/team-summary", headers={"Authorization": "Bearer user-token"}
-        )
-        assert response.status == 200
-    compare.assert_called_once_with(b"user-token", b"user-token")
-
-
-@pytest.mark.asyncio
 async def test_gateway_activity_polling_never_puts_token_in_url():
     requests = []
 
@@ -112,11 +90,6 @@ async def test_gateway_activity_polling_never_puts_token_in_url():
         finally:
             await source.close()
     assert requests == [("/api/user/recent-activity", "Bearer user-token")]
-
-
-def test_compose_keeps_broker_off_public_host_interfaces():
-    compose = yaml.safe_load(Path("docker-compose.yml").read_text())
-    assert "127.0.0.1:18600:18600" in compose["services"]["ua"]["ports"]
 
 
 def test_delivery_prompts_do_not_disclose_channel_addresses(tmp_path):

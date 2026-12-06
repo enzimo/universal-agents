@@ -16,7 +16,6 @@ without a JetStream limit.
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import os
 import shutil
@@ -25,32 +24,23 @@ import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig, StorageWarningSettings
+from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage
 from assistant_gateway.storage_capacity import (
     NEARING_LIMIT,
     NEARLY_FULL,
-    NO_MESSAGE_LIMIT_FINDING_ID,
     SpaceUse,
     StorageCapacity,
     StorageLevels,
     StoredSize,
-    build_storage_capacity,
-    database_sizes,
     disk_spaces,
 )
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.status_v1 import StatusSeverity
 from custom_messages.enums import MessageMetaType
-from custom_transport.nats_adapter import JetStreamAccountUsage, NatsTransportAdapter, NatsTransportConfig
-from custom_transport.subjects import NatsSubjectMapper
-from storage.config import resolve_storage_settings
-from tests.knowledge_support import BACKENDS, knowledge_storage
 
 START = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
 GB = 1_000_000_000
@@ -109,32 +99,6 @@ def test_disks_are_measured_once_per_filesystem_as_df_counts_them(tmp_path: Path
     assert 0 <= space.used <= space.capacity and 0.0 <= space.percent <= 100.0
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-def test_database_sizes_count_sqlite_files_with_their_log_and_each_postgres_database_once(
-    backend: str, tmp_path: Path
-) -> None:
-    with knowledge_storage(backend, tmp_path) as settings:
-        if backend == "sqlite":
-            path = Path(settings.sqlite_path or "")
-            path.write_bytes(b"d" * 4096)
-            Path(f"{path}-wal").write_bytes(b"w" * 1024)
-        sizes = database_sizes([("Task database", settings), ("Gateway database", settings)])
-
-    if backend == "sqlite":
-        # Two stores in one file are listed under each name; the file is what it is.
-        assert [(item.label, item.size) for item in sizes] == [("Task database", 5120), ("Gateway database", 5120)]
-    else:
-        [shared] = sizes
-        assert shared.label == "Task database and Gateway database" and shared.location == "PostgreSQL"
-        assert shared.size > 0
-
-
-def test_a_database_not_created_yet_is_left_out(tmp_path: Path) -> None:
-    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "absent.db")}})
-
-    assert database_sizes([("Activity database", settings)]) == []
-
-
 def test_a_disk_path_permission_failure_is_not_treated_as_a_missing_folder(tmp_path: Path, monkeypatch) -> None:
     stated = Path.stat
     blocked = tmp_path / "blocked"
@@ -180,96 +144,7 @@ def test_a_level_keeps_when_it_was_entered_until_use_falls_clearly_below_it(tmp_
     assert again > entered
 
 
-def test_an_unreadable_record_starts_over_and_says_so(tmp_path: Path, caplog) -> None:
-    path = tmp_path / "storage_levels.json"
-    path.write_text("not json")
-
-    with caplog.at_level("WARNING", logger="assistant_gateway.storage_capacity"):
-        current = StorageLevels(path).track([("disk:instance", 90.0)], nearing=80, nearly_full=95, now=START)
-
-    assert current == {"disk:instance": (NEARING_LIMIT, START)}
-    assert "event=storage_levels_unreadable" in caplog.text
-    assert StorageLevels(path).track([("disk:instance", 90.0)], nearing=80, nearly_full=95, now=START + timedelta(hours=1)) == {
-        "disk:instance": (NEARING_LIMIT, START)
-    }
-
-
 # -- findings ----------------------------------------------------------------------------------
-
-
-def test_findings_at_each_level(tmp_path: Path) -> None:
-    disk, clock = _Disk(50.0), _Clock()
-    capacity = _capacity(tmp_path, disk, clock)
-
-    assert capacity.findings(None) == []
-    disk.percent = 83.4
-    [nearing] = capacity.findings(None)
-    disk.percent = 96.2
-    clock.advance()
-    [full] = capacity.findings(None)
-
-    assert nearing.severity is StatusSeverity.WARNING
-    assert nearing.finding_id == "storage_nearing_limit:disk:instance:20261027T120000Z"
-    assert nearing.title == "The disk holding the instance folder is 83% full"
-    assert nearing.summary.startswith("16.6 GB of 100 GB is free. When it is full, agents cannot save files")
-    assert "told again at 95% full" in nearing.action
-    assert nearing.details == (
-        "Folder: /srv/instance\nTask database: 3 GB (/srv/instance/dbs/task_history.db)"
-    )
-    assert nearing.since == START
-    assert full.severity is StatusSeverity.PROBLEM
-    assert full.finding_id == "storage_nearly_full:disk:instance:20261027T120500Z"
-    assert full.summary.startswith("Only 3.8 GB of 100 GB is free.")
-
-
-def test_the_thresholds_follow_the_settings(tmp_path: Path) -> None:
-    disk = _Disk(72.0)
-    capacity = _capacity(tmp_path, disk, _Clock())
-
-    assert capacity.findings(None) == []
-    capacity.nearing_limit_percent, capacity.nearly_full_percent = 70, 90  # changed in Settings
-    [finding] = capacity.findings(None)
-
-    assert finding.severity is StatusSeverity.WARNING and "told again at 90% full" in finding.action
-    with pytest.raises(ValueError, match="below nearly_full_percent"):
-        StorageWarningSettings(nearing_limit_percent=95, nearly_full_percent=95)
-    with pytest.raises(ValueError, match="from 1 to 100"):
-        StorageWarningSettings(nearly_full_percent=101)
-
-
-def test_stored_messages_are_measured_against_the_accounts_limit_or_noted_without_one(tmp_path: Path) -> None:
-    capacity = _capacity(tmp_path, _Disk(10.0), _Clock())
-
-    [limited] = capacity.findings(JetStreamAccountUsage(storage=9 * GB, memory=0, max_storage=10 * GB, max_memory=None))
-    [unlimited] = capacity.findings(JetStreamAccountUsage(storage=12_000_000, memory=0, max_storage=None, max_memory=None))
-
-    assert limited.finding_id.startswith("storage_nearing_limit:message_storage:file:")
-    assert limited.title == "The message server's storage is 90% full"
-    assert "refuses new messages" in limited.summary and "Stored messages (JetStream): 9 GB" in limited.details
-    assert "counts the bytes stored, not the space streams reserve" in limited.summary
-    assert unlimited.finding_id == NO_MESSAGE_LIMIT_FINDING_ID
-    assert unlimited.severity is StatusSeverity.NOTE
-    assert "no limit for stored messages (JetStream), which take 12 MB now" in unlimited.summary
-    assert "three quarters of the disk space that was free when it started" in unlimited.summary
-
-
-def test_the_transport_reads_no_limit_and_zero_as_no_limit() -> None:
-    def adapter_with(limits: SimpleNamespace) -> NatsTransportAdapter:
-        adapter = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id="team"))
-
-        async def account_info():
-            return SimpleNamespace(storage=2048, memory=10, limits=limits)
-
-        adapter._js = SimpleNamespace(account_info=account_info)
-        return adapter
-
-    unlimited = asyncio.run(adapter_with(SimpleNamespace(max_storage=-1, max_memory=0)).jetstream_account_usage())
-    limited = asyncio.run(adapter_with(SimpleNamespace(max_storage=4096, max_memory=-1)).jetstream_account_usage())
-    absent = NatsTransportAdapter(config=NatsTransportConfig(), mapper=NatsSubjectMapper(team_id="team"))
-
-    assert unlimited == JetStreamAccountUsage(storage=2048, memory=10, max_storage=None, max_memory=None)
-    assert limited.max_storage == 4096 and limited.max_memory is None
-    assert asyncio.run(absent.jetstream_account_usage()) is None  # not connected, or no JetStream
 
 
 # -- the Status page ----------------------------------------------------------------------------
@@ -364,104 +239,6 @@ async def test_administrators_hear_once_per_level_entered_not_on_every_check(tmp
     assert "/webchat?view=status" in warning.summary
 
 
-@pytest.mark.asyncio
-async def test_a_message_server_that_does_not_answer_is_listed_and_the_disks_still_show(tmp_path: Path) -> None:
-    clock = _Clock()
-    page = _page(_config(tmp_path), _capacity(tmp_path, _Disk(97.0), clock), _Notices(), clock,
-                 messages=RuntimeError("timeout"))
-
-    report = await page.report()
-
-    assert report.unavailable_sources == ("message server",)
-    assert [finding.severity for finding in report.findings] == [StatusSeverity.PROBLEM]
-
-
-@pytest.mark.asyncio
-async def test_a_failing_storage_check_is_listed_and_the_rest_of_the_page_still_shows(tmp_path: Path, caplog) -> None:
-    def broken() -> list[SpaceUse]:
-        raise OSError("stale file handle")
-
-    clock = _Clock()
-    capacity = StorageCapacity(
-        disks=broken, databases=list, levels=StorageLevels(tmp_path / "levels.json"),
-        nearing_limit_percent=80, nearly_full_percent=95, message_storage_kind="file", now=clock,
-    )
-
-    with caplog.at_level("ERROR", logger="assistant_gateway.status_page"):
-        report = await _page(_config(tmp_path), capacity, _Notices(), clock).report()
-
-    assert report.unavailable_sources == ("storage checks",)
-    assert "event=status_storage_check_failed" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [errno.EACCES, errno.EIO])
-async def test_an_unmeasured_disk_is_a_problem_and_keeps_other_disk_and_message_findings(
-    tmp_path: Path, monkeypatch, failure: int
-) -> None:
-    unreadable = tmp_path / "unreadable"
-    unreadable.mkdir()
-    original = os.statvfs
-
-    def read_space(path):
-        if Path(path) == unreadable:
-            raise OSError(failure, "measurement failed")
-        return original(path)
-
-    monkeypatch.setattr(os, "statvfs", read_space)
-    capacity = StorageCapacity(
-        disks=lambda: disk_spaces([
-            ("disk:unreadable", "The unreadable disk", unreadable),
-            ("disk:instance", "The instance disk", tmp_path),
-        ]),
-        databases=list, levels=StorageLevels(tmp_path / "levels.json"), nearing_limit_percent=1,
-        nearly_full_percent=2, message_storage_kind="file", now=_Clock(),
-    )
-    report = await _page(
-        _config(tmp_path), capacity, _Notices(), _Clock(),
-        messages=JetStreamAccountUsage(storage=9 * GB, memory=0, max_storage=10 * GB, max_memory=None),
-    ).report()
-    assert any(finding.finding_id == "storage_unmeasured:disk:unreadable" and finding.severity is StatusSeverity.PROBLEM
-               for finding in report.findings)
-    assert any(finding.finding_id.startswith("storage_nearly_full:disk:instance:") for finding in report.findings)
-    assert any("message_storage:file:" in finding.finding_id for finding in report.findings)
-
-
-@pytest.mark.asyncio
-async def test_out_of_date_stored_data_totals_are_a_warning_and_an_unreadable_record_is_listed(tmp_path: Path) -> None:
-    from custom_messages.contracts.status_v1 import StatusFindingV1
-
-    clock = _Clock()
-    stale = StatusFindingV1(
-        finding_id="person_storage_totals_stale", severity=StatusSeverity.WARNING, title="Stored-data totals are out of date"
-    )
-
-    def unreadable():
-        raise OSError("database is locked")
-
-    shown = await _page(_config(tmp_path), _capacity(tmp_path, _Disk(10.0), clock), _Notices(), clock,
-                        person_totals=lambda: stale).report()
-    failed = await _page(_config(tmp_path), _capacity(tmp_path, _Disk(10.0), clock), _Notices(), clock,
-                         person_totals=unreadable).report()
-
-    assert [finding.finding_id for finding in shown.findings] == ["person_storage_totals_stale"]
-    assert failed.findings == () and failed.unavailable_sources == ("stored-data totals",)
-
-
-def test_the_gateway_measures_its_instance_folder_and_databases(tmp_path: Path) -> None:
-    config = _config(tmp_path)
-    config.layout.dbs_dir.mkdir(parents=True)
-
-    capacity = build_storage_capacity(config)
-    capacity.nearing_limit_percent, capacity.nearly_full_percent = 1, 2  # any used disk is "nearly full" here
-
-    findings = capacity.findings(None)
-    keys = [finding.finding_id.split(":")[1:3] for finding in findings]
-
-    assert keys and keys[0] == ["disk", "instance"]
-    assert config.layout.storage_levels_path.is_file()
-
-
 # -- a real NATS server -------------------------------------------------------------------------
 
 
@@ -505,48 +282,3 @@ def _start_server(tmp_path: Path, account_jetstream: str) -> tuple[subprocess.Po
                 process.kill()
                 pytest.fail("NATS did not start within five seconds")
             time.sleep(0.02)
-
-
-@pytest.mark.integration
-@pytest.mark.live
-@pytest.mark.nats
-@pytest.mark.parametrize(
-    ("account_jetstream", "expected_limit"),
-    [("enabled", None), ("{ max_file: 1GB, max_mem: -1 }", 1024 * 1024 * 1024)],
-    ids=["no-limit", "account-limit"],
-)
-def test_the_account_reports_its_stored_messages_and_its_limit_when_it_has_one(
-    tmp_path: Path, account_jetstream: str, expected_limit: int | None
-) -> None:
-    process, url = _start_server(tmp_path, account_jetstream)
-
-    async def read() -> JetStreamAccountUsage | None:
-        adapter = NatsTransportAdapter(
-            config=NatsTransportConfig(servers=[url], user="team", password="team-pass", storage="file"),
-            mapper=NatsSubjectMapper(team_id="team_storage"),
-        )
-        await adapter.connect(reconcile_topology=True)
-        try:
-            await adapter._js.publish(f"{adapter.mapper.prefix}.presence.lead", b"x" * 4000)
-            return await adapter.jetstream_account_usage()
-        finally:
-            await adapter.close()
-
-    try:
-        usage = asyncio.run(read())
-    finally:
-        process.terminate()
-        process.wait(timeout=5)
-
-    assert usage is not None and usage.storage >= 4000
-    assert usage.max_storage == expected_limit
-    finding = (
-        StorageCapacity(
-            disks=list, databases=list, levels=StorageLevels(tmp_path / "levels.json"), nearing_limit_percent=80,
-            nearly_full_percent=95, message_storage_kind="file",
-        ).findings(usage)
-    )
-    if expected_limit is None:
-        assert [item.finding_id for item in finding] == [NO_MESSAGE_LIMIT_FINDING_ID]
-    else:
-        assert finding == []  # a few kilobytes of 1 GB

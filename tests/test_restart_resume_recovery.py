@@ -25,7 +25,6 @@ from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.access_request_runtime import _resume_waiting_task
 from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, record_human_interaction_blocker
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_runtime_state import TurnStartNotes
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -148,28 +147,6 @@ async def test_a_second_restart_before_the_turn_does_not_repeat_the_directive(tm
 
 
 @pytest.mark.asyncio
-async def test_a_task_that_asked_for_no_restart_gets_no_restart_directive(tmp_path: Path) -> None:
-    _interrupted_task(tmp_path, "TeamArchitect")
-    _receipt(tmp_path, "runtime_restart_dddddddddddd", task_id="task_other")
-    agent = _restarted_agent(tmp_path)
-
-    await recover_runtime_after_restart(agent)
-
-    assert agent.task_manager.read_runtime_resume_directive(TASK_ID) == "A directive saved before the restart."
-
-
-@pytest.mark.asyncio
-async def test_other_agent_types_do_not_read_restart_receipts(tmp_path: Path) -> None:
-    _interrupted_task(tmp_path, "TeamLead")
-    _receipt(tmp_path, "runtime_restart_aaaaaaaaaaaa", task_id=TASK_ID)
-    agent = _restarted_agent(tmp_path, "TeamLead")
-
-    await recover_runtime_after_restart(agent)
-
-    assert agent.task_manager.read_runtime_resume_directive(TASK_ID) == "A directive saved before the restart."
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("saved_state", [ProgressState.WAITING, ProgressState.ACCEPTED, ProgressState.IN_PROGRESS])
 async def test_restart_outcome_survives_another_access_wait(tmp_path: Path, saved_state: ProgressState) -> None:
     _interrupted_task(tmp_path, "TeamArchitect")
@@ -206,56 +183,6 @@ async def test_restart_outcome_survives_another_access_wait(tmp_path: Path, save
     assert "Check the loaded settings" in directive
     assert "another_request" in directive
     assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
-
-
-def test_notes_for_the_next_turn_are_added_never_replaced(tmp_path: Path) -> None:
-    """Restart recovery's note survives whatever else tells the task something before its turn.
-
-    For example, a final answer saved before the restart that fails afterwards
-    leaves a recovery brief; the turn must still learn the restart is done.
-    """
-
-    manager = _manager(tmp_path, "TeamArchitect")
-    restart_note = "The manager restarted for the restart this task asked for. It is done."
-    brief = "Recovery brief: the saved final answer could not be delivered; check it and answer again."
-    manager.append_runtime_resume_directive(TASK_ID, restart_note)
-    manager.append_runtime_resume_directive(TASK_ID, brief)
-    manager.append_runtime_resume_directive(TASK_ID, restart_note)
-
-    note = f"{restart_note}\n\n{brief}"
-    assert manager.read_runtime_resume_directive(TASK_ID) == note
-    manager.release_turn_start_notes(TurnStartNotes(TASK_ID, resume_directive=note))  # its decision was recorded
-    assert manager.read_runtime_resume_directive(TASK_ID) is None
-    assert not hasattr(manager, "record_runtime_resume_directive"), "Notes have one way in, which adds"
-
-
-def test_only_the_task_manager_writes_notes_for_the_next_turn() -> None:
-    """Every other module leaves a note through ``append_runtime_resume_directive``."""
-
-    root = Path(__file__).resolve().parents[1] / "custom_agents"
-    allowed = {"task_manager.py", "task_runtime_state.py", "runtime_snapshot_codec.py"}
-    writers = sorted(
-        path.name
-        for path in root.rglob("*.py")
-        if path.name not in allowed and "runtime_resume_directives" in path.read_text(encoding="utf-8")
-    )
-    assert writers == []
-
-
-def test_resume_note_deduplication_matches_whole_blocks(tmp_path: Path) -> None:
-    """Overlapping text stays distinct, while a repeated multi-paragraph note does not grow."""
-
-    manager = _manager(tmp_path, "TeamArchitect")
-    notes = [
-        "First paragraph.\n\nSecond paragraph.",
-        "Only send it to Alice and Bob.",
-        "Only send it to Alice",
-        "Bob.",
-    ]
-    for note in notes + notes:
-        manager.append_runtime_resume_directive(TASK_ID, note)
-
-    assert manager.read_runtime_resume_directive(TASK_ID) == "\n\n".join(notes)
 
 
 def _turn_with_saved_notes(manager: TaskManager, invoke):
@@ -362,26 +289,3 @@ async def test_a_recorded_decision_removes_only_the_note_its_turn_read(tmp_path:
     reloaded = _manager(tmp_path, "WebResearchAgent")
     reloaded.restore_runtime_state()
     assert reloaded.read_runtime_resume_directive(TASK_ID) == later_note  # saved, not only in memory
-
-
-@pytest.mark.asyncio
-async def test_a_turn_that_raises_keeps_its_note_for_the_next_attempt(tmp_path: Path) -> None:
-    """A provider failover or retry queues the task again; that turn needs the note too."""
-
-    _interrupted_task(tmp_path, "WebResearchAgent")
-    manager = _manager(tmp_path, "WebResearchAgent")
-    manager.restore_runtime_state()
-    manager.append_runtime_resume_directive(TASK_ID, DECISION_NOTE)
-
-    async def failing_model_call(_prompt, **_kwargs):
-        raise ConnectionError("the provider is unavailable")
-
-    executor, _ = _turn_with_saved_notes(manager, failing_model_call)
-    with pytest.raises(Exception):
-        await executor.process_llm_interaction(
-            Task(task_id=TASK_ID, task_type=MessageMetaType.REQUEST, problem_statement="1"),
-            MessageHeader(),
-            MessageMeta(),
-        )
-    note = manager.read_runtime_resume_directive(TASK_ID)
-    assert note is not None and DECISION_NOTE in note

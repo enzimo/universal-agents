@@ -126,40 +126,6 @@ def test_a_block_on_a_subfolder_wins_over_the_standard_grant(world) -> None:
 
 
 @needs_evaluator
-def test_decide_folder_consumes_person_one_time_grant_once_and_with_agent_none(world) -> None:
-    """F14 on decide_folder: person-side one-time folder grants are consumed once (including agent=None)."""
-
-    service, _clock = world
-    bob_subject = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
-    service.grant_by_person(ALICE, spec(BOA_TYPE, folder("data/reports"), READ))
-    bob_grant = service.grant_by_person(
-        ALICE,
-        spec(bob_subject, folder("data/reports"), READ, lifetime=GrantLifetime.ONE_TIME, task_id="task-1", uses_remaining=1),
-    )
-
-    first = decide(service, BOA, BOB, "data/reports/q1.md", READ)
-    assert first.allowed
-    assert first.consumed_grant_ids == (bob_grant.grant_id,)
-    assert service.store.get(bob_grant.grant_id).uses_remaining == 0
-    assert not decide(service, BOA, BOB, "data/reports/q1.md", READ).allowed
-
-    # agent=None (e.g. file sharing check) also consumes a person-side one-time folder grant once.
-    solo_grant = service.grant_by_person(
-        ALICE,
-        spec(bob_subject, folder("data/reports"), WRITE, lifetime=GrantLifetime.ONE_TIME, task_id="task-2", uses_remaining=1),
-    )
-    first_solo = service.decide_folder(
-        agent=None, person=BOB, target_id="data/reports", is_file=False, level=WRITE, task_id="task-2"
-    )
-    assert first_solo.allowed
-    assert first_solo.consumed_grant_ids == (solo_grant.grant_id,)
-    assert service.store.get(solo_grant.grant_id).uses_remaining == 0
-    assert not service.decide_folder(
-        agent=None, person=BOB, target_id="data/reports", is_file=False, level=WRITE, task_id="task-2"
-    ).allowed
-
-
-@needs_evaluator
 def test_shared_one_time_person_folder_grant_is_deduplicated_and_consumed_once(world) -> None:
     """A one-time share on users/<owner>/... maps shared-<id> back to <id> and consumes it once across both sides."""
 

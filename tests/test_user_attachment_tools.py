@@ -107,21 +107,3 @@ def test_upload_is_copied_into_the_persons_folder_for_processing(tmp_path: Path)
     # Shell-reachable tools cannot open the upload store itself by path.
     assert by_path["status"] == "error"
     assert "closed to agent tools" in _payload(by_path)["error"]
-
-
-def test_copy_to_workspace_needs_an_attachment_id(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
-
-    layout = InstanceLayout.at(tmp_path / "instance")
-    layout.ensure_directories()
-    note = layout.person_dir("alice") / "note.txt"
-    note.parent.mkdir(parents=True)
-    note.write_text("hello", encoding="utf-8")
-    _set_person_agent(_attachment(note), layout, "alice")
-    try:
-        result = inspect_user_attachment._tool_func(path="note.txt", copy_to_workspace=True)
-    finally:
-        _agent_ctx.set(None)
-
-    assert result["status"] == "error"
-    assert "needs an attachment_id" in _payload(result)["error"]

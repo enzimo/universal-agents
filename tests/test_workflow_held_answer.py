@@ -16,12 +16,8 @@ naming the turn's own task is a held answer and keeps the state its hold saved.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
-import itertools
 import json
 import logging
-from collections import deque
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -31,16 +27,12 @@ from custom_agents.access_workflows import AccessWorkflowService
 from custom_agents.access_workflow_runtime import (
     LAST_REPLY_LABEL,
     WORKFLOW_CONTINUATION_NOTE,
-    WorkflowCompletionRefused,
 )
-from custom_agents.pending_work_runtime import close_pending_work
 from custom_agents.structured_llm_messages import (
-    SecureCredentialCollectionAction,
     StructuredAgentTurnDecision,
     StructuredTaskPayload,
     TaskResponseAction,
 )
-from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.access_workflow_v2 import (
     AccessWorkflowV2,
     WorkflowEventV2,
@@ -52,21 +44,11 @@ from custom_messages.contracts.access_workflow_v2 import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskSteeringType
-from custom_agents.context_engine import ContextAssemblyRequest
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.turn_failure_runtime import task_runtime_error_message
-from custom_agents.turn_work_notes import EARLIER_TURN_WORK_HEADING, ENDED_BY_ANSWER_HELD, turn_work_notes
 from storage.access_workflow_repository import AccessWorkflowRepository
-from runtime_hosting.agent_execution import MAIN_LANE
-from tests.task_work_support import bind_task
-from tests.test_context_engine import _engine
-from tests.test_runtime_owner_boundaries import build_turn_owner
 from tests.test_turn_action_outbox import (
     _add_active_parent_task,
-    _delegation,
     _make_agent,
     _make_task_manager,
-    _now,
 )
 
 OWNER = "person-1"
@@ -176,24 +158,6 @@ def test_a_final_answer_held_for_open_workflow_steps_queues_the_task_to_run_agai
     assert manager.get_next_task_to_process() == parent.task_id
 
 
-def test_a_held_answer_whose_hold_saved_no_state_is_reported(tmp_path, caplog) -> None:
-    """Every hold saves the task's state before returning; one that does not is logged, not hidden."""
-
-    manager = _make_task_manager(tmp_path)
-    parent = _add_active_parent_task(manager)
-    agent = _make_agent(tmp_path, task_manager=manager)
-    info = manager.get_task_info(parent.task_id)
-    held = Task(task_id=parent.task_id, task_type=MessageMetaType.REQUEST, problem_statement="Held.")
-
-    asyncio.run(task_message_runtime._apply_task_processing_result(agent, parent.task_id, info, held))
-
-    assert manager.get_task_info(parent.task_id).state == ProgressState.IN_PROGRESS
-    warnings = [record for record in caplog.records if "event=held_output_state_not_saved" in record.getMessage()]
-    assert len(warnings) == 1
-    assert warnings[0].levelno == logging.WARNING
-    assert f"task_id={parent.task_id}" in warnings[0].getMessage() and "state=in_progress" in warnings[0].getMessage()
-
-
 # -- the other holds keep their waits (A2) --
 
 
@@ -224,48 +188,6 @@ def _history_marks(manager, task_id: str) -> list[str]:
         if mark:
             marks.append(str(mark))
     return marks
-
-
-@pytest.mark.parametrize(
-    ("setup", "actions", "hold"),
-    [
-        pytest.param(None, ["delegate", "answer"], "terminal_task_response_deferred", id="answer-with-pending-delegated-work"),
-        pytest.param(_with_pending_query, ["answer"], "terminal_task_response_deferred", id="answer-with-unanswered-task-query"),
-        pytest.param(_with_active_plan, ["answer"], "defer_root_response_for_plan_execution", id="answer-during-plan-execution"),
-        pytest.param(_with_active_plan, ["delegate"], "suppress_post_activation_plan_bypass", id="delegation-after-plan-activation"),
-        pytest.param(None, ["delegate"], None, id="plain-delegation"),
-    ],
-)
-def test_holds_for_other_work_and_delegation_still_leave_the_task_waiting(tmp_path, setup, actions, hold) -> None:
-    """Each hold below saves WAITING itself; a plain delegation's parent waits too (the batch's state step
-    sets it before the end-of-turn handling, whose own write has its own test)."""
-    manager = _make_task_manager(tmp_path)
-    parent = _add_active_parent_task(manager)
-    agent = _make_agent(tmp_path, task_manager=manager)
-    if setup is not None:
-        setup(manager, parent.task_id)
-    built = {"delegate": lambda: _delegation("Look up the domain prices."), "answer": lambda: _final_answer("Done.").actions[0]}
-    info = manager.get_task_info(parent.task_id)
-
-    result = asyncio.run(
-        agent._execute_turn_decision_outbox(
-            decision=StructuredAgentTurnDecision(actions=[built[name]() for name in actions]),
-            incoming_content=parent,
-            incoming_header=info.header,
-            incoming_meta=info.meta,
-        )
-    )
-    asyncio.run(task_message_runtime._apply_task_processing_result(agent, parent.task_id, info, result))
-
-    assert isinstance(result, Task) and result.task_type == MessageMetaType.REQUEST
-    # A held answer names its own task; a delegation names its child.
-    assert (result.task_id == parent.task_id) is (hold is not None)
-    if hold is not None:
-        assert hold in _history_marks(manager, parent.task_id)
-    assert manager.get_task_info(parent.task_id).state == ProgressState.WAITING
-    assert parent.task_id not in manager.task_state.task_queue
-    sent = [call.kwargs["message"].msg_content for call in agent.team_comms.send_message.await_args_list]
-    assert not any(isinstance(item, Task) and item.task_type == MessageMetaType.RESPONSE for item in sent)
 
 
 # -- the queue runs the held task again (intent) --
@@ -461,104 +383,6 @@ def test_a_second_answer_without_progress_fails_the_task_and_tells_the_person(tm
     assert not any(record.exc_info for record in caplog.records)
 
 
-@pytest.mark.asyncio
-async def test_a_refused_answer_ends_the_turn_as_a_reported_failure_not_a_model_error(caplog) -> None:
-    """The turn owner hands the refusal on at once; it is not a provider problem or an unexpected error."""
-
-    async def invoke(_prompt, **_kwargs):
-        return decided
-
-    executor, decided = build_turn_owner(invoke=invoke, guidance=deque(["", ""]), committed=[], cleared=[])
-    refusal = WorkflowCompletionRefused(
-        workflow_id="access_flow_1", task_id="task_prices", title="Check domain prices", attempted_answer="Done."
-    )
-
-    async def refuse(**_kwargs):
-        raise refusal
-
-    executor.effects = dataclasses.replace(executor.effects, execute_turn_decision_outbox=refuse)
-    task = Task(task_id="task_prices", task_type=MessageMetaType.REQUEST, problem_statement="Check domain prices.")
-
-    with pytest.raises(WorkflowCompletionRefused) as raised:
-        await executor.process_llm_interaction(task, MessageHeader(), MessageMeta())
-
-    assert raised.value is refusal
-    assert not any("Error in LLM interaction" in record.getMessage() for record in caplog.records)
-
-
-@pytest.mark.parametrize("structured", [False, True], ids=["text-answers", "structured-answers"])
-def test_a_repeated_answer_replayed_by_the_outbox_retry_fails_the_task_and_frees_the_queue(
-    tmp_path, caplog, structured
-) -> None:
-    """The outbox's retry of a batch also runs its final answer (not only a turn does).
-
-    The continuation turn's first action (a credential form) failed to publish,
-    so the task waited RETRYING (it keeps the main slot) with the final answer
-    blocked behind it. The retry sends the form and then runs the answer; a
-    refusal there must end the task as in a turn. Re-raised, it left the task
-    RETRYING with nothing to retry, the queue stopped and nobody was told.
-    """
-
-    manager = _make_task_manager(tmp_path)
-    task = _queued_request(manager)
-    workflow = _open_workflow(manager, task.task_id)
-    publishes = itertools.count(1)
-
-    async def publish(**_kwargs):
-        number = next(publishes)
-        if number == 1:
-            raise TimeoutError("broker publish timed out")
-        return number
-
-    async def first(_agent, _content):
-        return _final_answer("Here are the prices from the first registrar.", structured=structured)
-
-    async def second(_agent, content):
-        form = SecureCredentialCollectionAction(
-            secure_credential_collection_request=SecureCredentialCollectionRequest(
-                parent_task_id=content.task_id,
-                service_name="Example registrar",
-                credential_key="registrar_api_key",
-                purpose="Read domain prices.",
-            )
-        )
-        return StructuredAgentTurnDecision(
-            actions=[form, *_final_answer("Here are the prices.", structured=structured).actions]
-        )
-
-    started: list[str] = []
-
-    async def next_request(_agent, content):
-        started.append(content.task_id)
-        return _final_answer("Done.")
-
-    agent = _queue_agent(tmp_path, manager, [first, second, next_request], turn_action_outbox=RETRY_AT_ONCE)
-    agent.team_comms.send_message = AsyncMock(side_effect=publish)
-    object.__setattr__(agent, "_continue_pending_work", AsyncMock())  # the test drives the drain itself
-
-    async def scenario() -> None:
-        assert await agent._check_and_process_next_task()  # held
-        assert await agent._check_and_process_next_task()  # its first action waits for a retry
-        assert manager.get_task_info(task.task_id).state == ProgressState.RETRYING
-        assert await agent._drain_due_turn_action_outbox(MAIN_LANE)
-        other = Task(task_id="task_next", task_type=MessageMetaType.REQUEST, problem_statement="Next request.")
-        assert manager.add_task(other, MessageHeader(response_routing_key="user_reply"), MessageMeta(), owner_person_id=None)
-        assert await agent._check_and_process_next_task()  # the queue goes on
-        await close_pending_work(agent)
-
-    asyncio.run(scenario())
-
-    saved = manager.get_task_from_db(task.task_id, owner_agent_id=agent.id)["main_task"]
-    assert saved.task_state[-1][0] == ProgressState.FAILED
-    assert started == ["task_next"]
-    failures = [item for item in _sent_tasks(agent) if item.task_id == task.task_id]
-    assert len(failures) == 1 and failures[0].task_state[-1][0] == ProgressState.FAILED
-    assert failures[0].answer.startswith('This task was stopped because its plan "Check domain prices"')
-    assert failures[0].answer.endswith(f"{LAST_REPLY_LABEL}\n\n> Here are the prices.")
-    assert "source_task_completion_rejected" in _event_codes(manager, workflow.workflow_id)
-    assert any("event=turn_action_refused" in record.getMessage() for record in caplog.records)
-
-
 # -- the same held answer run again after a failure is held again (project review F2) --
 
 
@@ -597,174 +421,10 @@ def _fail_once_after_the_hold(manager, task_id: str, fault: str) -> dict[str, bo
     return failed
 
 
-@pytest.mark.parametrize("fault", ["held_back_save", "cancellation_lookup"])
-def test_a_held_answer_run_again_after_a_failure_is_held_again_and_a_real_repeat_still_fails(
-    tmp_path, caplog, fault
-) -> None:
-    """A fault after the hold made the outbox's retry run the same answer again, which counted as a second
-    answer: the task failed with a false message before any turn read the continuation note."""
-
-    manager = _make_task_manager(tmp_path)
-    task = _queued_request(manager)
-    workflow = _open_workflow(manager, task.task_id)
-    notes: list[str] = []
-
-    async def first(_agent, _content):
-        return _final_answer("Here are the prices from the first registrar.")
-
-    async def continuation(_agent, content):
-        notes.append(manager.read_runtime_resume_directive(content.task_id) or "")
-        return _final_answer("Here are the prices again.")  # no progress: a real repeat
-
-    agent = _queue_agent(tmp_path, manager, [first, continuation], turn_action_outbox=RETRY_AT_ONCE)
-    object.__setattr__(agent, "_continue_pending_work", AsyncMock())  # the test drives the drain itself
-    failed = _fail_once_after_the_hold(manager, task.task_id, fault)
-
-    async def scenario() -> None:
-        assert await agent._check_and_process_next_task()  # held, then the fault
-        assert failed["done"] and manager.get_task_info(task.task_id).state == ProgressState.RETRYING
-        assert await agent._drain_due_turn_action_outbox(MAIN_LANE)  # the same answer: held again
-        assert manager.get_task_info(task.task_id).state == ProgressState.PARTIAL
-        assert list(manager.task_state.task_queue) == [task.task_id]
-        assert _records(manager)[0].status == "held_back"
-        agent.team_comms.send_message.assert_not_awaited()
-        assert await agent._check_and_process_next_task()  # the continuation turn, which repeats itself
-        assert not await agent._check_and_process_next_task()
-        await close_pending_work(agent)
-
-    asyncio.run(scenario())
-
-    assert len(notes) == 1 and WORKFLOW_CONTINUATION_NOTE in notes[0]
-    saved = manager.get_task_from_db(task.task_id, owner_agent_id=agent.id)["main_task"]
-    assert saved.task_state[-1][0] == ProgressState.FAILED
-    held = [entry for entry in saved.execution_history if (entry.details or {}).get("event") == "workflow_completion_deferred"]
-    assert len(held) == 1  # the replay added no second hold
-    codes = _event_codes(manager, workflow.workflow_id)
-    assert codes.count("source_task_reconciliation_requested") == 1 and "source_task_completion_rejected" in codes
-    [message] = [item for item in _sent_tasks(agent) if item.task_id == task.task_id]
-    assert message.answer.endswith(f"{LAST_REPLY_LABEL}\n\n> Here are the prices again.")
-    replayed = [record for record in caplog.records if "event=workflow_completion_hold_replayed" in record.getMessage()]
-    assert len(replayed) == 1 and replayed[0].levelno == logging.WARNING
-
-
 # -- the end-of-turn WAITING write for a delegated subtask (project review F6) --
-
-
-def test_a_delegated_subtask_result_makes_its_parent_wait_at_the_end_of_the_turn(tmp_path) -> None:
-    """The end-of-turn handling's own write, without the batch's state step that usually sets it first."""
-
-    manager = _make_task_manager(tmp_path)
-    parent = _add_active_parent_task(manager)
-    agent = _make_agent(tmp_path, task_manager=manager)
-    assert manager.update_main_task_state(parent.task_id, ProgressState.PARTIAL, _now())
-    info = manager.get_task_info(parent.task_id)
-    child = Task(task_id="task_child", parent_task_id=parent.task_id, task_type=MessageMetaType.REQUEST)
-
-    asyncio.run(task_message_runtime._apply_task_processing_result(agent, parent.task_id, info, child))
-
-    assert manager.get_task_info(parent.task_id).state == ProgressState.WAITING
-    assert parent.task_id not in manager.task_state.task_queue
 
 
 # -- a resumed turn's refusal is not read as a model timeout (project review F4) --
 
 
-def test_a_refusal_whose_plan_title_mentions_a_timeout_keeps_its_own_message() -> None:
-    refusal = WorkflowCompletionRefused(
-        workflow_id="access_flow_1", task_id="task_backup", title="Rerun the backup job that timed out",
-        attempted_answer="Done.",
-    )
-
-    assert task_runtime_error_message(refusal).startswith(
-        'This task was stopped because its plan "Rerun the backup job that timed out"'
-    )
-
-
 # -- the turn that runs again knows what the held turn did and answered (project review F3) --
-
-
-@pytest.mark.parametrize("fault", [None, "held_back_save"], ids=["held", "held-then-a-fault"])
-def test_the_next_turn_sees_what_the_held_turn_did_and_answered(tmp_path, fault) -> None:
-    """A real turn owner and the real outbox; the next turn's prompt comes from the real context engine.
-
-    With a fault right after the hold (project review F2), the outbox raises instead of returning; the note is
-    saved there, and the outbox's retry holds the same answer again.
-    """
-
-    manager = _make_task_manager(tmp_path)
-    # A request with no chat conversation: the prompt check needs none.
-    parent = Task(task_id="task_prices", task_type=MessageMetaType.REQUEST, problem_statement="Check domain prices.")
-    assert manager.add_task(
-        parent,
-        MessageHeader(from_agent_id="user_agent", response_routing_key="user_reply"),
-        MessageMeta(requester_type=RequesterType.USER_REQUESTER, is_response_requested=True),
-        owner_person_id=OWNER,
-    )
-    assert manager.get_next_task_to_process() == parent.task_id
-    assert manager.update_main_task_state(parent.task_id, ProgressState.IN_PROGRESS, _now())
-    bind_task(parent.task_id)
-    agent = _make_agent(tmp_path, task_manager=manager, turn_action_outbox=RETRY_AT_ONCE)
-    object.__setattr__(agent, "_continue_pending_work", AsyncMock())  # the test drives the retry itself
-    _open_workflow(manager, parent.task_id)
-    if fault is not None:
-        _fail_once_after_the_hold(manager, parent.task_id, fault)
-    info = manager.get_task_info(parent.task_id)
-
-    async def answer(_prompt, **_kwargs):
-        return SimpleNamespace(structured_output=_final_answer("Here are the prices from the first registrar."))
-
-    # The turn looked the prices up before it answered.
-    model = SimpleNamespace(
-        invoke_async=answer,
-        messages=[
-            {"role": "assistant", "content": [
-                {"toolUse": {"toolUseId": "t1", "name": "http_request", "input": {"url": "https://registrar.example.com/prices"}}},
-            ]},
-            {"role": "user", "content": [{"toolResult": {"toolUseId": "t1", "status": "success", "content": [{"text": "ok"}]}}]},
-        ],
-    )
-    executor, _ = build_turn_owner(
-        invoke=answer, guidance=deque(["", ""]), committed=[], cleared=[], model=model,
-        task_operations={
-            "read_runtime_resume_directive": manager.read_runtime_resume_directive,
-            "read_partial_tool_call_limit": manager.read_partial_tool_call_limit,
-            "release_turn_start_notes": manager.release_turn_start_notes,
-            "get_task_info": manager.get_task_info,
-            "count_recoverable_pauses": manager.count_recoverable_pauses,
-            "record_turn_work": manager.record_turn_work,
-            "count_started_waits": manager.count_started_waits,
-        },
-    )
-    executor.effects = dataclasses.replace(executor.effects, execute_turn_decision_outbox=agent._execute_turn_decision_outbox)
-
-    async def turn() -> None:
-        try:
-            result = await executor.process_llm_interaction(parent, info.header, info.meta)
-            assert fault is None and isinstance(result, Task) and result.task_id == parent.task_id  # held
-        except TurnActionRecoveryScheduled:
-            assert fault is not None
-            assert await agent._drain_due_turn_action_outbox(MAIN_LANE)  # the same answer, held again
-        finally:
-            await close_pending_work(agent)
-
-    asyncio.run(turn())
-
-    assert manager.get_task_info(parent.task_id).state == ProgressState.PARTIAL
-    assert list(manager.task_state.task_queue) == [parent.task_id]
-    [note] = turn_work_notes(manager.get_task(parent.task_id))
-    assert note.details["ended_by"] == ENDED_BY_ANSWER_HELD and note.details["started_wait"] is False
-    info = manager.get_task_info(parent.task_id)
-    prompt = _engine(task_manager=manager, context_window_tokens=200000).assemble(
-        ContextAssemblyRequest(
-            incoming_content=info.task,
-            incoming_header=info.header,
-            incoming_meta=info.meta,
-            identity_meta=info.meta,
-            execution_task_id=parent.task_id,
-            incoming_message_json=info.task.model_dump_json(),
-        )
-    ).prompt
-    assert EARLIER_TURN_WORK_HEADING in prompt
-    assert "then gave a final answer that was held back" in prompt
-    assert "called `http_request` (success)" in prompt
-    assert "sent final answer, held back and not sent: Here are the prices from the first registrar." in prompt

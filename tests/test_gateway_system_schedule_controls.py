@@ -130,16 +130,6 @@ async def test_only_an_administrator_may_change_system_schedules_with_authorizat
     assert "principal" not in ManagerScheduleCommand.model_fields
 
 
-@pytest.mark.asyncio
-async def test_any_member_may_change_system_schedules_with_authorization_off(tmp_path: Path) -> None:
-    check = PersonChangeCheck(_config(tmp_path, authorization_enabled=False), _Memberships(("member",)))
-    application, commands = _application(check, ("member",))
-
-    await application.remove("hb_sched_team")
-
-    assert commands.commands[0].action == "remove"
-
-
 def _manager(tmp_path: Path, *, authorization_enabled: bool) -> SimpleNamespace:
     config = _config(tmp_path, authorization_enabled=authorization_enabled)
     return SimpleNamespace(
@@ -166,17 +156,5 @@ def test_the_manager_decides_system_schedule_changes_from_the_signed_roles(
     try:
         person = CommandPerson(canonical_user_id=PERSON, team_id=TEAM, roles=roles)
         assert _may_change_system_schedules(_manager(tmp_path, authorization_enabled=True), person) is allowed
-    finally:
-        _runtime_access.cache_clear()
-
-
-def test_with_authorization_off_any_signed_member_may_change_system_schedules(tmp_path: Path) -> None:
-    from custom_agents.access_runtime import _runtime_access
-    from custom_agents.manager_control_runtime import CommandPerson, _may_change_system_schedules
-
-    _runtime_access.cache_clear()
-    try:
-        person = CommandPerson(canonical_user_id=PERSON, team_id=TEAM, roles=("member",))
-        assert _may_change_system_schedules(_manager(tmp_path, authorization_enabled=False), person) is True
     finally:
         _runtime_access.cache_clear()

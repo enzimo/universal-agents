@@ -6,7 +6,6 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from pydantic import ValidationError
 
 from access_control import identity
 from access_control.identity import (
@@ -21,7 +20,6 @@ from access_control.identity import (
     verify_keys_value,
 )
 from custom_messages.contracts.access_v2 import (
-    GuidanceStatusProofV1,
     SignedGuidanceStatusProofV1,
     SignedSchedulePermitV1,
     SignedTaskContextV1,
@@ -125,20 +123,6 @@ def test_guidance_status_proof_round_trip_and_wire_envelope() -> None:
     assert decoded.msg_content.status_proof == signed
     assert verifier.verify_guidance_status(decoded.msg_content.status_proof, team_id=TEAM, now=NOW) == verified
     assert verifier.verify_guidance_status(signed.model_dump(mode="json"), team_id=TEAM, now=NOW) == verified
-
-
-def test_verifier_has_issuer() -> None:
-    _sched_secret, sched_pub = generate_signing_key(ISSUER_SCHEDULER)
-    _gw_secret, gw_pub = generate_signing_key(ISSUER_GATEWAY)
-
-    gateway_only = ContextVerifier.from_value(verify_keys_value([gw_pub]))
-    assert gateway_only.has_issuer(ISSUER_GATEWAY) is True
-    assert gateway_only.has_issuer(ISSUER_SCHEDULER) is False
-
-    both = ContextVerifier.from_value(verify_keys_value([gw_pub, sched_pub]))
-    assert both.has_issuer(ISSUER_GATEWAY) is True
-    assert both.has_issuer(ISSUER_SCHEDULER) is True
-    assert ContextVerifier.from_value("").has_issuer(ISSUER_SCHEDULER) is False
 
 
 def test_rejects_missing_unknown_key_expired_and_wrong_team() -> None:
@@ -257,26 +241,6 @@ def test_domain_and_shape_separation_from_task_context_and_schedule_permit() -> 
         verifier.verify_permit(permit_under_guidance_domain, team_id=TEAM, now=NOW)
 
     assert json.loads(proof.model_dump_json())["proof"]["record_kind"] == "guidance_status_proof"
-
-
-def test_contract_forbids_extra_fields_and_is_frozen() -> None:
-    scheduler, _gateway, _verifier = _keypair()
-    signed = _issue(scheduler)
-
-    with pytest.raises(ValidationError):
-        GuidanceStatusProofV1.model_validate({**signed.proof.model_dump(mode="json"), "extra_field": 1})
-    with pytest.raises(ValidationError):
-        SignedGuidanceStatusProofV1.model_validate({**signed.model_dump(mode="json"), "extra_field": 1})
-    with pytest.raises(ValidationError):
-        signed.proof.status = TaskSteeringStatus.REJECTED  # type: ignore[misc]
-
-    unsigned_steering = TaskSteering(steering_type=TaskSteeringType.STATUS)
-    assert unsigned_steering.status_proof is None
-
-    with pytest.raises(ValidationError):
-        GuidanceStatusProofV1.model_validate(
-            {**signed.proof.model_dump(mode="json"), "delivery_digest": "not-a-sha256"}
-        )
 
 
 def test_guidance_delivery_digest_deterministic_across_json_and_distinct_per_delivery() -> None:

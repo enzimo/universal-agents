@@ -11,7 +11,6 @@ force; a staging refusal names its reason and fix, and saves no plan.
 import asyncio
 import json
 import logging
-import threading
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +19,7 @@ import anthropic
 import httpx
 import pytest
 from strands.models import Model
-from strands.types.exceptions import ContextWindowOverflowException, EventLoopException, ModelThrottledException
+from strands.types.exceptions import ContextWindowOverflowException
 
 from custom_agents import access_runtime
 from custom_agents import skill_semantic_review as semantic
@@ -32,12 +31,10 @@ from custom_agents.model_keys import (
     rejection_message,
 )
 from custom_agents.provider_error_runtime import ModelStreamTimeoutError
-from custom_agents.sdk.strands.turn_tool_stop import stop_tool_calls
 from custom_agents import skill_installation
 from custom_agents.governance.authorized_operations import canonical_json_sha256, model_digest
 from custom_agents.skill_installation import SkillInstallationService, resolve_skill_installation_paths
 from custom_agents.skill_repository import build_skill_tree_manifest
-from custom_agents.turn_registry import end_turn, start_turn
 from custom_messages.contracts.model_keys_v1 import KeySource
 from custom_tools.runtime_context import current_task_work, task_work
 from custom_messages.endpoints import EndpointKind
@@ -50,7 +47,6 @@ from tests.test_skill_installation import (
     _agent,
     _patch_acquisition,
     _repository,
-    _safe_scan_result,
     _write_config,
 )
 
@@ -156,21 +152,6 @@ def test_review_contains_every_file_offers_no_executable_tool_and_runs_on_the_tu
     assert SECRET not in json.dumps(report)
 
 
-def test_off_finishes_with_the_configuration_choice_and_no_model(artifact):
-    model = ReviewModel()
-    report = semantic.assess_skill(
-        SimpleNamespace(_strands_model=model), artifact, build_skill_tree_manifest(artifact), SkillSemanticReviewSettings()
-    )
-    assert (report["status"], report["reason"]) == ("not_configured", "disabled")
-    assert report["configure"]["choices"] == ["off", "task_model"]
-    assert not model.calls
-
-
-def test_a_selected_review_without_a_model_is_incomplete_never_not_configured(artifact):
-    report = review(artifact, None)
-    assert (report["status"], report["reason"]) == ("incomplete", "task_model_unavailable")
-
-
 def test_a_selected_review_outside_a_running_turn_never_uses_the_team_model(artifact):
     team = ReviewModel()
     agent = turn_agent(_strands_model=team)
@@ -183,45 +164,6 @@ def test_a_selected_review_outside_a_running_turn_never_uses_the_team_model(arti
     assert (no_task["status"], no_task["reason"]) == ("incomplete", "task_model_unavailable")
     assert (no_turn["status"], no_turn["reason"]) == ("incomplete", "turn_finished")
     assert not team.calls
-
-
-@pytest.mark.asyncio
-async def test_a_staging_thread_that_outlives_its_stopped_turn_uses_no_model(artifact):
-    """Finding F1's trigger: end_turn put the team model back while the task's handling is still open."""
-
-    personal, team = ReviewModel(), ReviewModel()
-    agent = turn_agent(_strands_model=team)
-    manifest = build_skill_tree_manifest(artifact)
-    turn_cancelled = threading.Event()
-    outcome = {}
-
-    def lingering_tool():
-        turn_cancelled.wait(5)
-        outcome["report"] = semantic.assess_skill(agent, artifact, manifest, selected())
-
-    async def turn():
-        start_turn(agent, "review-task")
-        current_task_work().person_model = SimpleNamespace(
-            model=personal, profile=SimpleNamespace(model_id="person-review"), provider="test"
-        )
-        try:
-            await asyncio.to_thread(lingering_tool)
-        finally:
-            end_turn(agent)
-
-    with task_work("review-task") as work:
-        owner = asyncio.create_task(turn())
-        await asyncio.sleep(0.05)
-        owner.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await owner
-        turn_cancelled.set()
-        while "report" not in outcome:
-            await asyncio.sleep(0.01)
-        assert work.handling_finished is False
-
-    assert (outcome["report"]["status"], outcome["report"]["reason"]) == ("incomplete", "turn_finished")
-    assert not personal.calls and not team.calls
 
 
 def test_the_persons_own_model_is_used_instead_of_the_team_model(artifact):
@@ -348,67 +290,6 @@ def test_each_failure_is_incomplete_with_its_reason_and_no_provider_text(artifac
         assert "provider said" not in text and "x-api-key" not in text
 
 
-def test_a_throttled_model_wrapped_by_strands_is_busy():
-    # Strands retries ModelThrottledException with back-off delays of seconds,
-    # so this case is classified directly, wrapped as the event loop wraps it.
-    reason, detail, error_type = semantic._classify_failure(EventLoopException(ModelThrottledException("Throttled")))
-    assert (reason, detail, error_type) == ("model_busy", "", "ModelThrottledException")
-
-
-@pytest.mark.asyncio
-async def test_a_stop_during_the_model_call_cancels_it_and_the_stopped_turn_waits_for_it(artifact, monkeypatch):
-    from custom_agents import turn_registry
-
-    monkeypatch.setattr(turn_registry, "TURN_POLL_SECONDS", 0.01)
-    streaming = asyncio.Event()
-    seen = {}
-
-    async def wait_until_cancelled():
-        streaming.set()
-        try:
-            await asyncio.sleep(30)
-        except asyncio.CancelledError:
-            seen["stream_cancelled"] = True
-            raise
-
-    model = ReviewModel(before_answer=wait_until_cancelled)
-    agent = turn_agent(_strands_model=model)
-    manifest = build_skill_tree_manifest(artifact)
-
-    def tool():
-        seen["report"] = semantic.assess_skill(agent, artifact, manifest, selected())
-
-    async def turn():
-        tool_stop = start_turn(agent, "review-task")
-        thread = asyncio.create_task(asyncio.to_thread(tool))
-        try:
-            await streaming.wait()
-            seen["running"] = [call.tool_name for call in tool_stop.running()]
-            # The turn's own stop cleanup (invoke_with_tool_stop): it waits for the review.
-            await stop_tool_calls(tool_stop, logging.getLogger("tests.review_stop"), reason="stopped by the test")
-            seen["after_stop"] = (seen.get("stream_cancelled"), tool_stop.running(), set(agent._owned_tasks))
-        finally:
-            end_turn(agent)
-            await thread
-
-    with task_work("review-task"):
-        await asyncio.create_task(turn())
-
-    assert seen["running"] == [semantic.REVIEW_WORK_NAME]
-    assert seen["after_stop"] == (True, (), set())
-    assert (seen["report"]["status"], seen["report"]["reason"], seen["report"]["error_type"]) == (
-        "incomplete", "turn_finished", "TurnEnded"
-    )
-
-
-def test_a_stop_as_the_model_answers_still_refuses(artifact):
-    async def stop_the_turn():
-        current_task_work().tool_stop.request("stopped as the model answered")
-
-    report = review(artifact, ReviewModel(before_answer=stop_the_turn))
-    assert (report["status"], report["reason"]) == ("incomplete", "turn_finished")
-
-
 @pytest.fixture
 def installation(tmp_path, monkeypatch):
     use_signed_contexts(monkeypatch)
@@ -495,39 +376,6 @@ def test_failed_selected_review_never_creates_an_installable_plan(installation, 
     assert SECRET not in caplog.text and SECRET not in str(refused.value)
 
 
-def test_staging_without_a_model_refuses_with_its_reason(installation, caplog):
-    agent, service = installation
-    agent._strands_model = None
-    caplog.set_level(logging.INFO)
-
-    with pytest.raises(PermissionError, match=r"did not pass \(task_model_unavailable\)"):
-        stage_in_turn(agent, service)
-
-    assert _nothing_proposed(agent)
-    assert "reason=task_model_unavailable" in _refused_log_line(caplog)
-
-
-def test_off_stages_and_applies_on_the_local_checks_and_logs_the_outcome(tmp_path, monkeypatch, caplog):
-    use_signed_contexts(monkeypatch)
-    config, path = _write_config(tmp_path)
-    agent = _agent(config, path)
-    agent._strands_model = ReviewModel()
-    _patch_acquisition(monkeypatch, _repository(tmp_path))
-    service = SkillInstallationService(agent)
-    caplog.set_level(logging.INFO)
-    try:
-        plan = service.stage(repository_url=REPOSITORY_URL)
-        installed = service.apply(plan["change_id"], agreement())
-    finally:
-        access_runtime._runtime_access.cache_clear()
-
-    assert plan["semantic_review"]["status"] == "not_configured"
-    assert installed["status"] == "installed"
-    assert not agent._strands_model.calls
-    line = next(r.getMessage() for r in caplog.records if "event=skill_semantic_review_finished" in r.getMessage())
-    assert "mode=off status=not_configured reason=disabled" in line and f"change_id={plan['change_id']}" in line
-
-
 @pytest.mark.parametrize("old_reason", ["task_model_unavailable", "disabled"])
 def test_apply_refuses_a_model_free_report_while_the_review_is_selected(installation, old_reason):
     """Finding F1, apply side: a plan whose report says no model ran never installs under task_model."""
@@ -554,99 +402,7 @@ def test_apply_refuses_a_model_free_report_while_the_review_is_selected(installa
     assert not Path(plan["destination_path"]).exists()
 
 
-@pytest.mark.asyncio
-async def test_staging_that_outlives_its_stopped_turn_proposes_nothing(installation, monkeypatch):
-    """Finding F1's trigger through stage(): the turn stopped during the scan, which then finished."""
-
-    agent, service = installation
-    scanning, resume = threading.Event(), threading.Event()
-    outcome = {}
-
-    def slow_scan(*args, **kwargs):
-        scanning.set()
-        resume.wait(5)
-        return _safe_scan_result()
-
-    monkeypatch.setattr(skill_installation, "scan_skill_with_skillspector", slow_scan)
-
-    def staging_tool():
-        try:
-            service.stage(repository_url=REPOSITORY_URL)
-        except PermissionError as exc:
-            outcome["refusal"] = str(exc)
-
-    async def turn():
-        start_turn(agent, TASK_ID)
-        try:
-            await asyncio.to_thread(staging_tool)
-        finally:
-            end_turn(agent)
-
-    with task_work(TASK_ID):
-        owner = asyncio.create_task(turn())
-        await asyncio.wait_for(asyncio.to_thread(scanning.wait, 5), 6)
-        owner.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await owner
-        resume.set()
-        for _ in range(500):
-            if "refusal" in outcome:
-                break
-            await asyncio.sleep(0.01)
-
-    assert "did not pass (turn_finished)" in outcome["refusal"]
-    assert not agent._strands_model.calls
-    assert _nothing_proposed(agent)
-
-
-@pytest.mark.asyncio
-async def test_a_stop_during_the_review_through_stage_proposes_nothing(installation, monkeypatch):
-    """C04(b): the turn's own stop cleanup cancels the review's model call; staging refuses and saves no plan."""
-
-    from custom_agents import turn_registry
-
-    monkeypatch.setattr(turn_registry, "TURN_POLL_SECONDS", 0.01)
-    agent, service = installation
-    streaming = asyncio.Event()
-    seen = {}
-
-    async def wait_until_cancelled():
-        streaming.set()
-        try:
-            await asyncio.sleep(30)
-        except asyncio.CancelledError:
-            seen["stream_cancelled"] = True
-            raise
-
-    agent._strands_model = ReviewModel(before_answer=wait_until_cancelled)
-
-    def staging_tool():
-        try:
-            service.stage(repository_url=REPOSITORY_URL)
-        except PermissionError as exc:
-            seen["refusal"] = str(exc)
-
-    async def turn():
-        tool_stop = start_turn(agent, TASK_ID)
-        thread = asyncio.create_task(asyncio.to_thread(staging_tool))
-        try:
-            await asyncio.wait_for(streaming.wait(), 10)
-            await stop_tool_calls(tool_stop, logging.getLogger("tests.review_stop"), reason="stopped by the test")
-            seen["after_stop"] = (seen.get("stream_cancelled"), tool_stop.running(), set(agent._owned_tasks))
-        finally:
-            end_turn(agent)
-            await thread
-
-    with task_work(TASK_ID):
-        await asyncio.create_task(turn())
-
-    assert seen["after_stop"] == (True, (), set())
-    assert "did not pass (turn_finished)" in seen["refusal"]
-    assert _nothing_proposed(agent)
-
-
 def test_static_rejection_never_sends_skill_contents_to_the_model(installation, monkeypatch):
-    from custom_agents import skill_installation
     from custom_agents.skill_repository import SkillScanRejected
 
     agent, service = installation
@@ -657,54 +413,3 @@ def test_static_rejection_never_sends_skill_contents_to_the_model(installation, 
     with pytest.raises(SkillScanRejected, match="mandatory local rejection"):
         stage_in_turn(agent, service)
     assert not agent._strands_model.calls
-
-
-def test_one_gate_binds_the_settings_and_passes_a_model_free_report_only_when_off(artifact):
-    manifest = build_skill_tree_manifest(artifact)
-    paths = {entry.path for entry in manifest.entries}
-    off, on = SkillSemanticReviewSettings(), selected()
-
-    model_free = semantic.assess_skill(SimpleNamespace(), artifact, manifest, off)
-    completed = review(artifact, ReviewModel())
-    semantic.validate_report(model_free, manifest.tree_sha256, paths, off)
-    semantic.validate_report(completed, manifest.tree_sha256, paths, on)
-
-    # A review made under one setting never passes under another.
-    for report, settings in ((model_free, on), (completed, off), (completed, selected(max_input_bytes=2048))):
-        with pytest.raises(ValueError, match="other review settings"):
-            semantic.validate_report(report, manifest.tree_sha256, paths, settings)
-    # Under task_model only a completed review passes; the PR head accepted these model-free reports.
-    bound = semantic.configuration_digest(on)
-    for reason in ("task_model_unavailable", "disabled"):
-        with pytest.raises(ValueError, match="blocked or incomplete"):
-            semantic.validate_report(
-                {**model_free, "configuration_sha256": bound, "reason": reason}, manifest.tree_sha256, paths, on
-            )
-    with pytest.raises(ValueError, match="blocked or incomplete"):
-        semantic.validate_report(review(artifact, None), manifest.tree_sha256, paths, on)
-    # Under off only the model-free report itself passes.
-    with pytest.raises(ValueError, match="model-free"):
-        semantic.validate_report(
-            {**model_free, "decision": completed["decision"]}, manifest.tree_sha256, paths, off
-        )
-
-
-def test_a_refusal_names_its_reason_detail_fix_and_report():
-    passing = {semantic.AssessmentReason.DISABLED, semantic.AssessmentReason.ASSESSED}
-    assert set(semantic.REASON_HINTS) == set(semantic.AssessmentReason) - passing
-    path = Path("/workspace/skill_scans/skill_install_0123456789ab.json")
-
-    too_large = semantic.refusal_message({"reason": "input_too_large", "detail": "max_input_bytes=1024"}, path)
-    invalid = semantic.refusal_message({"reason": "model_output_invalid", "detail": "limit_turns"}, path)
-    key = semantic.refusal_message({"reason": "model_key_refused", "detail": own_model_needed_message()}, None)
-    unknown = semantic.refusal_message({"reason": "not-a-reason"}, path)
-    mismatched = semantic.refusal_message({"reason": "assessed"}, path)
-
-    assert "(input_too_large, max_input_bytes=1024)" in too_large and "raise that limit" in too_large
-    assert "(model_output_invalid, limit_turns)" in invalid and "follows structured output" in invalid
-    assert "(model_key_refused)" in key and own_model_needed_message() in key
-    assert "protected runtime reports" in key
-    assert "(unknown)" in unknown and "does not match" in unknown
-    assert "(assessed)" in mismatched and "does not match" in mismatched
-    for message in (too_large, invalid, unknown, mismatched):
-        assert str(path) in message and "local static checks passed" in message

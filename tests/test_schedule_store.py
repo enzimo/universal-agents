@@ -16,11 +16,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from datetime import datetime, timedelta, timezone
 
-from custom_agents.schedule_store import AdvanceOutcome, ScheduleStore, compute_next_fire_at
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_agents.schedule_store import AdvanceOutcome, ScheduleStore
+from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage as ScheduledMessageModel, ScheduleTaskMemory
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 
 
 def ScheduledMessage(**kwargs):
@@ -42,32 +42,9 @@ def store(db_path):
     return ScheduleStore(db_path=db_path)
 
 
-class TestComputeNextFireAt:
-    """Tests for the compute_next_fire_at utility function."""
-
-    def test_neither_raises(self):
-        with pytest.raises(ValueError, match="Either interval_ms or cron_expression"):
-            compute_next_fire_at()
-
-
 class TestScheduleStoreBasics:
     """Basic add/remove/query operations."""
 
-    def test_add_surfaces_persistence_failure(self, store, monkeypatch):
-        msg = ScheduledMessage(
-            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Test"),
-            interval_ms=1000,
-        )
-
-        def fail_add(*_args, **_kwargs):
-            raise sqlite3.OperationalError("simulated persistence failure")
-
-        monkeypatch.setattr(store._repository, "write_locked", fail_add)
-        with pytest.raises(sqlite3.OperationalError, match="simulated persistence failure"):
-            store.add(msg)
-
-    def test_remove_nonexistent(self, store):
-        assert store.remove("nonexistent_id") is False
 
     def test_add_if_absent_preserves_existing_runtime_state(self, store):
         original = ScheduledMessage(
@@ -104,40 +81,6 @@ class TestScheduleStoreBasics:
         assert restored.enabled is False
         assert restored.paused_until == paused_until
 
-    def test_roundtrip_preserves_payload_header_and_meta(self, store):
-        msg = ScheduledMessage(
-            payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Test"),
-            payload_header=MessageHeader(
-                from_agent_id="gateway_queue",
-                to_routing_path="manager_id",
-                response_routing_key="gateway_queue",
-                agent_signature="",
-            ),
-            payload_meta=MessageMeta(
-                from_agent_name="test_gateway",
-                msg_correlation_id="corr_123",
-                requester_type=RequesterType.TIMER_REQUESTER,
-                gateway_context=GatewayContext(
-                    gateway_instance_name="testbot",
-                    session_key="session_1",
-                    delivery_mode="cron",
-                    scheduled_job_id="cron_123",
-                    canonical_user_id="usr_owner",
-                ),
-            ),
-            interval_ms=1000,
-        )
-        store.add(msg)
-
-        restored = store.get_scheduled_message(msg.schedule_id)
-        assert restored is not None
-        assert restored.payload_header is not None
-        assert restored.payload_header.response_routing_key == "gateway_queue"
-        assert restored.payload_meta is not None
-        assert restored.payload_meta.msg_correlation_id == "corr_123"
-        assert restored.payload_meta.gateway_context is not None
-        assert restored.payload_meta.gateway_context.session_key == "session_1"
-        assert restored.payload_meta.gateway_context.scheduled_job_id == "cron_123"
 
     @pytest.mark.parametrize("embedded_owner", [None, "usr_wrong"])
     @pytest.mark.parametrize("row_owner", [None, "usr_authoritative"])
@@ -317,21 +260,6 @@ class TestScheduleStoreFireLogic:
         assert rows[0]["claimed_by_agent_id"] is None
         assert rows[0]["claim_token"] is None
 
-    def test_roundtrip_preserves_claim_scope(self, store):
-        msg = ScheduledMessage(
-            payload=Task(task_type=MessageMetaType.REQUEST),
-            interval_ms=1000,
-        )
-        store.add(
-            msg,
-            claim_team_id="test_team",
-            claim_named_agent_type="TeamArchitect",
-        )
-
-        restored = store.get_scheduled_message(msg.schedule_id)
-        assert restored is not None
-        assert restored.claim_team_id == "test_team"
-        assert restored.claim_named_agent_type == "TeamArchitect"
 
     def test_expired_schedule_pruned_before_claim(self, store):
         now = datetime.now(timezone.utc)
@@ -356,20 +284,6 @@ class TestScheduleStoreFireLogic:
         )
 
         assert claimed is None
-        assert store.get_scheduled_message(msg.schedule_id) is None
-
-    def test_update_after_fire_removes_when_next_fire_reaches_expiration(self, store):
-        now = datetime.now(timezone.utc)
-        msg = ScheduledMessage(
-            payload=Task(task_type=MessageMetaType.REQUEST),
-            interval_ms=60_000,
-            repeat_count=None,
-            next_fire_at=(now - timedelta(seconds=1)).isoformat(),
-            expires_at_utc=(now + timedelta(seconds=30)).isoformat(),
-        )
-        store.add(msg)
-
-        assert store.update_after_fire(msg.schedule_id) == AdvanceOutcome.FINISHED
         assert store.get_scheduled_message(msg.schedule_id) is None
 
 

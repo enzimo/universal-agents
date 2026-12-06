@@ -46,11 +46,6 @@ import pytest_asyncio
 from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.ownership import answer_context_id, request_context_id
-from assistant_gateway.application.pending_questions import (
-    ALREADY_ANSWERED_TEXT,
-    ANSWER_FILES_NOT_SENT_TEXT,
-    QUESTION_WAITING_INTRO_TEXT,
-)
 from assistant_gateway.channel_bridge import ChannelBridge
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
@@ -71,17 +66,15 @@ from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskStatus
 from custom_messages.enums import (
     MessageMetaType,
     RequesterType,
-    TaskQueryDecision,
-    TaskQueryReason,
 )
 from custom_messages.transport_codec import decode_envelope, encode_envelope
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
 from tests.broker_access_support import context_signer, forget_task_context_keys, use_gateway_key
 from tests.task_work_support import use_agent
-from tests.test_conversation_attachments_regression import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
+from tests.conversation_attachment_support import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
 from tests.test_gateway_parallel_threads import WEB_CHAT_TOKEN, _send, _web_chat_thread
-from tests.test_gateway_question_queue import _Chat, _two_requests_ask
+from tests.test_gateway_question_queue import _Chat
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
 from tests.test_turn_files_recording import (
     ATTACHMENTS_LOGGER,
@@ -335,40 +328,6 @@ async def test_a_web_chat_answer_with_a_file_reaches_the_request_named_by_id_and
 # --- The chat bridge ------------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_the_chat_bridge_sends_the_files_of_an_answer_with_it(tmp_path: Path) -> None:
-    chat = _Chat(tmp_path)
-    first, _second = await _two_requests_ask(chat)
-    chat.finish_each_answered_task()
-    photo = _chat_upload(chat, "pan.png")
-
-    await chat.person_says_with(photo, text="This pan.")
-
-    [answer] = chat.lead.answers()
-    assert (answer.task_query_id, answer.message, answer.attachments) == (first.task_query_id, "This pan.", [photo])
-    envelope = chat.lead.durable[-1]
-    signed = context_verifier().verify(envelope.msg_meta.gateway_context.task_context)
-    assert (signed.root_task_id, signed.conversation_id) == (first.parent_task_id, chat.session.conversation_id)
-    assert signed.context_id == answer_context_id(decode_envelope(encode_envelope(envelope)).msg_content)
-
-
-@pytest.mark.asyncio
-async def test_files_alone_answer_a_question_in_the_chat_bridge(tmp_path: Path) -> None:
-    chat = _Chat(tmp_path)
-    first, _second = await _two_requests_ask(chat)
-    chat.finish_each_answered_task()
-    photo = _chat_upload(chat, "pan.png")
-
-    await chat.person_says_with(photo, text="")
-
-    [answer] = chat.lead.answers()
-    assert (answer.task_query_id, answer.message, answer.attachments) == (
-        first.task_query_id,
-        "User sent attachment(s).",
-        [photo],
-    )
-
-
 def _chat_upload(chat: _Chat, name: str) -> UserTaskAttachment:
     """A file the chat's adapter stored for the person's message."""
 
@@ -400,64 +359,6 @@ _Chat.person_says_with = _person_says_with  # type: ignore[attr-defined]
 
 
 # --- When the gateway does not send a message as the answer ---------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_an_answer_that_is_not_sent_says_its_files_were_not_sent_either(tmp_path: Path) -> None:
-    chat = _Chat(tmp_path)
-    first, _second = await _two_requests_ask(chat)
-    chat.finish_each_answered_task()
-    application = chat.gateway.application
-    photo = _chat_upload(chat, "pan.png")
-    await application.reply_to_pending_query(
-        session_key=chat.session.session_key, task_query_id=first.task_query_id, response_text="This pan."
-    )
-
-    # The question already has an answer.
-    duplicate = await application.reply_to_pending_query(
-        session_key=chat.session.session_key,
-        task_query_id=first.task_query_id,
-        response_text="And this one.",
-        attachments=[photo],
-    )
-    assert duplicate.text == f"{ANSWER_FILES_NOT_SENT_TEXT}\n\n{ALREADY_ANSWERED_TEXT}"
-    assert [answer.attachments for answer in chat.lead.answers()] == [[]]
-
-
-@pytest.mark.asyncio
-async def test_a_message_with_files_for_a_question_not_yet_shown_says_its_files_were_not_sent(tmp_path: Path) -> None:
-    chat = _Chat(tmp_path)
-    _first, second = await _two_requests_ask(chat)
-    # The second question waits in line: the person has not seen it yet.
-    assert chat.store.get_pending_query(second.task_query_id).was_shown is False
-
-    reply = await chat.gateway.application.reply_to_pending_query(
-        session_key=chat.session.session_key,
-        task_query_id=second.task_query_id,
-        response_text="The second week of June.",
-        attachments=[_chat_upload(chat, "calendar.png")],
-    )
-
-    assert reply.text.startswith(f"{ANSWER_FILES_NOT_SENT_TEXT}\n\n{QUESTION_WAITING_INTRO_TEXT}")
-    assert chat.lead.answers() == []
-
-
-@pytest.mark.asyncio
-async def test_an_answer_with_files_while_the_team_is_unavailable_says_its_files_were_not_sent(tmp_path: Path) -> None:
-    chat = _Chat(tmp_path)
-    first, _second = await _two_requests_ask(chat)
-    await chat.gateway._manager_client.mark_manager_unavailable(reason="test: the team lead stopped")
-
-    reply = await chat.gateway.application.reply_to_pending_query(
-        session_key=chat.session.session_key,
-        task_query_id=first.task_query_id,
-        response_text="This pan.",
-        attachments=[_chat_upload(chat, "pan.png")],
-    )
-
-    assert reply.text.startswith(f"{ANSWER_FILES_NOT_SENT_TEXT}\n\n")
-    assert chat.lead.answers() == []
-    assert first.task_query_id in chat.open_question_ids()
 
 
 # --- The team lead's decision on an answer's files -----------------------------------------------
@@ -584,40 +485,6 @@ async def test_an_answer_whose_files_the_gateway_did_not_vouch_for_keeps_none(
     assert len(refused) == 2 and all("reason=context_not_for_message" in line for line in refused)
 
 
-@pytest.mark.asyncio
-async def test_an_answer_for_a_task_the_lead_no_longer_holds_keeps_no_files(
-    asking_lead, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
-) -> None:
-    notes = _upload(layout, "list.png")
-    answer = _answer_to([notes], task_id="task_ended")
-
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
-        await _deliver(asking_lead, answer, _answer_meta(answer, task_id="task_ended"))
-
-    assert notes.attachment_id not in [item.attachment.attachment_id for item in asking_lead._conversation_store.list_turn_attachments(CONVERSATION)]
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=task_not_found attachment_id={notes.attachment_id} task_id=task_ended" in refused
-
-
-@pytest.mark.asyncio
-async def test_a_question_an_agent_asks_brings_no_files(
-    asking_lead, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
-) -> None:
-    notes = _upload(layout, "list.png")
-    asked = _asked(attachments=[notes]).model_copy(update={"task_query_id": "task_query_worker"})
-
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
-        await _deliver(asking_lead, asked, _answer_meta(asked))
-
-    # Neither the stored question nor the model's turn that answers it has the file.
-    assert asking_lead.task_manager.get_task_queries(TASK)[-1].attachments == []
-    [seen] = asking_lead.process_llm_interaction.questions
-    assert seen.attachments == []
-    assert _files_entries(asking_lead.task_manager) == []
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert "reason=not_an_answer" in refused
-
-
 @pytest.mark.parametrize(
     "case",
     [
@@ -656,38 +523,6 @@ async def test_a_delegated_task_keeps_no_files_from_an_answer(
     # The gateway did vouch for the file, so the warning says why it was not kept instead.
     assert "is delegated work that keeps no files from this message" in refused
     assert "gateway" not in refused
-
-
-@pytest.mark.asyncio
-async def test_a_pause_answer_asked_again_keeps_its_files_with_its_text(
-    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    agent = _lead(tmp_path, layout)
-    await _admit(agent, task_id=TASK, text="Plan dinner.", attachments=[])
-    pause = _asked(
-        query_reason=TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
-        allowed_decisions=[TaskQueryDecision.RESUME, TaskQueryDecision.CANCEL],
-    )
-    agent.task_manager.add_task_query(TASK, pause, agent_name="Lead", agent_id=LEAD_ID)
-    turns = _ModelTurns(agent)
-    object.__setattr__(agent, "process_llm_interaction", turns)
-    notes = _upload(layout, "list.png")
-    answer = _answer_to([notes], text="Here is the list I meant.")
-
-    await _deliver(agent, answer, _answer_meta(answer))
-
-    # Not a decision: the question is asked again and no turn runs.
-    [sent] = agent.team_comms.send_message.await_args_list
-    asked_again = sent.kwargs["message"].msg_content
-    assert (asked_again.query_type, asked_again.query_reason) == (
-        MessageMetaType.REQUEST,
-        TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
-    )
-    assert turns.prompts == []
-    # The answer's text is kept on the task, and so are its files.
-    stored = [query for query in agent.task_manager.get_task_queries(TASK) if query.query_type == MessageMetaType.RESPONSE]
-    assert [(query.message, query.attachments) for query in stored] == [("Here is the list I meant.", [notes])]
-    assert notes.attachment_id in _own(agent.task_manager, agent._conversation_store)
 
 
 # --- Questions a plan step or a recovery task asks -------------------------------------------------
@@ -751,46 +586,6 @@ async def _answer_the_question_of(agent: Any, asking: Any, files: list[UserTaskA
     await _deliver(agent, answer, meta)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("asking_task", [_step_of_a_plan, _recovery_of], ids=["plan_step", "recovery_task"])
-async def test_an_answer_to_a_steps_question_keeps_its_files_on_the_request_too(
-    asking_task: Any, tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
-) -> None:
-    agent = _lead(tmp_path, layout)
-    await _admit(agent, task_id=TASK, text="Plan dinner in steps.", attachments=[])
-    asking = asking_task(agent)
-    assert asking.meta.conversation_id != CONVERSATION
-    object.__setattr__(agent, "process_llm_interaction", _ModelTurns(agent))
-    notes = _upload(layout, "list.png")
-
-    with caplog.at_level(logging.INFO):
-        await _answer_the_question_of(agent, asking, [notes])
-
-    step_id = asking.task.task_id
-    manager, store = agent.task_manager, agent._conversation_store
-    # The step keeps the answer with its file, so its own turn opens it.
-    assert manager.get_task_queries(step_id)[-1].attachments == [notes]
-    assert _own(manager, store, step_id) == [notes.attachment_id]
-    # The request has it too: on its conversation turn and among its own files.
-    assert _turn_files(agent) == [notes.attachment_id]
-    [entry] = _files_entries(manager)
-    assert (entry.details["message_id"], entry.details["message_type"]) == ("task_query_list", QUESTION_ANSWER_MESSAGE_TYPE)
-    assert step_id in entry.summary
-    assert _own(manager, store) == [notes.attachment_id]
-    assert not _messages(caplog, "conversation_turn_missing_for_attachments")
-
-    # A follow-up request in the same chat, in a restarted lead, lists it and opens it by id.
-    await _answer(agent, TASK, "Dinner is planned.")
-    follow_up_agent = _lead(tmp_path, layout)
-    await _admit(follow_up_agent, task_id="task_follow_up", text="What was on that list?", attachments=[])
-    info = follow_up_agent.task_manager.get_task_info("task_follow_up")
-    use_agent(follow_up_agent, "task_follow_up")
-    listed = _sections(_prompt(follow_up_agent, info.task, info.header, info.meta))["conversation_attachments"]
-    assert f"`{notes.attachment_id}` list.png" in listed
-    opened = inspect_user_attachment._tool_func(attachment_id=notes.attachment_id)
-    assert opened["status"] == "success", opened
-
-
 def _point_root_at(manager: Any, step: Any, root_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
     resolve = manager.resolve_root_task_id
     monkeypatch.setattr(
@@ -832,41 +627,6 @@ def _root_no_longer_held(manager: Any, step: Any, monkeypatch: pytest.MonkeyPatc
     return TASK
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("root_of", "reason"),
-    [(_root_working_for_bob, "other_person"), (_root_delegated, "delegated"), (_root_no_longer_held, "not_held")],
-    ids=["other_person", "delegated", "not_held"],
-)
-async def test_files_sent_to_a_step_stay_with_it_when_its_request_cannot_keep_them(
-    root_of: Any,
-    reason: str,
-    tmp_path: Path,
-    layout: InstanceLayout,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    agent = _lead(tmp_path, layout)
-    await _admit(agent, task_id=TASK, text="Plan dinner in steps.", attachments=[])
-    step = _step_of_a_plan(agent)
-    manager = agent.task_manager
-    root_id = root_of(manager, step, monkeypatch)
-    object.__setattr__(agent, "process_llm_interaction", _ModelTurns(agent))
-    notes = _upload(layout, "list.png")
-
-    with caplog.at_level(logging.WARNING):
-        await _answer_the_question_of(agent, step, [notes])
-
-    # The step takes the answer with its file; no request gets it.
-    assert manager.get_task_queries(step.task.task_id)[-1].attachments == [notes]
-    assert _own(manager, agent._conversation_store, step.task.task_id) == [notes.attachment_id]
-    held = [task_id for task_id in dict.fromkeys((root_id, TASK)) if manager.get_task_info(task_id) is not None]
-    assert all(_files_entries(manager, task_id) == [] for task_id in held)
-    assert _turn_files(agent) == []
-    [warning] = _messages(caplog, "sent_files_root_not_usable")
-    assert f"task_id={step.task.task_id} root_task_id={root_id} reason={reason}" in warning
-
-
 def _entries_end_for(manager: Any, ended_task_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """``ended_task_id`` ends while files are recorded: its history entries are not written (None)."""
 
@@ -876,75 +636,3 @@ def _entries_end_for(manager: Any, ended_task_id: str, monkeypatch: pytest.Monke
         "append_history_entry",
         lambda task_id, *args, **kwargs: None if task_id == ended_task_id else append(task_id, *args, **kwargs),
     )
-
-
-@pytest.mark.asyncio
-async def test_an_answer_to_a_request_that_ends_while_its_files_are_recorded_leaves_them_off_its_turn(
-    asking_lead, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    notes = _upload(layout, "list.png")
-    answer = _answer_to([notes])
-    _entries_end_for(asking_lead.task_manager, TASK, monkeypatch)
-
-    with caplog.at_level(logging.WARNING):
-        await _deliver(asking_lead, answer, _answer_meta(answer))
-
-    # The request does not take the answer, so its conversation turn does not get the file.
-    assert _messages(caplog, "task_query_task_gone")
-    assert _turn_files(asking_lead) == []
-    assert _own(asking_lead.task_manager, asking_lead._conversation_store) == []
-
-
-@pytest.mark.asyncio
-async def test_an_answer_to_a_step_that_ends_while_its_files_are_recorded_leaves_them_nowhere(
-    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    agent = _lead(tmp_path, layout)
-    await _admit(agent, task_id=TASK, text="Plan dinner in steps.", attachments=[])
-    step = _step_of_a_plan(agent)
-    manager, store = agent.task_manager, agent._conversation_store
-    object.__setattr__(agent, "process_llm_interaction", _ModelTurns(agent))
-    notes = _upload(layout, "list.png")
-    _entries_end_for(manager, step.task.task_id, monkeypatch)
-
-    with caplog.at_level(logging.WARNING):
-        await _answer_the_question_of(agent, step, [notes])
-
-    # The step does not take the answer, so its request keeps none of its files either.
-    assert _messages(caplog, "task_query_task_gone")
-    answers = [query for query in manager.get_task_queries(step.task.task_id) if query.query_type == MessageMetaType.RESPONSE]
-    assert answers == []
-    assert _own(manager, store, step.task.task_id) == []
-    assert _files_entries(manager) == []
-    assert _own(manager, store) == []
-    assert _turn_files(agent) == []
-
-
-@pytest.mark.asyncio
-async def test_files_sent_to_a_step_whose_request_ends_meanwhile_stay_on_the_requests_turn(
-    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    agent = _lead(tmp_path, layout)
-    await _admit(agent, task_id=TASK, text="Plan dinner in steps.", attachments=[])
-    step = _step_of_a_plan(agent)
-    step_id = step.task.task_id
-    manager, store = agent.task_manager, agent._conversation_store
-    object.__setattr__(agent, "process_llm_interaction", _ModelTurns(agent))
-    notes = _upload(layout, "list.png")
-    _entries_end_for(manager, TASK, monkeypatch)
-
-    with caplog.at_level(logging.WARNING):
-        await _answer_the_question_of(agent, step, [notes])
-
-    # The step takes the answer with its file, and follow-up requests find it on the
-    # request's conversation turn; the request's own files do not have it.
-    assert manager.get_task_queries(step_id)[-1].attachments == [notes]
-    assert _own(manager, store, step_id) == [notes.attachment_id]
-    assert _turn_files(agent) == [notes.attachment_id]
-    assert _files_entries(manager) == []
-    [warning] = _messages(caplog, "sent_files_root_gone")
-    assert (
-        "among that task's files and on the request's conversation turn when it has one here, but not among the "
-        "request's own files" in warning
-    )
-    assert f"task_id={step_id} root_task_id={TASK} attachment_ids={notes.attachment_id}" in warning

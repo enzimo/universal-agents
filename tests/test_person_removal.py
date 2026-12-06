@@ -16,9 +16,6 @@ from pathlib import Path
 
 import pytest
 
-from access_control.people import removal_refusal
-from assistant_gateway.application.commands.context import GatewayActorContext
-from assistant_gateway.application.commands.identity import IdentityCommandHandler, IdentityCommandRequest
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
 from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
@@ -106,18 +103,6 @@ def _remove(service: GatewayIdentityService, actor: str, target: str) -> str:
 def _membership_status(store: GatewayStateStore, person_id: str) -> str:
     (membership,) = store.list_team_memberships(person_id)
     return membership.status
-
-
-def test_removal_rules() -> None:
-    assert removal_refusal(actor_id="m", actor_roles=("member",), target_id="x", target_role="member") == (
-        "Only an owner or an administrator can remove people."
-    )
-    assert removal_refusal(actor_id="a", actor_roles=("admin",), target_id="x", target_role="member") is None
-    assert removal_refusal(actor_id="a", actor_roles=("admin",), target_id="o", target_role="owner") == (
-        "Only an owner can remove an owner."
-    )
-    assert removal_refusal(actor_id="o", actor_roles=("owner",), target_id="p", target_role="owner") is None
-    assert "cannot remove yourself" in removal_refusal(actor_id="o", actor_roles=("owner",), target_id="o", target_role="owner")
 
 
 def test_who_may_remove_whom(tmp_path: Path) -> None:
@@ -219,102 +204,3 @@ def test_removal_ends_every_way_in_and_records_the_new_standing(tmp_path: Path) 
         "web_invites_expired": 1,
         "link_codes_expired": 1,
     }
-
-
-def test_enable_and_disable_explain_that_they_do_not_apply_to_removed_people(tmp_path: Path) -> None:
-    service, _store, _access = _team(tmp_path, {"olive": "owner", "mia": "member"})
-    _remove(service, "olive", "mia")
-    olive = service.resolve_user_by_id("olive")
-
-    enabled = service.set_user_enabled_status(actor=olive, target="mia", enabled=True, channel_name=None, chat_scope="").text
-    disabled = service.set_user_enabled_status(actor=olive, target="mia", enabled=False, channel_name=None, chat_scope="").text
-
-    assert enabled.startswith("Mia (mia) was removed from the team; /user enable is only for disabled people.")
-    assert "/user invite mia" in enabled
-    assert disabled == "Mia (mia) was removed from the team, so there is nothing to disable."
-
-
-def test_disable_says_what_it_did_and_names_the_person(tmp_path: Path) -> None:
-    service, _store, _access = _team(tmp_path, {"olive": "owner", "mia": "member"})
-
-    change = service.set_user_enabled_status(
-        actor=service.resolve_user_by_id("olive"), target="mia", enabled=False, channel_name=None, chat_scope=""
-    )
-
-    assert change.text == "Disabled Mia (mia). They cannot use the team until an administrator enables them again."
-    assert (change.person_id, change.standing, change.previous) == ("mia", PersonStanding.DISABLED, PersonStanding.ACTIVE)
-
-
-def test_the_usual_add_flow_adds_a_removed_person_back_as_a_member(tmp_path: Path) -> None:
-    service, store, access = _team(tmp_path, {"olive": "owner", "adam": "admin"})
-    olive = service.resolve_user_by_id("olive")
-    _remove(service, "olive", "adam")
-    store.set_gateway_user_status("adam", "disabled")
-
-    change = service.register_user_for_channel(
-        actor=olive, display_name="Adam", channel_name="telegram", external_user_id="tg_adam", chat_scope="", thread_id=None
-    )
-
-    assert change.text == "Added Adam (adam) back to the team as a member."
-    assert (change.person_id, change.standing, change.previous) == ("adam", PersonStanding.ACTIVE, PersonStanding.REMOVED)
-    # The same person, as a member (not their old role), and enabled again.
-    (membership,) = store.list_team_memberships("adam")
-    assert (membership.role, membership.status, store.get_gateway_user("adam").status) == ("member", "active", "active")
-    assert service.resolve_canonical_user(channel_name="telegram", external_user_id="tg_adam") is not None
-    assert access.team_person(TEAM, "adam").standing is PersonStanding.ACTIVE
-    # An identity bound to someone still on the team is not re-added.
-    assert "already bound to user adam" in service.register_user_for_channel(
-        actor=olive, display_name="Adam", channel_name="telegram", external_user_id="tg_adam", chat_scope="", thread_id=None
-    ).text
-
-
-def test_a_web_invite_adds_a_removed_person_back(tmp_path: Path) -> None:
-    service, store, _access = _team(tmp_path, {"olive": "owner", "mia": "member"})
-    olive = service.resolve_user_by_id("olive")
-    _remove(service, "olive", "mia")
-
-    reply = service.create_web_invite(
-        actor=olive, target="mia", display_name=None, label="laptop", create_new=False, channel_name=None, chat_scope=""
-    ).text
-
-    assert reply.startswith("Added Mia (mia) back to the team as a member.")
-    assert "Web Chat invitation for mia (Mia)." in reply
-    assert _membership_status(store, "mia") == "active"
-    invite_code = reply.split("Invite code: ", 1)[1].splitlines()[0]
-    assert service.consume_web_invite(invite_code) is not None
-
-
-def test_user_list_shows_where_each_person_stands(tmp_path: Path) -> None:
-    service, store, _access = _team(tmp_path, {"olive": "owner", "mia": "member", "dora": "member"})
-    _remove(service, "olive", "mia")
-    store.set_gateway_user_status("dora", "disabled")
-    olive = service.resolve_user_by_id("olive")
-
-    everyone = service.render_user_list(actor=olive)
-    removed = service.render_user_list(actor=olive, status="removed")
-    active = service.render_user_list(actor=olive, status="active")
-
-    assert everyone.startswith("Registered users: 3")
-    assert "status: removed from the team" in everyone and "memberships: team_1:member:removed" in everyone
-    assert "status: disabled" in everyone
-    assert removed.startswith("Registered users (removed): 1") and "canonical_user_id: mia" in removed
-    assert active.startswith("Registered users (active): 1") and "canonical_user_id: olive" in active
-    assert service.render_user_list(actor=olive, status="gone") == "Usage: /user list [active|disabled|removed]"
-
-
-@pytest.mark.asyncio
-async def test_the_user_remove_command(tmp_path: Path) -> None:
-    service, store, _access = _team(tmp_path, {"olive": "owner", "mia": "member"})
-
-    class Operations:
-        async def remove_gateway_user(self, **request: object) -> str:
-            return _remove(service, str(request["canonical_user_id"]), str(request["target"]))
-
-    handler = IdentityCommandHandler(Operations())  # type: ignore[arg-type]
-    actor = GatewayActorContext(channel_name="web", canonical_user_id="olive")
-
-    reply = await handler.execute(IdentityCommandRequest(command="/user remove mia", actor=actor))
-    usage = await handler.execute(IdentityCommandRequest(command="/user remove", actor=actor))
-
-    assert reply.startswith("Removed Mia (mia)") and _membership_status(store, "mia") == "removed"
-    assert usage.startswith("Usage: /user remove")

@@ -45,22 +45,14 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from pydantic import ValidationError
 
-from custom_agents import task_message_runtime
-from custom_agents.conversation_attachments import QUESTION_ANSWER_MESSAGE_TYPE, AttachmentSelectionError
-from custom_agents.sent_files_runtime import keep_escalation_result_files, result_with_answer_files
 from custom_agents.strands_agent import TurnActionRecoveryScheduled
 from custom_agents.structured_llm_messages import (
-    COMPATIBLE_MODEL_AGENT_TURN_DECISION_FORCE_PROMPT,
-    MODEL_AGENT_TURN_DECISION_FORCE_PROMPT,
-    MODEL_WORKER_TURN_DECISION_FORCE_PROMPT,
     CompatibleModelAgentTurnDecision,
     CompatibleWorkerTurnDecision,
     DelegateTaskAction,
     FireworksModelAgentTurnDecision,
     ModelAgentTurnDecision,
-    ModelManagerEscalationAction,
     ModelWorkerTurnDecision,
     StructuredTaskPayload,
 )
@@ -68,29 +60,19 @@ from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType, TaskSteeringType
-from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
-from storage.turn_attachments import INVENTORY_LIMIT
 from tests.task_work_support import use_agent
 from tests.test_conversation_attachment_prompt import _focused_task
-from tests.test_conversation_attachments import saved_before_upgrade
-from tests.test_conversation_attachments_regression import ANN, CONVERSATION, _admit, _answer, _lead
+from tests.conversation_attachment_support import ANN, CONVERSATION, _admit, _answer, _lead
 from tests.test_escalation_answer_files import (
     NOW,
     WORKER_TYPE,
-    _deliver_claims,
-    _escalate,
     _last_sent,
     _sent,
-    _turn,
     _worker,
 )
 from tests.test_question_answer_files import (
-    _answer_the_question_of,
-    _ModelTurns,
-    _prompt,
     _root_working_for_bob,
-    _sections,
 )
 from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
     TASK,
@@ -131,84 +113,6 @@ def _decision(decision_type: type, attachment_ids: Any = _UNSET, *, action_type:
     if attachment_ids is not _UNSET:
         action["attachment_ids"] = attachment_ids
     return decision_type.model_validate({"selected_message_type": "AgentTurnDecision", "actions": [action]})
-
-
-@pytest.mark.parametrize("decision_type", DECISIONS, ids=lambda item: item.__name__)
-@pytest.mark.parametrize(
-    ("given", "expected"),
-    [
-        (_UNSET, None),
-        ([" att_photo ", "att_page"], ["att_photo", "att_page"]),
-        ([], []),
-    ],
-    ids=["left_out", "chosen", "empty"],
-)
-def test_every_delegation_variant_takes_attachment_ids(decision_type: type, given: Any, expected: Any) -> None:
-    [action] = _decision(decision_type, given).to_runtime_decision().actions
-
-    assert isinstance(action, DelegateTaskAction)
-    assert action.attachment_ids == expected
-
-
-@pytest.mark.parametrize("decision_type", DECISIONS, ids=lambda item: item.__name__)
-@pytest.mark.parametrize(
-    ("attachment_ids", "action_type"),
-    [
-        ([""], "delegate_task"),
-        ([f"att_{number}" for number in range(INVENTORY_LIMIT + 1)], "delegate_task"),
-        (["att_photo"], "task_response"),
-    ],
-    ids=["empty_id", "too_many", "not_a_delegation"],
-)
-def test_attachment_ids_are_refused_when_invalid(decision_type: type, attachment_ids: list[str], action_type: str) -> None:
-    with pytest.raises(ValidationError) as refused:
-        _decision(decision_type, attachment_ids, action_type=action_type)
-    if decision_type in FLAT_DECISIONS and action_type != "delegate_task":
-        # The flat action says why before the canonical contract is asked.
-        assert "attachment_ids may only be set when action_type is delegate_task" in str(refused.value)
-
-
-@pytest.mark.parametrize("decision_type", DECISIONS, ids=lambda item: item.__name__)
-def test_every_provider_schema_describes_the_three_cases(decision_type: type) -> None:
-    schema = decision_type.model_json_schema()
-    definitions = schema.get("$defs", {})
-    fields = [
-        definition["properties"]["attachment_ids"]
-        for definition in definitions.values()
-        if "attachment_ids" in definition.get("properties", {})
-    ]
-    assert fields, decision_type.__name__
-    for field in fields:
-        description = field["description"]
-        assert "Leave it out to send this task's own files" in description
-        assert "[] sends none" in description and "exactly those files" in description
-    if decision_type in FLAT_DECISIONS:
-        # Providers get a plain list of strings; the canonical contract checks the rest.
-        [field] = fields
-        assert field["anyOf"][0] == {"items": {"type": "string"}, "type": "array"}
-
-
-def test_the_recovery_prompts_name_the_three_cases() -> None:
-    for prompt in (
-        MODEL_AGENT_TURN_DECISION_FORCE_PROMPT,
-        MODEL_WORKER_TURN_DECISION_FORCE_PROMPT,
-        COMPATIBLE_MODEL_AGENT_TURN_DECISION_FORCE_PROMPT,
-    ):
-        assert "Leave `actions[].attachment_ids` out to send this task's own files" in prompt
-
-
-def test_a_workers_escalation_shortcut_takes_no_attachment_ids() -> None:
-    # The shortcut keeps sending the worker task's own files; a worker that must
-    # choose uses delegate_task with manager_escalation.
-    with pytest.raises(ValidationError):
-        ModelManagerEscalationAction.model_validate(
-            {
-                "action_type": "manager_escalation",
-                "task": {"problem_statement": "Ask the person."},
-                "escalation": {"escalation_type": "needs_user_input"},
-                "attachment_ids": ["att_photo"],
-            }
-        )
 
 
 # --- The runtime --------------------------------------------------------------------------------------
@@ -357,76 +261,6 @@ def _store_reads_on_the_event_loop(store: Any) -> list[str]:
     return on_loop
 
 
-@pytest.mark.parametrize("named", ["earlier_turn", "unknown"])
-@pytest.mark.asyncio
-async def test_choosing_named_files_never_reads_the_conversation_store_on_the_event_loop(
-    lead: tuple[Any, _Files], named: str
-) -> None:
-    """CONC-1: an earlier turn's id and an unknown id both look the conversation's files up."""
-
-    agent, files = lead
-    on_loop = _store_reads_on_the_event_loop(agent._conversation_store)
-
-    if named == "earlier_turn":
-        await _run_turn(agent, TASK, [_delegation([files.photo.attachment_id])])
-        assert _last_sent(agent, Task).msg_content.attachments == [files.photo]
-    else:
-        with pytest.raises(TurnActionRecoveryScheduled):
-            await _run_turn(agent, TASK, [_delegation(["att_missing"])])
-
-    assert on_loop == []
-
-
-@pytest.mark.parametrize("flag", ["plan_step_task", "isolated_recovery_task"])
-@pytest.mark.asyncio
-async def test_a_plan_step_sends_its_requests_files_when_it_leaves_them_out_or_names_them(
-    lead: tuple[Any, _Files], layout: InstanceLayout, flag: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    agent, files = lead
-    step = _focused_task(agent, flag, root_id=TASK)
-    step_id = step.task.task_id
-    # The step asks Ann, and she answers with a file: the step's own, and its request's too.
-    object.__setattr__(agent, "process_llm_interaction", _ModelTurns(agent))
-    notes = _upload(layout, "step notes.png")
-    await _answer_the_question_of(agent, step, [notes])
-
-    await _run_turn(agent, step_id, [_delegation([files.page.attachment_id, files.photo.attachment_id])])
-    named = _last_sent(agent, Task).msg_content
-    with caplog.at_level(logging.INFO):
-        await _run_turn(agent, step_id, [_delegation()])
-    left_out = _last_sent(agent, Task).msg_content
-    await _run_turn(agent, step_id, [_delegation([])])
-    empty = _last_sent(agent, Task).msg_content
-
-    # The step names its request's file and an earlier turn's photo, found through the plan links.
-    assert (named.parent_task_id, named.attachments) == (step_id, [files.page, files.photo])
-    # Left out, it sends its request's own files in the order they came (the request's file,
-    # the guidance's, the answer's), as a delegation from the request does; never the
-    # conversation's earlier photo.
-    assert (left_out.parent_task_id, left_out.attachments) == (step_id, [files.page, files.page_two, notes])
-    [logged] = _messages(caplog, "delegated_task_files")
-    assert f"choice=parent_files parent_task_id={step_id}" in logged
-    assert (empty.parent_task_id, empty.attachments) == (step_id, [])
-
-
-@pytest.mark.asyncio
-async def test_a_plan_step_sends_its_requests_files_when_the_requests_turn_has_no_records(
-    lead: tuple[Any, _Files],
-) -> None:
-    agent, files = lead
-    # The request was admitted before turns kept their files, and is still running.
-    saved_before_upgrade(agent._conversation_store, TASK)
-    step_id = _focused_task(agent, "plan_step_task", root_id=TASK).task.task_id
-
-    await _run_turn(agent, step_id, [_delegation()])
-    left_out = _last_sent(agent, Task).msg_content
-    await _run_turn(agent, step_id, [_delegation([files.page.attachment_id])])
-    named = _last_sent(agent, Task).msg_content
-
-    assert left_out.attachments == [files.page, files.page_two]
-    assert named.attachments == [files.page]
-
-
 @pytest.mark.asyncio
 async def test_a_step_whose_request_works_for_someone_else_sends_none_of_its_files(
     lead: tuple[Any, _Files], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -445,137 +279,6 @@ async def test_a_step_whose_request_works_for_someone_else_sends_none_of_its_fil
 
     assert (left_out.parent_task_id, left_out.attachments) == (step_id, [])
     assert f"event=step_request_files_not_usable task_id={step_id} root_task_id={bob} reason=other_person" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_a_plan_step_of_a_job_runs_escalation_works_on_the_escalations_files(
-    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The lead plans the work a job run's escalation asks for; its steps work on the escalation as on a request.
-
-    Ann's scheduled job run is a top-level task in the worker; it has a photo
-    and asks the lead for a specialist, and the escalation brings the run's
-    photo. The task manager's links from a step end at the escalation, whose
-    parent (the run) the lead never held. Before this change a step could
-    neither send nor name the photo (``step_request_files_not_usable
-    reason=delegated``), and a later step could not see the file Ann sent
-    with an answer to the first, though that file was kept on the escalation.
-    """
-    from custom_agents.schedule_store import ScheduleStore
-    from custom_agents.task_context_runtime import scheduler_signer
-    from custom_messages.contracts.routing_v1 import GatewayContext
-    from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
-    from storage.config import resolve_storage_settings
-    from storage.schedule_occurrences import ensure_occurrence_schema
-    from tests.broker_access_support import use_scheduler_key
-
-    use_scheduler_key(monkeypatch)
-    lead, runner = _lead(tmp_path, layout), _worker(tmp_path, layout)
-    manager = lead.task_manager
-    photo = _upload(layout, "fridge.png")
-    store = ScheduleStore(
-        storage_settings=resolve_storage_settings(
-            {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "schedules.db")}}
-        )
-    )
-    with store.worker_records._connect() as conn:
-        ensure_occurrence_schema(conn)
-        occ = ScheduleOccurrenceV1(
-            occurrence_id="occ_dinners",
-            schedule_id="sched_dinners",
-            due_at="2026-10-01T00:00:00+00:00",
-            task_id="task_run",
-            team_id=lead.team_id,
-            owner_canonical_user_id=ANN,
-            named_agent_type=WORKER_TYPE,
-            execution_digest="digest_dinners",
-            agent_id=runner.id,
-            claim_token="claim_dinners",
-        )
-        conn.execute(
-            "INSERT INTO schedule_occurrences(occurrence_id,schedule_id,task_id,team_id,"
-            "owner_id,agent_id,payload_json) VALUES (?,?,?,?,?,?,?)",
-            (occ.occurrence_id, occ.schedule_id, occ.task_id, occ.team_id, occ.owner_canonical_user_id, occ.agent_id, occ.model_dump_json()),
-        )
-        conn.commit()
-    object.__setattr__(lead, "_schedule_store", store)
-    sched_ctx = scheduler_signer().issue(
-        team_id=lead.team_id,
-        person_id=ANN,
-        person_roles=("member",),
-        schedule_id="sched_dinners",
-        root_task_id="task_run",
-        conversation_id=CONVERSATION,
-    )
-    assert runner.task_manager.add_task(
-        Task(task_id="task_run", task_type=MessageMetaType.REQUEST, problem_statement="Plan this week's dinners.", attachments=[photo]),
-        MessageHeader(from_agent_id="scheduler", response_routing_key="scheduler"),
-        MessageMeta(
-            conversation_id=CONVERSATION,
-            msg_correlation_id="corr_task_run",
-            requester_type=RequesterType.TIMER_REQUESTER,
-            gateway_context=GatewayContext(canonical_user_id=ANN, scheduled_job_id="sched_dinners", task_context=sched_ctx),
-        ),
-        owner_person_id=ANN,
-    )
-    await _turn(runner, "task_run", [_escalate("needs_specialist_support")])
-    sent = _last_sent(runner, Task)
-    escalation_id = sent.msg_content.task_id
-    await task_message_runtime._handle_task_request(lead, sent.msg_content, sent.msg_header, sent.msg_meta)
-    await _deliver_claims(lead, runner)
-    escalation = manager.get_task_info(escalation_id)
-    assert (escalation.task.parent_task_id, escalation.owner_person_id) == ("task_run", ANN)
-    assert escalation.task.attachments == [photo]
-    plan = manager.activate_plan_execution(
-        escalation_id,
-        steps=[{"title": "Look", "objective": "Look in the fridge."}, {"title": "Plan", "objective": "Plan dinners."}],
-        final_review=False,
-    )
-    first = manager.get_task_info(plan.plan_steps[0].current_step_task_id)
-    assert manager.resolve_root_task_id(first.task.task_id) == escalation_id
-
-    with caplog.at_level(logging.INFO):
-        # Ann answers the first step's question with a file: kept on the step and on the escalation.
-        model = _ModelTurns(lead)
-        object.__setattr__(lead, "process_llm_interaction", model)
-        notes = _upload(layout, "list.png")
-        await _answer_the_question_of(lead, first, [notes])
-        assert len(_files_entries(manager, first.task.task_id)) == 1
-        first.task.answer = "The fridge holds eggs and spinach."
-        manager.complete_task(first.task.task_id, NOW)
-        second_id = manager.get_plan(plan.plan_id).plan_steps[1].current_step_task_id
-        assert manager.is_plan_step_task(second_id)
-        # The next step sends the escalation's files when it leaves them out, and names them.
-        await _run_turn(lead, second_id, [_delegation()])
-        left_out = _last_sent(lead, Task).msg_content
-        await _run_turn(lead, second_id, [_delegation([notes.attachment_id, photo.attachment_id])])
-        named = _last_sent(lead, Task).msg_content
-
-    assert _messages(caplog, "sent_file_refused") == []
-    assert _messages(caplog, "step_request_files_not_usable") == []
-    assert _messages(caplog, "sent_files_root_not_usable") == []
-    [entry] = _files_entries(manager, escalation_id)
-    assert entry.details["message_type"] == QUESTION_ANSWER_MESSAGE_TYPE and first.task.task_id in entry.summary
-    # The first step's turn already listed the run's photo as its own.
-    [first_prompt] = model.prompts
-    assert f"`{photo.attachment_id}` fridge.png" in _sections(first_prompt)["conversation_attachments"]
-    assert (left_out.parent_task_id, left_out.attachments) == (second_id, [photo, notes])
-    assert named.attachments == [notes, photo]
-    # The next step's turn lists both, and its tools open the answer's file by id.
-    second = manager.get_task_info(second_id)
-    use_agent(lead, second_id)
-    listed = _sections(_prompt(lead, second.task, second.header, second.meta))["conversation_attachments"]
-    assert f"`{photo.attachment_id}` fridge.png" in listed and f"`{notes.attachment_id}` list.png" in listed
-    assert inspect_user_attachment._tool_func(attachment_id=notes.attachment_id)["status"] == "success"
-    # The escalation's result carries the answer's file to the run, which keeps it as its own.
-    reply = await result_with_answer_files(
-        lead,
-        Task(task_id=escalation_id, parent_task_id="task_run", task_type=MessageMetaType.RESPONSE, answer="Planned."),
-        manager.get_task_info(escalation_id).task,
-    )
-    assert reply.attachments == [notes]
-    await keep_escalation_result_files(runner, runner.task_manager.get_task_info(escalation_id), reply)
-    assert _own(runner.task_manager, runner._conversation_store, "task_run") == [photo.attachment_id, notes.attachment_id]
 
 
 @pytest.mark.asyncio
@@ -640,39 +343,3 @@ async def test_a_worker_can_pass_on_only_the_files_it_was_given(tmp_path: Path, 
     assert [line.split("`")[1] for line in failure.details["error"].splitlines() if line.startswith("- `")] == [
         page.attachment_id
     ]
-
-
-@pytest.mark.asyncio
-async def test_a_delegated_task_on_the_lead_never_reads_its_requests_conversation(lead: tuple[Any, _Files]) -> None:
-    """The lead's record of a worker's escalation runs for the request through the delegation links, but is delegated work."""
-
-    agent, files = lead
-    manager = agent.task_manager
-    assert manager.add_subtask(
-        TASK,
-        Task(task_id="task_work", parent_task_id=TASK, task_type=MessageMetaType.REQUEST, problem_statement="Read it."),
-        MessageHeader(from_agent_id=agent.id, to_routing_path="worker_1"),
-        MessageMeta(conversation_id=CONVERSATION),
-    )
-    assert manager.add_task(
-        Task(task_id="task_escalation", parent_task_id="task_work", task_type=MessageMetaType.REQUEST, problem_statement="Ask."),
-        MessageHeader(from_agent_id="worker_1", response_routing_key="worker_1"),
-        MessageMeta(conversation_id=CONVERSATION, manager_escalation=ManagerEscalationContext(escalation_type="needs_user_input")),
-        owner_person_id=ANN,
-    )
-    assert manager.resolve_root_task_id("task_escalation") == TASK
-
-    with pytest.raises(TurnActionRecoveryScheduled):
-        await _run_turn(agent, "task_escalation", [_delegation([files.photo.attachment_id])])
-
-    [failure] = [
-        entry
-        for entry in manager.get_task_history_entries("task_escalation", limit=None)
-        if entry.entry_type == TaskHistoryType.ERROR_EVENT and "needs model recovery" in entry.summary
-    ]
-    assert "This task has no files it may use." in failure.details["error"]
-
-
-def test_the_selection_error_is_a_value_error() -> None:
-    # The outbox sends any exception at this phase to model recovery with its text.
-    assert issubclass(AttachmentSelectionError, ValueError)

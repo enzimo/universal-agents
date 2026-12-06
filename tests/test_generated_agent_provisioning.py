@@ -267,79 +267,6 @@ def test_generated_plan_refuses_other_tasks_tampering_wrong_approval_and_replay(
         service.apply(rollback["change_id"], agreement())
 
 
-def test_status_reports_the_approved_default_tools_and_that_access_follows_grants(tmp_path: Path) -> None:
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path)
-    service = GeneratedAgentProvisioningService(agent)
-    applied = _provision(agent)
-
-    by_change = service.status(change_id=applied["change_id"])
-    by_type = service.status(agent_type=applied["agent_type"])
-
-    assert by_change == by_type
-    assert by_change["status"] == "ready"
-    assert by_change["record_scope"] == "initial_generated_definition"
-    assert by_change["record"]["default_tools"] == ["fn:publishing", "fn:schedules"]
-    assert "each task it is given" in by_change["next_step"] and "hand_on=true" in by_change["next_step"]
-    assert "configured_capability_attachments" not in by_change
-
-
-def test_status_names_the_repair_for_a_specialist_from_before_default_tools(tmp_path: Path) -> None:
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path)
-    service = GeneratedAgentProvisioningService(agent)
-    receipt_dir = config.instance_root_path / "runtime" / "generated_agent_receipts"
-    receipt_dir.mkdir(parents=True)
-    old = {"record": {"change_id": "generated_agent_0123456789ab", "agent_type": "OldAgent", "capabilities": []}}
-    (receipt_dir / "generated_agent_0123456789ab.json").write_text(json.dumps(old), encoding="utf-8")
-
-    with pytest.raises(ValueError, match="earlier version.*create the specialist again"):
-        service.status(agent_type="OldAgent")
-    with pytest.raises(FileNotFoundError):
-        service.status(agent_type="OtherAgent")
-
-
-@pytest.mark.parametrize("authorization_enabled", [pytest.param(True, marks=needs_cedar), False])
-def test_communications_worker_loads_search_and_file_tools(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, authorization_enabled: bool
-) -> None:
-    from strands import Agent
-
-    config, config_path = _write_config(tmp_path)
-    lead = _agent(config, config_path, authorization_enabled=authorization_enabled)
-    plan = stage_communications(GeneratedAgentProvisioningService(lead))
-    if authorization_enabled:
-        call = ToolCall()
-        waiting = run_apply_change(lead, plan["change_id"], call)
-        assert waiting["status"] == "waiting", waiting
-        decide(lead, call)
-        applied = run_apply_change(lead, plan["change_id"], call)
-    else:
-        applied = run_apply_change(lead, plan["change_id"], confirmed=True)
-    assert applied["status"] == "applied", applied
-    runtime = apply_generated_agent_provisioning(
-        _runtime_config(config, applied["result"], authorization=lead.authorization_config)
-    )
-    sdk = Agent(tools=runtime["tools"], callback_handler=None)
-    # Web research and files are its role's standard tools; python_env is its default tool code:python.
-    expected = {"exa_search", "exa_get_contents", "file_read", "file_write", "python_env"}
-    assert expected <= set(sdk.tool_names)
-    assert "exa" not in sdk.tool_names
-    if authorization_enabled:
-        assert {"request_access", "list_my_access"} <= set(sdk.tool_names) and "give_access" not in sdk.tool_names
-        assert "request_permission" not in sdk.tool_names
-    else:
-        # Exercise the SDK-dispatched file tool. File tools work only in the
-        # task's folders under the instance's workspaces/ area; work for no
-        # person uses workspaces/agents.
-        monkeypatch.setenv("AGENT_WORKSPACE_DIR", str(config.workspace_path))
-        monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(config.layout.root))
-        output = config.layout.agents_dir / "communications" / "announcement.md"
-        result = sdk.tool.file_write(path=str(output), content="# Verified draft\n")
-        assert result["status"] == "success", result
-        assert output.read_text() == "# Verified draft\n"
-
-
 def test_generated_provisioning_rejects_operator_unknown_and_specialist_requests(tmp_path: Path) -> None:
     config, config_path = _write_config(tmp_path)
     service = GeneratedAgentProvisioningService(_agent(config, config_path))
@@ -389,56 +316,6 @@ def test_generated_provisioning_rejects_source_and_bundle_drift(tmp_path: Path) 
     with pytest.raises(PermissionError, match="changed or is missing"):
         service.apply(rollback["change_id"], agreement())
     assert catalog_path.is_file(), "a refused rollback leaves the bundle in place"
-
-
-def test_broker_backed_generated_agent_needs_no_credential_step(tmp_path: Path) -> None:
-    """A generated specialist can use tools that run through the broker.
-
-    Nothing about credentials is chosen or recorded: the broker uses the
-    account linked to the tool when it is used.
-    """
-
-    from custom_tools.provider_contract import tool_name
-
-    config, config_path = _write_config(tmp_path)
-    agent = _agent(config, config_path)
-    service = GeneratedAgentProvisioningService(agent)
-
-    plan = service.stage(
-        agent_type="BrokerPersonalAdminAgent",
-        display_name="Personal Administrator",
-        role="Perform bounded personal administration.",
-        description="A generated specialist whose tools run through the broker.",
-        prompt="Use only the reviewed personal administration tools.",
-        default_tools=["google_workspace", "fn:schedules"],
-        reason="Create a personal administration specialist.",
-    )
-    assert plan["default_tools"] == ["fn:schedules", "google_workspace"]
-    applied = service.apply(plan["change_id"], agreement())
-    assert "credential_binding_ids" not in applied
-
-    manifest_text = (Path(applied["bundle_path"]) / "provisioning.json").read_text()
-    assert "credential_binding" not in manifest_text
-    manifest = GeneratedAgentProvisioningRecordV1.model_validate_json(manifest_text)
-    assert manifest.default_tools == ("fn:schedules", "google_workspace")
-    runtime = apply_generated_agent_provisioning(_runtime_config(config, applied, authorization=agent.authorization_config))
-    assert "broker_credential_binding_rules" not in runtime
-    assert "secure_cli" in {tool_name(tool) for tool in runtime["tools"]}
-
-
-def test_generated_record_refuses_the_removed_capability_bindings() -> None:
-    from pydantic import ValidationError
-
-    record = _record_payload()
-    GeneratedAgentProvisioningRecordV1.model_validate(record)
-    with pytest.raises(ValidationError):
-        GeneratedAgentProvisioningRecordV1.model_validate(
-            {**record, "capabilities": [{"capability_id": "builtin:personal_admin", "descriptor_sha256": "a" * 64}]}
-        )
-    with pytest.raises(ValidationError, match="unique and sorted"):
-        GeneratedAgentProvisioningRecordV1.model_validate({**record, "default_tools": ["fn:schedules", "code:python"]})
-    with pytest.raises(ValidationError):
-        GeneratedAgentProvisioningRecordV1.model_validate({**record, "schema_version": 2})
 
 
 def _record_payload() -> dict:

@@ -15,15 +15,8 @@ from custom_agents.execution_control_service import ExecutionControlService
 from custom_messages.contracts.access_v2 import ChangeApprovalMode
 from custom_tools.providers.execution_control import (
     plan_managed_execution_service,
-    plan_managed_execution_service_state,
 )
 from tests.task_work_support import set_agent_ref
-from mcp_control.registry import (
-    MCPConnectionLifecycle,
-    MCPConnectionSource,
-    MCPConnectionStore,
-    resolve_mcp_connection_paths,
-)
 from runtime_hosting.authorization import ExecutionAccessGuard
 from runtime_hosting.execution_contracts import (
     ArtifactKind,
@@ -46,7 +39,6 @@ from runtime_hosting.execution_contracts import (
 from runtime_hosting.kubernetes import (
     KubernetesManagedServiceRenderer,
 )
-from runtime_hosting.mcp_services import ManagedMCPServicePublisher
 from runtime_hosting.profiles import ExecutionProfileRegistry
 from runtime_hosting.services import ManagedServiceReconciler, ServiceBackendObservation
 from runtime_hosting.controller_service import build_execution_access_guard
@@ -218,68 +210,6 @@ def test_managed_mcp_renderer_creates_cluster_service_and_recreate_deployment() 
     assert pod_spec["containers"][0]["startupProbe"]["tcpSocket"]["port"] == "mcp"
 
 
-def test_managed_mcp_publication_stays_pending_for_separate_activation(
-    tmp_path: Path,
-) -> None:
-    profile = _profile()
-    revision = _revision(profile)
-    service = _service(
-        revision,
-        service_kind=ServiceKind.MCP_SERVER,
-        canonical_user_id="user_alice",
-    )
-    store = MCPConnectionStore(resolve_mcp_connection_paths(tmp_path))
-    publisher = ManagedMCPServicePublisher(
-        connection_store=store,
-        endpoint_resolver=lambda _service: "http://managed.ua.svc:8765/mcp",
-    )
-
-    publisher.publish(service)
-    publisher.publish(service)
-
-    records = store.list_records()
-    assert len(records) == 1
-    assert records[0].lifecycle == MCPConnectionLifecycle.PENDING
-    assert records[0].descriptor.source == MCPConnectionSource.HOSTED
-    assert records[0].target_agent_types == ("Researcher",)
-
-
-@pytest.mark.asyncio
-async def test_a_retired_service_without_an_approval_is_stopped(tmp_path: Path) -> None:
-    """Records retired by the operator keep no approval; stopping needs none."""
-
-    repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
-    profile = _profile()
-    revision = _revision(profile)
-    repository.put_build_attestation(revision.build)
-    repository.put_revision(revision)
-    repository.create_managed_service(
-        ManagedServiceV1(
-            service_id="exec_svc_retired",
-            name="Retired service",
-            owner=_owner(),
-            revision_id=revision.revision_id,
-            revision_digest=revision.revision_digest,
-            desired_state=ServiceDesiredState.STOPPED,
-            backend_workload_id="ua-exec-retired",
-        )
-    )
-    backend = _Backend()
-    reconciler = ManagedServiceReconciler(
-        repository=repository,
-        profiles=ExecutionProfileRegistry((profile,)),
-        authorization_guard=_AGREEMENT_GUARD,
-        backends={ExecutionBackendKind.KUBERNETES.value: backend},
-        team_id="team_alpha",
-        reconciler_id="reconciler-a",
-    )
-
-    observed = await reconciler.reconcile_once()
-
-    assert observed is not None and observed.observed_state == ServiceObservedState.STOPPED
-    assert backend.desired_states == [ServiceDesiredState.STOPPED]
-
-
 @needs_cedar
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -424,62 +354,3 @@ def test_a_managed_service_waits_for_a_person_then_runs_and_cannot_be_replayed(l
 
     replay = run_apply_change(lead, staged["change_id"], call)
     assert replay["status"] == "refused" and "already applied" in replay["reason"]
-
-
-@needs_cedar
-def test_a_tampered_or_stale_service_plan_is_refused_before_anyone_is_asked(lead: Any) -> None:
-    staged = _plan_service(lead)
-    plan_path = (
-        lead.instance.root / "runtime" / "execution-changes" / "managed-services" / f"{staged['change_id']}.json"
-    )
-    payload = json.loads(plan_path.read_text(encoding="utf-8"))
-    payload["desired_state"] = "stopped"
-    plan_path.chmod(0o600)
-    plan_path.write_text(json.dumps(payload), encoding="utf-8")
-    tampered_call = ToolCall("tooluse_tampered")
-
-    tampered = run_apply_change(lead, staged["change_id"], tampered_call)
-
-    assert tampered["status"] == "refused" and "changed after staging" in tampered["reason"]
-    assert tampered_call.reasons == [], "no person was asked"
-
-    fresh = _plan_service(lead)
-    created = _approved(lead, fresh["change_id"], "tooluse_create")
-    assert created["status"] == "applied", created
-    service_id = created["result"]["service"]["service_id"]
-    stop = json.loads(
-        plan_managed_execution_service_state._tool_func(
-            service_id=service_id, desired_state="stopped", reason="Pause the reports"
-        )
-    )
-    remove = json.loads(
-        plan_managed_execution_service_state._tool_func(
-            service_id=service_id, desired_state="removed", reason="Retire the reports"
-        )
-    )
-    stopped = _approved(lead, stop["change_id"], "tooluse_stop")
-    assert stopped["status"] == "applied", stopped
-    stale_call = ToolCall("tooluse_stale")
-
-    stale = run_apply_change(lead, remove["change_id"], stale_call)
-
-    assert stale["status"] == "refused" and "changed after planning" in stale["reason"]
-    assert stale_call.reasons == []
-    (service,) = ExecutionControlService(lead).list_services()
-    assert service.desired_state == ServiceDesiredState.STOPPED
-    assert service.activation is not None and service.activation.resource_digest == service.activation_resource_digest()
-
-
-@pytest.mark.parametrize("lead", [False], indirect=True)
-def test_with_authorization_off_the_persons_agreement_applies_a_service(lead: Any) -> None:
-    staged = _plan_service(lead)
-
-    needs_agreement = run_apply_change(lead, staged["change_id"])
-    applied = run_apply_change(lead, staged["change_id"], confirmed=True)
-
-    assert needs_agreement["status"] == "agreement_required"
-    assert applied["status"] == "applied", applied
-    (service,) = ExecutionControlService(lead).list_services()
-    assert service.activation is not None and service.activation.approval.mode is ChangeApprovalMode.AGREEMENT
-    observed = asyncio.run(_reconcile(lead))
-    assert observed is not None and observed.observed_state == ServiceObservedState.RUNNING

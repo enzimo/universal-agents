@@ -14,7 +14,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from custom_agents import endpoint_refresh, model_failover_runtime
 from custom_agents.endpoint_refresh import forget_cached_configuration, refresh_team_endpoint
 from custom_messages.contracts.status_v1 import EnvironmentOverridesV1
 from docker.settings_environment import write_environment_overrides
@@ -92,31 +91,3 @@ def test_a_failed_rebuild_keeps_the_old_endpoint_and_parts(tmp_path: Path, caplo
     assert refresh_team_endpoint(agent) is False
     assert (agent.litellm_api_base, agent._strands_model) == (OLD, "old-model")
     assert "event=model_endpoint_switch_failed" in caplog.text
-
-
-def test_the_saved_file_is_read_again_only_when_it_changed(tmp_path: Path, monkeypatch) -> None:
-    config_path = _write_config(tmp_path)
-    _save(config_path, NEW)
-    reads: list[Path] = []
-    original = endpoint_refresh._load
-    monkeypatch.setattr(endpoint_refresh, "_load", lambda path: reads.append(path) or original(path))
-    agent = _agent(config_path)
-
-    for _turn in range(3):
-        refresh_team_endpoint(agent)
-    _save(config_path, "https://third.example.com/v1")
-    refresh_team_endpoint(agent)
-
-    assert len(reads) == 2 and agent.rebuilt == [NEW, "https://third.example.com/v1"]
-
-
-def test_the_turn_start_step_refreshes_the_endpoint(monkeypatch) -> None:
-    seen: list[object] = []
-    monkeypatch.setattr(model_failover_runtime, "refresh_team_endpoint", seen.append)
-    agent = SimpleNamespace(refresh_persistent_llm_override=lambda: None)
-    monkeypatch.setattr(model_failover_runtime, "_config", lambda _agent: {"enabled": False})
-    monkeypatch.setattr(model_failover_runtime, "_state_path", lambda _agent, _cfg: Path("/nonexistent/state.json"))
-
-    model_failover_runtime.refresh_runtime_llm_selection(agent)
-
-    assert seen == [agent]

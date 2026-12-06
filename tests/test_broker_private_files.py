@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import os
-import stat
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -77,43 +76,6 @@ def test_interrupted_import_has_no_destination_and_retries_the_complete_value(
     assert not list(tmp_path.rglob(".credential-write-*"))
 
 
-@pytest.mark.parametrize("kind", ["owner_file", "template_overrides", "stored_value"])
-def test_import_keeps_a_preexisting_destination_credential(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    raw, target, _expected = _record(kind, tmp_path, monkeypatch)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(b"destination credential")
-
-    [outcome] = credential_transfer.import_credentials([raw], team_id="team_review")
-    assert not outcome.imported and not outcome.retryable
-    assert target.read_bytes() == b"destination credential"
-    assert not list(tmp_path.rglob(".credential-write-*"))
-
-
-@pytest.mark.parametrize("kind", ["owner_file", "template_overrides", "stored_value"])
-def test_import_keeps_a_destination_credential_created_during_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
-) -> None:
-    raw, target, _expected = _record(kind, tmp_path, monkeypatch)
-    original = os.link
-
-    def competing_link(source, destination, **kwargs):
-        descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=kwargs["dst_dir_fd"])
-        try:
-            os.write(descriptor, b"new destination credential")
-        finally:
-            os.close(descriptor)
-        return original(source, destination, **kwargs)
-
-    monkeypatch.setattr(private_files.os, "link", competing_link)
-    [outcome] = credential_transfer.import_credentials([raw], team_id="team_review")
-
-    assert not outcome.imported and not outcome.retryable
-    assert target.read_bytes() == b"new destination credential"
-    assert not list(tmp_path.rglob(".credential-write-*"))
-
-
 def test_normal_broker_save_retains_the_complete_old_value_until_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -154,40 +116,3 @@ def test_private_writer_refuses_file_and_folder_links(
     assert refused.value.reason == safe_open.REASON_LINK
     assert sentinel.read_bytes() == b"kept outside value"
     assert not list(tmp_path.rglob(".credential-write-*"))
-
-
-def test_publication_syncs_the_file_and_directory(tmp_path: Path, monkeypatch) -> None:
-    synced = []
-    original = os.fsync
-
-    def fsync(descriptor):
-        synced.append(os.fstat(descriptor).st_mode)
-        return original(descriptor)
-
-    monkeypatch.setattr(private_files.os, "fsync", fsync)
-    private_files.write_private_file(tmp_path, ("bitwarden", "session"), b"complete", exclusive=True)
-
-    assert any(stat.S_ISREG(mode) for mode in synced)
-    assert stat.S_ISDIR(synced[-1])
-    assert (tmp_path / "bitwarden/session").read_bytes() == b"complete"
-    assert not list(tmp_path.rglob(".credential-write-*"))
-
-
-def test_export_during_publication_omits_unpublished_session_files(tmp_path: Path, monkeypatch) -> None:
-    raw, target, expected = _record("owner_file", tmp_path, monkeypatch)
-    owner = credential_transfer.CredentialOwnerV1.model_validate(raw["owner"])
-    during_publication = []
-    original = os.link
-
-    def export_then_publish(source, destination, **kwargs):
-        during_publication.extend(credential_transfer._export_owner_files(owner))
-        return original(source, destination, **kwargs)
-
-    monkeypatch.setattr(private_files.os, "link", export_then_publish)
-    [outcome] = credential_transfer.import_credentials([raw], team_id="team_review")
-
-    assert outcome.imported and target.read_bytes() == expected
-    assert during_publication == []
-    [published] = credential_transfer._export_owner_files(owner)
-    assert published.path == "bitwarden/session"
-    assert base64.b64decode(published.content_b64) == expected

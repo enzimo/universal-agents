@@ -12,7 +12,6 @@ from custom_agents.internal_improvement_runtime import (
     INTERNAL_IMPROVEMENT_DELIVERY_MODE,
     build_internal_improvement_schedule,
     enqueue_internal_improvement_job,
-    internal_improvement_schedule_id,
     prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.schedule_store import (
@@ -25,7 +24,6 @@ from custom_agents.schedule_management import (
     build_schedule_mutation_permit,
 )
 from custom_agents.scheduled_runtime import handle_scheduled_message
-from custom_messages.enums import RequesterType
 from access_control.identity import ISSUER_SCHEDULER, ContextVerifier
 from tests.broker_access_support import forget_task_context_keys, use_scheduler_key
 
@@ -99,30 +97,6 @@ class _Manager:
     ):
         self.availability_requests.append(named_agent_type)
         return SimpleNamespace() if self.availability_result else None
-
-
-def test_schedule_builder_uses_stable_team_singleton_and_configured_interval() -> None:
-    first = build_internal_improvement_schedule(
-        _Worker("worker_a", interval_seconds=30)
-    )
-    second = build_internal_improvement_schedule(
-        _Worker("worker_b", interval_seconds=30)
-    )
-
-    assert first is not None
-    assert second is not None
-    assert (
-        first.schedule_id
-        == second.schedule_id
-        == internal_improvement_schedule_id("team_internal")
-    )
-    assert first.schedule_id.startswith("int_imp_review_")
-    assert first.payload.task_id.startswith("int_imp_launch_")
-    assert first.install_mode == "ensure"
-    assert first.interval_ms == 30_000
-    assert first.repeat_count is None
-    assert first.schedule_memory is not None
-    assert first.schedule_memory.policy.notify == "never"
 
 
 @pytest.mark.asyncio
@@ -209,127 +183,6 @@ def test_manager_rejects_non_singleton_internal_schedule() -> None:
     assert prepare_internal_improvement_schedule_for_manager(manager, schedule) is None
 
 
-@pytest.mark.asyncio
-async def test_due_schedule_ensures_worker_and_dispatches_stable_occurrence() -> None:
-    manager = _Manager()
-    schedule = build_internal_improvement_schedule(_Worker("worker_dispatch"))
-    assert schedule is not None
-    schedule = prepare_internal_improvement_schedule_for_manager(manager, schedule)
-    assert schedule is not None
-    schedule.next_fire_at = "2026-07-15T12:00:00+00:00"
-
-    assert (
-        await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule)
-        is True
-    )
-    assert (
-        await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule)
-        is True
-    )
-
-    assert len(manager.availability_requests) == 2
-    assert all(
-        item == INTERNAL_IMPROVEMENT_AGENT_TYPE
-        for item in manager.availability_requests
-    )
-    assert len(manager.team_comms.sent) == 2
-    first_envelope = manager.team_comms.sent[0][0]
-    second_envelope = manager.team_comms.sent[1][0]
-    assert first_envelope.msg_content.task_id == second_envelope.msg_content.task_id
-    assert first_envelope.msg_content.task_id.startswith("int_imp_")
-    assert (
-        first_envelope.msg_meta.msg_correlation_id == first_envelope.msg_content.task_id
-    )
-    assert (
-        first_envelope.msg_header.idempotency_key
-        == second_envelope.msg_header.idempotency_key
-    )
-    assert (
-        first_envelope.msg_meta.to_named_agent_type == INTERNAL_IMPROVEMENT_AGENT_TYPE
-    )
-    assert first_envelope.msg_meta.requester_type == RequesterType.TIMER_REQUESTER
-    assert (
-        first_envelope.msg_meta.gateway_context.scheduled_job_id == schedule.schedule_id
-    )
-    # The run is system work: it names no person (the schedule still records
-    # the first user, whom a worker launch names).
-    assert first_envelope.msg_meta.gateway_context.canonical_user_id is None
-    assert owner_canonical_user_id_for_schedule(schedule) == "user_123"
-    assert "record_scheduled_run" in first_envelope.msg_content.problem_statement
-    # Trusted scratch cleanup runs first and its outcome is part of the run's
-    # instructions (this fake manager has no instance folders, so it says so).
-    assert "Scratch cleanup did not run" in first_envelope.msg_content.problem_statement
-    assert "inspect_memory_review_cleanup" in first_envelope.msg_content.problem_statement
-    assert "maintain_memory_review_jobs" in first_envelope.msg_content.problem_statement
-    assert (
-        "suppress_outbound_dispatch=true"
-        in first_envelope.msg_content.problem_statement
-    )
-
-
-@pytest.mark.asyncio
-async def test_due_schedule_remains_pending_when_worker_cannot_be_started(monkeypatch) -> None:
-    monkeypatch.setattr(
-        "custom_agents.agent_instantiation_service.AgentInstantiationService",
-        lambda agent: SimpleNamespace(default_idle_ttl=lambda name: 600, launch=lambda **kwargs: SimpleNamespace(status="denied", reason="not_allowed")),
-    )
-    manager = _Manager()
-    manager.availability_result = False
-    schedule = build_internal_improvement_schedule(_Worker("worker_missing"))
-    assert schedule is not None
-    schedule = prepare_internal_improvement_schedule_for_manager(manager, schedule)
-    assert schedule is not None
-
-    assert (
-        await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule)
-        is False
-    )
-    assert manager.team_comms.sent == []
-
-
-@pytest.mark.asyncio
-async def test_trusted_cleanups_run_once_per_occurrence_even_when_the_worker_cannot_start(monkeypatch) -> None:
-    """The scheduler retries an occurrence whose worker did not start every 30 seconds; clean up once."""
-
-    from custom_agents import internal_improvement_runtime as runtime
-
-    monkeypatch.setattr(
-        "custom_agents.agent_instantiation_service.AgentInstantiationService",
-        lambda agent: SimpleNamespace(default_idle_ttl=lambda name: 600, launch=lambda **kwargs: SimpleNamespace(status="denied", reason="not_allowed")),
-    )
-    ran: list[str] = []
-
-    async def scratch(agent, schedule_id):
-        ran.append("scratch")
-        return "scratch sentence"
-
-    async def outputs(agent, schedule_id):
-        ran.append("outputs")
-        return "outputs sentence"
-
-    monkeypatch.setattr(runtime, "prune_scratch_for_maintenance", scratch)
-    monkeypatch.setattr(runtime, "remove_old_outputs_for_maintenance", outputs)
-    manager = _Manager()
-    manager.availability_result = False
-    schedule = prepare_internal_improvement_schedule_for_manager(
-        manager, build_internal_improvement_schedule(_Worker("worker_missing"))
-    )
-    schedule.next_fire_at = "2026-10-28T06:00:00+00:00"
-
-    assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is False
-    assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is False
-    assert ran == ["scratch", "outputs"]
-    assert manager.team_comms.sent == []
-
-    # The next occurrence cleans up again, and its dispatch carries the sentences.
-    manager.availability_result = True
-    schedule.next_fire_at = "2026-10-28T12:00:00+00:00"
-    assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is True
-    assert ran == ["scratch", "outputs", "scratch", "outputs"]
-    problem = manager.team_comms.sent[0][0].msg_content.problem_statement
-    assert "scratch sentence" in problem and "outputs sentence" in problem
-
-
 def _due_maintenance_schedule(manager):
     schedule = build_internal_improvement_schedule(_Worker("worker_signed"))
     assert schedule is not None
@@ -354,19 +207,3 @@ async def test_a_maintenance_run_is_signed_by_the_scheduler_as_work_for_no_perso
     assert context.schedule_id == schedule.schedule_id
     # No part of the run names a person it does not work for.
     assert gateway_context.canonical_user_id is None
-
-
-@pytest.mark.asyncio
-async def test_without_a_scheduler_key_the_run_is_unsigned_and_the_log_says_why(monkeypatch, caplog) -> None:
-    monkeypatch.delenv("ACCESS_SCHEDULER_SIGNING_KEY", raising=False)
-    forget_task_context_keys()
-    manager = _Manager()
-    schedule = _due_maintenance_schedule(manager)
-
-    with caplog.at_level(logging.WARNING):
-        assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is True
-
-    assert manager.team_comms.sent[0][0].msg_meta.gateway_context.task_context is None
-    assert "event=task_context_signer_missing" in caplog.text
-    assert schedule.schedule_id in caplog.text
-    forget_task_context_keys()

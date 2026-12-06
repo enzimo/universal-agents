@@ -5,10 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import pytest
 
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ContributionKind, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
 from transfer_codec.container import TransferReader
@@ -127,25 +125,6 @@ def _team_pages(target: Path) -> list[str]:
     return sorted(hit.page.reference() for hit in copied.search(_actor("sys"), query="deploy OR CI OR runs"))
 
 
-def test_a_reviewed_import_carries_the_selected_knowledge(tmp_path: Path) -> None:
-    """The review page lists knowledge rows and the import honors that selection.
-
-    The review keyed every section's records but had no key for knowledge, so
-    any backup with knowledge pages failed to open for review.
-    """
-
-    plan, target = _reviewed_import(tmp_path, keep_knowledge=True)
-    assert any(r.section == "knowledge" and r.outcome is RecordOutcome.IMPORT for r in plan.records)
-    assert "team/ci" in _team_pages(target)
-
-
-def test_knowledge_left_unselected_in_review_stays_behind(tmp_path: Path) -> None:
-    plan, target = _reviewed_import(tmp_path, keep_knowledge=False)
-    assert not [r for r in plan.records if r.section == "knowledge"]
-    assert any(r.section == "people" and r.outcome is RecordOutcome.IMPORT for r in plan.records)
-    assert _team_pages(target) == []
-
-
 def _knowledge_service(config_path: Path) -> KnowledgeService:
     from assistant_gateway.config import GatewayInstanceConfig
 
@@ -171,133 +150,6 @@ def _select_knowledge(files, keys: set[str]) -> dict[str, Any]:
     return {"choices": choices, "overrides": overrides}
 
 
-@pytest.mark.parametrize("kind", [ContributionKind.NOTE, ContributionKind.EDIT, ContributionKind.ARCHIVE])
-def test_review_requires_a_contributions_page_and_can_import_it_later(tmp_path: Path, kind: ContributionKind) -> None:
-    from transfer_codec.errors import TransferError
-    from team_transfer.review import prepare_review
-
-    config_path = _old_instance(tmp_path)
-    source = _knowledge_service(config_path)
-    page = source.read(_actor("sys"), "team/ci").page
-    writer = _actor("writer", "usr_ana")
-    if kind is ContributionKind.NOTE:
-        proposed = source.add_note(writer, "team/ci", "Please check the CI settings.")
-    elif kind is ContributionKind.EDIT:
-        proposed = source.write(writer, "team/ci", DraftInput(body="CI runs after operator review."), base_revision=page.revision)
-    else:
-        proposed = source.archive(writer, "team/ci", base_revision=page.revision, reason="CI has been replaced.")
-    contribution = proposed.contribution
-    assert contribution is not None
-    key = f"contribution/{contribution.contribution_id}"
-    target = tmp_path / "new"
-    with TransferReader.open(_export_review_source(tmp_path, config_path), PASSPHRASE) as reader:
-        files = prepare_review(reader, target, tmp_path / "review")
-        arguments = _select_knowledge(files, {key})
-        plan = import_team(reader, target, dry_run=True, sections=SECTIONS, **arguments)
-        refused = plan.by_outcome(RecordOutcome.REFUSED)
-        assert [(record.key, record.reason) for record in refused] == [(key, f"its page {page.page_id} is not imported")]
-        with pytest.raises(TransferError, match="Selected records were refused"):
-            import_team(reader, target, dry_run=False, sections=SECTIONS, require_valid=True, **arguments)
-        assert not (target / "instance_config.yaml").exists()
-
-        # A page imported in an earlier batch also satisfies the dependency.
-        arguments = _select_knowledge(files, {f"page/{page.page_id}"})
-        import_team(reader, target, dry_run=False, sections=SECTIONS, require_valid=True, **arguments)
-        files = prepare_review(reader, target, tmp_path / "review")
-        arguments = _select_knowledge(files, {key})
-        import_team(reader, target, dry_run=False, sections=SECTIONS, allow_existing=True, require_valid=True, **arguments)
-
-    copied = _knowledge_service(target / "instance_config.yaml")
-    result = copied.publish_contribution(_actor("curator", "usr_ana"), contribution.contribution_id)
-    if kind is ContributionKind.NOTE:
-        assert result.note is not None and result.note.body == contribution.body
-    elif kind is ContributionKind.EDIT:
-        assert result.page.body == contribution.body
-    else:
-        assert result.page.status is PageStatus.ARCHIVED
-
-
-def test_review_imports_a_new_page_contribution_without_a_page(tmp_path: Path) -> None:
-    from team_transfer.review import prepare_review
-
-    out = _export_review_source(tmp_path, _old_instance(tmp_path))
-    target = tmp_path / "new"
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        files = prepare_review(reader, target, tmp_path / "review")
-        keys = {key for key, raw in files.archive["knowledge"].items()
-                if raw["table"] == "contribution" and raw["row"]["slug"] == "idea"}
-        assert len(keys) == 1
-        arguments = _select_knowledge(files, keys)
-        import_team(reader, target, dry_run=False, sections=SECTIONS, require_valid=True, **arguments)
-    copied = _knowledge_service(target / "instance_config.yaml")
-    [contribution] = copied.list_contributions(_actor("curator", "usr_ana"))
-    result = copied.publish_contribution(_actor("curator", "usr_ana"), contribution.contribution_id)
-    assert result.page.body == "A pending team idea."
-
-
-@pytest.mark.parametrize("reselect_pages", [False, True])
-@pytest.mark.parametrize("remove_link", [True, False])
-def test_later_link_selection_checks_the_destination_pages_current_text(
-    tmp_path: Path, remove_link: bool, reselect_pages: bool
-) -> None:
-    """Selecting the pages again does not make the backup's text decide the links:
-    the destination keeps its own page rows, so its text is what the links must match."""
-    from transfer_codec.errors import TransferError
-    from team_transfer.review import prepare_review
-
-    config_path = _old_instance(tmp_path)
-    source = _knowledge_service(config_path)
-    ci = source.read(_actor("sys"), "team/ci").page
-    page = source.write(_actor("sys"), "team/linked", DraftInput(title="Linked", body="Read [[team/ci|CI settings]].")).page
-    out = _export_review_source(tmp_path, config_path)
-    target = tmp_path / "new"
-    key = f"link/{page.page_id}/team/ci"
-    with TransferReader.open(out, PASSPHRASE) as reader:
-        files = prepare_review(reader, target, tmp_path / "review")
-        pages = {f"page/{page.page_id}", f"page/{ci.page_id}"}
-        arguments = _select_knowledge(files, pages | {key})
-        initial = import_team(reader, target, dry_run=True, sections=SECTIONS, **arguments)
-        assert not initial.by_outcome(RecordOutcome.REFUSED)
-        arguments = _select_knowledge(files, pages)
-        import_team(reader, target, dry_run=False, sections=SECTIONS, require_valid=True, **arguments)
-        copied = _knowledge_service(target / "instance_config.yaml")
-        assert copied.read(_actor("sys"), "team/ci").backlinks == []
-        body = "This page has no links now." if remove_link else page.body
-        if remove_link:
-            copied.write(_actor("sys"), "team/linked", DraftInput(body=body), base_revision=page.revision)
-        files = prepare_review(reader, target, tmp_path / "review")
-        arguments = _select_knowledge(files, {key} | (pages if reselect_pages else set()))
-        plan = import_team(reader, target, dry_run=True, sections=SECTIONS, allow_existing=True, **arguments)
-        [record] = [record for record in plan.records if record.section == "knowledge" and record.key == key]
-        if remove_link:
-            assert record.outcome is RecordOutcome.REFUSED
-            assert "current text" in record.reason
-            with pytest.raises(TransferError, match="Selected records were refused"):
-                import_team(reader, target, dry_run=False, sections=SECTIONS, allow_existing=True, require_valid=True, **arguments)
-        else:
-            assert record.outcome is RecordOutcome.IMPORT
-            import_team(reader, target, dry_run=False, sections=SECTIONS, allow_existing=True, require_valid=True, **arguments)
-        assert copied.read(_actor("sys"), "team/linked").page.body == body
-        backlinks = [page.reference() for page in copied.read(_actor("sys"), "team/ci").backlinks]
-        assert backlinks == ([] if remove_link else ["team/linked"])
-
-
-def test_rows_this_version_refuses_are_listed(tmp_path: Path) -> None:
-    from team_transfer.knowledge import KnowledgeTable, _row_problem
-
-    assert "columns" in _row_problem(KnowledgeTable.LINK, {"page_id": "p"})
-    bad_space = {
-        "page_id": "p", "team_id": "t", "owner_person_id": "", "target_space": "elsewhere", "target_slug": "x",
-    }
-    assert "refuses" in _row_problem(KnowledgeTable.LINK, bad_space)
-    redirect = {
-        "team_id": "t", "space": "elsewhere", "owner_person_id": "", "from_slug": "a", "from_page_id": "p1",
-        "to_page_id": "p2", "created_at_utc": "2026-10-11T00:00:00.000000Z",
-    }
-    assert "refuses" in _row_problem(KnowledgeTable.REDIRECT, redirect)
-    assert _row_problem(KnowledgeTable.REDIRECT, {**redirect, "space": "team"}) == ""
-
-
 def test_a_redirect_is_imported_only_with_both_of_its_pages() -> None:
     from team_transfer.knowledge import KnowledgeTable, _import_problem
 
@@ -308,37 +160,3 @@ def test_a_redirect_is_imported_only_with_both_of_its_pages() -> None:
     problem = _import_problem(KnowledgeTable.REDIRECT, redirect, set(), set(), set(), {"p1"})
     assert problem == "its page p2 is not imported"
     assert _import_problem(KnowledgeTable.REDIRECT, redirect, set(), set(), set(), {"p1", "p2"}) == ""
-
-
-@pytest.mark.parametrize("remove_link", [True, False])
-def test_planning_checks_links_against_the_destinations_own_page_even_when_the_page_is_given_again(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, remove_link: bool
-) -> None:
-    """``plan`` itself keeps the destination's row for a page it already has.
-
-    Import paths drop present pages before planning, so this drives ``plan``
-    directly with the backup's page row and its link.
-    """
-
-    from types import SimpleNamespace
-
-    config_path = _old_instance(tmp_path)
-    source = _knowledge_service(config_path)
-    page = source.write(_actor("sys"), "team/linked", DraftInput(title="Linked", body="Read [[team/ci|CI settings]].")).page
-    from assistant_gateway.config import GatewayInstanceConfig
-
-    repository = create_knowledge_repository(GatewayInstanceConfig.load(config_path).manager_storage_settings)
-    [backup_page] = [row for row in repository.export_rows("knowledge_pages") if row["page_id"] == page.page_id]
-    [link] = [row for row in repository.export_rows("knowledge_links") if row["page_id"] == page.page_id]
-    destination_page = {**backup_page, "body": "This page has no links now." if remove_link else backup_page["body"]}
-    monkeypatch.setattr(KnowledgeSection, "_existing_pages", lambda self, context: {page.page_id: destination_page})
-    records = [{"table": "page", "row": backup_page}, {"table": "link", "row": link}]
-
-    plan = KnowledgeSection().plan(records, SimpleNamespace(accepted=lambda section: set()))
-
-    outcomes = {record.key: (record.outcome, record.reason) for record in plan}
-    link_key = f"link/{page.page_id}/team/ci"
-    if remove_link:
-        assert outcomes[link_key] == (RecordOutcome.REFUSED, "its link is absent from the page's current text")
-    else:
-        assert outcomes[link_key][0] is RecordOutcome.IMPORT

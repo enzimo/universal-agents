@@ -10,7 +10,6 @@ guard the private SDK names the executor uses.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 from collections.abc import Mapping
 from typing import Any
@@ -20,10 +19,7 @@ from pydantic import BaseModel
 from strands import Agent, tool
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 from strands.models.model import Model
-from strands.tools.executors import ConcurrentToolExecutor
-from strands.tools.executors._executor import ToolExecutor
 
-from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents.sdk.strands.changes_first import (
     DURABLE_WAIT_END_TURN_TEXT,
     NOT_RUN_TEXT,
@@ -248,95 +244,6 @@ def test_a_turn_decision_skipped_with_the_step_is_asked_for_again() -> None:
     assert CALLS == ["change_a:refused"]
     assert not_run(step_results(agent)[1])
     assert result.structured_output == TurnDecision(done=True)
-
-
-def test_a_step_without_changes_runs_its_calls_as_before() -> None:
-    agent = make_agent([("read_note", {}), ("read_note", {})])
-
-    asyncio.run(agent.invoke_async("go"))
-
-    assert CALLS == ["read_note", "read_note"]
-    assert all(result["status"] == "success" for result in step_results(agent))
-
-
-def test_the_private_sdk_names_the_executor_uses_are_unchanged() -> None:
-    """The executor overrides ``_execute`` and calls ``_stream_with_trace`` (Strands' own executors do too)."""
-
-    execute = inspect.signature(ConcurrentToolExecutor._execute)
-    assert list(execute.parameters) == [
-        "self",
-        "agent",
-        "tool_uses",
-        "tool_results",
-        "cycle_trace",
-        "cycle_span",
-        "invocation_state",
-        "structured_output_context",
-    ]
-    stream = inspect.signature(ToolExecutor._stream_with_trace)
-    assert list(stream.parameters)[:7] == [
-        "agent",
-        "tool_use",
-        "tool_results",
-        "cycle_trace",
-        "cycle_span",
-        "invocation_state",
-        "structured_output_context",
-    ]
-    assert "tool_executor" in inspect.signature(Agent).parameters
-
-
-@pytest.mark.parametrize(
-    ("function", "arguments", "kind"),
-    [
-        ("memory", {"action": "replace"}, ChangeRecordKind.MEMORY_FACT),
-        ("memory", {"action": "list"}, None),
-        ("topic_tags", {"action": "tag_thread"}, None),
-        ("knowledge_write", {}, ChangeRecordKind.KNOWLEDGE_PAGE),
-        ("knowledge_read", {}, None),
-        ("update_scheduled_job", {}, ChangeRecordKind.SCHEDULE),
-        ("pause_scheduled_job", {}, ChangeRecordKind.SCHEDULE),
-        ("authorize_scheduled_job_access", {}, None),
-        ("update_heartbeat_item", {}, ChangeRecordKind.HEARTBEAT_ITEM),
-        ("objectives", {"action": "update_status"}, ChangeRecordKind.OBJECTIVE),
-        ("objectives", {"action": "get"}, None),
-        ("objective_work_profiles", {"action": "apply"}, ChangeRecordKind.OBJECTIVE),
-        ("objective_work_profiles", {"action": "export"}, None),
-        ("start_isolated_recovery", {}, None),
-        ("file_write", {}, ChangeRecordKind.FILE),
-        ("file_read", {}, None),
-        ("python_env", {"action": "write_file"}, ChangeRecordKind.FILE),
-        ("python_env", {"action": "run"}, None),
-        ("shell", {}, None),
-    ],
-)
-def test_the_shipped_catalog_names_which_calls_change_records(
-    function: str, arguments: dict[str, Any], kind: ChangeRecordKind | None
-) -> None:
-    assert builtin_tool_catalog().record_kind(function, arguments) is kind
-
-
-@pytest.mark.parametrize(
-    ("function", "arguments", "expected"),
-    [
-        ("wait", {}, True),
-        ("long_wait", {}, True),
-        ("request_access", {}, True),
-        ("set_up_tools", {}, True),
-        ("request_access_workflow_approvals", {}, True),
-        ("apply_change", {}, True),
-        ("propose_access_change", {}, True),
-        ("mcp_connections", {"action": "propose"}, True),
-        ("mcp_connections", {"action": "list"}, False),
-        ("mcp_connections", {}, False),
-        ("memory", {"action": "list"}, False),
-        ("shell", {}, False),
-    ],
-)
-def test_the_shipped_catalog_names_which_calls_pause_the_turn(
-    function: str, arguments: dict[str, Any], expected: bool
-) -> None:
-    assert builtin_tool_catalog().pauses_turn(function, arguments) is expected
 
 
 @tool

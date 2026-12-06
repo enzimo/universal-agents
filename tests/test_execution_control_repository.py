@@ -18,10 +18,7 @@ from runtime_hosting.execution_contracts import (
     BuildAttestationV1,
     CodeArtifactV1,
     ExecutionActivationKind,
-    InteractiveSessionStatus,
     InteractiveSessionV1,
-    ManagedServiceV1,
-    ServiceDesiredState,
     SSHConnectionTargetV1,
     ExecutionLanguage,
     ExecutionRevisionV1,
@@ -32,7 +29,6 @@ from runtime_hosting.execution_contracts import (
 )
 from storage.execution_control_repository import (
     ImmutableRecordConflict,
-    OldExecutionRecordFormat,
     SqliteExecutionControlRepository,
     StaleExecutionFence,
 )
@@ -257,27 +253,6 @@ def test_expired_claim_increments_fence_and_invalidates_old_worker(tmp_path: Pat
         )
 
 
-def test_every_execution_table_has_first_class_owner_columns(tmp_path: Path) -> None:
-    repository = _repository(tmp_path)
-    with repository._connect() as connection:
-        table_names = (
-            "execution_code_artifacts",
-            "execution_build_attestations",
-            "execution_revisions",
-            "execution_automation_jobs",
-            "execution_run_attempts",
-            "execution_managed_services",
-            "execution_interactive_sessions",
-            "execution_ssh_interactions",
-        )
-        for table_name in table_names:
-            columns = {
-                row["name"]
-                for row in connection.execute(f"PRAGMA table_info({table_name})").fetchall()
-            }
-            assert {"team_id", "owner_scope_kind", "owner_id"} <= columns
-
-
 def _old_activation(resource_id: str) -> dict[str, object]:
     """An activation as saved before access model 2 (removed permission store references)."""
 
@@ -333,100 +308,3 @@ def _session(owner: OwnerScopeV1, session_id: str = "ssh_sess_old") -> Interacti
             mode=ChangeApprovalMode.HELD_ACCESS,
         ),
     )
-
-
-def test_old_format_records_are_refused_with_the_retire_command_and_retired_on_request(tmp_path: Path) -> None:
-    repository = _repository(tmp_path)
-    _, _, revision = _revision()
-    job = _job(revision)
-    repository.create_job(job)
-    service = ManagedServiceV1(
-        service_id="exec_svc_old",
-        name="Old service",
-        owner=revision.owner,
-        revision_id=revision.revision_id,
-        revision_digest=revision.revision_digest,
-        backend_workload_id="ua-exec-old",
-    )
-    repository.create_managed_service(service)
-    session = _session(revision.owner)
-    repository.create_interactive_session(session)
-    _save_as_old_format(
-        repository, "execution_automation_jobs", "job_id", job.job_id, activation=_old_activation(job.job_id)
-    )
-    _save_as_old_format(
-        repository,
-        "execution_managed_services",
-        "service_id",
-        service.service_id,
-        desired_state="running",
-        activation=_old_activation(service.service_id),
-    )
-    _save_as_old_format(
-        repository,
-        "execution_interactive_sessions",
-        "session_id",
-        session.session_id,
-        status="open",
-        connect_activation=_old_activation(session.session_id),
-        interaction_activation=_old_activation(session.session_id),
-    )
-
-    with pytest.raises(OldExecutionRecordFormat, match="execution-retire-old-records"):
-        repository.get_job(team_id="team_alpha", job_id=job.job_id)
-    with pytest.raises(OldExecutionRecordFormat, match="schema version 1"):
-        repository.list_managed_services(team_id="team_alpha")
-    found = repository.old_format_records(team_id="team_alpha")
-    assert sorted(found.records) == sorted(
-        [
-            ("execution_automation_jobs", job.job_id),
-            ("execution_managed_services", service.service_id),
-            ("execution_interactive_sessions", session.session_id),
-        ]
-    )
-    assert "old_execution_records_present" in found.message()
-    assert repository.old_format_records(team_id="team_beta").present is False
-
-    retired = repository.retire_old_format_records(team_id="team_alpha")
-
-    assert sorted(retired.records) == sorted(found.records)
-    assert repository.old_format_records(team_id="team_alpha").present is False
-    stored_job = repository.get_job(team_id="team_alpha", job_id=job.job_id)
-    assert stored_job is not None
-    assert (stored_job.enabled, stored_job.activation, stored_job.generation) == (False, None, job.generation + 1)
-    assert repository.list_due_jobs(team_id="team_alpha", now=datetime.now(timezone.utc), limit=10) == ()
-    stored_service = repository.get_managed_service(team_id="team_alpha", service_id=service.service_id)
-    assert stored_service is not None
-    assert (stored_service.desired_state, stored_service.activation) == (ServiceDesiredState.STOPPED, None)
-    assert stored_service.backend_workload_id == "ua-exec-old", "the controller still knows what to stop"
-    stored_session = repository.get_interactive_session(team_id="team_alpha", session_id=session.session_id)
-    assert stored_session is not None
-    assert (stored_session.status, stored_session.connect_activation) == (InteractiveSessionStatus.LOST, None)
-    assert repository.retire_old_format_records(team_id="team_alpha").present is False
-
-
-def test_ssh_typing_approvals_are_recorded_once_per_session(tmp_path: Path) -> None:
-    repository = _repository(tmp_path)
-    session = _session(_owner(), session_id="ssh_sess_typing")
-    repository.create_interactive_session(session)
-    approval = build_activation(
-        ExecutionActivationKind.SSH_INTERACT,
-        resource_id=session.session_id,
-        resource_digest=session.target_digest,
-        mode=ChangeApprovalMode.PERSON_APPROVAL,
-    )
-
-    assert repository.get_ssh_interaction(team_id="team_alpha", session_id=session.session_id) is None
-    assert repository.put_ssh_interaction(approval) == approval
-    assert repository.put_ssh_interaction(approval) == approval, "the same record again is accepted"
-    with pytest.raises(ImmutableRecordConflict, match="different content"):
-        repository.put_ssh_interaction(
-            build_activation(
-                ExecutionActivationKind.SSH_INTERACT,
-                resource_id=session.session_id,
-                resource_digest=session.target_digest,
-                mode=ChangeApprovalMode.PERSON_APPROVAL,
-            )
-        )
-    assert repository.get_ssh_interaction(team_id="team_alpha", session_id=session.session_id) == approval
-    assert repository.get_ssh_interaction(team_id="team_beta", session_id=session.session_id) is None

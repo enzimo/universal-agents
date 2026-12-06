@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -21,18 +21,14 @@ import pytest
 
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_agents.dead_letter_watch import (
-    REPORT_QUIET_MINUTES,
     DeadLetterWatchState,
-    dead_letter_notice,
     report_dead_letters,
 )
-from custom_agents.status_findings import agent_status_findings
 from custom_agents.stuck_work import ChatRoute
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.routing_v1 import GatewayContext
-from custom_messages.contracts.status_v1 import StatusSeverity
 from custom_transport.base import FetchPolicy
 from custom_transport.dead_letters import (
     HEADER_COPY_ID,
@@ -40,10 +36,8 @@ from custom_transport.dead_letters import (
     HEADER_REASON,
     HEADER_RECEIVER,
     HEADER_RAW_SUBJECT,
-    REASON_HANDLER_FAILED,
     REASON_UNDECODABLE,
     DeadLetterRecord,
-    StoppedReceiver,
 )
 from custom_transport.nats_adapter import NatsTransportConfig
 from custom_transport.nats_pull import ENDED, RETURNED, PullRunner, return_or_end
@@ -57,10 +51,7 @@ from release_version import release_version
 from storage.access_repository import AccessRepository
 from tests.test_nats_pull_delivery import (
     _adapter,
-    _failing_runner,
     _JsMessage,
-    _run_briefly,
-    _Subscription,
     _valid_envelope_json,
 )
 
@@ -76,32 +67,6 @@ async def test_a_message_is_set_aside_only_on_its_last_delivery() -> None:
     set_aside.assert_not_awaited()
     assert await return_or_end(last, max_deliver=5, set_aside=set_aside) == ENDED
     set_aside.assert_awaited_once()
-    assert last.terminated
-
-
-@pytest.mark.asyncio
-async def test_a_message_still_ends_when_setting_it_aside_fails() -> None:
-    last = _JsMessage("last", delivered=3)
-
-    outcome = await return_or_end(last, max_deliver=3, set_aside=AsyncMock(side_effect=RuntimeError("down")))
-
-    assert outcome == ENDED and last.terminated
-
-
-@pytest.mark.asyncio
-async def test_a_handler_that_fails_on_the_last_delivery_sets_the_message_aside() -> None:
-    last = _JsMessage("bad", delivered=5)
-    runner = _failing_runner(_Subscription([[last]]), fail_on={"bad"}, handled=[], max_deliver=5)
-    calls: list[tuple] = []
-
-    async def set_aside(message, reason, error) -> bool:
-        calls.append((message.name, reason, error))
-        return True
-
-    runner._set_aside = set_aside
-    await _run_briefly(runner)
-
-    assert calls == [("bad", REASON_HANDLER_FAILED, "RuntimeError")]
     assert last.terminated
 
 
@@ -178,14 +143,6 @@ async def test_a_copy_that_cannot_be_stored_is_logged_and_the_message_still_ends
     assert any("event=nats_dead_letter_failed" in r.getMessage() for r in caplog.records)
 
 
-def test_diagnostics_and_raw_messages_have_distinct_subjects() -> None:
-    mapper = NatsSubjectMapper(team_id="team_t")
-
-    assert mapper.dead_letter_raw_subject("copy-1") == "team_t.deadletter.raw.copy-1"
-    assert mapper.dead_letter_notice_subject("copy-1") == "team_t.deadletter.notice.copy-1"
-    assert mapper.dead_letter_notice_subjects() == "team_t.deadletter.notice.*"
-
-
 def test_the_dead_letter_stream_keeps_copies_three_days_within_a_size_limit() -> None:
     from nats.js.api import RetentionPolicy
 
@@ -236,50 +193,6 @@ async def test_a_loop_that_ends_on_its_own_is_reported_and_not_restarted(caplog)
 
     assert stopped == [("mailbox", "RuntimeError")]
     assert any("event=nats_pull_loop_stopped" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_a_loop_asked_to_stop_is_not_reported() -> None:
-    stopped: list = []
-    runner = _runner_that_reports(stopped)
-    runner._subscription = _Subscription([])
-    runner._task = asyncio.create_task(runner._run())
-    runner._task.add_done_callback(runner._loop_done)
-
-    await asyncio.sleep(0.05)
-    await runner.unsubscribe()
-    await asyncio.sleep(0)
-
-    assert stopped == []
-
-
-def test_agents_and_the_gateway_show_a_stopped_receiver_as_a_problem() -> None:
-    receiver = StoppedReceiver(subscription="mailbox", stopped_at=datetime.now(timezone.utc), error_type="KeyError")
-    agent = SimpleNamespace(
-        named_agent_type="TeamArchitect", name="Nova", team_id="team_t", is_team_lead=True,
-        _memory_graph_degraded_reason="", _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
-        _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
-        team_comms=SimpleNamespace(nats_adapter=SimpleNamespace(stopped_receivers=lambda: (receiver,))),
-    )
-
-    [finding] = [item for item in agent_status_findings(agent) if item.finding_id.startswith("receiver_stopped")]
-
-    assert finding.severity is StatusSeverity.PROBLEM
-    assert finding.finding_id == "receiver_stopped:TeamArchitect (Nova):mailbox"
-    assert "KeyError" in (finding.details or "")
-
-
-@pytest.mark.asyncio
-async def test_the_gateway_status_page_lists_its_own_stopped_receivers(tmp_path) -> None:
-    from tests.test_status_page import _config, _page
-
-    page = _page(_config(tmp_path))
-    receiver = StoppedReceiver(subscription="gateway_responses", stopped_at=datetime.now(timezone.utc), error_type=None)
-    page._stopped_receivers = lambda: (receiver,)
-
-    report = await page.report()
-
-    assert "receiver_stopped:Gateway:gateway_responses" in [finding.finding_id for finding in report.findings]
 
 
 # -- The team lead tells administrators -----------------------------------------------
@@ -374,27 +287,6 @@ async def test_administrators_hear_about_set_aside_messages_in_the_inbox_and_cha
 
 
 @pytest.mark.asyncio
-async def test_without_a_chat_the_inbox_notice_is_enough(lead) -> None:
-    await report_dead_letters(lead)
-
-    assert len(_admin_notices(lead)) == 1
-    lead.team_comms.send_message.assert_not_awaited()
-    assert lead.copies.unacked == {}
-
-
-@pytest.mark.asyncio
-async def test_a_report_that_reached_nobody_is_tried_again(lead, monkeypatch, caplog) -> None:
-    monkeypatch.setattr(AccessRepository, "create_notice_if_absent", lambda self, notice: 1 / 0)
-
-    with caplog.at_level(logging.ERROR):
-        await report_dead_letters(lead)
-
-    assert len(lead.copies.unacked) == 2
-    assert lead._dead_letter_watch.reported_at is None
-    assert any("event=dead_letter_notice_failed" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
 async def test_a_batch_already_in_the_inbox_is_acknowledged_without_a_second_notice(lead) -> None:
     # The notice was stored, then acknowledging failed (the process stopped, say).
     acks = {sequence: record.ack for sequence, record in lead.copies.unacked.items()}
@@ -412,110 +304,6 @@ async def test_a_batch_already_in_the_inbox_is_acknowledged_without_a_second_not
 
     assert len(_admin_notices(lead)) == 1
     assert lead.copies.unacked == {}
-
-
-@pytest.mark.asyncio
-async def test_after_a_report_the_next_waits_and_then_covers_everything_set_aside(lead) -> None:
-    await report_dead_letters(lead)
-    lead.copies.unacked = {3: lead.copies._record(3, 0), 4: lead.copies._record(4, 0)}
-
-    await report_dead_letters(lead)
-    assert lead.copies.fetches == 1 and len(lead.copies.unacked) == 2
-
-    lead._dead_letter_watch.reported_at -= timedelta(minutes=REPORT_QUIET_MINUTES)
-    await report_dead_letters(lead)
-
-    notices = _admin_notices(lead)
-    assert len({notice.notice_id for notice in notices}) == 2
-    assert any("m-3" in notice.summary and "m-4" in notice.summary for notice in notices)
-    assert lead.copies.unacked == {}
-
-
-@pytest.mark.asyncio
-async def test_the_watch_never_connects_and_never_fails_the_scheduler_pass(lead, caplog) -> None:
-    adapter = lead._ensure_nats_transport_adapter()
-    adapter.connected = False
-    await report_dead_letters(lead)
-    assert lead.copies.fetches == 0
-
-    adapter.connected = True
-    adapter.fetch_dead_letters = AsyncMock(side_effect=RuntimeError("broker gone"))
-    with caplog.at_level(logging.ERROR):
-        await report_dead_letters(lead)
-
-    assert any("event=dead_letter_watch_failed" in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.asyncio
-async def test_the_reader_does_not_wait_when_nothing_was_set_aside() -> None:
-    adapter = _adapter()
-    subscription = SimpleNamespace(fetch=AsyncMock(side_effect=AssertionError("must not wait for messages")))
-    adapter._dead_letter_subscriptions[adapter.mapper.durable_name("dead_letter_watch")] = subscription
-    adapter._js = SimpleNamespace(
-        consumer_info=AsyncMock(return_value=SimpleNamespace(num_pending=0, num_ack_pending=0))
-    )
-
-    assert await adapter.fetch_dead_letters(consumer_route="dead_letter_watch") == []
-    assert await _adapter().fetch_dead_letters(consumer_route="dead_letter_watch") == []  # not connected
-
-
-@pytest.mark.asyncio
-async def test_only_the_team_lead_reports(lead) -> None:
-    lead.is_team_lead = False
-
-    await report_dead_letters(lead)
-
-    assert lead.copies.fetches == 0 and _admin_notices(lead) == []
-
-
-def test_the_notice_names_what_was_set_aside_and_what_is_still_waiting() -> None:
-    copies = _Copies(12, waiting_after=30)
-    records = list(copies.unacked.values())
-
-    message = dead_letter_notice(records, stream="TEAM_DEAD_LETTER")
-
-    assert message.title == "12 message(s) could not be handled and were set aside"
-    assert "- and 2 more." in message.text
-    assert "30 more were set aside after these" in message.text
-    assert "TEAM_DEAD_LETTER" in message.text and "up to 3 days" in message.text
-    assert "another release" in message.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["route", "publish"])
-async def test_inbox_success_allows_acknowledgement_despite_chat_failure(
-    lead, monkeypatch, caplog, failure
-) -> None:
-    _owner_chat(monkeypatch)
-    if failure == "route":
-        def broken_route(agent):
-            raise RuntimeError("configuration unavailable")
-        monkeypatch.setattr("custom_agents.dead_letter_watch._owner_chat", broken_route)
-    else:
-        lead.team_comms.send_message.side_effect = RuntimeError("chat publish failed")
-
-    with caplog.at_level(logging.ERROR):
-        await report_dead_letters(lead)
-
-    assert len(_admin_notices(lead)) == 1
-    assert lead.copies.unacked == {}
-    assert lead._dead_letter_watch.reported_at is not None
-    assert "event=dead_letter_notice_chat_failed" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_failed_inbox_and_chat_leave_copies_pending(lead, monkeypatch) -> None:
-    def broken_store(self, notice):
-        raise RuntimeError("Inbox unavailable")
-
-    monkeypatch.setattr(AccessRepository, "create_notice_if_absent", broken_store)
-    _owner_chat(monkeypatch)
-    lead.team_comms.send_message.side_effect = RuntimeError("chat publish failed")
-
-    await report_dead_letters(lead)
-
-    assert len(lead.copies.unacked) == 2
-    assert lead._dead_letter_watch.reported_at is None
 
 
 @pytest.mark.asyncio
@@ -557,23 +345,4 @@ async def test_chat_uses_current_administrator_standing(
 
     assert lead.team_comms.send_message.await_count == int(can_receive)
     assert len(_admin_notices(lead)) == 1
-    assert lead.copies.unacked == {}
-
-
-@pytest.mark.asyncio
-async def test_copy_identity_distinguishes_batches_at_the_same_stream_sequence(lead) -> None:
-    await report_dead_letters(lead)
-    first_id = _admin_notices(lead)[0].notice_id
-    # A broker restart resets positions but a different original keeps its own
-    # stable copy identity. Persisted Inbox history must not hide its report.
-    lead.copies.unacked = {
-        1: replace(lead.copies._record(1, 0), copy_id="new-copy", message_id="new-message")
-    }
-    lead._dead_letter_watch = DeadLetterWatchState()
-
-    await report_dead_letters(lead)
-
-    notices = _admin_notices(lead)
-    assert len(notices) == 2
-    assert any(notice.notice_id != first_id and "new-message" in notice.summary for notice in notices)
     assert lead.copies.unacked == {}

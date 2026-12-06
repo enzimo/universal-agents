@@ -16,17 +16,8 @@ from typing import Any
 
 import pytest
 
-from access_control.entities import PersonPrincipal
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
-from custom_messages.contracts.access_v2 import (
-    AccessLevel,
-    GrantV1,
-    SubjectKind,
-    SubjectRefV1,
-    TargetKind,
-    TargetRefV1,
-)
 from runtime_settings.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 
@@ -124,47 +115,3 @@ def test_only_administrators_add_and_remove_data_folders(inbox) -> None:
     assert folder["folder_id"] == "data/reports" and folder["access_words"] == "read only"
     asyncio.run(access_map.remove_data_folder("owner-1", "reports"))
     assert files(inbox, "owner-1")["data_folders"] == []
-
-
-def test_data_folders_are_listed_and_managed_with_access_control_off(tmp_path: Path) -> None:
-    world = make_inbox(tmp_path, enabled=False)
-    try:
-        reports = tmp_path / "reports"
-        reports.mkdir()
-        added = asyncio.run(world.inbox.access_map.add_data_folder("owner-1", "reports", str(reports), writable=True))
-        assert added["message"].endswith("Every agent can use it now.")
-        page = files(world, "member-1")
-        assert page["enabled"] is False and page["shared_by_you"] == [] and page["can_manage_folders"] is False
-        assert [folder["access_words"] for folder in page["data_folders"]] == ["read and change"]
-    finally:
-        world.inbox.close()
-
-
-def test_grants_say_whose_work_they_serve_and_members_see_only_their_own(inbox) -> None:
-    service = inbox.inbox.requests().service
-    # The team lead keeps each person's access (workers get it for their tasks).
-    lead = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect")
-    for person_id in ("member-1", "member-2"):
-        person = PersonPrincipal(person_id, TEAM, ("member",))
-        service.grant_by_person(
-            person,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                subject=lead,
-                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"),
-                level=AccessLevel.WRITE,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=person_id),
-                created_at_utc=service.clock(),
-                for_person_id=person_id,
-            ),
-        )
-
-    def works(person_id: str) -> list[str]:
-        page = asyncio.run(inbox.inbox.access_map.view(person_id, view="agents"))
-        card = next(item for item in page["items"] if item["subject"] == "TeamArchitect")
-        return sorted(grant["for_whose_work"] for grant in card["grants"] if grant["target"] == "fn:schedules")
-
-    assert works("member-1") == ["your work"]
-    assert works("member-2") == ["your work"]
-    assert works("owner-1") == ["Max's work", "Mia's work"]

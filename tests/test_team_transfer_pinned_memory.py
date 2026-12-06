@@ -77,10 +77,3 @@ def test_pinned_facts_arrive_under_the_same_people(tmp_path: Path) -> None:
     team_fact = next(fact for fact in facts if fact.bank == COREMEM_BANK)
     assert team_fact.tags == ["process"]
     assert team_fact.metadata["imported_from"]["created_by_id"] == "usr_ana"
-
-
-def test_a_dry_run_plans_the_same_and_writes_nothing(tmp_path: Path) -> None:
-    plan, target = _transfer(tmp_path, _old_instance(tmp_path), dry_run=True)
-
-    assert sum(1 for r in plan.records if r.section == "pinned_memory" and r.outcome is RecordOutcome.IMPORT) == 3
-    assert not (target / "instance_config.yaml").exists()

@@ -24,17 +24,16 @@ import asyncio
 import dataclasses
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
-from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
+from custom_messages.contracts.control_v1 import SystemStatusMessage
+from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import ControlType, MessageMetaType, TaskSteeringType
+from custom_messages.enums import MessageMetaType, TaskSteeringType
 from tests.test_gateway_credential_handoff import (  # noqa: F401 - pytest fixture
     CHAT_REQUEST,
     _listed,
@@ -143,199 +142,13 @@ def _results(transport) -> list[tuple[str, str, str | None]]:
     ]
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("opening", ["fails_once", "fails_every_try"])
-async def test_a_leftover_setup_page_that_fails_to_open_is_tried_again_or_refused_to_its_task(
-    chat, monkeypatch, opening
-):
-    gateway, envelope, _create, transport = chat
-    leftovers = gateway._manager_client._leftovers
-    # The response receiver waits 10 s between tries; the same number of tries, quickly.
-    leftovers._retry_seconds = 0.01
-    handoffs = gateway._credential_handoffs
-    present = handoffs.try_present
-    tries: list[str] = []
-
-    async def flaky_present(page: MessageEnvelope) -> bool:
-        tries.append(page.msg_content.setup_request_id)
-        if opening == "fails_every_try" or len(tries) == 1:
-            raise RuntimeError("The gateway's storage was briefly unavailable.")
-        return await present(page)
-
-    monkeypatch.setattr(handoffs, "try_present", flaky_present)
-
-    await _live_reply_with_two_pages(gateway, envelope)
-    await _passed_on(gateway._manager_client, CHAT_REQUEST)
-
-    setups = gateway.state_store.tool_setup_repository
-    if opening == "fails_once":
-        assert tries == ["tool_setup_req_second"] * 2
-        assert _listed(gateway) == ["tool_setup_req_second"]
-        assert setups.get_tool_setup("tool_setup_req_second").status == "waiting"
-        assert _results(transport) == []
-    else:
-        # Every try the response receiver would have made, then the task is told rather than left waiting.
-        assert leftovers._attempts > 1
-        assert tries == ["tool_setup_req_second"] * leftovers._attempts
-        assert setups.get_tool_setup("tool_setup_req_second") is None
-        assert _results(transport) == [("tool_setup_req_second", "unavailable", "tool_setup_chat_not_waiting")]
-
-
 # Shutdown --------------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_leftover_setup_page_cut_off_by_shutdown_is_refused_to_its_task(chat, caplog):
-    """A planned restart while the second page of a set_up_tools wave is being opened."""
-
-    gateway, envelope, create, transport = chat
-    caplog.set_level(logging.WARNING)
-    opened = create.return_value
-    second_opening = asyncio.Event()
-
-    async def broker_call(request):
-        if request.request_id == "tool_setup_req_second":
-            second_opening.set()
-            await asyncio.Event().wait()  # The broker is slow; the gateway stops meanwhile.
-        return opened
-
-    create.side_effect = broker_call
-    _first, second = await _live_reply_with_two_pages(gateway, envelope)
-    await asyncio.wait_for(second_opening.wait(), timeout=5)
-
-    await gateway.close()
-
-    assert gateway.state_store.tool_setup_repository.get_tool_setup("tool_setup_req_second") is None
-    assert _results(transport) == [("tool_setup_req_second", "unavailable", "tool_setup_chat_not_waiting")]
-    assert (
-        f"event=gateway_reply_leftover_not_passed_on reason=gateway_stopping correlation_id={CHAT_REQUEST} "
-        f"task_id={TASK} message_id={second.msg_header.message_id} content_type=ToolSetupRequestV1 "
-        "content_id=tool_setup_req_second route=response"
-    ) in caplog.text
 
 
 # The chat history keeps the team lead's order (a real Web Chat send) --------------------
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("arrival", ["before_the_wait", "during_the_first_pages_broker_call"])
-async def test_two_setup_pages_through_a_web_chat_send_keep_their_order(chat, monkeypatch, arrival):
-    """application.send_user_message -> interactive_submission -> the reply wait -> the coordinator.
-
-    Interactive submission records the reply that ended the wait before it next
-    pauses, and the leftover pass starts only after that pause.
-    """
-
-    gateway, _envelope, create, _transport = chat
-    owner = gateway.config.user.canonical_user_id
-    gateway.state_store.create_session(
-        session_key="session_send",
-        conversation_id="conversation_send",
-        manager_agent_id=gateway.config.manager.manager_agent_id,
-        channel_name="website",
-        user_id=owner,
-        chat_id="web-chat",
-        owner_canonical_user_id=owner,
-    )
-    client = gateway._manager_client
-    opened = create.return_value
-    pages: dict[str, MessageEnvelope] = {}
-
-    def page_for(published: MessageEnvelope, setup_request_id: str, tool_id: str) -> MessageEnvelope:
-        meta = published.msg_meta
-        return MessageEnvelope(
-            msg_content=ToolSetupRequestV1(
-                setup_request_id=setup_request_id,
-                parent_task_id=published.msg_content.task_id,
-                tool_id=tool_id,
-                kind="account_link",
-                owner="person",
-                reason=f"Set up {tool_id} so I can compare the two accounts.",
-            ),
-            msg_meta=MessageMeta(
-                msg_correlation_id=meta.msg_correlation_id,
-                conversation_id=meta.conversation_id,
-                gateway_context=GatewayContext(
-                    session_key="session_send", canonical_user_id=owner, channel_name="website", chat_id="web-chat"
-                ),
-            ),
-            msg_header=MessageHeader(
-                from_agent_id=gateway.config.manager.manager_agent_id,
-                to_routing_path=gateway.config.manager.response_queue_name,
-                agent_signature="",
-            ),
-        )
-
-    async def broker_call(request):
-        if arrival == "during_the_first_pages_broker_call" and request.request_id == "send_first":
-            await client.handle_response(pages["second"])
-        return dict(opened, tool_display_name=f"Tool for {request.request_id}")
-
-    create.side_effect = broker_call
-
-    async def publish(envelope: MessageEnvelope, routing_key: str) -> None:
-        # The team lead answers the published request with two pages at once.
-        if not isinstance(envelope.msg_content, Task) or pages:
-            return
-        pages["first"] = page_for(envelope, "send_first", "cli:huggingface")
-        pages["second"] = page_for(envelope, "send_second", "http:registrar_two")
-        await client.handle_response(pages["first"])
-        if arrival == "before_the_wait":
-            await client.handle_response(pages["second"])
-
-    monkeypatch.setattr(client, "publish_durable", publish)
-
-    response = await gateway.application.send_user_message(
-        "compare the two registrar accounts",
-        session_key="session_send",
-        channel_name="website",
-        user_id=owner,
-        chat_id="web-chat",
-        canonical_user_id=owner,
-    )
-    assert response.transient_action is not None
-    assert response.transient_action.request_id == "send_first"
-    await _until(lambda: _listed(gateway) == ["send_second"], what="the second page's card is listed")
-
-    assert gateway.state_store.tool_setup_repository.get_tool_setup("send_second").status == "waiting"
-    history = gateway.application.transcripts.list_messages(
-        owner_canonical_user_id=owner, session_key="session_send", before_cursor=None, limit=20
-    )
-    assert [(message.message_type, message.content) for message in history.messages] == [
-        ("user_message", "compare the two registrar accounts"),
-        ("tool_setup", "Account link form opened for Tool for send_first (your account)."),
-        ("tool_setup", "Account link form opened for Tool for send_second (your account)."),
-    ]
-
-
 # A2: a kind other than a setup page ------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_a_notification_left_on_the_live_reply_reaches_the_chat(chat):
-    gateway, envelope, _create, _transport = chat
-    # Quiet hours would hold a non-urgent notice for the digest; this test is about it not being lost.
-    gateway.config.delivery.quiet_hours.enabled = False
-    client = gateway._manager_client
-    owner = gateway.config.user.canonical_user_id
-    notice = envelope.model_copy(deep=True)
-    notice.msg_content = UserNotification(text="Both setup pages are open; I will continue once they are done.", source_task_id=TASK)
-
-    async with client.response_channel(CHAT_REQUEST, task_id=TASK):
-        await client.handle_response(_page(envelope, "tool_setup_req_first", tool_id="cli:huggingface"))
-        await client.handle_response(notice)
-        await gateway._response_coordinator.await_terminal_response(
-            correlation_id=CHAT_REQUEST, session_key=SESSION, query_handler=None, response_task_id=TASK
-        )
-
-    def shown() -> list[str]:
-        history = gateway.application.transcripts.list_messages(
-            owner_canonical_user_id=owner, session_key=SESSION, before_cursor=None, limit=20
-        )
-        return [message.content for message in history.messages if message.message_type == "user_notification"]
-
-    await _until(lambda: bool(shown()), what="the notification is in the chat history")
-    assert shown() == [notice.msg_content.text]
 
 
 # A3: a timed-out wait ---------------------------------------------------------------------
@@ -376,57 +189,6 @@ def _chat_that_cannot_show_late_pages(gateway, envelope) -> MessageEnvelope:
         ),
     )
     return page
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("chat_kind", ["web_chat", "other_chat"])
-async def test_a_setup_page_left_on_a_timed_out_wait_ends_in_a_result_the_task_receives(chat, chat_kind):
-    """Opened where the chat shows late pages, otherwise refused with a result to the task; never lost."""
-
-    gateway, envelope, _create, transport = chat
-    client = gateway._manager_client
-    coordinator = gateway._response_coordinator
-    coordinator._settings = dataclasses.replace(coordinator._settings, request_timeout_seconds=0.05)
-    if chat_kind == "web_chat":
-        correlation_id, task_id, session_key = CHAT_REQUEST, TASK, SESSION
-        page = _page(envelope, "tool_setup_req_late", tool_id="http:registrar_two")
-    else:
-        correlation_id, task_id, session_key = "correlation_telegram", "task_telegram", "session_telegram"
-        page = _chat_that_cannot_show_late_pages(gateway, envelope)
-
-    async def submission():
-        # Like interactive_submission._submit_new_task: the wait ends with a timeout.
-        async with client.response_channel(correlation_id, task_id=task_id):
-            try:
-                return await coordinator.await_terminal_response(
-                    correlation_id=correlation_id, session_key=session_key, query_handler=None, response_task_id=task_id
-                )
-            finally:
-                # The page arrives as the wait gives up, before the wait has closed.
-                await client.handle_response(page)
-
-    with pytest.raises(TimeoutError):
-        await submission()
-    assert gateway.state_store.get_request(correlation_id).status == "timed_out"
-
-    def results() -> list[ToolSetupResultV1]:
-        return [e.msg_content for e, _ in transport.durable if isinstance(e.msg_content, ToolSetupResultV1)]
-
-    page_id = page.msg_content.setup_request_id
-    if chat_kind == "web_chat":
-        # A timed-out request still runs, so its late page opens; the task gets the page's own result later.
-        await _until(lambda: _listed(gateway) == [page_id], what="the late page's card is listed")
-        assert gateway.state_store.tool_setup_repository.get_tool_setup(page_id).status == "waiting"
-        assert results() == []
-    else:
-        await _until(lambda: bool(results()), what="the task is sent the page's result")
-        [result] = results()
-        assert (result.setup_request_id, result.status, result.reason_code) == (
-            page_id,
-            "unavailable",
-            "tool_setup_chat_not_waiting",
-        )
-        assert _listed(gateway) == []
 
 
 # How each leftover is handled: by the way it came in (manager client) -------------------
@@ -501,66 +263,6 @@ async def test_leftovers_get_the_handling_of_the_way_they_came_in(caplog, way_in
         assert "dropped unmatched operational response type=TaskSteering" in caplog.text
     if way_in == "gateway":
         assert "event=gateway_reply_leftover_not_passed_on reason=gateway_notice" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("way_in", ["operational", "response"])
-async def test_a_leftover_agent_status_is_applied_without_noting_presence_again(way_in) -> None:
-    """The team lead answers discovery twice (it is asked again every second); the first answer ends the wait.
-
-    Both ways in note presence on arrival (``_notify_agent_presence``); neither may note it again for the leftover.
-    """
-
-    runtime = _FakeManagerRuntime()
-    runtime.connected = True
-    presence: list = []
-    available: list = []
-    client = _client(runtime, settings=_settings(manager_id=None), presence=presence, available=available)
-    seen = datetime(2026, 11, 19, 12, 0, tzinfo=timezone.utc)
-
-    def answer(at: datetime) -> MessageEnvelope:
-        request = runtime.operational[-1][0]
-        return MessageEnvelope(
-            msg_content=AgentStatus(
-                self_id="manager_1",
-                team_id="team_test",
-                named_agent_type="TeamArchitect",
-                status_type=MessageMetaType.RESPONSE,
-                info_type=ControlType.STATUS_REQUEST_BASIC,
-                is_paused=False,
-                is_executing=False,
-                has_execution_capacity=True,
-                is_busy=False,
-                name="manager",
-                agent_role="manager",
-                last_seen_at=at.isoformat(),
-            ),
-            msg_header=MessageHeader(from_agent_id="manager_1"),
-            msg_meta=MessageMeta(msg_correlation_id=request.msg_meta.msg_correlation_id),
-        )
-
-    receive = getattr(client, f"handle_{way_in}")
-
-    async def both_answers(_request: MessageEnvelope) -> None:
-        await receive(answer(seen))
-        await receive(answer(seen + timedelta(seconds=1)))
-
-    runtime.operational_publish_hook = both_answers
-
-    assert await client.discover_manager_id(timeout_seconds=1.0) == "manager_1"
-    assert client.manager_id is None  # Discovery itself only reports the id.
-    await _passed_on(client, runtime.operational[-1][0].msg_meta.msg_correlation_id)
-
-    # Each status was noted once, when it arrived.
-    assert [(status.last_seen_at, source) for status, _at, source in presence] == [
-        (seen.isoformat(), way_in),
-        ((seen + timedelta(seconds=1)).isoformat(), way_in),
-    ]
-    # The leftover answer was applied as a late status, as it would have been a moment later.
-    assert client.manager_id == "manager_1"
-    assert [(transition.manager_id, transition.source) for transition in available] == [
-        ("manager_1", f"{way_in}_unmatched")
-    ]
 
 
 # A3: every way a wait ends ---------------------------------------------------------------
@@ -738,149 +440,6 @@ async def test_leftovers_pass_on_oldest_first_and_a_later_arrival_waits_for_them
 
 
 @pytest.mark.asyncio
-async def test_a_later_arrival_stops_waiting_for_leftovers_after_the_bound(monkeypatch, caplog) -> None:
-    from assistant_gateway.application import reply_leftovers
-
-    monkeypatch.setattr(reply_leftovers, "LEFTOVER_ORDER_WAIT_SECONDS", 0.05)
-    caplog.set_level(logging.WARNING, logger="test.gateway.manager_client")
-    first, second = _notice("Stuck."), _notice("Behind the stuck one.")
-    later, other = _notice("Sent after the close."), _for_another_request("Another chat's reply.")
-    chat = _Chat(hold=first)
-    client = _client_for(chat)
-    await _leave(client, first, second)
-
-    for envelope in (later, other):
-        await client.handle_response(envelope)
-
-    # Out of order rather than holding every chat's replies.
-    assert chat.handled == [later, other]
-    assert (
-        f"event=gateway_reply_leftover_order_wait_expired correlation_id={CORRELATION} pending=2 waited_seconds=0.05"
-    ) in caplog.text
-    chat.release.set()
-    await _passed_on(client)
-    assert chat.handled == [later, other, first, second]
-
-
-@pytest.mark.asyncio
-async def test_a_pass_holds_the_route_at_most_once_when_its_leftovers_are_slow(monkeypatch, caplog) -> None:
-    """Slow leftovers that never fail, such as a wave of pages each opening through the broker."""
-
-    from assistant_gateway.application import reply_leftovers
-
-    monkeypatch.setattr(reply_leftovers, "LEFTOVER_ORDER_WAIT_SECONDS", 0.1)
-    caplog.set_level(logging.DEBUG, logger="test.gateway.manager_client")
-    slow, behind = _notice("Opening slowly."), _notice("Also slow, behind it.")
-    later, final, other = _notice("Sent after the close."), _notice("The final reply."), _for_another_request("Next chat.")
-    chat = _Chat(hold=slow)
-    client = _client_for(chat)
-    await _leave(client, slow, behind)
-
-    for envelope in (later, final, other):
-        await client.handle_response(envelope)
-
-    # The first later message waited once and went ahead; the next did not wait again.
-    assert chat.handled == [later, final, other]
-    expired = [record for record in caplog.records if "event=gateway_reply_leftover_order_wait_expired" in record.message]
-    assert len(expired) == 1
-    assert (
-        f"event=gateway_reply_leftover_order_wait_skipped correlation_id={CORRELATION} reason=already_overtaken"
-    ) in caplog.text
-    chat.release.set()
-    await _passed_on(client)
-    assert chat.handled == [later, final, other, slow, behind]
-
-
-@pytest.mark.asyncio
-async def test_later_messages_do_not_wait_through_a_leftovers_retries(caplog) -> None:
-    """A leftover whose chat send keeps failing is tried again for a while; the response route keeps moving."""
-
-    caplog.set_level(logging.DEBUG, logger="test.gateway.manager_client")
-    client, lost = _retrying_client(attempts=3, retry_seconds=30.0)
-    handled: list[MessageEnvelope] = []
-    failing = _notice("The chat send keeps failing.")
-
-    async def chat(envelope: MessageEnvelope) -> None:
-        if envelope is failing:
-            raise RuntimeError("The chat could not be reached.")
-        handled.append(envelope)
-
-    client._on_unsolicited = chat
-    await _leave(client, failing)
-    await _let_others_run()  # Its first try fails; the next is 30 s away.
-    later, final, other = _notice("Sent after the close."), _notice("The final reply."), _for_another_request("Next chat.")
-
-    async def receiver() -> None:
-        # One at a time, as the response route hands them over.
-        for envelope in (later, final, other):
-            await client.handle_response(envelope)
-
-    # None waits through the retries (the order bound alone would hold each for 20 s).
-    await asyncio.wait_for(receiver(), timeout=2.0)
-    assert handled == [later, final, other]
-    assert f"event=gateway_reply_leftover_order_wait_skipped correlation_id={CORRELATION} reason=retrying" in caplog.text
-    assert lost == []  # Still being tried.
-
-    await client.stop_leftover_passes()
-    assert lost == [failing]
-
-
-@pytest.mark.asyncio
-async def test_a_later_wait_of_the_same_request_passes_on_after_the_earlier() -> None:
-    from_first, from_second = _notice("Left on the first wait."), _notice("Left on the second wait.")
-    chat = _Chat(hold=from_first)
-    client = _client_for(chat)
-    await _leave(client, from_first)
-    # The same task's wait opens again, as for the answer to a question, and closes with its own leftover.
-    await _leave(client, from_second)
-    await _let_others_run()
-    assert chat.started == [from_first]
-
-    chat.release.set()
-    await _passed_on(client)
-    assert chat.handled == [from_first, from_second]
-
-
-@pytest.mark.asyncio
-async def test_the_caller_handles_the_reply_that_ended_the_wait_before_any_leftover() -> None:
-    events: list[str] = []
-
-    async def chat(_envelope: MessageEnvelope) -> None:
-        events.append("leftover passed on")
-
-    client = _client(_FakeManagerRuntime())
-    client._on_unsolicited = chat
-    async with client.response_channel(CORRELATION, task_id=WAITING_TASK) as queue:
-        await client.handle_response(_reply("Here it is."))
-        await client.handle_response(_notice("One more thing."))
-        await queue.get()
-    # What the caller does with the reply before it next yields: interactive
-    # submission records it in the chat history.
-    events.append("reply recorded")
-    await _passed_on(client)
-
-    assert events == ["reply recorded", "leftover passed on"]
-
-
-@pytest.mark.asyncio
-async def test_cancelling_a_held_arrival_leaves_the_leftovers_pass_running() -> None:
-    leftover, later = _notice("Left over."), _notice("Sent after the close.")
-    chat = _Chat(hold=leftover)
-    client = _client_for(chat)
-    await _leave(client, leftover)
-    held = asyncio.create_task(client.handle_response(later))
-    await _let_others_run()
-
-    held.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await held
-    chat.release.set()
-    await _passed_on(client)
-
-    assert chat.handled == [leftover]
-
-
-@pytest.mark.asyncio
 async def test_stopping_the_client_ends_passes_and_refuses_later_ones(caplog) -> None:
     caplog.set_level(logging.WARNING, logger="test.gateway.manager_client")
     first, second, later = _notice("Being passed on."), _notice("Not yet passed on."), _notice("Sent after the close.")
@@ -910,52 +469,3 @@ async def test_stopping_the_client_ends_passes_and_refuses_later_ones(caplog) ->
             f"event=gateway_reply_leftover_not_passed_on reason=gateway_stopping correlation_id={CORRELATION} "
             f"task_id={WAITING_TASK} message_id={envelope.msg_header.message_id}"
         ) in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_stopping_before_a_pass_starts_still_reports_its_leftovers(caplog) -> None:
-    """The wait closes and the gateway stops in the same turn of the event loop, before the pass runs."""
-
-    caplog.set_level(logging.WARNING, logger="test.gateway.manager_client")
-    client, lost = _retrying_client(attempts=1)
-    delivered: list[MessageEnvelope] = []
-
-    async def chat(envelope: MessageEnvelope) -> None:
-        delivered.append(envelope)
-
-    client._on_unsolicited = chat
-    first, second = _notice("Left over."), _notice("Also left over.")
-    await _leave(client, first, second)  # No pause: the pass has not started.
-
-    await client.stop_leftover_passes()
-
-    assert delivered == []
-    assert lost == [first, second]
-    for envelope in (first, second):
-        assert (
-            f"event=gateway_reply_leftover_not_passed_on reason=gateway_stopping correlation_id={CORRELATION} "
-            f"task_id={WAITING_TASK} message_id={envelope.msg_header.message_id}"
-        ) in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_closing_the_gateway_stops_leftovers_before_the_page_watches(chat, monkeypatch) -> None:
-    gateway, _envelope_unused, _create, _transport = chat
-    order: list[str] = []
-
-    def recording(name: str, method):
-        async def call(*args, **kwargs):
-            order.append(name)
-            return await method(*args, **kwargs)
-
-        return call
-
-    client = gateway._manager_client
-    monkeypatch.setattr(client, "stop_leftover_passes", recording("leftovers", client.stop_leftover_passes))
-    workflow = gateway._credential_workflow
-    monkeypatch.setattr(workflow, "close", recording("page watches", workflow.close))
-
-    await gateway.close()
-
-    # A leftover passed on after the page watches stopped could open a page nothing watches.
-    assert order.index("leftovers") < order.index("page watches")

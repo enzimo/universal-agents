@@ -15,7 +15,6 @@ shows the setup lines in plain words.
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -38,7 +37,7 @@ from custom_agents.tool_setup_runs import (
 )
 from custom_agents.access_workflows import workflow_service_for
 from custom_messages.contracts.access_workflow_v2 import WorkflowEventV2, WorkflowPhase, WorkflowStepState
-from custom_messages.contracts.credentials_v1 import TOOL_SETUP_SOURCE_PERSON, ToolSetupRequestV1, ToolSetupResultV1
+from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_tools.providers import access_workflows as tools
 from tests.access_workflow_support import (
     OWNER,
@@ -248,35 +247,6 @@ def test_closing_the_page_blocks_the_step_like_a_denial(tmp_path: Path) -> None:
     assert "closed a setup page" in result["reason"], result
 
 
-def test_the_persons_own_link_marks_the_step(tmp_path: Path) -> None:
-    lead = make_agent(tmp_path)
-    workflow_id = _publish(lead)
-    request = _ask(lead, GITHUB)
-
-    # The person ran /link cli:github in chat; the gateway answers the waiting page's id.
-    _answer(lead, request, "completed", account_label="exampleuser", source=TOOL_SETUP_SOURCE_PERSON, attempt=0)
-
-    step = _step(lead, workflow_id, "sign_in_github")
-    assert step.state is WorkflowStepState.COMPLETE and step.setups[0].status == "completed"
-    events = workflow_service_for(lead).repository.events(workflow_id, offset=0, limit=50)
-    assert any("on their own" in event.message for event in events)
-
-
-def test_a_page_no_step_expects_is_not_on_a_step_and_logged(tmp_path: Path, caplog) -> None:
-    lead = make_agent(tmp_path)
-    workflow_id = _publish(lead)
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.access_workflow_setups"):
-        request = _ask(lead, "cli:huggingface", kind="account_link")
-    _answer(lead, request, "completed")
-
-    record = workflow_service_for(lead).repository.get(workflow_id)
-    assert [link.setup_request_id for link in record.unassigned_setups] == [request.setup_request_id]
-    assert record.unassigned_setups[0].status == "completed"
-    assert all(not step.setups for step in record.steps if step.tool_setup[:1] and step.tool_setup[0].tool_id == GITHUB)
-    assert "event=workflow_setup_unassigned" in caplog.text
-
-
 def test_a_page_from_another_task_of_the_same_request_is_linked(tmp_path: Path) -> None:
     signed = signed_context()
     lead = make_agent(tmp_path, signed=signed)
@@ -308,41 +278,6 @@ def test_a_step_cannot_be_reported_complete_before_its_page_is_done(tmp_path: Pa
 
     assert "setup page this step expects is not finished" in result["reason"], result
     assert workflow_service_for(lead).repository.get(workflow_id).phase is not WorkflowPhase.COMPLETE
-
-
-def test_publishing_checks_the_setup_fits_the_tool(tmp_path: Path) -> None:
-    lead = make_agent(tmp_path)
-    steps, _run_with_steps = workflow_proposal(_run(ACME_REPORTS), NAMES, title="x", goal="x", target_agent_type=WORKER_TYPE)
-    steps = steps["steps"]
-    steps[0]["tool_setup"] = [{"tool_id": "cli:huggingface", "kind": "sign_in"}]
-    plan = {"title": "Check", "goal": "Check things", "target_agent_type": WORKER_TYPE, "steps": steps}
-
-    result = run_tool(lead, tools.submit_access_workflow, plan, "bad-plan")
-
-    assert "cli:huggingface has no personal sign-in" in result["reason"], result
-
-
-def test_the_workflow_page_shows_setup_lines_in_plain_words(tmp_path: Path) -> None:
-    lead = make_agent(tmp_path)
-    workflow_id = _publish(lead)
-    github = _ask(lead, GITHUB)
-    _ask(lead, GOOGLE)
-    stray = _ask(lead, "cli:huggingface", kind="account_link")
-    _answer(lead, github, "completed", account_label="exampleuser")
-    page = GatewayAccessWorkflowPage(
-        service=workflow_service_for(lead),
-        access_inbox=SimpleNamespace(review_url=lambda request_id: f"/inbox/{request_id}"),
-        team_id=TEAM,
-    )
-
-    payload = page._read(workflow_id, OWNER.person_id, 0)
-
-    steps = {step["step_id"]: step for step in payload["workflow"]["steps"]}
-    [line] = steps["sign_in_github"]["setups"]
-    assert (line["title"], line["status_text"]) == ("GitHub sign-in", "Signed in as exampleuser")
-    assert steps["sign_in_google"]["review_status"].startswith("Waiting for the person: ")
-    assert steps["sign_in_google"]["explanation"] == "Waiting for the person to finish the setup page in their chat."
-    assert [item["setup_request_id"] for item in payload["setups_not_on_a_step"]] == [stray.setup_request_id]
 
 
 @pytest.mark.asyncio

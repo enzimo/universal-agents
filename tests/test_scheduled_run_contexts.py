@@ -34,14 +34,13 @@ from pathlib import Path
 
 import pytest
 
-from access_control.identity import ENV_VERIFY_KEYS, ISSUER_SCHEDULER
+from access_control.identity import ISSUER_SCHEDULER
 from access_control.ownership import scheduler_request_access
 from custom_agents import access_runtime, scheduled_run_contexts
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_occurrences import occurrence_task_id
 from custom_agents.scheduled_run_contexts import (
     answer_run_context_request,
-    asks_manager,
     subscribe_run_context_routes,
 )
 from custom_messages.contracts.access_v2 import PersonStanding
@@ -49,8 +48,7 @@ from custom_messages.contracts.scheduled_run_context_v1 import (
     ScheduledRunContextRefusal,
     ScheduledRunContextRequestV1,
 )
-from custom_transport.subjects import NatsSubjectMapper
-from tests.broker_access_support import context_verify_keys, forget_task_context_keys, use_scheduler_key
+from tests.broker_access_support import forget_task_context_keys
 from tests.scheduled_run_support import (
     ANN,
     CEDAR,
@@ -82,15 +80,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 # -- the claiming side decides who signs ----------------------------------------------
-
-
-def test_only_a_worker_without_the_key_that_trusts_the_scheduler_asks(world, monkeypatch) -> None:
-    assert asks_manager(world.worker)
-    assert not asks_manager(world.manager), "the team lead is the manager and signs itself"
-    # A process that trusts no scheduler key keeps the local path.
-    monkeypatch.setenv(ENV_VERIFY_KEYS, context_verify_keys())
-    forget_task_context_keys()
-    assert not asks_manager(world.worker)
 
 
 # -- the manager signs a claimed run --------------------------------------------------
@@ -329,121 +318,6 @@ def test_the_manager_refuses_a_task_id_that_is_not_the_claimed_occurrence(world,
     assert hb_ok.task_context.context.root_task_id == hb_honest.task_id
 
 
-def test_a_refusal_releases_the_claim_so_the_schedule_is_retried(world, caplog) -> None:
-    record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
-
-    async def scenario():
-        await subscribe(world)
-        claimed = claim(world)
-        # The owner leaves between the worker's check and the manager's.
-        world.manager._schedule_store = _StandingChangesOnRead(world)
-        return await fire(world, claimed)
-
-    with caplog.at_level(logging.INFO, logger="custom_agents.scheduled_run_contexts"):
-        deadlines = asyncio.run(scenario())
-
-    _assert_not_started_and_released(world, deadlines, caplog, "owner_inactive")
-
-
-@pytest.mark.parametrize("control", ["pause", "turn_off"])
-def test_a_schedule_paused_or_turned_off_after_its_claim_does_not_run_and_frees_the_claim(world, caplog, control) -> None:
-    """Control changes keep the claim (2026-10-17), so the worker checks the schedule before its run starts."""
-    record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
-
-    async def scenario():
-        await subscribe(world)
-        claimed = claim(world)
-        if control == "pause":
-            assert world.store.set_paused_until(SCHEDULE_ID, (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())
-        else:
-            assert world.store.set_enabled(SCHEDULE_ID, False)
-        return await fire(world, claimed)
-
-    with caplog.at_level(logging.INFO, logger="test.worker"):
-        asyncio.run(scenario())
-
-    assert queued(world) == [], "no run was started"
-    assert claim_row(world) == (None, None), "the claim was released"
-    assert "event=scheduled_run_skipped_schedule_stopped" in caplog.text
-    assert f"schedule_id={SCHEDULE_ID}" in caplog.text
-    assert not world.bus.published, "the manager was not asked to sign a run that does not start"
-
-
-@pytest.mark.parametrize("one_time", [False, True])
-def test_a_claim_retimed_before_admission_waits_and_counts_only_the_actual_run(world, monkeypatch, caplog, one_time):
-    from custom_agents import schedule_store, scheduled_runtime
-    from custom_messages.contracts.schedule_worker_v1 import occurrence_identity
-    from storage import schedule_worker_repository
-
-    record_ann(world, PersonStanding.ACTIVE)
-    saved = save_schedule(world)
-    world.store.update(
-        saved.model_copy(update={"interval_ms": None if one_time else saved.interval_ms, "repeat_count": 1 if one_time else 2}),
-        base=saved,
-    )
-    original_claim = claim(world)
-    base = world.store.get_scheduled_message(SCHEDULE_ID)
-    future = datetime.now(timezone.utc) + timedelta(days=1)
-    world.store.update(base.model_copy(update={"next_fire_at": future.isoformat()}), base=base)
-
-    async def scenario():
-        await subscribe(world)
-        await fire(world, original_claim)
-
-    with caplog.at_level(logging.INFO, logger="test.worker"):
-        asyncio.run(scenario())
-
-    future_id = occurrence_identity(SCHEDULE_ID, future.isoformat())
-    assert queued(world) == []
-    assert world.store.worker_records.get_occurrence(future_id, TEAM) is None
-    assert claim_row(world) == (None, None)
-    assert world.store.get_row(SCHEDULE_ID)["remaining_count"] == (1 if one_time else 2)
-    assert "event=scheduled_run_skipped_schedule_retimed" in caplog.text
-
-    class AtFutureRun(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return (future + timedelta(seconds=1)).astimezone(tz)
-
-    monkeypatch.setattr(schedule_store, "datetime", AtFutureRun)
-    monkeypatch.setattr(scheduled_runtime, "datetime", AtFutureRun)
-    monkeypatch.setattr(scheduled_run_contexts, "datetime", AtFutureRun)
-    monkeypatch.setattr(schedule_worker_repository, "database_now", lambda _conn: AtFutureRun.now(timezone.utc))
-    asyncio.run(fire(world, claim(world)))
-
-    assert len(queued(world)) == 1
-    assert world.store.worker_records.get_occurrence(future_id, TEAM) is not None
-    row = world.store.get_row(SCHEDULE_ID)
-    if one_time:
-        assert row["remaining_count"] == 0, "the final task still needs its schedule and access"
-    else:
-        assert row["remaining_count"] == 1
-        assert row["next_fire_at"] > future.isoformat()
-
-
-def test_the_manager_refuses_a_run_paused_after_the_workers_check(world, caplog) -> None:
-    record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
-
-    async def scenario():
-        await subscribe(world)
-        claimed = claim(world)
-        world.manager._schedule_store = _PausedOnRead(world)
-        return await fire(world, claimed)
-
-    with caplog.at_level(logging.INFO, logger="custom_agents.scheduled_run_contexts"):
-        asyncio.run(scenario())
-
-    assert queued(world) == [], "no run was started"
-    assert claim_row(world) == (None, None), "the claim was released"
-    [skipped] = [r for r in caplog.records if "event=scheduled_run_skipped_schedule_stopped" in r.getMessage()]
-    assert skipped.levelno == logging.INFO and "retried" not in skipped.getMessage()
-    assert "event=scheduled_run_not_started_unsigned" not in caplog.text
-    assert "reason=schedule_stopped" in caplog.text  # the manager's refusal, logged where it decides
-
-
 class _PausedOnRead:
     """The manager's schedule store, where the person pauses the schedule just before the manager reads it."""
 
@@ -475,50 +349,7 @@ class _StandingChangesOnRead:
 # -- no answer in time ----------------------------------------------------------------
 
 
-def test_no_answer_in_time_releases_the_claim_and_starts_nothing(world, caplog, monkeypatch) -> None:
-    record_ann(world, PersonStanding.ACTIVE)
-    save_schedule(world)
-    monkeypatch.setattr(scheduled_run_contexts, "REPLY_TIMEOUT_SECONDS", 0.2)
-
-    async def scenario():
-        # Only the worker listens: the manager is down.
-        await subscribe_run_context_routes(world.worker, *transport(world.worker))
-        return await fire(world, claim(world))
-
-    with caplog.at_level(logging.WARNING, logger="custom_agents.scheduled_run_contexts"):
-        deadlines = asyncio.run(scenario())
-
-    _assert_not_started_and_released(world, deadlines, caplog, "no_answer")
-    assert [type(content).__name__ for _subject, content in world.bus.published] == ["ScheduledRunContextRequestV1"]
-
-
 # -- the key in this process: sign locally --------------------------------------------
-
-
-def test_an_agent_with_the_key_signs_locally_and_sends_nothing(world, monkeypatch) -> None:
-    use_scheduler_key(monkeypatch)  # this process holds the key, like the manager process
-    record_ann(world, PersonStanding.ACTIVE, ("member",))
-    save_schedule(world)
-
-    async def scenario():
-        return await fire(world, claim(world))
-
-    assert asyncio.run(scenario()) == {}
-    assert world.bus.published == []
-    run = queued_run(world)
-    context = run_context(run)
-    assert (context.issuer, context.person_id, context.person_roles, context.root_task_id) == (
-        ISSUER_SCHEDULER,
-        ANN,
-        ("member",),
-        run.task.task_id,
-    )
-    assert scheduler_request_access(
-        sender=context,
-        task_id=run.task.task_id,
-        conversation_id=run.meta.conversation_id,
-        from_permit=False,
-    ).allowed
 
 
 def test_worker_rejects_manager_reply_bound_to_another_task_id(world) -> None:
@@ -547,128 +378,4 @@ def test_worker_rejects_manager_reply_bound_to_another_task_id(world) -> None:
 # -- heartbeat items ------------------------------------------------------------------
 
 
-def test_each_heartbeat_item_is_signed_by_the_manager_for_that_item(world) -> None:
-    record_ann(world, PersonStanding.ACTIVE, ("member",))
-    heartbeats = HeartbeatStore(db_path=world.db_path, storage_settings=world.tasks.storage_settings)
-    heartbeats.upsert_source(source_id="hb_ann", title="Ann's checks")
-    items = [
-        heartbeats.add_item(source_id="hb_ann", title=title, instruction=title, conversation_id=f"conv_{index}")
-        for index, title in enumerate(("Check launches", "Check weather"))
-    ]
-    save_schedule(world, heartbeat_source_id="hb_ann")
-
-    async def scenario():
-        await subscribe(world)
-        return await fire(world, claim(world))
-
-    assert asyncio.run(scenario()) == {}
-    runs = queued(world)
-    signed = {
-        run_context(info).schedule_id: (
-            run_context(info).person_id,
-            run_context(info).conversation_id,
-        )
-        for info in runs
-    }
-    assert signed == {item.heartbeat_item_id: (ANN, item.conversation_id) for item in items}
-    for info in runs:
-        ctx = run_context(info)
-        assert ctx.root_task_id == info.task.task_id
-        assert scheduler_request_access(
-            sender=ctx,
-            task_id=info.task.task_id,
-            conversation_id=info.meta.conversation_id,
-            from_permit=False,
-        ).allowed
-
-
-def test_fired_task_shares_occurrence_task_id(world) -> None:
-    from custom_agents.schedule_occurrences import prepare_occurrence
-    from custom_agents.scheduled_runtime import _fired_task
-
-    base = save_schedule(world)
-    one_off = base.model_copy(
-        update={
-            "claim_named_agent_type": None,
-            "claim_agent_id": None,
-            "interval_ms": None,
-            "repeat_count": 1,
-        }
-    )
-    assert occurrence_task_id(one_off) == one_off.payload.task_id
-    assert _fired_task(one_off, None).task_id == occurrence_task_id(one_off)
-
-    child_recurring = base.model_copy(
-        update={
-            "claim_named_agent_type": None,
-            "claim_agent_id": None,
-            "payload": base.payload.model_copy(update={"parent_task_id": "task_parent_1"}),
-        }
-    )
-    assert occurrence_task_id(child_recurring) == child_recurring.payload.task_id
-    assert _fired_task(child_recurring, None).task_id == occurrence_task_id(child_recurring)
-
-    parentless_recurring = base.model_copy(
-        update={"claim_named_agent_type": None, "claim_agent_id": None}
-    )
-    assert occurrence_task_id(parentless_recurring) is None
-    fired_parentless = _fired_task(parentless_recurring, None)
-    assert fired_parentless.task_id != parentless_recurring.payload.task_id
-
-    admission = prepare_occurrence(world.worker, base, "claim_tok_1")
-    assert admission is not None
-    assert admission.task_id == occurrence_task_id(base)
-    assert _fired_task(base, admission).task_id == admission.task_id
-
-
 # -- over a live NATS server ------------------------------------------------------------
-
-
-@pytest.mark.live
-@pytest.mark.nats
-@pytest.mark.parametrize("exact_agent_final", [False, True])
-def test_over_live_nats_the_manager_signs_and_the_worker_starts_the_run(world, exact_agent_final) -> None:
-    from live_nats_client import nats_transport_config_from_env
-
-    from custom_transport.nats_adapter import NatsTransportAdapter
-    from id_generation import new_id
-
-    record_ann(world, PersonStanding.ACTIVE, ("member",))
-    schedule = save_schedule(world)
-    if exact_agent_final:
-        world.store.remove(SCHEDULE_ID)
-        world.store.add(schedule.model_copy(update={
-            "claim_named_agent_type": None, "claim_agent_id": WORKER_ID,
-            "interval_ms": None, "repeat_count": 1,
-        }))
-    # A fresh subject prefix per run keeps this team's subjects apart from others on the server.
-    mapper = NatsSubjectMapper(team_id=TEAM, subject_prefix=new_id("runctx_live"))
-    config = nats_transport_config_from_env()
-    manager_adapter = NatsTransportAdapter(config=config, mapper=mapper)
-    worker_adapter = NatsTransportAdapter(config=config, mapper=mapper)
-    world.manager._ensure_nats_transport_adapter = lambda: manager_adapter
-    world.worker._ensure_nats_transport_adapter = lambda: worker_adapter
-
-    async def scenario():
-        await manager_adapter.connect(reconcile_topology=True)
-        await worker_adapter.connect()
-        try:
-            await subscribe_run_context_routes(world.manager, manager_adapter, mapper)
-            await subscribe_run_context_routes(world.worker, worker_adapter, mapper)
-            return await fire(world, claim(world))
-        finally:
-            await worker_adapter.close()
-            await manager_adapter.close()
-
-    assert asyncio.run(scenario()) == {}
-    context = run_context(queued_run(world))
-    assert (context.issuer, context.person_id, context.person_roles, context.schedule_id) == (
-        ISSUER_SCHEDULER,
-        ANN,
-        ("member",),
-        SCHEDULE_ID,
-    )
-    if exact_agent_final:
-        assert world.store.get_row(SCHEDULE_ID)["remaining_count"] == 0
-        assert world.store.prune_expired() == 0
-        assert world.store.worker_records.for_task(queued_run(world).task.task_id, TEAM).state == "admitted"

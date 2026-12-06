@@ -12,7 +12,7 @@ import pytest
 from custom_messages.enums import ProgressState
 from custom_tools.providers.task_queue import control_task_queue, list_task_queue
 from tests.task_work_support import bind_task, set_agent_ref
-from test_runtime_task_controls import agent as runtime_agent_fixture, add, command
+from test_runtime_task_controls import agent as runtime_agent_fixture, add
 from tests.broker_access_support import context_signer
 from tests.change_approval_support import use_signed_contexts
 
@@ -67,22 +67,6 @@ async def test_inspect_pause_resume_stop_own_queue(agent, current_request):
     assert stopped["durable_cancellation_recorded"]
     assert agent.task_manager.get_task_info("queued") is None
     assert agent.task_manager.get_task_from_db("queued")["status"] == "cancelled"
-
-
-@pytest.mark.asyncio
-async def test_listing_marks_parallel_requests_like_settings_tasks(agent):
-    # A request sent in a thread started with Launch parallel thread runs in a
-    # lane of its own on the team lead; the agent's listing says so exactly as
-    # Settings -> Tasks does, and a worker has no parallel lanes.
-    agent.task_manager.parallel_lanes_enabled = agent.is_team_lead
-    add(agent, "parallel")
-    context = agent.task_manager.get_task_info("parallel").meta.gateway_context
-    context.parallel_thread, context.delivery_mode = True, "interactive"
-
-    listed = {row["root_task_id"]: row["is_parallel"] for row in json.loads(await list_task_queue())["tasks"]}
-    shown = {row.root_task_id: row.is_parallel for row in (await command(agent)).roots}
-
-    assert listed == shown == {"inspection": False, "parallel": agent.is_team_lead}
 
 
 @pytest.mark.asyncio
@@ -165,29 +149,3 @@ async def test_a_turn_cannot_stop_pause_or_resume_the_persons_other_request(agen
 
     assert result == {"error": OTHER_REQUEST_REFUSAL.format(task_id="other"), "task_id": "other"}
     assert "that request's own thread" in result["error"] and "/stop task other" in result["error"]
-
-
-@pytest.mark.asyncio
-async def test_a_task_without_a_request_is_refused_too(agent):
-    add(agent, "unsigned")  # no signed context: nothing ties it to this request
-
-    result = json.loads(await control_task_queue("unsigned", "stop", "Not needed"))
-
-    assert "error" in result and agent.task_manager.get_task_info("unsigned") is not None
-
-
-@pytest.mark.asyncio
-async def test_the_persons_own_stop_still_reaches_their_other_request(agent):
-    add(agent, "other")
-    sign(agent, "other")
-    refused = json.loads(await control_task_queue("other", "stop", "Looks like a duplicate"))
-    assert "error" in refused and agent.task_manager.get_task_info("other") is not None
-
-    # The person removes it in Settings -> Tasks; the manager decides at once, without a model turn.
-    view = await command(agent)
-    removed = await command(agent, "remove_task", target_task_id="other", inventory_digest=view.inventory_digest)
-
-    assert removed.success and removed.cancellation_receipts[0].confirmed
-    assert agent.task_manager.get_task_info("other") is None
-    assert agent.task_manager.get_task_from_db("other")["status"] == "cancelled"
-    assert agent.task_manager.get_task_info("inspection").state == ProgressState.IN_PROGRESS

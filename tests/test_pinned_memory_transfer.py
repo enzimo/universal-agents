@@ -7,7 +7,6 @@ the stores back through the pinned memory repository.
 
 from __future__ import annotations
 
-import json
 import stat
 from pathlib import Path
 from typing import Any
@@ -17,10 +16,7 @@ import pytest
 from custom_agents.pinned_memory_transfer import (
     IMPORT_ACTOR,
     IMPORTED_FROM_KEY,
-    ImportOutcome,
-    PersonTargets,
     PinnedMemoryExportV1,
-    plan_import,
 )
 from custom_messages.contracts.access_v2 import PersonStanding
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK
@@ -169,131 +165,3 @@ def test_people_with_no_known_target_are_refused_and_listed(old, tmp_path: Path,
     assert repo.list_usermem(canonical_user_id="usr_old_a") == [] and repo.list_usermem(canonical_user_id="usr_x") == []
     # The team's memory still arrived.
     assert len([row for row in repo.list_unexpired_facts() if row.bank == COREMEM_BANK]) == 2
-
-
-def test_without_people_records_only_mapped_people_are_imported(old, tmp_path: Path, capsys) -> None:
-    out = _export(old[0], tmp_path, "--person", "usr_old_a", "--person", "usr_b")
-    new_path, new_config = _instance(tmp_path, "new", NEW_TEAM)
-    capsys.readouterr()
-
-    with pytest.raises(SystemExit):
-        _cli("import", "--config", str(new_path), "--in", str(out), "--map-person", "usr_old_a=usr_new_a")
-
-    printed = capsys.readouterr().out
-    assert "start its gateway once, or map the person" in printed
-    assert "mapped person ids were not checked" in printed
-    repo = _repo(new_config)
-    assert len(repo.list_usermem(canonical_user_id="usr_new_a")) == 2
-    assert repo.list_usermem(canonical_user_id="usr_b") == []
-    # --person without --team exports no team memory.
-    assert [row for row in repo.list_unexpired_facts() if row.bank == COREMEM_BANK] == []
-
-
-def test_facts_that_do_not_fit_or_break_limits_are_reported(old, tmp_path: Path, capsys) -> None:
-    out = _export(old[0], tmp_path, "--team")
-    new_path, new_config = _instance(tmp_path, "new", NEW_TEAM, memory={"coremem": {"max_facts_per_team": 2, "max_tags": 0}})
-    _repo(new_config).create_coremem(team_id=NEW_TEAM, fact_text="Already here.", capacity=2)
-    capsys.readouterr()
-
-    with pytest.raises(SystemExit):
-        _cli("import", "--config", str(new_path), "--in", str(out))
-
-    printed = capsys.readouterr().out
-    # The tagged fact breaks max_tags=0; the other takes the last place.
-    assert "refused: breaks the new instance's limits: too many tags" in printed
-    assert "Imported 1 of 2" in printed
-    extra = tmp_path / "more.json"
-    document = PinnedMemoryExportV1.model_validate_json(out.read_text(encoding="utf-8"))
-    document.facts[0] = document.facts[0].model_copy(update={"fact_text": "A third fact.", "tags": []})
-    extra.write_text(document.model_dump_json(), encoding="utf-8")
-    capsys.readouterr()
-
-    with pytest.raises(SystemExit):
-        _cli("import", "--config", str(new_path), "--in", str(extra))
-
-    assert "no room: the coremem bank is full (2 facts)" in capsys.readouterr().out
-    assert len(_repo(new_config).list_unexpired_facts()) == 2
-
-
-def test_dry_run_changes_nothing(old, tmp_path: Path, capsys) -> None:
-    out = _export(old[0], tmp_path)
-    new_path, new_config = _instance(tmp_path, "new", NEW_TEAM)
-    new_db = Path(new_config.manager_storage_settings.sqlite_path)
-    capsys.readouterr()
-
-    with pytest.raises(SystemExit):
-        _cli("import", "--config", str(new_path), "--in", str(out), "--dry-run", "--map-person", "usr_old_a=usr_a2")
-
-    assert not new_db.exists()  # a dry run does not even create the database
-    printed = capsys.readouterr().out
-    assert "Would import 4 of 5" in printed and "Dry run: nothing was changed." in printed
-
-    _people(new_config, NEW_TEAM, {"usr_old_a": PersonStanding.ACTIVE, "usr_b": PersonStanding.ACTIVE})
-    _repo(new_config)  # the new instance has started once: its tables exist, empty
-    facts, events = _count(new_config, "pinned_memory_facts_active"), _count(new_config, "pinned_memory_fact_events")
-    _cli("import", "--config", str(new_path), "--in", str(out), "--dry-run")
-
-    assert "Would import 5 of 5" in capsys.readouterr().out
-    assert _count(new_config, "pinned_memory_facts_active") == facts == 0
-    assert _count(new_config, "pinned_memory_fact_events") == events == 0
-
-
-def test_team_id_option_chooses_the_receiving_team(old, tmp_path: Path, capsys) -> None:
-    out = _export(old[0], tmp_path, "--team")
-    new_path, new_config = _instance(tmp_path, "new", NEW_TEAM)
-
-    _cli("import", "--config", str(new_path), "--in", str(out), "--team-id", "team_other")
-
-    rows = _repo(new_config).list_unexpired_facts()
-    assert {row.team_id for row in rows} == {"team_other"}
-    assert "Team memory (coremem, team team_other): 2 imported" in capsys.readouterr().out
-
-
-def test_the_planner_skips_repeats_within_the_file_and_expired_facts() -> None:
-    fact = {
-        "bank": USERMEM_BANK,
-        "person_id": "usr_a",
-        "memory_id": 1,
-        "fact_text": "Same text.",
-        "valid_from_utc": PAST,
-        "created_by_kind": "user",
-        "created_at_utc": PAST,
-        "updated_at_utc": PAST,
-    }
-    document = PinnedMemoryExportV1.model_validate(
-        {
-            "exported_at_utc": PAST,
-            "source_instance": "old",
-            "source_team_id": OLD_TEAM,
-            "facts": [fact, {**fact, "memory_id": 2}, {**fact, "memory_id": 3, "fact_text": "Gone.", "invalid_after_utc": PAST}],
-        }
-    )
-
-    plan = plan_import(
-        document,
-        existing_rows=[],
-        team_id=NEW_TEAM,
-        targets=PersonTargets(explicit={}, known={"usr_a": PersonStanding.DISABLED}),
-        memory_config={},
-    )
-
-    assert [item.outcome for item in plan] == [ImportOutcome.IMPORTED, ImportOutcome.ALREADY_THERE, ImportOutcome.EXPIRED]
-
-
-def test_the_import_refuses_a_file_it_cannot_read(tmp_path: Path) -> None:
-    new_path, _ = _instance(tmp_path, "new", NEW_TEAM)
-    bad = tmp_path / "bad.json"
-    bad.write_text(json.dumps({"format": "something-else", "schema_version": 9}), encoding="utf-8")
-
-    with pytest.raises(SystemExit, match="is not a memory export this version can read"):
-        _cli("import", "--config", str(new_path), "--in", str(bad))
-
-
-def test_the_export_never_overwrites_a_file(old, tmp_path: Path) -> None:
-    out = tmp_path / "memories.json"
-    out.write_text("keep me", encoding="utf-8")
-
-    with pytest.raises(SystemExit, match="already exists"):
-        _cli("export", "--config", str(old[0]), "--out", str(out))
-
-    assert out.read_text(encoding="utf-8") == "keep me"

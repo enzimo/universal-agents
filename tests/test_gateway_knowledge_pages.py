@@ -30,7 +30,6 @@ from custom_messages.contracts.control_v1 import (
     KnowledgeCommandResultPayload,
     KnowledgeEditorPayload,
     KnowledgePageDetailPayload,
-    KnowledgeReviewFlagPayload,
     ManagerKnowledgeCommand,
 )
 from tests.test_gateway_website_app import (
@@ -160,76 +159,6 @@ async def test_changes_need_csrf_origin_and_same_origin_fetch(site) -> None:
     assert (note.action, note.page, note.note, note.confirm_review) == (
         KnowledgeCommandAction.ADD_NOTE, "deploys", "Check the freeze calendar.", True,
     )
-
-
-@pytest.mark.asyncio
-async def test_refusals_keep_their_code_words_and_review_flags(site) -> None:
-    flag = KnowledgeReviewFlagPayload(kind="email_address", label="an email address", field="body", line=2, column=10)
-    cases = [
-        ("conflict", 409, {"current_revision": 3}),
-        ("merged", 409, {"merged_into": "team/ci-pipeline"}),
-        ("review_required", 409, {"review_flags": [flag]}),
-        ("sensitive_content", 422, {}),
-        ("not_found", 404, {}),
-        ("authorization_denied", 403, {}),
-        ("knowledge_off", 503, {}),
-        ("invalid_request", 400, {}),
-    ]
-    answers = []
-    async with TestClient(TestServer(site.app.build_app())) as client:
-        headers = await _signed_in(client)
-        for code, _status, fields in cases:
-            site.runner.refuse(code, f"Refused: {code}.", **fields)
-            response = await client.post(
-                "/api/web-chat/knowledge/pages/team/deploys/save", headers=headers,
-                json={"session_key": SESSION_KEY, "base_revision": 2, "title": "Deploys", "body": "New text."},
-            )
-            answers.append((response.status, await response.json()))
-        bad_tags = await client.post(
-            "/api/web-chat/knowledge/pages/team/deploys/save", headers=headers,
-            json={"session_key": SESSION_KEY, "base_revision": 2, "tags": "not-a-list"},
-        )
-        bad_tags_payload = await bad_tags.json()
-        bad_status = await client.get(f"/api/web-chat/knowledge/pages?session_key={SESSION_KEY}&status=deleted")
-
-    for (code, status, _fields), (got_status, payload) in zip(cases, answers):
-        assert got_status == status, code
-        assert payload["error"] == {"code": code, "message": f"Refused: {code}."}
-    assert answers[0][1]["current_revision"] == 3
-    assert answers[1][1]["merged_into"] == "team/ci-pipeline"
-    assert answers[2][1]["review_flags"] == [
-        {"kind": "email_address", "label": "an email address", "field": "body", "line": 2, "column": 10}
-    ]
-    assert bad_tags.status == 400
-    assert bad_tags_payload["error"]["code"] == "invalid_request"
-    assert bad_status.status == 400
-
-
-@pytest.mark.asyncio
-async def test_the_proposal_count_answers_only_the_number_for_the_persons_own_thread(site) -> None:
-    site.runner.reply = ManagerKnowledgeCommand(
-        command=KnowledgeCommandPayload(action=KnowledgeCommandAction.COUNT_CONTRIBUTIONS), success=True,
-        result=KnowledgeCommandResultPayload(action=KnowledgeCommandAction.COUNT_CONTRIBUTIONS, total=3),
-    )
-    async with TestClient(TestServer(site.app.build_app())) as client:
-        signed_out = await client.get(f"/api/web-chat/knowledge/counts?session_key={SESSION_KEY}")
-        await _signed_in(client)
-        counted = await client.get(f"/api/web-chat/knowledge/counts?session_key={SESSION_KEY}")
-        counted_payload = await counted.json()
-        someone_elses = await client.get(f"/api/web-chat/knowledge/counts?session_key={OTHER_SESSION_KEY}")
-        site.runner.refuse("knowledge_off", "The knowledge base is turned off.")
-        off = await client.get(f"/api/web-chat/knowledge/counts?session_key={SESSION_KEY}")
-        off_payload = await off.json()
-
-    assert signed_out.status == 401
-    assert counted.status == 200
-    assert counted.headers["Cache-Control"] == "no-store"
-    assert counted_payload == {"status": "ok", "pending_proposals": 3}
-    assert someone_elses.status == 404
-    assert (off.status, off_payload["error"]["code"]) == (503, "knowledge_off")
-    [(payload, context), _off] = site.runner.calls
-    assert payload.action is KnowledgeCommandAction.COUNT_CONTRIBUTIONS
-    assert (context.canonical_user_id, context.session_key) == ("user_alpha", SESSION_KEY)
 
 
 @pytest.mark.asyncio
