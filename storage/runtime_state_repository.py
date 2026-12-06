@@ -100,7 +100,9 @@ from .work_ledger_sql import (
     get_ledger_label_on_conn,
     get_ledger_task_by_number_on_conn,
     get_ledger_task_on_conn,
+    ScopedLedgerEventsPage,
     list_ledger_events_since_on_conn,
+    query_scoped_ledger_events_on_conn,
     list_ledger_labels_on_conn,
     list_ledger_tasks_on_conn,
     list_ledger_waits_on_conn,
@@ -430,6 +432,22 @@ class RuntimeStateRepository(Protocol):
         after_seq: int = 0,
         limit: int = 50,
     ) -> list[WorkLedgerEventRow]: ...
+
+    def query_work_ledger_events_since(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        after_seq: int = 0,
+        limit: int = 50,
+        newest_first: bool = False,
+        filter_scope: bool = False,
+        person_ref: Optional[str] = None,
+        is_team_lead: bool = False,
+        current_root_task_id: Optional[str] = None,
+        current_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> ScopedLedgerEventsPage: ...
 
     def clear_task_runtime(
         self,
@@ -3398,6 +3416,38 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 after_seq=after_seq,
                 limit=limit,
+            )
+
+    def query_work_ledger_events_since(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        after_seq: int = 0,
+        limit: int = 50,
+        newest_first: bool = False,
+        filter_scope: bool = False,
+        person_ref: Optional[str] = None,
+        is_team_lead: bool = False,
+        current_root_task_id: Optional[str] = None,
+        current_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> ScopedLedgerEventsPage:
+        with self._connect() as conn:
+            return query_scoped_ledger_events_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                after_seq=after_seq,
+                limit=limit,
+                newest_first=newest_first,
+                filter_scope=filter_scope,
+                person_ref=person_ref,
+                is_team_lead=is_team_lead,
+                current_root_task_id=current_root_task_id,
+                current_task_id=current_task_id,
+                task_id=task_id,
             )
 
 

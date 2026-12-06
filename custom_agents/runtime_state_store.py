@@ -698,3 +698,32 @@ class RuntimeStateStore:
             after_seq=after_seq,
             limit=limit,
         )
+
+    def query_work_ledger_events_since(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        after_seq: int = 0,
+        limit: int = 50,
+        newest_first: bool = False,
+        filter_scope: bool = False,
+        person_ref: Optional[str] = None,
+        is_team_lead: bool = False,
+        current_root_task_id: Optional[str] = None,
+        current_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> Any:
+        return self._repository.query_work_ledger_events_since(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            after_seq=after_seq,
+            limit=limit,
+            newest_first=newest_first,
+            filter_scope=filter_scope,
+            person_ref=person_ref,
+            is_team_lead=is_team_lead,
+            current_root_task_id=current_root_task_id,
+            current_task_id=current_task_id,
+            task_id=task_id,
+        )

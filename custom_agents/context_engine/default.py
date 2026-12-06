@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
@@ -169,10 +170,10 @@ class DefaultContextEngine:
         self._team_view_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
             OrderedDict()
         )
-        # C01: Retry-safe per-assembly WorkLedger digest cursor commits (invoked only in
-        # post_invocation when error is None).
+        # C01 + C33: Retry-safe per-assembly WorkLedger digest cursor commits keyed by unique
+        # assembly_token (never id(assembly), which can be reused after CancelledError GC).
         self._ledger_commit_lock = threading.Lock()
-        self._pending_ledger_commits: OrderedDict[int, Callable[[], None]] = OrderedDict()
+        self._pending_ledger_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
 
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
@@ -634,6 +635,7 @@ class DefaultContextEngine:
                 }
             )
 
+        assembly_token = uuid.uuid4().hex
         assembly = AssembledContext(
             sections=sections,
             prompt=prompt,
@@ -649,6 +651,7 @@ class DefaultContextEngine:
             context_epoch_id=self._latest_context_epoch_id(request),
             recovery_attempt=int(request.recovery_attempt or 0),
             degraded_sections=sorted(degraded_sections),
+            assembly_token=assembly_token,
         )
         for plugin in self.plugins:
             hook = getattr(plugin, "assemble", None)
@@ -671,12 +674,11 @@ class DefaultContextEngine:
                 self._team_view_retry_cache.move_to_end(team_view_turn_key)
                 while len(self._team_view_retry_cache) > 64:
                     self._team_view_retry_cache.popitem(last=False)
-        if work_ledger_commit is not None:
-            with self._ledger_commit_lock:
-                self._pending_ledger_commits[id(assembly)] = work_ledger_commit
-                self._pending_ledger_commits.move_to_end(id(assembly))
-                while len(self._pending_ledger_commits) > 64:
-                    self._pending_ledger_commits.popitem(last=False)
+        with self._ledger_commit_lock:
+            self._pending_ledger_commits[assembly_token] = work_ledger_commit
+            self._pending_ledger_commits.move_to_end(assembly_token)
+            while len(self._pending_ledger_commits) > 64:
+                self._pending_ledger_commits.popitem(last=False)
         return assembly
 
     def compact(
@@ -719,8 +721,9 @@ class DefaultContextEngine:
         assembly: AssembledContext,
         **kwargs: Any,
     ) -> None:
+        token = getattr(assembly, "assembly_token", "") or ""
         with self._ledger_commit_lock:
-            pending_commit = self._pending_ledger_commits.pop(id(assembly), None)
+            pending_commit = self._pending_ledger_commits.pop(token, None) if token else None
         if pending_commit is not None and kwargs.get("error") is None:
             try:
                 pending_commit()

@@ -735,6 +735,101 @@ class TeamAccessDecisionService:
             delegator_agent_id=delegator_agent_id,
         )
 
+    async def deliver_lead_withdrawal(
+        self,
+        request: AccessRequestV1,
+        *,
+        lead_agent_id: str,
+    ) -> int:
+        """Enqueue signed ``access.decision(withdrawn, by='lead')`` and ``ledger.fact(access_decided)`` atomically (A4, C06, C07)."""
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            self._logger.warning(
+                "Skipped access.decision delivery after lead withdrawal because outbox or installation is unavailable. "
+                "event=team_access_withdraw_outbox_unavailable team=%s request_id=%s",
+                self._team_id,
+                request.request_id,
+            )
+            return 0
+        try:
+            resolved = await self._resolve_waiting_holder(request)
+        except DeferDelivery as exc:
+            self._logger.warning(
+                "Waiting task for withdrawn access request is temporarily unclaimed; skipping immediate access.decision. "
+                "event=team_access_withdraw_holder_unclaimed team=%s request_id=%s reason=%s",
+                self._team_id,
+                request.request_id,
+                exc.reason,
+            )
+            resolved = None
+
+        entries_to_commit: list[Any] = []
+        task_id_for_fact = valid_record_id(request.task_id) if request.task_id else None
+        if resolved is not None:
+            task_id, holder_agent_id = resolved
+            task_id_for_fact = task_id
+            decision_body: dict[str, Any] = {
+                "request_id": request.request_id,
+                "task_id": task_id,
+                "status": {"state": "withdrawn", "by": "lead"},
+            }
+            entries_to_commit.append(
+                outbox.prepare_entry(
+                    kind=ACCESS_DECISION_KIND,
+                    team=self._team_id,
+                    body=decision_body,
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "agent",
+                        "id": holder_agent_id,
+                    },
+                    agent=None,
+                    authority=None,
+                    correlation={
+                        "request_id": request.request_id,
+                        "task_id": task_id,
+                        "holder_agent_id": holder_agent_id,
+                    },
+                )
+            )
+        valid_lead = valid_agent_id(lead_agent_id)
+        if valid_lead is not None:
+            fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+            fact_entry = fact_pub.prepare_entry(
+                outbox,
+                installation=installation,
+                recipient_agent_id=valid_lead,
+                fact_id=normalize_fact_id("access_decided", request.request_id, "withdrawn"),
+                task_id=task_id_for_fact,
+                fact=access_decided_fact(request_id=request.request_id, status="withdrawn"),
+            )
+            if fact_entry is not None:
+                entries_to_commit.append(fact_entry)
+
+        if not entries_to_commit:
+            return 0
+        stored_entries = await asyncio.to_thread(outbox.repository.enqueue_many, entries_to_commit)
+        publish_entry = getattr(outbox, "publish_entry", None)
+        if callable(publish_entry):
+            for stored in stored_entries:
+                try:
+                    await publish_entry(stored)
+                except Exception as exc:
+                    self._logger.warning(
+                        "Immediate publish failed after atomic access.withdraw outbox commit; drainer will retry. "
+                        "event=team_access_withdraw_publish_deferred team=%s request_id=%s message_id=%s error=%s",
+                        self._team_id,
+                        request.request_id,
+                        stored.message_id,
+                        exc,
+                    )
+        else:
+            outbox.signal_wakeup()
+        return len(stored_entries)
+
 
 __all__ = [
     "ACCESS_DECISION_KIND",

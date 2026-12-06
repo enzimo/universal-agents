@@ -247,6 +247,27 @@ async def control_task_queue(task_id: str, action: str, reason: str) -> str:
                 send_response=False,
             )
             return json.dumps(result, default=str)
+        # A4 (C04): Sync lead pause/resume transitions to team_services (UA1_TEAM_VIEW_<team>).
+        if bool(getattr(agent, "is_team_lead", False)):
+            from custom_agents.agent_requests import process_host
+            from custom_agents.lead_request_controls import pause_own_request, resume_own_request
+
+            if process_host() is not None:
+                try:
+                    if action == "pause":
+                        await pause_own_request(agent, root_task_id=resolved_task_id, reason=reason)
+                    elif action == "resume":
+                        await resume_own_request(agent, root_task_id=resolved_task_id, reason=reason)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to mirror lead %s to team_services svc.team; local queue state updated. "
+                        "event=task_queue_team_services_sync_failed agent_id=%s task_id=%s action=%s error=%s",
+                        action,
+                        getattr(agent, "id", None),
+                        resolved_task_id,
+                        action,
+                        exc,
+                    )
         return json.dumps({"task_id": resolved_task_id, "state": info.state.value})
     except (ValueError, PermissionError) as exc:
         return json.dumps({"error": str(exc), "task_id": resolved_task_id})

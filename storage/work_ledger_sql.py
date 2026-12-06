@@ -240,6 +240,15 @@ class WorkLedgerEventRow:
     created_at: str
 
 
+@dataclass(frozen=True)
+class ScopedLedgerEventsPage:
+    """SQL-filtered page of WorkLedger events plus exact total count and highest seq (C30)."""
+
+    events: tuple[WorkLedgerEventRow, ...] = ()
+    total_count: int = 0
+    max_event_seq: int = 0
+
+
 # -- Mutation specifications applied atomically inside a transaction ----------------
 
 
@@ -308,10 +317,12 @@ class WorkLedgerWaitUpsert:
 
 @dataclass(frozen=True)
 class WorkLedgerWaitClose:
-    wait_id: str
+    wait_id: Optional[str] = None
     state: str = "resolved"
     summary: Optional[str] = None
     metadata_patch: Optional[Mapping[str, Any]] = None
+    wait_kind: Optional[str] = None
+    child_task_id: Optional[str] = None
     now: Optional[str] = None
 
 
@@ -1035,6 +1046,115 @@ def list_ledger_events_since_on_conn(
     return [_row_to_event(r) for r in rows]
 
 
+def query_scoped_ledger_events_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    after_seq: int = 0,
+    limit: int = 50,
+    newest_first: bool = False,
+    filter_scope: bool = False,
+    person_ref: Optional[str] = None,
+    is_team_lead: bool = False,
+    current_root_task_id: Optional[str] = None,
+    current_task_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+) -> ScopedLedgerEventsPage:
+    """Query WorkLedger events with visibility filtering pushed into SQL (C30).
+
+    Never scans an unbounded prefix of another person's events before applying ``LIMIT``.
+    When ``newest_first=True``, reads ``ORDER BY event_seq DESC LIMIT ?`` and reverses to
+    chronological order while returning the exact ``total_count`` and ``max_event_seq``
+    across all matching rows after ``after_seq``.
+    """
+
+    b = dialect.bind
+    clauses: list[str] = [f"team_id = {b}", f"owner_agent_id = {b}", f"event_seq > {b}"]
+    params: list[Any] = [team_id, owner_agent_id, int(after_seq)]
+
+    if filter_scope:
+        if person_ref is not None:
+            clauses.append(f"person_ref = {b}")
+            params.append(person_ref)
+        else:
+            clauses.append("person_ref IS NULL")
+
+    if task_id is not None:
+        clauses.append(f"task_id = {b}")
+        params.append(task_id)
+    elif filter_scope:
+        if is_team_lead:
+            sub_clauses: list[str] = ["task_id IS NULL"]
+            if current_root_task_id:
+                sub_clauses.append(f"root_task_id = {b}")
+                params.append(current_root_task_id)
+            if current_task_id:
+                sub_clauses.append(f"task_id = {b}")
+                params.append(current_task_id)
+            if person_ref is not None:
+                sub_clauses.append(
+                    f"task_id IN (SELECT task_id FROM agent_work_ledger_tasks "
+                    f"WHERE team_id = {b} AND owner_agent_id = {b} AND person_ref = {b})"
+                )
+                params.extend([team_id, owner_agent_id, person_ref])
+            else:
+                sub_clauses.append(
+                    f"task_id IN (SELECT task_id FROM agent_work_ledger_tasks "
+                    f"WHERE team_id = {b} AND owner_agent_id = {b} AND person_ref IS NULL)"
+                )
+                params.extend([team_id, owner_agent_id])
+            clauses.append("(" + " OR ".join(sub_clauses) + ")")
+        else:
+            worker_clauses: list[str] = []
+            if current_root_task_id:
+                worker_clauses.append(f"root_task_id = {b}")
+                params.append(current_root_task_id)
+            if current_task_id:
+                worker_clauses.append(f"task_id = {b}")
+                params.append(current_task_id)
+            if worker_clauses:
+                clauses.append("task_id IS NOT NULL")
+                clauses.append("(" + " OR ".join(worker_clauses) + ")")
+            else:
+                clauses.append("1 = 0")
+
+    where_sql = " AND ".join(clauses)
+    stats_row = conn.execute(
+        f"""
+        SELECT COUNT(*), COALESCE(MAX(event_seq), 0)
+        FROM agent_work_ledger_events
+        WHERE {where_sql}
+        """,
+        tuple(params),
+    ).fetchone()
+    total_count = int(stats_row[0] or 0) if stats_row is not None else 0
+    max_event_seq = int(stats_row[1] or 0) if stats_row is not None else 0
+    if total_count == 0:
+        return ScopedLedgerEventsPage(events=(), total_count=0, max_event_seq=0)
+
+    order_dir = "DESC" if newest_first else "ASC"
+    rows = conn.execute(
+        f"""
+        SELECT {_EVENT_COLS}
+        FROM agent_work_ledger_events
+        WHERE {where_sql}
+        ORDER BY event_seq {order_dir}
+        LIMIT {b}
+        """,
+        tuple(params) + (max(1, int(limit)),),
+    ).fetchall()
+    events = [_row_to_event(r) for r in rows]
+    if newest_first:
+        events.reverse()
+    return ScopedLedgerEventsPage(
+        events=tuple(events),
+        total_count=total_count,
+        max_event_seq=max_event_seq,
+    )
+
+
 # -- Transactional write helpers ---------------------------------------------------
 
 
@@ -1052,6 +1172,12 @@ def upsert_ledger_task_on_conn(
     )
     b = dialect.bind
     if existing is None:
+        # C30: Anchor a newly inserted task's digest_cursor_seq to the agent's current event
+        # sequence so older events from prior finished requests are not surfaced as fresh changes.
+        # Events appended in the same transaction get seq > initial_cursor_seq and stay visible.
+        _curr_t_num, initial_cursor_seq = _ensure_agent_counter_row(
+            conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, ts=ts
+        )
         task_number = _bump_task_number(
             conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, ts=ts
         )
@@ -1087,10 +1213,10 @@ def upsert_ledger_task_on_conn(
                 _json_dumps([dict(x) for x in spec.assumptions]) if spec.assumptions is not None else "[]",
                 _json_dumps([dict(x) for x in spec.held_actions]) if spec.held_actions is not None else "[]",
                 _json_dumps([dict(x) for x in spec.decisions_ahead]) if spec.decisions_ahead is not None else "[]",
-                0,
+                initial_cursor_seq,
                 ts,
                 ts,
-                0,
+                initial_cursor_seq,
             ),
         )
     else:
@@ -1565,31 +1691,63 @@ def close_ledger_wait_on_conn(
     spec: WorkLedgerWaitClose,
 ) -> bool:
     b = dialect.bind
-    existing = conn.execute(
-        f"""
-        SELECT {_WAIT_COLS}
-        FROM agent_work_ledger_waits
-        WHERE team_id = {b} AND owner_agent_id = {b} AND wait_id = {b}
-        """,
-        (team_id, owner_agent_id, spec.wait_id),
-    ).fetchone()
-    if existing is None:
-        return False
-    row = _row_to_wait(existing)
-    merged_meta = dict(row.metadata)
-    if spec.metadata_patch:
-        merged_meta.update(spec.metadata_patch)
-    summary = row.summary if spec.summary is None else spec.summary
     ts = _utc_now_iso(spec.now)
-    conn.execute(
-        f"""
-        UPDATE agent_work_ledger_waits
-        SET state = {b}, summary = {b}, metadata_json = {b}, updated_at = {b}
-        WHERE team_id = {b} AND owner_agent_id = {b} AND wait_id = {b}
-        """,
-        (spec.state, summary, _json_dumps(merged_meta), ts, team_id, owner_agent_id, spec.wait_id),
-    )
-    return True
+    if spec.wait_id is not None:
+        existing = conn.execute(
+            f"""
+            SELECT {_WAIT_COLS}
+            FROM agent_work_ledger_waits
+            WHERE team_id = {b} AND owner_agent_id = {b} AND wait_id = {b}
+            """,
+            (team_id, owner_agent_id, spec.wait_id),
+        ).fetchone()
+        if existing is None:
+            return False
+        row = _row_to_wait(existing)
+        merged_meta = dict(row.metadata)
+        if spec.metadata_patch:
+            merged_meta.update(spec.metadata_patch)
+        summary = row.summary if spec.summary is None else spec.summary
+        conn.execute(
+            f"""
+            UPDATE agent_work_ledger_waits
+            SET state = {b}, summary = {b}, metadata_json = {b}, updated_at = {b}
+            WHERE team_id = {b} AND owner_agent_id = {b} AND wait_id = {b}
+            """,
+            (spec.state, summary, _json_dumps(merged_meta), ts, team_id, owner_agent_id, spec.wait_id),
+        )
+        return True
+    # C31: Close all open waits of ``wait_kind`` belonging to a finished/cancelled child subtask.
+    if spec.wait_kind and spec.child_task_id:
+        rows = conn.execute(
+            f"""
+            SELECT {_WAIT_COLS}
+            FROM agent_work_ledger_waits
+            WHERE team_id = {b} AND owner_agent_id = {b} AND wait_kind = {b} AND state = 'open'
+            """,
+            (team_id, owner_agent_id, spec.wait_kind),
+        ).fetchall()
+        closed_any = False
+        for raw_row in rows:
+            row = _row_to_wait(raw_row)
+            meta_child = str(row.metadata.get("child_task_id") or "").strip()
+            if meta_child != spec.child_task_id and row.task_id != spec.child_task_id:
+                continue
+            merged_meta = dict(row.metadata)
+            if spec.metadata_patch:
+                merged_meta.update(spec.metadata_patch)
+            summary = row.summary if spec.summary is None else spec.summary
+            conn.execute(
+                f"""
+                UPDATE agent_work_ledger_waits
+                SET state = {b}, summary = {b}, metadata_json = {b}, updated_at = {b}
+                WHERE team_id = {b} AND owner_agent_id = {b} AND wait_id = {b}
+                """,
+                (spec.state, summary, _json_dumps(merged_meta), ts, team_id, owner_agent_id, row.wait_id),
+            )
+            closed_any = True
+        return closed_any
+    return False
 
 
 def append_ledger_event_on_conn(
@@ -2338,6 +2496,7 @@ __all__ = [
     "LABEL_KIND_SUBTASK",
     "LABEL_OPEN_STATES",
     "LABEL_PREFIX_BY_KIND",
+    "ScopedLedgerEventsPage",
     "TASK_CLOSED_STATES",
     "TASK_OPEN_STATES",
     "VALID_LABEL_KINDS",
@@ -2378,6 +2537,7 @@ __all__ = [
     "list_ledger_waits_on_conn",
     "list_visible_ledger_task_ids_on_conn",
     "prune_closed_work_ledger_tasks_on_conn",
+    "query_scoped_ledger_events_on_conn",
     "restore_ledger_snapshot_on_conn",
     "transfer_work_ledger_on_conn",
     "update_ledger_label_state_on_conn",

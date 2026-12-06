@@ -246,12 +246,17 @@ def build_work_ledger_digest(
         task_label_map[current_task.task_id] = current_task.label
 
     after_seq = current_task.digest_cursor_seq if current_task is not None else 0
-    scoped_events = ledger.list_events_since(
+    # C30: Query visible events directly in SQL (newest-first, reversed to chronological) so
+    # another person's events can never starve this task and "showing latest N of M" is exact.
+    events_page = ledger.query_events_since(
         after_seq=after_seq,
         scope=scope,
-        limit=MAX_CURSOR_EVENT_SCAN,
+        limit=MAX_RECENT_EVENTS,
+        newest_first=True,
     )
-    max_event_seq = max((e.event_seq for e in scoped_events), default=after_seq)
+    scoped_events = list(events_page.events)
+    total_unseen_events = events_page.total_count
+    max_event_seq = max(after_seq, events_page.max_event_seq)
 
     open_labels = [
         lbl
@@ -338,18 +343,19 @@ def build_work_ledger_digest(
         lines.append(f"Pending outbound messages in outbox: {pending_outbox}")
 
     if scoped_events:
-        omitted = max(0, len(scoped_events) - MAX_RECENT_EVENTS)
-        recent_slice: Sequence[WorkLedgerEventRow] = scoped_events[-MAX_RECENT_EVENTS:]
+        recent_slice: Sequence[WorkLedgerEventRow] = scoped_events
         header = "Changes since last turn:"
-        if omitted:
-            header = f"Changes since last turn (showing latest {len(recent_slice)} of {len(scoped_events)}):"
+        if total_unseen_events > len(recent_slice):
+            header = f"Changes since last turn (showing latest {len(recent_slice)} of {total_unseen_events}):"
         lines.append(header)
         for ev in recent_slice:
             lines.append(_format_event_line(ev, task_label_map=task_label_map))
 
     lines.append(
-        "Refer to work items by short labels (T/S/Q/A/R) with inspect_work_ledger or control tools; "
-        "never use raw NATS subjects or chat IDs."
+        "Refer to work items by short labels (T/S/Q/A/R) with inspect_work_ledger, "
+        "control_task_queue (T), cancel_delegated_task (S), inspect_user_attachment / "
+        "load_local_media_for_model_context / delegation attachment_ids (A), and question "
+        "answers (Q); never use raw NATS subjects or chat IDs."
     )
 
     rendered = _truncate_digest("\n".join(lines), max_chars=max_chars)
@@ -395,8 +401,13 @@ def _resolve_scope_for_agent_request(agent: Any, request: Any) -> Optional[Ledge
             resolved = resolve_root(cleaned_tid)
             if isinstance(resolved, str) and resolved.strip():
                 root_tid = resolved.strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.warning(
+                "Falling back to task_id as root_task_id while resolving Your Work digest scope. "
+                "event=work_ledger_root_task_resolve_failed task_id=%s error=%s",
+                cleaned_tid,
+                exc,
+            )
     return LedgerVisibilityScope(
         verified_person_ref=person_id,
         is_team_lead=bool(getattr(agent, "is_team_lead", False)),
@@ -434,26 +445,26 @@ def build_work_ledger_digest_for_agent(agent: Any, request: Any) -> WorkLedgerDi
     )
 
     bridge = getattr(agent, "_protocol1_work_bridge", None)
-    team_view_reader = getattr(bridge, "_team_view_reader", None)
-    if team_view_reader is None:
-        provider = getattr(bridge, "_team_view_reader_provider", None)
-        if callable(provider):
-            try:
-                team_view_reader = provider()
-            except Exception:
-                team_view_reader = None
-
-    outbox_obj = getattr(bridge, "_outbox", None)
-    outbox_repo = getattr(outbox_obj, "_repository", None) if outbox_obj is not None else None
-    outbox_scope = getattr(outbox_obj, "_owner_scope", None) if outbox_obj is not None else None
-
+    team_view_reader: Any = None
+    outbox_repo: Any = None
+    outbox_scope: Optional[str] = None
     team_lead_id: Optional[str] = None
-    lead_fn = getattr(bridge, "_current_team_lead_id", None)
-    if callable(lead_fn):
+    sources_fn = getattr(bridge, "digest_sources", None)
+    if callable(sources_fn):
         try:
-            team_lead_id = lead_fn()
-        except Exception:
-            team_lead_id = None
+            sources = sources_fn()
+            if isinstance(sources, dict):
+                team_view_reader = sources.get("team_view_reader")
+                outbox_repo = sources.get("outbox_repository")
+                outbox_scope = sources.get("outbox_owner_scope")
+                team_lead_id = sources.get("team_lead_id")
+        except Exception as exc:
+            _LOGGER.warning(
+                "Bridge digest_sources() failed while building Your Work digest. "
+                "event=work_ledger_digest_sources_failed agent_id=%s error=%s",
+                agent_id,
+                exc,
+            )
 
     header = getattr(request, "incoming_header", None)
     requester_agent_id: Optional[str] = None

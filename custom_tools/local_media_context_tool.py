@@ -259,7 +259,28 @@ def load_local_media_for_model_context(
     (deleted or unreadable here; ask the person to send it again) or
     `remote_copy_required`.
     """
-    media = _media_source(str(path or "").strip(), str(attachment_id or "").strip())
+    resolved_attachment_id = str(attachment_id or "").strip()
+    if resolved_attachment_id:
+        from custom_agents.label_intent import LabelIntentError, resolve_target_reference
+        from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+        from custom_tools.runtime_context import get_agent_ref
+
+        agent = get_agent_ref()
+        if agent is not None:
+            try:
+                resolved_attachment_id = resolve_target_reference(
+                    agent,
+                    resolved_attachment_id,
+                    expected_kind=LABEL_KIND_ATTACHMENT,
+                    require_open=False,
+                )
+            except LabelIntentError as exc:
+                return {
+                    "status": exc.code,
+                    "error": str(exc),
+                    "valid_labels": list(exc.valid_labels),
+                }
+    media = _media_source(str(path or "").strip(), resolved_attachment_id)
     if isinstance(media, dict):
         return media
     return _load(media, purpose=purpose, content_type=content_type, max_bytes=max_bytes)

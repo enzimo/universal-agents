@@ -737,3 +737,430 @@ async def test_label_intent_resolution_tool_boundaries_and_idempotent_outbox_all
         incoming_header=None,
     )
     assert build_work_ledger_digest_for_agent(fake_agent, empty_req).text == ""
+
+
+def test_c30_new_task_cursor_anchoring_newest_first_display_and_sql_scoped_events_past_450_other_person_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C30: (1) A new task after a closed request with 150 events starts at cursor=150 so old
+    events never show as fresh changes, while same-tx events stay visible and >10 new events
+    show the newest 10 of total_count; (2) >450 other-person events ahead of Person A's event
+    never hide Person A's change; (3) inspect_work_ledger returns newest-first events."""
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "c30.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+
+    # Scenario 1: Closed request old-1 with 150 events for person-a
+    ledger.register_task(task_id="old-1", root_task_id="old-1", person_ref="person-a")
+    old_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"ev-old-{i}",
+            task_id="old-1",
+            root_task_id="old-1",
+            person_ref="person-a",
+            kind="ledger.fact",
+            effect="fact_recorded",
+            summary=f"old event {i}",
+        )
+        for i in range(150)
+    )
+    ledger.apply_changes(WorkLedgerChanges(events=old_events), durable=True)
+    ledger.close_task(task_id="old-1", terminal_state="completed", durable=True)
+
+    # New request new-1 created for person-a -> cursor anchors at 150, NOT 0!
+    new_task = ledger.register_task(task_id="new-1", root_task_id="new-1", person_ref="person-a")
+    assert new_task.digest_cursor_seq == 150
+
+    scope_a_new = LedgerVisibilityScope(
+        verified_person_ref="person-a",
+        is_team_lead=True,
+        current_task_id="new-1",
+        current_root_task_id="new-1",
+    )
+    turn0 = build_work_ledger_digest(ledger, scope=scope_a_new, execution_task_id="new-1")
+    assert "old event" not in turn0.text
+    assert "Changes since last turn" not in turn0.text
+    assert turn0.commit is None
+
+    # Same-transaction task upsert + initial event stays visible on Turn 0!
+    from storage.work_ledger_sql import WorkLedgerTaskUpsert
+
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="new-same-tx", root_task_id="new-same-tx", person_ref="person-a"),
+            ),
+            events=(
+                WorkLedgerEventAppend(
+                    event_id="ev-same-tx-0",
+                    task_id="new-same-tx",
+                    root_task_id="new-same-tx",
+                    person_ref="person-a",
+                    kind="ledger.fact",
+                    effect="fact_recorded",
+                    summary="Same-tx initial event",
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    same_tx_digest = build_work_ledger_digest(
+        ledger,
+        scope=LedgerVisibilityScope(
+            verified_person_ref="person-a",
+            is_team_lead=True,
+            current_task_id="new-same-tx",
+            current_root_task_id="new-same-tx",
+        ),
+        execution_task_id="new-same-tx",
+    )
+    assert "Same-tx initial event" in same_tx_digest.text
+
+    # Append 25 new events for new-1 -> digest shows NEWEST 10 of 26 (25 + 1 same-tx event for person-a)
+    fresh_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"ev-new-{i}",
+            task_id="new-1",
+            root_task_id="new-1",
+            person_ref="person-a",
+            kind="ledger.fact",
+            effect="fact_recorded",
+            summary=f"fresh event {i}",
+        )
+        for i in range(25)
+    )
+    ledger.apply_changes(WorkLedgerChanges(events=fresh_events), durable=True)
+    res_fresh = build_work_ledger_digest(ledger, scope=scope_a_new, execution_task_id="new-1")
+    assert "showing latest 10 of 26" in res_fresh.text
+    assert "fresh event 24" in res_fresh.text
+    assert "fresh event 15" in res_fresh.text
+    assert "fresh event 0" not in res_fresh.text
+    assert res_fresh.commit is not None
+    res_fresh.commit()
+    after_commit = ledger.get_task("new-1")
+    assert after_commit is not None and after_commit.digest_cursor_seq == res_fresh.max_event_seq
+
+    # Scenario 2: Busy lead — 450 events from person-b followed by 1 event for person-a
+    ledger.register_task(task_id="a-1", root_task_id="a-1", person_ref="person-a")
+    ledger.register_task(task_id="b-1", root_task_id="b-1", person_ref="person-b")
+    b_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"ev-b-{i}",
+            task_id="b-1",
+            root_task_id="b-1",
+            person_ref="person-b",
+            kind="ledger.fact",
+            effect="fact_recorded",
+            summary=f"person-b chatter {i}",
+        )
+        for i in range(450)
+    )
+    ledger.apply_changes(WorkLedgerChanges(events=b_events), durable=True)
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            events=(
+                WorkLedgerEventAppend(
+                    event_id="ev-a-done",
+                    task_id="a-1",
+                    root_task_id="a-1",
+                    person_ref="person-a",
+                    kind="task.result",
+                    effect="delegated_resolved",
+                    summary="WORKER FINISHED S1 FOR A",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    scope_a1 = LedgerVisibilityScope(
+        verified_person_ref="person-a",
+        is_team_lead=True,
+        current_task_id="a-1",
+        current_root_task_id="a-1",
+    )
+    busy_res = build_work_ledger_digest(ledger, scope=scope_a1, execution_task_id="a-1")
+    assert "WORKER FINISHED S1 FOR A" in busy_res.text
+    assert "person-b chatter" not in busy_res.text
+    assert busy_res.commit is not None
+
+    # inspect_work_ledger returns newest-first events (so fresh event 24 is in top 5 for new-1)
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: tid),
+        _logger=logging.getLogger("test.c30"),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
+    with _bound_tool_context(fake_agent, task_id="new-1"):
+        inspected = json.loads(inspect_work_ledger(label=new_task.label, limit=5))
+        summaries = [e["summary"] for e in inspected["events"]]
+        assert "fresh event 24" in summaries
+        assert "fresh event 0" not in summaries
+
+
+@pytest.mark.asyncio
+async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C31: When worker W asks lead L about child C and then finishes (task.result) or is
+    cancelled (cancel_delegated_task) without L answering, owed_question:<qid> closes so L's
+    Your Work digest stops showing 'Answers you owe'."""
+
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "c31.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+    ledger.register_task(task_id="root-c31", root_task_id="root-c31", person_ref="person-a")
+    ledger.allocate_label(task_id="root-c31", label_kind=LABEL_KIND_SUBTASK, record_id="child-res-1")
+    ledger.allocate_label(task_id="root-c31", label_kind=LABEL_KIND_SUBTASK, record_id="child-can-2")
+
+    # 1. Worker asks about child-res-1 -> owed_question:q-1 opens under root-c31 with child_task_id metadata
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.question",
+            {"question_id": "q-1", "task_id": "child-res-1", "purpose": {"type": "input"}},
+            event_id="ev-q-1",
+            task_id="root-c31",
+            direction="inbound",
+        ),
+        durable=True,
+    )
+    scope = LedgerVisibilityScope(
+        verified_person_ref="person-a",
+        is_team_lead=True,
+        current_task_id="root-c31",
+        current_root_task_id="root-c31",
+    )
+    before = build_work_ledger_digest(ledger, scope=scope, execution_task_id="root-c31")
+    assert "Answers you owe:" in before.text
+
+    # 2. Worker finishes child-res-1 (task.result) with NO answer ever sent -> owed_question closes!
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.result",
+            {"task_id": "child-res-1", "outcome": {"state": "completed"}},
+            event_id="ev-res-1",
+            task_id="root-c31",
+            direction="inbound",
+        ),
+        durable=True,
+    )
+    after_res = build_work_ledger_digest(ledger, scope=scope, execution_task_id="root-c31")
+    assert "Answers you owe:" not in after_res.text
+    assert ledger.list_waits(task_id="root-c31", open_only=True) == []
+
+    # 3. Worker asks about child-can-2 -> lead cancels S2 via cancel_delegated_task -> owed_question closes!
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.question",
+            {"question_id": "q-2", "task_id": "child-can-2", "purpose": {"type": "input"}},
+            event_id="ev-q-2",
+            task_id="root-c31",
+            direction="inbound",
+        ),
+        durable=True,
+    )
+    assert len(ledger.list_waits(task_id="root-c31", open_only=True)) == 1
+
+    class _SyncOps:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    fake_tm = SimpleNamespace(
+        runtime_state_store=store,
+        operations_runtime=_SyncOps(),
+        resolve_root_task_id=lambda tid: "root-c31",
+        get_parent_task_id=lambda tid: "root-c31" if tid == "child-can-2" else None,
+        get_task_info=lambda tid: SimpleNamespace(state=ProgressState.IN_PROGRESS, owner_person_id="person-a")
+        if tid == "child-can-2"
+        else None,
+        is_terminal_state=lambda st: st == ProgressState.CANCELLED,
+        record_execution_graph_cancelled=lambda **_k: None,
+        try_transition_task_state=lambda *_a, **_k: True,
+        bubble_subtask_result=lambda *_a, **_k: None,
+    )
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=fake_tm,
+        _logger=logging.getLogger("test.c31"),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
+
+    async def _fake_cur(_a: Any) -> tuple[str, None]:
+        return "root-c31", None
+
+    async def _fake_stop(*_a: Any, **_k: Any) -> bool:
+        return True
+
+    monkeypatch.setattr("custom_tools.providers.worker_pools._current_request", _fake_cur)
+    monkeypatch.setattr("custom_agents.delegated_work_runtime.stop_delegated_task", _fake_stop)
+
+    with _bound_tool_context(fake_agent, task_id="root-c31"):
+        cancel_res = json.loads(await cancel_delegated_task("S2", "Superseded"))
+        assert cancel_res["status"] == "cancelled"
+
+    assert ledger.list_waits(task_id="root-c31", open_only=True) == []
+    s2 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="child-can-2", task_id="root-c31")
+    assert s2 is not None and s2.state == "cancelled"
+
+    # 4. C31 outbound close fails closed on persistent storage failure instead of silently leaving wait open
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.protocol1.durable_outbox import PublishAttemptResult
+
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.question",
+            {"question_id": "q-out-fail", "task_id": "child-res-1", "purpose": {"type": "input"}},
+            event_id="ev-q-out-fail",
+            task_id="root-c31",
+            direction="inbound",
+        ),
+        durable=True,
+    )
+    br = object.__new__(AgentProtocol1WorkBridge)
+    br.team_id = "team-1"
+    br.agent_id = "lead-1"
+    br._logger = logging.getLogger("test.c31.out")
+    br._runtime_state_store = store
+    br._blob_store = None
+    br._identity_provider = lambda: SimpleNamespace(installation="inst-1", runtime="rt-lead")  # type: ignore[assignment,return-value]
+
+    async def _ok_pub(**_k: Any) -> PublishAttemptResult:
+        return PublishAttemptResult(entry=SimpleNamespace(message_id="m-out"), status="published", published=True)  # type: ignore[arg-type]
+
+    br._enqueue_and_publish_checked = _ok_pub  # type: ignore[method-assign]
+    orig_apply = store.apply_work_ledger_changes
+
+    def _always_fail(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("sqlite_busy_outbound")
+
+    monkeypatch.setattr(store, "apply_work_ledger_changes", _always_fail)
+    with pytest.raises(RuntimeError, match="sqlite_busy_outbound"):
+        await br.send_task_answer(
+            recipient_agent_id="worker-1",
+            question_id="q-out-fail",
+            task_id="child-res-1",
+            text="Here is the answer",
+        )
+    # After DB recovers, retry closes owed_question:q-out-fail cleanly!
+    monkeypatch.setattr(store, "apply_work_ledger_changes", orig_apply)
+    await br.send_task_answer(
+        recipient_agent_id="worker-1",
+        question_id="q-out-fail",
+        task_id="child-res-1",
+        text="Here is the answer",
+    )
+    assert ledger.list_waits(task_id="root-c31", open_only=True) == []
+
+
+def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_and_digest_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C32 + C33: Verify load_local_media_for_model_context A1 resolution, per-assembly token
+    isolation (no stale id(assembly) collision), public bridge.digest_sources(), and logged
+    resolve_root_task_id fallback."""
+
+    from custom_tools.local_media_context_tool import load_local_media_for_model_context
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "c32_c33.db"))
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+    ledger.register_task(task_id="root-1", root_task_id="root-1", person_ref="person-a")
+    ledger.allocate_label(
+        task_id="root-1",
+        label_kind=LABEL_KIND_ATTACHMENT,
+        record_id="att-img-1",
+        summary="chart.png",
+    )
+    ledger.allocate_label(
+        task_id="root-1",
+        label_kind=LABEL_KIND_QUESTION,
+        record_id="q-open-1",
+        summary="Confirm region?",
+    )
+
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: tid),
+        _protocol1_work_bridge=SimpleNamespace(
+            digest_sources=lambda: {
+                "team_view_reader": SimpleNamespace(
+                    roster_agent=lambda aid: SimpleNamespace(display_name="Lead", availability="available")
+                    if aid == "lead-1"
+                    else None
+                ),
+                "outbox_repository": None,
+                "outbox_owner_scope": None,
+                "team_lead_id": "lead-1",
+            }
+        ),
+        _logger=logging.getLogger("test.c32_c33"),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
+    monkeypatch.setattr("custom_agents.access_runtime.verified_meta_person_id", lambda _a, _m: "person-a")
+
+    # C32: load_local_media_for_model_context resolves A1 and rejects raw NATS subjects
+    seen_media_ids: list[str] = []
+    monkeypatch.setattr(
+        "custom_tools.local_media_context_tool._media_source",
+        lambda path, att_id: (seen_media_ids.append(att_id), {"status": "intercepted", "attachment_id": att_id})[1],
+    )
+    with _bound_tool_context(fake_agent, task_id="root-1"):
+        bad_media = load_local_media_for_model_context(attachment_id="work.agent.w1")
+        assert bad_media["status"] == "raw_transport_id_forbidden"
+        ok_media = load_local_media_for_model_context(attachment_id="A1")
+        assert seen_media_ids == ["att-img-1"]
+        assert ok_media["attachment_id"] == "att-img-1"
+        # Answer Q1 label resolution (used by TaskQuery RESPONSE in turn_action_outbox_runtime)
+        assert resolve_target_reference(fake_agent, "Q1", expected_kind=LABEL_KIND_QUESTION) == "q-open-1"
+
+    # C33(b): build_work_ledger_digest_for_agent reads public bridge.digest_sources()
+    req_obj = SimpleNamespace(
+        identity_meta=MessageMeta(),
+        execution_task_id="root-1",
+        incoming_header=None,
+    )
+    digest_via_bridge = build_work_ledger_digest_for_agent(fake_agent, req_obj)
+    assert "Team lead (Lead): available" in digest_via_bridge.text
+    assert "load_local_media_for_model_context" in digest_via_bridge.text
+
+    # C33(a): Per-assembly token prevents stale CancelledError commit from firing on a later assembly
+    commit_calls: list[str] = []
+    commit_toggle = {"emit": True}
+
+    def _toggle_adapter(_req: ContextAssemblyRequest) -> Any:
+        if commit_toggle["emit"]:
+            return SimpleNamespace(text="Your Work:\nCurrent task: T1 [open]", commit=lambda: commit_calls.append("committed"))
+        return SimpleNamespace(text="", commit=None)
+
+    engine = _make_context_engine(agent_id="lead-1", ledger_adapter=_toggle_adapter)
+    hdr = MessageHeader(from_agent_id="edge-1", to_routing_path="lead-1", agent_signature="")
+    req = ContextAssemblyRequest(
+        incoming_content=Task(task_id="root-1", task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+        incoming_header=hdr,
+        incoming_meta=MessageMeta(),
+        identity_meta=MessageMeta(),
+        incoming_message_json="{}",
+        execution_task_id="root-1",
+    )
+    asm_cancelled = engine.assemble(req)
+    assert asm_cancelled.assembly_token
+    # Simulate CancelledError: post_invocation is NEVER called for asm_cancelled!
+    commit_toggle["emit"] = False
+    asm_next = engine.assemble(req)
+    assert asm_next.assembly_token != asm_cancelled.assembly_token
+    engine.post_invocation(req, asm_next, error=None)
+    assert commit_calls == []
+
+    # C33(c): resolve_root_task_id failure logs structured warning instead of silent pass
+    def _boom(_tid: str) -> str:
+        raise RuntimeError("boom_root")
+
+    fake_agent.task_manager.resolve_root_task_id = _boom
+    with caplog.at_level(logging.WARNING):
+        build_work_ledger_digest_for_agent(fake_agent, req_obj)
+    assert "work_ledger_root_task_resolve_failed" in caplog.text

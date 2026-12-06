@@ -103,8 +103,13 @@ def visibility_scope_for_agent(
             candidate = resolve_root(resolved_tid)
             if isinstance(candidate, str) and candidate.strip():
                 root_tid = candidate.strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOGGER.warning(
+                "Falling back to task_id as root_task_id while resolving label visibility scope. "
+                "event=work_ledger_root_task_resolve_failed task_id=%s error=%s",
+                resolved_tid,
+                exc,
+            )
     return LedgerVisibilityScope(
         verified_person_ref=person_id,
         is_team_lead=bool(getattr(agent, "is_team_lead", False)),
@@ -238,8 +243,13 @@ def allocate_action_label_idempotent(
                     resolved = resolve_root(cleaned_tid)
                     if isinstance(resolved, str) and resolved.strip():
                         root_tid = resolved.strip()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "Falling back to task_id as root_task_id during action label allocation. "
+                        "event=work_ledger_root_task_resolve_failed task_id=%s error=%s",
+                        cleaned_tid,
+                        exc,
+                    )
             get_info = getattr(tm, "get_task_info", None)
             if callable(get_info):
                 try:
@@ -247,8 +257,13 @@ def allocate_action_label_idempotent(
                     owner = getattr(info, "owner_person_id", None) if info is not None else None
                     if isinstance(owner, str) and owner.strip():
                         person_ref = owner.strip()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "Failed to read task owner while registering task for action label allocation. "
+                        "event=work_ledger_task_owner_lookup_failed task_id=%s error=%s",
+                        cleaned_tid,
+                        exc,
+                    )
         ledger.register_task(
             task_id=cleaned_tid,
             root_task_id=root_tid,

@@ -146,6 +146,15 @@ class CustodySequenceChanged(RuntimeError):
         self.current_custody_sequence = current_custody_sequence
 
 
+class RequestControlRefused(RuntimeError):
+    """Raised when ``requests.pause`` or ``requests.resume`` cannot transition the target root (A4)."""
+
+    def __init__(self, outcome: str, message: str) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+        self.message = message
+
+
 StopAuthorizationMode = Literal["work_team_copy", "team_services_command"]
 
 StopAction = Literal[
@@ -233,7 +242,10 @@ _SELECT_COLUMNS = """
     created_at,
     claimed_at,
     updated_at,
-    ended_at
+    ended_at,
+    request_paused,
+    request_paused_at,
+    request_pause_reason
 """
 
 
@@ -307,6 +319,9 @@ class TeamTaskCustodyRecord:
     last_handback_id: Optional[str] = None
     holder_session_id: Optional[str] = None
     stop_requested_at: Optional[datetime] = None
+    request_paused: bool = False
+    request_paused_at: Optional[datetime] = None
+    request_pause_reason: Optional[str] = None
 
     @property
     def stop_requested(self) -> bool:
@@ -497,6 +512,11 @@ def _row_to_record(row: Any) -> TeamTaskCustodyRecord:
         last_handback_id=None if row["last_handback_id"] is None else str(row["last_handback_id"]),
         holder_session_id=None if row["holder_session_id"] is None else str(row["holder_session_id"]),
         stop_requested_at=_opt_parse_utc(row["stop_requested_at"]),
+        request_paused=bool(int(row["request_paused"] or 0)),
+        request_paused_at=_opt_parse_utc(row["request_paused_at"]),
+        request_pause_reason=(
+            None if row["request_pause_reason"] is None else str(row["request_pause_reason"])
+        ),
     )
 
 
@@ -686,12 +706,18 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
             claimed_at TEXT,
             updated_at TEXT NOT NULL,
             ended_at TEXT,
+            request_paused INTEGER NOT NULL DEFAULT 0,
+            request_paused_at TEXT,
+            request_pause_reason TEXT,
             PRIMARY KEY (team_id, task_id)
         )"""
     )
     ensure_column(conn, TEAM_CUSTODY_TABLE, "last_handback_id", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "holder_session_id", "TEXT")
     ensure_column(conn, TEAM_CUSTODY_TABLE, "stop_requested_at", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "request_paused_at", "TEXT")
+    ensure_column(conn, TEAM_CUSTODY_TABLE, "request_pause_reason", "TEXT")
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_CUSTODY_TABLE}_holder "
         f"ON {TEAM_CUSTODY_TABLE}(team_id, holder_agent_id)"
@@ -4372,6 +4398,134 @@ class TeamCustodyRepository:
             conn.commit()
             return updated, outbox_entry
 
+    def pause_request(
+        self,
+        *,
+        team_id: str,
+        root_task_id: str,
+        reason: Optional[str] = None,
+        now: Optional[datetime] = None,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> tuple[dict[str, Any], Optional[str]]:
+        """Atomically pause an open root request and persist ``command_outcome`` (A4, C03)."""
+
+        p = self.dialect.bind
+        now_dt = _utc(now or datetime.now(timezone.utc))
+        now_text = _iso_utc(now_dt)
+        cleaned_reason = str(reason).strip()[:500] if isinstance(reason, str) and reason.strip() else None
+        open_placeholders = ", ".join(p for _ in OPEN_CUSTODY_STATES)
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                row = self._select_one(conn, team_id, root_task_id, for_update=True)
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self.dialect)
+                if row is None:
+                    raise RequestControlRefused("not_found", f"Request {root_task_id} was not found.")
+                if row.task_id != row.root_task_id:
+                    raise RequestControlRefused(
+                        "not_own_request",
+                        "Only the root task of this request may be paused.",
+                    )
+                if row.is_terminal or row.stop_requested:
+                    raise RequestControlRefused(
+                        "request_closed",
+                        f"Request {root_task_id} has already ended or is stopping.",
+                    )
+                held_row = conn.execute(
+                    f"""SELECT COUNT(*) FROM {TEAM_CUSTODY_TABLE}
+                        WHERE team_id = {p} AND root_task_id = {p}
+                          AND state IN ({open_placeholders})""",
+                    (team_id, root_task_id, *sorted(OPEN_CUSTODY_STATES)),
+                ).fetchone()
+                held_count = int(held_row[0] or 0) if held_row is not None else 0
+                if row.request_paused:
+                    reply: dict[str, Any] = {
+                        "outcome": "ok",
+                        "state": "already_paused",
+                        "held": held_count,
+                    }
+                else:
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET request_paused = 1,
+                                request_paused_at = {p},
+                                request_pause_reason = {p},
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (now_text, cleaned_reason, now_text, team_id, root_task_id),
+                    )
+                    reply = {
+                        "outcome": "ok",
+                        "state": "paused",
+                        "held": held_count,
+                    }
+                if command_outcome is not None:
+                    save_outcome(conn, self.dialect, command_outcome, reply)
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return reply, row.request_id
+
+    def resume_request(
+        self,
+        *,
+        team_id: str,
+        root_task_id: str,
+        reason: Optional[str] = None,
+        now: Optional[datetime] = None,
+        command_outcome: Optional[CommandOutcome] = None,
+    ) -> tuple[dict[str, Any], Optional[str]]:
+        """Atomically resume a paused root request and persist ``command_outcome`` (A4, C03)."""
+
+        _ = reason
+        p = self.dialect.bind
+        now_dt = _utc(now or datetime.now(timezone.utc))
+        now_text = _iso_utc(now_dt)
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                row = self._select_one(conn, team_id, root_task_id, for_update=True)
+                if command_outcome is not None:
+                    command_outcome.raise_if_stored(conn, self.dialect)
+                if row is None:
+                    raise RequestControlRefused("not_found", f"Request {root_task_id} was not found.")
+                if row.task_id != row.root_task_id:
+                    raise RequestControlRefused(
+                        "not_own_request",
+                        "Only the root task of this request may be resumed.",
+                    )
+                if row.is_terminal or row.stop_requested:
+                    raise RequestControlRefused(
+                        "request_closed",
+                        f"Request {root_task_id} has already ended or is stopping.",
+                    )
+                if not row.request_paused:
+                    reply: dict[str, Any] = {"outcome": "ok", "state": "not_paused"}
+                else:
+                    conn.execute(
+                        f"""UPDATE {TEAM_CUSTODY_TABLE}
+                            SET request_paused = 0,
+                                request_paused_at = NULL,
+                                request_pause_reason = NULL,
+                                team_view_sequence = team_view_sequence + 1,
+                                team_view_dirty = 1,
+                                updated_at = {p}
+                            WHERE team_id = {p} AND task_id = {p}""",
+                        (now_text, team_id, root_task_id),
+                    )
+                    reply = {"outcome": "ok", "state": "resumed"}
+                if command_outcome is not None:
+                    save_outcome(conn, self.dialect, command_outcome, reply)
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return reply, row.request_id
+
 
 __all__ = [
     "ClaimDecision",
@@ -4392,6 +4546,7 @@ __all__ = [
     "PersonSteerRecord",
     "PersonSteerRefusalCode",
     "PersonSteerRefused",
+    "RequestControlRefused",
     "SCHEDULE_OCCURRENCE_REQUESTER",
     "STATE_CANCELLED",
     "STATE_CLAIMED",

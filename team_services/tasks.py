@@ -68,11 +68,14 @@ from access_control.people_directory import PeopleDirectory
 from custom_agents.durable_owner_scope import manager_durable_scope_id
 from custom_agents.person_schedule_controls import schedule_owned_by
 from custom_agents.schedule_store import ScheduleStore
+from custom_messages.contracts.access_v2 import AccessRequestStatus
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
+from storage.access_repository import AccessRepository, AccessStoreConflict
 from storage.plan_repository import PlanRepository
 from storage.runtime_state_repository import RuntimeStateRepository
 from storage.team_custody_repository import (
@@ -87,6 +90,7 @@ from storage.team_custody_repository import (
     STATE_REJECTED,
     STATE_WITHDRAWN,
     PersonSteerRefused,
+    RequestControlRefused,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
@@ -120,7 +124,18 @@ TASK_KINDS = (
     "tasks.progress",
     "tasks.probe",
     "tasks.steer",
+    "requests.pause",
+    "requests.resume",
+    "access.withdraw",
 )
+
+LEAD_HOST_ROLE = "lead_host"
+_ACCESS_DECIDED_STATES: Mapping[AccessRequestStatus, str] = {
+    AccessRequestStatus.GRANTED: "granted",
+    AccessRequestStatus.DENIED: "denied",
+    AccessRequestStatus.WITHDRAWN: "withdrawn",
+    AccessRequestStatus.REFUSED: "refused",
+}
 
 _MAX_CANCEL_RECEIPTS = 100
 
@@ -803,6 +818,9 @@ class TaskOperations:
         mid_turn_steering_for: Optional[MidTurnSteeringFor] = None,
         attachment_owned_by: Optional[Callable[..., Any]] = None,
         lead_agent_type: str = "TeamArchitect",
+        team_view: Optional[Any] = None,
+        access_repository: Optional[AccessRepository] = None,
+        access_decisions: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -818,6 +836,9 @@ class TaskOperations:
         self._mid_turn_steering_for = mid_turn_steering_for
         self._attachment_owned_by = attachment_owned_by
         self._lead_agent_type = lead_agent_type
+        self._team_view = team_view
+        self._access_repository = access_repository
+        self._access_decisions = access_decisions
         self._durable_scope = manager_durable_scope_id(
             team_id=team_id,
             named_agent_type=lead_agent_type,
@@ -843,6 +864,12 @@ class TaskOperations:
             return await self._handle_probe(verified)
         if kind == "tasks.steer":
             return await self._handle_steer(verified)
+        if kind == "requests.pause":
+            return await self._handle_requests_pause(verified)
+        if kind == "requests.resume":
+            return await self._handle_requests_resume(verified)
+        if kind == "access.withdraw":
+            return await self._handle_access_withdraw(verified)
         raise ValueError(f"Unsupported task operation kind: {kind}")
 
     # -- shared reads -------------------------------------------------------------------
@@ -1421,6 +1448,291 @@ class TaskOperations:
             exc_info=error,
         )
         return _message_reply("not_started", STEER_NOT_RECORDED)
+
+    # -- requests.pause, requests.resume, access.withdraw (Phase 4 Step 3 A4) ---------
+
+    def _verify_lead_root_authority(self, verified: VerifiedFrame) -> tuple[str, str, str]:
+        """Verify ``lead_host`` sender + lead session + ``root_task`` authority token (A4, C06).
+
+        Returns ``(lead_agent_id, token_root_task_id, actor_scope_key)``.
+        """
+
+        cert = verified.certificate
+        session = verified.session
+        issuer_agent = str(getattr(verified.frame.issuer, "agent", "") or "").strip()
+        if (
+            cert is None
+            or LEAD_HOST_ROLE not in cert.roles
+            or session is None
+            or session.agent_role != "lead"
+            or not issuer_agent
+        ):
+            raise FrameRefused(
+                "wrong_sender",
+                f"{verified.frame.kind} requires a lead_host sender with a lead session.",
+            )
+        authority = verified.authority
+        token = getattr(authority, "token", None) if authority is not None else None
+        bound_to = getattr(token, "bound_to", None) if token is not None else None
+        token_root_id = str(getattr(bound_to, "id", "") or "").strip()
+        if authority is None or getattr(bound_to, "type", None) != "root_task" or not token_root_id:
+            raise FrameRefused(
+                "bad_authority",
+                f"{verified.frame.kind} requires a root_task authority token.",
+            )
+        token_person = str(getattr(token, "person", "") or "").strip()
+        actor_key = f"lead:{issuer_agent}:{token_person or token_root_id}"
+        return issuer_agent, token_root_id, actor_key
+
+    async def _sync_request_view_if_configured(self, custody_request_id: Optional[str]) -> None:
+        if self._team_view is None or not custody_request_id:
+            return
+        sync_fn = getattr(self._team_view, "sync_request", None)
+        if not callable(sync_fn):
+            return
+        try:
+            await sync_fn(custody_request_id, now=self._clock(), force=True)
+        except Exception as exc:
+            self._logger.warning(
+                "TeamViewWriter.sync_request failed after request pause/resume transition. "
+                "event=team_request_control_view_sync_failed team=%s request_id=%s error=%s",
+                self._team_id,
+                custody_request_id,
+                exc,
+            )
+
+    async def _handle_requests_pause(self, verified: VerifiedFrame) -> dict[str, Any]:
+        """Pause a lead's own open request, update ``UA1_TEAM_VIEW_<team>``, and cache reply by ``request_id`` (A4)."""
+
+        lead_agent_id, token_root_id, actor_key = self._verify_lead_root_authority(verified)
+        body = verified.raw["body"]
+        target_root = str(body["root_task_id"]).strip()
+        reason = body.get("reason")
+        once = CommandOnce.for_frame(
+            self._custody_repository,
+            verified,
+            team_id=self._team_id,
+            person_id=actor_key,
+            clock=self._clock,
+            key_taken=lambda _e: _message_reply(
+                "not_own_request", "That request_id belongs to another request."
+            ),
+            not_stored=_message_reply(
+                "not_own_request", "Could not store pause outcome."
+            ),
+            logger=self._logger,
+        )
+        stored = await asyncio.to_thread(once.stored_reply)
+        if stored is not None:
+            return stored
+        if target_root != token_root_id:
+            self._logger.info(
+                "Refused requests.pause for non-owning root_task_id. "
+                "event=team_requests_pause_not_own team=%s lead=%s target_root=%s token_root=%s",
+                self._team_id,
+                lead_agent_id,
+                target_root,
+                token_root_id,
+            )
+            return await asyncio.to_thread(
+                once.final,
+                _message_reply("not_own_request", "A lead may pause only its own request."),
+            )
+
+        custody_req_holder: list[Optional[str]] = [None]
+
+        def _attempt() -> dict[str, Any]:
+            reply, custody_req_id = self._custody_repository.pause_request(
+                team_id=self._team_id,
+                root_task_id=target_root,
+                reason=reason,
+                now=self._clock(),
+                command_outcome=once.outcome,
+            )
+            custody_req_holder[0] = custody_req_id
+            return reply
+
+        def _refusal(exc: Exception) -> dict[str, Any]:
+            if isinstance(exc, RequestControlRefused):
+                return _message_reply(exc.outcome, exc.message)
+            self._logger.error(
+                "Unexpected error while pausing request. event=team_requests_pause_failed team=%s root=%s",
+                self._team_id,
+                target_root,
+                exc_info=exc,
+            )
+            return _message_reply("not_found", "Could not pause that request.")
+
+        reply = await asyncio.to_thread(once.run, _attempt, _refusal)
+        if reply.get("outcome") == "ok":
+            await self._sync_request_view_if_configured(custody_req_holder[0])
+        return reply
+
+    async def _handle_requests_resume(self, verified: VerifiedFrame) -> dict[str, Any]:
+        """Resume a lead's own paused request, update ``UA1_TEAM_VIEW_<team>``, and cache reply by ``request_id`` (A4)."""
+
+        lead_agent_id, token_root_id, actor_key = self._verify_lead_root_authority(verified)
+        body = verified.raw["body"]
+        target_root = str(body["root_task_id"]).strip()
+        reason = body.get("reason")
+        once = CommandOnce.for_frame(
+            self._custody_repository,
+            verified,
+            team_id=self._team_id,
+            person_id=actor_key,
+            clock=self._clock,
+            key_taken=lambda _e: _message_reply(
+                "not_own_request", "That request_id belongs to another request."
+            ),
+            not_stored=_message_reply(
+                "not_own_request", "Could not store resume outcome."
+            ),
+            logger=self._logger,
+        )
+        stored = await asyncio.to_thread(once.stored_reply)
+        if stored is not None:
+            return stored
+        if target_root != token_root_id:
+            self._logger.info(
+                "Refused requests.resume for non-owning root_task_id. "
+                "event=team_requests_resume_not_own team=%s lead=%s target_root=%s token_root=%s",
+                self._team_id,
+                lead_agent_id,
+                target_root,
+                token_root_id,
+            )
+            return await asyncio.to_thread(
+                once.final,
+                _message_reply("not_own_request", "A lead may resume only its own request."),
+            )
+
+        custody_req_holder: list[Optional[str]] = [None]
+
+        def _attempt() -> dict[str, Any]:
+            reply, custody_req_id = self._custody_repository.resume_request(
+                team_id=self._team_id,
+                root_task_id=target_root,
+                reason=reason,
+                now=self._clock(),
+                command_outcome=once.outcome,
+            )
+            custody_req_holder[0] = custody_req_id
+            return reply
+
+        def _refusal(exc: Exception) -> dict[str, Any]:
+            if isinstance(exc, RequestControlRefused):
+                return _message_reply(exc.outcome, exc.message)
+            self._logger.error(
+                "Unexpected error while resuming request. event=team_requests_resume_failed team=%s root=%s",
+                self._team_id,
+                target_root,
+                exc_info=exc,
+            )
+            return _message_reply("not_found", "Could not resume that request.")
+
+        reply = await asyncio.to_thread(once.run, _attempt, _refusal)
+        if reply.get("outcome") == "ok":
+            await self._sync_request_view_if_configured(custody_req_holder[0])
+        return reply
+
+    async def _handle_access_withdraw(self, verified: VerifiedFrame) -> dict[str, Any]:
+        """Withdraw a waiting access request owned by the lead's root task and deliver decision/fact (A4, C06, C07)."""
+
+        lead_agent_id, token_root_id, actor_key = self._verify_lead_root_authority(verified)
+        body = verified.raw["body"]
+        access_request_id = str(body["access_request_id"]).strip()
+        reason = str(body.get("reason") or "Withdrawn by team lead.").strip()[:500]
+        once = CommandOnce.for_frame(
+            self._custody_repository,
+            verified,
+            team_id=self._team_id,
+            person_id=actor_key,
+            clock=self._clock,
+            key_taken=lambda _e: _message_reply(
+                "not_own_request", "That request_id belongs to another request."
+            ),
+            not_stored=_message_reply(
+                "not_found", "Could not store withdrawal outcome."
+            ),
+            logger=self._logger,
+        )
+        stored = await asyncio.to_thread(once.stored_reply)
+        if stored is not None:
+            return stored
+        if self._access_repository is None:
+            return _message_reply("not_found", "Access request storage is unavailable.")
+
+        access_repo = self._access_repository
+
+        def _load_and_withdraw() -> tuple[dict[str, Any], Optional[Any]]:
+            req = access_repo.get_request(access_request_id)
+            if req is None or req.team_id != self._team_id:
+                return (
+                    _message_reply("not_found", f"Access request {access_request_id} was not found."),
+                    None,
+                )
+            # C06: Verify access request belongs strictly to the lead's root_task authority.
+            req_root_id: Optional[str] = None
+            if req.task_id:
+                custody_row = self._custody_repository.get(self._team_id, req.task_id)
+                if custody_row is not None:
+                    req_root_id = custody_row.root_task_id
+            if not req_root_id:
+                req_root_id = req.work_id or req.task_id
+            if req_root_id != token_root_id:
+                self._logger.info(
+                    "Refused access.withdraw for access request belonging to another root task. "
+                    "event=team_access_withdraw_not_own team=%s lead=%s access_request_id=%s "
+                    "req_root=%s token_root=%s",
+                    self._team_id,
+                    lead_agent_id,
+                    access_request_id,
+                    req_root_id or "-",
+                    token_root_id,
+                )
+                return (
+                    _message_reply(
+                        "not_own_request",
+                        "A lead may withdraw access requests only for its own request.",
+                    ),
+                    None,
+                )
+            if req.status is not AccessRequestStatus.WAITING:
+                decided = _ACCESS_DECIDED_STATES.get(req.status, "withdrawn")
+                return (
+                    {"outcome": "ok", "state": "already_decided", "decided_state": decided},
+                    None,
+                )
+            now_dt = self._clock()
+            withdrawn_req = req.model_copy(
+                update={
+                    "status": AccessRequestStatus.WITHDRAWN,
+                    "decision_note": reason,
+                    "decided_at_utc": now_dt,
+                }
+            )
+            try:
+                finished = access_repo.finish_request(withdrawn_req)
+            except AccessStoreConflict:
+                latest = access_repo.get_request(access_request_id)
+                latest_state = (
+                    _ACCESS_DECIDED_STATES.get(latest.status, "withdrawn")
+                    if latest is not None
+                    else "withdrawn"
+                )
+                return (
+                    {"outcome": "ok", "state": "already_decided", "decided_state": latest_state},
+                    None,
+                )
+            return ({"outcome": "ok", "state": "withdrawn"}, finished)
+
+        reply, withdrawn_record = await asyncio.to_thread(_load_and_withdraw)
+        final_reply = await asyncio.to_thread(once.final, reply)
+        if withdrawn_record is not None and self._access_decisions is not None:
+            deliver_fn = getattr(self._access_decisions, "deliver_lead_withdrawal", None)
+            if callable(deliver_fn):
+                await deliver_fn(withdrawn_record, lead_agent_id=lead_agent_id)
+        return final_reply
 
 
 __all__ = [

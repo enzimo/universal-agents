@@ -169,13 +169,15 @@ def inspect_work_ledger(
                 "waits": [_serialize_wait(row, task_label=task_row.label) for row in waits],
             }
             if include_events:
-                events = [
-                    ev
-                    for ev in ledger.list_events_since(after_seq=0, scope=scope, limit=clamped_limit * 2)
-                    if ev.task_id == task_row.task_id
-                ][:clamped_limit]
+                page = ledger.query_events_since(
+                    after_seq=0,
+                    scope=scope,
+                    task_id=task_row.task_id,
+                    limit=clamped_limit,
+                    newest_first=True,
+                )
                 payload["events"] = [
-                    _serialize_event(ev, task_label=task_row.label) for ev in events
+                    _serialize_event(ev, task_label=task_row.label) for ev in page.events
                 ]
             return json.dumps(payload)
 
@@ -194,12 +196,14 @@ def inspect_work_ledger(
         if related_waits:
             payload["waits"] = related_waits
         if include_events:
-            events = [
-                ev
-                for ev in ledger.list_events_since(after_seq=0, scope=scope, limit=clamped_limit * 2)
-                if ev.task_id == label_row.task_id
-            ][:clamped_limit]
-            payload["events"] = [_serialize_event(ev, task_label=owner_label) for ev in events]
+            page = ledger.query_events_since(
+                after_seq=0,
+                scope=scope,
+                task_id=label_row.task_id,
+                limit=clamped_limit,
+                newest_first=True,
+            )
+            payload["events"] = [_serialize_event(ev, task_label=owner_label) for ev in page.events]
         return json.dumps(payload)
 
     labels = [
@@ -214,10 +218,15 @@ def inspect_work_ledger(
         "waits": [_serialize_wait(w, task_label=task_label_map.get(w.task_id)) for w in waits],
     }
     if include_events:
-        events = ledger.list_events_since(after_seq=0, scope=scope, limit=clamped_limit)
+        page = ledger.query_events_since(
+            after_seq=0,
+            scope=scope,
+            limit=clamped_limit,
+            newest_first=True,
+        )
         result["events"] = [
             _serialize_event(ev, task_label=task_label_map.get(ev.task_id or ""))
-            for ev in events
+            for ev in page.events
         ]
     return json.dumps(result)
 

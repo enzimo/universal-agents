@@ -539,6 +539,22 @@ class Protocol1DurableOutboxRepository:
             conn.commit()
         return stored
 
+    def enqueue_many(
+        self,
+        entries: Sequence[NewDurableOutboxEntry],
+    ) -> list[DurableOutboxEntry]:
+        """Atomically persist multiple outbox entries in a single transaction (C07)."""
+
+        if not entries:
+            return []
+        stored: list[DurableOutboxEntry] = []
+        with self._connect() as conn:
+            conn.begin_write()
+            for item in entries:
+                stored.append(self._insert_entry_on_conn(conn, item))
+            conn.commit()
+        return stored
+
     def enqueue_with_replay(
         self,
         entry: NewDurableOutboxEntry,

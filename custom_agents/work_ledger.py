@@ -29,6 +29,7 @@ from storage.work_ledger_sql import (
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
     LABEL_PREFIX_BY_KIND,
+    ScopedLedgerEventsPage,
     VALID_LABEL_KINDS,
     WorkLedgerApplyResult,
     WorkLedgerChanges,
@@ -494,13 +495,65 @@ class WorkLedger:
             )
         )
 
+    def query_events_since(
+        self,
+        *,
+        after_seq: int = 0,
+        limit: int = 50,
+        scope: Optional[LedgerVisibilityScope] = None,
+        task_id: Optional[str] = None,
+        newest_first: bool = False,
+    ) -> ScopedLedgerEventsPage:
+        """Query visible events with SQL-side visibility filtering, exact total count, and newest-first option (C30)."""
+
+        query_fn = getattr(self._repository, "query_work_ledger_events_since", None)
+        if callable(query_fn):
+            return cast(
+                ScopedLedgerEventsPage,
+                query_fn(
+                    team_id=self.team_id,
+                    owner_agent_id=self.owner_agent_id,
+                    after_seq=after_seq,
+                    limit=limit,
+                    newest_first=newest_first,
+                    filter_scope=scope is not None,
+                    person_ref=scope.verified_person_ref if scope is not None else None,
+                    is_team_lead=scope.is_team_lead if scope is not None else False,
+                    current_root_task_id=scope.current_root_task_id if scope is not None else None,
+                    current_task_id=scope.current_task_id if scope is not None else None,
+                    task_id=task_id,
+                ),
+            )
+        # Fallback for mock repositories without query_work_ledger_events_since
+        events = self.list_events_since(after_seq=after_seq, limit=limit, scope=scope)
+        if task_id is not None:
+            events = [ev for ev in events if ev.task_id == task_id]
+        if newest_first and len(events) > limit:
+            events = events[-limit:]
+        max_seq = max((ev.event_seq for ev in events), default=0)
+        return ScopedLedgerEventsPage(
+            events=tuple(events),
+            total_count=len(events),
+            max_event_seq=max_seq,
+        )
+
     def list_events_since(
         self,
         *,
         after_seq: int = 0,
         limit: int = 50,
         scope: Optional[LedgerVisibilityScope] = None,
+        newest_first: bool = False,
     ) -> list[WorkLedgerEventRow]:
+        query_fn = getattr(self._repository, "query_work_ledger_events_since", None)
+        if callable(query_fn):
+            page = self.query_events_since(
+                after_seq=after_seq,
+                limit=limit,
+                scope=scope,
+                newest_first=newest_first,
+            )
+            return list(page.events)
         raw_events = list(
             self._repository.list_work_ledger_events_since(
                 team_id=self.team_id,
@@ -511,23 +564,9 @@ class WorkLedger:
         )
         if scope is None:
             return raw_events[:limit]
-        scoped_id_lookup = getattr(self._repository, "list_work_ledger_visible_task_ids", None)
-        if callable(scoped_id_lookup):
-            visible_task_ids = frozenset(
-                scoped_id_lookup(
-                    team_id=self.team_id,
-                    owner_agent_id=self.owner_agent_id,
-                    person_ref=scope.verified_person_ref,
-                    root_task_id=None if scope.is_team_lead else scope.current_root_task_id,
-                    task_id=None
-                    if (scope.is_team_lead or scope.current_root_task_id)
-                    else scope.current_task_id,
-                )
-            )
-        else:
-            visible_task_ids = frozenset(
-                t.task_id for t in self.list_tasks(scope=scope, open_only=False)
-            )
+        visible_task_ids = frozenset(
+            t.task_id for t in self.list_tasks(scope=scope, open_only=False)
+        )
         filtered = [
             ev
             for ev in raw_events

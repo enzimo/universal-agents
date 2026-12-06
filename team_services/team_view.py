@@ -334,7 +334,12 @@ def _derive_request_state(rows: Sequence[TeamTaskCustodyRecord]) -> str:
     primary = root_rows or list(rows)
     if any(row.stop_requested for row in primary) or all(row.stop_requested for row in rows):
         return "closing"
-    if all(row.progress_state == "paused" for row in primary) or all(row.progress_state == "paused" for row in rows):
+    # C03: Explicit request-level pause (requests.pause) takes precedence over progress_state.
+    if (
+        any(row.request_paused for row in primary)
+        or all(row.progress_state == "paused" for row in primary)
+        or all(row.progress_state == "paused" for row in rows)
+    ):
         return "paused"
     if any(row.progress_state == "waiting" or row.state == STATE_HANDED_BACK for row in primary):
         return "held"

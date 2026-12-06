@@ -1879,6 +1879,31 @@ class AgentProtocol1WorkBridge:
             owner_agent_id=self.agent_id,
         )
 
+    def digest_sources(self) -> dict[str, Any]:
+        """Return public read-only sources for the ``Your Work`` digest (C33)."""
+
+        tv_reader = self._team_view_reader
+        if tv_reader is None and self._team_view_reader_provider is not None:
+            try:
+                tv_reader = self._team_view_reader_provider()
+            except Exception as exc:
+                self._logger.warning(
+                    "TeamViewReader provider failed while building digest sources. "
+                    "event=protocol1_digest_team_view_failed agent_id=%s error=%s",
+                    self.agent_id,
+                    exc,
+                )
+                tv_reader = None
+        outbox_obj = getattr(self, "_outbox", None)
+        outbox_repo = getattr(outbox_obj, "_repository", None) if outbox_obj is not None else None
+        outbox_scope = getattr(outbox_obj, "_owner_scope", None) if outbox_obj is not None else None
+        return {
+            "team_view_reader": tv_reader,
+            "outbox_repository": outbox_repo,
+            "outbox_owner_scope": outbox_scope,
+            "team_lead_id": self._current_team_lead_id(),
+        }
+
     def _work_ledger(self) -> Any:
         store = getattr(self, "_runtime_state_store", None)
         if store is None or not hasattr(store, "apply_work_ledger_changes"):
@@ -2763,38 +2788,52 @@ class AgentProtocol1WorkBridge:
         event_id: str,
         task_id: Optional[str] = None,
     ) -> None:
-        """Apply an outbound Step 3 registry-driven WorkLedger effect after durable outbox enqueue (C26)."""
+        """Apply an outbound Step 3 registry-driven WorkLedger effect fail-closed with bounded retry (C26, C31).
+
+        Outbound outbox entries are idempotent by correlation/idempotency key, so propagating
+        persistent storage errors lets the caller retry without duplicating wire frames instead
+        of silently leaving an ``owed_question`` wait stuck open forever.
+        """
 
         from custom_agents.work_ledger_effects import build_ledger_effect_changes
 
         work_ledger = self._work_ledger()
         if work_ledger is None:
             return
-        try:
-            resolved_tid = await asyncio.to_thread(
-                self._resolve_ledger_owner_task_id,
-                work_ledger,
-                task_id,
-            )
-            changes = build_ledger_effect_changes(
-                kind,
-                body,
-                event_id=event_id,
-                task_id=resolved_tid,
-                direction="outbound",
-            )
-            if not changes.is_empty:
+        resolved_tid = await asyncio.to_thread(
+            self._resolve_ledger_owner_task_id,
+            work_ledger,
+            task_id,
+        )
+        changes = build_ledger_effect_changes(
+            kind,
+            body,
+            event_id=event_id,
+            task_id=resolved_tid,
+            direction="outbound",
+        )
+        if changes.is_empty:
+            return
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
                 await asyncio.to_thread(work_ledger.apply_changes, changes)
-        except Exception as exc:
-            self._logger.warning(
-                "WorkLedger outbound registry effect update failed after outbox enqueue. "
-                "event=agent_work_ledger_outbound_effect_failed agent_id=%s kind=%s task_id=%s event_id=%s error=%s",
-                self.agent_id,
-                kind,
-                task_id or "-",
-                event_id,
-                exc,
-            )
+                return
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.05)
+        self._logger.warning(
+            "WorkLedger outbound registry effect failed after retry; propagating for caller retry. "
+            "event=agent_work_ledger_outbound_effect_failed agent_id=%s kind=%s task_id=%s event_id=%s error=%s",
+            self.agent_id,
+            kind,
+            task_id or "-",
+            event_id,
+            last_exc,
+        )
+        assert last_exc is not None
+        raise last_exc
 
     async def _handle_delegated_task_result(
         self,

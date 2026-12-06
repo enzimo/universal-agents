@@ -413,9 +413,14 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 ),
             ),
         )
-    # C26: Receiver getting an inbound task.question records an 'owed_question' wait
-    # (distinct from the asker's outbound 'question' wait).
+    # C26 + C31: Receiver getting an inbound task.question records an 'owed_question' wait
+    # (distinct from the asker's outbound 'question' wait) and stores child_task_id from the
+    # wire body so finishing/cancelling that subtask automatically closes the owed answer.
+    child_task_id = _str_opt(ctx.body.get("task_id"))
     if task_id and question_id:
+        wait_meta: dict[str, Any] = {"purpose": purpose}
+        if child_task_id:
+            wait_meta["child_task_id"] = child_task_id
         wait_upserts = (
             WorkLedgerWaitUpsert(
                 wait_id=f"owed_question:{question_id}",
@@ -424,7 +429,7 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 target_id=question_id,
                 state="open",
                 summary=f"Answer owed for question ({purpose})",
-                metadata={"purpose": purpose},
+                metadata=wait_meta,
                 now=ctx.now,
             ),
         )
@@ -508,6 +513,7 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     outcome_state = _str_opt(outcome.get("state")) or "resolved"
     label_state = "resolved" if outcome_state in ("completed", "partial") else outcome_state
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if child_task_id:
         label_updates = (
             WorkLedgerLabelStateUpdate(
@@ -519,8 +525,22 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 now=ctx.now,
             ),
         )
+        # C31: Close any open owed_question waits from this finished delegated child so the
+        # lead's Your Work digest stops prompting for answers to a subtask that already ended.
+        wait_closes = (
+            WorkLedgerWaitClose(
+                wait_id=None,
+                wait_kind="owed_question",
+                child_task_id=child_task_id,
+                state=label_state,
+                summary=f"Subtask finished ({outcome_state})",
+                metadata_patch={"outcome_state": outcome_state},
+                now=ctx.now,
+            ),
+        )
     return WorkLedgerChanges(
         label_updates=label_updates,
+        wait_closes=wait_closes,
         events=(
             _event(
                 ctx,
