@@ -4607,3 +4607,79 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
             cedar.close()
         access_runtime._runtime_access.cache_clear()
         forget_task_context_keys()
+
+
+def test_validate_selected_tool_args_logs_unvalidated_fallback_and_pins_strands_metadata(
+    env: _HookTestEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C11: Pin Strands _metadata.validate_input on planned tools and warn on unvalidated non-None selected_tool."""
+
+    import logging
+    from types import SimpleNamespace
+
+    from custom_tools import exa_tools, web_research_artifact_tools, web_service_tools
+    from custom_tools.providers.tool_setup import set_up_tools
+
+    # 1. Pin Strands' _metadata.validate_input contract on all six backing-checked Strands tools.
+    for tool_obj in (
+        exa_tools.exa_search,
+        exa_tools.exa_get_contents,
+        web_research_artifact_tools.brave_web_search_artifact,
+        web_research_artifact_tools.brave_llm_context_artifact,
+        web_service_tools.capture_web_screenshot,
+        set_up_tools,
+    ):
+        metadata = getattr(tool_obj, "_metadata", None)
+        assert callable(getattr(metadata, "validate_input", None)), (
+            f"{getattr(tool_obj, 'tool_name', tool_obj)} must expose _metadata.validate_input"
+        )
+
+    catalog = env.service.catalog
+    agent = SimpleNamespace(agent_id="worker-c11")
+
+    # 2. selected_tool=None (direct/unit callers) falls back quietly without warning.
+    with caplog.at_level(logging.WARNING, logger="custom_agents.call_access_checks"):
+        checks_none = extra_operation_checks(
+            catalog,
+            "exa_search",
+            {"query": "strands", "num_results": 5},
+            agent=agent,
+            selected_tool=None,
+        )
+    assert [(c.resolution.tool_id, c.resolution.operation) for c in checks_none] == [("http:exa", "route:search")]
+    assert not [r for r in caplog.records if "backing_check_input_unvalidated" in r.getMessage()]
+
+    # 3. Non-None selected_tool missing _metadata.validate_input logs a warning and falls back to raw args.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.call_access_checks"):
+        checks_missing = extra_operation_checks(
+            catalog,
+            "exa_search",
+            {"query": "strands", "num_results": 5},
+            agent=agent,
+            selected_tool=object(),
+        )
+    assert [(c.resolution.tool_id, c.resolution.operation) for c in checks_missing] == [("http:exa", "route:search")]
+    missing_warnings = [r.getMessage() for r in caplog.records if "backing_check_input_unvalidated" in r.getMessage()]
+    assert len(missing_warnings) == 1
+    assert "function=exa_search" in missing_warnings[0]
+    assert "agent_id=worker-c11" in missing_warnings[0]
+    assert "reason=missing_validator" in missing_warnings[0]
+
+    # 4. Non-None selected_tool whose validator returns a non-Mapping logs a warning and falls back to raw args.
+    caplog.clear()
+    bad_tool = SimpleNamespace(_metadata=SimpleNamespace(validate_input=lambda _raw: ["not", "a", "mapping"]))
+    with caplog.at_level(logging.WARNING, logger="custom_agents.call_access_checks"):
+        checks_non_mapping = extra_operation_checks(
+            catalog,
+            "exa_search",
+            {"query": "strands", "num_results": 5},
+            agent=agent,
+            selected_tool=bad_tool,
+        )
+    assert [(c.resolution.tool_id, c.resolution.operation) for c in checks_non_mapping] == [("http:exa", "route:search")]
+    non_map_warnings = [r.getMessage() for r in caplog.records if "backing_check_input_unvalidated" in r.getMessage()]
+    assert len(non_map_warnings) == 1
+    assert "function=exa_search" in non_map_warnings[0]
+    assert "agent_id=worker-c11" in non_map_warnings[0]
+    assert "reason=non_mapping_result" in non_map_warnings[0]

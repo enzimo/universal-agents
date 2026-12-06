@@ -4,8 +4,11 @@ Exa, Brave Search and this instance's Crawl4AI server need a key. The keys are
 linked accounts in the credential store (``http:exa``, ``http:brave-search``,
 ``http:crawl4ai`` in ``ua_definitions/access/tools/broker.yaml``), not
 environment variables. Each request goes to the broker's ``secure_requests``
-action: the broker's access gate checks the signed task context, decides the
-request with the access service (the three tools are in the ``internet`` set
+action with the verified active hook call's ``call_operation_id``
+(``attach_active_call_operation_id``): the broker's access gate checks the
+signed task context, decides the request fresh with the access service (claiming
+any matching hook-held one-time use for ``http:exa``, ``http:brave-search``, or
+``http:crawl4ai`` at most once; the three tools are in the ``internet`` set
 that every agent and person holds unless someone blocks it) and chooses the
 account link, the person's own first and then the team's. The broker then adds
 the key where the link says and sends the request.

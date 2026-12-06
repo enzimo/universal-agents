@@ -3,10 +3,12 @@
 Sealbox-backed SSH credentials, ephemeral ``ssh-agent`` sockets, and live SSH
 sessions live inside the ``secure_tool_broker`` process (never in agent
 processes). This client posts each SSH action to ``POST /v1/tools/execution_ssh``
-with the active task's signed context (``trusted_broker_context``) so the
-broker's ``BrokerAccessGate`` verifies the calling process token, signed task
-context, and Cedar access under ``fn:execution_control`` before
-``SSHSessionBroker`` runs the operation.
+with the active task's signed context (``trusted_broker_context``) and the
+verified active hook call's ``call_operation_id``
+(``attach_active_call_operation_id``) so the broker's ``BrokerAccessGate``
+verifies the calling process token, signed task context, and fresh Cedar access
+under ``fn:execution_control`` while claiming any matching hook-held one-time
+use at most once before ``SSHSessionBroker`` runs the operation.
 """
 
 from __future__ import annotations

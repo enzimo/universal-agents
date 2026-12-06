@@ -983,20 +983,37 @@ def execution_guard_check_for_call(
 
 
 def _validate_selected_tool_args(
-    selected_tool: Any, args: Mapping[str, Any]
+    selected_tool: Any,
+    args: Mapping[str, Any],
+    *,
+    function: str,
+    agent: Any = None,
 ) -> tuple[bool, Mapping[str, Any]]:
     """Run ``args`` through Strands' ``selected_tool._metadata.validate_input`` when available.
 
     Returns ``(False, args)`` when Strands input validation rejects the call
     (so the tool function will not run and no backing broker check is needed),
     or ``(True, validated_args)`` with the exact converted values the tool
-    receives. Falls back to ``(True, args)`` when ``selected_tool`` has no
-    Strands ``_metadata.validate_input`` (direct unit calls or plain stubs).
+    receives. When ``selected_tool`` is ``None`` (direct ``decide_call`` or
+    unit calls), quietly falls back to ``(True, args)``. When a non-``None``
+    ``selected_tool`` lacks a callable ``_metadata.validate_input`` or returns
+    a non-mapping, logs ``event=backing_check_input_unvalidated`` before
+    falling back to ``(True, args)``.
     """
 
+    if selected_tool is None:
+        return True, args
     metadata = getattr(selected_tool, "_metadata", None)
     validate = getattr(metadata, "validate_input", None)
     if not callable(validate):
+        logger.warning(
+            "Selected tool has no Strands _metadata.validate_input; backing-check planner "
+            "falling back to raw arguments. event=backing_check_input_unvalidated "
+            "function=%s agent_id=%s tool_type=%s reason=missing_validator",
+            function,
+            getattr(agent, "agent_id", None) or "-",
+            type(selected_tool).__name__,
+        )
         return True, args
     try:
         validated = validate(dict(args))
@@ -1004,6 +1021,15 @@ def _validate_selected_tool_args(
         return False, args
     if isinstance(validated, Mapping):
         return True, validated
+    logger.warning(
+        "Selected tool validator returned non-mapping (%s); backing-check planner "
+        "falling back to raw arguments. event=backing_check_input_unvalidated "
+        "function=%s agent_id=%s tool_type=%s reason=non_mapping_result",
+        type(validated).__name__,
+        function,
+        getattr(agent, "agent_id", None) or "-",
+        type(selected_tool).__name__,
+    )
     return True, args
 
 
@@ -1119,7 +1145,9 @@ def extra_operation_checks(
     if function == "resolve_after_action_report_review":
         return _aar_review_extra_ops(catalog, args, agent=agent, person_id=person_id)
     if function == "set_up_tools":
-        valid, checked_args = _validate_selected_tool_args(selected_tool, args)
+        valid, checked_args = _validate_selected_tool_args(
+            selected_tool, args, function=function, agent=agent
+        )
         if not valid:
             return ()
         return _set_up_tools_extra_ops(
@@ -1127,7 +1155,9 @@ def extra_operation_checks(
         )
     broker_http_planner = _BROKER_HTTP_EXTRA_OPS.get(function)
     if broker_http_planner is not None:
-        valid, checked_args = _validate_selected_tool_args(selected_tool, args)
+        valid, checked_args = _validate_selected_tool_args(
+            selected_tool, args, function=function, agent=agent
+        )
         if not valid:
             return ()
         return broker_http_planner(catalog, checked_args)

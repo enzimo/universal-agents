@@ -15,7 +15,12 @@ For each request it:
 4. refuses requests to hosts no web API tool (``http:*``) covers and
    unparsed CLI command lines (``command_line_rejected``), in both modes;
 5. when authorization is enabled, asks the access service for the agent side
-   and the person side (``access_control.decisions``);
+   and the person side (``access_control.decisions``), evaluating Cedar fresh
+   on every request and — only for the explicit hook-handoff allowlist
+   (``fn:execution_control``, ``http:exa``, ``http:brave-search``,
+   ``http:crawl4ai``, ``procedure:tool_setup``) when a trusted caller carries
+   its active hook ``call_operation_id`` — claiming a matching unclaimed
+   hook-held one-time use at most once via ``HeldUseMatch``;
 6. for a tool that uses a linked credential, finds the account link: the
    person's own link first, then the team's (``AccountLinkV1``) while the team
    shares the service (``access_control.account_sharing``; a private

@@ -14,7 +14,11 @@ For the person the task works for, per tool (owner's decision 2026-09-28):
 - the team's sign-in app (Google, X), which people sign in through.
 
 The account part comes from the broker (``tool_setup.status``,
-``secure_tool_broker.tool_setup_status``) through the access gate. The person
+``secure_tool_broker.tool_setup_status``) through the access gate, carrying the
+verified active hook call's ``call_operation_id``
+(``attach_active_call_operation_id``) so the broker evaluates Cedar fresh while
+claiming any matching hook-held one-time ``procedure:tool_setup`` use at most
+once. The person
 is always the one in the task's signed context, never an argument. Each gap
 comes with its fix and who can do it; ``custom_agents.tool_setup_runs`` turns
 the gaps into the pieces of a setup run. The check also refreshes the
