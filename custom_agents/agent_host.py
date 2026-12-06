@@ -1253,10 +1253,15 @@ class AgentProcessHost:
         if session is None or session.runtime != self.profile.runtime:
             return
         hosted = self.agents.get(session.agent)
-        if hosted is not None and (hosted.session is None or hosted.session == session.session):
-            # An opening can already be stored before its reply fills hosted.session,
-            # and a stable agent ID keeps its current session open while closing any older session.
-            return
+        if hosted is not None:
+            if hosted.session == session.session:
+                # A stable agent ID keeps its current session open while closing any older session.
+                return
+            if hosted.session is None:
+                # An opening can already be stored before its reply fills hosted.session;
+                # re-arm cleanup so any genuinely older session for this agent is closed on upkeep (F8).
+                self._cleanup_needed = True
+                return
         # A completed close is cheap to repeat and also finishes a failed placement removal.
         self._pending_closes[session.session] = (session.agent, "failed")
         await self._try_close(session.session)

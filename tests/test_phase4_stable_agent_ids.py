@@ -1167,3 +1167,339 @@ def test_c24_assign_partition_agent_id_honors_should_exit_while_waiting_for_join
     assert adopted == []
     assert lead_agent.id == "agent_boot_c24"
 
+
+def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup_grace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: A freshly launched replacement worker (_worker_launch is not None) must NOT apply
+    its own _started_at startup grace to a dead configured worker, and adopts its saved work."""
+
+    import sqlite3
+
+    from custom_agents.runtime_recovery import _take_over_saved_tasks
+    from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "f1_takeover.db"))
+    w_runtime = agent_host_runtime("Researcher#1")
+    slot = worker_identity_slot(w_runtime, "Researcher")
+    dead_worker_id = "worker_dead_f1"
+    old_time = datetime.now(timezone.utc) - timedelta(seconds=600)
+
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime=w_runtime,
+        named_agent_type="Researcher",
+        role=ROLE_WORKER,
+        candidate_agent_id=dead_worker_id,
+        now=old_time.isoformat(),
+    )
+    _save_snapshot(
+        store,
+        owner_agent_id=dead_worker_id,
+        team_id=TEAM,
+        agent_type="Researcher",
+        task_id="task_dead_f1",
+    )
+    with sqlite3.connect(str(tmp_path / "f1_takeover.db")) as conn:
+        conn.execute(
+            "UPDATE active_task_runtime SET updated_at = ? WHERE owner_agent_id = ?",
+            (old_time.isoformat(), dead_worker_id),
+        )
+        conn.commit()
+
+    adopted_owners: list[str] = []
+
+    class _OpsRuntime:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    now = datetime.now(timezone.utc)
+    replacement = SimpleNamespace(
+        id="rep_worker_f1",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        _worker_launch=SimpleNamespace(launch_id="launch_rep_f1"),
+        _started_at=now,
+        _logger=logging.getLogger("test.f1.replacement"),
+        _agent_state_store=None,
+        _recovered_previous_agent_ids=[],
+        task_manager=SimpleNamespace(
+            _db_path=str(tmp_path / "f1_takeover.db"),
+            storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
+            runtime_state_store=store,
+            operations_runtime=_OpsRuntime(),
+            restore_runtime_state_for_owner_ids=lambda oids: (
+                adopted_owners.extend(oids) or {"task_count": len(oids), "top_level_task_ids": ["task_dead_f1"]}
+            ),
+        ),
+    )
+
+    # Replacement worker must NOT treat the dead configured worker as within restart grace.
+    assert (
+        is_restarting_active_stable_agent(
+            replacement, dead_worker_id, updated_at=old_time, now=now, startup_recovery=True
+        )
+        is False
+    )
+
+    # Configured startup worker without _worker_launch still preserves startup grace (C16).
+    startup_peer = SimpleNamespace(
+        id="peer_worker_f1",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        _worker_launch=None,
+        _started_at=now,
+        _logger=logging.getLogger("test.f1.peer"),
+        _agent_state_store=None,
+        task_manager=SimpleNamespace(
+            _db_path=str(tmp_path / "f1_takeover.db"),
+            storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
+            runtime_state_store=store,
+        ),
+    )
+    assert (
+        is_restarting_active_stable_agent(
+            startup_peer, dead_worker_id, updated_at=old_time, now=now, startup_recovery=True
+        )
+        is True
+    )
+
+    async def _gone(_agent: Any, owner_ids: list[str], **_kwargs: Any) -> list[str]:
+        return list(owner_ids)
+
+    async def _immediate(_agent: Any, _cands: Any, owner_ids: list[str]) -> list[str]:
+        return list(owner_ids)
+
+    monkeypatch.setattr("custom_agents.runtime_recovery.gone_owner_ids", _gone)
+    monkeypatch.setattr(
+        "custom_agents.runtime_recovery._queue_protocol1_pre_adoption_takeovers", _immediate
+    )
+    monkeypatch.setattr("custom_agents.runtime_recovery._recovery_now", lambda _a: now)
+
+    restored = asyncio.run(_take_over_saved_tasks(replacement))
+    assert restored is not None
+    assert adopted_owners == [dead_worker_id]
+
+
+def test_f2_resolve_stable_agent_id_wakes_on_should_exit_and_connect_nats_bails_before_attach(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2: resolve_stable_agent_id wakes immediately on agent._should_exit during pending partition
+    wait (returning None without mutating DB), and _connect_nats returns before attach_agent."""
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "f2_exit.db"))
+    slot = lead_identity_slot(LEAD_HOST_RUNTIME)
+    persisted_id = draw_agent_id(TEAM, frozenset({2}), 8)
+    store.claim_or_get_stable_agent_identity(
+        team_id=TEAM,
+        identity_slot=slot,
+        host_runtime=LEAD_HOST_RUNTIME,
+        named_agent_type="TeamLead",
+        role=ROLE_LEAD,
+        candidate_agent_id=persisted_id,
+    )
+    tracker = _FakePartitionTracker(TEAM, LEAD_HOST_RUNTIME, usable=set())  # partition 2 is pending
+    host = _FakeHost(TEAM, LEAD_HOST_RUNTIME, tracker)
+    lead_agent = _make_agent(store, agent_type="TeamLead", is_team_lead=True, initial_id="boot_f2")
+
+    async def _run_resolve() -> Any:
+        lead_agent._should_exit = asyncio.Event()
+
+        async def _exit_soon() -> None:
+            await asyncio.sleep(0.05)
+            lead_agent._should_exit.set()
+
+        trigger = asyncio.create_task(_exit_soon())
+        res = await asyncio.wait_for(
+            resolve_stable_agent_id(lead_agent, host, wait_timeout=10.0, poll_interval=5.0),
+            timeout=1.0,
+        )
+        await trigger
+        return res
+
+    result = asyncio.run(_run_resolve())
+    assert result is None
+    # Persisted stable identity was NOT retired or reassigned.
+    still_active = store.get_stable_agent_identity(team_id=TEAM, identity_slot=slot)
+    assert still_active is not None and still_active.agent_id == persisted_id
+
+    # Verify UniversalAgent._connect_nats bails right after assign_partition_agent_id when _should_exit is set.
+    from custom_agents.strands_agent import UniversalAgent
+
+    attached: list[Any] = []
+
+    async def _fake_assign(agent_obj: Any, _adapter: Any) -> None:
+        agent_obj._should_exit.set()
+
+    monkeypatch.setattr("custom_agents.strands_agent.assign_partition_agent_id", _fake_assign)
+    monkeypatch.setattr(
+        "custom_agents.strands_agent.attach_agent",
+        lambda agent_obj, _adapter: attached.append(agent_obj),
+    )
+
+    async def _run_connect_nats() -> None:
+        async def _noop_cleanup(*_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        dummy = SimpleNamespace(
+            _runtime_loop=None,
+            _activity_client=None,
+            _should_exit=asyncio.Event(),
+            _logger=logging.getLogger("test.f2.connect"),
+            id="agent_f2",
+            _close_nats_adapter=None,
+            _cleanup_nats_runtime_on_exit=_noop_cleanup,
+        )
+
+        async def _acquire() -> tuple[Any, bool]:
+            return SimpleNamespace(close=lambda: None), True
+
+        dummy._acquire_host_adapter = _acquire
+        await UniversalAgent._connect_nats(dummy)  # type: ignore[arg-type]
+
+    asyncio.run(_run_connect_nats())
+    assert attached == []
+
+
+def test_f3_concurrent_stable_identity_claim_and_reassign_on_conflict_safe(tmp_path: Path) -> None:
+    """F3: Concurrent claim_or_get_stable_agent_identity and reassign_stable_agent_identity calls
+    use ON CONFLICT DO NOTHING + re-select and converge cleanly on one active row without IntegrityError."""
+
+    import concurrent.futures
+
+    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "f3_concurrent.db"))
+    w_rt = agent_host_runtime("Researcher#1")
+    slot = worker_identity_slot(w_rt, "Researcher")
+
+    def _claim(idx: int) -> str:
+        row = store.claim_or_get_stable_agent_identity(
+            team_id=TEAM,
+            identity_slot=slot,
+            host_runtime=w_rt,
+            named_agent_type="Researcher",
+            role=ROLE_WORKER,
+            candidate_agent_id=f"agent_f3_claim_{idx}",
+        )
+        return row.agent_id
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        claimed_ids = list(pool.map(_claim, range(6)))
+    assert len(set(claimed_ids)) == 1
+
+    # Also exercise concurrent reassign_stable_agent_identity on an empty slot (no active row yet).
+    slot2 = worker_identity_slot(agent_host_runtime("Developer#1"), "Developer")
+
+    def _reassign(idx: int) -> str:
+        _retired, active = store.reassign_stable_agent_identity(
+            team_id=TEAM,
+            identity_slot=slot2,
+            host_runtime=agent_host_runtime("Developer#1"),
+            named_agent_type="Developer",
+            role=ROLE_WORKER,
+            new_agent_id=f"agent_f3_re_{idx}",
+        )
+        return active.agent_id
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        _ = list(pool.map(_reassign, range(4)))
+    active_rows = store.list_stable_agent_identities(team_id=TEAM, status=STABLE_IDENTITY_ACTIVE)
+    assert sum(1 for r in active_rows if r.identity_slot == slot2) == 1
+
+
+def test_f8_close_earlier_session_rearms_cleanup_when_hosted_session_is_none(tmp_path: Path) -> None:
+    """F8: _close_earlier_session re-arms _cleanup_needed=True when hosted.session is None,
+    so once the new session opens, the next upkeep pass closes the prior session."""
+
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_transport.protocol1.host_runtime import HostProfile
+    from runtime_settings.instance_layout import InstanceLayout
+
+    host = AgentProcessHost(
+        InstanceLayout(tmp_path / "inst_f8"),
+        HostProfile("worker-rt-f8", (TEAM,), ("worker_host",), agent_types=("Researcher",), session_limit=1),
+        TEAM,
+    )
+    closed_sessions: list[str] = []
+    sess_old = SimpleNamespace(runtime="worker-rt-f8", agent="stable_agent_f8", session="sess_old_1")
+    sess_new = SimpleNamespace(runtime="worker-rt-f8", agent="stable_agent_f8", session="sess_new_2")
+    sessions_by_id = {"sess_old_1": sess_old, "sess_new_2": sess_new}
+
+    async def _take_trust(_record: str, _key: str, *, now: Any) -> bool:
+        return True
+
+    async def _keys(_record: str, _prefix: str) -> list[str]:
+        return [
+            f"session.inst-f8.{TEAM}.sess_old_1",
+            f"session.inst-f8.{TEAM}.sess_new_2",
+        ]
+
+    async def _request(kind: str, body: dict[str, Any]) -> dict[str, Any]:
+        assert kind == "sessions.close"
+        closed_sessions.append(str(body["session"]))
+        return {"outcome": "ok"}
+
+    host.host = SimpleNamespace(  # type: ignore[assignment]
+        identity=SimpleNamespace(installation="inst-f8"),
+        clock=lambda: datetime.now(timezone.utc),
+        records=SimpleNamespace(take_trust_record=_take_trust, keys=_keys),
+        live=SimpleNamespace(
+            trust=SimpleNamespace(
+                store=SimpleNamespace(
+                    agent_session=lambda _inst, _team, sid: sessions_by_id.get(sid),
+                )
+            )
+        ),
+    )
+    host._request = _request  # type: ignore[method-assign]
+
+    hosted = SimpleNamespace(session=None)
+    host.agents["stable_agent_f8"] = hosted  # type: ignore[assignment]
+
+    # Pass 1: hosted.session is still None (opening in flight) -> nothing closed, _cleanup_needed re-armed!
+    asyncio.run(host._close_earlier_sessions())
+    assert closed_sessions == []
+    assert host._cleanup_needed is True
+
+    # Pass 2: hosted.session is now sess_new_2 -> sess_old_1 is closed, sess_new_2 stays open, cleanup done!
+    hosted.session = "sess_new_2"
+    asyncio.run(host._close_earlier_sessions())
+    assert closed_sessions == ["sess_old_1"]
+    assert host._cleanup_needed is False
+
+
+def test_f11_orphaned_work_takeover_logs_deferred_stable_agent_once_across_passes(
+    lead: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F11: Deferred stable owners stay in _owner_memory across passes so the deferral log emits once."""
+
+    use_signed_contexts(monkeypatch)
+    lead.is_team_lead = True
+    lead.schedule_maintenance = {}
+    store = lead.task_manager.runtime_state_store
+    w_runtime = agent_host_runtime("Worker")
+    slot = worker_identity_slot(w_runtime, "Worker")
+    stable_worker_id = "worker_stable_f11"
+
+    save_now = datetime.now(timezone.utc)
+    store.claim_or_get_stable_agent_identity(
+        team_id=lead.team_id,
+        identity_slot=slot,
+        host_runtime=w_runtime,
+        named_agent_type="Worker",
+        role=ROLE_WORKER,
+        candidate_agent_id=stable_worker_id,
+        now=save_now.isoformat(),
+    )
+    held_work(lead, owner=stable_worker_id, signed=True, task_id="task_f11_deferred")
+
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(take_over_orphaned_work(lead, now=save_now + timedelta(seconds=10), clock=1.0)) == 0
+        assert asyncio.run(take_over_orphaned_work(lead, now=save_now + timedelta(seconds=20), clock=100.0)) == 0
+    assert caplog.text.count("event=orphaned_work_takeover_deferred_stable_agent") == 1
+
+

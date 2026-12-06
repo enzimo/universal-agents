@@ -304,23 +304,32 @@ def is_restarting_active_stable_agent(
         parsed_seen = None if status is None else parse_utc(status.last_seen_at)
         if parsed_seen is not None:
             proof_times.append(parsed_seen)
-    agent_started_at = getattr(agent, "_started_at", None)
-    if isinstance(agent_started_at, datetime):
-        started_utc = (
-            agent_started_at.replace(tzinfo=timezone.utc)
-            if agent_started_at.tzinfo is None
-            else agent_started_at.astimezone(timezone.utc)
-        )
-        if started_utc <= moment:
-            proof_times.append(started_utc)
-    elif startup_recovery:
-        # Startup recovery runs at process start; an active stable slot is always within its
-        # post-restart grace even when the prior snapshot and heartbeat are hours old (C16).
-        proof_times.append(moment)
+    # Do not apply startup grace for launched replacement/ephemeral workers:
+    # a freshly spawned replacement worker must be able to take over a dead
+    # configured worker's work once that owner's own proof-of-life has elapsed (F1).
+    is_launched_worker = getattr(agent, "_worker_launch", None) is not None
+    if not is_launched_worker:
+        agent_started_at = getattr(agent, "_started_at", None)
+        if isinstance(agent_started_at, datetime):
+            started_utc = (
+                agent_started_at.replace(tzinfo=timezone.utc)
+                if agent_started_at.tzinfo is None
+                else agent_started_at.astimezone(timezone.utc)
+            )
+            if started_utc <= moment:
+                proof_times.append(started_utc)
+        elif startup_recovery:
+            # Startup recovery runs at process start; an active stable slot is always within its
+            # post-restart grace even when the prior snapshot and heartbeat are hours old (C16).
+            proof_times.append(moment)
     if not proof_times:
         return False
     latest_proof = max(proof_times)
     return (moment - latest_proof) < owner_gone_after(agent)
+
+
+def _agent_exiting(should_exit: Any) -> bool:
+    return isinstance(should_exit, asyncio.Event) and should_exit.is_set()
 
 
 async def _wait_for_persisted_partition_resolution(
@@ -336,13 +345,14 @@ async def _wait_for_persisted_partition_resolution(
     max_wait: Optional[float],
     poll_interval: float,
     logger: logging.Logger,
+    should_exit: Optional[asyncio.Event] = None,
 ) -> tuple[str, Optional[str]]:
-    """Wait while a persisted ID's partition is pending (or lost awaiting a usable target partition) (C01, C14)."""
+    """Wait while a persisted ID's partition is pending (or lost awaiting a usable target partition) (C01, C14, F2)."""
 
     start = time.monotonic()
     next_log = start
     status, owner = _partition_status(tracker, partition, host_runtime)
-    while not _host_stopping(host):
+    while not _host_stopping(host) and not _agent_exiting(should_exit):
         if status == "usable":
             return status, owner
         if status == "lost" and tracker.usable_partitions:
@@ -366,7 +376,15 @@ async def _wait_for_persisted_partition_resolution(
         sleep_for = poll_interval
         if max_wait is not None:
             sleep_for = min(sleep_for, max(0.005, max_wait - (now_mono - start)))
-        await asyncio.sleep(sleep_for)
+        if isinstance(should_exit, asyncio.Event):
+            try:
+                await asyncio.wait_for(should_exit.wait(), timeout=sleep_for)
+            except asyncio.TimeoutError:
+                pass
+            if should_exit.is_set():
+                return status, owner
+        else:
+            await asyncio.sleep(sleep_for)
         status, owner = _partition_status(tracker, partition, host_runtime)
     return status, owner
 
@@ -389,6 +407,10 @@ async def resolve_stable_agent_id(
     identity_slot, role = slot_info
     store = _runtime_state_store(agent)
     if store is None:
+        return None
+    should_exit_raw = getattr(agent, "_should_exit", None)
+    should_exit = should_exit_raw if isinstance(should_exit_raw, asyncio.Event) else None
+    if _agent_exiting(should_exit):
         return None
     team_id = str(getattr(agent, "team_id", "") or host.team)
     agent_type = str(getattr(agent, "named_agent_type", "") or "")
@@ -426,7 +448,10 @@ async def resolve_stable_agent_id(
             max_wait=wait_timeout,
             poll_interval=poll_interval,
             logger=logger,
+            should_exit=should_exit,
         )
+        if _agent_exiting(should_exit):
+            return None
         if status == "usable":
             return StableAgentIdResolution(
                 agent_id=existing.agent_id,

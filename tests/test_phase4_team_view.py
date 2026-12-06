@@ -1198,13 +1198,14 @@ async def test_c20_last_sequences_pops_non_roster_deletes_and_retains_roster_key
     custody_repo: TeamCustodyRepository = env["custody_repo"]
     team_agents: _FakeTeamAgents = env["team_agents"]
 
-    # Roster write + delete retains sequence memory.
+    # Roster write + delete moves sequence memory to bounded _deleted_roster_sequences LRU (C20, F5).
     team_agents.set_live(_make_agent("dev_c20", state="idle"), notify=False)
     await writer.sync_roster_changes(["dev_c20"], now=NOW)
     roster_key = team_view_roster_key(TEAM, "dev_c20")
     assert roster_key in writer._last_sequences
     await writer.delete_roster_agent("dev_c20")
-    assert roster_key in writer._last_sequences
+    assert roster_key not in writer._last_sequences
+    assert roster_key in writer._deleted_roster_sequences
 
     # Objective write + delete pops sequence memory.
     obj = _make_objective("obj_c20_1", owner_canonical_user_id=_PERSON_ALICE_ID)
@@ -1825,24 +1826,166 @@ async def test_a3_c09_gateway_offline_cached_status_fallback_and_frozen_freshnes
     assert "team_services offline" in cancel_resp.text
 
 
-def test_c03_verified_meta_team_view_scope_ignores_unverified_meta_fields() -> None:
-    """C03: verified_meta_team_view_scope returns (None, None) when meta has no valid signed authority token."""
+def test_c03_verified_meta_team_view_scope_ignores_unverified_meta_fields(tmp_path: Path) -> None:
+    """C03, F6: verified_meta_team_view_scope verifies real storage-backed AuthorityTokenVerifier
+    tokens via runtime_access(), rejects spoofed/tampered metadata, and resolves person_ref for
+    both task_context and schedule_run.permit (including when people_store lookup fails)."""
 
+    from datetime import timezone
+    from types import SimpleNamespace
+
+    from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
     from custom_agents.access_runtime import verified_meta_team_view_scope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
-    from custom_messages.enums import MessageMetaType
-
-    spoofed_meta = MessageMeta(
-        message_type=MessageMetaType.REQUEST,
-        correlation_id="corr_spoof",
-        gateway_context=GatewayContext(
-            canonical_user_id=_PERSON_ALICE_ID,
-            chat_id="chat-secret-999",
-            user_id="alice_raw",
-        ),
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.access_v2 import AuthorityTokenRecord, ScheduleRunIdentityV1
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ScheduleManagementClass
+    from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+    from tests.broker_access_support import (
+        broker_gateway_identity,
+        broker_scheduler_identity,
+        broker_trust_store,
     )
-    fake_agent = type("FakeAgent", (), {"team_id": TEAM})()
-    assert verified_meta_team_view_scope(fake_agent, spoofed_meta) == (None, None)
+
+    now_auth = datetime.now(timezone.utc)
+    storage = _make_storage(tmp_path)
+    access_repo = AccessRepository(storage)
+    _seed_people(access_repo, now=now_auth)
+    assert storage.sqlite_path is not None
+    schedule_store = ScheduleStore(db_path=storage.sqlite_path, storage_settings=storage)
+
+    gw_identity = broker_gateway_identity(TEAM)
+    ts_identity = broker_scheduler_identity(TEAM)
+    trust = broker_trust_store()
+
+    schedule_id = "sched_f6_1"
+    schedule_store.add(
+        ScheduledMessage(
+            schedule_id=schedule_id,
+            payload=Task(
+                task_id="task_sched_f6",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Scheduled work",
+            ),
+            payload_header=MessageHeader(from_agent_id="lead_1", to_agent_id="lead_1"),
+            payload_meta=MessageMeta(
+                msg_type=MessageMetaType.REQUEST,
+                gateway_context=GatewayContext(canonical_user_id=_PERSON_ALICE_ID),
+            ),
+            repeat_count=1,
+            next_fire_at=format_timestamp(now_auth),
+            management_class=ScheduleManagementClass.USER,
+            owner_canonical_user_id=_PERSON_ALICE_ID,
+            claim_team_id=TEAM,
+            claim_named_agent_type="TeamLead",
+        ),
+        claim_team_id=TEAM,
+        claim_named_agent_type="TeamLead",
+    )
+
+    verifier = AuthorityTokenVerifier(trust, people=access_repo, clock=lambda: now_auth)
+    real_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        authorization_config={},
+        instance_root=str(tmp_path),
+        task_manager=SimpleNamespace(storage_settings=storage),
+    )
+
+    with use_process_verifier(verifier):
+        # 1. Spoofed canonical_user_id with NO signed token -> (None, None).
+        spoofed_meta = MessageMeta(
+            message_type=MessageMetaType.REQUEST,
+            correlation_id="corr_spoof",
+            gateway_context=GatewayContext(
+                canonical_user_id=_PERSON_ALICE_ID,
+                chat_id="chat-secret-999",
+                user_id="alice_raw",
+            ),
+        )
+        assert verified_meta_team_view_scope(
+            real_agent, spoofed_meta, valid_at=now_auth, reached_at=now_auth
+        ) == (None, None)
+
+        # 2. Valid gateway-signed task_context for Alice (even with spoofed Bob canonical_user_id) -> Alice's ref.
+        alice_token = AuthorityTokenRecord.model_validate(
+            root_task_token(
+                gw_identity,
+                team=TEAM,
+                root_task_id="task_f6_alice",
+                request_id="req_f6_alice",
+                person_ref=_PERSON_ALICE_REF,
+                issued=now_auth,
+                lifetime_seconds=3600,
+            )
+        )
+        valid_meta = MessageMeta(
+            message_type=MessageMetaType.REQUEST,
+            correlation_id="corr_valid",
+            gateway_context=GatewayContext(
+                canonical_user_id=_PERSON_BOB_ID,  # spoofed claim must be ignored!
+                task_context=alice_token,
+            ),
+        )
+        assert verified_meta_team_view_scope(
+            real_agent, valid_meta, valid_at=now_auth, reached_at=now_auth
+        ) == (_PERSON_ALICE_REF, "req_f6_alice")
+
+        # 3. Tampered signature on task_context -> refused (None, None).
+        forged_token = alice_token.model_copy(update={"person": _PERSON_BOB_REF})
+        forged_meta = MessageMeta(
+            message_type=MessageMetaType.REQUEST,
+            correlation_id="corr_forged",
+            gateway_context=GatewayContext(task_context=forged_token),
+        )
+        assert verified_meta_team_view_scope(
+            real_agent, forged_meta, valid_at=now_auth, reached_at=now_auth
+        ) == (None, None)
+
+        # 4. Valid scheduler-signed schedule_run.permit -> returns Alice's ref.
+        permit = AuthorityTokenRecord.model_validate(
+            schedule_permit_token(
+                ts_identity,
+                team=TEAM,
+                schedule_id=schedule_id,
+                person_ref=_PERSON_ALICE_REF,
+                issued=now_auth,
+                expires_at=now_auth + timedelta(days=1),
+            )
+        )
+        sched_meta = MessageMeta(
+            message_type=MessageMetaType.REQUEST,
+            correlation_id="corr_sched",
+            gateway_context=GatewayContext(
+                schedule_run=ScheduleRunIdentityV1(
+                    permit=permit,
+                    context_id="schedule_run_f6_001",
+                    started_at_utc=now_auth,
+                )
+            ),
+        )
+        assert verified_meta_team_view_scope(
+            real_agent, sched_meta, valid_at=now_auth, reached_at=now_auth
+        ) == (_PERSON_ALICE_REF, "schedule_run_f6_001")
+
+    # 5. Force people_store.team_person to raise during person_ref resolution so schedule_run.permit fallback runs.
+    class _FallbackPeopleStore:
+        def team_person_by_ref(self, team_id: str, person_ref: str) -> Any:
+            return access_repo.team_person_by_ref(team_id, person_ref)
+
+        def team_person(self, team_id: str, person_id: str) -> Any:
+            raise RuntimeError("transient people_store error")
+
+        def people_synced_at(self, team_id: str) -> Any:
+            return access_repo.people_synced_at(team_id)
+
+    fallback_verifier = AuthorityTokenVerifier(trust, people=_FallbackPeopleStore(), clock=lambda: now_auth)
+    with use_process_verifier(fallback_verifier):
+        assert verified_meta_team_view_scope(
+            real_agent, sched_meta, valid_at=now_auth, reached_at=now_auth
+        ) == (_PERSON_ALICE_REF, "schedule_run_f6_001")
 
 
 @pytest.mark.asyncio
@@ -2198,6 +2341,475 @@ async def test_team_view_reader_retries_verify_when_concurrent_fetch_trust_retur
     )
     assert await reader_refused._verify_and_cache_raw(obj_key, raw_bytes) is None
     assert reader_refused.snapshot().objectives == {}
+
+
+@pytest.mark.asyncio
+async def test_f4_reconcile_races_with_concurrent_live_mutations_preserve_newer_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F4: Concurrent live sync_roster_agent, sync_request, and sync_objective mutations
+    occurring while reconcile_roster, reconcile_requests, and sync_objectives_from_repository
+    are mid-sweep are never deleted or overwritten with stale sweep snapshots."""
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    objective_repo = env["objective_repo"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+    records = env["records"]
+
+    # 1. Roster race: reconcile_roster snapshots live_map before dev_race joins/turns busy;
+    # while records.keys() is awaiting, dev_race is added live and synced as busy.
+    # Reconcile must NOT delete dev_race or overwrite busy back to available.
+    dev_initial = _make_agent("dev_race", state="idle")
+    team_agents.set_live(dev_initial, notify=False)
+    await writer.sync_roster_changes(["dev_race"], now=NOW)
+
+    real_keys = records.keys
+    injected_roster = False
+
+    async def _keys_with_roster_race(record: str, prefix: str = "", *, team: Optional[str] = None) -> list[str]:
+        nonlocal injected_roster
+        result = await real_keys(record, prefix, team=team)
+        if not injected_roster and prefix == f"{TEAM}.roster.":
+            injected_roster = True
+            # Agent transitions to busy and a brand-new live agent dev_new joins mid-sweep.
+            team_agents.set_live(_make_agent("dev_race", state="busy"), notify=False)
+            team_agents.set_live(_make_agent("dev_new", state="idle"), notify=False)
+            await writer.sync_roster_changes(["dev_race", "dev_new"], now=NOW + timedelta(seconds=1))
+            # Pretend records.keys() already saw dev_new (which wasn't in live_map at sweep start!).
+            new_key = team_view_roster_key(TEAM, "dev_new")
+            if new_key not in result:
+                result.append(new_key)
+        return result
+
+    monkeypatch.setattr(records, "keys", _keys_with_roster_race)
+    await writer.reconcile_roster(now=NOW + timedelta(seconds=2))
+    monkeypatch.setattr(records, "keys", real_keys)
+
+    bodies = _verify_all_bucket_entries(env, now=NOW + timedelta(seconds=2))
+    assert bodies[team_view_roster_key(TEAM, "dev_race")]["availability"] == "busy"
+    assert team_view_roster_key(TEAM, "dev_new") in bodies
+
+    # 2. Request race: while reconcile_requests is awaiting records.keys(), a brand-new
+    # request req_race_new is opened and synced live. Reconcile must NOT delete it!
+    injected_req = False
+
+    async def _keys_with_request_race(record: str, prefix: str = "", *, team: Optional[str] = None) -> list[str]:
+        nonlocal injected_req
+        result = await real_keys(record, prefix, team=team)
+        if not injected_req and prefix == f"{TEAM}.request.":
+            injected_req = True
+            _st, rec, _ch = custody_repo.record_task_request_copy(
+                NewTaskCustodyRequest(
+                    team_id=TEAM,
+                    task_id="task_f4_req_new",
+                    root_task_id="task_f4_req_new",
+                    parent_task_id=None,
+                    request_id="req_f4_new",
+                    task_number=1,
+                    origin="person_request",
+                    requester_id="gateway-1",
+                    requester_target="edge",
+                    target_kind="agent",
+                    target_id="dev_race",
+                    dispatch_message_id="01950000-0000-7000-8000-000000000401",
+                    authority_token=None,
+                    person_ref=_PERSON_ALICE_REF,
+                    schedule_id=None,
+                    objective_id=None,
+                    copy_expires_at=NOW + timedelta(hours=1),
+                    now=NOW + timedelta(seconds=3),
+                )
+            )
+            assert rec is not None
+            await writer.sync_record(rec, now=NOW + timedelta(seconds=3))
+            req_key = team_view_request_key(TEAM, "req_f4_new")
+            if req_key not in result:
+                result.append(req_key)
+        return result
+
+    monkeypatch.setattr(records, "keys", _keys_with_request_race)
+    await writer.reconcile_requests(now=NOW + timedelta(seconds=4))
+    monkeypatch.setattr(records, "keys", real_keys)
+
+    bodies = _verify_all_bucket_entries(env, now=NOW + timedelta(seconds=4))
+    assert team_view_request_key(TEAM, "req_f4_new") in bodies
+
+    # 3. Objective race: while sync_objectives_from_repository is mid-sweep (after reading DB
+    # with old title "Old Title"), a concurrent live sync_objective updates it to "New Title"
+    # and creates obj_f4_new. Sweep must NOT delete obj_f4_new or overwrite "New Title"!
+    obj_existing = _make_objective("obj_f4_exist", title="Old Title", owner_canonical_user_id=_PERSON_ALICE_ID)
+    objective_repo.insert_objective(obj_existing)
+    await writer.sync_objective(obj_existing, now=NOW + timedelta(seconds=5))
+
+    injected_obj = False
+
+    async def _keys_with_objective_race(record: str, prefix: str = "", *, team: Optional[str] = None) -> list[str]:
+        nonlocal injected_obj
+        result = await real_keys(record, prefix, team=team)
+        if not injected_obj and prefix == f"{TEAM}.objective.":
+            injected_obj = True
+            updated = obj_existing.model_copy(
+                update={"title": "New Live Title", "updated_at": format_timestamp(NOW + timedelta(seconds=6))}
+            )
+            objective_repo.change_objective(
+                obj_existing.objective_id,
+                owner_agent_id=obj_existing.owner_agent_id,
+                change=lambda rec: (
+                    setattr(rec, "title", "New Live Title"),
+                    setattr(rec, "updated_at", format_timestamp(NOW + timedelta(seconds=6))),
+                ) is not None,
+            )
+            await writer.sync_objective(updated, now=NOW + timedelta(seconds=6))
+            brand_new = _make_objective("obj_f4_new", title="Brand New", owner_canonical_user_id=_PERSON_ALICE_ID)
+            objective_repo.insert_objective(brand_new)
+            await writer.sync_objective(brand_new, now=NOW + timedelta(seconds=6))
+            new_key = team_view_objective_key(TEAM, "obj_f4_new")
+            if new_key not in result:
+                result.append(new_key)
+        return result
+
+    monkeypatch.setattr(records, "keys", _keys_with_objective_race)
+    await writer.sync_objectives_from_repository(
+        now=NOW + timedelta(seconds=7), delete_untracked_kv_keys=True, force=True
+    )
+    monkeypatch.setattr(records, "keys", real_keys)
+
+    bodies = _verify_all_bucket_entries(env, now=NOW + timedelta(seconds=7))
+    assert bodies[team_view_objective_key(TEAM, "obj_f4_exist")]["title"] == "New Live Title"
+    assert bodies[team_view_objective_key(TEAM, "obj_f4_new")]["title"] == "Brand New"
+
+
+@pytest.mark.asyncio
+async def test_f5_deleted_roster_sequences_bounded_lru_evicts_oldest_ephemeral_keys(
+    tmp_path: Path,
+) -> None:
+    """F5: Deleted ephemeral roster keys live in bounded LRU _deleted_roster_sequences,
+    preventing unbounded memory growth while keeping recent deleted keys monotonic."""
+
+    env = _setup_writer_env(tmp_path)
+    writer = TeamViewWriter(
+        team_id=TEAM,
+        records_fn=lambda: env["records"],
+        repository=env["custody_repo"],
+        team_agents=env["team_agents"],
+        people=env["people"],
+        clock=env["clock"],
+    )
+    writer._max_deleted_roster_sequences = 3
+
+    for idx in range(6):
+        aid = f"ephemeral_w_{idx}"
+        env["team_agents"].set_live(_make_agent(aid, state="idle"), notify=False)
+        await writer.sync_roster_changes([aid], now=NOW + timedelta(seconds=idx))
+        await writer.delete_roster_agent(aid)
+
+    assert writer._last_sequences == {}
+    assert len(writer._deleted_roster_sequences) == 3
+    assert list(writer._deleted_roster_sequences.keys()) == [
+        team_view_roster_key(TEAM, "ephemeral_w_3"),
+        team_view_roster_key(TEAM, "ephemeral_w_4"),
+        team_view_roster_key(TEAM, "ephemeral_w_5"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_f6_team_view_reader_rejects_bad_signature_wrong_issuer_rollback_and_tombstone_resurrection(
+    tmp_path: Path,
+) -> None:
+    """F6: TeamViewReader refuses bad_signature, wrong_issuer (non-team_services host),
+    sequence rollback, and deleted tombstone resurrection."""
+
+    from custom_agents.team_view_reader import TeamViewReader
+    from custom_transport.protocol1.state_records import StateRecords
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    trust = env["trust"]
+    records = env["records"]
+
+    # 1. Legitimate entry signed by team_services.
+    obj = _make_objective("obj_sec_1", title="V1", owner_canonical_user_id=_PERSON_ALICE_ID)
+    await writer.sync_objective(obj, now=NOW)
+    obj_key = team_view_objective_key(TEAM, "obj_sec_1")
+    _rev, valid_v1_bytes = env["js"].buckets[env["bucket_name"]].entries[obj_key]
+
+    reader = TeamViewReader(
+        TEAM,
+        trust_fn=lambda: trust,
+        clock=lambda: NOW,
+    )
+
+    # 1a. bad_signature (tamper title bytes in signed JSON) -> refused, not cached.
+    tampered_doc = json.loads(valid_v1_bytes)
+    tampered_doc["body"]["title"] = "Tampered!"
+    tampered_bytes = json.dumps(tampered_doc).encode("utf-8")
+    assert await reader._verify_and_cache_raw(obj_key, tampered_bytes) is None
+    assert reader.snapshot().objectives == {}
+
+    # 1b. wrong_issuer (valid host certificate for lead/worker host, NOT team_services) -> refused.
+    _trust2, _gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(
+        tmp_path / "wrong_issuer", _FakeClock(NOW), partition_count=8
+    )
+    lead_records = StateRecords(
+        env["js"], lambda: lead_id, PersistentTrustStore(_trust2, tmp_path / "wrong-issuer-trust.json")
+    )
+    forged_issuer_doc = lead_records.signed(
+        TEAM_VIEW_RECORD,
+        obj_key,
+        tampered_doc["body"],
+        sequence=10,
+        issued_at=NOW,
+    )
+    forged_issuer_bytes = json.dumps(forged_issuer_doc).encode("utf-8")
+    wrong_issuer_reader = TeamViewReader(
+        TEAM,
+        trust_fn=lambda: _trust2,
+        clock=lambda: NOW,
+    )
+    assert await wrong_issuer_reader._verify_and_cache_raw(obj_key, forged_issuer_bytes) is None
+    assert wrong_issuer_reader.snapshot().objectives == {}
+
+    # 2. Sequence rollback: cache V2 (higher sequence), then replay V1 (lower sequence) -> refused!
+    obj_v2 = obj.model_copy(update={"title": "V2", "updated_at": format_timestamp(NOW + timedelta(seconds=5))})
+    await writer.sync_objective(obj_v2, now=NOW + timedelta(seconds=5))
+    _rev2, valid_v2_bytes = env["js"].buckets[env["bucket_name"]].entries[obj_key]
+    assert await reader._verify_and_cache_raw(obj_key, valid_v2_bytes) is not None
+    assert reader.snapshot().objectives["obj_sec_1"].title == "V2"
+    # Replay older V1 -> refused, V2 stays intact!
+    assert await reader._verify_and_cache_raw(obj_key, valid_v1_bytes) is None
+    assert reader.snapshot().objectives["obj_sec_1"].title == "V2"
+
+    # 3. Tombstone resurrection: delete key, then re-present the exact same V2 record -> refused!
+    reader._delete_cached_key(obj_key)
+    assert "obj_sec_1" not in reader.snapshot().objectives
+    assert await reader._verify_and_cache_raw(obj_key, valid_v2_bytes) is None
+    assert "obj_sec_1" not in reader.snapshot().objectives
+    _ = records
+
+
+@pytest.mark.asyncio
+async def test_f7_gateway_offline_fallback_checks_active_person_and_handles_resolver_errors(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F7: Gateway offline fallback uses PeopleDirectory.active_person_ref (rejecting disabled/removed
+    people) and offloads person_ref_resolver via asyncio.to_thread with exception containment."""
+
+    from types import SimpleNamespace
+
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.operational_control import (
+        GatewayOperationalControlApplication,
+        GatewayOperationalControlSettings,
+        GatewayStopControlRequest,
+    )
+    from assistant_gateway.application.task_progress import (
+        GatewayTaskProgressRequest,
+        GatewayTaskProgressService,
+        GatewayTaskProgressSettings,
+    )
+    from assistant_gateway.application.team_commands import TeamServicesUnavailable
+    from assistant_gateway.domain.sessions import SessionRecord
+    from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    people: PeopleDirectory = env["people"]
+    access_repo: AccessRepository = env["access_repo"]
+    objective_repo = env["objective_repo"]
+    objective_repo.insert_objective(
+        _make_objective("obj_f7_alice", title="Alice Goal", owner_canonical_user_id=_PERSON_ALICE_ID)
+    )
+    await writer.reconcile_all(now=NOW)
+
+    # Mark Alice disabled in PeopleDirectory -> active_person_ref MUST return None!
+    access_repo.replace_people(
+        TEAM,
+        [
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=_PERSON_ALICE_ID,
+                standing=PersonStanding.DISABLED,
+                roles=[],
+                display_name="Alice",
+                person_ref=_PERSON_ALICE_REF,
+                changed_at_utc=NOW + timedelta(seconds=1),
+            ),
+        ],
+        at=NOW + timedelta(seconds=1),
+    )
+    assert people.person_ref(_PERSON_ALICE_ID) == _PERSON_ALICE_REF
+    assert people.active_person_ref(_PERSON_ALICE_ID) is None
+
+    gw_cache = GatewayTeamViewTasks(
+        TEAM,
+        records_fn=lambda: env["records"],
+        trust_fn=lambda: env["trust"],
+        clock=env["clock"],
+    )
+    stop = asyncio.Event()
+    watch_task = asyncio.create_task(gw_cache.run(None, stop))
+    try:
+        await asyncio.wait_for(gw_cache.ready.wait(), timeout=2.0)
+
+        class _OfflineCommands:
+            async def request(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+                raise TeamServicesUnavailable("team_services offline")
+
+        class _Sessions:
+            def resolve_session(self, **_kwargs: Any) -> SessionRecord:
+                return SessionRecord(
+                    session_key="web:alice",
+                    session_alias="alice",
+                    conversation_id="conv_alice",
+                    last_task_id=None,
+                    manager_agent_id="lead_1",
+                    channel_name="website",
+                    user_id="alice",
+                    chat_id="chat_alice",
+                    thread_id=None,
+                    status="active",
+                    created_at=format_timestamp(NOW),
+                    updated_at=format_timestamp(NOW),
+                    owner_canonical_user_id=_PERSON_ALICE_ID,
+                )
+
+        class _ReqCtx:
+            users_enabled = True
+
+            def canonical_user_id(self, _route: Any) -> str:
+                return _PERSON_ALICE_ID
+
+            def requester_presentation_for_session(self, _session: Any, _route: Any) -> Any:
+                return SimpleNamespace(canonical_user_id=_PERSON_ALICE_ID)
+
+            def manager_principal(self, _route: Any) -> Any:
+                return SimpleNamespace(canonical_user_id=_PERSON_ALICE_ID)
+
+        class _Ids:
+            def new_correlation_id(self) -> str:
+                return "corr_f7"
+
+            def new_message_id(self) -> str:
+                return "msg_f7"
+
+        class _ReqStore:
+            def record(self, **_kwargs: Any) -> None:
+                pass
+
+            def create_request(self, **_kwargs: Any) -> None:
+                pass
+
+            def update_status(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+        local_resp = GatewayLocalResponseFactory(
+            settings=GatewayLocalResponseSettings(instance_name="gw-f7", response_route="resp"),
+            id_generator=_Ids(),  # type: ignore[arg-type]
+        )
+
+        # 1. Disabled person via active_person_ref gets NO cached status!
+        prog = GatewayTaskProgressService(
+            settings=GatewayTaskProgressSettings(
+                default_session_key="web:alice",
+                default_owner_canonical_user_id=_PERSON_ALICE_ID,
+            ),
+            sessions=_Sessions(),  # type: ignore[arg-type]
+            request_context=_ReqCtx(),  # type: ignore[arg-type]
+            manager=SimpleNamespace(manager_id="lead_1"),  # type: ignore[arg-type]
+            id_generator=_Ids(),  # type: ignore[arg-type]
+            local_responses=local_resp,
+            team_commands=_OfflineCommands(),  # type: ignore[arg-type]
+            team_view_cache=gw_cache,
+            person_ref_resolver=people.active_person_ref,
+        )
+        resp_disabled = await prog.request(GatewayTaskProgressRequest(conversation_id="conv_alice"))
+        assert "cached status" not in resp_disabled.text.lower()
+        assert "temporarily unavailable" in resp_disabled.text.lower()
+
+        ops = GatewayOperationalControlApplication(
+            settings=GatewayOperationalControlSettings(
+                response_route="resp",
+                default_session_key="web:alice",
+                default_owner_canonical_user_id=_PERSON_ALICE_ID,
+            ),
+            sessions=_Sessions(),  # type: ignore[arg-type]
+            request_context=_ReqCtx(),  # type: ignore[arg-type]
+            requests=_ReqStore(),  # type: ignore[arg-type]
+            manager=SimpleNamespace(manager_id="lead_1"),  # type: ignore[arg-type]
+            id_generator=_Ids(),  # type: ignore[arg-type]
+            team_commands=_OfflineCommands(),  # type: ignore[arg-type]
+            local_responses=local_resp,
+            team_view_cache=gw_cache,
+            person_ref_resolver=people.active_person_ref,
+        )
+        ops_disabled = await ops.stop(
+            GatewayStopControlRequest(action="list_objectives", conversation_id="conv_alice")
+        )
+        assert "cached objectives" not in ops_disabled.text.lower()
+        assert "Alice Goal" not in ops_disabled.text
+
+        # 2. Resolver raising DB exception is caught cleanly in both services (never propagates).
+        def _boom(_pid: str) -> Optional[str]:
+            raise RuntimeError("sqlite busy")
+
+        prog._person_ref_resolver = _boom
+        ops._person_ref_resolver = _boom
+        with caplog.at_level(logging.WARNING):
+            resp_err = await prog.request(GatewayTaskProgressRequest(conversation_id="conv_alice"))
+            ops_err = await ops.stop(
+                GatewayStopControlRequest(action="inventory", conversation_id="conv_alice")
+            )
+        assert "temporarily unavailable" in resp_err.text.lower()
+        assert "cached status" not in ops_err.text.lower()
+        assert "event=gateway_offline_task_progress_person_ref_failed" in caplog.text
+        assert "event=gateway_offline_status_person_ref_failed" in caplog.text
+    finally:
+        stop.set()
+        await watch_task
+
+
+@pytest.mark.asyncio
+async def test_f12_empty_cache_without_team_services_confirmation_returns_no_offline_snapshot(
+    tmp_path: Path,
+) -> None:
+    """F12: When UA1_TEAM_VIEW_<team> is empty and team_services has never answered a command,
+    effective_as_of(writer_unreachable=True) returns None instead of ticking 'just now'."""
+
+    from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
+
+    env = _setup_writer_env(tmp_path)
+    clock = env["clock"]
+    gw_cache = GatewayTeamViewTasks(
+        TEAM,
+        records_fn=lambda: env["records"],
+        trust_fn=lambda: env["trust"],
+        clock=clock,
+        liveness_interval_seconds=0.05,
+    )
+    stop = asyncio.Event()
+    watch_task = asyncio.create_task(gw_cache.run(None, stop))
+    try:
+        await asyncio.wait_for(gw_cache.ready.wait(), timeout=2.0)
+        assert gw_cache.last_watch_alive_at is not None
+        assert gw_cache.team_services_last_seen_at is None
+
+        # Watch is live, so normal effective_as_of() is populated; writer_unreachable=True returns None!
+        assert gw_cache.effective_as_of(writer_unreachable=False) is not None
+        assert gw_cache.effective_as_of(writer_unreachable=True) is None
+        assert gw_cache.cache_age_seconds(writer_unreachable=True) is None
+        assert gw_cache.offline_status_snapshot(person_ref=_PERSON_ALICE_REF) is None
+        assert gw_cache.render_offline_task_progress(_PERSON_ALICE_REF) is None
+    finally:
+        stop.set()
+        await watch_task
+
 
 
 

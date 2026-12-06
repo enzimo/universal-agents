@@ -31,6 +31,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable, Sequence
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
@@ -370,8 +371,26 @@ def _derive_request_person_ref(rows: Sequence[TeamTaskCustodyRecord]) -> Optiona
     return None
 
 
+def _stored_body_str(raw: Optional[tuple[int, bytes]], field: str) -> Optional[str]:
+    if raw is None:
+        return None
+    _revision, payload = raw
+    try:
+        doc = json.loads(payload)
+        body = doc.get("body")
+        if isinstance(body, dict):
+            val = body.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except (ValueError, TypeError):
+        pass
+    return None
+
+
 class TeamViewTaskWriter:
     """Writes, deletes, and reconciles signed ``<team>.task.*`` entries in ``UA1_TEAM_VIEW_<team>``."""
+
+    DEFAULT_MAX_DELETED_ROSTER_SEQUENCES = 2048
 
     def __init__(
         self,
@@ -381,6 +400,7 @@ class TeamViewTaskWriter:
         repository: TeamCustodyRepository,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
+        max_deleted_roster_sequences: int = DEFAULT_MAX_DELETED_ROSTER_SEQUENCES,
     ) -> None:
         self._team_id = team_id
         self._records_fn = records_fn
@@ -388,6 +408,11 @@ class TeamViewTaskWriter:
         self._clock = clock
         self._logger = logger
         self._last_sequences: dict[str, int] = {}
+        # F5: Bounded LRU cache of sequences for recently deleted roster keys so
+        # restarting stable-ID agents keep monotonic sequences within 1 ms without
+        # unbounded growth from ephemeral workers.
+        self._max_deleted_roster_sequences = max(1, int(max_deleted_roster_sequences))
+        self._deleted_roster_sequences: OrderedDict[str, int] = OrderedDict()
         # C15: per-key refcounted lock serializing concurrent writes / deletes on the same key.
         self._key_locks: dict[str, list[Any]] = {}
         self._startup_reconciled: bool = False
@@ -436,6 +461,8 @@ class TeamViewTaskWriter:
     ) -> int:
         prev_seq = self._last_sequences.get(key)
         if prev_seq is None:
+            prev_seq = self._deleted_roster_sequences.pop(key, None)
+        if prev_seq is None:
             prev_seq = _stored_sequence(await records.raw(TEAM_VIEW_RECORD, key))
         sequence = rising_sequence(max(prev_seq, min_previous_sequence), moment)
         document = records.signed(TEAM_VIEW_RECORD, key, body, sequence=sequence, issued_at=moment)
@@ -443,22 +470,25 @@ class TeamViewTaskWriter:
         self._last_sequences[key] = sequence
         return sequence
 
+    def _retire_sequence_for_deleted_key(self, key: str) -> None:
+        prev_seq = self._last_sequences.pop(key, None)
+        if prev_seq is None or not key.startswith(f"{self._team_id}.roster."):
+            return
+        self._deleted_roster_sequences[key] = prev_seq
+        self._deleted_roster_sequences.move_to_end(key)
+        while len(self._deleted_roster_sequences) > self._max_deleted_roster_sequences:
+            self._deleted_roster_sequences.popitem(last=False)
+
     async def _delete_key(self, records: StateRecords, key: str) -> bool:
         """Delete ``key`` from ``UA1_TEAM_VIEW_<team>`` with CAS retry; returns True when absent."""
 
-        # C20: Keep sequence memory only for roster keys (stable-ID agents can exit and
-        # restart under the same key within one millisecond). Digest-keyed task, request,
-        # and objective keys are never reused, so pop them on delete to bound memory.
-        keep_sequence = key.startswith(f"{self._team_id}.roster.")
         for _ in range(3):
             revision = await records.revision(TEAM_VIEW_RECORD, key)
             if revision == 0:
-                if not keep_sequence:
-                    self._last_sequences.pop(key, None)
+                self._retire_sequence_for_deleted_key(key)
                 return True
             if await records.delete(TEAM_VIEW_RECORD, key, last_revision=revision):
-                if not keep_sequence:
-                    self._last_sequences.pop(key, None)
+                self._retire_sequence_for_deleted_key(key)
                 return True
         return False
 
@@ -670,7 +700,10 @@ class TeamViewWriter(TeamViewTaskWriter):
         # C06: fingerprint roster writes on (display_name, agent_type, role, availability) only.
         self._roster_snapshots: dict[str, tuple[Optional[str], str, str, str]] = {}
         self._request_bodies: dict[str, dict[str, Any]] = {}
+        self._request_id_by_key: dict[str, str] = {}
         self._objective_snapshots: dict[str, tuple[str, str, str, str]] = {}
+        self._objective_meta_by_key: dict[str, tuple[str, Optional[str]]] = {}
+        self._objective_key_version: dict[str, int] = {}
         self._topologies_published: Optional[dict[str, Any]] = None
         self._departed_person_refs: set[str] = set()
         # C18: Independent per-entry-type startup readiness flags so a fault in one entry type
@@ -679,9 +712,9 @@ class TeamViewWriter(TeamViewTaskWriter):
         self._objectives_reconciled: bool = False
         self._topologies_reconciled: bool = False
         self._roster_reconciled: bool = False
-        # C19: Per-pass objective scan cache so unchanged passes avoid per-objective people queries.
+        # C19/F11: Per-pass objective scan cache so unchanged passes skip the bulk people query.
+        self._has_objective_scan: bool = False
         self._last_objective_scan_rows: dict[str, tuple[str, str, Optional[str], Optional[str]]] = {}
-        self._last_objective_people_sig: Optional[frozenset[tuple[str, bool, Optional[str]]]] = None
         self._last_objective_expected: dict[str, tuple[dict[str, Any], tuple[str, str, str, str]]] = {}
 
     def family(self) -> OperationFamily:
@@ -899,7 +932,7 @@ class TeamViewWriter(TeamViewTaskWriter):
         now: Optional[datetime] = None,
         force: bool = False,
     ) -> tuple[int, int]:
-        """Reconcile ``<team>.roster.*`` against the current ``TeamAgents`` view."""
+        """Reconcile ``<team>.roster.*`` against the current ``TeamAgents`` view (F4 race-safe)."""
 
         records = self._records_fn()
         agents = self._team_agents
@@ -921,18 +954,63 @@ class TeamViewWriter(TeamViewTaskWriter):
             if key in expected_live_keys:
                 continue
             agent_id = key.removeprefix(prefix)
-            departed = agents.departed_agent(agent_id)
-            if departed is not None and not agents.left_for_good(agent_id):
-                if await self.mark_roster_offline(agent_id, fallback_agent=departed, now=moment, force=force):
-                    written += 1
-                continue
+            # Re-check authoritative TeamAgents state inside _lock_key(key) (F4) so a live
+            # agent joining/re-appearing concurrently is never deleted or overwritten offline.
             async with self._lock_key(key):
+                current_live = agents.live().get(agent_id)
+                if current_live is not None:
+                    continue
+                departed = agents.departed_agent(agent_id)
+                if departed is not None and not agents.left_for_good(agent_id):
+                    display_name = str(departed.display_name or "").strip()[:80] or None
+                    agent_type = departed.agent_type
+                    role = "lead" if departed.is_lead else "worker"
+                    if _AGENT_ID_RE.fullmatch(agent_id) and _AGENT_TYPE_RE.fullmatch(agent_type):
+                        sig = (display_name, agent_type, role, "offline")
+                        if force or self._roster_snapshots.get(agent_id) != sig:
+                            body = team_view_roster_body(
+                                agent=agent_id,
+                                agent_type=agent_type,
+                                role=role,
+                                availability="offline",
+                                updated_at=moment,
+                                display_name=display_name,
+                            )
+                            await self._put_signed_entry(records, key, body, moment=moment)
+                            self._roster_snapshots[agent_id] = sig
+                            written += 1
+                    continue
                 if await self._delete_key(records, key):
                     self._roster_snapshots.pop(agent_id, None)
                     deleted += 1
 
-        for agent in expected_live_keys.values():
-            if await self.sync_roster_agent(agent, now=moment, force=force):
+        for key, agent in expected_live_keys.items():
+            # Re-read the freshest TeamAgent inside _lock_key(key) (F4) so a concurrent live
+            # status transition or departure is never overwritten with a stale sweep snapshot.
+            async with self._lock_key(key):
+                current_live = agents.live().get(agent.agent)
+                if current_live is None:
+                    continue
+                display_name = str(current_live.display_name or "").strip()[:80] or None
+                role = "lead" if current_live.is_lead else "worker"
+                availability = roster_availability_for_agent_state(
+                    current_live.state,
+                    accepting_work=current_live.accepting_work,
+                    other_contract=current_live.other_contract,
+                )
+                sig = (display_name, current_live.agent_type, role, availability)
+                if not force and self._roster_snapshots.get(current_live.agent) == sig:
+                    continue
+                body = team_view_roster_body(
+                    agent=current_live.agent,
+                    agent_type=current_live.agent_type,
+                    role=role,
+                    availability=availability,
+                    updated_at=moment,
+                    display_name=display_name,
+                )
+                await self._put_signed_entry(records, key, body, moment=moment)
+                self._roster_snapshots[current_live.agent] = sig
                 written += 1
         return written, deleted
 
@@ -986,6 +1064,7 @@ class TeamViewWriter(TeamViewTaskWriter):
                 deleted = await self._delete_key(records, key)
                 if deleted:
                     self._request_bodies.pop(key, None)
+                    self._request_id_by_key.pop(key, None)
                 return deleted
 
             person_ref = _derive_request_person_ref(open_rows)
@@ -993,6 +1072,7 @@ class TeamViewWriter(TeamViewTaskWriter):
                 deleted = await self._delete_key(records, key)
                 if deleted:
                     self._request_bodies.pop(key, None)
+                    self._request_id_by_key.pop(key, None)
                 return deleted
 
             if not _RECORD_ID_RE.fullmatch(request_id):
@@ -1025,11 +1105,48 @@ class TeamViewWriter(TeamViewTaskWriter):
                 intent_version=0,
             )
             if not force and self._request_bodies.get(key) == body:
+                self._request_id_by_key[key] = request_id
                 return False
             moment = _utc(now or self._clock())
             await self._put_signed_entry(records, key, body, moment=moment)
             self._request_bodies[key] = body
+            self._request_id_by_key[key] = request_id
             return True
+
+    async def _request_id_for_key(self, records: StateRecords, key: str) -> Optional[str]:
+        known = self._request_id_by_key.get(key)
+        if known:
+            return known
+        cached = self._request_bodies.get(key)
+        if cached is not None and isinstance(cached.get("request_id"), str):
+            return str(cached["request_id"])
+        return _stored_body_str(await records.raw(TEAM_VIEW_RECORD, key), "request_id")
+
+    async def _derive_authoritative_request_body(self, request_id: str) -> Optional[dict[str, Any]]:
+        open_rows = await asyncio.to_thread(
+            self._repository.list_open_for_request,
+            self._team_id,
+            request_id,
+        )
+        open_rows = [row for row in open_rows if not is_untransferred_legacy_migration(row)]
+        if not open_rows or not _RECORD_ID_RE.fullmatch(request_id):
+            return None
+        person_ref = _derive_request_person_ref(open_rows)
+        if person_ref is None or not await self._is_person_active_ref(person_ref):
+            return None
+        lead = _derive_request_lead(open_rows, live_lead_agent_id=self._live_lead_agent_id())
+        if lead is None:
+            return None
+        opened_at = min(_utc(row.created_at) for row in open_rows)
+        return team_view_request_body(
+            request_id=request_id,
+            lead=lead,
+            person=person_ref,
+            state=_derive_request_state(open_rows),
+            opened_at=opened_at,
+            topology=self._default_topology,
+            intent_version=0,
+        )
 
     async def reconcile_requests(
         self,
@@ -1037,60 +1154,53 @@ class TeamViewWriter(TeamViewTaskWriter):
         now: Optional[datetime] = None,
         force: bool = False,
     ) -> tuple[int, int]:
-        """Reconcile ``<team>.request.*`` against all open custody rows, deleting closed/departed keys."""
+        """Reconcile ``<team>.request.*`` against all open custody rows, re-checking under lock (F4)."""
 
         records = self._records_fn()
         if records is None:
             return 0, 0
         moment = _utc(now or self._clock())
         open_rows = await asyncio.to_thread(self._repository.list_open_team_rows, self._team_id)
-        by_request: dict[str, list[TeamTaskCustodyRecord]] = {}
+        request_ids_by_key: dict[str, str] = {}
         for row in open_rows:
             if is_untransferred_legacy_migration(row) or not row.request_id:
                 continue
-            by_request.setdefault(row.request_id, []).append(row)
-
-        expected_bodies: dict[str, dict[str, Any]] = {}
-        live_lead = self._live_lead_agent_id()
-        for request_id, rows in by_request.items():
-            if not _RECORD_ID_RE.fullmatch(request_id):
+            if not _RECORD_ID_RE.fullmatch(row.request_id):
                 continue
-            person_ref = _derive_request_person_ref(rows)
-            if person_ref is None or not await self._is_person_active_ref(person_ref):
-                continue
-            lead = _derive_request_lead(rows, live_lead_agent_id=live_lead)
-            if lead is None:
-                continue
-            opened_at = min(_utc(row.created_at) for row in rows)
-            key = team_view_request_key(self._team_id, request_id)
-            expected_bodies[key] = team_view_request_body(
-                request_id=request_id,
-                lead=lead,
-                person=person_ref,
-                state=_derive_request_state(rows),
-                opened_at=opened_at,
-                topology=self._default_topology,
-                intent_version=0,
-            )
+            request_ids_by_key[team_view_request_key(self._team_id, row.request_id)] = row.request_id
 
         prefix = f"{self._team_id}.request."
         existing_keys = await records.keys(TEAM_VIEW_RECORD, prefix, team=self._team_id)
-        stale_keys = (set(existing_keys) | set(self._request_bodies.keys())) - set(expected_bodies.keys())
+        stale_keys = (set(existing_keys) | set(self._request_bodies.keys())) - set(request_ids_by_key.keys())
 
         deleted = 0
         for key in sorted(stale_keys):
             async with self._lock_key(key):
+                req_id = await self._request_id_for_key(records, key)
+                if req_id and await self._derive_authoritative_request_body(req_id) is not None:
+                    # A concurrent live mutation opened rows for this request after our scan (F4).
+                    continue
                 if await self._delete_key(records, key):
                     self._request_bodies.pop(key, None)
+                    self._request_id_by_key.pop(key, None)
                     deleted += 1
 
         published = 0
-        for key, body in expected_bodies.items():
+        for key, request_id in request_ids_by_key.items():
             async with self._lock_key(key):
-                if not force and self._request_bodies.get(key) == body:
+                fresh_body = await self._derive_authoritative_request_body(request_id)
+                if fresh_body is None:
+                    if await self._delete_key(records, key):
+                        self._request_bodies.pop(key, None)
+                        self._request_id_by_key.pop(key, None)
+                        deleted += 1
                     continue
-                await self._put_signed_entry(records, key, body, moment=moment)
-                self._request_bodies[key] = body
+                if not force and self._request_bodies.get(key) == fresh_body:
+                    self._request_id_by_key[key] = request_id
+                    continue
+                await self._put_signed_entry(records, key, fresh_body, moment=moment)
+                self._request_bodies[key] = fresh_body
+                self._request_id_by_key[key] = request_id
                 published += 1
         return published, deleted
 
@@ -1107,6 +1217,8 @@ class TeamViewWriter(TeamViewTaskWriter):
             deleted = await self._delete_key(records, key)
             if deleted:
                 self._objective_snapshots.pop(key, None)
+                self._objective_meta_by_key.pop(key, None)
+                self._objective_key_version[key] = self._objective_key_version.get(key, 0) + 1
             return deleted
 
     async def sync_objective(
@@ -1143,10 +1255,12 @@ class TeamViewWriter(TeamViewTaskWriter):
         body = team_view_objective_body(objective, owner_person_ref=owner_ref, now=moment)
         sig = (body["title"], body["state"], body["owner"], body["updated_at"])
         async with self._lock_key(key):
+            self._objective_meta_by_key[key] = (objective.objective_id, objective.owner_agent_id)
             if not force and self._objective_snapshots.get(key) == sig:
                 return False
             await self._put_signed_entry(records, key, body, moment=moment)
             self._objective_snapshots[key] = sig
+            self._objective_key_version[key] = self._objective_key_version.get(key, 0) + 1
             return True
 
     def _resolve_active_objective_owner_ref_from_map(
@@ -1223,6 +1337,7 @@ class TeamViewWriter(TeamViewTaskWriter):
         if records is None or self._objective_repository is None:
             return 0, 0
         moment = _utc(now or self._clock())
+        scan_versions = dict(self._objective_key_version)
         raw_objectives = await asyncio.to_thread(
             self._objective_repository.list_team_objectives,
             team_id=self._team_id,
@@ -1252,7 +1367,7 @@ class TeamViewWriter(TeamViewTaskWriter):
         if (
             not force
             and not delete_untracked_kv_keys
-            and self._last_objective_people_sig is not None
+            and self._has_objective_scan
             and scan_rows == self._last_objective_scan_rows
             and all_expected_synced
         ):
@@ -1264,9 +1379,8 @@ class TeamViewWriter(TeamViewTaskWriter):
             if item.status.value in OPEN_OBJECTIVE_TEAM_VIEW_STATES and item.owner_canonical_user_id
         ]
         people_map = await self._load_people_map_once(open_owner_ids) if open_owner_ids else {}
-        people_sig = frozenset((pid, bool(p.active), p.person_ref) for pid, p in people_map.items())
 
-        expected: dict[str, tuple[dict[str, Any], tuple[str, str, str, str]]] = {}
+        expected: dict[str, tuple[dict[str, Any], tuple[str, str, str, str], Optional[str]]] = {}
         for item in deduped.values():
             if item.status.value not in OPEN_OBJECTIVE_TEAM_VIEW_STATES:
                 continue
@@ -1284,7 +1398,7 @@ class TeamViewWriter(TeamViewTaskWriter):
             key = team_view_objective_key(self._team_id, item.objective_id)
             body = team_view_objective_body(item, owner_person_ref=owner_ref, now=moment)
             sig = (body["title"], body["state"], body["owner"], body["updated_at"])
-            expected[key] = (body, sig)
+            expected[key] = (body, sig, item.owner_agent_id)
 
         stale_keys = set(self._objective_snapshots.keys()) - set(expected.keys())
         if delete_untracked_kv_keys:
@@ -1292,11 +1406,36 @@ class TeamViewWriter(TeamViewTaskWriter):
             existing_keys = await records.keys(TEAM_VIEW_RECORD, prefix, team=self._team_id)
             stale_keys |= set(existing_keys) - set(expected.keys())
 
+        get_objective_fn = getattr(self._objective_repository, "get_objective", None)
+
+        async def _objective_owner_ref_fresh(item: ObjectiveRecord) -> Optional[str]:
+            owner_id = str(item.owner_canonical_user_id or "").strip()
+            if owner_id and owner_id in people_map:
+                return self._resolve_active_objective_owner_ref_from_map(item, people_map)
+            return await self._resolve_active_objective_owner_ref(item)
+
         deleted = 0
         for key in sorted(stale_keys):
             async with self._lock_key(key):
+                if self._objective_key_version.get(key, 0) != scan_versions.get(key, 0):
+                    # A concurrent live sync_objective/delete_objective mutated this key after our scan (F4).
+                    continue
+                meta = self._objective_meta_by_key.get(key)
+                if meta is not None and meta[1] and callable(get_objective_fn):
+                    oid, owner_agent_id = meta
+                    latest = await asyncio.to_thread(
+                        get_objective_fn, oid, owner_agent_id=owner_agent_id
+                    )
+                    if (
+                        latest is not None
+                        and latest.status.value in OPEN_OBJECTIVE_TEAM_VIEW_STATES
+                        and await _objective_owner_ref_fresh(latest) is not None
+                    ):
+                        # Objective was reopened/created directly in storage after our scan (F4).
+                        continue
                 if await self._delete_key(records, key):
                     self._objective_snapshots.pop(key, None)
+                    self._objective_meta_by_key.pop(key, None)
                     deleted += 1
 
         write_limit = (
@@ -1305,18 +1444,48 @@ class TeamViewWriter(TeamViewTaskWriter):
             else max(0, int(max_writes_per_pass))
         )
         published = 0
-        for key, (body, sig) in expected.items():
+        for key, (body, sig, owner_agent_id) in expected.items():
             if write_limit > 0 and published >= write_limit:
                 break
+            oid = str(body["objective_id"])
             async with self._lock_key(key):
-                if not force and self._objective_snapshots.get(key) == sig:
+                if self._objective_key_version.get(key, 0) != scan_versions.get(key, 0):
+                    # A concurrent live sync_objective/delete_objective wrote a newer state after our scan (F4).
                     continue
-                await self._put_signed_entry(records, key, body, moment=moment)
-                self._objective_snapshots[key] = sig
+                fresh_body, fresh_sig = body, sig
+                if callable(get_objective_fn) and owner_agent_id:
+                    latest = await asyncio.to_thread(
+                        get_objective_fn, oid, owner_agent_id=owner_agent_id
+                    )
+                    if latest is None or latest.status.value not in OPEN_OBJECTIVE_TEAM_VIEW_STATES:
+                        if await self._delete_key(records, key):
+                            self._objective_snapshots.pop(key, None)
+                            self._objective_meta_by_key.pop(key, None)
+                            deleted += 1
+                        continue
+                    fresh_owner_ref = await _objective_owner_ref_fresh(latest)
+                    if fresh_owner_ref is None:
+                        if await self._delete_key(records, key):
+                            self._objective_snapshots.pop(key, None)
+                            self._objective_meta_by_key.pop(key, None)
+                            deleted += 1
+                        continue
+                    fresh_body = team_view_objective_body(latest, owner_person_ref=fresh_owner_ref, now=moment)
+                    fresh_sig = (
+                        fresh_body["title"],
+                        fresh_body["state"],
+                        fresh_body["owner"],
+                        fresh_body["updated_at"],
+                    )
+                self._objective_meta_by_key[key] = (oid, owner_agent_id)
+                if not force and self._objective_snapshots.get(key) == fresh_sig:
+                    continue
+                await self._put_signed_entry(records, key, fresh_body, moment=moment)
+                self._objective_snapshots[key] = fresh_sig
                 published += 1
+        self._has_objective_scan = True
         self._last_objective_scan_rows = scan_rows
-        self._last_objective_people_sig = people_sig
-        self._last_objective_expected = expected
+        self._last_objective_expected = {k: (b, s) for k, (b, s, _oa) in expected.items()}
         return published, deleted
 
     # -- Entry 5: topologies ----------------------------------------------------------

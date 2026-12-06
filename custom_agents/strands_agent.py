@@ -4587,6 +4587,8 @@ class UniversalAgent(BaseModel):
                 return
             # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
             await assign_partition_agent_id(self, adapter)
+            if self._should_exit.is_set():
+                return
             # This process's protocol 1 host gives the agent a session; it never waits for it.
             attach_agent(self, adapter)
             self._bind_task_manager_authority_verifier()

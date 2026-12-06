@@ -239,8 +239,12 @@ each. They run in parallel on as many workers as the team allows:
   via `custody.decide` on `svc.team` (`team_services/custody_operations.py`,
   enforcing custody windows + clock tolerance and host liveness, emitting
   `custody.moved(reason="adopted_elsewhere")` to the former holder and
-  `custody.confirmed(reason="reassigned")` to the new holder), and mirrors open
-  tasks into signed `UA1_TEAM_VIEW_<team>` entries (`team_services/team_view.py`).
+  `custody.confirmed(reason="reassigned")` to the new holder), and writes and
+  reconciles all five signed `UA1_TEAM_VIEW_<team>` entry types (`roster`, `task`,
+  `request`, `objective`, `topologies`; `team_services/team_view.py`), watched by
+  agents for person-scoped turn digests (`custom_agents/team_view_reader.py`) and
+  by the gateway for holder checks and offline cached status fallback with
+  writer-bounded cache age (`assistant_gateway/team_view_tasks.py`).
   Hosts admit protocol 1 tasks locally with `awaiting_custody=True`, emit
   `task.claimed`, wait for `custody.confirmed` (carrying `custody_token`,
   `custody_window`, and for pool work the verified `AuthorityToken`) before
@@ -7461,7 +7465,8 @@ withdrawal (`task.stop`, `custody.moved(withdrawn)`, Decision 53), lead-to-holde
 `body.reassignment`), gone-holder custody takeover (`custody.decide`,
 `custody.confirmed(reassigned)`, `custody.moved(adopted_elsewhere)`), team-services task
 custody (`team_services_task_custody`, retiring `runtime_task_custody`),
-`UA1_TEAM_VIEW_<team>` task entries with gateway/host/team-services holder checks, and the
+all five `UA1_TEAM_VIEW_<team>` entry types (`roster`, `task`, `request`, `objective`,
+`topologies`) with agent `TeamViewReader` digests and gateway holder checks / offline cached status fallback, and the
 worker pool controller (`UA1_POOL_WORK_<team>` `CONSUMER.INFO`) onto signed protocol 1
 frames. Step 8 moved every gateway operational command (`tasks.inventory`, `tasks.cancel`,
 `tasks.progress`, `tasks.probe`, `tasks.steer`, `objectives.*`, and
@@ -7502,7 +7507,7 @@ custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIE
 | Scheduler role (`run_context.sign` on `svc.scheduler` and scheduler-signed standing schedule permits, decision 66) |
 | Authority tokens for root tasks, commands, scheduled runs, and access requests (`access_request`, signed by `gateway` and `team-services` host certificates; no signing keys in `team.env`, decision 58) |
 | Gateway-to-lead work (`task.request`, `task.result`, `task.question`, `task.answer`, `person.notify`, `credential.form.*`, `tool.setup.*`) with `UA1_BLOBS` offloading |
-| Agent and worker-pool delegation (`task.request` + `work.team` copy with Decision 43), delegated replies (`task.result`, `task.report`, `task.question`, `task.answer`), claims, stops and `team_services` withdrawal (`task.stop`, Decision 53), lead-to-holder steering (`task.steer`), lease-loss and contract-drain/handover handbacks (`task.handback` + `body.reassignment`), gone-holder custody takeover (`custody.decide`), team-services custody (`custody.confirmed`, `custody.moved`), `UA1_TEAM_VIEW_<team>` task entries and holder checks, and `worker_pool_controller` (`UA1_POOL_WORK_<team>`) |
+| Agent and worker-pool delegation (`task.request` + `work.team` copy with Decision 43), delegated replies (`task.result`, `task.report`, `task.question`, `task.answer`), claims, stops and `team_services` withdrawal (`task.stop`, Decision 53), lead-to-holder steering (`task.steer`), lease-loss and contract-drain/handover handbacks (`task.handback` + `body.reassignment`), gone-holder custody takeover (`custody.decide`), team-services custody (`custody.confirmed`, `custody.moved`), full five-entry `UA1_TEAM_VIEW_<team>` (`roster`, `task`, `request`, `objective`, `topologies`) with agent `TeamViewReader` digests and gateway holder checks / offline cached status fallback, and `worker_pool_controller` (`UA1_POOL_WORK_<team>`) |
 | The Tasks page's lists and removals and the context dump setting, relayed to the agent |
 | Asking an agent (`agent.status`, `.pause`, `.resume`, `.exit`, `task.probe`): other agents, and the gateway for `agent.status` |
 | The `skills.changed` team event |
@@ -8275,22 +8280,20 @@ lead's process as host `lead` (roles `lead_host` and `worker_host`) and each sta
 process as a bounded host id derived from its label and a SHA-256 suffix (role `worker_host`), lists them for the authority, and tells
 each process its host id (`strands_main.py --host-runtime`). Each host watches verified
 `partition_owner` records through `HostPartitionTracker` (gating usable partitions on
-those named in the host's current authority-issued operator-mode credential), draws new auto-generated agent ids (`<= 32` characters,
-preferring least-filled owned partitions, decision 98) across the team lead, startup agents
-and dynamically launched workers (`custom_agents/agent_instantiation_service.py`), and
+those named in the host's current authority-issued operator-mode credential), resolves stable persisted `agent_id`s (`<= 32` characters,
+preferring least-filled owned partitions, decision 98) per configured slot (`agent_stable_identities` via `custom_agents/stable_agent_identity.py`) for the team lead and configured startup workers while drawing fresh IDs for dynamically launched workers (`custom_agents/agent_instantiation_service.py`), and
 executes handover steps 2 and 3 (draining/handing back held work within `handover_seconds`,
 closing sessions as `handed_over`, rotating its NATS key on renewal, and excluding any
 partition whose renewal hits `not_allowed` credential size while reporting
 `partition_credential_too_large` in `UA1_HOSTS`). Every agent in the team lead's
 process has its own NATS connection and event loop, so the host joins once, on the first
-agent's connection, and each agent opens its own session when it connects
+agent's connection, and each agent opens its own fresh session when it connects
 (`sessions.open`, with its definition digest) and closes it as it leaves. Attaching never
 waits: joining and opening sessions retry in the background, and protocol 1 work queues
 begin pulling once the host joins and opens its agent session. A request to an agent runs on that agent's own loop and is
 answered signed as the agent (`custom_agents.relayed_task_controls`: the task controls run for
-the person the gateway's token names, read back from the people copy). Agent ids are new at
-every start, so a host first closes the sessions its earlier run left behind
-by reading the verified agent-session records in UA1_CERTS. A placement's KV revision
+the person the gateway's token names, read back from the people copy). Configured agents reuse their persisted `agent_id` across restarts while opening a fresh `session_id` per launch, so a host closes any earlier sessions its previous run left behind
+by reading the verified agent-session records in UA1_CERTS (keeping the active session open and re-arming cleanup if a new session is still opening). A placement's KV revision
 cannot identify its session: certificate upkeep rewrites placements without changing
 the session id. A malformed or forged record, or one removed meanwhile, is skipped with a log line
 (`event=agent_host_record_refused`) and never keeps the agents from their sessions. The team

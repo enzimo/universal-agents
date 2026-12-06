@@ -393,10 +393,15 @@ def verified_meta_team_view_scope(
 
     if person_ref is None:
         gateway_context = getattr(meta, "gateway_context", None)
+        schedule_run = getattr(gateway_context, "schedule_run", None) if gateway_context is not None else None
+        permit_token = (
+            schedule_run.get("permit")
+            if isinstance(schedule_run, Mapping)
+            else getattr(schedule_run, "permit", None)
+        )
         raw_token = (
-            getattr(gateway_context, "task_context", None)
-            if gateway_context is not None
-            else None
+            (getattr(gateway_context, "task_context", None) if gateway_context is not None else None)
+            or permit_token
         )
         if isinstance(raw_token, Mapping):
             raw_person = raw_token.get("person")

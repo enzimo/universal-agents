@@ -215,6 +215,7 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
     by_id = {record.launch_id: record for record in launches}
     found = []
     decided: list[str] = []
+    deferred_owners: set[str] = set()
     for row in agent.task_manager.runtime_state_store.peek_task_runtime_by_team(agent.team_id):
         agent_type = row.owner_named_agent_type
         if row.owner_agent_id == agent.id or not agent_type or agent_type == TEAM_ARCHITECT_AGENT_TYPE:
@@ -236,6 +237,7 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
             last_seen=liveness.last_seen,
             now=now,
         ):
+            deferred_owners.add(row.owner_agent_id)
             _log_deferred_stable_agent(agent, row.owner_agent_id, agent_type, [r.task_id for r in unfinished])
             continue
         person = _person_for(agent, row.owner_agent_id, unfinished, launches)
@@ -253,6 +255,7 @@ def _orphaned_owners(agent: Any, now: datetime) -> list[dict[str, Any]]:
         )
     # Owners with no unfinished work left are not decided again: forget them.
     retain_decisions(agent, LivenessPurpose.REPLACEMENT_PASS, decided)
+    agent._orphaned_work_deferred_owners = deferred_owners
     return found
 
 
@@ -294,12 +297,13 @@ def _log_deferred_stable_agent(
 
 
 def _owner_memory(agent: Any, owners: list[dict[str, Any]]) -> dict[str, _OwnerMemory]:
-    """This process's memory per dead owner, kept only for owners still holding work."""
+    """This process's memory per dead owner, kept only for owners still holding work (including deferred stable owners, F11)."""
     memory: dict[str, _OwnerMemory] | None = getattr(agent, "_orphaned_work_takeovers", None)
     if memory is None:
         memory = {}
         agent._orphaned_work_takeovers = memory
-    current = {owner["owner_agent_id"] for owner in owners}
+    deferred: set[str] = set(getattr(agent, "_orphaned_work_deferred_owners", None) or ())
+    current = {owner["owner_agent_id"] for owner in owners} | deferred
     for gone in [owner_id for owner_id in memory if owner_id not in current]:
         del memory[gone]
     return memory

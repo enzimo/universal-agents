@@ -225,7 +225,7 @@ def query_agent_state(
         - "agents": matching AgentStatus rows from the local state store.
         - "roster" (included whenever the verified UA1_TEAM_VIEW_<team> reader is ready):
           matching verified team-view roster entries with `agent`, `display_name`, `agent_type`,
-          `role`, and signed `availability` (`available`, `busy`, `paused`, `draining`, `offline`).
+          `role`, and signed `availability` (`available`, `busy`, `paused`, `exiting`, `offline`).
         - "live_status" (when `live` is true): each probed agent's direct `agent.status` answer.
     """
     agent = get_agent_ref()
@@ -270,17 +270,30 @@ def query_agent_state(
             if target_agent:
                 live_targets = [target_agent]
             else:
+                # F9: Exclude agents marked offline in the verified team-view roster before
+                # adding targets from either AgentStateStore or the roster itself.
+                offline_roster_ids = {
+                    str(item["agent"])
+                    for item in (roster_entries or ())
+                    if str(item.get("availability", "")) == "offline"
+                }
                 seen_targets: set[str] = set()
                 live_targets = []
                 for status in results:
-                    if status.self_id and status.self_id not in seen_targets:
+                    if (
+                        status.self_id
+                        and status.self_id not in offline_roster_ids
+                        and status.self_id not in seen_targets
+                    ):
                         seen_targets.add(status.self_id)
                         live_targets.append(status.self_id)
                 for roster_item in roster_entries or ():
-                    if str(roster_item.get("availability", "")) == "offline":
-                        continue
                     roster_agent_id = str(roster_item["agent"])
-                    if roster_agent_id and roster_agent_id not in seen_targets:
+                    if (
+                        roster_agent_id
+                        and roster_agent_id not in offline_roster_ids
+                        and roster_agent_id not in seen_targets
+                    ):
                         seen_targets.add(roster_agent_id)
                         live_targets.append(roster_agent_id)
             if live_targets:

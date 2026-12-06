@@ -12,9 +12,10 @@ Provides:
   - Authority-bound scoping (C03) via ``verified_meta_team_view_scope``.
   - Timestamp-free entry fingerprinting (C06).
   - Per-``(agent_id, role, person_ref, request_id)`` cursors committed only after context
-    assembly succeeds (C07), emitting both a ``Changed since last turn:`` delta and a
-    bounded ``Still open:`` standing view whenever relevant entries change so stateless
-    empty-conversation turns retain baseline context (C21).
+    assembly succeeds (C07), emitting ``Team View (current):`` on the first turn,
+    ``Team View Changes:`` with ``Still open:`` when relevant entries change, and
+    ``Team View (still open):`` (or ``""`` when no open work exists) on unchanged
+    consecutive stateless turns so empty-conversation turns retain baseline context (C21).
 """
 
 from __future__ import annotations
@@ -416,13 +417,14 @@ class VerifiedTeamViewCache:
             self._team_services_last_seen_at = moment
 
     def effective_as_of(self, *, writer_unreachable: bool = False) -> Optional[datetime]:
-        """Effective freshness timestamp of the cache (C09, C22).
+        """Effective freshness timestamp of the cache (C09, C22, F12).
 
         Returns ``None`` before initial catch-up. When ``writer_unreachable`` is True (serving
         offline cached status while ``team_services`` is down), bounds ``last_watch_alive_at``
         by ``team_services_last_seen_at`` (the latest of the last ``svc.team.*`` reply and the
-        newest signed entry's ``issued_at``) so a live NATS watch never reports ``just now``
-        for a stale cache.
+        newest signed entry's ``issued_at``) and returns ``None`` if ``team_services`` has
+        never been confirmed, so an empty live NATS watch never reports ``just now`` for an
+        unconfirmed cache.
         """
 
         alive = self._last_watch_alive_at
@@ -431,9 +433,9 @@ class VerifiedTeamViewCache:
         if not writer_unreachable:
             return alive
         writer_seen = self.team_services_last_seen_at
-        if writer_seen is not None:
-            return min(alive, writer_seen)
-        return alive
+        if writer_seen is None:
+            return None
+        return min(alive, writer_seen)
 
     def cache_age_seconds(
         self,
@@ -1042,9 +1044,11 @@ class TeamViewReader(VerifiedTeamViewCache):
         - Cursors are keyed by ``(agent_id, role, person_ref, request_id)`` for both leads and
           workers so parallel lanes and new requests never consume each other's baseline (C21).
         - On the first turn of a scope, emits a bounded standing snapshot (``Team View (current):``).
-        - On later turns of the same scope with no meaningful changes, emits ``""`` (A3, C06).
+        - On later turns of the same scope with no meaningful changes, emits a compact
+          ``Team View (still open):`` summary when open requests, tasks, or objectives remain
+          in scope, or ``""`` when no open work exists (A3, C06, C21).
         - On later turns of the same scope when entries changed or disappeared, emits a
-          ``Changed since last turn:`` delta together with a bounded ``Still open:`` list of
+          ``Team View Changes:`` delta together with a bounded ``Still open:`` list of
           still-open work items in scope so stateless turns retain full context (C21).
         """
 

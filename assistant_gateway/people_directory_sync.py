@@ -133,6 +133,17 @@ class PeopleDirectorySync:
         written = store.team_person(self._team_id, canonical_user_id)
         return None if written is None else written.person_ref
 
+    def active_person_ref(self, canonical_user_id: str) -> str | None:
+        """The person's opaque reference only when their current gateway standing is active (F7)."""
+
+        current = self._current(canonical_user_id)
+        if current is None:
+            return None
+        standing, _role, _display_name = current
+        if standing is not PersonStanding.ACTIVE:
+            return None
+        return self.person_ref(canonical_user_id)
+
     def sync_all(self) -> Counter[PersonStanding] | None:
         """Copy everyone in the team and mark it synced; the counts by standing, or None when the write failed (logged)."""
 

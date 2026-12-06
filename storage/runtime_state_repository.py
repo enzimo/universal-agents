@@ -2141,6 +2141,7 @@ class _RelationalRuntimeStateRepository:
                     role, status, created_at, updated_at, retired_at
                 )
                 VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, NULL)
+                ON CONFLICT (team_id, identity_slot) WHERE status = 'active' DO NOTHING
                 """,
                 (
                     team_id,
@@ -2154,7 +2155,18 @@ class _RelationalRuntimeStateRepository:
                     ts,
                 ),
             )
+            winner = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND identity_slot = {b} AND status = {b}
+                """,
+                (team_id, identity_slot, STABLE_IDENTITY_ACTIVE),
+            ).fetchone()
             conn.commit()
+        if winner is not None:
+            return self._row_to_stable_identity(winner)
         return StableAgentIdentityRow(
             team_id=team_id,
             agent_id=candidate_agent_id,
@@ -2235,6 +2247,7 @@ class _RelationalRuntimeStateRepository:
                     role, status, created_at, updated_at, retired_at
                 )
                 VALUES ({b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, {b}, NULL)
+                ON CONFLICT (team_id, identity_slot) WHERE status = 'active' DO NOTHING
                 """,
                 (
                     team_id,
@@ -2248,7 +2261,18 @@ class _RelationalRuntimeStateRepository:
                     ts,
                 ),
             )
+            active = conn.execute(
+                f"""
+                SELECT team_id, agent_id, identity_slot, host_runtime, named_agent_type,
+                       role, status, created_at, updated_at, retired_at
+                FROM agent_stable_identities
+                WHERE team_id = {b} AND identity_slot = {b} AND status = {b}
+                """,
+                (team_id, identity_slot, STABLE_IDENTITY_ACTIVE),
+            ).fetchone()
             conn.commit()
+        if active is not None:
+            return retired_row, self._row_to_stable_identity(active)
         new_row = StableAgentIdentityRow(
             team_id=team_id,
             agent_id=new_agent_id,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -98,14 +99,20 @@ class GatewayTaskProgressService:
         self._person_ref_resolver = person_ref_resolver
         self._logger = logger or logging.getLogger(__name__)
 
-    def _offline_cached_text(self, canonical_user_id: str | None) -> str | None:
+    async def _offline_cached_text(self, canonical_user_id: str | None) -> str | None:
         if self._team_view_cache is None or not canonical_user_id:
             return None
-        person_ref = (
-            self._person_ref_resolver(canonical_user_id)
-            if self._person_ref_resolver is not None
-            else None
-        )
+        if self._person_ref_resolver is None:
+            return None
+        try:
+            person_ref = await asyncio.to_thread(self._person_ref_resolver, canonical_user_id)
+        except Exception:
+            self._logger.warning(
+                "Could not resolve active person_ref for offline task progress fallback. "
+                "event=gateway_offline_task_progress_person_ref_failed",
+                exc_info=True,
+            )
+            return None
         if not person_ref:
             return None
         return self._team_view_cache.render_offline_task_progress(person_ref)
@@ -207,7 +214,7 @@ class GatewayTaskProgressService:
                 session.session_key,
                 resolved_conversation_id,
             )
-            cached_text = self._offline_cached_text(principal.canonical_user_id)
+            cached_text = await self._offline_cached_text(principal.canonical_user_id)
             return self._local_responses.create(
                 text=cached_text or TASK_STATUS_RECONNECTING_TEXT,
                 message_type=TASK_PROGRESS_STATUS_MESSAGE_TYPE,
@@ -225,7 +232,7 @@ class GatewayTaskProgressService:
             cached_text = (
                 None
                 if isinstance(exc, TeamCommandRefused)
-                else self._offline_cached_text(principal.canonical_user_id)
+                else await self._offline_cached_text(principal.canonical_user_id)
             )
             return self._local_responses.create(
                 text=cached_text

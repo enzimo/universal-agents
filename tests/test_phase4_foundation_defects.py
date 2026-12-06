@@ -1269,6 +1269,30 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
                 break
             await asyncio.sleep(0.02)
 
+        # F9: Even when off_1 ALSO has a stale row in AgentStateStore, the verified offline
+        # roster entry excludes off_1 from live probes when target_agent is omitted.
+        state_store.upsert(
+            AgentStatus(
+                self_id="off_1",
+                team_id=env["writer"].team_id,
+                name="OfflineWorker",
+                named_agent_type="Researcher",
+                agent_role="worker",
+                is_paused=False,
+                is_executing=False,
+                has_execution_capacity=True,
+                status_type=MessageMetaType.RESPONSE,
+            )
+        )
+        asked.clear()
+        raw_with_store_and_offline = await asyncio.to_thread(
+            agent_management.query_agent_state,
+            live="true",
+        )
+        parsed_with_store = json.loads(raw_with_store_and_offline)
+        assert "off_1" not in parsed_with_store["live_status"]
+        assert set(parsed_with_store["live_status"]) == {"lead_1", "dev_1", "res_1"}
+
         caller._agent_state_store = None
         asked.clear()
         raw_roster_only = await asyncio.to_thread(

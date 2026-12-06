@@ -571,18 +571,25 @@ class GatewayOperationalControlApplication:
         self._person_ref_resolver = person_ref_resolver
         self._logger = logger or logging.getLogger(__name__)
 
-    def _offline_cached_read_text(
+    async def _offline_cached_read_text(
         self, action: str, canonical_user_id: str | None
     ) -> str | None:
         if self._team_view_cache is None or not canonical_user_id:
             return None
         if action not in {"inventory", "list_objectives"}:
             return None
-        person_ref = (
-            self._person_ref_resolver(canonical_user_id)
-            if self._person_ref_resolver is not None
-            else None
-        )
+        if self._person_ref_resolver is None:
+            return None
+        try:
+            person_ref = await asyncio.to_thread(self._person_ref_resolver, canonical_user_id)
+        except Exception:
+            self._logger.warning(
+                "Could not resolve active person_ref for offline cached status fallback. "
+                "event=gateway_offline_status_person_ref_failed action=%s",
+                action,
+                exc_info=True,
+            )
+            return None
         if not person_ref:
             return None
         if action == "inventory":
@@ -767,7 +774,7 @@ class GatewayOperationalControlApplication:
                 resolved.correlation_id,
                 request.action,
             )
-            cached_text = self._offline_cached_read_text(request.action, person.canonical_user_id)
+            cached_text = await self._offline_cached_read_text(request.action, person.canonical_user_id)
             if cached_text is not None:
                 await asyncio.to_thread(
                     self._requests.update_status, resolved.correlation_id, "completed"
@@ -798,7 +805,7 @@ class GatewayOperationalControlApplication:
                 resolved.session_key,
                 request.action,
             )
-            cached_text = self._offline_cached_read_text(request.action, person.canonical_user_id)
+            cached_text = await self._offline_cached_read_text(request.action, person.canonical_user_id)
             if cached_text is not None:
                 await asyncio.to_thread(
                     self._requests.update_status, resolved.correlation_id, "completed"
@@ -851,7 +858,7 @@ class GatewayOperationalControlApplication:
             cached_text = (
                 None
                 if isinstance(exc, TeamCommandRefused)
-                else self._offline_cached_read_text(request.action, person.canonical_user_id)
+                else await self._offline_cached_read_text(request.action, person.canonical_user_id)
             )
             if cached_text is not None:
                 await asyncio.to_thread(

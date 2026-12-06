@@ -1590,7 +1590,7 @@ class UserGateway:
             ),
             delivery_refs=schedule_delivery_refs,
             team_view_cache=team_view_cache,
-            person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
+            person_ref_resolver=ownership_bootstrap.people_directory.active_person_ref,
             logger=logger,
         )
         self._secure_broker = (
@@ -1714,7 +1714,7 @@ class UserGateway:
             delivery_refs=schedule_delivery_refs,
             blobs=_knowledge_blobs(resolved_manager_runtime, team=config.manager.team_id),
             team_view_cache=team_view_cache,
-            person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
+            person_ref_resolver=ownership_bootstrap.people_directory.active_person_ref,
             logger=logger,
         )
         self.manager_transitions = GatewayManagerTransitionApplication(
