@@ -250,10 +250,9 @@ def _is_direct_person_given_record(
     task_info: Any = None,
     authority: Optional[Mapping[str, Any]] = None,
     schedule_run: Any = None,
-    body: Optional[Mapping[str, Any]] = None,
     task_id: Optional[str] = None,
 ) -> bool:
-    """Whether ``kind`` qualifies as direct person-given work output (fixed rule 3 / C04, C30)."""
+    """Whether ``kind`` qualifies as direct person-given work output (fixed rule 3 / C04, C30, C33)."""
 
     if kind not in _DIRECT_PERSON_OUTPUT_KINDS:
         return False
@@ -262,18 +261,19 @@ def _is_direct_person_given_record(
             return record.is_direct_person_given_work
         return is_top_level_scheduled_or_system_work(record.origin, record.parent_task_id)
     if task_info is not None:
-        origin = str(getattr(task_info, "protocol1_origin", "") or "").strip()
+        origin = str(getattr(task_info, "protocol1_origin", "") or "").strip().lower()
         parent_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
+        if parent_id is not None or origin == "delegation":
+            return False
         if is_top_level_scheduled_or_system_work(origin, parent_id):
             return True
-        if parent_id is None:
-            gw_ctx = getattr(getattr(task_info, "meta", None), "gateway_context", None)
-            sched_job = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip() if gw_ctx is not None else ""
-            if sched_job:
-                return True
-    # Signed schedule-run authority token (root_task bound with schedule_id, or schedule permit)
-    # or explicit schedule_run context (e.g. a scheduled worker's cancellation reply or
-    # coalesced-fire notice when its active thread record is absent/archived, C30).
+        gw_ctx = getattr(getattr(task_info, "meta", None), "gateway_context", None)
+        sched_job = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip() if gw_ctx is not None else ""
+        if sched_job:
+            return True
+    # Signed schedule-run authority token (root_task bound to this exact task_id with schedule_id,
+    # or schedule permit) or trusted schedule_run context (e.g. a scheduled worker's cancellation
+    # reply or coalesced-fire notice when its active thread record is absent/archived, C30/C33).
     if isinstance(authority, Mapping):
         raw_sched = str(authority.get("schedule_id") or "").strip()
         bound = authority.get("bound_to")
@@ -281,7 +281,7 @@ def _is_direct_person_given_record(
         bound_id = str(bound.get("id") or "").strip() if isinstance(bound, Mapping) else ""
         if bound_type == "schedule" and bound_id:
             return True
-        if raw_sched and bound_type == "root_task" and (not task_id or not bound_id or bound_id == task_id):
+        if raw_sched and bound_type == "root_task" and bool(task_id) and bool(bound_id) and bound_id == task_id:
             return True
     if schedule_run is not None:
         raw_sr_sched = (
@@ -321,15 +321,6 @@ def _is_direct_person_given_record(
             )
             if p_type == "schedule" and p_id:
                 return True
-    if kind == "person.notify" and isinstance(body, Mapping):
-        raw_reason = body.get("reason")
-        reason_code = (
-            str(raw_reason.get("code") or "").strip()
-            if isinstance(raw_reason, Mapping)
-            else str(raw_reason or "").strip()
-        )
-        if reason_code == "scheduled_fire_coalesced":
-            return True
     return False
 
 
@@ -582,7 +573,6 @@ def classify_outbound_publish(
         task_info=task_info,
         authority=authority,
         schedule_run=schedule_run,
-        body=body,
         task_id=task_id,
     )
 

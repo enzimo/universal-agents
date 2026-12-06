@@ -207,6 +207,7 @@ def _make_bridge(
     js: _CaptureJS | None = None,
     runtime_state_store: RuntimeStateStore | None = None,
     team_view_reader: Any = None,
+    task_info_lookup: Any = None,
 ) -> tuple[AgentProtocol1WorkBridge, _CaptureJS, Protocol1DurableOutboxRepository]:
     settings = _sqlite_settings(tmp_path, name)
     outbox_repo = Protocol1DurableOutboxRepository(settings)
@@ -233,6 +234,7 @@ def _make_bridge(
         on_task_steer=AsyncMock(return_value=ReplayStatus.NEW),
         runtime_state_store=runtime_state_store,
         team_view_reader=team_view_reader,
+        task_info_lookup=task_info_lookup,
         owns_outbox_drainer=False,
         clock=clock,
     )
@@ -1867,8 +1869,10 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
 async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_spoke(
     tmp_path: Path,
 ) -> None:
-    """C30: A worker sending a coalesced scheduled-fire person.notify is allowed under hub_and_spoke,
-    whereas a worker holding a delegated task is still refused."""
+    """C30/C33: A worker sending a person.notify with trusted schedule_run context is allowed
+    under hub_and_spoke, whereas model-chosen reason='scheduled_fire_coalesced' without a trusted
+    record/schedule_run, delegated task_info (parent_task_id set), or mismatched/empty root_task
+    authority is refused at Layer 2."""
 
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
@@ -1884,6 +1888,16 @@ async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_
         requester_id="lead_1",
         requester_role="lead",
     )
+    delegated_unrecorded = SimpleNamespace(
+        task=Task(
+            task_id="delegated_no_record_c33",
+            parent_task_id="root_c33",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Delegated task without thread record",
+        ),
+        protocol1_origin="delegation",
+        meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_parent_leak")),
+    )
     worker_bridge, worker_js, _ = _make_bridge(
         tmp_path,
         name="c30_bridge.db",
@@ -1892,14 +1906,15 @@ async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_
         identity=ids["w1"],
         clock=clock,
         runtime_state_store=worker_store,
+        task_info_lookup=lambda tid: delegated_unrecorded if tid == "delegated_no_record_c33" else None,
     )
 
-    # 1. Coalesced scheduled-fire notice (even when no thread record exists for a non-persisted task) succeeds.
+    # 1. Trusted schedule_run context allows the notice even with an ordinary reason (not via body reason).
     await worker_bridge.send_person_notify(
         notification=UserNotification(
             text="A scheduled run fired while this scheduled task was already running.",
             source_task_id="sched_coalesced_c30",
-            reason="scheduled_fire_coalesced",
+            reason="status_update",
         ),
         reply_edge="web",
         delivery_ref="dr_alice_0123456789abcdef",
@@ -1908,7 +1923,52 @@ async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_
     assert len(worker_js.published) == 1
     assert worker_js.published[0][2].get("UA-Kind") == "person.notify"
 
-    # 2. A delegated worker task STILL cannot bypass hub_and_spoke even with scheduled_fire_coalesced.
+    # 2. C33: A worker with NO thread record and a model-supplied reason='scheduled_fire_coalesced'
+    #    (no trusted schedule_run or authority) is REFUSED at Layer 2.
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await worker_bridge.send_person_notify(
+            notification=UserNotification(
+                text="Model tried to spoof scheduled_fire_coalesced without record",
+                source_task_id="unrecorded_task_c33",
+                reason="scheduled_fire_coalesced",
+            ),
+            reply_edge="web",
+            delivery_ref="dr_alice_0123456789abcdef",
+        )
+
+    # 3. C33: A delegated task_info (parent_task_id set) with NO thread record is REFUSED even if
+    #    both model reason='scheduled_fire_coalesced' AND schedule_run are passed.
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await worker_bridge.send_person_notify(
+            notification=UserNotification(
+                text="Delegated task without thread record must be refused",
+                source_task_id="delegated_no_record_c33",
+                reason="scheduled_fire_coalesced",
+            ),
+            reply_edge="web",
+            delivery_ref="dr_alice_0123456789abcdef",
+            schedule_run={"schedule_id": "sched_parent_leak"},
+        )
+
+    # 4. C33: root_task schedule authority requires task_id to be present and equal bound_to.id.
+    root_sched_auth = {
+        "schedule_id": "sched_job_1",
+        "bound_to": {"type": "root_task", "id": "sched_root_exact"},
+    }
+    for bad_task_id in (None, "different_task_c33"):
+        with pytest.raises(TopologyEdgeNotAllowedError):
+            await worker_bridge.send_person_notify(
+                notification=UserNotification(
+                    text="Authority bound_to.id mismatch or empty task_id must be refused",
+                    source_task_id=bad_task_id,
+                    reason="status_update",
+                ),
+                reply_edge="web",
+                delivery_ref="dr_alice_0123456789abcdef",
+                authority=root_sched_auth,
+            )
+
+    # 5. A delegated worker task with a thread record STILL cannot bypass hub_and_spoke.
     with pytest.raises(TopologyEdgeNotAllowedError):
         await worker_bridge.send_person_notify(
             notification=UserNotification(

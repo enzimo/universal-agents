@@ -3147,8 +3147,6 @@ class AgentProtocol1WorkBridge:
         precheck_body: dict[str, Any] = {}
         if notification.source_task_id:
             precheck_body["task_id"] = notification.source_task_id
-        if notification.reason:
-            precheck_body["reason"] = notification.reason
         if for_administrators:
             precheck_body["recipient"] = {"type": "administrators"}
         await self._enforce_outbound_before_publish_async(
@@ -5921,6 +5919,10 @@ async def dispatch_gateway_protocol1_outbound(
     token = getattr(gw_ctx, "task_context", None)
     authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
     schedule_run = getattr(gw_ctx, "schedule_run", None)
+    if schedule_run is None and gw_ctx is not None:
+        raw_sched_job = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
+        if raw_sched_job:
+            schedule_run = {"schedule_id": raw_sched_job}
     await bridge.send_person_notify(
         notification=content,
         reply_edge=reply_edge,
