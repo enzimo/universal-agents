@@ -615,7 +615,7 @@ class VerifiedTeamViewCache:
             verified = trust_store.verify(raw, record=TEAM_VIEW_RECORD, now=now)
         except FrameRefused as refused:
             fetch_trust = self._active_fetch_trust()
-            if refused.code != "unknown_key" or fetch_trust is None or not await fetch_trust(raw):
+            if refused.code != "unknown_key" or fetch_trust is None:
                 self._logger.warning(
                     "Refused invalid UA1_TEAM_VIEW entry. "
                     "event=%s team=%s key=%s code=%s detail=%s",
@@ -626,6 +626,12 @@ class VerifiedTeamViewCache:
                     refused.detail,
                 )
                 return None
+            # Always retry verify() after awaiting fetch_trust(raw): another concurrent
+            # watcher on the same MessageHost (such as host_runtime or team_agents) can
+            # add the same writer certificate to the shared TrustStore while our fetch is
+            # in flight, making take_trust_record()/add() return False ("already present")
+            # even though the certificate is now trusted and verify() will succeed.
+            await fetch_trust(raw)
             try:
                 verified = trust_store.verify(raw, record=TEAM_VIEW_RECORD, now=now)
             except FrameRefused as retry_refused:

@@ -2134,6 +2134,73 @@ async def test_c22_live_watch_with_team_services_down_reports_writer_staleness_n
         await watch_task
 
 
+@pytest.mark.asyncio
+async def test_team_view_reader_retries_verify_when_concurrent_fetch_trust_returns_false(
+    tmp_path: Path,
+) -> None:
+    """Concurrent watcher race: if another watcher adds the writer certificate while
+    fetch_trust(raw) is in flight (so take_trust_record()/add() returns False),
+    VerifiedTeamViewCache still retries trust_store.verify() and caches the valid entry;
+    genuinely unknown keys remain refused."""
+
+    from custom_agents.team_view_reader import TeamViewReader
+    from custom_messages.wire.refusals import FrameRefused
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    objective_repo = env["objective_repo"]
+    objective_repo.insert_objective(
+        _make_objective("obj_race_1", owner_canonical_user_id=_PERSON_ALICE_ID)
+    )
+    await writer.reconcile_all(now=NOW)
+
+    obj_key = team_view_objective_key(TEAM, "obj_race_1")
+    _rev, raw_bytes = env["js"].buckets[env["bucket_name"]].entries[obj_key]
+    real_trust = env["trust"]
+
+    # Case 1: first verify raises unknown_key, fetch_trust returns False because a
+    # sibling watcher already added the cert to trust_store while fetch was in flight.
+    verify_calls = 0
+
+    class _ConcurrentTrustStore:
+        def verify(self, raw: bytes, *, record: str, now: datetime) -> Any:
+            nonlocal verify_calls
+            verify_calls += 1
+            if verify_calls == 1:
+                raise FrameRefused("unknown_key", "writer cert not yet loaded", at="/writer/key_id")
+            return real_trust.verify(raw, record=record, now=now)
+
+    async def _already_added_fetch(_raw: bytes) -> bool:
+        return False
+
+    reader = TeamViewReader(
+        TEAM,
+        trust_fn=lambda: _ConcurrentTrustStore(),
+        fetch_trust_fn=_already_added_fetch,
+        clock=lambda: NOW,
+    )
+    cached = await reader._verify_and_cache_raw(obj_key, raw_bytes)
+    assert cached is not None
+    assert verify_calls == 2
+    assert "obj_race_1" in reader.snapshot().objectives
+
+    # Case 2: genuinely unknown key still fails verify() after fetch_trust and is refused.
+    class _AlwaysUnknownTrustStore:
+        def verify(self, _raw: bytes, *, record: str, now: datetime) -> Any:
+            _ = (record, now)
+            raise FrameRefused("unknown_key", "genuinely missing cert", at="/writer/key_id")
+
+    reader_refused = TeamViewReader(
+        TEAM,
+        trust_fn=lambda: _AlwaysUnknownTrustStore(),
+        fetch_trust_fn=_already_added_fetch,
+        clock=lambda: NOW,
+    )
+    assert await reader_refused._verify_and_cache_raw(obj_key, raw_bytes) is None
+    assert reader_refused.snapshot().objectives == {}
+
+
+
 
 
 
