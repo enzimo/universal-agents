@@ -483,3 +483,37 @@ def run_task_custody_confirmed_callbacks(task_manager: Any, task_id: str) -> Non
                     "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
                     task_id,
                 )
+
+
+def add_task_archive_callback(task_manager: Any, callback: Callable[[str, str], None]) -> None:
+    """Register one in-process callback on ``TaskManager._task_archive_callbacks``."""
+
+    callbacks = getattr(task_manager, "_task_archive_callbacks", None)
+    if callbacks is None:
+        logger.warning(
+            "Task manager does not declare _task_archive_callbacks; "
+            "skipping archive callback registration. "
+            "event=task_archive_callback_unsupported task_manager_type=%s agent_id=%s",
+            type(task_manager).__name__,
+            getattr(task_manager, "agent_id", None),
+        )
+        return
+    if callback not in callbacks:
+        callbacks.append(callback)
+
+
+def run_task_archive_callbacks(task_manager: Any, task_id: str, status: str) -> None:
+    """Run ``TaskManager._task_archive_callbacks`` after archive commit without aborting removal."""
+
+    callbacks = getattr(task_manager, "_task_archive_callbacks", None) or ()
+    for callback in tuple(callbacks):
+        try:
+            callback(task_id, status)
+        except Exception:
+            # The archive row is already committed; finished-task recovery catches missed callbacks.
+            tm_logger = getattr(task_manager, "_logger", None) or logger
+            tm_logger.exception(
+                "Task archive callback failed. event=task_archive_callback_failed task_id=%s status=%s",
+                task_id,
+                status,
+            )

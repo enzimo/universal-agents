@@ -26,7 +26,7 @@ from functools import partial
 from typing import Any, Optional
 
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness
-from storage.team_custody_repository import STATE_CLAIMED
+from storage.team_custody_repository import STATE_CLAIMED, TERMINAL_CUSTODY_STATES
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +147,72 @@ def authoritatively_holds_custody(agent: Any, task_id: str) -> bool:
     )
 
 
+def custody_allows_archived_task_request_cleanup(agent: Any, task_id: str) -> bool:
+    """Whether ``team_services_task_custody`` allows withdrawing foreign waiting requests when archiving ``task_id``.
+
+    Fails closed (returns ``False``) when ``team_id`` is empty, the custody store
+    is unavailable or raises, or no custody row exists. Returns ``True`` only when
+    the task has been marked ``stop_requested``, its custody row is already in a
+    terminal state, or this agent is the recorded ``STATE_CLAIMED`` holder. Never
+    allows a stale copy to withdraw requests while another live agent holds
+    custody or while the task is still queued/handed back without a stop request.
+    """
+
+    team_id = str(getattr(agent, "team_id", "") or "")
+    if not team_id:
+        return False
+    runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+    get_states = getattr(runtime_store, "get_team_custody_states", None)
+    if not callable(get_states):
+        return False
+    try:
+        states = get_states(team_id, [task_id])
+    except Exception as exc:  # noqa: BLE001 - fail closed; never withdraw another holder's live request
+        logger.warning(
+            "Could not verify task custody during archive; skipping foreign request cleanup. "
+            "event=archived_task_custody_check_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            agent.id,
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        return False
+    row = states.get(task_id)
+    if row is None:
+        return False
+    return (
+        bool(row.stop_requested)
+        or row.state in TERMINAL_CUSTODY_STATES
+        or (row.state == STATE_CLAIMED and row.holder_agent_id == agent.id)
+    )
+
+
+def custody_row_allows_finished_task_recovery(
+    row: Any, *, archived_owner_agent_id: Optional[str]
+) -> bool:
+    """Whether an archived task's custody row permits recovery withdrawal of waiting requests.
+
+    When no custody row exists (non-protocol-1 local task), the archive row alone
+    is authoritative. When a custody row exists, recovery withdraws waiting
+    requests only if the task is marked ``stop_requested``, already in a terminal
+    custody state, or still ``STATE_CLAIMED`` by the same agent that archived it.
+    A stale copy archived while another live agent holds custody (or while the
+    task is still queued or handed back without a stop request) fails closed.
+    """
+
+    if row is None:
+        return True
+    return (
+        bool(row.stop_requested)
+        or row.state in TERMINAL_CUSTODY_STATES
+        or (
+            row.state == STATE_CLAIMED
+            and bool(archived_owner_agent_id)
+            and row.holder_agent_id == archived_owner_agent_id
+        )
+    )
+
+
 def holds_task_custody(agent: Any, task_id: str) -> bool:
     """Whether this agent currently holds custody of ``task_id`` (run on the task lane).
 
@@ -206,6 +272,8 @@ __all__ = [
     "CustodyDecision",
     "authoritatively_holds_custody",
     "check_admission",
+    "custody_allows_archived_task_request_cleanup",
+    "custody_row_allows_finished_task_recovery",
     "decide_admission",
     "holder_gone",
     "holds_task_custody",

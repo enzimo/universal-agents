@@ -534,6 +534,54 @@ class AccessWorkflowService:
 
         return self._progress(record, update, code=code)
 
+    def cancel_aborted(self, workflow_id: str, *, summary: str, code: str) -> AccessWorkflowV2 | None:
+        """Close a workflow whose setup call aborted before starting, in one atomic save.
+
+        Marks every step not already in a closed state as ``omitted`` so the
+        workflow reaches ``cancelled`` and no longer holds back task completion
+        or appears as an open plan. Retries optimistic version conflicts like
+        ``record_denial``.
+        """
+
+        for attempt in range(SAVE_ATTEMPTS):
+            try:
+                record = self.repository.get(workflow_id)
+                if record is None or record.terminal:
+                    return record
+                now = utc_now()
+                steps = tuple(
+                    step.model_copy(
+                        update={
+                            "state": WorkflowStepState.OMITTED,
+                            "summary": summary,
+                            "updated_at_utc": now,
+                        }
+                    )
+                    if step.state not in CLOSED_STEP_STATES
+                    else step
+                    for step in record.steps
+                )
+                return self._save(
+                    record,
+                    steps=steps,
+                    phase=self._phase(steps),
+                    event=WorkflowEventV2(
+                        workflow_id=workflow_id,
+                        kind="progress",
+                        code=code,
+                        message=summary,
+                    ),
+                )
+            except WorkflowConflict:
+                if attempt == SAVE_ATTEMPTS - 1:
+                    raise
+                logger.warning(
+                    "Workflow changed while cancelling an aborted setup; retrying. "
+                    "event=workflow_cancel_aborted_retry workflow_id=%s",
+                    workflow_id,
+                )
+        raise AssertionError("unreachable")
+
     def _progress(self, record: AccessWorkflowV2, update: WorkflowProgressV2, *, code: str) -> AccessWorkflowV2:
         if record.terminal:
             raise WorkflowConflict("This workflow is closed.")

@@ -7,26 +7,44 @@ no waiting access request, and no new open workflow; crash replays preserve
 every piece's workflow link; and ``AccessWorkflowRepository`` upgrades the
 legacy ``UNIQUE(team_id, owner_id, source_task_id)`` constraint in place to
 a partial unique index on open workflows.
+
+Gap 2: archiving a ``stop_requested`` task withdraws every request still
+waiting on it, including another agent's, with task-ended wording guarded by
+``expected_requester_agent_id``; fail-closed custody branches preserve live
+requests; finished-task recovery catches missed archive callbacks; and archives
+without foreign waiting requests skip the custody lookup.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from strands.interrupt import InterruptException
 
-from access_control.requests import AccessRequests, HandDownRefused
-from custom_agents import access_runtime
-from custom_agents.access_workflows import WorkflowRequester, workflow_service_for
+from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER, AgentPrincipal
+from access_control.requests import AccessRequests, HandDownRefused, is_custody_move_withdrawal
+from custom_agents import access_request_runtime, access_runtime
+from custom_agents.access_workflows import OUTCOME_WITHDRAWN, WorkflowRequester, workflow_service_for
+from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUEST_BLOCKER,
+    record_human_interaction_blocker,
+)
+from custom_agents.task_manager import TaskManager, confirm_protocol1_custody_from_row
+from custom_agents.task_terminalization_runtime import finish_terminal_task_without_reply
 from custom_agents.tool_setup_run_runtime import run_repository
 from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_WAITING, TOOL_SETUP_RUN_KIND
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
     AccessReviewChoice,
+    GrantLifetime,
     TargetKind,
     TargetRefV1,
 )
@@ -39,7 +57,7 @@ from custom_messages.contracts.access_workflow_v2 import (
 from custom_messages.contracts.credentials_v1 import TOOL_SETUP_SIGN_IN
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType
+from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.providers.tool_setup import set_up_tools
 from storage.access_workflow_repository import (
     WORKFLOW_TABLE,
@@ -47,8 +65,15 @@ from storage.access_workflow_repository import (
     WorkflowConflict,
 )
 from storage.config import resolve_storage_settings
+from storage.team_custody_repository import (
+    STATE_HANDED_BACK,
+    STATE_QUEUED,
+    NewTaskCustodyRequest,
+    TeamCustodyRepository,
+)
 from storage.tool_setup_run_repository import ToolSetupRunRepository
-from tests.access_workflow_support import TEAM, ToolCall, needs_cedar, run_tool, use_signed_contexts
+from tests.access_workflow_support import BINARY, TEAM, ToolCall, needs_cedar, run_tool, use_signed_contexts
+from tests.broker_access_support import signed_task_token
 from tests.task_work_support import bind_task
 from tests.tool_setup_run_support import (
     GATEWAY_ROUTE,
@@ -401,6 +426,92 @@ def test_gap1_c01_invalid_extra_steps_and_mid_submit_refusal_leave_no_leftovers(
     all_requests = _store(lead).list_requests(TEAM)
     assert len(all_requests) == 1
     assert all_requests[0].status is AccessRequestStatus.WITHDRAWN
+    wf_repo = workflow_service_for(lead).repository
+    assert wf_repo.for_task(task_id="task-lead", team_id=TEAM) == []
+    stored_wfs = wf_repo.list_owned(owner_id=OWNER.person_id, team_id=TEAM, include_terminal=True)
+    assert len(stored_wfs) == 1
+    assert stored_wfs[0].phase is WorkflowPhase.CANCELLED
+    assert all(step.state is WorkflowStepState.OMITTED for step in stored_wfs[0].steps)
+
+    # A failure in ToolSetupRunRepository.create after publish and submit also leaves no leftovers.
+    orig_create = ToolSetupRunRepository.create
+    monkeypatch.setattr(AccessRequests, "submit", original_submit)
+    monkeypatch.setattr(
+        ToolSetupRunRepository,
+        "create",
+        lambda self, run: (_ for _ in ()).throw(RuntimeError("store write failed")),
+    )
+    create_failed = _call_set_up_tools(
+        lead,
+        [GITHUB, GOOGLE],
+        ToolCall("tooluse-create-fail", "set_up_tools"),
+        purpose="check GitHub and Google again",
+    )
+    assert create_failed["status"] == "refused"
+    assert run_repository(lead).for_task(team_id=TEAM, task_id="task-lead") == []
+    assert _store(lead).waiting_for_task_id(TEAM, "task-lead") == []
+    assert wf_repo.for_task(task_id="task-lead", team_id=TEAM) == []
+    stored_after_create_fail = wf_repo.list_owned(owner_id=OWNER.person_id, team_id=TEAM, include_terminal=True)
+    assert len(stored_after_create_fail) == 2
+    assert all(wf.phase is WorkflowPhase.CANCELLED for wf in stored_after_create_fail)
+
+    # On the attach path (an existing open workflow from before this call), a mid-submit refusal
+    # withdraws this call's requests without cancelling the existing workflow.
+    existing_wf = workflow_service_for(lead).submit(
+        WorkflowProposalV2.model_validate(
+            {
+                "title": "Existing open workflow",
+                "goal": "Keep open when a later attach call fails.",
+                "target_agent_type": "TeamArchitect",
+                "steps": [
+                    {
+                        "step_id": "access_github",
+                        "title": "Access to GitHub",
+                        "reason": "Need GitHub read access.",
+                        "kind": "capability",
+                        "tool_access": [{"tool_id": GITHUB, "level": "read"}],
+                        "success_criterion": "GitHub approved.",
+                    },
+                    {
+                        "step_id": "access_google",
+                        "title": "Access to Google",
+                        "reason": "Need Google read access.",
+                        "kind": "capability",
+                        "tool_access": [{"tool_id": GOOGLE, "level": "read"}],
+                        "success_criterion": "Google approved.",
+                    },
+                ],
+            }
+        ),
+        requester=WorkflowRequester(
+            agent_id=lead.id,
+            agent_type=lead.named_agent_type,
+            team_id=TEAM,
+            person_id=OWNER.person_id,
+            context_id=access_runtime.verified_context_id(lead),
+        ),
+        task_id="task-lead",
+        idempotency_key="existing-open-attach",
+        catalog=access_runtime.runtime_access(lead).catalog,
+    )
+    calls = 0
+    monkeypatch.setattr(AccessRequests, "submit", _fail_second_submit)
+    monkeypatch.setattr(ToolSetupRunRepository, "create", orig_create)
+    attach_raced = _call_set_up_tools(
+        lead,
+        [GITHUB, GOOGLE],
+        ToolCall("tooluse-attach-race", "set_up_tools"),
+        purpose="attach to existing open workflow",
+    )
+    assert attach_raced["status"] == "refused"
+    assert run_repository(lead).for_task(team_id=TEAM, task_id="task-lead") == []
+    assert _store(lead).waiting_for_task_id(TEAM, "task-lead") == []
+    refreshed_existing = wf_repo.get(existing_wf.workflow_id)
+    assert refreshed_existing is not None and not refreshed_existing.terminal
+
+
+class _SimulatedProcessCrash(BaseException):
+    """Simulates an ungraceful process death (no ``except Exception`` rollback runs)."""
 
 
 @pytest.mark.parametrize("fail_at", ["after_submit", "at_run_create"])
@@ -436,7 +547,7 @@ def test_gap1_c02_replay_after_crash_between_publish_and_create_matches_uninterr
             record = orig_submit(*args, **kwargs)
             if not failed_once:
                 failed_once = True
-                raise SystemError("simulated crash after workflow submit")
+                raise _SimulatedProcessCrash("simulated crash after workflow submit")
             return record
 
         monkeypatch.setattr(service, "submit", _crash_after_submit)
@@ -445,12 +556,12 @@ def test_gap1_c02_replay_after_crash_between_publish_and_create_matches_uninterr
             nonlocal failed_once
             if not failed_once:
                 failed_once = True
-                raise SystemError("simulated crash before run create")
+                raise _SimulatedProcessCrash("simulated crash before run create")
             return orig_create(self, run)
 
         monkeypatch.setattr(ToolSetupRunRepository, "create", _crash_at_create)
 
-    with pytest.raises(SystemError, match="simulated crash"):
+    with pytest.raises(_SimulatedProcessCrash, match="simulated crash"):
         _call_set_up_tools(
             crash_lead,
             [GITHUB],
@@ -608,3 +719,516 @@ def test_gap1_c05_sqlite_upgrade_matches_fresh_schema_preserves_rows_and_skips_s
         AccessWorkflowRepository(upgraded_settings)
 
     assert not any("ALTER TABLE" in stmt or "DROP TABLE" in stmt or "_legacy" in stmt for stmt in traced)
+
+
+# -- Gap 2: archiving a stop_requested task withdraws another agent's waiting requests --------
+
+GAP2_NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+GAP2_TARGET = TargetRefV1(kind=TargetKind.TOOL, id="cli:github")
+
+
+def _make_custody_agent(
+    db_path: Path,
+    *,
+    agent_id: str,
+    agent_type: str = "WebResearchAgent",
+    lead: bool = False,
+    task_id: str | None = None,
+    awaiting_custody: bool = False,
+) -> tuple[Any, TaskManager, Any]:
+    tm = TaskManager(db_path=str(db_path))
+    tm.set_owner_identity(agent_id, agent_type, TEAM, agent_type)
+    token = signed_task_token(
+        OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id=task_id or "task-default"
+    )
+    if task_id is not None:
+        tm.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="gap2"),
+            MessageHeader(from_agent_id="lead-1", to_routing_path=agent_id, agent_signature=""),
+            MessageMeta(
+                from_agent_name="lead-1",
+                to_named_agent_type=agent_type,
+                gateway_context=GatewayContext(
+                    task_context=token,
+                    delivery_ref="dr_" + "A" * 43,
+                    canonical_user_id=OWNER.person_id,
+                ),
+            ),
+            owner_person_id=OWNER.person_id,
+            protocol1_custody=True,
+            protocol1_root_task_id=task_id,
+            protocol1_origin="delegation",
+            awaiting_custody=awaiting_custody,
+            custody_token=1,
+            custody_sequence=1,
+        )
+    agent = SimpleNamespace(
+        id=agent_id,
+        name=agent_type,
+        named_agent_type=agent_type,
+        team_id=TEAM,
+        is_team_lead=lead,
+        access_role=AGENT_ROLE_TEAM_LEAD if lead else AGENT_ROLE_WORKER,
+        authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+        task_manager=tm,
+        instance_root=None,
+        _interrupted_turn_sessions={},
+        _logger=logging.getLogger("test.access_leftovers"),
+        paused=True,
+        _should_exit=SimpleNamespace(is_set=lambda: False),
+    )
+    access_runtime.register_task_access_cleanup(agent)
+    return agent, tm, token
+
+
+def _seed_custody_row(
+    db_path: Path,
+    *,
+    task_id: str,
+    holder_agent_id: str | None = None,
+    agent_type: str = "WebResearchAgent",
+    stop_requested: bool = False,
+    state: str | None = None,
+) -> TeamCustodyRepository:
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id=task_id,
+            root_task_id=task_id,
+            parent_task_id=None,
+            request_id=f"req_{task_id}",
+            task_number=1,
+            origin="delegation",
+            requester_id="lead-1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id=agent_type,
+            dispatch_message_id=str(uuid4()),
+            authority_token=None,
+            person_ref=OWNER.person_id,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=GAP2_NOW + timedelta(days=7),
+            now=GAP2_NOW,
+        )
+    )
+    if holder_agent_id is not None:
+        claim = custody_repo.process_claim(
+            team_id=TEAM,
+            task_id=task_id,
+            claimant_agent_id=holder_agent_id,
+            claimant_runtime_id="worker-host-1",
+            claimant_agent_type=agent_type,
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({agent_type}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=GAP2_NOW,
+            claimant_session_id="s-worker-1",
+        )
+        assert claim.decision == "confirmed"
+    if state is not None and state != STATE_QUEUED:
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "UPDATE team_services_task_custody SET state=? WHERE team_id=? AND task_id=?",
+                (state, TEAM, task_id),
+            )
+            conn.commit()
+    if stop_requested:
+        custody_repo.record_service_task_stop(team_id=TEAM, task_id=task_id, now=GAP2_NOW)
+    return custody_repo
+
+
+def _submit_waiting_request(
+    agent: Any,
+    *,
+    requester_agent_id: str,
+    task_id: str,
+    work_id: str,
+    level: AccessLevel = AccessLevel.READ,
+    reason: str = "need GitHub access",
+) -> Any:
+    requests = access_runtime.runtime_requests(agent)
+    outcome = requests.submit(
+        requester=AgentPrincipal(
+            agent_id=requester_agent_id,
+            agent_type="WebResearchAgent",
+            role=AGENT_ROLE_WORKER,
+            team_id=TEAM,
+            work_id=work_id,
+        ),
+        person=OWNER,
+        target=GAP2_TARGET,
+        level=level,
+        lifetime=GrantLifetime.TASK,
+        reason=reason,
+        task_id=task_id,
+    )
+    assert outcome.request is not None
+    assert outcome.request.status is AccessRequestStatus.WAITING
+    return outcome.request
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "archive_path",
+    ["confirm_then_finish_terminalization", "finish_without_reply", "direct_cancel"],
+)
+async def test_gap2_archiving_stop_requested_task_withdraws_foreign_waiting_request(
+    tmp_path: Path, archive_path: str
+) -> None:
+    """Gap 2 reproduction: archiving a stop_requested task withdraws another agent's waiting request with task-ended wording."""
+
+    db_path = tmp_path / f"gap2_{archive_path}.db"
+    task_id = f"task-gap2-{archive_path}"
+    worker, tm, token = _make_custody_agent(
+        db_path,
+        agent_id="worker-cur",
+        task_id=task_id,
+        awaiting_custody=(archive_path != "direct_cancel"),
+    )
+    custody_repo = _seed_custody_row(
+        db_path,
+        task_id=task_id,
+        holder_agent_id="worker-cur",
+        stop_requested=True,
+    )
+    stop_row = custody_repo.get(TEAM, task_id)
+    assert stop_row is not None and stop_row.stop_requested is True
+
+    # Link a real workflow step so we also verify the withdrawal keeps blocking as OUTCOME_WITHDRAWN.
+    wf_service = workflow_service_for(worker)
+    catalog = access_runtime.runtime_access(worker).catalog
+    wf = wf_service.submit(
+        WorkflowProposalV2.model_validate(
+            {
+                "title": "Stopped task workflow",
+                "goal": "Check GitHub before task stop.",
+                "target_agent_type": "WebResearchAgent",
+                "steps": [
+                    {
+                        "step_id": "access_github",
+                        "title": "Access to GitHub",
+                        "reason": "Need GitHub read access.",
+                        "kind": "capability",
+                        "tool_access": [{"tool_id": GITHUB, "level": "read"}],
+                        "success_criterion": "GitHub approved.",
+                    }
+                ],
+            }
+        ),
+        requester=WorkflowRequester(
+            agent_id="worker-prev",
+            agent_type="WebResearchAgent",
+            team_id=TEAM,
+            person_id=OWNER.person_id,
+            context_id=token.bound_to.id,
+        ),
+        task_id=task_id,
+        idempotency_key=f"gap2-wf:{task_id}",
+        catalog=catalog,
+    )
+    wf_service.progress(wf, WorkflowProgressV2(step_id="access_github", state="running", summary="Asking."))
+
+    bind_task(task_id)
+    foreign_req = _submit_waiting_request(
+        worker,
+        requester_agent_id="worker-prev",
+        task_id=task_id,
+        work_id=token.bound_to.id,
+        reason="predecessor request left waiting",
+    )
+    record_human_interaction_blocker(
+        tm,
+        task_id,
+        {"kind": ACCESS_REQUEST_BLOCKER, "request_ids": [foreign_req.request_id]},
+    )
+
+    if archive_path == "confirm_then_finish_terminalization":
+        info = tm.get_task_info(task_id)
+        assert info is not None
+        info.task.task_state.append((ProgressState.FAILED, GAP2_NOW.isoformat()))
+        info.state = ProgressState.FAILED
+        tm._persist_runtime_state()
+
+        assert confirm_protocol1_custody_from_row(tm, task_id, stop_row) is not None
+        # Before archive, confirm-time cleanup still leaves foreign request waiting (PR #280 test_c21).
+        before_archive = _store(worker).get_request(foreign_req.request_id)
+        assert before_archive is not None and before_archive.status is AccessRequestStatus.WAITING
+
+        res = tm.finish_task_terminalization(
+            task_id,
+            reason="stop_requested_archive",
+            timestamp=GAP2_NOW.isoformat(),
+            review_objective=False,
+            spaced_pass=False,
+            defer_archive_until_notified=False,
+        )
+        assert res is not None and res.archived is True
+        expected_note = "The task ended (failed) first."
+    elif archive_path == "finish_without_reply":
+        tm.fail_task(
+            task_id,
+            "Stopped by person.",
+            GAP2_NOW.isoformat(),
+            defer_archive_until_notified=True,
+        )
+        assert await finish_terminal_task_without_reply(worker, task_id, outcome="custody_stop_requested") is True
+        expected_note = "The task ended (failed) first."
+    else:
+        assert tm.cancel_task(task_id, "stop_requested_cancel", GAP2_NOW.isoformat()) is True
+        expected_note = "The task ended (cancelled) first."
+
+    assert tm.get_task_info(task_id) is None
+    assert _store(worker).waiting_for_task_id(TEAM, task_id) == []
+    after = _store(worker).get_request(foreign_req.request_id)
+    assert after is not None
+    assert after.status is AccessRequestStatus.WITHDRAWN
+    assert after.decision_note == expected_note
+    assert is_custody_move_withdrawal(after) is False
+    assert after.requester_agent_id == "worker-prev"
+    refreshed_wf = wf_service.repository.get(wf.workflow_id)
+    assert refreshed_wf is not None
+    step_evidence = wf_service.evidence(refreshed_wf)[0]
+    assert step_evidence["requests"][0]["outcome"] == OUTCOME_WITHDRAWN
+    assert step_evidence["unsuccessful_request_ids"] == [foreign_req.request_id]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "claimed_by_other_live_agent",
+        "queued_without_stop",
+        "handed_back_without_stop",
+        "no_custody_row",
+        "empty_team_id",
+        "custody_store_error",
+    ],
+)
+def test_gap2_c04_archive_cleanup_fail_closed_negative_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """C04: fail-closed custody branches leave another agent's waiting request untouched on archive."""
+
+    db_path = tmp_path / f"gap2_neg_{case}.db"
+    task_id = f"task-neg-{case}"
+    worker, tm, token = _make_custody_agent(
+        db_path,
+        agent_id="worker-stale",
+        task_id=task_id,
+        awaiting_custody=False,
+    )
+    if case == "claimed_by_other_live_agent":
+        _seed_custody_row(db_path, task_id=task_id, holder_agent_id="worker-live", stop_requested=False)
+    elif case == "queued_without_stop":
+        _seed_custody_row(db_path, task_id=task_id, holder_agent_id=None, stop_requested=False, state=STATE_QUEUED)
+    elif case == "handed_back_without_stop":
+        _seed_custody_row(
+            db_path, task_id=task_id, holder_agent_id="worker-live", stop_requested=False, state=STATE_HANDED_BACK
+        )
+    elif case == "custody_store_error":
+        _seed_custody_row(db_path, task_id=task_id, holder_agent_id="worker-stale", stop_requested=True)
+        monkeypatch.setattr(
+            tm.runtime_state_store,
+            "get_team_custody_states",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("custody store offline")),
+        )
+
+    foreign_req = _submit_waiting_request(
+        worker,
+        requester_agent_id="worker-live",
+        task_id=task_id,
+        work_id=token.bound_to.id,
+        reason="live holder request must survive stale archive",
+    )
+    if case == "empty_team_id":
+        worker.team_id = ""
+
+    assert tm.cancel_task(task_id, "stale_archive", GAP2_NOW.isoformat()) is True
+    assert tm.get_task_info(task_id) is None
+
+    worker.team_id = TEAM
+    after = _store(worker).get_request(foreign_req.request_id)
+    assert after is not None
+    assert after.status is AccessRequestStatus.WAITING
+    assert after.requester_agent_id == "worker-live"
+
+
+def test_gap2_c04_archive_cleanup_cas_race_rebound_request_stays_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C04 CAS guard: a foreign request rebound to a third agent before withdrawal stays WAITING."""
+
+    db_path = tmp_path / "gap2_cas_race.db"
+    task_id = "task-gap2-cas"
+    worker, tm, token = _make_custody_agent(
+        db_path,
+        agent_id="worker-cur",
+        task_id=task_id,
+        awaiting_custody=False,
+    )
+    _seed_custody_row(db_path, task_id=task_id, holder_agent_id="worker-cur", stop_requested=True)
+    foreign_req = _submit_waiting_request(
+        worker,
+        requester_agent_id="worker-prev",
+        task_id=task_id,
+        work_id=token.bound_to.id,
+        reason="rebound mid-cleanup",
+    )
+    store = _store(worker)
+    orig_waiting = store.waiting_for_task_id
+    rebound_once = False
+
+    def _rebind_after_read(team_id: str, tid: str) -> list[Any]:
+        nonlocal rebound_once
+        rows = orig_waiting(team_id, tid)
+        if not rebound_once and tid == task_id:
+            rebound_once = True
+            moved = store.rebind_requests(
+                TEAM,
+                [foreign_req.request_id],
+                agent_type="WebResearchAgent",
+                to_agent_id="worker-third",
+                task_id=task_id,
+            )
+            assert moved == [foreign_req.request_id]
+        return rows
+
+    monkeypatch.setattr(store, "waiting_for_task_id", _rebind_after_read)
+    assert tm.cancel_task(task_id, "stop_requested_cas", GAP2_NOW.isoformat()) is True
+
+    after = store.get_request(foreign_req.request_id)
+    assert after is not None
+    assert after.status is AccessRequestStatus.WAITING
+    assert after.requester_agent_id == "worker-third"
+
+
+@pytest.mark.asyncio
+async def test_gap2_c03_recovery_withdraws_finished_task_requests_when_archive_callback_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C03: if the archive callback fails, finished-task recovery catches and withdraws the leftover request."""
+
+    db_path = tmp_path / "gap2_c03_recovery.db"
+    task_id = "task-gap2-c03"
+    worker, tm, token = _make_custody_agent(
+        db_path,
+        agent_id="worker-cur",
+        task_id=task_id,
+        awaiting_custody=False,
+    )
+    _seed_custody_row(db_path, task_id=task_id, holder_agent_id="worker-cur", stop_requested=True)
+    foreign_req = _submit_waiting_request(
+        worker,
+        requester_agent_id="worker-prev",
+        task_id=task_id,
+        work_id=token.bound_to.id,
+        reason="missed by failing archive callback",
+    )
+
+    # Also seed a second task archived by a stale copy while another live agent holds custody:
+    # recovery must leave that live agent's waiting request untouched.
+    live_task_id = "task-gap2-c03-live"
+    stale_worker, stale_tm, live_token = _make_custody_agent(
+        db_path,
+        agent_id="worker-stale",
+        task_id=live_task_id,
+        awaiting_custody=False,
+    )
+    _seed_custody_row(db_path, task_id=live_task_id, holder_agent_id="worker-live", stop_requested=False)
+    live_req = _submit_waiting_request(
+        stale_worker,
+        requester_agent_id="worker-live",
+        task_id=live_task_id,
+        work_id=live_token.bound_to.id,
+        reason="live holder request must not be swept by recovery",
+    )
+    assert stale_tm.cancel_task(live_task_id, "stale_archive", GAP2_NOW.isoformat()) is True
+
+    # Simulate an archive callback failure on the stop_requested task.
+    tm._task_archive_callbacks[:] = [lambda *_args: (_ for _ in ()).throw(RuntimeError("transient access store error"))]
+    assert tm.fail_task(task_id, "Stopped by person.", GAP2_NOW.isoformat()) is True
+    assert tm.get_task_info(task_id) is None
+    still_waiting = _store(worker).get_request(foreign_req.request_id)
+    assert still_waiting is not None and still_waiting.status is AccessRequestStatus.WAITING
+
+    # Periodic team-lead recovery (and startup recovery) withdraws the missed stop_requested leftover
+    # and logs event=task_request_outlived_task as a warning while keeping live_req WAITING.
+    lead, _lead_tm, _lead_token = _make_custody_agent(
+        db_path,
+        agent_id="lead-recovery",
+        agent_type="TeamArchitect",
+        lead=True,
+        task_id=None,
+    )
+    # _make_custody_agent ran register_task_access_cleanup (team lead startup recovery) right above.
+    after_startup = _store(worker).get_request(foreign_req.request_id)
+    assert after_startup is not None
+    assert after_startup.status is AccessRequestStatus.WITHDRAWN
+    assert after_startup.decision_note == "The task ended (failed) first."
+    assert is_custody_move_withdrawal(after_startup) is False
+    live_after_startup = _store(worker).get_request(live_req.request_id)
+    assert live_after_startup is not None and live_after_startup.status is AccessRequestStatus.WAITING
+
+    # Also verify the periodic scheduler pass (resume_decided_access_waits) recovers a newly missed archive.
+    task_id_2 = "task-gap2-c03-periodic"
+    worker2, tm2, token2 = _make_custody_agent(
+        db_path,
+        agent_id="worker-cur-2",
+        task_id=task_id_2,
+        awaiting_custody=False,
+    )
+    _seed_custody_row(db_path, task_id=task_id_2, holder_agent_id="worker-cur-2", stop_requested=True)
+    periodic_req = _submit_waiting_request(
+        worker2,
+        requester_agent_id="worker-prev-2",
+        task_id=task_id_2,
+        work_id=token2.bound_to.id,
+        reason="missed before periodic sweep",
+    )
+    tm2._task_archive_callbacks[:] = [lambda *_args: (_ for _ in ()).throw(RuntimeError("store glitch"))]
+    assert tm2.cancel_task(task_id_2, "Stopped.", GAP2_NOW.isoformat()) is True
+    assert _store(worker2).get_request(periodic_req.request_id).status is AccessRequestStatus.WAITING
+
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        await access_request_runtime.resume_decided_access_waits(lead, now=1_000.0)
+
+    after_periodic = _store(worker2).get_request(periodic_req.request_id)
+    assert after_periodic is not None
+    assert after_periodic.status is AccessRequestStatus.WITHDRAWN
+    assert after_periodic.decision_note == "The task ended (cancelled) first."
+    assert is_custody_move_withdrawal(after_periodic) is False
+    assert any(
+        "event=task_request_outlived_task" in rec.getMessage() and periodic_req.request_id in rec.getMessage()
+        for rec in caplog.records
+    )
+    live_after_periodic = _store(worker).get_request(live_req.request_id)
+    assert live_after_periodic is not None and live_after_periodic.status is AccessRequestStatus.WAITING
+
+
+def test_gap2_c06_archive_with_no_foreign_waiting_requests_skips_custody_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C06: archiving a task with no foreign waiting requests never queries team_services_task_custody."""
+
+    db_path = tmp_path / "gap2_c06_no_custody_query.db"
+    task_id = "task-gap2-c06"
+    worker, tm, _token = _make_custody_agent(
+        db_path,
+        agent_id="worker-cur",
+        task_id=task_id,
+        awaiting_custody=False,
+    )
+    custody_calls: list[tuple[str, Any]] = []
+    orig_get_states = tm.runtime_state_store.get_team_custody_states
+
+    def _spy_get_states(team_id: str, task_ids: Any) -> Any:
+        custody_calls.append((team_id, list(task_ids)))
+        return orig_get_states(team_id, task_ids)
+
+    monkeypatch.setattr(tm.runtime_state_store, "get_team_custody_states", _spy_get_states)
+    assert tm.cancel_task(task_id, "clean_archive", GAP2_NOW.isoformat()) is True
+    assert tm.get_task_info(task_id) is None
+    assert custody_calls == []

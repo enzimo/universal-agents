@@ -618,6 +618,41 @@ def _settle_requests(
     return [request for request in requests if request is not None], moved
 
 
+async def _sweep_finished_task_requests_for_lead(agent: Any) -> None:
+    """Catch any waiting requests whose archived task missed its archive callback."""
+
+    if not bool(getattr(agent, "is_team_lead", False)):
+        return
+    archive = getattr(agent.task_manager, "task_archive_repository", None)
+    if archive is None:
+        return
+    from custom_agents.access_runtime import (
+        AuthorizationOff,
+        runtime_requests,
+        withdraw_requests_of_finished_tasks,
+    )
+
+    def _run_sweep() -> list[str]:
+        try:
+            reqs = runtime_requests(agent)
+        except AuthorizationOff:
+            return []
+        return withdraw_requests_of_finished_tasks(
+            reqs,
+            archive,
+            runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
+        )
+
+    try:
+        await agent.task_manager.operations_runtime.run(_run_sweep)
+    except Exception:  # noqa: BLE001 - recovery pass continues; next pass retries
+        logger.exception(
+            "Could not sweep waiting access requests of finished tasks. "
+            "event=finished_task_requests_sweep_failed agent_id=%s",
+            getattr(agent, "id", None),
+        )
+
+
 async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -> int:
     """Resume this agent's tasks whose access requests were decided without a notice reaching it.
 
@@ -649,6 +684,7 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
             return resumed
     for task_id in await run(partial(_unfinished_confirmed_task_ids, agent)):
         await run(partial(withdraw_predecessor_waiting_requests_for_task, agent, task_id, trigger="recovery"))
+    await _sweep_finished_task_requests_for_lead(agent)
     return resumed
 
 

@@ -65,14 +65,23 @@ from access_control.authority_verifier import (
 )
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import CUSTODY_MOVE_WITHDRAWAL_REASON, AccessRequests
-from custom_agents.task_custody import authoritatively_holds_custody, holds_task_custody
+from custom_agents.task_custody import (
+    authoritatively_holds_custody,
+    custody_allows_archived_task_request_cleanup,
+    custody_row_allows_finished_task_recovery,
+    holds_task_custody,
+)
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     SETUP_RUN_BLOCKER,
     blocker_request_ids,
     get_human_interaction_blocker,
 )
-from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED, add_task_custody_confirmed_callback
+from custom_agents.task_manager_ports import (
+    CUSTODY_MOVED_REASSIGNED,
+    add_task_archive_callback,
+    add_task_custody_confirmed_callback,
+)
 from access_control.task_identity import (
     DEFAULT_RUN_LIFETIME,
     ScheduleRunLookup,
@@ -93,6 +102,7 @@ from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessNoticeKind,
     AccessNoticeV1,
+    AccessRequestStatus,
     OperationResolutionV1,
     TaskContextV1,
     ToolKind,
@@ -1456,6 +1466,52 @@ def _retry_setup_access_steps(agent: Any, task_id: str, *, work_ids: Sequence[st
         )
 
 
+def _withdraw_request_items(
+    agent: Any,
+    requests: AccessRequests,
+    task_id: str,
+    items: Sequence[Any],
+    *,
+    trigger: str,
+    why: str,
+) -> tuple[int, list[str]]:
+    """Withdraw each waiting request in ``items`` guarded by its own ``requester_agent_id``."""
+
+    withdrawn_work_ids: list[str] = []
+    withdrawn_count = 0
+    for request in items:
+        try:
+            requests.withdraw(
+                request.request_id,
+                why=why,
+                expected_requester_agent_id=request.requester_agent_id,
+            )
+            withdrawn_count += 1
+            work_id = getattr(request, "work_id", None)
+            if work_id:
+                withdrawn_work_ids.append(str(work_id))
+        except HandDownRefused as exc:
+            logger.info(
+                "Skipped withdrawing an access request that was already decided or moved. "
+                "event=access_request_withdraw_skipped task_id=%s agent_id=%s request_id=%s trigger=%s detail=%s",
+                task_id,
+                agent.id,
+                request.request_id,
+                trigger,
+                exc,
+            )
+        except Exception:  # noqa: BLE001 - continue cleaning up remaining requests
+            logger.exception(
+                "Could not withdraw an access request during %s cleanup. "
+                "event=access_request_withdraw_failed task_id=%s request_id=%s trigger=%s",
+                trigger,
+                task_id,
+                request.request_id,
+                trigger,
+            )
+    return withdrawn_count, withdrawn_work_ids
+
+
 def _withdraw_predecessor_waiting_requests(
     agent: Any,
     task_id: str,
@@ -1507,37 +1563,14 @@ def _withdraw_predecessor_waiting_requests(
         and request.requester_agent_id != agent.id
         and request.request_id not in keep_request_ids
     ]
-    withdrawn_work_ids: list[str] = []
-    withdrawn_count = 0
-    for request in stale:
-        try:
-            requests.withdraw(
-                request.request_id,
-                why=why,
-                expected_requester_agent_id=request.requester_agent_id,
-            )
-            withdrawn_count += 1
-            work_id = getattr(request, "work_id", None)
-            if work_id:
-                withdrawn_work_ids.append(str(work_id))
-        except HandDownRefused as exc:
-            logger.info(
-                "Skipped withdrawing a predecessor access request that was already decided or moved. "
-                "event=access_request_withdraw_skipped task_id=%s agent_id=%s request_id=%s detail=%s",
-                task_id,
-                agent.id,
-                request.request_id,
-                exc,
-            )
-        except Exception:  # noqa: BLE001 - continue cleaning up remaining predecessor requests
-            logger.exception(
-                "Could not withdraw a predecessor access request during %s cleanup. "
-                "event=access_request_withdraw_failed task_id=%s request_id=%s trigger=%s",
-                trigger,
-                task_id,
-                request.request_id,
-                trigger,
-            )
+    withdrawn_count, withdrawn_work_ids = _withdraw_request_items(
+        agent,
+        requests,
+        task_id,
+        stale,
+        trigger=trigger,
+        why=why,
+    )
     if withdrawn_count:
         logger.info(
             "Withdrew stale predecessor access requests for an authoritatively held task. "
@@ -1550,6 +1583,68 @@ def _withdraw_predecessor_waiting_requests(
         if why == CUSTODY_MOVE_WITHDRAWAL_REASON:
             _retry_setup_access_steps(agent, task_id, work_ids=withdrawn_work_ids)
     return withdrawn_count
+
+
+def _clean_up_archived_task(agent: Any, task_id: str, status_label: str) -> None:
+    """After a task is archived: withdraw own waiting requests and, when custody allows, foreign ones.
+
+    Reads waiting requests for ``task_id`` before consulting
+    ``team_services_task_custody`` so archives with no waiting requests skip the
+    extra custody query. Foreign requests (another agent's ``requester_agent_id``)
+    are withdrawn only when ``custody_allows_archived_task_request_cleanup``
+    authorizes it (``stop_requested``, terminal custody, or ``STATE_CLAIMED`` by
+    this agent), always with task-ended wording and guarded per request by
+    ``expected_requester_agent_id``.
+    """
+
+    try:
+        requests = runtime_requests(agent)
+        store = requests.service.store
+        waiting_by_task = getattr(store, "waiting_for_task_id", None)
+        if not callable(waiting_by_task):
+            _withdraw_waiting_requests(
+                agent,
+                task_id,
+                why=f"The task ended ({status_label}) first.",
+                expected_requester_agent_id=agent.id,
+            )
+            return
+        waiting = waiting_by_task(agent.team_id, task_id)
+    except AuthorizationOff:
+        return
+    except Exception:  # noqa: BLE001 - archive already committed; finished-task recovery retries
+        logger.exception(
+            "Could not look up waiting access requests for archived task. "
+            "event=access_request_archive_lookup_failed task_id=%s agent_id=%s status=%s",
+            task_id,
+            agent.id,
+            status_label,
+        )
+        return
+    if not waiting:
+        return
+    why = f"The task ended ({status_label}) first."
+    own = [request for request in waiting if request.requester_agent_id == agent.id]
+    foreign = [
+        request
+        for request in waiting
+        if request.requester_agent_id and request.requester_agent_id != agent.id
+    ]
+    if own:
+        _withdraw_request_items(agent, requests, task_id, own, trigger="archive_own", why=why)
+    if foreign and custody_allows_archived_task_request_cleanup(agent, task_id):
+        withdrawn_count, _work_ids = _withdraw_request_items(
+            agent, requests, task_id, foreign, trigger="archive_foreign", why=why
+        )
+        if withdrawn_count:
+            logger.info(
+                "Withdrew foreign waiting access requests for an archived task. "
+                "event=access_requests_archived_foreign_withdrawn task_id=%s agent_id=%s status=%s count=%s",
+                task_id,
+                agent.id,
+                status_label,
+                withdrawn_count,
+            )
 
 
 def withdraw_predecessor_waiting_requests_for_task(
@@ -1762,8 +1857,127 @@ def end_grants_of_finished_tasks(service: AccessService, archive: Any) -> list[s
     return service.end_task_grants(finished) if finished else []
 
 
+def _archived_tasks_for_waiting_requests(archive: Any, team_id: str, waiting: Sequence[Any]) -> dict[str, Any]:
+    """Return archived task records for unique task ids present in ``waiting`` for ``team_id``."""
+
+    archived_by_task: dict[str, Any] = {}
+    for request in waiting:
+        task_id = str(request.task_id or "")
+        if not task_id or not request.requester_agent_id or task_id in archived_by_task:
+            continue
+        record = archive.get_archived_task(task_id, owner_agent_id=None, include_all_agents=True)
+        if record is not None and (not getattr(record, "team_id", None) or record.team_id == team_id):
+            archived_by_task[task_id] = record
+    return archived_by_task
+
+
+def _load_custody_states_for_recovery(
+    runtime_state_store: Any, team_id: str, task_ids: Sequence[str]
+) -> dict[str, Any] | None:
+    """Batch-load custody rows for finished-task recovery; returns None on store error (fail closed)."""
+
+    get_states = getattr(runtime_state_store, "get_team_custody_states", None)
+    if not callable(get_states):
+        return {}
+    try:
+        return dict(get_states(team_id, sorted(task_ids)))
+    except Exception as exc:  # noqa: BLE001 - fail closed; retry on next recovery pass
+        logger.warning(
+            "Could not verify task custody while sweeping finished-task waiting requests. "
+            "event=finished_task_requests_custody_check_failed team_id=%s count=%s error_type=%s",
+            team_id,
+            len(task_ids),
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        return None
+
+
+def _withdraw_outlived_request(
+    requests: AccessRequests, request: Any, *, task_id: str, status_label: str
+) -> bool:
+    """Log and withdraw one waiting request whose task is already archived."""
+
+    logger.warning(
+        "A waiting access request outlived its archived task; withdrawing it now. "
+        "event=task_request_outlived_task request_id=%s task_id=%s requester_agent_id=%s task_status=%s",
+        request.request_id,
+        task_id,
+        request.requester_agent_id,
+        status_label,
+    )
+    try:
+        requests.withdraw(
+            request.request_id,
+            why=f"The task ended ({status_label}) first.",
+            expected_requester_agent_id=request.requester_agent_id,
+        )
+        return True
+    except HandDownRefused as exc:
+        logger.info(
+            "Skipped recovering an access request that was already decided or moved. "
+            "event=access_request_withdraw_skipped task_id=%s request_id=%s trigger=finished_recovery detail=%s",
+            task_id,
+            request.request_id,
+            exc,
+        )
+        return False
+    except Exception:  # noqa: BLE001 - continue sweeping remaining requests
+        logger.exception(
+            "Could not withdraw an outlived access request during finished-task recovery. "
+            "event=access_request_withdraw_failed task_id=%s request_id=%s trigger=finished_recovery",
+            task_id,
+            request.request_id,
+        )
+        return False
+
+
+def withdraw_requests_of_finished_tasks(
+    requests: AccessRequests,
+    archive: Any,
+    *,
+    runtime_state_store: Any = None,
+) -> list[str]:
+    """Withdraw waiting access requests whose task is already archived as finished.
+
+    Paired with ``end_grants_of_finished_tasks``: the archive callback
+    (``_clean_up_archived_task``) normally withdraws waiting requests when a
+    task is archived, and this catches what a crash or transient store error
+    missed. Fails closed when a live custody row shows another agent still
+    holds the task (or the task is still queued/handed back without
+    ``stop_requested``), guards every withdrawal with
+    ``expected_requester_agent_id``, and logs each caught leftover as a warning.
+    """
+
+    team_id = requests.service.team_id
+    waiting = requests.service.store.list_requests(team_id, status=AccessRequestStatus.WAITING)
+    if not waiting:
+        return []
+    archived_by_task = _archived_tasks_for_waiting_requests(archive, team_id, waiting)
+    if not archived_by_task:
+        return []
+    custody_states = _load_custody_states_for_recovery(runtime_state_store, team_id, list(archived_by_task))
+    if custody_states is None:
+        return []
+    withdrawn: list[str] = []
+    for request in waiting:
+        task_id = str(request.task_id or "")
+        record = archived_by_task.get(task_id)
+        if record is None or not request.requester_agent_id:
+            continue
+        if not custody_row_allows_finished_task_recovery(
+            custody_states.get(task_id),
+            archived_owner_agent_id=getattr(record, "owner_agent_id", None),
+        ):
+            continue
+        status_label = str(getattr(record, "status", None) or "ended")
+        if _withdraw_outlived_request(requests, request, task_id=task_id, status_label=status_label):
+            withdrawn.append(request.request_id)
+    return withdrawn
+
+
 def register_task_access_cleanup(agent: Any) -> None:
-    """Clean up after each ending or released task (once per agent); the team lead also checks finished tasks once."""
+    """Clean up after each ending, released, or archived task (once per agent); the team lead also checks finished tasks once."""
 
     callback = getattr(agent, "_task_access_terminal_callback", None)
     if callback is None:
@@ -1783,13 +1997,25 @@ def register_task_access_cleanup(agent: Any) -> None:
         confirmed = partial(_on_custody_confirmed_task_requests, agent)
         agent._task_access_custody_confirmed_callback = confirmed
     add_task_custody_confirmed_callback(agent.task_manager, confirmed)
+    archived = getattr(agent, "_task_access_archive_callback", None)
+    if archived is None:
+        archived = partial(_clean_up_archived_task, agent)
+        agent._task_access_archive_callback = archived
+    add_task_archive_callback(agent.task_manager, archived)
     if bool(getattr(agent, "is_team_lead", False)) and not getattr(agent, "_finished_task_grants_checked", False):
         agent._finished_task_grants_checked = True
         try:
             service = runtime_access(agent).service
             if service is not None:
-                end_grants_of_finished_tasks(service, agent.task_manager.task_archive_repository)
-                runtime_requests(agent).close_requests_saved_before_work_ids()
+                archive = agent.task_manager.task_archive_repository
+                end_grants_of_finished_tasks(service, archive)
+                requests = runtime_requests(agent)
+                requests.close_requests_saved_before_work_ids()
+                withdraw_requests_of_finished_tasks(
+                    requests,
+                    archive,
+                    runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
+                )
         except Exception:  # noqa: BLE001 - startup continues; the grants stay listed until the next check
             logger.exception("Could not check task-bound access of finished tasks. event=task_grants_check_failed")
 
@@ -1955,4 +2181,5 @@ __all__ = [
     "verified_meta_person_id",
     "verified_task_context",
     "withdraw_predecessor_waiting_requests_for_task",
+    "withdraw_requests_of_finished_tasks",
 ]
