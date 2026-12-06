@@ -1982,3 +1982,231 @@ async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_
     assert len(worker_js.published) == 1
 
 
+@pytest.mark.asyncio
+async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegated_schedule_id(
+    tmp_path: Path,
+) -> None:
+    """C34: A delegated worker's plan-step or recovery task that inherits the lead's
+    scheduled_job_id is refused at Layer 2 (both via local link resolution and via
+    bound_to.id verification), while a plan-step or recovery task of the worker's own
+    direct scheduled run is still allowed."""
+
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoveryTaskLink
+    from tests.broker_access_support import signed_scheduler_token
+
+    clock = _Clock(NOW)
+    ids = _build_trust_identities(clock)
+    tm = TaskManager(db_path=str(tmp_path / "c34_tasks.db"))
+    tm.set_owner_identity("worker_1", "Researcher-1", TEAM, "Researcher")
+
+    # Lead's scheduled root token inherited by delegated task D, and worker's own scheduled root token.
+    lead_sched_token = signed_scheduler_token(
+        "alice",
+        team_id=TEAM,
+        root_task_id="lead_sched_root",
+        schedule_id="sched_lead_daily",
+    )
+    worker_own_sched_token = signed_scheduler_token(
+        "alice",
+        team_id=TEAM,
+        root_task_id="worker_sched_root",
+        schedule_id="sched_worker_daily",
+    )
+
+    # Delegated task D (no thread record in DB to prove even without a record it is refused)
+    # and its local plan-step task S_del + isolated recovery task R_del (both with copied meta
+    # carrying scheduled_job_id and parent_task_id=None, protocol1_origin=None).
+    delegated_meta = MessageMeta(
+        conversation_id="conv_del",
+        gateway_context=GatewayContext(
+            canonical_user_id="alice",
+            delivery_ref="dr_alice_0123456789abcdef",
+            scheduled_job_id="sched_lead_daily",
+            task_context=lead_sched_token,
+        ),
+    )
+    assert tm.add_task(
+        Task(
+            task_id="delegated_d_c34",
+            parent_task_id="lead_sched_root",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Delegated work from lead's scheduled run",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+        delegated_meta,
+        owner_person_id="alice",
+        protocol1_origin="delegation",
+        protocol1_root_task_id="lead_sched_root",
+    )
+    assert tm.add_task(
+        Task(
+            task_id="plan_step_task_del_c34",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Local plan step of delegated task D",
+        ),
+        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+        delegated_meta.model_copy(deep=True),
+        owner_person_id="alice",
+    )
+    assert tm.add_task(
+        Task(
+            task_id="recovery_task_del_c34",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Isolated recovery of delegated task D",
+        ),
+        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+        delegated_meta.model_copy(deep=True),
+        owner_person_id="alice",
+    )
+    tm.plan_state.plan_step_task_links["plan_step_task_del_c34"] = PlanStepTaskLink(
+        root_task_id="delegated_d_c34",
+        plan_id="plan_del_c34",
+        step_id="step_1",
+        step_task_id="plan_step_task_del_c34",
+        created_at=format_timestamp(NOW),
+    )
+    tm.plan_state.recovery_links["recovery_task_del_c34"] = RecoveryTaskLink(
+        recovery_task_id="recovery_task_del_c34",
+        original_task_id="delegated_d_c34",
+        original_plan_id="plan_del_c34",
+        branch_id="branch_del_c34",
+        failure_type="tool_error",
+        failure_summary="Recover step",
+        affected_step_id="step_1",
+    )
+
+    # Worker's own direct scheduled run W_sched and its plan-step S_own + recovery R_own.
+    own_sched_meta = MessageMeta(
+        conversation_id="conv_own_sched",
+        gateway_context=GatewayContext(
+            canonical_user_id="alice",
+            delivery_ref="dr_alice_0123456789abcdef",
+            scheduled_job_id="sched_worker_daily",
+            task_context=worker_own_sched_token,
+        ),
+    )
+    assert tm.add_task(
+        Task(
+            task_id="worker_sched_root",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Worker's own direct scheduled run",
+        ),
+        MessageHeader(from_agent_id="scheduler", to_routing_path="worker_1"),
+        own_sched_meta,
+        owner_person_id="alice",
+        protocol1_origin="schedule_run",
+        protocol1_root_task_id="worker_sched_root",
+    )
+    assert tm.add_task(
+        Task(
+            task_id="plan_step_task_own_c34",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Local plan step of worker's own scheduled run",
+        ),
+        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+        own_sched_meta.model_copy(deep=True),
+        owner_person_id="alice",
+    )
+    assert tm.add_task(
+        Task(
+            task_id="recovery_task_own_c34",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Isolated recovery of worker's own scheduled run",
+        ),
+        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+        own_sched_meta.model_copy(deep=True),
+        owner_person_id="alice",
+    )
+    tm.plan_state.plan_step_task_links["plan_step_task_own_c34"] = PlanStepTaskLink(
+        root_task_id="worker_sched_root",
+        plan_id="plan_own_c34",
+        step_id="step_1",
+        step_task_id="plan_step_task_own_c34",
+        created_at=format_timestamp(NOW),
+    )
+    tm.plan_state.recovery_links["recovery_task_own_c34"] = RecoveryTaskLink(
+        recovery_task_id="recovery_task_own_c34",
+        original_task_id="worker_sched_root",
+        original_plan_id="plan_own_c34",
+        branch_id="branch_own_c34",
+        failure_type="tool_error",
+        failure_summary="Recover step",
+        affected_step_id="step_1",
+    )
+
+    worker_bridge, worker_js, _ = _make_bridge(
+        tmp_path,
+        name="c34_bridge.db",
+        agent_id="worker_1",
+        agent_role="worker",
+        identity=ids["w1"],
+        clock=clock,
+        runtime_state_store=tm.runtime_state_store,
+        task_info_lookup=tm.get_task_info,
+    )
+
+    # 1. Delegated task D, its plan step S_del, and its recovery R_del are ALL refused at Layer 2.
+    lead_auth_dict = lead_sched_token.model_dump(mode="json", exclude_none=True)
+    for refused_tid in ("delegated_d_c34", "plan_step_task_del_c34", "recovery_task_del_c34"):
+        with pytest.raises(TopologyEdgeNotAllowedError):
+            await worker_bridge.send_person_notify(
+                notification=UserNotification(
+                    text="Delegated worker must not notify person directly",
+                    source_task_id=refused_tid,
+                    reason="status_update",
+                ),
+                reply_edge="web",
+                delivery_ref="dr_alice_0123456789abcdef",
+                authority=lead_auth_dict,
+            )
+
+    # 2. Even WITHOUT plan_step_task_links (standalone task_info lookup for plan step S_del),
+    #    the mismatched root_task token bound_to.id ('lead_sched_root' != 'plan_step_task_del_c34')
+    #    prevents inherited scheduled_job_id from passing Layer 2.
+    standalone_step_info = tm.get_task_info("plan_step_task_del_c34")
+    standalone_bridge, standalone_js, _ = _make_bridge(
+        tmp_path,
+        name="c34_standalone.db",
+        agent_id="worker_1",
+        agent_role="worker",
+        identity=ids["w1"],
+        clock=clock,
+        runtime_state_store=tm.runtime_state_store,
+        task_info_lookup=lambda tid: standalone_step_info if tid == "plan_step_task_del_c34" else None,
+    )
+    with pytest.raises(TopologyEdgeNotAllowedError):
+        await standalone_bridge.send_person_notify(
+            notification=UserNotification(
+                text="Standalone plan step with inherited scheduled_job_id must be refused",
+                source_task_id="plan_step_task_del_c34",
+                reason="status_update",
+            ),
+            reply_edge="web",
+            delivery_ref="dr_alice_0123456789abcdef",
+            authority=lead_auth_dict,
+        )
+    assert standalone_js.published == []
+
+    # 3. Worker's own direct scheduled run W_sched AND its plan step S_own and recovery R_own are ALLOWED.
+    own_auth_dict = worker_own_sched_token.model_dump(mode="json", exclude_none=True)
+    for allowed_tid in ("plan_step_task_own_c34", "recovery_task_own_c34"):
+        await worker_bridge.send_person_notify(
+            notification=UserNotification(
+                text=f"Progress from worker's own scheduled run ({allowed_tid})",
+                source_task_id=allowed_tid,
+                reason="status_update",
+            ),
+            reply_edge="web",
+            delivery_ref="dr_alice_0123456789abcdef",
+            authority=own_auth_dict,
+        )
+    assert len(worker_js.published) == 2
+    assert [hdrs.get("UA-Kind") for _s, _b, hdrs in worker_js.published] == [
+        "person.notify",
+        "person.notify",
+    ]
+
+
+

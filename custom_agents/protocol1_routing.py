@@ -243,6 +243,75 @@ def is_top_level_scheduled_or_system_work(
     }
 
 
+def resolve_local_execution_task_id(
+    task_id: Optional[str],
+    *,
+    task_info_lookup: Any = None,
+) -> Optional[str]:
+    """Map local plan-step or isolated-recovery task IDs back to their owning task ID (C34).
+
+    Follows only local ``plan_step_task_links`` and ``recovery_links`` on the owning
+    ``TaskManager`` (never delegation parent links), so an isolated plan-step or recovery
+    turn is judged by the thread record and origin of the task it executes on behalf of.
+    """
+
+    if not task_id:
+        return None
+    owner = getattr(task_info_lookup, "__self__", None)
+    get_step_link = getattr(owner, "get_plan_step_task_link", None) if owner is not None else None
+    get_recovery_link = getattr(owner, "get_recovery_link", None) if owner is not None else None
+    if not callable(get_step_link) and not callable(get_recovery_link):
+        return task_id
+    current = str(task_id).strip()
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        next_id: Optional[str] = None
+        if callable(get_step_link):
+            step_link = get_step_link(current)
+            candidate = (
+                str(getattr(step_link, "root_task_id", "") or "").strip()
+                if step_link is not None
+                else ""
+            )
+            if candidate and candidate != current:
+                next_id = candidate
+        if next_id is None and callable(get_recovery_link):
+            rec_link = get_recovery_link(current)
+            candidate = (
+                str(getattr(rec_link, "original_task_id", "") or "").strip()
+                if rec_link is not None
+                else ""
+            )
+            if candidate and candidate != current:
+                next_id = candidate
+        if next_id is None:
+            break
+        current = next_id
+    return current or task_id
+
+
+def _authority_bound_to(token: Any) -> tuple[str, str]:
+    """Extract ``(bound_to.type, bound_to.id)`` from an AuthorityTokenRecord or mapping."""
+
+    if token is None:
+        return "", ""
+    bound = token.get("bound_to") if isinstance(token, Mapping) else getattr(token, "bound_to", None)
+    if bound is None:
+        return "", ""
+    b_type = (
+        str(bound.get("type") or "").strip()
+        if isinstance(bound, Mapping)
+        else str(getattr(bound, "type", "") or "").strip()
+    )
+    b_id = (
+        str(bound.get("id") or "").strip()
+        if isinstance(bound, Mapping)
+        else str(getattr(bound, "id", "") or "").strip()
+    )
+    return b_type, b_id
+
+
 def _is_direct_person_given_record(
     record: Optional[TaskThreadRecord | TaskThreadRecordRow],
     *,
@@ -252,7 +321,7 @@ def _is_direct_person_given_record(
     schedule_run: Any = None,
     task_id: Optional[str] = None,
 ) -> bool:
-    """Whether ``kind`` qualifies as direct person-given work output (fixed rule 3 / C04, C30, C33)."""
+    """Whether ``kind`` qualifies as direct person-given work output (fixed rule 3 / C04, C30, C33, C34)."""
 
     if kind not in _DIRECT_PERSON_OUTPUT_KINDS:
         return False
@@ -265,9 +334,17 @@ def _is_direct_person_given_record(
         parent_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
         if parent_id is not None or origin == "delegation":
             return False
+        info_task_id = str(getattr(getattr(task_info, "task", None), "task_id", "") or "").strip() or (task_id or "")
+        proto_root_id = str(getattr(task_info, "protocol1_root_task_id", "") or "").strip()
+        if proto_root_id and info_task_id and proto_root_id != info_task_id:
+            return False
+        gw_ctx = getattr(getattr(task_info, "meta", None), "gateway_context", None)
+        tc = getattr(gw_ctx, "task_context", None) if gw_ctx is not None else None
+        tc_bound_type, tc_bound_id = _authority_bound_to(tc)
+        if tc_bound_type == "root_task" and (not info_task_id or not tc_bound_id or tc_bound_id != info_task_id):
+            return False
         if is_top_level_scheduled_or_system_work(origin, parent_id):
             return True
-        gw_ctx = getattr(getattr(task_info, "meta", None), "gateway_context", None)
         sched_job = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip() if gw_ctx is not None else ""
         if sched_job:
             return True
@@ -276,9 +353,7 @@ def _is_direct_person_given_record(
     # reply or coalesced-fire notice when its active thread record is absent/archived, C30/C33).
     if isinstance(authority, Mapping):
         raw_sched = str(authority.get("schedule_id") or "").strip()
-        bound = authority.get("bound_to")
-        bound_type = str(bound.get("type") or "").strip() if isinstance(bound, Mapping) else ""
-        bound_id = str(bound.get("id") or "").strip() if isinstance(bound, Mapping) else ""
+        bound_type, bound_id = _authority_bound_to(authority)
         if bound_type == "schedule" and bound_id:
             return True
         if raw_sched and bound_type == "root_task" and bool(task_id) and bool(bound_id) and bound_id == task_id:
@@ -304,21 +379,7 @@ def _is_direct_person_given_record(
             )
             if permit_sched:
                 return True
-            permit_bound = (
-                permit.get("bound_to")
-                if isinstance(permit, Mapping)
-                else getattr(permit, "bound_to", None)
-            )
-            p_type = (
-                str(permit_bound.get("type") or "").strip()
-                if isinstance(permit_bound, Mapping)
-                else str(getattr(permit_bound, "type", "") or "").strip()
-            )
-            p_id = (
-                str(permit_bound.get("id") or "").strip()
-                if isinstance(permit_bound, Mapping)
-                else str(getattr(permit_bound, "id", "") or "").strip()
-            )
+            p_type, p_id = _authority_bound_to(permit)
             if p_type == "schedule" and p_id:
                 return True
     return False
@@ -547,7 +608,8 @@ def classify_outbound_publish(
     target = str(audience.get("target") or "").strip()
     target_id = str(audience.get("id") or "").strip()
     target_team = str(audience.get("team") or "").strip()
-    task_id = _extract_task_id_from_body(body, correlation)
+    raw_task_id = _extract_task_id_from_body(body, correlation)
+    task_id = resolve_local_execution_task_id(raw_task_id, task_info_lookup=task_info_lookup)
     question_id = _extract_question_id_from_body(body, correlation)
 
     ctx = routing_context
@@ -560,6 +622,8 @@ def classify_outbound_publish(
     delegation = ctx.delegation
     question_row = ctx.question
     task_info = task_info_lookup(task_id) if (callable(task_info_lookup) and task_id) else None
+    if task_info is None and raw_task_id and raw_task_id != task_id and callable(task_info_lookup):
+        task_info = task_info_lookup(raw_task_id)
 
     topology = (
         record.topology

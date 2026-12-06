@@ -1943,13 +1943,17 @@ class AgentProtocol1WorkBridge:
 
         if not agent:
             return
-        from custom_agents.protocol1_routing import load_routing_context_async
+        from custom_agents.protocol1_routing import (
+            load_routing_context_async,
+            resolve_local_execution_task_id,
+        )
 
-        task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
-        if task_id is None and isinstance(correlation, Mapping):
+        raw_task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+        if raw_task_id is None and isinstance(correlation, Mapping):
             raw_corr_task = correlation.get("task_id")
             if isinstance(raw_corr_task, str) and raw_corr_task.strip():
-                task_id = raw_corr_task.strip()
+                raw_task_id = raw_corr_task.strip()
+        task_id = resolve_local_execution_task_id(raw_task_id, task_info_lookup=self._task_info_lookup)
         question_id = str(body.get("question_id") or "").strip() or None
         if question_id is None and isinstance(correlation, Mapping):
             raw_corr_q = correlation.get("question_id")
@@ -5919,7 +5923,7 @@ async def dispatch_gateway_protocol1_outbound(
     token = getattr(gw_ctx, "task_context", None)
     authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
     schedule_run = getattr(gw_ctx, "schedule_run", None)
-    if schedule_run is None and gw_ctx is not None:
+    if schedule_run is None and gw_ctx is not None and token is None:
         raw_sched_job = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
         if raw_sched_job:
             schedule_run = {"schedule_id": raw_sched_job}
