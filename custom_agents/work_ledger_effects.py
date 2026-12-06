@@ -79,6 +79,7 @@ class LedgerEffectContext:
     person_ref: Optional[str] = None
     now: Optional[str] = None
     direction: str = "inbound"
+    sender_agent_id: Optional[str] = None
 
 
 EffectHandler = Callable[[LedgerEffectContext], WorkLedgerChanges]
@@ -446,6 +447,20 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         if child_task_id:
             wait_meta["child_task_id"] = child_task_id
             label_meta["child_task_id"] = child_task_id
+        if isinstance(raw_purpose, Mapping):
+            label_meta["purpose_payload"] = dict(raw_purpose)
+        can_answer = _str_opt(ctx.body.get("can_answer"))
+        if can_answer:
+            label_meta["can_answer"] = can_answer
+        deadline = _str_opt(ctx.body.get("deadline"))
+        if deadline:
+            label_meta["deadline"] = deadline
+            wait_meta["deadline"] = deadline
+        raw_assumption = ctx.body.get("assumption")
+        if isinstance(raw_assumption, Mapping):
+            label_meta["assumption"] = dict(raw_assumption)
+        if ctx.sender_agent_id:
+            label_meta["sender_agent_id"] = ctx.sender_agent_id
         raw_q = ctx.body.get("question")
         q_text = ""
         if isinstance(raw_q, Mapping):
@@ -454,6 +469,8 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             q_text = raw_q.strip()
         if not q_text:
             q_text = str(ctx.body.get("text") or "").strip()
+        if q_text:
+            label_meta["text"] = q_text
         label_summary = (q_text or f"Worker question ({purpose})")[:200]
         label_allocations = (
             WorkLedgerLabelAllocation(
@@ -727,6 +744,7 @@ def build_ledger_effect_changes(
     person_ref: Optional[str] = None,
     now: Optional[str] = None,
     direction: str = "inbound",
+    sender_agent_id: Optional[str] = None,
 ) -> WorkLedgerChanges:
     """Build ``WorkLedgerChanges`` for any Protocol 1 kind via ``KINDS[kind].ledger``."""
 
@@ -748,6 +766,7 @@ def build_ledger_effect_changes(
         person_ref=person_ref,
         now=now,
         direction=direction,
+        sender_agent_id=sender_agent_id,
     )
     return handler(ctx)
 

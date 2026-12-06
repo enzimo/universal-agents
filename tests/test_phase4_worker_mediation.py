@@ -454,3 +454,551 @@ def test_decode_and_render_all_typed_worker_question_purposes_fenced(tmp_path: P
     assert is_direct_worker_credential_request_id("cred_req_123") is True
     assert is_direct_worker_credential_request_id("signup_req_456") is True
     assert is_direct_worker_credential_request_id("q_setup_1") is False
+
+
+# ---------------------------------------------------------------------------
+# Sub-unit A1.3: 1-turn question relay by reference, pre-turn code-only
+# person task.answer return (0 lead turns), handback live holder lookup (C06),
+# and bidirectional question.closed propagation.
+# ---------------------------------------------------------------------------
+
+
+def _root_person_thread(
+    root_tid: str,
+    *,
+    delivery_edge: str = "gw-edge-1",
+    delivery_ref: str = "dref-alice-1",
+    person_ref: str = "person:alice",
+) -> TaskThreadRecord:
+    now = datetime.now(timezone.utc).isoformat()
+    return TaskThreadRecord(
+        row=TaskThreadRecordRow(
+            team_id="team-main",
+            owner_agent_id="lead-1",
+            task_id=root_tid,
+            requester_target="edge",
+            requester_id=delivery_edge,
+            requester_role="gateway",
+            person_ref=person_ref,
+            delivery_ref=delivery_ref,
+            delivery_edge=delivery_edge,
+            root_task_id=root_tid,
+            parent_task_id=None,
+            origin="person_request",
+            authority_token_id=None,
+            authority_bound_type="root_task",
+            authority_bound_id=root_tid,
+            authority_schedule_id=None,
+            topology=DEFAULT_THREAD_TOPOLOGY,
+            intent_version=1,
+            conversation_id="conv-1",
+            status="open",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+
+def _open_work_ledger(db_path: Path, *, team_id: str = "team-main", owner_agent_id: str = "lead-1") -> Any:
+    from custom_agents.work_ledger import WorkLedger
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(db_path)))
+    repo = create_runtime_state_repository(settings)
+    return WorkLedger(repository=repo, team_id=team_id, owner_agent_id=owner_agent_id)
+
+
+def _fake_lead_for_mediation(ledger: Any, bridge: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        id="lead-1",
+        team_id="team-main",
+        is_team_lead=True,
+        _protocol1_work_bridge=bridge,
+        task_manager=SimpleNamespace(runtime_state_store=ledger._repository),
+    )
+
+
+def _seed_relayed_worker_question_ledger(
+    db_path: Path,
+    *,
+    root_task_id: str = "task-root-relay-1",
+    worker_task_id: str = "task-sub-relay-1",
+    worker_question_id: str = "q-worker-relay-1",
+    worker_agent_id: str = "worker-1",
+    person_ref: str = "person:alice",
+) -> Any:
+    from custom_agents.work_ledger import (
+        LABEL_KIND_SUBTASK,
+        WorkLedgerChanges,
+        WorkLedgerLabelAllocation,
+        WorkLedgerTaskUpsert,
+    )
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+
+    ledger = _open_work_ledger(db_path, team_id="team-main", owner_agent_id="lead-1")
+    now = datetime.now(timezone.utc).isoformat()
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id=root_task_id,
+                    root_task_id=root_task_id,
+                    person_ref=person_ref,
+                    state="open",
+                    now=now,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id=root_task_id,
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=worker_task_id,
+                    state="open",
+                    summary="Run staging rollout",
+                    now=now,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    q_body = {
+        "question_id": worker_question_id,
+        "task_id": worker_task_id,
+        "sequence": 1,
+        "text": "Which cluster should I deploy to?",
+        "can_answer": "person",
+        "deadline": "2026-12-06T20:00:00Z",
+        "purpose": {
+            "type": "input",
+            "choice_mode": "single",
+            "allow_free_text": False,
+            "choices": [
+                {"id": "opt_a", "label": "EU-West"},
+                {"id": "opt_b", "label": "US-East"},
+            ],
+        },
+    }
+    changes = build_ledger_effect_changes(
+        "task.question",
+        q_body,
+        event_id=f"task.question:{worker_question_id}",
+        task_id=root_task_id,
+        root_task_id=root_task_id,
+        person_ref=person_ref,
+        now=now,
+        direction="inbound",
+        sender_agent_id=worker_agent_id,
+    )
+    ledger.apply_changes(changes, durable=True)
+    return ledger
+
+
+class _RecordingRelayBridge:
+    def __init__(
+        self,
+        *,
+        ledger: Any,
+        thread_store: Any,
+        team_id: str = "team-main",
+        team_custody_repo: Any = None,
+    ) -> None:
+        self._ledger = ledger
+        self.thread_store = thread_store
+        self.team_id = team_id
+        self.team_custody_repo = team_custody_repo
+        self.sent_questions: list[dict[str, Any]] = []
+        self.sent_answers: list[dict[str, Any]] = []
+        self.sent_closes: list[dict[str, Any]] = []
+
+    def _work_ledger(self) -> Any:
+        return self._ledger
+
+    async def send_task_question(self, **kwargs: Any) -> dict[str, Any]:
+        self.sent_questions.append(dict(kwargs))
+        return {"published": True}
+
+    async def send_task_answer(self, **kwargs: Any) -> dict[str, Any]:
+        self.sent_answers.append(dict(kwargs))
+        return {"published": True}
+
+    async def send_question_closed(self, **kwargs: Any) -> dict[str, Any]:
+        self.sent_closes.append(dict(kwargs))
+        return {"published": True}
+
+
+class _FakeCustodyRepo:
+    def __init__(self, records: dict[tuple[str, str], Any]) -> None:
+        self._records = records
+
+    def get(self, team_id: str, task_id: str) -> Any:
+        return self._records.get((team_id, task_id))
+
+
+def _make_fake_verified_answer(
+    *,
+    lead_question_id: str,
+    root_task_id: str,
+    message_id: str = "msg-person-ans-1",
+    text: str = "Deploy to US-East",
+    selected_choice_ids: list[str] | None = None,
+    bound_root_id: str | None = None,
+) -> Any:
+    return SimpleNamespace(
+        frame=SimpleNamespace(
+            message_id=message_id,
+            issuer=SimpleNamespace(runtime="gw-runtime", agent=None),
+        ),
+        certificate=SimpleNamespace(roles=("gateway",)),
+        authority=SimpleNamespace(
+            token=SimpleNamespace(
+                bound_to=SimpleNamespace(
+                    type="root_task",
+                    id=bound_root_id if bound_root_id is not None else root_task_id,
+                )
+            )
+        ),
+        raw={
+            "body": {
+                "question_id": lead_question_id,
+                "task_id": root_task_id,
+                "text": text,
+                "selected_choice_ids": list(selected_choice_ids or ["opt_b"]),
+            }
+        },
+    )
+
+
+def test_model_task_query_payload_supports_relay_question_label_without_message() -> None:
+    from pydantic import ValidationError
+
+    from custom_agents.structured_llm_messages import (
+        FireworksModelTaskQueryPayload,
+        ModelTaskQueryPayload,
+    )
+    from custom_messages.enums import MessageMetaType
+
+    payload = ModelTaskQueryPayload(
+        query_type=MessageMetaType.REQUEST,
+        relay_question_label="Q1",
+    )
+    tq = payload.to_task_query()
+    assert tq.relay_question_label == "Q1"
+    assert tq.message == ""
+
+    fw = FireworksModelTaskQueryPayload(query_type="request", relay_question_label="T1.Q1")
+    assert fw.relay_question_label == "T1.Q1"
+
+    with pytest.raises(ValidationError, match="relay_question_label"):
+        ModelTaskQueryPayload(query_type=MessageMetaType.RESPONSE, relay_question_label="Q1")
+
+    with pytest.raises(ValidationError, match="relay_question_label"):
+        FireworksModelTaskQueryPayload(query_type="response", relay_question_label="Q1")
+
+
+@pytest.mark.asyncio
+async def test_relay_worker_question_to_person_routes_strictly_to_person_and_returns_answer_in_zero_lead_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_agents.label_intent import LabelIntentError
+    from custom_agents.worker_mediation import (
+        RELAY_QUESTION_WAIT_KIND,
+        relay_wait_id,
+        relay_worker_question_to_person,
+        try_forward_relayed_task_answer,
+    )
+    from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+    from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
+
+    db_path = tmp_path / "lead_relay.db"
+    root_tid = "task-root-relay-1"
+    worker_tid = "task-sub-relay-1"
+    worker_qid = "q-worker-relay-1"
+    ledger = _seed_relayed_worker_question_ledger(
+        db_path,
+        root_task_id=root_tid,
+        worker_task_id=worker_tid,
+        worker_question_id=worker_qid,
+        worker_agent_id="worker-1",
+    )
+    thread_store = _FakeThreadStore({root_tid: _root_person_thread(root_tid)})
+    bridge = _RecordingRelayBridge(ledger=ledger, thread_store=thread_store)
+    lead = _fake_lead_for_mediation(ledger, bridge)
+
+    # Cross-person isolation: Bob's turn cannot relay Alice's Q1.
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:bob")
+    with pytest.raises(LabelIntentError):
+        await relay_worker_question_to_person(
+            lead,
+            relay_question_label="Q1",
+            current_task_id=root_tid,
+            lead_question_id="q-lead-relay-cross",
+        )
+
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+    result = await relay_worker_question_to_person(
+        lead,
+        relay_question_label="Q1",
+        current_task_id=root_tid,
+        lead_question_id="q-lead-relay-1",
+    )
+    assert result["reply_edge"] == "gw-edge-1"
+    assert len(bridge.sent_questions) == 1
+    sent_q = bridge.sent_questions[0]
+    assert sent_q["reply_edge"] == "gw-edge-1"
+    assert sent_q["delivery_ref"] == "dref-alice-1"
+    assert sent_q["task_id"] == root_tid
+    assert sent_q["relays_question_id"] == worker_qid
+    assert sent_q["raw_purpose"]["choice_mode"] == "single"
+    assert sent_q["raw_purpose"]["allow_free_text"] is False
+    assert [c["id"] for c in sent_q["raw_purpose"]["choices"]] == ["opt_a", "opt_b"]
+
+    # Simulate lead restart: reopen a fresh WorkLedger from SQLite.
+    reopened_ledger = _open_work_ledger(db_path, team_id="team-main", owner_agent_id="lead-1")
+    reopened_waits = [
+        w for w in reopened_ledger.list_waits(open_only=True) if w.wait_kind == RELAY_QUESTION_WAIT_KIND
+    ]
+    assert len(reopened_waits) == 1
+    assert reopened_waits[0].wait_id == relay_wait_id("q-lead-relay-1")
+    assert reopened_waits[0].target_id == worker_tid
+
+    # Non-gateway sender attempting to answer a relayed question must be refused.
+    verified_answer = _make_fake_verified_answer(
+        lead_question_id="q-lead-relay-1",
+        root_task_id=root_tid,
+        selected_choice_ids=["opt_b"],
+    )
+    reopened_bridge = _RecordingRelayBridge(ledger=reopened_ledger, thread_store=thread_store)
+    with pytest.raises(DeliveryRefused):
+        await try_forward_relayed_task_answer(
+            bridge=reopened_bridge,
+            verified=verified_answer,
+            sender_is_gateway=False,
+        )
+
+    # Mismatched root authority must also be refused.
+    bad_auth_answer = _make_fake_verified_answer(
+        lead_question_id="q-lead-relay-1",
+        root_task_id=root_tid,
+        bound_root_id="task-other-person",
+    )
+    with pytest.raises(DeliveryRefused):
+        await try_forward_relayed_task_answer(
+            bridge=reopened_bridge,
+            verified=bad_auth_answer,
+            sender_is_gateway=True,
+        )
+
+    # C06: While subtask is handed_back/unclaimed, defer delivery instead of sending to stale worker-1.
+    custody_handed_back = _FakeCustodyRepo(
+        {("team-main", worker_tid): SimpleNamespace(state=STATE_HANDED_BACK, holder_agent_id=None)}
+    )
+    with pytest.raises(DeferDelivery):
+        await try_forward_relayed_task_answer(
+            bridge=reopened_bridge,
+            verified=verified_answer,
+            custody_repo=custody_handed_back,
+            sender_is_gateway=True,
+        )
+    assert reopened_bridge.sent_answers == []
+
+    # C06: Once worker-2 claims the subtask, answer forwards directly to worker-2 with 0 lead turns.
+    custody_new_holder = _FakeCustodyRepo(
+        {("team-main", worker_tid): SimpleNamespace(state=STATE_CLAIMED, holder_agent_id="worker-2")}
+    )
+    handled = await try_forward_relayed_task_answer(
+        bridge=reopened_bridge,
+        verified=verified_answer,
+        custody_repo=custody_new_holder,
+        sender_is_gateway=True,
+    )
+    assert handled is True
+    assert len(reopened_bridge.sent_answers) == 1
+    fwd = reopened_bridge.sent_answers[0]
+    assert fwd["recipient_agent_id"] == "worker-2"
+    assert fwd["question_id"] == worker_qid
+    assert fwd["task_id"] == worker_tid
+    assert fwd["selected_choice_ids"] == ("opt_b",)
+    assert fwd["passed_on_from"] == "person"
+    assert fwd["passed_on_message_id"] == "msg-person-ans-1"
+    assert reopened_ledger.list_waits(open_only=True) == []
+
+    # Late duplicate person answer after close is dropped cleanly with 0 extra sends.
+    handled_late = await try_forward_relayed_task_answer(
+        bridge=reopened_bridge,
+        verified=verified_answer,
+        custody_repo=custody_new_holder,
+        sender_is_gateway=True,
+    )
+    assert handled_late is True
+    assert len(reopened_bridge.sent_answers) == 1
+
+
+@pytest.mark.asyncio
+async def test_bridge_handle_task_answer_intercepts_relay_before_waking_lead(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove AgentProtocol1WorkBridge._handle_task_answer invokes _on_task_answer 0 times on relayed answers."""
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_agents.worker_mediation import relay_worker_question_to_person
+    from storage.team_custody_repository import STATE_CLAIMED
+
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+
+    db_path = tmp_path / "lead_bridge_intercept.db"
+    root_tid = "task-root-bridge-1"
+    worker_tid = "task-sub-bridge-1"
+    worker_qid = "q-worker-bridge-1"
+    ledger = _seed_relayed_worker_question_ledger(
+        db_path,
+        root_task_id=root_tid,
+        worker_task_id=worker_tid,
+        worker_question_id=worker_qid,
+        worker_agent_id="worker-1",
+    )
+    thread_store = _FakeThreadStore({root_tid: _root_person_thread(root_tid)})
+    sent_answers: list[dict[str, Any]] = []
+    sent_questions: list[dict[str, Any]] = []
+    lead_turn_calls = 0
+    recorded_replays: list[Any] = []
+
+    bridge = object.__new__(AgentProtocol1WorkBridge)
+    bridge.team_id = "team-main"
+    bridge.agent_id = "lead-1"
+    bridge.thread_store = thread_store
+    bridge.team_custody_repo = _FakeCustodyRepo(
+        {("team-main", worker_tid): SimpleNamespace(state=STATE_CLAIMED, holder_agent_id="worker-1")}
+    )
+    bridge._work_ledger = lambda: ledger  # type: ignore[method-assign]
+    bridge._validate_task_answer = None
+    bridge._blob_store = None
+    bridge._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+
+    async def _lead_turn_callback(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal lead_turn_calls
+        lead_turn_calls += 1
+        return "lead-woken"
+
+    async def _send_q(**kwargs: Any) -> dict[str, Any]:
+        sent_questions.append(dict(kwargs))
+        return {"published": True}
+
+    async def _send_a(**kwargs: Any) -> dict[str, Any]:
+        sent_answers.append(dict(kwargs))
+        return {"published": True}
+
+    bridge._on_task_answer = _lead_turn_callback
+    bridge.send_task_question = _send_q  # type: ignore[method-assign]
+    bridge.send_task_answer = _send_a  # type: ignore[method-assign]
+    bridge._replay_ledger = SimpleNamespace(
+        record_standalone=lambda admission: (recorded_replays.append(admission), "NEW")[1]
+    )
+
+    lead = _fake_lead_for_mediation(ledger, bridge)
+    await relay_worker_question_to_person(
+        lead,
+        relay_question_label="Q1",
+        current_task_id=root_tid,
+        lead_question_id="q-lead-bridge-1",
+    )
+
+    delivery = SimpleNamespace(
+        verified=_make_fake_verified_answer(
+            lead_question_id="q-lead-bridge-1",
+            root_task_id=root_tid,
+            selected_choice_ids=["opt_a"],
+            text="EU-West",
+        ),
+        admission=SimpleNamespace(message_id="msg-person-ans-1"),
+        stored_at=datetime.now(timezone.utc),
+    )
+    status = await bridge._handle_task_answer(delivery)  # type: ignore[arg-type]
+    assert status == "NEW"
+    assert lead_turn_calls == 0
+    assert len(recorded_replays) == 1
+    assert len(sent_answers) == 1
+    assert sent_answers[0]["recipient_agent_id"] == "worker-1"
+    assert sent_answers[0]["passed_on_from"] == "person"
+
+
+@pytest.mark.asyncio
+async def test_relayed_question_closed_propagates_both_directions_and_on_subtask_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from custom_agents.worker_mediation import (
+        close_open_relays_for_subtask,
+        relay_worker_question_to_person,
+        try_propagate_relayed_question_closed,
+    )
+    from storage.team_custody_repository import STATE_CLAIMED
+
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+
+    # Direction 1: person/gateway closes relayed question -> propagated to live worker holder.
+    db1 = tmp_path / "close_p2w.db"
+    ledger1 = _seed_relayed_worker_question_ledger(db1)
+    thread_store = _FakeThreadStore({"task-root-relay-1": _root_person_thread("task-root-relay-1")})
+    custody = _FakeCustodyRepo(
+        {("team-main", "task-sub-relay-1"): SimpleNamespace(state=STATE_CLAIMED, holder_agent_id="worker-2")}
+    )
+    bridge1 = _RecordingRelayBridge(ledger=ledger1, thread_store=thread_store, team_custody_repo=custody)
+    lead1 = _fake_lead_for_mediation(ledger1, bridge1)
+    await relay_worker_question_to_person(
+        lead1, relay_question_label="Q1", current_task_id="task-root-relay-1", lead_question_id="q-lead-1"
+    )
+    handled = await try_propagate_relayed_question_closed(
+        bridge=bridge1,
+        decoded_closed=SimpleNamespace(question_id="q-lead-1", reason="expired"),
+        custody_repo=custody,
+    )
+    assert handled is True
+    assert len(bridge1.sent_closes) == 1
+    assert bridge1.sent_closes[0]["recipient_target"] == "agent"
+    assert bridge1.sent_closes[0]["recipient_id"] == "worker-2"
+    assert bridge1.sent_closes[0]["question_id"] == "q-worker-relay-1"
+    assert bridge1.sent_closes[0]["reason"] == "expired"
+
+    # Direction 2: worker closes its own question -> propagated to person gateway edge.
+    db2 = tmp_path / "close_w2p.db"
+    ledger2 = _seed_relayed_worker_question_ledger(db2)
+    bridge2 = _RecordingRelayBridge(ledger=ledger2, thread_store=thread_store, team_custody_repo=custody)
+    lead2 = _fake_lead_for_mediation(ledger2, bridge2)
+    await relay_worker_question_to_person(
+        lead2, relay_question_label="Q1", current_task_id="task-root-relay-1", lead_question_id="q-lead-2"
+    )
+    handled2 = await try_propagate_relayed_question_closed(
+        bridge=bridge2,
+        decoded_closed=SimpleNamespace(question_id="q-worker-relay-1", reason="superseded"),
+        custody_repo=custody,
+    )
+    assert handled2 is True
+    assert len(bridge2.sent_closes) == 1
+    assert bridge2.sent_closes[0]["recipient_target"] == "edge"
+    assert bridge2.sent_closes[0]["recipient_id"] == "gw-edge-1"
+    assert bridge2.sent_closes[0]["question_id"] == "q-lead-2"
+    assert bridge2.sent_closes[0]["reason"] == "superseded"
+
+    # Direction 3: subtask ends -> close_open_relays_for_subtask closes person-side question.
+    db3 = tmp_path / "close_end.db"
+    ledger3 = _seed_relayed_worker_question_ledger(db3)
+    bridge3 = _RecordingRelayBridge(ledger=ledger3, thread_store=thread_store, team_custody_repo=custody)
+    lead3 = _fake_lead_for_mediation(ledger3, bridge3)
+    await relay_worker_question_to_person(
+        lead3, relay_question_label="Q1", current_task_id="task-root-relay-1", lead_question_id="q-lead-3"
+    )
+    closed_count = await close_open_relays_for_subtask(
+        bridge=bridge3,
+        subtask_id="task-sub-relay-1",
+        reason="request_ended",
+    )
+    assert closed_count == 1
+    assert len(bridge3.sent_closes) == 1
+    assert bridge3.sent_closes[0]["recipient_target"] == "edge"
+    assert bridge3.sent_closes[0]["question_id"] == "q-lead-3"
+    assert bridge3.sent_closes[0]["reason"] == "request_ended"
+    assert ledger3.list_waits(open_only=True) == []
+

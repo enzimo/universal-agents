@@ -447,6 +447,10 @@ class TaskQuery(BaseModel):
     selected_choice_ids: List[str] = Field(
         default_factory=list, description="Selected option ids for TaskQuery responses."
     )
+    relay_question_label: Optional[str] = Field(
+        default=None,
+        description="Lead-only: short worker question label (e.g. Q1) to relay verbatim to the person in one turn.",
+    )
 
     def get_id(self) -> str:
         return self.task_query_id

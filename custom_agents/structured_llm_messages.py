@@ -776,9 +776,9 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     query_type: MessageMetaType = Field(description="`request` or `response`.")
-    message: str = Field(
-        min_length=1,
-        description="Non-empty query or response text.",
+    message: Optional[str] = Field(
+        default=None,
+        description="Query or response text (optional when relaying a question by label).",
     )
     query_reason: Optional[TaskQueryReason] = Field(
         default=None,
@@ -808,9 +808,23 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
         default=None,
         description="Selected option ids (for responses).",
     )
+    relay_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) to relay to the person in one turn.",
+    )
+
+    @model_validator(mode="after")
+    def validate_message_or_relay(self) -> "ModelTaskQueryPayload":
+        has_relay = bool(self.relay_question_label)
+        if has_relay and self.query_type != MessageMetaType.REQUEST:
+            raise ValueError("relay_question_label may only be set when query_type is 'request'.")
+        if not has_relay and not self.message:
+            raise ValueError("task_query.message must be non-empty.")
+        return self
 
     def to_task_query(self) -> TaskQuery:
         query_kwargs = self.model_dump(exclude_none=True)
+        query_kwargs.setdefault("message", "")
         return TaskQuery(**query_kwargs)
 
 
@@ -1183,7 +1197,10 @@ class FireworksModelTaskQueryPayload(_ModelTurnSchemaBase):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     query_type: Literal["request", "response"] = Field(description="`request` or `response`.")
-    message: str = Field(description="Non-empty query or response text.")
+    message: Optional[str] = Field(
+        default=None,
+        description="Query or response text (optional when relaying a question by label).",
+    )
     query_reason: Optional[TaskQueryReason] = Field(default=None, description="Query reason.")
     allowed_decisions: Optional[List[TaskQueryDecision]] = Field(
         default=None,
@@ -1209,10 +1226,17 @@ class FireworksModelTaskQueryPayload(_ModelTurnSchemaBase):
         default=None,
         description="Selected option ids (for responses).",
     )
+    relay_question_label: Optional[str] = Field(
+        default=None,
+        description="Worker question label (e.g. Q1) to relay to the person in one turn.",
+    )
 
     @model_validator(mode="after")
     def validate_message(self) -> "FireworksModelTaskQueryPayload":
-        if not self.message:
+        has_relay = bool(self.relay_question_label)
+        if has_relay and self.query_type != "request":
+            raise ValueError("relay_question_label may only be set when query_type is 'request'.")
+        if not has_relay and not self.message:
             raise ValueError("task_query.message must be non-empty.")
         return self
 

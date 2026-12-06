@@ -18,21 +18,101 @@ Centralizes:
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import dataclass
 import json
 import logging
-from typing import Any, Mapping, Optional, Sequence
+from datetime import datetime, timezone
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 from custom_agents.verified_sender import (
     render_fenced_message_content,
     sanitize_single_line_metadata,
 )
 from custom_messages.wire.frame import body_model
+from id_generation import new_id
 
 _LOGGER = logging.getLogger(__name__)
 
 # Raw worker credential/signup direct-form request ID prefixes that retain Phase 3
 # immediate DELEGATE_CREDENTIAL_REQUEST_REFUSAL (workers cannot open forms directly).
 DIRECT_WORKER_SETUP_REFUSAL_PREFIXES = ("cred_req_", "signup_req_")
+RELAY_QUESTION_WAIT_KIND = "relay_question"
+COORDINATION_WAIT_KIND = "coordination_subtask"
+
+
+def relay_wait_id(lead_question_id: str) -> str:
+    return f"relay_question:{str(lead_question_id).strip()}"
+
+
+def coordination_wait_id(worker_question_id: str) -> str:
+    return f"coordination_wait:{str(worker_question_id).strip()}"
+
+
+@dataclass(frozen=True)
+class SubtaskHolderResolution:
+    """Resolved live holder for a delegated subtask at answer/close send time (C06)."""
+
+    status: Literal["claimed", "unclaimed", "terminal", "unknown"]
+    holder_agent_id: Optional[str] = None
+    reason: str = ""
+
+
+def resolve_current_subtask_holder(
+    *,
+    team_id: str,
+    subtask_id: str,
+    root_task_id: Optional[str] = None,
+    fallback_agent_id: Optional[str] = None,
+    custody_repo: Any = None,
+    thread_store: Any = None,
+) -> SubtaskHolderResolution:
+    """Resolve the subtask's live custody holder at send time, never trusting a frozen agent_id (C06)."""
+
+    from storage.team_custody_repository import (
+        STATE_CLAIMED,
+        STATE_HANDED_BACK,
+        STATE_QUEUED,
+        TERMINAL_CUSTODY_STATES,
+    )
+
+    if custody_repo is not None and subtask_id:
+        try:
+            row = custody_repo.get(team_id, subtask_id)
+        except Exception as exc:
+            _LOGGER.warning(
+                "Custody lookup failed while resolving subtask holder; falling back. "
+                "event=worker_mediation_custody_lookup_failed team=%s subtask_id=%s error=%s",
+                team_id,
+                subtask_id,
+                exc,
+            )
+            row = None
+        if row is not None:
+            if row.state == STATE_CLAIMED and row.holder_agent_id:
+                return SubtaskHolderResolution(status="claimed", holder_agent_id=str(row.holder_agent_id))
+            if row.state in {STATE_QUEUED, STATE_HANDED_BACK}:
+                return SubtaskHolderResolution(status="unclaimed", reason=f"custody_state={row.state}")
+            if row.state in TERMINAL_CUSTODY_STATES:
+                return SubtaskHolderResolution(status="terminal", reason=f"custody_state={row.state}")
+
+    if thread_store is not None and root_task_id and subtask_id:
+        try:
+            rec = thread_store.get(root_task_id)
+            holder = rec.delegation_holder(subtask_id) if rec is not None else None
+            if holder:
+                return SubtaskHolderResolution(status="claimed", holder_agent_id=str(holder))
+        except Exception:
+            pass
+
+    cleaned_fallback = str(fallback_agent_id or "").strip() or None
+    if cleaned_fallback:
+        return SubtaskHolderResolution(status="claimed", holder_agent_id=cleaned_fallback)
+    return SubtaskHolderResolution(status="unknown", reason="no_holder_found")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 WORKER_NEED_QUESTION_PURPOSES = frozenset(
     {
@@ -293,11 +373,566 @@ def render_worker_need_context(
     return lines
 
 
+def _find_wait_by_id(ledger: Any, *, wait_id: str, open_only: bool = False) -> Any:
+    """Locate one ``WorkLedgerWaitRow`` by ``wait_id`` across the agent's ledger."""
+
+    if ledger is None or not wait_id:
+        return None
+    for row in ledger.list_waits(open_only=open_only):
+        if row.wait_id == wait_id:
+            return row
+    return None
+
+
+def _resolve_person_route_for_relay(
+    agent: Any,
+    *,
+    root_task_id: str,
+    thread_store: Any = None,
+) -> tuple[str, str, Optional[str]]:
+    """Resolve ``(reply_edge, delivery_ref, conversation_id)`` strictly from the root task's person route (A1)."""
+
+    store = thread_store
+    if store is None:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        store = getattr(bridge, "thread_store", None) if bridge is not None else None
+    if store is not None and callable(getattr(store, "get", None)):
+        rec = store.get(root_task_id)
+        if rec is not None:
+            person_target = rec.person_route()
+            delivery_ref = str(getattr(rec.row, "delivery_ref", "") or "").strip()
+            conversation_id = str(getattr(rec.row, "conversation_id", "") or "").strip() or None
+            if person_target.target == "edge" and person_target.target_id and delivery_ref:
+                return person_target.target_id, delivery_ref, conversation_id
+
+    tm = getattr(agent, "task_manager", None)
+    get_info = getattr(tm, "get_task_info", None) if tm is not None else None
+    if callable(get_info):
+        info = get_info(root_task_id)
+        if info is not None:
+            meta = getattr(info, "msg_meta", None)
+            gw = getattr(meta, "gateway_context", None) if meta is not None else None
+            delivery_ref = str(getattr(gw, "delivery_ref", "") or "").strip()
+            conversation_id = str(getattr(meta, "conversation_id", "") or "").strip() or None
+            header = getattr(info, "msg_header", None)
+            raw_reply = str(getattr(header, "response_routing_key", "") or "").strip()
+            if raw_reply.startswith("edge:") and delivery_ref:
+                return raw_reply[len("edge:") :], delivery_ref, conversation_id
+    raise ValueError(
+        f"Cannot relay question to the person: root task {root_task_id!r} has no verified gateway person route."
+    )
+
+
+async def relay_worker_question_to_person(
+    agent: Any,
+    *,
+    relay_question_label: str,
+    current_task_id: Optional[str] = None,
+    note: Optional[str] = None,
+    lead_question_id: Optional[str] = None,
+    bridge: Any = None,
+) -> dict[str, Any]:
+    """Relay a worker's ``task.question`` to the person by reference in 1 lead turn (11A.3, A1, A2, C06).
+
+    Resolves ``relay_question_label`` (e.g. ``Q1`` or ``T1.Q1``) strictly inside the verified
+    person's ``WorkLedger`` scope, routes strictly through the root task's person gateway route
+    (never back to the worker, A1), persists the durable relay link keyed to the worker subtask
+    BEFORE publishing (C06), and forwards the worker's text and typed ``purpose`` (including
+    ``choice_mode``, ``choices``, ``allow_free_text``) verbatim with ``relays_question_id``.
+    """
+
+    from custom_agents.label_intent import resolve_target_reference, work_ledger_for_agent
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerWaitUpsert,
+    )
+    from custom_messages.contracts.task_v1 import TaskQuery
+    from custom_messages.enums import MessageMetaType
+
+    if not bool(getattr(agent, "is_team_lead", False)):
+        raise PermissionError("Only the team lead may relay a worker question to the person.")
+    ledger = work_ledger_for_agent(agent)
+    if ledger is None:
+        raise ValueError("WorkLedger is unavailable on the lead; cannot relay worker question by label.")
+    active_bridge = bridge or getattr(agent, "_protocol1_work_bridge", None)
+    if active_bridge is None:
+        raise RuntimeError("Protocol 1 work bridge is unavailable; cannot relay question to gateway.")
+
+    worker_question_id = resolve_target_reference(
+        agent,
+        relay_question_label,
+        expected_kind=LABEL_KIND_QUESTION,
+        current_task_id=current_task_id,
+        require_open=True,
+        require_own_request=True,
+    )
+    q_row = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_QUESTION,
+        record_id=worker_question_id,
+        task_id=None,
+    )
+    if q_row is None:
+        raise ValueError(f"Worker question {worker_question_id!r} was not found in the lead's work ledger.")
+
+    root_task_id = q_row.task_id
+    meta = dict(q_row.metadata or {})
+    worker_task_id = str(meta.get("child_task_id") or "").strip()
+    if not worker_task_id:
+        raise ValueError(f"Worker question {q_row.label} ({worker_question_id!r}) has no owning worker subtask id.")
+    fallback_worker_agent_id = str(meta.get("sender_agent_id") or "").strip() or None
+    question_text = str(meta.get("text") or q_row.summary or "").strip()
+    if not question_text:
+        raise ValueError(f"Worker question {q_row.label} has empty text and cannot be relayed.")
+    cleaned_note = str(note or "").strip()
+    effective_text = f"{cleaned_note}\n\n{question_text}" if cleaned_note else question_text
+    raw_purpose = meta.get("purpose_payload")
+    purpose_payload: dict[str, Any]
+    if isinstance(raw_purpose, Mapping) and raw_purpose.get("type") == "input":
+        purpose_payload = dict(raw_purpose)
+    else:
+        purpose_payload = {"type": "input", "allow_free_text": True}
+
+    reply_edge, delivery_ref, conversation_id = _resolve_person_route_for_relay(
+        agent,
+        root_task_id=root_task_id,
+        thread_store=getattr(active_bridge, "thread_store", None),
+    )
+    resolved_lead_qid = str(lead_question_id or "").strip() or new_id("q_relay")
+    deadline = str(meta.get("deadline") or "").strip() or None
+
+    # Commit the durable relay link keyed to worker_task_id BEFORE publishing (C06).
+    now_iso = _utc_now_iso()
+    wait_row_id = relay_wait_id(resolved_lead_qid)
+    await asyncio.to_thread(
+        ledger.apply_changes,
+        WorkLedgerChanges(
+            wait_upserts=(
+                WorkLedgerWaitUpsert(
+                    wait_id=wait_row_id,
+                    task_id=root_task_id,
+                    wait_kind=RELAY_QUESTION_WAIT_KIND,
+                    target_id=worker_task_id,
+                    state="open",
+                    deadline_at=deadline,
+                    summary=f"Relayed {q_row.label} to person ({resolved_lead_qid})",
+                    metadata={
+                        "lead_question_id": resolved_lead_qid,
+                        "worker_question_id": worker_question_id,
+                        "worker_question_label": q_row.label,
+                        "worker_task_id": worker_task_id,
+                        "fallback_worker_agent_id": fallback_worker_agent_id,
+                        "root_task_id": root_task_id,
+                        "reply_edge": reply_edge,
+                    },
+                    now=now_iso,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+
+    relay_query = TaskQuery(
+        task_query_id=resolved_lead_qid,
+        query_type=MessageMetaType.REQUEST,
+        message=effective_text,
+        parent_task_id=root_task_id,
+    )
+    publish_result = await active_bridge.send_task_question(
+        query=relay_query,
+        reply_edge=reply_edge,
+        delivery_ref=delivery_ref,
+        task_id=root_task_id,
+        conversation_id=conversation_id,
+        relays_question_id=worker_question_id,
+        raw_purpose=purpose_payload,
+        deadline=deadline,
+    )
+    _LOGGER.info(
+        "Relayed worker question to person by reference in 1 lead turn. "
+        "event=worker_question_relayed lead_question_id=%s worker_question_id=%s "
+        "worker_task_id=%s root_task_id=%s reply_edge=%s",
+        resolved_lead_qid,
+        worker_question_id,
+        worker_task_id,
+        root_task_id,
+        reply_edge,
+    )
+    return {
+        "lead_question_id": resolved_lead_qid,
+        "worker_question_id": worker_question_id,
+        "worker_task_id": worker_task_id,
+        "root_task_id": root_task_id,
+        "reply_edge": reply_edge,
+        "publish_result": publish_result,
+    }
+
+
+async def try_forward_relayed_task_answer(
+    *,
+    bridge: Any,
+    verified: Any,
+    custody_repo: Any = None,
+    sender_is_gateway: Optional[bool] = None,
+) -> bool:
+    """Intercept person ``task.answer`` for a relayed question BEFORE lead turn admission (A1, C06).
+
+    Returns ``True`` when the answer belonged to a relayed question (either forwarded directly
+    to the subtask's current custody holder with ``passed_on.from='person'`` or cleanly dropped
+    because the relay/subtask already closed) so the caller records replay and starts ZERO lead
+    model turns. Raises ``DeferDelivery`` if the subtask is currently unclaimed/handed back.
+    """
+
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+    )
+    from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+
+    ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+    if ledger is None:
+        return False
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        return False
+    lead_question_id = str(body.get("question_id") or "").strip()
+    if not lead_question_id:
+        return False
+    wait_row = await asyncio.to_thread(_find_wait_by_id, ledger, wait_id=relay_wait_id(lead_question_id), open_only=False)
+    if wait_row is None:
+        return False
+
+    meta = dict(wait_row.metadata or {})
+    worker_question_id = str(meta.get("worker_question_id") or "").strip()
+    worker_task_id = str(meta.get("worker_task_id") or wait_row.target_id or "").strip()
+    root_task_id = str(meta.get("root_task_id") or wait_row.task_id or "").strip()
+    fallback_agent_id = str(meta.get("fallback_worker_agent_id") or "").strip() or None
+
+    if sender_is_gateway is False:
+        raise DeliveryRefused("not_holder", task_id=root_task_id or None)
+    authority = getattr(verified, "authority", None)
+    bound_to = getattr(getattr(authority, "token", None), "bound_to", None) if authority is not None else None
+    bound_root_id = str(getattr(bound_to, "id", "") or "").strip()
+    if bound_root_id and root_task_id and bound_root_id != root_task_id:
+        raise DeliveryRefused("not_holder", task_id=root_task_id)
+
+    if not wait_row.is_open:
+        _LOGGER.info(
+            "Dropped late person task.answer arriving after relayed question was already closed. "
+            "event=relayed_answer_dropped_after_close lead_question_id=%s worker_question_id=%s "
+            "worker_task_id=%s wait_state=%s",
+            lead_question_id,
+            worker_question_id or "-",
+            worker_task_id or "-",
+            wait_row.state,
+        )
+        return True
+
+    holder = await asyncio.to_thread(
+        resolve_current_subtask_holder,
+        team_id=bridge.team_id,
+        subtask_id=worker_task_id,
+        root_task_id=root_task_id,
+        fallback_agent_id=fallback_agent_id,
+        custody_repo=custody_repo,
+        thread_store=getattr(bridge, "thread_store", None),
+    )
+    if holder.status == "unclaimed":
+        _LOGGER.info(
+            "Deferring relayed person task.answer while worker subtask is unclaimed/handed back. "
+            "event=relayed_answer_deferred_unclaimed lead_question_id=%s worker_task_id=%s reason=%s",
+            lead_question_id,
+            worker_task_id,
+            holder.reason,
+        )
+        raise DeferDelivery(delay_seconds=0.5, reason="relay_holder_unclaimed")
+    if holder.status in {"terminal", "unknown"} or not holder.holder_agent_id:
+        _LOGGER.info(
+            "Dropped relayed person task.answer because worker subtask has ended or has no holder. "
+            "event=relayed_answer_dropped_subtask_ended lead_question_id=%s worker_task_id=%s status=%s",
+            lead_question_id,
+            worker_task_id,
+            holder.status,
+        )
+        now_iso = _utc_now_iso()
+        await asyncio.to_thread(
+            ledger.apply_changes,
+            WorkLedgerChanges(
+                wait_closes=(
+                    WorkLedgerWaitClose(wait_id=wait_row.wait_id, state="closed", now=now_iso),
+                    WorkLedgerWaitClose(wait_id=f"owed_question:{worker_question_id}", state="closed", now=now_iso),
+                ),
+                label_updates=(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=root_task_id,
+                        label_kind=LABEL_KIND_QUESTION,
+                        record_id=worker_question_id,
+                        state="closed",
+                        now=now_iso,
+                    ),
+                ),
+            ),
+            durable=True,
+        )
+        return True
+
+    raw_text = str(body.get("text") or "")
+    raw_text_file = body.get("text_file") if isinstance(body.get("text_file"), Mapping) else None
+    raw_attachments = (
+        tuple(dict(item) for item in body.get("attachments") if isinstance(item, Mapping))
+        if isinstance(body.get("attachments"), list)
+        else ()
+    )
+    selected_choice_ids = (
+        tuple(str(cid) for cid in body.get("selected_choice_ids") if isinstance(cid, str))
+        if isinstance(body.get("selected_choice_ids"), list)
+        else ()
+    )
+    decision = str(body.get("decision") or "").strip() or None
+
+    await bridge.send_task_answer(
+        recipient_agent_id=holder.holder_agent_id,
+        question_id=worker_question_id,
+        task_id=worker_task_id,
+        text=raw_text,
+        wire_text_file=raw_text_file,
+        wire_attachments=raw_attachments,
+        selected_choice_ids=selected_choice_ids,
+        decision=decision,
+        passed_on_from="person",
+        passed_on_message_id=verified.frame.message_id,
+    )
+    now_iso = _utc_now_iso()
+    await asyncio.to_thread(
+        ledger.apply_changes,
+        WorkLedgerChanges(
+            wait_closes=(
+                WorkLedgerWaitClose(wait_id=wait_row.wait_id, state="resolved", now=now_iso),
+                WorkLedgerWaitClose(wait_id=f"question:{lead_question_id}", state="resolved", now=now_iso),
+                WorkLedgerWaitClose(wait_id=f"owed_question:{worker_question_id}", state="resolved", now=now_iso),
+            ),
+            label_updates=(
+                WorkLedgerLabelStateUpdate(
+                    task_id=root_task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=worker_question_id,
+                    state="answered",
+                    now=now_iso,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    _LOGGER.info(
+        "Forwarded person task.answer directly to waiting worker holder with 0 lead turns. "
+        "event=relayed_answer_forwarded_to_worker lead_question_id=%s worker_question_id=%s "
+        "worker_task_id=%s holder_agent_id=%s",
+        lead_question_id,
+        worker_question_id,
+        worker_task_id,
+        holder.holder_agent_id,
+    )
+    return True
+
+
+async def try_propagate_relayed_question_closed(
+    *,
+    bridge: Any,
+    decoded_closed: Any,
+    custody_repo: Any = None,
+) -> bool:
+    """Propagate inbound ``question.closed`` on a relayed question in either direction (C06).
+
+    - Person/gateway closes ``lead_question_id`` -> forward ``question.closed`` to the subtask's
+      current custody holder and close the relay link.
+    - Worker closes ``worker_question_id`` -> forward ``question.closed`` to the person's gateway
+      ``reply_edge`` and close the relay link.
+    """
+
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+    )
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+    ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+    if ledger is None:
+        return False
+    inbound_qid = str(getattr(decoded_closed, "question_id", "") or "").strip()
+    reason = str(getattr(decoded_closed, "reason", "") or "request_ended").strip()
+    if not inbound_qid:
+        return False
+
+    wait_row = await asyncio.to_thread(
+        _find_wait_by_id, ledger, wait_id=relay_wait_id(inbound_qid), open_only=False
+    )
+    direction = "person_to_worker"
+    if wait_row is None:
+        all_waits = await asyncio.to_thread(ledger.list_waits, open_only=False)
+        for candidate in all_waits:
+            if candidate.wait_kind != RELAY_QUESTION_WAIT_KIND:
+                continue
+            cand_meta = dict(candidate.metadata or {})
+            if str(cand_meta.get("worker_question_id") or "").strip() == inbound_qid:
+                wait_row = candidate
+                direction = "worker_to_person"
+                break
+    if wait_row is None:
+        return False
+    if not wait_row.is_open:
+        return True
+
+    meta = dict(wait_row.metadata or {})
+    lead_question_id = str(meta.get("lead_question_id") or "").strip()
+    worker_question_id = str(meta.get("worker_question_id") or "").strip()
+    worker_task_id = str(meta.get("worker_task_id") or wait_row.target_id or "").strip()
+    root_task_id = str(meta.get("root_task_id") or wait_row.task_id or "").strip()
+    fallback_agent_id = str(meta.get("fallback_worker_agent_id") or "").strip() or None
+    reply_edge = str(meta.get("reply_edge") or "").strip()
+
+    if direction == "person_to_worker":
+        holder = await asyncio.to_thread(
+            resolve_current_subtask_holder,
+            team_id=bridge.team_id,
+            subtask_id=worker_task_id,
+            root_task_id=root_task_id,
+            fallback_agent_id=fallback_agent_id,
+            custody_repo=custody_repo,
+            thread_store=getattr(bridge, "thread_store", None),
+        )
+        if holder.status == "unclaimed":
+            raise DeferDelivery(delay_seconds=0.5, reason="relay_close_holder_unclaimed")
+        if holder.status == "claimed" and holder.holder_agent_id and worker_question_id:
+            await bridge.send_question_closed(
+                question_id=worker_question_id,
+                task_id=worker_task_id,
+                reason=reason,
+                recipient_target="agent",
+                recipient_id=holder.holder_agent_id,
+                deduplicate_unsent=True,
+            )
+    else:
+        if lead_question_id and root_task_id and reply_edge:
+            await bridge.send_question_closed(
+                question_id=lead_question_id,
+                task_id=root_task_id,
+                reason=reason,
+                recipient_target="edge",
+                recipient_id=reply_edge,
+                deduplicate_unsent=True,
+            )
+    now_iso = _utc_now_iso()
+    close_state = "expired" if reason == "expired" else "closed"
+    await asyncio.to_thread(
+        ledger.apply_changes,
+        WorkLedgerChanges(
+            wait_closes=(
+                WorkLedgerWaitClose(wait_id=wait_row.wait_id, state=close_state, now=now_iso),
+                WorkLedgerWaitClose(wait_id=f"question:{lead_question_id}", state=close_state, now=now_iso),
+                WorkLedgerWaitClose(wait_id=f"owed_question:{worker_question_id}", state=close_state, now=now_iso),
+            ),
+            label_updates=(
+                WorkLedgerLabelStateUpdate(
+                    task_id=root_task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=worker_question_id,
+                    state=close_state,
+                    now=now_iso,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    return True
+
+
+async def close_open_relays_for_subtask(
+    *,
+    bridge: Any,
+    subtask_id: str,
+    reason: str = "request_ended",
+) -> int:
+    """Close any open person-bound relayed questions for ``subtask_id`` when the subtask ends (C06)."""
+
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+    )
+
+    ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+    if ledger is None or not subtask_id:
+        return 0
+    open_waits = await asyncio.to_thread(ledger.list_waits, open_only=True)
+    matching = [
+        w
+        for w in open_waits
+        if w.wait_kind == RELAY_QUESTION_WAIT_KIND and str(w.target_id or "") == subtask_id
+    ]
+    closed_count = 0
+    now_iso = _utc_now_iso()
+    for wait_row in matching:
+        meta = dict(wait_row.metadata or {})
+        lead_qid = str(meta.get("lead_question_id") or "").strip()
+        worker_qid = str(meta.get("worker_question_id") or "").strip()
+        root_tid = str(meta.get("root_task_id") or wait_row.task_id or "").strip()
+        reply_edge = str(meta.get("reply_edge") or "").strip()
+        if lead_qid and root_tid and reply_edge:
+            await bridge.send_question_closed(
+                question_id=lead_qid,
+                task_id=root_tid,
+                reason=reason,
+                recipient_target="edge",
+                recipient_id=reply_edge,
+                deduplicate_unsent=True,
+            )
+        label_updates = (
+            (
+                WorkLedgerLabelStateUpdate(
+                    task_id=root_tid,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=worker_qid,
+                    state="closed",
+                    now=now_iso,
+                ),
+            )
+            if worker_qid and root_tid
+            else ()
+        )
+        wait_closes = [WorkLedgerWaitClose(wait_id=wait_row.wait_id, state="closed", now=now_iso)]
+        if lead_qid:
+            wait_closes.append(WorkLedgerWaitClose(wait_id=f"question:{lead_qid}", state="closed", now=now_iso))
+        if worker_qid:
+            wait_closes.append(WorkLedgerWaitClose(wait_id=f"owed_question:{worker_qid}", state="closed", now=now_iso))
+        await asyncio.to_thread(
+            ledger.apply_changes,
+            WorkLedgerChanges(wait_closes=tuple(wait_closes), label_updates=label_updates),
+            durable=True,
+        )
+        closed_count += 1
+    return closed_count
+
+
 __all__ = [
+    "COORDINATION_WAIT_KIND",
     "DIRECT_WORKER_SETUP_REFUSAL_PREFIXES",
+    "RELAY_QUESTION_WAIT_KIND",
+    "SubtaskHolderResolution",
     "WORKER_NEED_QUESTION_PURPOSES",
     "build_notice_report_body",
     "build_worker_need_question_body",
+    "close_open_relays_for_subtask",
+    "coordination_wait_id",
     "is_direct_worker_credential_request_id",
+    "relay_wait_id",
+    "relay_worker_question_to_person",
     "render_worker_need_context",
+    "resolve_current_subtask_holder",
+    "try_forward_relayed_task_answer",
+    "try_propagate_relayed_question_closed",
 ]

@@ -1815,6 +1815,31 @@ async def _execute_turn_action_record(
                             f"Unable to finalize suppressed task response for task {incoming_content.task_id}."
                         )
     elif isinstance(content, TaskQuery):
+        if content.relay_question_label and content.relay_question_label.strip():
+            from custom_agents.worker_mediation import relay_worker_question_to_person
+
+            esc_meta = getattr(incoming_meta, "manager_escalation", None)
+            current_tid = (
+                getattr(esc_meta, "root_task_id", None)
+                or getattr(incoming_meta, "root_task_id", None)
+                or content.parent_task_id
+                or getattr(incoming_content, "parent_task_id", None)
+                or getattr(incoming_content, "task_id", None)
+            )
+            await relay_worker_question_to_person(
+                self,
+                relay_question_label=content.relay_question_label.strip(),
+                current_task_id=current_tid,
+                note=str(content.message or "").strip() or None,
+                lead_question_id=content.task_query_id,
+            )
+            await self.task_manager.operations_runtime.run(
+                self.task_manager.mark_turn_action_record,
+                record_id,
+                status="completed",
+                phase="complete",
+            )
+            return content
         if content.query_type == MessageMetaType.REQUEST:
             parent_task_id = content.parent_task_id
             if parent_task_id:

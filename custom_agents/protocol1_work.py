@@ -830,6 +830,9 @@ def build_task_question_body(
     sequence: int = 1,
     can_answer: str = "person",
     require_delivery_ref: bool = True,
+    relays_question_id: Optional[str] = None,
+    raw_purpose: Optional[Mapping[str, Any]] = None,
+    deadline: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a protocol 1 ``task.question`` body from an agent's ``TaskQuery`` (no chat fields)."""
 
@@ -843,18 +846,23 @@ def build_task_question_body(
         raise ValueError("task.question requires non-empty question text")
     if len(text) > _LONG_TEXT_MAX:
         raise ValueError(f"task.question text ({len(text)} chars) exceeds {_LONG_TEXT_MAX}")
+    purpose = dict(raw_purpose) if raw_purpose is not None else _build_question_purpose(query)
     body: dict[str, Any] = {
         "question_id": query.task_query_id,
         "task_id": resolved_task_id,
         "sequence": max(1, int(sequence)),
         "text": text,
         "can_answer": can_answer,
-        "purpose": _build_question_purpose(query),
+        "purpose": purpose,
     }
+    if relays_question_id and relays_question_id.strip():
+        body["relays_question_id"] = relays_question_id.strip()
     if delivery_ref and delivery_ref.strip():
         body["delivery_ref"] = delivery_ref.strip()
     if conversation_id and conversation_id.strip():
         body["conversation_id"] = conversation_id.strip()
+    if deadline and deadline.strip():
+        body["deadline"] = deadline.strip()
     return body
 
 
@@ -2755,12 +2763,19 @@ class AgentProtocol1WorkBridge:
             work_ledger,
             task_id,
         )
+        raw_issuer_agent = getattr(getattr(verified.frame, "issuer", None), "agent", None)
+        sender_agent_id = (
+            raw_issuer_agent.strip()
+            if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip()
+            else None
+        )
         changes = build_ledger_effect_changes(
             kind,
             body_map,
             event_id=event_id,
             task_id=resolved_tid,
             direction="inbound",
+            sender_agent_id=sender_agent_id,
         )
         if not changes.is_empty:
             await asyncio.to_thread(work_ledger.apply_changes, changes)
@@ -2948,6 +2963,18 @@ class AgentProtocol1WorkBridge:
                 verified.frame.issuer.agent or "-",
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
+        # Phase 4 Step 4 (A1, C06): Pre-turn code-only person answer return for relayed worker
+        # questions. Runs AFTER gateway authority verification and BEFORE lead turn admission
+        # so the answer goes directly to the subtask's live custody holder with 0 lead turns.
+        from custom_agents.worker_mediation import try_forward_relayed_task_answer
+
+        if await try_forward_relayed_task_answer(
+            bridge=self,
+            verified=delivery.verified,
+            custody_repo=self.team_custody_repo,
+            sender_is_gateway=sender_is_gateway,
+        ):
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         answer_text_override: Optional[str] = None
         raw_text_file = body.get("text_file") if isinstance(body, Mapping) else None
         if isinstance(raw_text_file, Mapping):
@@ -3025,6 +3052,14 @@ class AgentProtocol1WorkBridge:
 
         verified = delivery.verified
         decoded = decode_question_closed(verified)
+        from custom_agents.worker_mediation import try_propagate_relayed_question_closed
+
+        if await try_propagate_relayed_question_closed(
+            bridge=self,
+            decoded_closed=decoded,
+            custody_repo=self.team_custody_repo,
+        ):
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if self._on_question_closed is not None:
             closed_handler = self._on_question_closed
             return await self._invoke_on_agent_loop(
@@ -3434,6 +3469,9 @@ class AgentProtocol1WorkBridge:
         task_id: Optional[str] = None,
         conversation_id: Optional[str] = None,
         sequence: int = 1,
+        relays_question_id: Optional[str] = None,
+        raw_purpose: Optional[Mapping[str, Any]] = None,
+        deadline: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue, and publish ``task.question`` to ``reply_edge``."""
 
@@ -3448,6 +3486,9 @@ class AgentProtocol1WorkBridge:
             sequence=sequence,
             can_answer="person",
             require_delivery_ref=True,
+            relays_question_id=relays_question_id,
+            raw_purpose=raw_purpose,
+            deadline=deadline,
         )
         audience = {
             "installation": identity.installation,
@@ -4387,6 +4428,10 @@ class AgentProtocol1WorkBridge:
         selected_choice_ids: Sequence[str] = (),
         decision: Optional[str] = None,
         attachments: Sequence[UserTaskAttachment] = (),
+        wire_text_file: Optional[Mapping[str, Any]] = None,
+        wire_attachments: Sequence[Mapping[str, Any]] = (),
+        passed_on_from: Optional[str] = None,
+        passed_on_message_id: Optional[str] = None,
         authority: Optional[Mapping[str, Any]] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
@@ -4398,9 +4443,14 @@ class AgentProtocol1WorkBridge:
         if not cleaned_recipient:
             raise ValueError("send_task_answer requires a non-empty recipient_agent_id")
         resolved_text = str(text or "")
-        encoded_attachments = self._encode_task_attachments(attachments)
-        text_file_blob: Optional[dict[str, Any]] = None
-        if needs_answer_text_blob(resolved_text, attachments=encoded_attachments):
+        encoded_attachments = list(self._encode_task_attachments(attachments))
+        for raw_att in wire_attachments:
+            if isinstance(raw_att, Mapping):
+                encoded_attachments.append(dict(raw_att))
+        text_file_blob: Optional[dict[str, Any]] = (
+            dict(wire_text_file) if isinstance(wire_text_file, Mapping) else None
+        )
+        if text_file_blob is None and needs_answer_text_blob(resolved_text, attachments=encoded_attachments):
             owner = blob_owner or blob_owner_from_authority(
                 authority,
                 schedule_run=schedule_run,
@@ -4420,6 +4470,8 @@ class AgentProtocol1WorkBridge:
             selected_choice_ids=selected_choice_ids,
             decision=decision,
             attachments=encoded_attachments,
+            passed_on_from=passed_on_from,
+            passed_on_message_id=passed_on_message_id,
         )
         identity = self._identity_provider()
         audience = {
@@ -6956,8 +7008,20 @@ async def dispatch_agent_protocol1_outbound(
             if not answer_text.strip() and not answer_attachments:
                 answer_state = _latest_progress_state(content)
                 answer_text = f"Escalation ended ({answer_state.value})."
+            from custom_agents.worker_mediation import resolve_current_subtask_holder
+
+            resolved_holder = await asyncio.to_thread(
+                resolve_current_subtask_holder,
+                team_id=bridge.team_id,
+                subtask_id=str(reply_worker_task),
+                root_task_id=getattr(esc_meta, "root_task_id", None) or getattr(meta, "root_task_id", None),
+                fallback_agent_id=str(reply_worker_id),
+                custody_repo=getattr(bridge, "team_custody_repo", None),
+                thread_store=getattr(bridge, "thread_store", None),
+            )
+            target_holder_id = resolved_holder.holder_agent_id or str(reply_worker_id)
             await bridge.send_task_answer(
-                recipient_agent_id=str(reply_worker_id),
+                recipient_agent_id=target_holder_id,
                 question_id=str(reply_q_id),
                 task_id=str(reply_worker_task),
                 text=answer_text,
@@ -8220,6 +8284,13 @@ def build_agent_protocol1_work_bridge(
                 verified,
                 event_id=f"task.result:{decoded.task_id}:{verified.frame.message_id}",
                 task_id=parent_task_id,
+            )
+            from custom_agents.worker_mediation import close_open_relays_for_subtask
+
+            await close_open_relays_for_subtask(
+                bridge=bridge_holder[0],
+                subtask_id=decoded.task_id,
+                reason="request_ended",
             )
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             if parent_task_id:
