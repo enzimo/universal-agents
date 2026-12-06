@@ -3608,11 +3608,64 @@ def test_c02_held_access_job_and_ssh_refused_with_person_one_time_grant_unspent(
                 [("read_execution_ssh_session", "ssh-member-once", {"session_id": "sess-member-held"})],
             ],
         )
-        assert steps_lasting_lead[0]["job-member-once"]["status"] == "error"
-        assert steps_lasting_lead[1]["enable-member-once"]["status"] == "error"
-        assert steps_lasting_lead[2]["ssh-member-once"]["status"] == "error"
+        for idx, tool_use_id in (
+            (0, "job-member-once"),
+            (1, "enable-member-once"),
+            (2, "ssh-member-once"),
+        ):
+            res = steps_lasting_lead[idx][tool_use_id]
+            assert res["status"] == "error", res
+            body = json.loads(_result_text(res))
+            assert body.get("reason_code") == "access_denied", body
+            assert "The person this task works for does not have" in body.get("reason", ""), body
         assert repo.get(g_member_once.grant_id).uses_remaining == 1
         assert [e for e in repo.events(TEAM, grant_id=g_member_once.grant_id) if e.kind == "grant_consumed"] == []
+
+        # 1b (F6). Adding a SECOND concurrent person ONE_TIME grant on fn:execution_control
+        #          still refuses SSH held_access (both via hook and ExecutionAccessGuard.held_access)
+        #          with zero uses spent on either grant.
+        g_member_once_2 = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=lead.work_id,
+                uses_remaining=1,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW + timedelta(seconds=1),
+            ),
+        )
+        from runtime_hosting.authorization import ExecutionAccessGuard
+
+        direct_guard = ExecutionAccessGuard(
+            authorization_enabled=True,
+            access=service,
+            catalogs=access_runtime.runtime_access(lead).catalogs,
+        )
+        direct_held = direct_guard.held_access(connect_act)
+        assert not direct_held.allowed
+        assert "The person this task works for does not have" in direct_held.reason
+        _, steps_two_person_once = _run_strands_agent(
+            lead,
+            [exec_tools.read_execution_ssh_session],
+            [
+                [("read_execution_ssh_session", "ssh-two-once-1", {"session_id": "sess-member-held"})],
+                [("read_execution_ssh_session", "ssh-two-once-2", {"session_id": "sess-member-held"})],
+            ],
+        )
+        for idx, tool_use_id in ((0, "ssh-two-once-1"), (1, "ssh-two-once-2")):
+            res = steps_two_person_once[idx][tool_use_id]
+            assert res["status"] == "error", res
+            body = json.loads(_result_text(res))
+            assert body.get("reason_code") == "access_denied", body
+            assert "The person this task works for does not have" in body.get("reason", ""), body
+        assert repo.get(g_member_once.grant_id).uses_remaining == 1
+        assert repo.get(g_member_once_2.grant_id).uses_remaining == 1
+        repo.revoke(g_member_once_2.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
 
         # 2. Both lead and MEMBER hold ONE_TIME grants: still refused before spending, leaving BOTH unspent.
         repo.revoke(g_lead_lasting.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
@@ -3647,7 +3700,9 @@ def test_c02_held_access_job_and_ssh_refused_with_person_one_time_grant_unspent(
             ],
         )
         assert steps_both_once[0]["job-both-once"]["status"] == "error"
+        assert json.loads(_result_text(steps_both_once[0]["job-both-once"])).get("reason_code") == "access_denied"
         assert steps_both_once[1]["ssh-both-once"]["status"] == "error"
+        assert json.loads(_result_text(steps_both_once[1]["ssh-both-once"])).get("reason_code") == "access_denied"
         assert repo.get(g_lead_once.grant_id).uses_remaining == 1
         assert repo.get(g_member_once.grant_id).uses_remaining == 1
         assert [e for e in repo.events(TEAM, grant_id=g_lead_once.grant_id) if e.kind == "grant_consumed"] == []
@@ -3711,3 +3766,68 @@ def test_c03b_d15_person_one_time_share_through_hook_and_file_read(
     assert env.repo.get(share.grant_id).uses_remaining == 0
     assert len([e for e in env.repo.events(TEAM, grant_id=share.grant_id) if e.kind == "grant_consumed"]) == 1
     assert "event=unplanned_in_tool_decision" not in caplog.text
+
+
+def test_f5_person_one_time_folder_grant_bundled_at_hook_unspent_when_move_refused(env: _HookTestEnv) -> None:
+    """F5/EA-01: a person-side one-time folder grant triggers hook bundling so a refused file_move spends nothing."""
+
+    member = PersonPrincipal("user-2", TEAM, ("member",))
+    workspace_scope(env.layout.workspaces_dir, member.person_id).home.mkdir(parents=True, exist_ok=True)
+    agent = env.make_agent(person=member)
+    worker = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{agent.named_agent_type}")
+    person = SubjectRefV1(kind=SubjectKind.USER, id=member.person_id)
+
+    for folder_id in ("data/inbox", "data/restricted"):
+        env.service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                subject=worker,
+                target=TargetRefV1(kind=TargetKind.FOLDER, id=folder_id),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.TASK,
+                task_id=agent.work_id,
+                for_person_id=member.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+    person_once = env.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=person,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/inbox"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=agent.work_id,
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+        ),
+    )
+
+    src = env.data_dir / "bundle_src.txt"
+    src.write_text("payload", encoding="utf-8")
+    _, steps = _run_strands_agent(
+        agent,
+        [file_move],
+        [
+            [
+                (
+                    "file_move",
+                    "mv-person-bundle",
+                    {"source": str(src), "destination": str(env.restricted_dir / "dst.txt"), "keep_original": True},
+                )
+            ]
+        ],
+    )
+    res = steps[0]["mv-person-bundle"]
+    assert res["status"] == "error", res
+    body = json.loads(_result_text(res))
+    assert body.get("reason_code") == "access_denied", body
+    assert "data/restricted" in body.get("reason", ""), body
+    assert env.repo.get(person_once.grant_id).uses_remaining == 1
+    assert [e for e in env.repo.events(TEAM, grant_id=person_once.grant_id) if e.kind == "grant_consumed"] == []

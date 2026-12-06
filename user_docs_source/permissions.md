@@ -207,9 +207,11 @@ and the next step:
    get no notice: TeamLead's access is what you already agreed to. Otherwise
    the agent calls `request_access` with a reason.
 2. Otherwise the request waits in the **Inbox**, and the agent's task pauses.
-   If the person the task works for holds the access, only that person
-   decides. If they do not hold it, or the task works for nobody, an
-   administrator decides, and approving gives the person the access as well.
+   If the person the task works for holds reusable access (a lasting or
+   task-wide grant, not a one-time grant), only that person decides. If they do
+   not hold reusable access (or lose it while the request waits), or the task
+   works for nobody, an administrator decides, and approving gives the person
+   the access as well.
 3. The request is announced once in the task's conversation when the person
    there can decide it; otherwise in the chat that receives proactive
    messages, when its owner can decide it. Decide in the Inbox
@@ -266,7 +268,10 @@ words. On an access request:
   for example "TeamArchitect now has read access to Schedules until someone
   removes it. Approving replaces it."
 - **One-time approvals** cover one allowed tool call during this task for both
-  the agent and the person the task works for. When a single tool call needs
+  the agent and the person the task works for. When an administrator approves a
+  one-time request because the person lacks access, the person's one-time grant
+  is tied to the requesting agent type so another agent working on the same
+  request cannot spend that approval first. When a single tool call needs
   more than one access decision (such as `code:unconfined`, saving a review
   lesson to `fn:knowledge`, execution or SSH access checks, or opening
   folders), all required checks on both sides are decided together so one-time

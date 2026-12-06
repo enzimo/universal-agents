@@ -184,8 +184,14 @@ class GatewayAccessRequestsSource:
     one Cedar evaluator for people's access decisions.
     """
 
-    def __init__(self, settings: GatewayAccessInboxSettings) -> None:
+    def __init__(
+        self,
+        settings: GatewayAccessInboxSettings,
+        *,
+        person_roles_of: Callable[[str], tuple[str, ...] | None] | None = None,
+    ) -> None:
         self._settings = settings
+        self._person_roles_of = person_roles_of
         self._catalogs = CatalogSource(settings.instance_root, service_urls=settings.service_urls)
         self._service: AccessService | None = None
         # Changes the gateway applies when a person approves them (file
@@ -215,6 +221,7 @@ class GatewayAccessRequestsSource:
             inbox=StoredAccessInbox(self._service.store),
             lead_agent_type=self._settings.lead_agent_type,
             appliers=dict(self.appliers),
+            person_roles_of=self._person_roles_of,
         )
 
     def folder_roots(self) -> FolderRoots | None:
@@ -287,7 +294,10 @@ class GatewayAccessInbox:
         self._protocol1_work = protocol1_work
         self._person_ref_resolver = person_ref_resolver
         self._logger = logger or logging.getLogger(__name__)
-        self._source = GatewayAccessRequestsSource(settings)
+        self._source = GatewayAccessRequestsSource(
+            settings,
+            person_roles_of=lambda person_id: memberships.roles_of(person_id, settings.team_id),
+        )
         self.file_sharing = GatewayFileSharing(
             requests=self.requests,
             person=self.person,

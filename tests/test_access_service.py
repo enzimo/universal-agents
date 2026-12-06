@@ -1408,3 +1408,202 @@ def test_decide_all_skips_held_lookup_and_reuses_loaded_grants_for_lasting_calls
     )
     assert single.allowed
     assert held_calls == 0
+
+
+def test_f4_concurrent_calls_retry_remaining_person_one_time_grant_on_conflict(world):
+    """F4: two concurrent calls that pick the same oldest person one-time grant both succeed when two grants exist."""
+
+    import threading
+
+    service, clock = world
+    lead = AgentPrincipal("agent_lead", "TeamArchitect", "team_lead", TEAM, work_id="task-f4")
+    worker = AgentPrincipal("agent_boa", "BackgroundOperationsAgent", "worker", TEAM, work_id="task-f4")
+    # Both agents hold reusable access; BOB holds two concurrent unbound one-time grants on http:portainer.
+    service.grant_by_person(
+        ALICE,
+        spec(LEAD_TYPE, PORTAINER, WRITE, lifetime=GrantLifetime.UNTIL_REVOKED, for_person_id=BOB.person_id),
+    )
+    service.grant_by_person(
+        ALICE,
+        spec(BOA_TYPE, PORTAINER, WRITE, lifetime=GrantLifetime.TASK, task_id="task-f4", for_person_id=BOB.person_id),
+    )
+    user_bob = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+    p1 = service.grant_by_person(
+        ALICE,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=user_bob,
+            target=PORTAINER,
+            level=WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-f4",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+        ),
+    )
+    clock.now += timedelta(seconds=1)
+    p2 = service.grant_by_person(
+        ALICE,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=user_bob,
+            target=PORTAINER,
+            level=WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-f4",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+        ),
+    )
+    res = OperationResolutionV1(tool_id="http:portainer", operation="stacks.restart", level=WRITE, source="trusted")
+
+    # Synchronize both calls right before consume_all so both evaluate before either commits and both pick p1 first.
+    barrier = threading.Barrier(2, timeout=10)
+    orig_consume_all = service.store.consume_all
+    first_wave_done = threading.Event()
+
+    def gated_consume_all(*args, **kwargs):
+        if not first_wave_done.is_set():
+            if barrier.wait() == 0:
+                first_wave_done.set()
+        return orig_consume_all(*args, **kwargs)
+
+    service.store.consume_all = gated_consume_all  # type: ignore[method-assign]
+    results = {}
+
+    def run(name: str, agent: AgentPrincipal, op_id: str) -> None:
+        results[name] = service.decide(agent=agent, person=BOB, resolution=res, task_id="task-f4", operation_id=op_id)
+
+    try:
+        t1 = threading.Thread(target=run, args=("lead", lead, "op-f4-lead"))
+        t2 = threading.Thread(target=run, args=("worker", worker, "op-f4-worker"))
+        t1.start()
+        t2.start()
+        t1.join(15)
+        t2.join(15)
+    finally:
+        service.store.consume_all = orig_consume_all  # type: ignore[method-assign]
+
+    assert results["lead"].allowed and results["worker"].allowed
+    assert {results["lead"].consumed_grant_ids, results["worker"].consumed_grant_ids} == {
+        (p1.grant_id,),
+        (p2.grant_id,),
+    }
+    assert service.store.get(p1.grant_id).uses_remaining == 0
+    assert service.store.get(p2.grant_id).uses_remaining == 0
+
+    # A third call now has no remaining person one-time grants and is refused.
+    third = service.decide(agent=lead, person=BOB, resolution=res, task_id="task-f4", operation_id="op-f4-third")
+    assert not third.allowed
+
+
+def test_f7_for_agent_type_validation_enforcement_and_priority_preference(world):
+    """F7: GrantV1.for_agent_type validates scope, blocks other agents, and is preferred over unbound grants."""
+
+    service, clock = world
+    user_bob = SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id)
+
+    # Validation: only a person's one-time access grant may set a non-blank for_agent_type.
+    with pytest.raises(ValueError, match="for_agent_type cannot be blank"):
+        GrantV1(
+            grant_id="bad-blank",
+            team_id=TEAM,
+            subject=user_bob,
+            target=GOOGLE,
+            level=READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-f7",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+            for_agent_type="   ",
+        )
+    with pytest.raises(ValueError, match="Only a person's one-time access grant"):
+        GrantV1(
+            grant_id="bad-task",
+            team_id=TEAM,
+            subject=user_bob,
+            target=GOOGLE,
+            level=READ,
+            lifetime=GrantLifetime.TASK,
+            task_id="task-f7",
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+            for_agent_type="BackgroundOperationsAgent",
+        )
+    with pytest.raises(ValueError, match="Only a person's one-time access grant"):
+        GrantV1(
+            grant_id="bad-agent-subject",
+            team_id=TEAM,
+            subject=BOA_TYPE,
+            target=GOOGLE,
+            level=READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-f7",
+            uses_remaining=1,
+            for_person_id=BOB.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+            for_agent_type="BackgroundOperationsAgent",
+        )
+
+    lead = AgentPrincipal("agent_lead", "TeamArchitect", "team_lead", TEAM, work_id="task-f7")
+    worker = AgentPrincipal("agent_boa", "BackgroundOperationsAgent", "worker", TEAM, work_id="task-f7")
+    service.grant_by_person(
+        ALICE,
+        spec(LEAD_TYPE, PORTAINER, WRITE, lifetime=GrantLifetime.UNTIL_REVOKED, for_person_id=BOB.person_id),
+    )
+    service.grant_by_person(
+        ALICE,
+        spec(BOA_TYPE, PORTAINER, WRITE, lifetime=GrantLifetime.TASK, task_id="task-f7", for_person_id=BOB.person_id),
+    )
+
+    # Create an OLDER general unbound person one-time grant, then a NEWER worker-bound person one-time grant.
+    unbound = service.grant_by_person(
+        ALICE,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=user_bob,
+            target=PORTAINER,
+            level=WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-f7",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+        ),
+    )
+    clock.now += timedelta(seconds=10)
+    bound_worker = service.grant_by_person(
+        ALICE,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=user_bob,
+            target=PORTAINER,
+            level=WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-f7",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+            created_at_utc=clock(),
+            for_agent_type=worker.agent_type,
+        ),
+    )
+    res = OperationResolutionV1(tool_id="http:portainer", operation="stacks.restart", level=WRITE, source="trusted")
+
+    # Worker prefers its own bound grant even though the unbound grant is older, leaving unbound intact for lead.
+    w_dec = service.decide(agent=worker, person=BOB, resolution=res, task_id="task-f7", operation_id="op-f7-w")
+    assert w_dec.allowed and w_dec.consumed_grant_ids == (bound_worker.grant_id,)
+    assert service.store.get(bound_worker.grant_id).uses_remaining == 0
+    assert service.store.get(unbound.grant_id).uses_remaining == 1
+
+    # Lead spends the remaining unbound grant (it could never have spent bound_worker).
+    l_dec = service.decide(agent=lead, person=BOB, resolution=res, task_id="task-f7", operation_id="op-f7-l")
+    assert l_dec.allowed and l_dec.consumed_grant_ids == (unbound.grant_id,)
+    assert service.store.get(unbound.grant_id).uses_remaining == 0

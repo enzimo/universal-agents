@@ -62,7 +62,7 @@ from access_control.entities import (
     agent_type_id,
     schedule_subject,
 )
-from access_control.people import PERSON_ROLE_ADMIN, is_administrator
+from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, is_administrator
 from access_control.standard_grants import is_standard_grant
 from access_catalog.catalog import change_operation, missing_operation
 from custom_messages.contracts.access_v2 import (
@@ -311,6 +311,10 @@ class AccessRequests:
     watcher: RequestWatcher | None = None
     # Change kind -> trusted code that applies it at the decision (see ChangeApplier).
     appliers: dict[str, ChangeApplier] = field(default_factory=dict)
+    # Optional live team-role lookup (from gateway memberships) so ``may_decide``
+    # checks whether ``request.person_id`` still holds reusable access using
+    # their current roles even before ``access_people`` syncs.
+    person_roles_of: Callable[[str], tuple[str, ...] | None] | None = None
 
     # -- watching ---------------------------------------------------------------
 
@@ -382,8 +386,10 @@ class AccessRequests:
         expires_at: datetime | None = None,
         delegation_depth: int = 0,
         for_person_id: str | None = None,
+        for_agent_type: str | None = None,
     ) -> GrantV1:
         task_bound = lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME}
+        bound_agent = str(for_agent_type or "").strip() or None
         return GrantV1(
             grant_id="new",
             team_id=self.service.team_id,
@@ -399,6 +405,11 @@ class AccessRequests:
             reason=reason,
             created_at_utc=self.service.clock(),
             for_person_id=for_person_id if subject.kind is not SubjectKind.USER else None,
+            for_agent_type=(
+                bound_agent
+                if subject.kind is SubjectKind.USER and lifetime is GrantLifetime.ONE_TIME
+                else None
+            ),
         )
 
     def approval_specs(
@@ -410,6 +421,7 @@ class AccessRequests:
         expires_at: datetime | None,
         granted_by: SubjectRefV1,
         hand_on: bool = False,
+        person_lacks_access: bool | None = None,
     ) -> list[GrantV1]:
         """The grants approving an access request creates, main holder first ("access follows the work").
 
@@ -435,7 +447,13 @@ class AccessRequests:
         lasting = lifetime not in TASK_BOUND_LIFETIMES
         is_lead = request.requester_agent_type == self.lead_agent_type
 
-        def grant(subject: SubjectRefV1, when: GrantLifetime, *, depth: int = 0) -> GrantV1:
+        def grant(
+            subject: SubjectRefV1,
+            when: GrantLifetime,
+            *,
+            depth: int = 0,
+            for_agent_type: str | None = None,
+        ) -> GrantV1:
             return self._spec(
                 subject=subject,
                 target=request.target,
@@ -447,6 +465,7 @@ class AccessRequests:
                 reason=reason,
                 expires_at=expires_at,
                 for_person_id=request.person_id,
+                for_agent_type=for_agent_type,
                 delegation_depth=depth,
             )
 
@@ -461,8 +480,15 @@ class AccessRequests:
             specs = [grant(self.lead().type_subject(), lifetime, depth=1)]
             if request.work_id:
                 specs.append(grant(request.subject, GrantLifetime.TASK))
-        if request.person_lacks_access and request.person_id:
-            specs.append(grant(SubjectRefV1(kind=SubjectKind.USER, id=request.person_id), lifetime))
+        include_person = request.person_lacks_access if person_lacks_access is None else person_lacks_access
+        if include_person and request.person_id:
+            specs.append(
+                grant(
+                    SubjectRefV1(kind=SubjectKind.USER, id=request.person_id),
+                    lifetime,
+                    for_agent_type=request.requester_agent_type if lifetime is GrantLifetime.ONE_TIME else None,
+                )
+            )
         return specs
 
     def access_beside(self, request: AccessRequestV1) -> tuple[SubjectRefV1 | None, list[GrantV1], list[GrantV1]]:
@@ -574,10 +600,28 @@ class AccessRequests:
         person_id = person.person_id if person else None
         # hand_on: only the team lead asks for access its workers' tasks can draw on.
         hand_on = hand_on and requester.agent_type == self.lead_agent_type
-        agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
+        # A one-time grant satisfies only another one-time ask (preventing
+        # duplicate Inbox requests before spending); asking for reusable access
+        # (task, until, until_revoked) must not short-circuit on a one-time grant.
+        allow_one_time = lifetime is GrantLifetime.ONE_TIME
+        agent_holds = self.service.holds(
+            requester,
+            target,
+            level,
+            task_id=work_id,
+            person_id=person_id,
+            include_one_time=allow_one_time,
+        ) and (
             not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
         )
-        person_holds_now = person is None or self.service.holds(person, target, level, task_id=work_id)
+        person_holds_now = person is None or self.service.holds(
+            person,
+            target,
+            level,
+            task_id=work_id,
+            agent_type=requester.agent_type,
+            include_one_time=allow_one_time,
+        )
         if agent_holds and person_holds_now:
             return RequestOutcome(
                 f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
@@ -796,7 +840,12 @@ class AccessRequests:
 
         target, level = self.change_target(proposal.kind)
         agent_holds = self.service.holds(
-            requester, target, level, task_id=requester.work_id, person_id=person.person_id if person else None
+            requester,
+            target,
+            level,
+            task_id=requester.work_id,
+            person_id=person.person_id if person else None,
+            include_one_time=False,
         )
         person_holds = person is None or self.service.holds(
             person, target, level, task_id=requester.work_id, include_one_time=False
@@ -869,34 +918,58 @@ class AccessRequests:
         )
         return request
 
+    def _subject_person_holds_reusable(self, request: AccessRequestV1, viewer: PersonPrincipal) -> bool:
+        """Whether ``request.person_id`` currently holds reusable access to the requested target."""
+
+        assert request.person_id is not None
+        if viewer.person_id == request.person_id:
+            subject = viewer
+        else:
+            roles: tuple[str, ...] | None = None
+            if self.person_roles_of is not None:
+                roles = self.person_roles_of(request.person_id)
+                if not roles:
+                    return False
+            else:
+                stored = self.service.store.team_person(self.service.team_id, request.person_id)
+                if stored is not None:
+                    if not stored.roles:
+                        return False
+                    roles = stored.roles
+                else:
+                    roles = (PERSON_ROLE_MEMBER,)
+            subject = PersonPrincipal(request.person_id, self.service.team_id, roles)
+        return self.service.holds(
+            subject, request.target, request.level, task_id=request.work_id, include_one_time=False
+        )
+
     def may_decide(self, person: PersonPrincipal, request: AccessRequestV1) -> bool:
         """Who decides a request (decision D13: people authorize their own work).
 
         - A staged change: its owner, or anyone who could give the level
           (administrators for team and platform kinds).
-        - Access for work for a person who holds it themselves: only that
-          person. What an agent may do for someone is theirs to authorize;
+        - Access for work for a person who still holds reusable access: only
+          that person. What an agent may do for someone is theirs to authorize;
           an administrator does not decide it for them.
-        - Access the person lacks, and work for nobody: anyone who could give
-          it (administrators for team targets); approving then gives the
-          person the access too.
+        - Access the person lacks (including when they no longer hold reusable
+          access while the request waits), and work for nobody: anyone who
+          could give it (administrators for team targets); approving then gives
+          the person the access too.
         """
 
+        work_id = request.work_id
         if request.change is not None and request.change.owner_person_id == person.person_id:
             return True
         if request.kind is AccessRequestKind.ACCESS and request.person_id and not request.person_lacks_access:
-            if request.person_id != person.person_id:
-                return False
-            return self.service.holds(
-                person, request.target, request.level, task_id=request.task_id, include_one_time=False
-            )
+            if self._subject_person_holds_reusable(request, person):
+                return request.person_id == person.person_id
         if self.service.person_owned(request.target.id):
             # A person's own tool belongs to the person the request is for,
             # never to the reviewer (``AccessService.person_owner``).
             return bool(request.person_id) and self.service.may_give(
-                person, request.target, request.level, task_id=request.task_id, for_person_id=request.person_id
+                person, request.target, request.level, task_id=work_id, for_person_id=request.person_id
             )
-        return self.service.may_give(person, request.target, request.level, task_id=request.task_id)
+        return self.service.may_give(person, request.target, request.level, task_id=work_id)
 
     def may_change_directly(self, person: PersonPrincipal, kind: str) -> bool:
         """Whether a person may make a change of this kind in the gateway's own controls.
@@ -995,7 +1068,9 @@ class AccessRequests:
         if not self.may_decide(reviewer, request):
             raise HandDownRefused(
                 "Only the person this work is for decides this request."
-                if request.person_id and not request.person_lacks_access
+                if request.person_id
+                and not request.person_lacks_access
+                and self._subject_person_holds_reusable(request, reviewer)
                 else "Only someone who can give this access decides this request."
             )
         if choice is not AccessReviewChoice.DENY and before_work_ids(request):
@@ -1222,6 +1297,9 @@ class AccessRequests:
         level = AccessLevel.READ if choice is AccessReviewChoice.APPROVE_READ else request.level
         lifetime, expires_at = self._chosen_lifetime(request, choice, keep, decided.keep_hours)
         reviewer_ref = SubjectRefV1(kind=SubjectKind.USER, id=reviewer.person_id)
+        person_needs_grant = request.person_lacks_access or (
+            bool(request.person_id) and not self._subject_person_holds_reusable(request, reviewer)
+        )
         specs = self.approval_specs(
             request,
             level=level,
@@ -1229,6 +1307,7 @@ class AccessRequests:
             expires_at=expires_at,
             granted_by=reviewer_ref,
             hand_on=decided.hand_on is not False,
+            person_lacks_access=person_needs_grant,
         )
         return self._give_specs(request, reviewer, specs)
 

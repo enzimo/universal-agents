@@ -117,7 +117,7 @@ _TARGET_NARROWNESS: dict[TargetKind, int] = {
     TargetKind.TOOL: 2,
     TargetKind.TOOL_SET: 3,
 }
-_GrantPriority = tuple[int, int, int, int, datetime, datetime, str]
+_GrantPriority = tuple[int, int, int, int, int, datetime, datetime, str]
 
 
 @dataclass(frozen=True)
@@ -315,6 +315,8 @@ class AccessService:
         now: datetime,
         task_id: str | None,
         person_id: str | None,
+        agent_type: str | None = None,
+        include_one_time: bool = True,
         depth: int = 0,
         operation_id: str | None = None,
         use_scope: GrantUseScope | None = None,
@@ -326,6 +328,12 @@ class AccessService:
         # Decision D13: a grant for one person's work is valid only while the
         # task works for that person.
         if grant.for_person_id is not None and grant.for_person_id != person_id:
+            return False
+        # A person_lacks_access one-time grant belongs to the requesting agent
+        # type's call, so another agent in the same request cannot spend it.
+        if grant.for_agent_type is not None and grant.for_agent_type != agent_type:
+            return False
+        if not include_one_time and grant.uses_remaining is not None:
             return False
         if grant.expires_at_utc is not None and now >= grant.expires_at_utc:
             return False
@@ -356,6 +364,8 @@ class AccessService:
             now=now,
             task_id=parent.task_id or task_id,
             person_id=person_id,
+            agent_type=agent_type,
+            include_one_time=include_one_time,
             depth=depth + 1,
         )
 
@@ -384,6 +394,8 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None = None,
+        agent_type: str | None = None,
+        include_one_time: bool = True,
         now: datetime | None = None,
         operation_id: str | None = None,
         use_scope: GrantUseScope | None = None,
@@ -394,11 +406,14 @@ class AccessService:
 
         For an agent, ``person_id`` is the person its task works for (None for
         work for nobody): grants for another person's work are left out
-        (decision D13). A person's own grants never name a person to work for.
+        (decision D13). A person's own grants never name a person to work for;
+        when ``agent_type`` is given, a person's one-time grant bound to a
+        requesting agent type counts only for that agent type.
         Agents' grants come from ``agent_grants``, which also applies where
         an agent's access comes from ("access follows the work").
         ``operation_id`` (one tool call, see ``decide``) keeps a used-up grant
-        valid for the call that took its use.
+        valid for the call that took its use. Set ``include_one_time=False``
+        to exclude limited-use grants (blocks are always kept).
         """
 
         moment = now or self.clock()
@@ -412,6 +427,8 @@ class AccessService:
                 now=moment,
                 task_id=task_id,
                 person_id=person_id,
+                agent_type=agent_type,
+                include_one_time=include_one_time,
                 operation_id=operation_id,
                 use_scope=use_scope,
                 require_unclaimed_broker=require_unclaimed_broker,
@@ -425,6 +442,8 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None,
+        agent_type: str | None = None,
+        include_one_time: bool = True,
         operation_id: str | None = None,
         use_scope: GrantUseScope | None = None,
         require_unclaimed_broker: bool = False,
@@ -437,6 +456,7 @@ class AccessService:
                 principal,
                 task_id=task_id,
                 person_id=person_id,
+                include_one_time=include_one_time,
                 operation_id=operation_id,
                 use_scope=use_scope,
                 require_unclaimed_broker=require_unclaimed_broker,
@@ -445,6 +465,8 @@ class AccessService:
         return self.valid_grants(
             principal.subjects(),
             task_id=task_id,
+            agent_type=agent_type,
+            include_one_time=include_one_time,
             operation_id=operation_id,
             use_scope=use_scope,
             require_unclaimed_broker=require_unclaimed_broker,
@@ -457,6 +479,7 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None,
+        include_one_time: bool = True,
         now: datetime | None = None,
         operation_id: str | None = None,
         use_scope: GrantUseScope | None = None,
@@ -485,6 +508,7 @@ class AccessService:
                 agent.subjects(),
                 task_id=task_id,
                 person_id=person_id,
+                include_one_time=include_one_time,
                 now=now,
                 operation_id=operation_id,
                 use_scope=use_scope,
@@ -528,6 +552,7 @@ class AccessService:
             self.valid_grants(
                 person.subjects(),
                 task_id=task_id,
+                agent_type=agent.agent_type,
                 operation_id=operation_id,
                 use_scope=use_scope,
             ),
@@ -594,6 +619,7 @@ class AccessService:
         person_id: str | None,
         operation_id: str | None = None,
         *,
+        include_one_time: bool = True,
         use_scope: GrantUseScope | None = None,
         require_unclaimed_broker: bool = False,
         allowed_operations: Iterable[str] | None = None,
@@ -602,6 +628,7 @@ class AccessService:
             agent,
             task_id=task_id,
             person_id=person_id,
+            include_one_time=include_one_time,
             operation_id=operation_id,
             use_scope=use_scope,
             require_unclaimed_broker=require_unclaimed_broker,
@@ -628,6 +655,8 @@ class AccessService:
         task_id: str | None,
         operation_id: str | None = None,
         *,
+        agent_type: str | None = None,
+        include_one_time: bool = True,
         use_scope: GrantUseScope | None = None,
         require_unclaimed_broker: bool = False,
         allowed_operations: Iterable[str] | None = None,
@@ -635,6 +664,8 @@ class AccessService:
         grants = self.valid_grants(
             person.subjects(),
             task_id=task_id,
+            agent_type=agent_type,
+            include_one_time=include_one_time,
             operation_id=operation_id,
             use_scope=use_scope,
             require_unclaimed_broker=require_unclaimed_broker,
@@ -663,6 +694,7 @@ class AccessService:
         resolution: OperationResolutionV1,
         task_id: str | None,
         hand_on_for_task: bool = False,
+        include_one_time: bool = True,
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
         use_scope: GrantUseScope | None = None,
@@ -704,6 +736,7 @@ class AccessService:
                 task_id,
                 _person_id(person),
                 operation_id,
+                include_one_time=include_one_time,
                 use_scope=use_scope,
                 require_unclaimed_broker=require_unclaimed_broker,
                 allowed_operations=allowed_operations,
@@ -723,6 +756,7 @@ class AccessService:
                     task_id,
                     _person_id(person),
                     operation_id,
+                    include_one_time=include_one_time,
                     use_scope=use_scope,
                     require_unclaimed_broker=require_unclaimed_broker,
                     allowed_operations=allowed_operations,
@@ -760,6 +794,8 @@ class AccessService:
                 resolution,
                 task_id,
                 operation_id,
+                agent_type=agent.agent_type if agent is not None else None,
+                include_one_time=include_one_time,
                 use_scope=use_scope,
                 require_unclaimed_broker=require_unclaimed_broker,
                 allowed_operations=allowed_operations,
@@ -864,6 +900,27 @@ class AccessService:
             operation=operation,
         )
 
+    def _build_use_scopes(
+        self,
+        minimized: tuple[_EvaluatedDecision, ...],
+        *,
+        agent: AgentPrincipal | None,
+        person: PersonPrincipal | None,
+        task_id: str | None,
+    ) -> dict[str, GrantUseScope]:
+        use_scopes: dict[str, GrantUseScope] = {}
+        for item in minimized:
+            for grant_id in item.to_consume:
+                if grant_id not in use_scopes:
+                    use_scopes[grant_id] = self._use_scope(
+                        agent=agent,
+                        person=person,
+                        task_id=task_id,
+                        tool_id=item.decision.tool_id,
+                        operation=item.decision.operation,
+                    )
+        return use_scopes
+
     def _commit_evaluated(
         self,
         evaluated: tuple[_EvaluatedDecision, ...],
@@ -878,37 +935,41 @@ class AccessService:
         claim_broker_use: bool = False,
         allowed_operations: Iterable[str] | None = None,
     ) -> tuple[AccessDecisionV1, ...]:
-        """Consume (or verify held) all selected one-time grants on both sides in one write, then record."""
+        """Consume (or verify held) all selected one-time grants on both sides in one write, then record.
+
+        When a concurrent call wins a non-held one-time grant between Cedar
+        evaluation and ``store.consume_all``, exclude that grant and re-cover
+        from the remaining candidate grants already matched by Cedar before
+        refusing.
+        """
 
         denied_item = next((item for item in evaluated if not item.decision.allowed), None)
         if denied_item is not None:
             return (self._finish(denied_item.decision, agent, person, task_id),)
-        minimized = _minimize_batch_consumption(evaluated, held_ids_loader) if consume else evaluated
-        to_consume = (
-            tuple(dict.fromkeys(grant_id for item in minimized for grant_id in item.to_consume))
-            if consume
-            else ()
-        )
-        if to_consume:
+        current = evaluated
+        excluded: set[str] = set()
+        while True:
+            minimized = _minimize_batch_consumption(current, held_ids_loader) if consume else current
+            to_consume = (
+                tuple(dict.fromkeys(grant_id for item in minimized for grant_id in item.to_consume))
+                if consume
+                else ()
+            )
+            if not to_consume:
+                return self._record_allowed(
+                    minimized, consume=consume, agent=agent, person=person, task_id=task_id
+                )
+            held = held_ids_loader()
             if before_consume is not None:
-                held = held_ids_loader()
                 pending = frozenset(grant_id for grant_id in to_consume if grant_id not in held)
                 refusal = before_consume(pending)
                 if refusal is not None:
                     return (self._finish(refusal, agent, person, task_id),)
-            use_scopes: dict[str, GrantUseScope] | None = None
-            if operation_id is not None:
-                use_scopes = {}
-                for item in minimized:
-                    for grant_id in item.to_consume:
-                        if grant_id not in use_scopes:
-                            use_scopes[grant_id] = self._use_scope(
-                                agent=agent,
-                                person=person,
-                                task_id=task_id,
-                                tool_id=item.decision.tool_id,
-                                operation=item.decision.operation,
-                            )
+            use_scopes = (
+                self._build_use_scopes(minimized, agent=agent, person=person, task_id=task_id)
+                if operation_id is not None
+                else None
+            )
             try:
                 _newly_consumed, kept = self.store.consume_all(
                     to_consume,
@@ -919,14 +980,21 @@ class AccessService:
                     allowed_operations=allowed_operations,
                 )
             except AccessStoreConflict as exc:
+                lost_id = exc.grant_id
+                if lost_id and lost_id not in held and lost_id not in excluded:
+                    excluded.add(lost_id)
+                    fallback = _drop_grant_candidate(current, lost_id)
+                    if fallback is not None:
+                        current = fallback
+                        continue
                 refusal = self._already_used_decision(
-                    self._conflict_item(minimized, exc.grant_id).decision, exc
+                    self._conflict_item(minimized, lost_id).decision, exc
                 )
                 return (self._finish(refusal, agent, person, task_id),)
             self._log_kept_uses(kept, operation_id)
-        return self._record_allowed(
-            minimized, consume=consume, agent=agent, person=person, task_id=task_id
-        )
+            return self._record_allowed(
+                minimized, consume=consume, agent=agent, person=person, task_id=task_id
+            )
 
     def _held_ids_loader(
         self,
@@ -1024,6 +1092,7 @@ class AccessService:
         task_id: str | None,
         consume: bool = True,
         hand_on_for_task: bool = False,
+        include_one_time: bool = True,
         operation_id: str | None = None,
         claim_broker_use: bool = False,
         allowed_source_operations: Iterable[str] | None = None,
@@ -1077,6 +1146,7 @@ class AccessService:
             resolution=resolution,
             task_id=task_id,
             hand_on_for_task=hand_on_for_task,
+            include_one_time=include_one_time,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
             use_scope=use_scope,
@@ -1287,7 +1357,7 @@ class AccessService:
         if child is None or person is None:
             return False
         grants = self.agent_grants(agent, task_id=task_id, person_id=person.person_id)
-        return self.holds(person, target, level, task_id=task_id) and self.holds(
+        return self.holds(person, target, level, task_id=task_id, agent_type=agent.agent_type) and self.holds(
             agent, target, level, task_id=task_id, person_id=person.person_id, grants=[*grants, child]
         )
 
@@ -1551,6 +1621,7 @@ class AccessService:
             self.valid_grants(
                 person.subjects(),
                 task_id=task_id,
+                agent_type=agent.agent_type if agent is not None else None,
                 operation_id=operation_id,
                 use_scope=use_scope,
             )
@@ -1787,15 +1858,18 @@ class AccessService:
         *,
         task_id: str | None,
         person_id: str | None = None,
+        agent_type: str | None = None,
         grants: list[GrantV1] | None = None,
         include_one_time: bool = True,
     ) -> bool:
         """Whether the agent or person may already use the whole target at the level.
 
         For an agent, ``person_id`` is the person its task works for (decision
-        D13). Pass ``grants`` (from ``valid_grants``) when checking many
-        targets at once. Set ``include_one_time=False`` to count only reusable
-        grants (``uses_remaining is None``) and built-in permits.
+        D13). For a person, ``agent_type`` identifies which agent acts for them
+        so agent-bound one-time person grants count only for that agent. Pass
+        ``grants`` (from ``valid_grants``) when checking many targets at once.
+        Set ``include_one_time=False`` to count only reusable grants
+        (``uses_remaining is None``) and built-in permits.
         """
 
         owner_hint = principal.person_id if isinstance(principal, PersonPrincipal) else person_id
@@ -1807,7 +1881,13 @@ class AccessService:
         evaluated_grants = (
             grants
             if grants is not None
-            else self._principal_grants(principal, task_id=task_id, person_id=person_id)
+            else self._principal_grants(
+                principal,
+                task_id=task_id,
+                person_id=person_id,
+                agent_type=agent_type,
+                include_one_time=include_one_time,
+            )
         )
         if not include_one_time:
             evaluated_grants = [
@@ -1935,7 +2015,11 @@ class AccessService:
     ) -> tuple[list[GrantV1], list[GrantV1]]:
         person_id = person.person_id if person else None
         agent_grants = self._principal_grants(agent, task_id=task_id, person_id=person_id)
-        person_grants = self.valid_grants(person.subjects(), task_id=task_id) if person is not None else []
+        person_grants = (
+            self.valid_grants(person.subjects(), task_id=task_id, agent_type=agent.agent_type)
+            if person is not None
+            else []
+        )
         return agent_grants, person_grants
 
     def _folder_allowance_sides(
@@ -2637,14 +2721,17 @@ def _one_time_grant_priority(grant: GrantV1, held_ids: frozenset[str]) -> _Grant
     """Deterministic preference order when multiple one-time grants allow a side.
 
     Lower tuple wins: grants already held by this call's ``operation_id`` first
-    (zero new uses spent), then lowest access level (preserving higher-privilege
-    one-time grants), then narrowest target (deepest folder first), then
-    soonest-expiring, then oldest (FIFO), then grant id.
+    (zero new uses spent), then person grants bound to this requesting agent
+    type (preserving general unbound person grants), then lowest access level
+    (preserving higher-privilege one-time grants), then narrowest target
+    (deepest folder first), then soonest-expiring, then oldest (FIFO), then
+    grant id.
     """
 
     folder_depth = -grant.target.id.count("/") if grant.target.kind is TargetKind.FOLDER else 0
     return (
         0 if grant.grant_id in held_ids else 1,
+        0 if grant.for_agent_type is not None else 1,
         grant.level.rank,
         _TARGET_NARROWNESS.get(grant.target.kind, 4),
         folder_depth,
@@ -2877,6 +2964,38 @@ def _assign_item_cover(
         side_requirements=item.side_requirements,
         has_active_one_time_folder_grant=item.has_active_one_time_folder_grant,
     )
+
+
+def _drop_grant_candidate(
+    evaluated: tuple[_EvaluatedDecision, ...],
+    lost_grant_id: str,
+) -> tuple[_EvaluatedDecision, ...] | None:
+    """Remove ``lost_grant_id`` from every side requirement, or return None if any side has no alternative."""
+
+    updated: list[_EvaluatedDecision] = []
+    removed_any = False
+    for item in evaluated:
+        if not item.side_requirements:
+            updated.append(item)
+            continue
+        new_reqs: list[_SideRequirement] = []
+        for req in item.side_requirements:
+            filtered = tuple((gid, prio) for gid, prio in req.grant_priorities if gid != lost_grant_id)
+            if len(filtered) != len(req.grant_priorities):
+                removed_any = True
+            if not filtered:
+                return None
+            new_reqs.append(_SideRequirement(grant_priorities=filtered))
+        new_consume = tuple(dict.fromkeys(req.grant_priorities[0][0] for req in new_reqs))
+        updated.append(
+            _EvaluatedDecision(
+                decision=item.decision,
+                to_consume=new_consume,
+                side_requirements=tuple(new_reqs),
+                has_active_one_time_folder_grant=item.has_active_one_time_folder_grant,
+            )
+        )
+    return tuple(updated) if removed_any else None
 
 
 def _minimize_batch_consumption(

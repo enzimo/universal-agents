@@ -2845,9 +2845,17 @@ exact agent, task, and person scope). When a side is already covered by an
 unlimited or standard grant, no one-time grant is spent on that side; when
 checks in one call rely on one-time grants on either or both sides (including
 folder and D15 share checks), `AccessService.decide_all` selects one minimal
-cover across both sides (preferring grants already held by `operation_id`, so a
-shared `TEAM` one-time grant spends one use rather than two) and commits all
-needed uses atomically or rolls back every use on refusal or conflict.
+cover across both sides (preferring grants already held by `operation_id`, then
+agent-bound person grants carrying `GrantV1.for_agent_type` before general
+unbound person grants, so a shared `TEAM` one-time grant spends one use rather
+than two) and commits all needed uses atomically or rolls back every use on
+refusal or conflict. When a concurrent call wins a non-held one-time grant
+between evaluation and `consume_all`, `_commit_evaluated` excludes that grant
+and re-covers from any remaining candidate grants already matched by Cedar
+before refusing. A person's one-time grant created when an administrator
+approves an agent's request (`person_lacks_access`) records
+`GrantV1.for_agent_type` so another agent on the same request cannot spend the
+requester's approval.
 
 When one tool call needs more than one access decision — `shell` or `python_env`
 running with `code:unconfined`, `resolve_after_action_report_review` saving a
@@ -2862,8 +2870,9 @@ required check into one `AccessService.decide_all` call through
 and state checks the tool runs first, running the real `ExecutionAccessGuard`
 and local invalid-path refusal via `before_consume` projected past pending
 spends on both sides whenever one-time grants would be consumed and exact
-inputs can be built — so held-access jobs and SSH sessions resting only on a
-one-time agent or person grant are refused before anything is spent —
+inputs can be built — with `ExecutionAccessGuard._decide_for_holder` passing
+`include_one_time=False` so held-access jobs and SSH sessions resting on any
+number of one-time agent or person grants are refused before anything is spent —
 and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
 primary/extra checks would spend a one-time grant or an active one-time
 folder/file grant exists for the task). A refused secondary decision or invalid
@@ -3063,11 +3072,17 @@ event), so replacing never cuts off a worker; this relaxes "grants are
 immutable" for `parent_grant_id` only. A grant an existing one covers is not stored, except that a finite-use one-time
 grant (`uses_remaining is not None`) never covers another grant in
 `grant_covers` so concurrent approved one-time grants each keep their own use
-while reusable grants still replace them. Request routing (`AccessRequests.submit`,
-`may_decide`, `submit_change`) counts only reusable person grants when deciding
-whether the person already holds access (while `submit`'s "already held"
-short-circuit still counts unspent one-time grants so asking twice before using
-an approval does not open a duplicate Inbox request). Grants neither covers stay
+while reusable grants still replace them. Request routing (`AccessRequests.submit`, `may_decide`, `submit_change`) checks
+`request.work_id` and counts only reusable grants (`include_one_time=False`)
+when deciding `person_lacks_access`, who may decide, and whether held-access
+staged changes apply without an Inbox review (both agent and person sides). In
+`submit`, the "already held" short-circuit counts unspent one-time grants only
+for `one_time` requests (so asking twice before using a one-time approval does
+not open a duplicate Inbox request, while asking for `task`, `until`, or
+`until_revoked` after a `held_access` refusal creates a real request). In
+`may_decide`, if a waiting request's person no longer holds reusable access,
+routing falls back to someone who `may_give` (an administrator) so every waiting
+request can still be approved (granting the person too) or denied. Grants neither covers stay
 side by side (lasting access plus a step-up for one task). The plan runs after the store's write lock is taken
 (`AccessRepository.store_planned`, `approve_pending`, `apply_together`), so of
 two grants stored at once the second sees the first: before 2026-10-17 two

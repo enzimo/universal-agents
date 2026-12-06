@@ -173,3 +173,42 @@ def test_concurrent_one_time_grants_keep_each_use_while_reusable_grant_replaces_
     upgraded = plan_grants([reusable], [first, second], tools_in_set)
     assert [item.grant_id for item in upgraded.new] == ["task-grant"]
     assert upgraded.replaced == {"once-1": "task-grant", "once-2": "task-grant"}
+
+
+def test_for_agent_type_bound_person_one_time_grants_stay_distinct_and_reusable_replaces_them() -> None:
+    user = SubjectRefV1(kind=SubjectKind.USER, id="member-1")
+    g_lead = grant(
+        "p-lead",
+        AccessLevel.READ,
+        subject=user,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+        uses_remaining=1,
+        for_person_id=None,
+        for_agent_type="TeamArchitect",
+    )
+    g_worker = grant(
+        "p-worker",
+        AccessLevel.READ,
+        subject=user,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+        uses_remaining=1,
+        for_person_id=None,
+        for_agent_type="WebResearchAgent",
+    )
+    both = plan_grants([g_worker], [g_lead], tools_in_set)
+    assert [item.grant_id for item in both.new] == ["p-worker"]
+    assert both.replaced == {} and both.covered == {}
+
+    reusable = grant(
+        "p-task",
+        AccessLevel.READ,
+        subject=user,
+        lifetime=GrantLifetime.TASK,
+        task_id="task-1",
+        for_person_id=None,
+    )
+    upgraded = plan_grants([reusable], [g_lead, g_worker], tools_in_set)
+    assert [item.grant_id for item in upgraded.new] == ["p-task"]
+    assert upgraded.replaced == {"p-lead": "p-task", "p-worker": "p-task"}

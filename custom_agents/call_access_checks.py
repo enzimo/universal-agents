@@ -39,8 +39,8 @@ the pre-tool hook runs:
 - Folder-level second decisions: every file-using tool that calls
   ``custom_tools.file_access`` (including ``upload_execution_ssh_bundle``'s
   ``paths_json`` workspace bundle reads). When the tool's primary operation (or
-  an extra operation check) would spend a one-time grant, or when the agent
-  holds an unspent one-time folder/file grant for the task,
+  an extra operation check) would spend a one-time grant, or when either side
+  (agent or person) holds an unspent one-time folder/file grant for the task,
   ``AccessService.decide_all`` evaluates these folder checks lazily via
   ``extra_checks_if_consuming`` so all one-time grants across operations and
   folders commit atomically under the call's ``operation_id`` or stay unspent
@@ -1247,8 +1247,8 @@ def folder_checks_for_call(
 
     Called lazily from ``AccessService.decide_all(..., extra_checks_if_consuming=...)``
     only when authorization is on and either primary checks would spend a
-    one-time grant or the agent holds an unspent one-time folder/file grant for
-    the task. When a tool operates inside a subtree beneath a predicted folder
+    one-time grant or either side (agent or person) holds an unspent one-time
+    folder/file grant for the task. When a tool operates inside a subtree beneath a predicted folder
     (such as ``python_envs/<slug>/``), blocks on the predicted folder or its
     parents are caught here before spending any one-time grant; blocks strictly
     below the predicted folder are caught only by the in-tool decision, which
