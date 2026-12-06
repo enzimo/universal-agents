@@ -837,6 +837,44 @@ class TeamAccessDecisionService:
             if fact_entry is not None:
                 entries_to_commit.append(fact_entry)
 
+        # A4: Notify the gateway edge with access.review(closed, reason='withdrawn') so the Inbox card closes.
+        edge_id: Optional[str] = None
+        if task_id_for_fact:
+            custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, task_id_for_fact)
+            if custody_row is not None:
+                root_row = (
+                    custody_row
+                    if custody_row.task_id == custody_row.root_task_id
+                    else await asyncio.to_thread(
+                        self._custody_repository.get, self._team_id, custody_row.root_task_id
+                    )
+                )
+                if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id:
+                    edge_id = str(root_row.requester_id).strip() or None
+        if edge_id:
+            entries_to_commit.append(
+                outbox.prepare_entry(
+                    kind="access.review",
+                    team=self._team_id,
+                    body={
+                        "request_id": request.request_id,
+                        "state": {"type": "closed", "reason": "withdrawn"},
+                    },
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "edge",
+                        "id": edge_id,
+                    },
+                    agent=None,
+                    authority=None,
+                    correlation={
+                        "request_id": request.request_id,
+                        "task_id": task_id_for_fact,
+                    },
+                )
+            )
+
         if not entries_to_commit:
             return 0
         stored_entries = await asyncio.to_thread(

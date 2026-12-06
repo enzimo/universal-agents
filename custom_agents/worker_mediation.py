@@ -445,11 +445,11 @@ def _resolve_person_route_for_relay(
     if callable(get_info):
         info = get_info(root_task_id)
         if info is not None:
-            meta = getattr(info, "msg_meta", None)
+            meta = getattr(info, "meta", None) or getattr(info, "msg_meta", None)
             gw = getattr(meta, "gateway_context", None) if meta is not None else None
             delivery_ref = str(getattr(gw, "delivery_ref", "") or "").strip()
             conversation_id = str(getattr(meta, "conversation_id", "") or "").strip() or None
-            header = getattr(info, "msg_header", None)
+            header = getattr(info, "header", None) or getattr(info, "msg_header", None)
             raw_reply = str(getattr(header, "response_routing_key", "") or "").strip()
             if raw_reply.startswith("edge:") and delivery_ref:
                 return raw_reply[len("edge:") :], delivery_ref, conversation_id
