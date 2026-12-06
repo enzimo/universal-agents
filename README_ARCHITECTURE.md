@@ -2837,14 +2837,17 @@ the model step's message, the block's position in that step — or
 `script:<parent_idx>` for inner `run_tool_script` calls — and the tool use id,
 so two sibling calls in one step stay distinct even if a model server repeats
 `toolUseId`; or an ephemeral per-call id when no unambiguous model step exists),
-and the store records every spent grant with that id in
-one all-or-nothing transaction (`access_grant_uses`, `AccessRepository.consume`
-and `AccessRepository.consume_all`). When a check is already covered by an
-unlimited or standard grant on the agent side, no one-time grant is spent; when
-multiple checks in one call rely on one-time grants, `AccessService.decide_all`
-selects one minimal cover (preferring grants already held by `operation_id`) and
-commits all needed uses atomically or rolls back every use on refusal or
-conflict.
+and the store records every spent grant on both sides (agent and person) with
+that id in one all-or-nothing transaction (`access_grant_uses`,
+`AccessRepository.consume` and `AccessRepository.consume_all`, with
+`_use_row_matches_scope` binding person-side and agent-side rows to their
+exact agent, task, and person scope). When a side is already covered by an
+unlimited or standard grant, no one-time grant is spent on that side; when
+checks in one call rely on one-time grants on either or both sides (including
+folder and D15 share checks), `AccessService.decide_all` selects one minimal
+cover across both sides (preferring grants already held by `operation_id`, so a
+shared `TEAM` one-time grant spends one use rather than two) and commits all
+needed uses atomically or rolls back every use on refusal or conflict.
 
 When one tool call needs more than one access decision — `shell` or `python_env`
 running with `code:unconfined`, `resolve_after_action_report_review` saving a
@@ -2858,7 +2861,9 @@ required check into one `AccessService.decide_all` call through
 `code:unconfined` and `fn:knowledge` are added only after the same cheap input
 and state checks the tool runs first, running the real `ExecutionAccessGuard`
 and local invalid-path refusal via `before_consume` projected past pending
-spends whenever one-time grants would be consumed and exact inputs can be built,
+spends on both sides whenever one-time grants would be consumed and exact
+inputs can be built — so held-access jobs and SSH sessions resting only on a
+one-time agent or person grant are refused before anything is spent —
 and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
 primary/extra checks would spend a one-time grant or an active one-time
 folder/file grant exists for the task). A refused secondary decision or invalid
@@ -2891,13 +2896,15 @@ checks, a later non-access failure (such as a command error or task stop) still
 uses up those one-time grants. For broker-backed `fn:execution_control` SSH
 tools (`custom_tools/broker_execution_ssh.py`), trusted runtime code carries
 the active hook call's `operation_id` (`call_operation_id`, never model-chosen)
-in the broker request context. `secure_tool_broker/access_gate.py` still
-evaluates Cedar fresh (blocks, revocations, levels, and person side) and
-claims a matching hook-held `access_grant_uses` row (bound to team, agent,
-task, person, tool, and allowed operation) at most once (`broker_claimed_at`),
-so one-time `fn:execution_control` grants spend once across hook and broker
-while mismatched, forged, or replayed ids cannot reuse a held use (and direct
-broker callers without a hook continue to be decided normally). Other broker
+in the broker request context. `secure_tool_broker/access_gate.py` still evaluates Cedar fresh (blocks,
+revocations, levels, and person side) and claims matching hook-held
+`access_grant_uses` rows on both sides (agent and person, bound to team, agent,
+task, person, tool, and allowed operation) in one `consume_all` transaction at
+most once (`broker_claimed_at`), so agent and person one-time
+`fn:execution_control` grants spend once across hook and broker while
+mismatched, forged, or replayed ids cannot reuse a held use (and direct broker
+callers without a hook continue to spend agent and person one-time grants once
+normally). Other broker
 actions are decided once at the broker gate without a hook call id. It skips calls the
 broker decides, Strands' structured-output tool (the turn answer), and names the
 agent has no tool for: nothing runs for those, and Strands answers "Unknown
@@ -3053,9 +3060,15 @@ tool for one person's work is one entry. A new grant that covers an existing
 one replaces it in the same transaction, and what was handed on from the old
 grant moves to the new one (`AccessRepository._replace_in`, a `grant_moved`
 event), so replacing never cuts off a worker; this relaxes "grants are
-immutable" for `parent_grant_id` only. A grant an existing one covers is not
-stored. Grants neither covers stay side by side (lasting access plus a step-up
-for one task). The plan runs after the store's write lock is taken
+immutable" for `parent_grant_id` only. A grant an existing one covers is not stored, except that a finite-use one-time
+grant (`uses_remaining is not None`) never covers another grant in
+`grant_covers` so concurrent approved one-time grants each keep their own use
+while reusable grants still replace them. Request routing (`AccessRequests.submit`,
+`may_decide`, `submit_change`) counts only reusable person grants when deciding
+whether the person already holds access (while `submit`'s "already held"
+short-circuit still counts unspent one-time grants so asking twice before using
+an approval does not open a duplicate Inbox request). Grants neither covers stay
+side by side (lasting access plus a step-up for one task). The plan runs after the store's write lock is taken
 (`AccessRepository.store_planned`, `approve_pending`, `apply_together`), so of
 two grants stored at once the second sees the first: before 2026-10-17 two
 first calls of one tool in one request could both store a task grant, and a

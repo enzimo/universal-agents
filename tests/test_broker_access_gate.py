@@ -1642,16 +1642,30 @@ def test_c03f_broker_ssh_and_direct_broker_spend_person_one_time_grant_once(tmp_
 
         # 3. Mismatched action, agent_id, or person_id cannot claim a person's hook-held row;
         #    the legitimate matching broker call still succeeds once.
-        g_person_scope = give(member_subject, "fn:execution_control")
+        #    Use a TEAM one-time grant plus reusable worker TASK grants for both MEMBER and
+        #    user-99 so the agent side passes for both people (without touching the TEAM grant)
+        #    and user-99 also loads the TEAM grant on the person side — isolating person_id
+        #    binding on op_scope's held row.
+        team_subject = SubjectRefV1(kind=SubjectKind.TEAM, id=TEST_TEAM)
+        give(
+            worker_subject,
+            "fn:execution_control",
+            lifetime=GrantLifetime.TASK,
+            uses=None,
+            for_person_id="user-99",
+        )
+        g_person_scope = give(team_subject, "fn:execution_control")
         op_scope = "tool_call:ssh-person-scope"
         with task_work("task-ssh-1"):
             set_agent_ref(ua_agent)
             try:
-                assert decide_call(
+                hook_scope = decide_call(
                     ua_agent, "open_execution_ssh_session", {"session_id": "s1"}, operation_id=op_scope
-                ).allowed
+                )
             finally:
                 set_agent_ref(None)
+        assert hook_scope is not None and hook_scope.allowed
+        assert hook_scope.consumed_grant_ids == (g_person_scope.grant_id,)
         # Wrong action (run instead of open) -> refused.
         assert not gate.check_broker_action(
             MANAGER,
@@ -1668,9 +1682,16 @@ def test_c03f_broker_ssh_and_direct_broker_spend_person_one_time_grant_once(tmp_
             {"session_id": "s1"},
             {**member_ctx, "agent_id": "agent-other-worker", "call_operation_id": op_scope},
         ).allowed
-        # Wrong person_id (another member with same work_id cannot claim MEMBER's row) -> refused.
-        other_signed = signed_task_token("user-99", team_id=TEST_TEAM, roles=("member",), root_task_id="task-ssh-other")
-        assert not gate.check_broker_action(
+        # Wrong person_id (another member with same agent_id, work_id, and shared TEAM grant
+        # cannot claim MEMBER's hook-held row; refused on the person side, not the agent side).
+        other_signed = signed_task_token(
+            "user-99",
+            team_id=TEST_TEAM,
+            roles=("member",),
+            root_task_id="task-ssh-1",
+            request_id=ua_agent.work_id,
+        )
+        wrong_person_res = gate.check_broker_action(
             MANAGER,
             "execution_ssh",
             "open_execution_ssh_session",
@@ -1678,11 +1699,13 @@ def test_c03f_broker_ssh_and_direct_broker_spend_person_one_time_grant_once(tmp_
             {
                 **member_ctx,
                 "canonical_user_id": "user-99",
-                "task_id": "task-ssh-other",
+                "task_id": "task-ssh-1",
                 "task_context": other_signed.model_dump(mode="json"),
                 "call_operation_id": op_scope,
             },
-        ).allowed
+        )
+        assert not wrong_person_res.allowed and wrong_person_res.reason_code == REASON_ACCESS_DENIED
+        assert "The person this task works for does not have" in wrong_person_res.message
         # Legitimate matching call claims the person's hook-held row once.
         assert gate.check_broker_action(
             MANAGER,
