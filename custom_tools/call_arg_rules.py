@@ -630,13 +630,16 @@ def screenshot_reaches_broker(
 ) -> bool:
     """Whether ``capture_web_screenshot`` arguments pass input checks and reach the broker."""
 
-    parsed_url = urlparse(str(url or "").strip())
-    if (
-        parsed_url.scheme not in {"http", "https"}
-        or not parsed_url.netloc
-        or parsed_url.username is not None
-        or parsed_url.password is not None
-    ):
+    try:
+        parsed_url = urlparse(str(url or "").strip())
+        if (
+            parsed_url.scheme not in {"http", "https"}
+            or not parsed_url.netloc
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+        ):
+            return False
+    except ValueError:
         return False
     try:
         strict_screenshot_viewport_dimension(width_px, field_name="width_px")

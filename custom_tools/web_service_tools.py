@@ -48,7 +48,7 @@ from custom_tools.call_arg_rules import (
     strict_screenshot_viewport_dimension,
 )
 from custom_tools.research_identity import ResearchIdentity, research_identity, result_folder_name
-from runtime_settings.services import CRAWL4AI_URL_SETTING, crawl4ai_base_url
+from runtime_settings.services import CRAWL4AI_URL_SETTING, configured_crawl4ai_base_url
 
 
 logger = logging.getLogger(__name__)
@@ -267,9 +267,10 @@ def _config_mapping(path: str) -> Dict[str, Any]:
 def _crawl4ai_settings() -> Dict[str, Any]:
     """Where the Crawl4AI server is; the broker adds its token (http:crawl4ai)."""
 
+    cfg = get_config()
     config = _config_mapping("web_services.crawl4ai")
     return {
-        "base_url": crawl4ai_base_url(config.get("base_url")),
+        "base_url": configured_crawl4ai_base_url(cfg),
         "timeout_seconds": _safe_float(
             os.getenv("CRAWL4AI_TIMEOUT_SECONDS", config.get("timeout_seconds")),
             default=120.0,

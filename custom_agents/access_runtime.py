@@ -680,6 +680,7 @@ def _decide_call_outcome(
     operation_id: str | None = None,
     from_hook: bool = False,
     selected_tool: Any = None,
+    tool_use_id: str | None = None,
 ) -> _CallDecisionOutcome | None:
     access = runtime_access(agent)
     catalog = access.catalog
@@ -721,6 +722,7 @@ def _decide_call_outcome(
         context_id=principal.work_id,
         task_id=task_id,
         selected_tool=selected_tool,
+        tool_use_id=tool_use_id,
     )
     folder_plan_box: list[PlannedFolderChecks] = []
     invalid_path_reason_code: list[str | None] = []
@@ -1880,6 +1882,7 @@ class AccessDecisionHook:
         # random id stays non-resumable while still letting this call's hook
         # and in-tool checks share one id.
         op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
         try:
             outcome = await asyncio.to_thread(
                 partial(
@@ -1887,6 +1890,7 @@ class AccessDecisionHook:
                     operation_id=op_id,
                     from_hook=True,
                     selected_tool=event.selected_tool,
+                    tool_use_id=tool_use_id,
                 ),
                 self.agent,
                 function,

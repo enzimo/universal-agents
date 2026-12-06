@@ -92,7 +92,7 @@ try:
 except ImportError:  # pragma: no cover - psycopg is installed in runtime environments
     _PsycopgError = None  # type: ignore[assignment]
 
-from access_catalog.catalog import ToolCatalog
+from access_catalog.catalog import FUNCTION_BACKING_BROKER_TOOLS, ToolCatalog
 from access_catalog.http_routes import classify_http_request
 from access_control import safe_open
 from access_control.decisions import (
@@ -105,6 +105,7 @@ from access_control.entities import AgentPrincipal, PersonPrincipal, operation_i
 from access_control.safe_open import UnsafePath
 from assistant_gateway.attachments import extract_attachment_paths
 from config_loader import get_config
+from custom_agents.tool_setup_runs import run_id_for
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessLevel,
@@ -191,8 +192,9 @@ from runtime_settings.instance_layout import (
     WorkspaceScope,
     workspace_scope,
 )
-from runtime_settings.services import crawl4ai_base_url
+from runtime_settings.services import configured_crawl4ai_base_url
 from storage.execution_control_repository import create_execution_control_repository
+from storage.tool_setup_run_repository import ToolSetupRunRepository
 
 logger = logging.getLogger(__name__)
 
@@ -1049,25 +1051,29 @@ def _broker_http_extra_op(
 def _exa_search_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if exa_search_input_error(args.get("query"), args.get("num_results")) is not None:
         return ()
-    return _broker_http_extra_op(catalog, "http:exa", "POST", EXA_SEARCH_URL)
+    return _broker_http_extra_op(catalog, FUNCTION_BACKING_BROKER_TOOLS["exa_search"], "POST", EXA_SEARCH_URL)
 
 
 def _exa_get_contents_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if not normalize_exa_urls(args.get("urls")):
         return ()
-    return _broker_http_extra_op(catalog, "http:exa", "POST", EXA_CONTENTS_URL)
+    return _broker_http_extra_op(catalog, FUNCTION_BACKING_BROKER_TOOLS["exa_get_contents"], "POST", EXA_CONTENTS_URL)
 
 
 def _brave_web_search_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if not brave_web_search_reaches_broker(args.get("query"), args.get("safesearch", "moderate")):
         return ()
-    return _broker_http_extra_op(catalog, "http:brave-search", "GET", BRAVE_WEB_SEARCH_URL)
+    return _broker_http_extra_op(
+        catalog, FUNCTION_BACKING_BROKER_TOOLS["brave_web_search_artifact"], "GET", BRAVE_WEB_SEARCH_URL
+    )
 
 
 def _brave_llm_context_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if not brave_llm_context_reaches_broker(args.get("query"), args.get("context_threshold_mode", "balanced")):
         return ()
-    return _broker_http_extra_op(catalog, "http:brave-search", "GET", BRAVE_LLM_CONTEXT_URL)
+    return _broker_http_extra_op(
+        catalog, FUNCTION_BACKING_BROKER_TOOLS["brave_llm_context_artifact"], "GET", BRAVE_LLM_CONTEXT_URL
+    )
 
 
 def _capture_web_screenshot_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
@@ -1079,13 +1085,52 @@ def _capture_web_screenshot_extra_ops(catalog: ToolCatalog, args: Mapping[str, A
         wait_for_images=args.get("wait_for_images", False),
     ):
         return ()
-    raw_cfg = get_config().get("web_services.crawl4ai", {})
-    configured = raw_cfg.get("base_url") if isinstance(raw_cfg, Mapping) else None
     try:
-        full_url = f"{crawl4ai_base_url(configured)}{CRAWL4AI_CRAWL_PATH}"
+        full_url = f"{configured_crawl4ai_base_url(get_config())}{CRAWL4AI_CRAWL_PATH}"
     except ValueError:
         return ()
-    return _broker_http_extra_op(catalog, "http:crawl4ai", "POST", full_url)
+    return _broker_http_extra_op(
+        catalog, FUNCTION_BACKING_BROKER_TOOLS["capture_web_screenshot"], "POST", full_url
+    )
+
+
+def _has_stored_tool_setup_run(
+    agent: Any,
+    *,
+    task_id: str | None,
+    tool_use_id: str | None,
+) -> bool:
+    """Whether ``set_up_tools`` already stored a run for ``(team, task, tool_use_id)`` (resume skips the broker)."""
+
+    if agent is None or not task_id or not tool_use_id:
+        return False
+    team_id = str(getattr(agent, "team_id", "") or "")
+    if not team_id:
+        return False
+    try:
+        storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+        repo = getattr(agent, "_tool_setup_run_repository", None)
+        if not isinstance(repo, ToolSetupRunRepository) or (
+            storage is not None and repo.settings is not storage and repo.settings != storage
+        ):
+            if storage is None:
+                return False
+            repo = ToolSetupRunRepository(storage)
+            try:
+                agent._tool_setup_run_repository = repo
+            except (AttributeError, TypeError):
+                pass
+        return repo.get(run_id_for(team_id, task_id, tool_use_id)) is not None
+    except Exception as exc:  # noqa: BLE001 - fail closed: plan broker check if run lookup fails
+        logger.warning(
+            "Could not check for an existing tool setup run; keeping broker backing check. "
+            "event=tool_setup_run_lookup_failed agent_id=%s task_id=%s tool_use_id=%s error_type=%s",
+            getattr(agent, "id", None) or "-",
+            task_id,
+            tool_use_id,
+            type(exc).__name__,
+        )
+        return False
 
 
 def _set_up_tools_extra_ops(
@@ -1095,6 +1140,7 @@ def _set_up_tools_extra_ops(
     agent: Any = None,
     person_id: str | None = None,
     task_id: str | None = None,
+    tool_use_id: str | None = None,
 ) -> tuple[OperationCheck, ...]:
     if agent is not None:
         if not bool(getattr(agent, "is_team_lead", False)):
@@ -1107,6 +1153,8 @@ def _set_up_tools_extra_ops(
         return ()
     wanted = normalize_tool_setup_ids(args.get("tool_ids"))
     if not wanted:
+        return ()
+    if _has_stored_tool_setup_run(agent, task_id=task_id, tool_use_id=tool_use_id):
         return ()
     ordered = catalog.setup_order(wanted)
     if not ordered or len(ordered) > TOOL_SETUP_MAX_TOOLS:
@@ -1134,6 +1182,7 @@ def extra_operation_checks(
     context_id: str | None = None,
     task_id: str | None = None,
     selected_tool: Any = None,
+    tool_use_id: str | None = None,
 ) -> tuple[OperationCheck, ...]:
     """Secondary Cedar operation checks that ``function`` will decide inside the tool or broker."""
 
@@ -1151,7 +1200,12 @@ def extra_operation_checks(
         if not valid:
             return ()
         return _set_up_tools_extra_ops(
-            catalog, checked_args, agent=agent, person_id=person_id, task_id=task_id
+            catalog,
+            checked_args,
+            agent=agent,
+            person_id=person_id,
+            task_id=task_id,
+            tool_use_id=tool_use_id,
         )
     broker_http_planner = _BROKER_HTTP_EXTRA_OPS.get(function)
     if broker_http_planner is not None:
