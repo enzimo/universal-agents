@@ -493,6 +493,8 @@ agent:
   same_role_runtime_takeover_enabled: true      # Same-role replacement agents may claim stale runtime snapshots.
   request_conflict_checks: true                 # Refuse a request's change to a record (a personal knowledge page) another of the person's requests changed while it ran, and any change from a stopped or ended request; false keeps only "changed since you read it" checks. Agents cannot change it.
   blob_retention_days: 7                        # Days to keep protocol 1 blobs (files and long text in OBJ_UA1_BLOBS) per owner before team services delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650). Agents cannot change it.
+  allowed_topologies:                           # Team communication topologies allowed for new requests (mirrored to UA1_TEAM_VIEW_<team>; hub_and_spoke is the active default). Agents cannot change it.
+    - hub_and_spoke
   deferred_message_warning_threshold: 10        # Warn when deferred inbound delivery backlog reaches this count.
   max_deferred_messages: 100                    # Bound durable deferred admission; excess work remains with NATS for redelivery.
   tool_allowlist: null                          # Optional exact tool-name allowlist. null means no allowlist; [] means no tools. A name that is no tool function is refused.

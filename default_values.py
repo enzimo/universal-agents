@@ -800,6 +800,11 @@ class AgentDefaultValues:
         "delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650).",
         onboarding_overridable=False,
     )
+    allowed_topologies: DefaultValue[tuple[str, ...]] = default_value(
+        ("hub_and_spoke",),
+        "Team communication topologies allowed for new requests (hub_and_spoke is the active default).",
+        onboarding_overridable=False,
+    )
     max_tool_calls_per_task: DefaultValue[Optional[int]] = default_value(
         150,
         "Cumulative tool calls allowed across one ordinary local task-processing invocation.",

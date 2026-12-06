@@ -283,6 +283,14 @@ def _project_agent(
         "blob_retention_days": agent_cfg.get(
             "blob_retention_days", AGENT_DEFAULTS.blob_retention_days.value
         ),
+        "allowed_topologies": (
+            list(agent_cfg["allowed_topologies"])
+            if "allowed_topologies" in agent_cfg
+            and isinstance(agent_cfg["allowed_topologies"], (list, tuple))
+            else agent_cfg.get(
+                "allowed_topologies", list(AGENT_DEFAULTS.allowed_topologies.value)
+            )
+        ),
         "max_tool_calls_per_task": agent_cfg.get(
             "max_tool_calls_per_task", AGENT_DEFAULTS.max_tool_calls_per_task.value
         ),
