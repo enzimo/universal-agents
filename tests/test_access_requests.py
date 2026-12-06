@@ -27,6 +27,7 @@ from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
     AccessRequestV1,
     AccessReviewChoice,
+    ChangeProposalV1,
     DelegationMode,
     GrantLifetime,
     GrantStatus,
@@ -326,3 +327,140 @@ def test_the_team_lead_keeps_what_it_asked_for_in_a_scheduled_run_for_itself(req
     assert grant.subject == SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
     assert uses(requests, replace(lead_in_digest, schedule_id="triage"), OWNER, "cli:x#auth.status", task_id="run-2")
     assert not uses(requests, replace(WORKER, schedule_id="digest"), OWNER, "cli:x#auth.status", task_id="run-3")
+
+
+def test_worker_after_lead_one_time_request_is_never_stuck_when_lead_spends_first(requests) -> None:
+    """C01 ordering 1: person's unspent one-time grant does not mark a follow-up worker request as held."""
+
+    lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-1")
+    lead_req = requests.submit(
+        requester=lead,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Lead one-time check",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+    ).request
+    assert lead_req is not None and lead_req.person_lacks_access
+    requests.decide(lead_req.request_id, OWNER, AccessReviewChoice.APPROVE)
+
+    # Before the lead uses its one-time grant, a worker on the same work_id asks for the same tool.
+    worker_outcome = requests.submit(
+        requester=WORKER,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Worker one-time check",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+    )
+    assert worker_outcome.waiting and worker_outcome.request is not None
+    assert worker_outcome.request.person_lacks_access
+
+    # Lead spends its agent + person one-time grants; second lead call is refused.
+    assert uses(requests, lead, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert not uses(requests, lead, MEMBER, "cli:x#auth.status", task_id="task-1")
+
+    # Worker's request is still decidable by an admin (not stuck waiting on MEMBER).
+    assert requests.may_decide(OWNER, worker_outcome.request)
+    assert not requests.may_decide(MEMBER, worker_outcome.request)
+    requests.decide(worker_outcome.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+
+    assert uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert not uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+
+
+def test_worker_after_lead_concurrent_one_time_approvals_each_keep_a_person_use(requests) -> None:
+    """C01 ordering 2: approving a worker's one-time request before lead spends keeps two distinct person uses."""
+
+    lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-1")
+    lead_req = requests.submit(
+        requester=lead,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Lead one-time check",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+    ).request
+    assert lead_req is not None
+    lead_decided = requests.decide(lead_req.request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert len(lead_decided.grant_ids) == 2
+
+    worker_req = requests.submit(
+        requester=WORKER,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        reason="Worker one-time check",
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id="task-1",
+    ).request
+    assert worker_req is not None and worker_req.person_lacks_access
+
+    # Approve the worker's one-time request BEFORE the lead spends its use.
+    worker_decided = requests.decide(worker_req.request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert len(worker_decided.grant_ids) == 2
+    assert set(worker_decided.grant_ids).isdisjoint(set(lead_decided.grant_ids))
+
+    # Lead and worker each succeed once, and a second call by either is refused.
+    assert uses(requests, lead, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert not uses(requests, lead, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert not uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
+
+
+def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(requests) -> None:
+    """C01: submit_change counts only reusable person grants for held_access."""
+
+    lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-1")
+    target, level = requests.change_target("runtime_settings")
+    tool_target = TargetRefV1(kind=TargetKind.TOOL, id=target.id.partition("#")[0])
+    # Lead holds a reusable task grant; MEMBER holds only a one-time grant on the change's tool.
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=lead.type_subject(),
+            target=tool_target,
+            level=level,
+            lifetime=GrantLifetime.TASK,
+            task_id="task-1",
+            for_person_id=MEMBER.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=tool_target,
+            level=level,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-1",
+            uses_remaining=1,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+
+    outcome = requests.submit_change(
+        requester=lead,
+        person=MEMBER,
+        proposal=ChangeProposalV1(
+            kind="runtime_settings",
+            change_id="settings_change_once",
+            plan_digest="a" * 64,
+            title="Change runtime settings",
+            summary="Test staged change.",
+            effect=("Setting changes.",),
+        ),
+        reason="Needed for task",
+        task_id="task-1",
+    )
+    assert outcome.waiting and not outcome.already_held and outcome.request is not None

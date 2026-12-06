@@ -326,7 +326,7 @@ def _use_row_matches_scope(
         return True
     if scope.team_id is not None and row_team_id != scope.team_id:
         return False
-    if row_agent_id is not None:
+    if row_agent_id is not None or row_task_id is not None or row_person_id is not None:
         if row_agent_id != scope.agent_id:
             return False
         if row_task_id != scope.task_id:

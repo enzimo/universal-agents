@@ -10,11 +10,11 @@ For one operation (a catalog resolution: tool, operation, level) it:
 3. asks the same for the person the task works for (the person side, decision
    D6), so an agent never exceeds its person; a personal-login tool counts as
    the person's own there;
-4. consumes one-time grants that justified the agent side, immediately before
-   the effect; a use taken for one tool call is bound to that call
-   (``operation_id``), so when Strands runs a paused call again as it resumes
-   and the call is decided again, it keeps its use and takes no second one,
-   while every other call finds the grant used up;
+4. consumes one-time grants that justified either side (agent and person),
+   immediately before the effect; a use taken for one tool call is bound to
+   that call (``operation_id``), so when Strands runs a paused call again as it
+   resumes and the call is decided again, it keeps its use and takes no second
+   one, while every other call finds the grant used up;
 5. records the decision and returns a reason with a next step.
 
 Any evaluation error denies. Hand-downs follow the plan's rules (section 5.2):
@@ -207,7 +207,7 @@ class _SideResult:
 
 @dataclass(frozen=True)
 class _SideRequirement:
-    """One allowed agent side that must consume (or verify held) one of ``grant_priorities`` one-time grants."""
+    """One allowed side (agent or person) that must consume (or verify held) one of ``grant_priorities`` one-time grants."""
 
     grant_priorities: tuple[tuple[str, _GrantPriority], ...]
 
@@ -329,6 +329,8 @@ class AccessService:
             return False
         if grant.expires_at_utc is not None and now >= grant.expires_at_utc:
             return False
+        if grant.lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME} and grant.task_id != task_id:
+            return False
         if (
             grant.uses_remaining is not None
             and grant.uses_remaining <= 0
@@ -340,8 +342,6 @@ class AccessService:
                 allowed_operations=allowed_operations,
             )
         ):
-            return False
-        if grant.lifetime in {GrantLifetime.TASK, GrantLifetime.ONE_TIME} and grant.task_id != task_id:
             return False
         if grant.parent_grant_id is None:
             return True
@@ -442,7 +442,14 @@ class AccessService:
                 require_unclaimed_broker=require_unclaimed_broker,
                 allowed_operations=allowed_operations,
             )
-        return self.valid_grants(principal.subjects(), task_id=task_id)
+        return self.valid_grants(
+            principal.subjects(),
+            task_id=task_id,
+            operation_id=operation_id,
+            use_scope=use_scope,
+            require_unclaimed_broker=require_unclaimed_broker,
+            allowed_operations=allowed_operations,
+        )
 
     def agent_grants(
         self,
@@ -497,7 +504,15 @@ class AccessService:
             and grant.target.id.split("/", 1)[0] == FOLDER_ROOT_USERS
         ]
 
-    def shared_with(self, agent: AgentPrincipal, person: PersonPrincipal | None, task_id: str | None) -> list[GrantV1]:
+    def shared_with(
+        self,
+        agent: AgentPrincipal,
+        person: PersonPrincipal | None,
+        task_id: str | None,
+        *,
+        operation_id: str | None = None,
+        use_scope: GrantUseScope | None = None,
+    ) -> list[GrantV1]:
         """What people shared with the task's person, as grants for the agent (decision D15).
 
         An agent may use the folder of the person its task works for
@@ -508,7 +523,15 @@ class AccessService:
 
         if person is None:
             return []
-        return self._shared_grants_for_agent(agent, self.valid_grants(person.subjects(), task_id=task_id))
+        return self._shared_grants_for_agent(
+            agent,
+            self.valid_grants(
+                person.subjects(),
+                task_id=task_id,
+                operation_id=operation_id,
+                use_scope=use_scope,
+            ),
+        )
 
     # -- evaluation -------------------------------------------------------------
 
@@ -598,20 +621,39 @@ class AccessService:
         )
         return result, grants
 
-    def _person_side(self, person: PersonPrincipal, resolution: OperationResolutionV1, task_id: str | None) -> _SideResult:
+    def _person_side(
+        self,
+        person: PersonPrincipal,
+        resolution: OperationResolutionV1,
+        task_id: str | None,
+        operation_id: str | None = None,
+        *,
+        use_scope: GrantUseScope | None = None,
+        require_unclaimed_broker: bool = False,
+        allowed_operations: Iterable[str] | None = None,
+    ) -> tuple[_SideResult, list[GrantV1]]:
+        grants = self.valid_grants(
+            person.subjects(),
+            task_id=task_id,
+            operation_id=operation_id,
+            use_scope=use_scope,
+            require_unclaimed_broker=require_unclaimed_broker,
+            allowed_operations=allowed_operations,
+        )
         tool = self.catalog.tools.get(resolution.tool_id)
         personal = tool is not None and tool.account is AccountMode.PERSONAL_LOGIN
         owner = person.person_id if personal else self.person_owner(resolution.tool_id, person.person_id)
         resource, entities = target_entities(self.catalog, self.team_id, resolution, owner=owner)
-        return self._evaluate(
+        result = self._evaluate(
             principal=person.uid(),
             principal_entities=person_entities(person),
-            grants=self.valid_grants(person.subjects(), task_id=task_id),
+            grants=grants,
             action=f"use.{resolution.level.value}",
             resource=resource,
             resource_entities=entities,
             task_id=task_id,
         )
+        return result, grants
 
     def _evaluate_operation(
         self,
@@ -710,33 +752,47 @@ class AccessService:
                         blocking_policy_ids=agent_result.blocking,
                     )
                 )
-        person_result = (
-            _SideResult(True, (), ()) if person is None else self._person_side(person, resolution, task_id)
-        )
-        if not person_result.allowed:
-            person_blocked = bool(_blocks(person_result.blocking))
-            return _EvaluatedDecision(
-                AccessDecisionV1(
-                    allowed=False,
-                    **base,
-                    reason=(
-                        f"The person this task works for is blocked from {tool_name}, and agents never "
-                        "exceed their person."
-                        if person_blocked
-                        else f"The person this task works for does not have {resolution.level.value} access to "
-                        f"{tool_name}, and agents never exceed their person."
-                    ),
-                    next_step=(
-                        f"Ask a team administrator to remove the block on {tool_name} for them."
-                        if person_blocked
-                        else f"Ask a team administrator to give them {resolution.level.value} access to {tool_name}."
-                    ),
-                    agent_grant_ids=agent_result.grant_ids if agent_result else (),
-                    blocking_policy_ids=person_result.blocking,
-                )
+        person_result: _SideResult | None = None
+        person_grants: list[GrantV1] = []
+        if person is not None:
+            person_result, person_grants = self._person_side(
+                person,
+                resolution,
+                task_id,
+                operation_id,
+                use_scope=use_scope,
+                require_unclaimed_broker=require_unclaimed_broker,
+                allowed_operations=allowed_operations,
             )
+            if not person_result.allowed:
+                person_blocked = bool(_blocks(person_result.blocking))
+                return _EvaluatedDecision(
+                    AccessDecisionV1(
+                        allowed=False,
+                        **base,
+                        reason=(
+                            f"The person this task works for is blocked from {tool_name}, and agents never "
+                            "exceed their person."
+                            if person_blocked
+                            else f"The person this task works for does not have {resolution.level.value} access to "
+                            f"{tool_name}, and agents never exceed their person."
+                        ),
+                        next_step=(
+                            f"Ask a team administrator to remove the block on {tool_name} for them."
+                            if person_blocked
+                            else f"Ask a team administrator to give them {resolution.level.value} access to {tool_name}."
+                        ),
+                        agent_grant_ids=agent_result.grant_ids if agent_result else (),
+                        blocking_policy_ids=person_result.blocking,
+                    )
+                )
         return _build_allowed_evaluation(
-            base, agent_result, agent_grants, person_result, held_ids_loader=held_ids_loader
+            base,
+            agent_result,
+            agent_grants,
+            person_result,
+            person_grants,
+            held_ids_loader=held_ids_loader,
         )
 
     @staticmethod
@@ -822,16 +878,12 @@ class AccessService:
         claim_broker_use: bool = False,
         allowed_operations: Iterable[str] | None = None,
     ) -> tuple[AccessDecisionV1, ...]:
-        """Consume (or verify held) all selected agent-side one-time grants in one write, then record."""
+        """Consume (or verify held) all selected one-time grants on both sides in one write, then record."""
 
         denied_item = next((item for item in evaluated if not item.decision.allowed), None)
         if denied_item is not None:
             return (self._finish(denied_item.decision, agent, person, task_id),)
-        minimized = (
-            _minimize_batch_consumption(evaluated, held_ids_loader)
-            if consume and len(evaluated) > 1
-            else evaluated
-        )
+        minimized = _minimize_batch_consumption(evaluated, held_ids_loader) if consume else evaluated
         to_consume = (
             tuple(dict.fromkeys(grant_id for item in minimized for grant_id in item.to_consume))
             if consume
@@ -1065,7 +1117,7 @@ class AccessService:
 
         When ``consume`` is True and ``extra_checks_if_consuming`` is provided,
         if the primary ``checks`` all pass and either rely on a one-time grant
-        or the agent holds an unspent one-time folder/file grant for the task,
+        or either side holds an unspent one-time folder/file grant for the task,
         the callback's extra checks are evaluated and committed in the same
         atomic ``consume_all`` transaction so a secondary refusal never wastes
         a primary or earlier folder one-time grant.
@@ -1078,8 +1130,8 @@ class AccessService:
         call ``ExecutionAccessGuard`` directly).
 
         Returns one allowed decision per evaluated check when every check
-        passes and the minimal cover of selected agent-side one-time grants is
-        consumed/verified together, or a single-element tuple holding the
+        passes and the minimal cover of selected one-time grants on both sides
+        is consumed/verified together, or a single-element tuple holding the
         refusal (naming the check that failed or lost its race) when any check
         is denied or a one-time grant was already used or revoked. Callers
         must check ``all(d.allowed for d in decisions)`` (or
@@ -1327,17 +1379,15 @@ class AccessService:
 
     def _evaluate_person_folder(
         self,
-        person: PersonPrincipal | None,
+        person: PersonPrincipal,
         *,
         resource: dict[str, str],
         entities: list[dict[str, Any]],
         level: AccessLevel,
         task_id: str | None,
-    ) -> tuple[_SideResult, list[GrantV1]]:
-        if person is None:
-            return _SideResult(True, (), ()), []
-        grants = self.valid_grants(person.subjects(), task_id=task_id)
-        result = self._evaluate(
+        grants: list[GrantV1],
+    ) -> _SideResult:
+        return self._evaluate(
             principal=person.uid(),
             principal_entities=person_entities(person),
             grants=grants,
@@ -1346,7 +1396,6 @@ class AccessService:
             resource_entities=entities,
             task_id=task_id,
         )
-        return result, grants
 
     def _evaluate_agent_folder_once(
         self,
@@ -1358,6 +1407,7 @@ class AccessService:
         level: AccessLevel,
         task_id: str | None,
         person_id: str | None,
+        person_grants: list[GrantV1] | None = None,
         extra_grants: tuple[GrantV1, ...] = (),
         operation_id: str | None = None,
         use_scope: GrantUseScope | None = None,
@@ -1369,7 +1419,12 @@ class AccessService:
             operation_id=operation_id,
             use_scope=use_scope,
         )
-        grants += self.shared_with(agent, person, task_id)
+        if person_grants is not None:
+            grants += self._shared_grants_for_agent(agent, person_grants)
+        else:
+            grants += self.shared_with(
+                agent, person, task_id, operation_id=operation_id, use_scope=use_scope
+            )
         if extra_grants:
             grants = [*grants, *extra_grants]
         result = self._evaluate(
@@ -1398,6 +1453,7 @@ class AccessService:
         other_person: bool,
         hand_on_for_task: bool,
         persist_hand_on: bool,
+        person_grants: list[GrantV1] | None = None,
         operation_id: str | None = None,
         use_scope: GrantUseScope | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
@@ -1409,6 +1465,7 @@ class AccessService:
             level=level,
             task_id=task_id,
             person_id=person_id,
+            person_grants=person_grants,
             operation_id=operation_id,
             use_scope=use_scope,
         )
@@ -1426,6 +1483,7 @@ class AccessService:
                 level=level,
                 task_id=task_id,
                 person_id=person_id,
+                person_grants=person_grants,
                 operation_id=operation_id,
                 use_scope=use_scope,
             )
@@ -1442,6 +1500,7 @@ class AccessService:
             level=level,
             task_id=task_id,
             person_id=person_id,
+            person_grants=person_grants,
             extra_grants=(candidate,),
             operation_id=operation_id,
             use_scope=use_scope,
@@ -1485,6 +1544,19 @@ class AccessService:
             self.team_id, chain[0], is_file=is_file, owner=folder_owner(chain[0], person_id)
         )
         other_person = chain[0].split("/", 1)[0] == FOLDER_ROOT_USERS and folder_owner(chain[0], person_id) != person_id
+        # Load person grants once (with operation_id/use_scope) so both the
+        # agent's D15 shared-folder copies and the person side see held
+        # one-time grants without querying the store twice.
+        person_grants = (
+            self.valid_grants(
+                person.subjects(),
+                task_id=task_id,
+                operation_id=operation_id,
+                use_scope=use_scope,
+            )
+            if person is not None
+            else []
+        )
         agent_result: _SideResult | None = None
         agent_grants: list[GrantV1] = []
         if agent is not None:
@@ -1500,6 +1572,7 @@ class AccessService:
                 other_person=other_person,
                 hand_on_for_task=hand_on_for_task,
                 persist_hand_on=persist_hand_on,
+                person_grants=person_grants,
                 operation_id=operation_id,
                 use_scope=use_scope,
             )
@@ -1511,12 +1584,22 @@ class AccessService:
                     other_person=other_person,
                     agent_result=agent_result,
                     agent_grants=agent_grants,
+                    person_grants=person_grants,
                 )
-        person_result, person_grants = self._evaluate_person_folder(
-            person, resource=resource, entities=entities, level=level, task_id=task_id
+        person_result = (
+            self._evaluate_person_folder(
+                person,
+                resource=resource,
+                entities=entities,
+                level=level,
+                task_id=task_id,
+                grants=person_grants,
+            )
+            if person is not None
+            else None
         )
         return _FolderVerdict(
-            allowed=person_result.allowed,
+            allowed=True if person_result is None else person_result.allowed,
             chain=chain,
             folder_id=folder_id,
             other_person=other_person,
@@ -1628,8 +1711,7 @@ class AccessService:
                 )
             )
         person_result = verdict.person_result
-        assert person_result is not None
-        if not person_result.allowed:
+        if person_result is not None and not person_result.allowed:
             reason, next_step = _person_folder_refusal(
                 check.level,
                 folder_id,
@@ -1649,7 +1731,12 @@ class AccessService:
                 )
             )
         return _build_allowed_evaluation(
-            base, agent_result, agent_grants, person_result, held_ids_loader=held_ids_loader
+            base,
+            agent_result,
+            agent_grants,
+            person_result,
+            verdict.person_grants,
+            held_ids_loader=held_ids_loader,
         )
 
     def decide_folder(
@@ -1701,12 +1788,14 @@ class AccessService:
         task_id: str | None,
         person_id: str | None = None,
         grants: list[GrantV1] | None = None,
+        include_one_time: bool = True,
     ) -> bool:
         """Whether the agent or person may already use the whole target at the level.
 
         For an agent, ``person_id`` is the person its task works for (decision
         D13). Pass ``grants`` (from ``valid_grants``) when checking many
-        targets at once.
+        targets at once. Set ``include_one_time=False`` to count only reusable
+        grants (``uses_remaining is None``) and built-in permits.
         """
 
         owner_hint = principal.person_id if isinstance(principal, PersonPrincipal) else person_id
@@ -1715,10 +1804,21 @@ class AccessService:
             principal_entities = agent_entities(principal)
         else:
             principal_entities = person_entities(principal)
+        evaluated_grants = (
+            grants
+            if grants is not None
+            else self._principal_grants(principal, task_id=task_id, person_id=person_id)
+        )
+        if not include_one_time:
+            evaluated_grants = [
+                grant
+                for grant in evaluated_grants
+                if grant.kind is not GrantKind.ACCESS or grant.uses_remaining is None
+            ]
         return self._evaluate(
             principal=principal.uid(),
             principal_entities=principal_entities,
-            grants=grants if grants is not None else self._principal_grants(principal, task_id=task_id, person_id=person_id),
+            grants=evaluated_grants,
             action=f"use.{level.value}",
             resource=resource,
             resource_entities=entities,
@@ -2534,7 +2634,7 @@ class AccessService:
 
 
 def _one_time_grant_priority(grant: GrantV1, held_ids: frozenset[str]) -> _GrantPriority:
-    """Deterministic preference order when multiple one-time grants allow the agent side.
+    """Deterministic preference order when multiple one-time grants allow a side.
 
     Lower tuple wins: grants already held by this call's ``operation_id`` first
     (zero new uses spent), then lowest access level (preserving higher-privilege
@@ -2635,7 +2735,8 @@ def _build_allowed_evaluation(
     base: dict[str, Any],
     agent_result: _SideResult | None,
     agent_grants: list[GrantV1],
-    person_result: _SideResult,
+    person_result: _SideResult | None,
+    person_grants: list[GrantV1],
     *,
     held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
 ) -> _EvaluatedDecision:
@@ -2643,6 +2744,11 @@ def _build_allowed_evaluation(
         agent_req = (
             _select_side_grant(agent_result, agent_grants, held_ids_loader=held_ids_loader)
             if agent_result is not None
+            else None
+        )
+        person_req = (
+            _select_side_grant(person_result, person_grants, held_ids_loader=held_ids_loader)
+            if person_result is not None
             else None
         )
     except MissingEvaluatedGrantsError:
@@ -2654,19 +2760,19 @@ def _build_allowed_evaluation(
                 next_step="Try again or ask a team administrator to check the access state.",
             )
         )
-    to_consume = (agent_req.grant_priorities[0][0],) if agent_req is not None else ()
-    side_requirements = (agent_req,) if agent_req is not None else ()
+    side_requirements = tuple(req for req in (agent_req, person_req) if req is not None)
+    to_consume = tuple(dict.fromkeys(req.grant_priorities[0][0] for req in side_requirements))
     return _EvaluatedDecision(
         AccessDecisionV1(
             allowed=True,
             **base,
             reason="allowed",
             agent_grant_ids=agent_result.grant_ids if agent_result else (),
-            person_grant_ids=person_result.grant_ids,
+            person_grant_ids=person_result.grant_ids if person_result else (),
         ),
         to_consume=to_consume,
         side_requirements=side_requirements,
-        has_active_one_time_folder_grant=_has_active_one_time_folder_grant(agent_grants),
+        has_active_one_time_folder_grant=_has_active_one_time_folder_grant((*agent_grants, *person_grants)),
     )
 
 

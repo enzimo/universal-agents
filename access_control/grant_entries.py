@@ -130,11 +130,18 @@ def hands_on_as_much(outer: GrantV1, inner: GrantV1) -> bool:
 
 
 def grant_covers(outer: GrantV1, inner: GrantV1, tools_in_set: ToolsInSet) -> bool:
-    """Whether ``outer`` gives everything ``inner`` gives, to the same holder for the same work."""
+    """Whether ``outer`` gives everything ``inner`` gives, to the same holder for the same work.
+
+    A limited-use grant (``outer.uses_remaining is not None``) never covers
+    another grant, because each approved one-time grant carries its own use;
+    reusable grants (``uses_remaining is None``) still cover and replace
+    narrower one-time grants.
+    """
 
     return (
         outer.kind is GrantKind.ACCESS
         and inner.kind is GrantKind.ACCESS
+        and outer.uses_remaining is None
         and outer.subject == inner.subject
         and outer.for_person_id == inner.for_person_id
         and target_covers(outer.target, inner.target, tools_in_set)

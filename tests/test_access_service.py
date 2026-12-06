@@ -24,7 +24,7 @@ from access_control.decisions import (
     HandDownRefused,
     OperationCheck,
 )
-from access_control.entities import AgentPrincipal, PersonPrincipal, schedule_subject
+from access_control.entities import AGENT_ROLE_SYSTEM, AgentPrincipal, PersonPrincipal, schedule_subject
 from custom_messages.contracts.access_v2 import (
     OperationResolutionV1,
     AccessLevel,
@@ -38,7 +38,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from storage.access_repository import AccessRepository
+from storage.access_repository import AccessRepository, AccessStoreConflict, GrantUseScope
 from storage.config import resolve_storage_settings
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -773,9 +773,10 @@ def test_lasting_standard_and_builtin_grants_dominate_one_time_grant_on_agent_si
     assert service.store.get(one_time_folder.grant_id).uses_remaining == 1
 
 
-def test_person_side_one_time_grant_remains_non_consuming(world):
+def test_person_side_one_time_grant_is_spent_once_and_kept_by_operation_id(world):
     service, _clock = world
-    # Agent holds lasting grant for BOB; BOB holds a one-time USER grant.
+    # 1. Agent holds lasting grant for BOB; BOB holds a one-time USER grant -> spent once,
+    #    kept on same operation_id, refused on a second call.
     service.grant_by_person(
         ALICE,
         spec(LEAD_TYPE, PORTAINER, READ, for_person_id="bob"),
@@ -793,10 +794,404 @@ def test_person_side_one_time_grant_remains_non_consuming(world):
     )
     res = portainer(service, "GET", "/api/x")
     first = service.decide(agent=LEAD, person=BOB, resolution=res, task_id="task-1", operation_id="tool_call:p1")
+    recheck = service.decide(agent=LEAD, person=BOB, resolution=res, task_id="task-1", operation_id="tool_call:p1")
     second = service.decide(agent=LEAD, person=BOB, resolution=res, task_id="task-1", operation_id="tool_call:p2")
-    assert first.allowed and first.consumed_grant_ids == ()
-    assert second.allowed and second.consumed_grant_ids == ()
-    assert service.store.get(person_one_time.grant_id).uses_remaining == 1
+    assert first.allowed and first.consumed_grant_ids == (person_one_time.grant_id,)
+    assert recheck.allowed and recheck.consumed_grant_ids == (person_one_time.grant_id,)
+    assert not second.allowed
+    assert service.store.get(person_one_time.grant_id).uses_remaining == 0
+
+    # 2. Both sides hold one-time grants: allowed call spends both atomically, kept on same op, refused on next.
+    agent_once = service.store.create(
+        spec(
+            BOA_TYPE,
+            PORTAINER,
+            READ,
+            grant_id="grant-boa-once",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-2",
+            uses_remaining=1,
+            for_person_id="bob",
+        )
+    )
+    person_once = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+            PORTAINER,
+            READ,
+            grant_id="grant-bob-once",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-2",
+            uses_remaining=1,
+        )
+    )
+    both_first = service.decide(agent=BOA, person=BOB, resolution=res, task_id="task-2", operation_id="tool_call:both1")
+    both_recheck = service.decide(agent=BOA, person=BOB, resolution=res, task_id="task-2", operation_id="tool_call:both1")
+    both_second = service.decide(agent=BOA, person=BOB, resolution=res, task_id="task-2", operation_id="tool_call:both2")
+    assert both_first.allowed and set(both_first.consumed_grant_ids) == {agent_once.grant_id, person_once.grant_id}
+    assert both_recheck.allowed and set(both_recheck.consumed_grant_ids) == {agent_once.grant_id, person_once.grant_id}
+    assert not both_second.allowed
+    assert service.store.get(agent_once.grant_id).uses_remaining == 0
+    assert service.store.get(person_once.grant_id).uses_remaining == 0
+
+    # 3. Refused call on either side (or secondary check in decide_all) spends nothing on both sides.
+    agent_unspent = service.store.create(
+        spec(
+            BOA_TYPE,
+            PORTAINER,
+            READ,
+            grant_id="grant-boa-refuse",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-3",
+            uses_remaining=1,
+            for_person_id="bob",
+        )
+    )
+    denied_person = service.decide(agent=BOA, person=BOB, resolution=res, task_id="task-3", operation_id="tool_call:r1")
+    assert not denied_person.allowed
+    assert service.store.get(agent_unspent.grant_id).uses_remaining == 1
+
+    person_unspent = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+            PORTAINER,
+            READ,
+            grant_id="grant-bob-refuse",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-3",
+            uses_remaining=1,
+        )
+    )
+    # Secondary check denies -> neither agent_unspent nor person_unspent is spent.
+    write_res = portainer(service, "POST", "/api/stacks/1/restart")
+    denied_batch = service.decide_all(
+        agent=BOA,
+        person=BOB,
+        checks=(OperationCheck(res), OperationCheck(write_res)),
+        task_id="task-3",
+        operation_id="tool_call:r2",
+    )
+    assert len(denied_batch) == 1 and not denied_batch[0].allowed
+    assert service.store.get(agent_unspent.grant_id).uses_remaining == 1
+    assert service.store.get(person_unspent.grant_id).uses_remaining == 1
+
+    # 4. Lasting or built-in person grant dominates and leaves person one-time grant unspent.
+    service.grant_by_person(
+        ALICE,
+        spec(SubjectRefV1(kind=SubjectKind.USER, id="bob"), PORTAINER, READ),
+    )
+    dominated = service.decide(agent=LEAD, person=BOB, resolution=res, task_id="task-3", operation_id="tool_call:dom")
+    assert dominated.allowed and dominated.consumed_grant_ids == ()
+    assert service.store.get(person_unspent.grant_id).uses_remaining == 1
+
+    # Built-in admin (ALICE) also leaves a person one-time grant unspent.
+    alice_once = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="alice"),
+            PORTAINER,
+            READ,
+            grant_id="grant-alice-once",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-4",
+            uses_remaining=1,
+        )
+    )
+    service.grant_by_person(ALICE, spec(LEAD_TYPE, PORTAINER, READ, for_person_id="alice"))
+    admin_dom = service.decide(agent=LEAD, person=ALICE, resolution=res, task_id="task-4", operation_id="tool_call:adm")
+    assert admin_dom.allowed and admin_dom.consumed_grant_ids == ()
+    assert service.store.get(alice_once.grant_id).uses_remaining == 1
+
+
+def test_team_one_time_grant_matching_both_sides_spends_minimal_cover(world):
+    """C03a: a TEAM one-time grant matching both sides spends 1 use; agent {A, T} + person {T} spends only T."""
+
+    service, _clock = world
+    res = portainer(service, "GET", "/api/x")
+    team_subject = SubjectRefV1(kind=SubjectKind.TEAM, id=TEAM)
+
+    # Case 1: Only TEAM one-time grant T matches both sides -> 1 use spent.
+    team_only = service.store.create(
+        spec(
+            team_subject,
+            PORTAINER,
+            READ,
+            grant_id="grant-team-only",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-t1",
+            uses_remaining=1,
+        )
+    )
+    d1 = service.decide(agent=BOA, person=BOB, resolution=res, task_id="task-t1", operation_id="tool_call:t1")
+    assert d1.allowed and d1.consumed_grant_ids == (team_only.grant_id,)
+    assert service.store.get(team_only.grant_id).uses_remaining == 0
+
+    # Case 2: Agent matches {A, T} (A older/higher priority on agent side) and person matches {T} -> spends only T.
+    agent_grant = service.store.create(
+        spec(
+            BOA_TYPE,
+            PORTAINER,
+            READ,
+            grant_id="grant-a-cover",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-t2",
+            uses_remaining=1,
+            for_person_id="bob",
+        ).model_copy(update={"created_at_utc": datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)})
+    )
+    team_grant = service.store.create(
+        spec(
+            team_subject,
+            PORTAINER,
+            READ,
+            grant_id="grant-t-cover",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-t2",
+            uses_remaining=1,
+        ).model_copy(update={"created_at_utc": datetime(2026, 1, 2, 0, 0, tzinfo=timezone.utc)})
+    )
+    d2 = service.decide(agent=BOA, person=BOB, resolution=res, task_id="task-t2", operation_id="tool_call:t2")
+    assert d2.allowed and d2.consumed_grant_ids == (team_grant.grant_id,)
+    assert service.store.get(team_grant.grant_id).uses_remaining == 0
+    assert service.store.get(agent_grant.grant_id).uses_remaining == 1
+
+
+def test_d15_one_time_person_share_kept_on_same_operation_and_spent_once(world):
+    """C03b: D15 one-time share on users/<other>/... stays valid for shared copy on same op, spent once."""
+
+    service, _clock = world
+    share = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+            TargetRefV1(kind=TargetKind.FILE, id="users/alice/secret.txt"),
+            READ,
+            grant_id="grant-d15-once",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-d15",
+            uses_remaining=1,
+        )
+    )
+    first = service.decide_folder(
+        agent=LEAD,
+        person=BOB,
+        target_id="users/alice/secret.txt",
+        is_file=True,
+        level=READ,
+        task_id="task-d15",
+        operation_id="tool_call:d15-1",
+    )
+    assert first.allowed
+    assert first.consumed_grant_ids == (share.grant_id,)
+    assert service.store.get(share.grant_id).uses_remaining == 0
+
+    # Same operation_id re-check/resume keeps both the person share and its synthetic agent copy valid.
+    recheck = service.decide_folder(
+        agent=LEAD,
+        person=BOB,
+        target_id="users/alice/secret.txt",
+        is_file=True,
+        level=READ,
+        task_id="task-d15",
+        operation_id="tool_call:d15-1",
+    )
+    assert recheck.allowed
+    assert recheck.consumed_grant_ids == (share.grant_id,)
+
+    # Next call under a new operation_id is refused.
+    next_call = service.decide_folder(
+        agent=LEAD,
+        person=BOB,
+        target_id="users/alice/secret.txt",
+        is_file=True,
+        level=READ,
+        task_id="task-d15",
+        operation_id="tool_call:d15-2",
+    )
+    assert not next_call.allowed
+
+
+def test_person_only_decide_folder_spends_one_time_grant_once(world):
+    """C03c: person-only decide_folder (agent=None, e.g. file_sharing._send_to_team) spends a one-time grant once."""
+
+    service, _clock = world
+    person_folder = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/drop"),
+            WRITE,
+            grant_id="grant-bob-drop",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-drop",
+            uses_remaining=1,
+        )
+    )
+    first = service.decide_folder(
+        agent=None,
+        person=BOB,
+        target_id="data/drop/report.txt",
+        is_file=True,
+        level=WRITE,
+        task_id="task-drop",
+    )
+    second = service.decide_folder(
+        agent=None,
+        person=BOB,
+        target_id="data/drop/report.txt",
+        is_file=True,
+        level=WRITE,
+        task_id="task-drop",
+    )
+    assert first.allowed and first.consumed_grant_ids == (person_folder.grant_id,)
+    assert not second.allowed
+    assert service.store.get(person_folder.grant_id).uses_remaining == 0
+
+
+def test_system_work_without_person_decides_cleanly(world):
+    """C03d: person=None system work decides cleanly with no person-side selection."""
+
+    service, _clock = world
+    system_agent = AgentPrincipal("agent_sys", "SystemAgent", AGENT_ROLE_SYSTEM, TEAM)
+    sys_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/SystemAgent")
+    op_grant = service.store.create(
+        spec(
+            sys_subject,
+            PORTAINER,
+            READ,
+            grant_id="grant-sys-op",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="sys-task",
+            uses_remaining=1,
+        )
+    )
+    folder_grant = service.store.create(
+        spec(
+            sys_subject,
+            TargetRefV1(kind=TargetKind.FOLDER, id="data/sys"),
+            READ,
+            grant_id="grant-sys-folder",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="sys-task",
+            uses_remaining=1,
+        )
+    )
+    op_decision = service.decide(
+        agent=system_agent,
+        person=None,
+        resolution=portainer(service, "GET", "/api/x"),
+        task_id="sys-task",
+        operation_id="tool_call:sys1",
+    )
+    folder_decision = service.decide_folder(
+        agent=system_agent,
+        person=None,
+        target_id="data/sys/file.txt",
+        is_file=True,
+        level=READ,
+        task_id="sys-task",
+        operation_id="tool_call:sys2",
+    )
+    assert op_decision.allowed and op_decision.consumed_grant_ids == (op_grant.grant_id,)
+    assert op_decision.person_grant_ids == ()
+    assert folder_decision.allowed and folder_decision.consumed_grant_ids == (folder_grant.grant_id,)
+    assert folder_decision.person_grant_ids == ()
+
+
+def test_person_only_use_scope_cannot_be_reused_across_agent_task_or_person(world):
+    """C03e: person-only recorded uses bind strictly to agent_id=None, task_id, and person_id."""
+
+    service, clock = world
+    person_grant = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+            PORTAINER,
+            READ,
+            grant_id="grant-scope-person-only",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-p",
+            uses_remaining=1,
+        )
+    )
+    exact_scope = GrantUseScope(team_id=TEAM, agent_id=None, task_id="task-p", person_id="bob")
+    newly, kept = service.store.consume_all(
+        (person_grant.grant_id,),
+        at=clock(),
+        operation_id="op-person-only",
+        use_scopes={person_grant.grant_id: exact_scope},
+    )
+    assert newly == (person_grant.grant_id,) and kept == ()
+
+    # Exact person-only scope matches.
+    assert service.store.use_held(person_grant.grant_id, "op-person-only", scope=exact_scope)
+    assert service.store.held_grant_ids("op-person-only", scope=exact_scope) == frozenset({person_grant.grant_id})
+
+    # Different agent, task, or person scope must NOT match.
+    for wrong_scope in (
+        GrantUseScope(team_id=TEAM, agent_id="agent_lead", task_id="task-p", person_id="bob"),
+        GrantUseScope(team_id=TEAM, agent_id=None, task_id="task-other", person_id="bob"),
+        GrantUseScope(team_id=TEAM, agent_id=None, task_id="task-p", person_id="alice"),
+        GrantUseScope(team_id="other_team", agent_id=None, task_id="task-p", person_id="bob"),
+    ):
+        assert not service.store.use_held(person_grant.grant_id, "op-person-only", scope=wrong_scope)
+        assert service.store.held_grant_ids("op-person-only", scope=wrong_scope) == frozenset()
+        with pytest.raises(AccessStoreConflict):
+            service.store.consume_all(
+                (person_grant.grant_id,),
+                at=clock(),
+                operation_id="op-person-only",
+                use_scopes={person_grant.grant_id: wrong_scope},
+            )
+
+    # Legacy all-None scope row (recorded without use_scopes) still matches non-broker checks.
+    legacy_grant = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+            PORTAINER,
+            READ,
+            grant_id="grant-scope-legacy",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-p",
+            uses_remaining=1,
+        )
+    )
+    service.store.consume_all((legacy_grant.grant_id,), at=clock(), operation_id="op-legacy")
+    assert service.store.use_held(legacy_grant.grant_id, "op-legacy", scope=exact_scope)
+
+
+def test_valid_skips_use_held_query_for_spent_one_time_grants_of_other_tasks(world, monkeypatch):
+    """C04: _valid filters other tasks' spent one-time grants before querying store.use_held."""
+
+    service, clock = world
+    other_grant = service.store.create(
+        spec(
+            SubjectRefV1(kind=SubjectKind.USER, id="bob"),
+            PORTAINER,
+            READ,
+            grant_id="grant-other-task-spent",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="task-other",
+            uses_remaining=1,
+        )
+    )
+    service.store.consume_all((other_grant.grant_id,), at=clock(), operation_id="op-other")
+    service.grant_by_person(ALICE, spec(LEAD_TYPE, PORTAINER, READ, for_person_id="bob"))
+    service.grant_by_person(ALICE, spec(SubjectRefV1(kind=SubjectKind.USER, id="bob"), PORTAINER, READ))
+
+    use_held_calls: list[str] = []
+    real_use_held = service.store.use_held
+
+    def spy_use_held(grant_id: str, *args, **kwargs) -> bool:
+        use_held_calls.append(grant_id)
+        return real_use_held(grant_id, *args, **kwargs)
+
+    monkeypatch.setattr(service.store, "use_held", spy_use_held)
+    decision = service.decide(
+        agent=LEAD,
+        person=BOB,
+        resolution=portainer(service, "GET", "/api/x"),
+        task_id="task-current",
+        operation_id="tool_call:current",
+    )
+    assert decision.allowed
+    assert use_held_calls == []
 
 
 def test_decide_all_minimal_cover_and_held_grant_preference(world):

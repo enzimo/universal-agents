@@ -577,7 +577,9 @@ class AccessRequests:
         agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
             not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
         )
-        person_lacks = person is not None and not self.service.holds(person, target, level, task_id=work_id)
+        person_lacks = person is not None and not self.service.holds(
+            person, target, level, task_id=work_id, include_one_time=False
+        )
         if agent_holds and not person_lacks:
             return RequestOutcome(
                 f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
@@ -795,7 +797,9 @@ class AccessRequests:
         agent_holds = self.service.holds(
             requester, target, level, task_id=requester.work_id, person_id=person.person_id if person else None
         )
-        person_holds = person is None or self.service.holds(person, target, level, task_id=requester.work_id)
+        person_holds = person is None or self.service.holds(
+            person, target, level, task_id=requester.work_id, include_one_time=False
+        )
         if agent_holds and person_holds:
             return RequestOutcome(f"You may make this change: {proposal.title}.", already_held=True)
         request = AccessRequestV1(
@@ -882,7 +886,9 @@ class AccessRequests:
         if request.kind is AccessRequestKind.ACCESS and request.person_id and not request.person_lacks_access:
             if request.person_id != person.person_id:
                 return False
-            return self.service.holds(person, request.target, request.level, task_id=request.task_id)
+            return self.service.holds(
+                person, request.target, request.level, task_id=request.task_id, include_one_time=False
+            )
         if self.service.person_owned(request.target.id):
             # A person's own tool belongs to the person the request is for,
             # never to the reviewer (``AccessService.person_owner``).

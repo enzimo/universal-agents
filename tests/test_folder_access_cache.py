@@ -679,7 +679,7 @@ def test_folder_listing_with_person_side_one_time_grant_is_not_cached(
     (once_dir / "note.txt").write_text("hi", encoding="utf-8")
 
     # Alice holds only a one-time grant on data/once_list; worker holds a normal task grant.
-    service.grant_by_person(
+    person_grant = service.grant_by_person(
         OWNER,
         _grant(
             subject=SubjectRefV1(kind=SubjectKind.USER, id="alice"),
@@ -705,14 +705,15 @@ def test_folder_listing_with_person_side_one_time_grant_is_not_cached(
     calls = _count_cedar_calls(service, monkeypatch)
     first = folder_access.decide_folder_use(agent, "data/once_list", is_file=False, level=AccessLevel.READ)
     assert first is not None and first.allowed
-    # Because a person-side one-time grant exists, reusable_folder_allowance falls back to Cedar
-    # (filtering out one-time grants), denies reusability, and stores nothing in the folder cache.
-    assert calls[0] == 4
+    assert first.consumed_grant_ids == (person_grant.grant_id,)
+    assert service.store.get(person_grant.grant_id).uses_remaining == 0
+    # Consumed one-time person grant skips folder-cache storage (agent + person Cedar calls only).
+    assert calls[0] == 2
 
     before_second = calls[0]
     second = folder_access.decide_folder_use(agent, "data/once_list", is_file=False, level=AccessLevel.READ)
-    assert second is not None and second.allowed
-    assert calls[0] - before_second == 4
+    assert second is not None and not second.allowed
+    assert calls[0] - before_second == 2
 
 
 
