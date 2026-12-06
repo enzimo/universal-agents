@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Optional, Protocol
 
 from custom_messages.contracts.runtime_snapshot_v3 import RecoverablePauseRecord
 from custom_agents.task_records import TaskInfo
@@ -257,8 +258,12 @@ class ForgetTaskOperation(Protocol):
     def __call__(self, task_id: str) -> bool: ...
 
 
+# Wire reason on ``custody.moved`` indicating the task moved to another holder (not a stop).
+CUSTODY_MOVED_REASSIGNED = "reassigned"
+
+
 class NotifyTaskReleasedOperation(Protocol):
-    def __call__(self, task_id: str) -> None: ...
+    def __call__(self, task_id: str, reason: Optional[str] = None) -> None: ...
 
 
 class GetTaskFromDbOperation(Protocol):
@@ -441,3 +446,40 @@ class SolutionVariationCoordinatorOperations:
     get_task_info: GetTaskInfoOperation
     get_task_objective_id: GetTaskObjectiveIdOperation
     get_task_plan_id: GetTaskPlanIdOperation
+
+
+logger = logging.getLogger(__name__)
+
+
+def add_task_custody_confirmed_callback(task_manager: Any, callback: Callable[[str], None]) -> None:
+    """Register one in-process callback on ``TaskManager._task_custody_confirmed_callbacks``."""
+
+    callbacks = getattr(task_manager, "_task_custody_confirmed_callbacks", None)
+    if callbacks is None:
+        logger.warning(
+            "Task manager does not declare _task_custody_confirmed_callbacks; "
+            "skipping custody-confirmed callback registration. "
+            "event=task_custody_confirmed_callback_unsupported task_manager_type=%s agent_id=%s",
+            type(task_manager).__name__,
+            getattr(task_manager, "agent_id", None),
+        )
+        return
+    if callback not in callbacks:
+        callbacks.append(callback)
+
+
+def run_task_custody_confirmed_callbacks(task_manager: Any, task_id: str) -> None:
+    """Run ``TaskManager._task_custody_confirmed_callbacks`` without aborting confirmation."""
+
+    callbacks = getattr(task_manager, "_task_custody_confirmed_callbacks", None) or ()
+    for callback in tuple(callbacks):
+        try:
+            callback(task_id)
+        except Exception:
+            # Custody is already confirmed and persisted; periodic recovery will retry.
+            logger = getattr(task_manager, "_logger", None)
+            if logger is not None:
+                logger.exception(
+                    "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
+                    task_id,
+                )

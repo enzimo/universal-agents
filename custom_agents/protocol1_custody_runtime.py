@@ -43,6 +43,7 @@ from custom_agents.task_manager import (
     derive_protocol1_custody_confirmation_from_row,
     drop_unconfirmed_protocol1_task,
 )
+from custom_agents.task_manager_ports import CUSTODY_MOVED_REASSIGNED
 from custom_agents.protocol1_delegation import (
     DecodedCustodyConfirmed,
     DecodedCustodyMoved,
@@ -84,8 +85,8 @@ CONFIRMATION_TIMEOUT_REASON = "custody_confirmation_timeout"
 _EDGE_ROUTE_PREFIX = "edge:"
 
 # Authoritative wire reasons on ``custody.moved`` (C28, C29).
+# ``CUSTODY_MOVED_REASSIGNED`` is imported from ``custom_agents.task_manager_ports`` and re-exported here.
 CUSTODY_MOVED_CLAIMED_ELSEWHERE = "claimed_elsewhere"
-CUSTODY_MOVED_REASSIGNED = "reassigned"
 CUSTODY_MOVED_ADOPTED_ELSEWHERE = "adopted_elsewhere"
 CUSTODY_MOVED_WITHDRAWN = "withdrawn"
 CUSTODY_MOVED_CANCELLED = "cancelled"
@@ -1897,6 +1898,7 @@ class Protocol1CustodyCoordinator:
                     require_unconfirmed=False,
                     notify_released=should_notify_released,
                     custody_token=decoded.custody_token,
+                    release_reason=decoded.reason,
                 )
             )
             if not dropped:

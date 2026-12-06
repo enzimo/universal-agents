@@ -101,6 +101,7 @@ from custom_agents.paused_wait_resume import (
     paused_turn_waits,
     resume_from_note,
 )
+from custom_agents.task_custody import holds_task_custody
 from custom_agents.task_human_interaction_blockers import (
     SETUP_RUN_BLOCKER,
     answer_held,
@@ -110,13 +111,11 @@ from custom_agents.task_human_interaction_blockers import (
     remove_answer_mark,
 )
 from custom_agents.tool_setup_runs import (
-    ACCESS_APPROVED_CODE,
     FAILED,
     PENDING,
     PIECE_ACCESS,
     RUN_STOPPED,
     RUN_WAITING,
-    SETTLED,
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
     WAITING,
@@ -581,50 +580,28 @@ async def continue_after_page_result(
     await mark_page_result_handled(agent, run.run_id, result.setup_request_id)
 
 
-def complete_access_steps(agent: Any, run: ToolSetupRunV1) -> None:
+def complete_access_steps(agent: Any, run: ToolSetupRunV1) -> int:
     """Complete each workflow access step whose access is all settled (logged on failure).
 
     Trusted code, not the model, closes these steps: the access is approved
     (or handed on) and there is nothing else to do on them, and an open step
     would keep the task from finishing (the workflow completion guard).
+    Returns how many steps were completed.
     """
 
-    from custom_agents.access_workflows import workflow_service_for
-    from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES, WorkflowProgressV2
+    from custom_agents.access_runtime import complete_setup_access_steps
 
-    if not run.workflow_id:
-        return
-    service = workflow_service_for(agent)
-    for step_id in _settled_access_steps(run):
-        try:
-            record = service.repository.get(run.workflow_id)
-            step = record.step(step_id) if record is not None else None
-            if record is None or step is None or step.state in CLOSED_STEP_STATES or step.blocked_by_person:
-                continue
-            service.trusted_progress(
-                record,
-                WorkflowProgressV2(step_id=step_id, state="complete", summary="Access approved."),
-                code=ACCESS_APPROVED_CODE,
-            )
-        except Exception as exc:  # noqa: BLE001 - the page shows the requests' own status meanwhile
-            logger.warning(
-                "Could not complete a workflow access step. event=tool_setup_access_step_failed run_id=%s "
-                "step_id=%s error=%s",
-                run.run_id,
-                step_id,
-                type(exc).__name__,
-            )
+    return complete_setup_access_steps(agent, run)
 
 
-def _settled_access_steps(run: ToolSetupRunV1) -> list[str]:
-    """The workflow access steps whose pieces are all done or skipped."""
+def complete_open_access_steps_for_task(
+    agent: Any, task_id: str, *, work_ids: tuple[str, ...] | list[str] = ()
+) -> int:
+    """Retry completing settled ``set_up_tools`` access steps for ``task_id`` and its context workflows."""
 
-    steps = {piece.workflow_step_id for piece in run.pieces if piece.kind == PIECE_ACCESS}
-    return [
-        step_id
-        for step_id in sorted(item for item in steps if item)
-        if all(item.status in SETTLED for item in run.pieces if item.workflow_step_id == step_id)
-    ]
+    from custom_agents.access_runtime import complete_open_setup_access_steps_for_task
+
+    return complete_open_setup_access_steps_for_task(agent, task_id, work_ids=work_ids)
 
 
 def _record_denial(agent: Any, run: ToolSetupRunV1, request: AccessRequestV1) -> None:
@@ -989,7 +966,14 @@ async def _reconcile_decided_access_pieces(
     if not waiting_request_ids:
         return run, False
 
-    from custom_agents.access_runtime import AuthorizationOff, runtime_requests
+    from custom_agents.access_runtime import AuthorizationOff, rebind_waiting_task_requests, runtime_requests
+
+    try:
+        await agent.task_manager.operations_runtime.run(
+            partial(rebind_waiting_task_requests, agent, run.task_id, waiting_request_ids)
+        )
+    except AuthorizationOff:
+        return run, False
 
     def _load_decided() -> list[AccessRequestV1]:
         store = runtime_requests(agent).service.store
@@ -1035,6 +1019,8 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
     run_id = str(blocker.get("run_id") or "")
     if _lock(agent, run_id).locked():
         return 0  # a step of this process works on the run now; the next pass looks again
+    if not await agent.task_manager.operations_runtime.run(partial(holds_task_custody, agent, task_id)):
+        return 0
     wake = not at_start
     stage = "read"
     try:
@@ -1060,6 +1046,7 @@ async def _recover_task(agent: Any, task_id: str, blocker: dict[str, Any], *, at
                 task_id,
             )
             return int(await advance(agent, run_id, wake=wake))
+        await asyncio.to_thread(complete_access_steps, agent, run)
         resumed = await _resume(agent, run, wake=wake)
     except Exception as exc:  # noqa: BLE001 - one task must not stop recovery for the others
         logger.warning(
@@ -1131,6 +1118,7 @@ __all__ = [
     "advance",
     "apply_page_result",
     "complete_access_steps",
+    "complete_open_access_steps_for_task",
     "continue_after_page_result",
     "mark_page_result_handled",
     "on_access_decided",

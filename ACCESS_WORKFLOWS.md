@@ -13,9 +13,13 @@ Open **Inbox → Open Workflows**, or the workflow card the agent posts in chat.
 
 - **Steps and their order.** Arrows show what each step needs first.
 - **Each step's requests and their current status**: waiting for a decision,
-  approved, approved and applied (for a change), denied, or withdrawn because
-  the task ended first. A waiting request has an **Open in Inbox** link to its
-  review. A request that a worker made shows the worker's name.
+  approved, approved and applied (for a change), denied, withdrawn because
+  the task ended first, or withdrawn because the task moved to another agent.
+  When a task moves to another agent, its earlier withdrawn request does not
+  block the step: if the new agent asks again, its request takes over, and
+  otherwise the step explains that it is waiting to see whether the new agent
+  asks again. A waiting request has an **Open in Inbox** link to its review.
+  A request that a worker made shows the worker's name.
 - **Each step's setup pages**: the sign-ins, account links and team sign-in
   apps the step waits for, with how each one stands: waiting for you to
   finish the page, **Signed in as ...**, the page expired (a new one is
