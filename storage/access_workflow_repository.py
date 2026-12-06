@@ -7,12 +7,18 @@ Each connection owns its lifetime; no SQLite handle is shared across workers.
 
 The tables carry a ``_v2`` suffix: schema version 2 names what each step needs
 in the access model (``custom_messages.contracts.access_workflow_v2``).
+At most one open workflow (``phase NOT IN ('complete','cancelled')``) may exist
+per ``(team_id, owner_id, source_task_id)``, enforced by the partial unique
+index ``access_workflow_v2_one_open_per_task`` (upgraded in place from earlier
+releases' unconditional table-level unique constraint so a completed or
+cancelled workflow never blocks a fresh workflow for the same task).
 Version 1 workflows stay in the old ``access_workflows`` tables, are never
 read, and a request for one reads as "not found or saved by an older release".
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from typing import Any
 
@@ -29,11 +35,46 @@ from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE
 from storage.sqlite_connection import connect_sqlite
 
+logger = logging.getLogger(__name__)
+
 WORKFLOW_TABLE = "access_workflows_v2"
 EVENT_TABLE = "access_workflow_events_v2"
+OPEN_PER_TASK_INDEX = "access_workflow_v2_one_open_per_task"
 STEP_EXPECTATION_FIELDS = frozenset({"change_kinds", "tool_access"})
 CORRECTION_EVENT_CODE = "step_expectations_corrected"
 TERMINAL_PHASES = "('complete','cancelled')"
+LEGACY_PER_TASK_UNIQUE_COLUMNS = frozenset({"team_id", "owner_id", "source_task_id"})
+_WORKFLOW_TABLE_COLUMNS = (
+    "workflow_id",
+    "owner_id",
+    "team_id",
+    "idempotency_key",
+    "proposal_digest",
+    "source_task_id",
+    "source_context_id",
+    "version",
+    "record_digest",
+    "phase",
+    "updated_at",
+    "payload_json",
+    "event_sequence",
+)
+_WORKFLOW_TABLE_DDL = f"""CREATE TABLE IF NOT EXISTS {WORKFLOW_TABLE} (
+                workflow_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                team_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                proposal_digest TEXT NOT NULL,
+                source_task_id TEXT NOT NULL,
+                source_context_id TEXT,
+                version INTEGER NOT NULL,
+                record_digest TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                event_sequence INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(team_id, owner_id, idempotency_key)
+            )"""
 
 
 class WorkflowConflict(RuntimeError):
@@ -49,23 +90,15 @@ class AccessWorkflowRepository:
         ensure_storage_parent_dir(settings.sqlite_path)
         with self._connect() as conn:
             begin_schema_setup(conn, __name__)
-            conn.execute(f"""CREATE TABLE IF NOT EXISTS {WORKFLOW_TABLE} (
-                workflow_id TEXT PRIMARY KEY,
-                owner_id TEXT NOT NULL,
-                team_id TEXT NOT NULL,
-                idempotency_key TEXT NOT NULL,
-                proposal_digest TEXT NOT NULL,
-                source_task_id TEXT NOT NULL,
-                source_context_id TEXT,
-                version INTEGER NOT NULL,
-                record_digest TEXT NOT NULL,
-                phase TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                event_sequence INTEGER NOT NULL DEFAULT 0,
-                UNIQUE(team_id, owner_id, idempotency_key),
-                UNIQUE(team_id, owner_id, source_task_id)
-            )""")
+            conn.execute(_WORKFLOW_TABLE_DDL)
+            self._drop_legacy_per_task_unique(conn)
+            # Only one open workflow per (team, owner, source task); completed or cancelled
+            # workflows no longer block a later workflow for the same task.
+            conn.execute(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS {OPEN_PER_TASK_INDEX} "
+                f"ON {WORKFLOW_TABLE}(team_id, owner_id, source_task_id) "
+                f"WHERE phase NOT IN {TERMINAL_PHASES}"
+            )
             conn.execute(f"""CREATE INDEX IF NOT EXISTS access_workflow_v2_owner_page
                 ON {WORKFLOW_TABLE}(team_id, owner_id, updated_at, workflow_id)""")
             # Worker requests find their parent's workflow by the shared signed context.
@@ -80,6 +113,66 @@ class AccessWorkflowRepository:
                 PRIMARY KEY(workflow_id, sequence)
             )""")
             conn.commit()
+
+    def _drop_legacy_per_task_unique(self, conn: Any) -> None:
+        """Replace an earlier release's unconditional UNIQUE(team_id, owner_id, source_task_id)."""
+
+        if self.dialect == POSTGRES:
+            rows = conn.execute(
+                """
+                SELECT c.conname
+                FROM pg_constraint c
+                WHERE c.conrelid = to_regclass(%s)
+                  AND c.contype = 'u'
+                  AND (
+                      SELECT array_agg(a.attname::text ORDER BY a.attname)
+                      FROM unnest(c.conkey) AS u(attnum)
+                      JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+                  ) = %s
+                """,
+                (WORKFLOW_TABLE, sorted(LEGACY_PER_TASK_UNIQUE_COLUMNS)),
+            ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                escaped = str(row[0]).replace('"', '""')
+                conn.execute(f'ALTER TABLE {WORKFLOW_TABLE} DROP CONSTRAINT "{escaped}"')
+            logger.info(
+                "Upgraded access_workflows_v2 per-task uniqueness to open workflows only. "
+                "event=access_workflow_v2_partial_unique_upgraded dialect=postgres"
+            )
+            return
+
+        if not self._has_legacy_sqlite_per_task_unique(conn):
+            return
+        if not conn.in_transaction:
+            conn.begin_write()
+        if not self._has_legacy_sqlite_per_task_unique(conn):
+            return
+        legacy_table = f"{WORKFLOW_TABLE}_legacy"
+        columns = ", ".join(_WORKFLOW_TABLE_COLUMNS)
+        conn.execute(f"ALTER TABLE {WORKFLOW_TABLE} RENAME TO {legacy_table}")
+        conn.execute(_WORKFLOW_TABLE_DDL)
+        conn.execute(f"INSERT INTO {WORKFLOW_TABLE} ({columns}) SELECT {columns} FROM {legacy_table}")
+        conn.execute(f"DROP TABLE {legacy_table}")
+        logger.info(
+            "Upgraded access_workflows_v2 per-task uniqueness to open workflows only. "
+            "event=access_workflow_v2_partial_unique_upgraded dialect=sqlite"
+        )
+
+    @staticmethod
+    def _has_legacy_sqlite_per_task_unique(conn: Any) -> bool:
+        """Whether SQLite still holds a table-level UNIQUE(team_id, owner_id, source_task_id)."""
+
+        for row in conn.execute(f"PRAGMA index_list({WORKFLOW_TABLE})").fetchall():
+            # PRAGMA index_list columns: seq, name, unique, origin, partial
+            if int(row[2]) != 1 or row[3] != "u":
+                continue
+            escaped = str(row[1]).replace('"', '""')
+            cols = [str(info[2]) for info in conn.execute(f'PRAGMA index_info("{escaped}")').fetchall()]
+            if len(cols) == len(LEGACY_PER_TASK_UNIQUE_COLUMNS) and frozenset(cols) == LEGACY_PER_TASK_UNIQUE_COLUMNS:
+                return True
+        return False
 
     def _connect(self) -> Any:
         if self.settings.postgres_dsn:
@@ -98,7 +191,25 @@ class AccessWorkflowRepository:
         with self._connect() as conn:
             return self._get(conn, workflow_id)
 
+    def get_by_idempotency_key(
+        self, *, team_id: str, owner_id: str, idempotency_key: str
+    ) -> AccessWorkflowV2 | None:
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT payload_json FROM {WORKFLOW_TABLE} "
+                f"WHERE team_id={p} AND owner_id={p} AND idempotency_key={p}",
+                (team_id, owner_id, idempotency_key),
+            ).fetchone()
+        return AccessWorkflowV2.model_validate_json(row[0]) if row else None
+
     def create(self, record: AccessWorkflowV2, event: WorkflowEventV2) -> AccessWorkflowV2:
+        current, _created = self.create_with_status(record, event)
+        return current
+
+    def create_with_status(
+        self, record: AccessWorkflowV2, event: WorkflowEventV2
+    ) -> tuple[AccessWorkflowV2, bool]:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
@@ -130,10 +241,11 @@ class AccessWorkflowRepository:
             current = AccessWorkflowV2.model_validate_json(row[0])
             if current.proposal_digest != record.proposal_digest:
                 raise WorkflowConflict("This request key already names a different workflow.")
-            if inserted.rowcount == 1:
+            created = inserted.rowcount == 1
+            if created:
                 self._append_event(conn, event)
             conn.commit()
-            return current
+            return current, created
 
     def save(
         self,
