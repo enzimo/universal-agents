@@ -178,14 +178,10 @@ def _format_optional_timestamp(raw: Optional[str]) -> Optional[str]:
 
 
 def _schedule_action_for(schedule: ScheduledMessage) -> dict[str, str]:
-    """Return the Decision 78 ``schedule_action`` object for a stored schedule.
+    """Return the Decision 78 ``schedule_action`` object for a stored schedule."""
 
-    All currently persisted ``ScheduledMessage`` records invoke a model turn on
-    ``schedule.payload`` (matching ``team_services/schedules.py``).
-    """
-
-    _ = schedule
-    return {"type": "task"}
+    action_type = getattr(schedule, "action_type", "task") or "task"
+    return {"type": "fixed_message" if action_type == "fixed_message" else "task"}
 
 
 def _owner_person_id_for_row(

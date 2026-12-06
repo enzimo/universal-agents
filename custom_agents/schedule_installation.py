@@ -55,70 +55,51 @@ class ScheduleActionInstallRefused(TurnActionRefused):
         self.schedule_id = schedule_id
 
 
-async def _preserve_inbound_routing(
+async def _apply_inbound_routing(
     agent: Any,
     schedule_msg: ScheduledMessage,
     msg_header: Optional[MessageHeader],
     msg_meta: Optional[MessageMeta],
 ) -> None:
-    """Keep the inbound header and metadata when the schedule omitted its own (recorded as a repair)."""
+    """Apply the verified inbound turn's routing to a new schedule by design (B13, C12).
 
-    repair_recorder = getattr(agent, "_record_runtime_repair_anomaly", None)
-    related_task_id = getattr(schedule_msg.payload, "task_id", None) or getattr(
-        schedule_msg.payload, "parent_task_id", None
-    )
-    if schedule_msg.payload_header is None and msg_header is not None:
-        agent._logger.warning(
-            f"[{agent.id}] ScheduledMessage {schedule_msg.schedule_id} omitted payload_header; "
-            "preserving the inbound header at runtime."
-        )
-        if repair_recorder is not None:
-            await repair_recorder(
-                "scheduled_message_payload_header_preserved",
-                "ScheduledMessage omitted payload_header; runtime preserved the inbound header.",
-                related_task_id=related_task_id,
-                details={
-                    "schedule_id": schedule_msg.schedule_id,
-                    "schedule_name": schedule_msg.schedule_name,
-                    "payload_type": type(schedule_msg.payload).__name__,
-                    "from_agent_id": msg_header.from_agent_id,
-                    "response_routing_key": msg_header.response_routing_key,
-                },
+    Trusted code always owns ``payload_header`` and ``payload_meta`` for model-created
+    schedules (both ``task`` and ``fixed_message``). Any unexpected model-supplied
+    routing fields are logged and ignored; only ``decisions_ahead`` (validated later
+    by ``team_services``) is preserved from ``schedule_msg.payload_meta``.
+    """
+
+    if msg_header is not None:
+        if schedule_msg.payload_header is not None:
+            agent._logger.warning(
+                "[%s] Ignoring model-supplied payload_header on schedule %s; applying verified inbound header. "
+                "event=schedule_model_routing_ignored schedule_id=%s field=payload_header",
+                agent.id,
+                schedule_msg.schedule_id,
+                schedule_msg.schedule_id,
             )
         schedule_msg.payload_header = msg_header.model_copy(
             deep=True, update={"verified_issuer_kind": None}
         )
-    if msg_meta is not None and (
-        schedule_msg.payload_meta is None
-        or (
-            schedule_msg.payload_meta.gateway_context is None
-            and schedule_msg.payload_meta.conversation_id is None
-            and schedule_msg.payload_meta.decisions_ahead is not None
-        )
-    ):
+    if msg_meta is not None:
+        existing_meta = schedule_msg.payload_meta
         existing_decisions = (
-            list(schedule_msg.payload_meta.decisions_ahead)
-            if schedule_msg.payload_meta is not None and schedule_msg.payload_meta.decisions_ahead
+            list(existing_meta.decisions_ahead)
+            if existing_meta is not None and existing_meta.decisions_ahead
             else None
         )
-        if schedule_msg.payload_meta is None:
+        if existing_meta is not None and (
+            existing_meta.gateway_context is not None
+            or existing_meta.conversation_id is not None
+            or existing_meta.msg_correlation_id is not None
+        ):
             agent._logger.warning(
-                f"[{agent.id}] ScheduledMessage {schedule_msg.schedule_id} omitted payload_meta; "
-                "preserving the inbound metadata at runtime."
+                "[%s] Ignoring model-supplied payload_meta routing on schedule %s; applying verified inbound metadata. "
+                "event=schedule_model_routing_ignored schedule_id=%s field=payload_meta",
+                agent.id,
+                schedule_msg.schedule_id,
+                schedule_msg.schedule_id,
             )
-            if repair_recorder is not None:
-                await repair_recorder(
-                    "scheduled_message_payload_meta_preserved",
-                    "ScheduledMessage omitted payload_meta; runtime preserved the inbound metadata.",
-                    related_task_id=related_task_id,
-                    details={
-                        "schedule_id": schedule_msg.schedule_id,
-                        "schedule_name": schedule_msg.schedule_name,
-                        "payload_type": type(schedule_msg.payload).__name__,
-                        "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
-                        "conversation_id": getattr(msg_meta, "conversation_id", None),
-                    },
-                )
         normalized_meta = msg_meta.model_copy(deep=True)
         normalized_meta.requester_type = RequesterType.TIMER_REQUESTER
         if existing_decisions:
@@ -134,13 +115,13 @@ async def prepare_install(
 ) -> tuple[ScheduledMessage, ScheduleClaimScope]:
     """A copy of the schedule as it will be stored, and who may claim it.
 
-    Fills what trusted code owns: the inbound routing a schedule omitted, a
+    Fills what trusted code owns: the verified inbound routing (B13), a
     recurring schedule's own conversation, the claim scope and the store's
     defaults.
     """
 
     schedule_msg = msg.model_copy(deep=True)
-    await _preserve_inbound_routing(agent, schedule_msg, msg_header, msg_meta)
+    await _apply_inbound_routing(agent, schedule_msg, msg_header, msg_meta)
     schedule_msg, schedule_conversation = ensure_dedicated_schedule_conversation(
         agent,
         schedule_msg,

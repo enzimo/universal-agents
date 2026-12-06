@@ -396,10 +396,14 @@ function scheduleCard(schedule) {
           .slice(0, 16);
         controls.appendChild(pauseInput);
       }
+      var actionLabels = {
+        remove: "Delete",
+        switch_to_task: "Switch to agent task",
+        switch_to_fixed_message: "Switch to fixed reminder",
+      };
       actions.forEach(function (action) {
-        var label = action === "remove"
-          ? "Delete"
-          : action.charAt(0).toUpperCase() + action.slice(1);
+        var label = actionLabels[action]
+          || (action.charAt(0).toUpperCase() + action.slice(1));
         var button = runtimeActionButton(
           label,
           action,

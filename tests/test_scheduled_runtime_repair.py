@@ -116,6 +116,7 @@ class _FakeAgent:
 
 @pytest.mark.asyncio
 async def test_prepare_install_records_payload_context_repairs():
+    """B13 / C12: prepare_install applies verified inbound routing by design with zero repair anomalies."""
     from custom_agents.schedule_installation import prepare_install
 
     agent = _FakeAgent()
@@ -147,18 +148,15 @@ async def test_prepare_install_records_payload_context_repairs():
     )
 
     assert prepared.payload_header is not None
+    assert prepared.payload_header.response_routing_key == "gateway_response"
     assert prepared.payload_meta is not None
+    assert prepared.payload_meta.msg_correlation_id == "corr_schedule"
     assert claim_scope == {
         "claim_team_id": "team_1",
         "claim_named_agent_type": "TeamArchitect",
         "claim_agent_id": None,
     }
-    assert [record[0] for record in agent.records] == [
-        "scheduled_message_payload_header_preserved",
-        "scheduled_message_payload_meta_preserved",
-    ]
-    assert agent.records[0][2]["related_task_id"] == "task_scheduled"
-    assert agent.records[1][2]["details"]["correlation_id"] == "corr_schedule"
+    assert agent.records == []
 
 
 @pytest.mark.asyncio

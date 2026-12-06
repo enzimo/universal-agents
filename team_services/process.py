@@ -560,6 +560,7 @@ def team_operations(
                     outbox_fn=lambda: shared_outbox,
                     installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
                     edges_fn=_gateway_edges,
+                    people=people,
                     clock=clock,
                     logger=_LOGGER,
                 )

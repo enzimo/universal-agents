@@ -89,6 +89,10 @@ class GatewayScheduleView:
     invalid_time_fields: tuple[str, ...] = ()
     # 'task' (runs an agent turn) or 'fixed_message' (0-turn reminder from team_services, A5).
     action_type: Literal["task", "fixed_message"] = "task"
+    timing: dict[str, Any] | None = None
+    repeat_count: int | None = None
+    expires_at: str | None = None
+    run_notes: dict[str, Any] | None = None
     # The chat the list was asked for; None for a person's list across chats.
     session_key: str | None = None
 
@@ -99,6 +103,8 @@ class GatewayScheduleView:
         action_type: Literal["task", "fixed_message"] = (
             "fixed_message" if raw_type == "fixed_message" else "task"
         )
+        raw_timing = row.get("timing")
+        raw_run_notes = row.get("run_notes")
         return cls(
             schedule_id=row["schedule_id"], schedule_name=row.get("name"),
             management_class=ScheduleManagementClass(row["management_class"]),
@@ -107,6 +113,10 @@ class GatewayScheduleView:
             instruction_preview=str(row.get("instruction_preview") or ""), seen_version=row["seen_version"],
             worker=dict(row["worker"]), invalid_time_fields=tuple(row.get("invalid_time_fields", ())),
             action_type=action_type,
+            timing=dict(raw_timing) if isinstance(raw_timing, dict) else None,
+            repeat_count=int(row["repeat_count"]) if row.get("repeat_count") is not None else None,
+            expires_at=str(row["expires_at"]) if row.get("expires_at") else None,
+            run_notes=dict(raw_run_notes) if isinstance(raw_run_notes, dict) else None,
             session_key=session_key,
         )
 
@@ -413,6 +423,128 @@ class GatewayScheduleApplication:
         if removed:
             self._delivery.remove_scheduled_target(schedule_id)
         return removed
+
+    async def switch_to_task(
+        self,
+        schedule_id: str,
+        *,
+        route: GatewayRequestRoute,
+        session_key: str | None = None,
+        expected_record_digest: str | None = None,
+    ) -> bool:
+        """Convert a user-owned ``fixed_message`` reminder into a ``task`` schedule (A5, C09)."""
+
+        return await self._switch_action_type(
+            schedule_id,
+            target_action_type="task",
+            route=route,
+            session_key=session_key,
+            expected_record_digest=expected_record_digest,
+        )
+
+    async def switch_to_fixed_message(
+        self,
+        schedule_id: str,
+        *,
+        route: GatewayRequestRoute,
+        session_key: str | None = None,
+        expected_record_digest: str | None = None,
+    ) -> bool:
+        """Convert a user-owned ``task`` schedule into a 0-turn ``fixed_message`` reminder (A5, C09)."""
+
+        return await self._switch_action_type(
+            schedule_id,
+            target_action_type="fixed_message",
+            route=route,
+            session_key=session_key,
+            expected_record_digest=expected_record_digest,
+        )
+
+    async def _switch_action_type(
+        self,
+        schedule_id: str,
+        *,
+        target_action_type: Literal["task", "fixed_message"],
+        route: GatewayRequestRoute,
+        session_key: str | None = None,
+        expected_record_digest: str | None = None,
+    ) -> bool:
+        """Toggle a user schedule between ``task`` and ``fixed_message`` via ``schedules.install(replace)``."""
+
+        caller = self._resolve_change_caller(session_key, route)
+        listing = await self._fetch_schedule_listing(caller.person)
+        if not listing.success:
+            raise TeamServicesUnavailable(listing.message)
+        current = next((item for item in listing.schedules if item.schedule_id == schedule_id), None)
+        if current is None:
+            raise ScheduleControlRefused("not_found", "That schedule was not found.")
+        if current.management_class == ScheduleManagementClass.SYSTEM:
+            raise ScheduleControlRefused(
+                "not_allowed",
+                "System-managed schedules cannot be switched between task and fixed reminder.",
+            )
+        seen = expected_record_digest or current.seen_version
+        if expected_record_digest and expected_record_digest != current.seen_version:
+            raise ScheduleControlRefused(
+                "changed",
+                "The schedule changed since you listed it. Refresh and try again.",
+            )
+        if current.action_type == target_action_type:
+            return True
+        text = current.instruction_preview.strip()
+        if not text:
+            raise ScheduleControlRefused(
+                "invalid_request",
+                "The schedule has no saved text to preserve across conversion.",
+            )
+        if not isinstance(current.timing, dict) or not current.timing:
+            raise ScheduleControlRefused(
+                "invalid_request",
+                "The schedule timing could not be read for conversion. Refresh and try again.",
+            )
+        action_obj: dict[str, Any] = (
+            {"type": "fixed_message", "text": {"type": "inline", "text": text}}
+            if target_action_type == "fixed_message"
+            else {"type": "task", "instruction": {"type": "inline", "text": text}}
+        )
+        body: dict[str, Any] = {
+            "schedule_id": schedule_id,
+            "mode": "replace",
+            "seen_version": seen,
+            "management_class": ScheduleManagementClass.USER.value,
+            "timing": dict(current.timing),
+            "enabled": bool(current.enabled),
+            "action": action_obj,
+        }
+        if current.schedule_name:
+            body["name"] = current.schedule_name
+        if current.objective_id:
+            body["objective_id"] = current.objective_id
+        if current.repeat_count is not None:
+            body["repeat_count"] = int(current.repeat_count)
+        if current.expires_at:
+            body["expires_at"] = current.expires_at
+        if current.paused_until:
+            body["paused_until"] = current.paused_until
+        if current.run_notes:
+            body["run_notes"] = dict(current.run_notes)
+        if target_action_type == "task":
+            worker_payload: dict[str, Any] = {}
+            if current.worker.get("agent_type"):
+                worker_payload["agent_type"] = str(current.worker["agent_type"])
+            if current.worker.get("agent_id"):
+                worker_payload["agent_id"] = str(current.worker["agent_id"])
+            if worker_payload:
+                body["worker"] = worker_payload
+        elif caller.session is not None and self._delivery_refs is not None:
+            body["deliver_to"] = {"delivery_ref": self._delivery_refs.ref(caller.session.session_key)}
+        reply = await self._team_commands.request("schedules.install", body, person_id=caller.person)
+        if reply.get("outcome") != "ok":
+            raise ScheduleControlRefused(
+                str(reply.get("outcome")),
+                str(reply.get("message") or "The schedule type could not be changed."),
+            )
+        return True
 
     async def _change(
         self,

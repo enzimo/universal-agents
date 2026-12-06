@@ -43,6 +43,7 @@ from custom_agents.schedule_management import effective_system_schedule_kind, is
 from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
 from custom_agents.schedule_store import (
     ScheduleStore,
+    claimed_occurrence_changed,
     owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
 )
@@ -722,8 +723,9 @@ class FixedMessageScheduleRunner:
 
     Sends a signed durable ``person.notify`` (``reason={"source": "code", "code": "fixed_reminder"}``)
     to the schedule's ``delivery_ref`` without issuing a ``task.request``, starting any agent,
-    or taking any model turn. Deterministic ``notice_id`` per ``(schedule_id, next_fire_at)``
-    makes retries idempotent at the outbox and gateway replay ledger.
+    or taking any model turn. Reuses the shared stopped/retimed/inactive-owner firing checks
+    with deterministic ``notice_id`` per ``(schedule_id, next_fire_at)`` enqueued BEFORE
+    ``update_after_fire`` so retries are idempotent at the outbox and gateway replay ledger.
     """
 
     def __init__(
@@ -734,6 +736,7 @@ class FixedMessageScheduleRunner:
         outbox_fn: Callable[[], Optional[Any]],
         installation_fn: Callable[[], Optional[str]],
         edges_fn: Callable[[], tuple[str, ...]],
+        people: Optional[PeopleDirectory] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: Optional[logging.Logger] = None,
     ) -> None:
@@ -742,11 +745,12 @@ class FixedMessageScheduleRunner:
         self._outbox_fn = outbox_fn
         self._installation_fn = installation_fn
         self._edges_fn = edges_fn
+        self._people = people
         self._clock = clock
         self._logger = logger or logging.getLogger(__name__)
 
     async def run_due_pass(self, *, max_batch: int = 50) -> list[str]:
-        """Claim, emit ``person.notify(fixed_reminder)``, and advance due ``fixed_message`` schedules."""
+        """Claim, verify shared firing checks, emit ``person.notify(fixed_reminder)``, and advance."""
 
         from custom_messages.wire.frame import body_model
         from team_services.ledger_facts import normalize_fact_id
@@ -771,7 +775,7 @@ class FixedMessageScheduleRunner:
             claim_token = str(claimed.get("claim_token") or "")
             due_at = str(claimed.get("next_fire_at") or now.isoformat())
             schedule = await asyncio.to_thread(self._store.get_scheduled_message, schedule_id)
-            if schedule is None:
+            if schedule is None or getattr(schedule, "action_type", "task") != "fixed_message":
                 await asyncio.to_thread(
                     self._store.release_claim,
                     schedule_id,
@@ -779,6 +783,58 @@ class FixedMessageScheduleRunner:
                     claimer_agent_id=claimer_id,
                 )
                 continue
+            # C07 shared firing checks: stopped (paused/disabled/ended), retimed occurrence, inactive owner.
+            stopped = schedule_stopped_reason(schedule, now)
+            if stopped is not None:
+                self._logger.info(
+                    "Skipping fixed_message schedule because it is stopped after claim. "
+                    "event=team_fixed_message_skipped_stopped team=%s schedule_id=%s reason=%s",
+                    self._team_id,
+                    schedule_id,
+                    stopped,
+                )
+                await asyncio.to_thread(
+                    self._store.release_claim,
+                    schedule_id,
+                    claim_token=claim_token,
+                    claimer_agent_id=claimer_id,
+                )
+                continue
+            if claimed_occurrence_changed(claimed, schedule.next_fire_at, now):
+                self._logger.info(
+                    "Skipping fixed_message schedule because its occurrence was retimed after claim. "
+                    "event=team_fixed_message_skipped_retimed team=%s schedule_id=%s due_at=%s next_fire_at=%s",
+                    self._team_id,
+                    schedule_id,
+                    due_at,
+                    schedule.next_fire_at,
+                )
+                await asyncio.to_thread(
+                    self._store.release_claim,
+                    schedule_id,
+                    claim_token=claim_token,
+                    claimer_agent_id=claimer_id,
+                )
+                continue
+            if self._people is not None:
+                owner_id = owner_canonical_user_id_for_schedule(schedule)
+                owner = await asyncio.to_thread(self._people.person, owner_id) if owner_id else None
+                if owner is None or not owner.active or inactive_owner(owner, schedule_id=schedule_id):
+                    self._logger.info(
+                        "Skipping fixed_message schedule because its owner is inactive. "
+                        "event=team_fixed_message_skipped_inactive_owner team=%s schedule_id=%s owner=%s",
+                        self._team_id,
+                        schedule_id,
+                        owner_id,
+                    )
+                    await asyncio.to_thread(
+                        self._store.update_after_fire,
+                        schedule_id,
+                        claim_token=claim_token,
+                        claimer_agent_id=claimer_id,
+                        due_at=due_at,
+                    )
+                    continue
             delivery_ref = (
                 str(claimed.get("delivery_ref") or "").strip()
                 or str(getattr(getattr(schedule.payload_meta, "gateway_context", None), "delivery_ref", "") or "").strip()
@@ -828,6 +884,7 @@ class FixedMessageScheduleRunner:
                 notify_body["attachments"] = [dict(att) for att in schedule.fixed_message_attachments]
             adapter, _ = body_model("person.notify")
             validated = adapter.validate_python(notify_body).model_dump(mode="json", exclude_none=True)
+            # C07: enqueue person.notify with deterministic notice_id BEFORE advancing the schedule.
             await outbox.enqueue_and_publish(
                 kind="person.notify",
                 team=self._team_id,

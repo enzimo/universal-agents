@@ -65,6 +65,7 @@ from custom_agents.turn_failure_runtime import release_orphaned_slot_when_idle
 from custom_agents.schedule_store import (
     DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
     AdvanceOutcome,
+    claimed_occurrence_changed,
     compute_next_fire_at,
     owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
@@ -2189,12 +2190,7 @@ async def _fire_claimed_schedule(
 
 
 def _claimed_occurrence_changed(claimed: dict[str, Any], due_at: str, now: datetime) -> bool:
-    if due_at != claimed["next_fire_at"]:
-        return True
-    due = datetime.fromisoformat(due_at)
-    if due.tzinfo is None:
-        due = due.replace(tzinfo=timezone.utc)
-    return due > now
+    return claimed_occurrence_changed(claimed, due_at, now)
 
 
 async def _release_retimed_claim(agent: Any, claimed: dict[str, Any], next_fire_at: str) -> None:

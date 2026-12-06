@@ -486,7 +486,7 @@ def _build_schedule_payload_meta(
 
 @tool
 def create_scheduled_job(
-    instruction: str,
+    instruction: str = "",
     schedule_name: str = "",
     interval_seconds: int = 0,
     cron_expression: str = "",
@@ -503,7 +503,8 @@ def create_scheduled_job(
     target_agent_type: str = "",
     worker_policy_json: str = "",
     requirements_json: str = "",
-    action_type: str = "task",
+    action_type: str = "",
+    fixed_message_text: str = "",
 ) -> str | dict[str, Any]:
     """
     Create a new manager-owned ScheduledMessage tied to the current requester/session context.
@@ -516,6 +517,8 @@ def create_scheduled_job(
     (an IANA name such as "Europe/Berlin") only when they ask for another zone.
     `repeat_count=0` means infinite repeats for interval/cron schedules and a one-shot delay for delay-only schedules.
     `expires_at_utc` is optional and must be an explicit ISO 8601 UTC expiration timestamp when provided.
+    For plain reminders that need no model turn, pass `fixed_message_text` (defaults `action_type` to
+    `"fixed_message"` when `instruction` is omitted) or pass `action_type="fixed_message"`.
     For recurring jobs, provide compact schedule memory when useful. `notify` must be
     "on_change", "always", or "never"; flexible task-specific policy belongs under
     schedule_memory_json.policy.custom and compact task state under schedule_memory_json.state.domain.
@@ -523,11 +526,31 @@ def create_scheduled_job(
     agent = get_agent_ref()
     if agent is None:
         return failed({"error": "Agent reference not set"})
-    if not instruction.strip():
-        return failed({"error": "instruction is required"})
-    normalized_action_type = str(action_type or "task").strip().lower()
+    raw_action_type = str(action_type or "").strip().lower()
+    if not raw_action_type:
+        # C09: default to fixed_message only when fixed_message_text is supplied without a task instruction.
+        normalized_action_type = (
+            "fixed_message" if fixed_message_text.strip() and not instruction.strip() else "task"
+        )
+    else:
+        normalized_action_type = raw_action_type
     if normalized_action_type not in {"task", "fixed_message"}:
         return failed({"error": "action_type must be 'task' or 'fixed_message'."})
+    effective_text = (
+        (fixed_message_text.strip() or instruction.strip())
+        if normalized_action_type == "fixed_message"
+        else instruction.strip()
+    )
+    if not effective_text:
+        return failed(
+            {
+                "error": (
+                    "fixed_message_text (or instruction) is required for fixed_message schedules"
+                    if normalized_action_type == "fixed_message"
+                    else "instruction is required"
+                )
+            }
+        )
     current_owner, denial = _private_user_scope(agent, resource_name=_SCHEDULED_JOBS)
     if denial is not None:
         return failed(denial)
@@ -592,10 +615,10 @@ def create_scheduled_job(
             management_class=ScheduleManagementClass.USER,
             objective_id=resolved_objective_id,
             action_type="fixed_message" if normalized_action_type == "fixed_message" else "task",
-            fixed_message_text=instruction.strip() if normalized_action_type == "fixed_message" else None,
+            fixed_message_text=effective_text if normalized_action_type == "fixed_message" else None,
             payload=Task(
                 task_type=MessageMetaType.REQUEST,
-                problem_statement=instruction.strip(),
+                problem_statement=effective_text,
             ),
             payload_header=payload_header,
             payload_meta=payload_meta,

@@ -601,6 +601,17 @@ def schedule_stopped_reason(schedule: "ScheduledMessage", now: datetime) -> Opti
     return None
 
 
+def claimed_occurrence_changed(claimed: Mapping[str, Any], due_at: Optional[str], now: datetime) -> bool:
+    """Whether a claimed schedule's occurrence was retimed after the claim was acquired (C07)."""
+
+    if not due_at or due_at != claimed.get("next_fire_at"):
+        return True
+    due = _parse_utc_datetime(due_at)
+    if due is None:
+        return True
+    return due > now
+
+
 def _claim_live(row: Mapping[str, Any], now: datetime) -> bool:
     expires = _parse_utc_datetime(row.get("claim_expires_at"))
     return bool(row.get("claimed_by_agent_id")) and expires is not None and expires > now

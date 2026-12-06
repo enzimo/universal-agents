@@ -493,3 +493,411 @@ def test_settings_schedules_view_and_ui_badge_for_fixed_message() -> None:
     assert "Fixed reminder (0 turns)" in ui_source
     assert "Delivered by: Team services (no model turn)" in ui_source
     assert "runtime-schedule-type-filter" in ui_source
+    assert "Switch to agent task" in ui_source
+    assert "Switch to fixed reminder" in ui_source
+
+
+def test_tasks_inventory_surfaces_fixed_message_action_type() -> None:
+    """A5: tasks.inventory _schedule_action_for returns fixed_message vs task accurately."""
+    from team_services.tasks import _schedule_action_for
+
+    task_sched = ScheduledMessage(
+        schedule_id="sched_inv_task",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Check status"),
+    )
+    fixed_sched = ScheduledMessage(
+        schedule_id="sched_inv_fixed",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Standup in 5 minutes",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Standup in 5 minutes"),
+    )
+    assert _schedule_action_for(task_sched) == {"type": "task"}
+    assert _schedule_action_for(fixed_sched) == {"type": "fixed_message"}
+
+
+@pytest.mark.asyncio
+async def test_fixed_message_runner_shared_firing_checks_inactive_owner_and_stopped(tmp_path: Path) -> None:
+    """C07: FixedMessageScheduleRunner skips inactive owners without sending person.notify and advances."""
+    from access_control.people_directory import PersonNow, PersonStanding
+
+    storage = _sqlite_settings(tmp_path, "runner_checks.db")
+    store = ScheduleStore(storage_settings=storage)
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    past = (now - timedelta(minutes=2)).isoformat()
+
+    inactive_sched = ScheduledMessage(
+        schedule_id="sched_fm_inactive_owner",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Should not fire for disabled user",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Should not fire for disabled user"),
+        payload_meta=MessageMeta(
+            conversation_id="conv_inact",
+            gateway_context=GatewayContext(delivery_ref=DELIVERY_REF_EX, canonical_user_id="user-disabled"),
+        ),
+        interval_ms=3600_000,
+        repeat_count=None,
+        next_fire_at=past,
+        claim_team_id=TEAM_EX,
+    )
+    store.add(inactive_sched)
+
+    class _FakePeople:
+        def person(self, person_id: str) -> PersonNow:
+            if person_id == "user-disabled":
+                return PersonNow(
+                    person_id="user-disabled",
+                    person_ref="pref_disabled",
+                    roles=(),
+                    standing=PersonStanding.DISABLED,
+                )
+            return PersonNow(person_id=person_id, standing=None, roles=())
+
+    js = _FakeJetStream()
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_id,
+        clock=lambda: now,
+    )
+    runner = FixedMessageScheduleRunner(
+        store=store,
+        team_id=TEAM_EX,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        edges_fn=lambda: ("edge_main",),
+        people=_FakePeople(),  # type: ignore[arg-type]
+        clock=lambda: now,
+    )
+
+    assert await runner.run_due_pass() == []
+    assert js.published == []
+    # Occurrence advanced past now so inactive owner doesn't spin tightly on the same due time.
+    refreshed = store.get_scheduled_message("sched_fm_inactive_owner")
+    assert refreshed is not None and refreshed.next_fire_at is not None
+    assert refreshed.next_fire_at > now.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_b13_prepare_install_records_zero_repair_anomalies_for_task_and_fixed_message() -> None:
+    """C12 / B13: prepare_install applies verified inbound routing by design with 0 repair anomalies."""
+    import logging
+    from custom_agents.schedule_installation import prepare_install
+    from custom_agents.task_operation_runtime import TaskOperationRuntime
+    from custom_messages.contracts.routing_v1 import MessageHeader
+
+    repairs: list[str] = []
+
+    class _Agent:
+        id = "lead-1"
+        name = "TeamLead"
+        team_id = TEAM_EX
+        named_agent_type = "TeamArchitect"
+        _logger = logging.getLogger("test_b13")
+        _conversation_store = None
+        task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime())
+
+        async def _record_runtime_repair_anomaly(self, event: str, *_args: Any, **_kwargs: Any) -> None:
+            repairs.append(event)
+
+    inbound_header = MessageHeader(
+        from_agent_id="gateway",
+        to_routing_path="lead-1",
+        response_routing_key="gateway_resp",
+    )
+    inbound_meta = MessageMeta(
+        msg_correlation_id="corr_verified",
+        conversation_id="conv_verified",
+        gateway_context=GatewayContext(delivery_ref=DELIVERY_REF_EX, canonical_user_id="user-alice"),
+    )
+
+    # 1) task schedule with omitted routing AND model-supplied spoofed routing -> both use verified inbound, 0 repairs!
+    spoofed_task = ScheduledMessage(
+        schedule_id="sched_b13_task",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Daily check"),
+        payload_header=MessageHeader(
+            from_agent_id="spoofed",
+            to_routing_path="spoofed",
+            response_routing_key="spoofed_route",
+        ),
+        payload_meta=MessageMeta(
+            msg_correlation_id="corr_spoofed",
+            conversation_id="conv_spoofed",
+            decisions_ahead=[{"decision": "forward_result_to_person"}],
+        ),
+        interval_ms=3600_000,
+    )
+    prepared_task, _ = await prepare_install(_Agent(), spoofed_task, inbound_header, inbound_meta)
+    assert prepared_task.payload_header is not None
+    assert prepared_task.payload_header.response_routing_key == "gateway_resp"
+    assert prepared_task.payload_meta is not None
+    assert prepared_task.payload_meta.conversation_id == "conv_verified"
+    assert prepared_task.payload_meta.decisions_ahead == [{"decision": "forward_result_to_person"}]
+
+    # 2) fixed_message schedule with omitted routing -> verified inbound applied, 0 repairs!
+    fm_sched = ScheduledMessage(
+        schedule_id="sched_b13_fm",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Stretch!",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Stretch!"),
+        interval_ms=3600_000,
+    )
+    prepared_fm, _ = await prepare_install(_Agent(), fm_sched, inbound_header, inbound_meta)
+    assert prepared_fm.payload_header is not None
+    assert prepared_fm.payload_header.response_routing_key == "gateway_resp"
+    assert prepared_fm.payload_meta is not None
+    assert prepared_fm.payload_meta.gateway_context is not None
+    assert prepared_fm.payload_meta.gateway_context.delivery_ref == DELIVERY_REF_EX
+    assert repairs == []
+
+
+def test_team_transfer_fixed_message_with_attachment_markdown_roundtrip() -> None:
+    """C08: Team-transfer Markdown round-trips fixed_message with attachment; allows text edit, forbids tampering."""
+    from team_transfer.errors import TransferError
+    from team_transfer.schedule_markdown import edited_schedule, parse_schedule, render_schedule
+
+    doc = ScheduledMessage(
+        schedule_id="sched_xfer_fm_1",
+        schedule_name="Weekly report reminder",
+        management_class=ScheduleManagementClass.USER,
+        action_type="fixed_message",
+        fixed_message_text="Time to review the attached weekly checklist.",
+        fixed_message_attachments=[
+            {
+                "blob_id": "blob_checklist_1",
+                "filename": "checklist.pdf",
+                "content_type": "application/pdf",
+                "size_bytes": 4096,
+            }
+        ],
+        payload=Task(
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Time to review the attached weekly checklist.",
+        ),
+        interval_ms=86400_000,
+    ).model_dump(mode="json")
+
+    rendered = render_schedule(doc)
+    parsed = parse_schedule(rendered)
+    assert parsed["action_type"] == "fixed_message"
+    assert parsed["fixed_message_text"] == "Time to review the attached weekly checklist."
+    assert parsed["fixed_message_attachments"] == [
+        {
+            "blob_id": "blob_checklist_1",
+            "filename": "checklist.pdf",
+            "content_type": "application/pdf",
+            "size_bytes": 4096,
+        }
+    ]
+
+    # Operator may edit fixed_message_text during review.
+    edited_text_md = rendered.replace(
+        "Time to review the attached weekly checklist.",
+        "Updated reminder to check the weekly checklist.",
+    )
+    accepted = edited_schedule(rendered, edited_text_md)
+    assert accepted["fixed_message_text"] == "Updated reminder to check the weekly checklist."
+
+    # Tampering with action_type or attachments is refused.
+    tampered_md = rendered.replace("action_type: fixed_message", "action_type: task")
+    with pytest.raises(TransferError, match="action_type"):
+        edited_schedule(rendered, tampered_md)
+
+
+@pytest.mark.asyncio
+async def test_gateway_schedule_action_type_toggle_preserves_long_text_and_enforces_auth(tmp_path: Path) -> None:
+    """C09: switch_to_fixed_message / switch_to_task preserves >500-char text & worker and refuses system/foreign schedules."""
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.schedule_management import (
+        GatewayScheduleApplication,
+        GatewayScheduleSettings,
+        ScheduleControlRefused,
+    )
+    from custom_agents.schedule_store import schedule_record_digest
+    from storage.operation_outcomes import CommandOutcome
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    store = ScheduleStore(storage_settings=_sqlite_settings(tmp_path, "toggle_ops.db"))
+    ops = ScheduleOperations(
+        store,
+        SimpleNamespace(),  # type: ignore[arg-type]
+        None,
+        lambda _p: True,
+        lambda: now,
+        SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None),  # type: ignore[arg-type]
+        install_defaults=ScheduleInstallDefaults(instance_name="inst", lead_agent_type="TeamArchitect"),
+    )
+    alice = CommandPerson(person_id="user-alice", team_id=TEAM_EX, roles=("member",))
+    bob = CommandPerson(person_id="user-bob", team_id=TEAM_EX, roles=("member",))
+
+    long_text = "Long schedule body: " + ("check all metrics carefully; " * 25)
+    assert len(long_text) > 500
+    orig_sched = ScheduledMessage(
+        schedule_id="sched_toggle_1",
+        schedule_name="Metrics check",
+        management_class=ScheduleManagementClass.USER,
+        action_type="task",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement=long_text),
+        payload_meta=MessageMeta(
+            conversation_id="conv_toggle",
+            to_named_agent_type="AnalystAgent",
+            gateway_context=GatewayContext(delivery_ref=DELIVERY_REF_EX, canonical_user_id="user-alice"),
+        ),
+        interval_ms=3600_000,
+        repeat_count=None,
+        next_fire_at=(now + timedelta(hours=1)).isoformat(),
+        claim_team_id=TEAM_EX,
+        claim_named_agent_type="AnalystAgent",
+    )
+    store.add(orig_sched)
+
+    sys_sched = ScheduledMessage(
+        schedule_id="sched_toggle_sys",
+        schedule_name="System check",
+        management_class=ScheduleManagementClass.SYSTEM,
+        action_type="task",
+        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="System run"),
+        payload_meta=MessageMeta(
+            gateway_context=GatewayContext(delivery_ref=DELIVERY_REF_EX, canonical_user_id="user-alice"),
+        ),
+        interval_ms=3600_000,
+        next_fire_at=(now + timedelta(hours=1)).isoformat(),
+        claim_team_id=TEAM_EX,
+        claim_named_agent_type="TeamArchitect",
+    )
+    store.add(sys_sched)
+
+    class _DirectTeamCommands:
+        async def request(self, kind: str, body: dict[str, Any], *, person_id: str) -> dict[str, Any]:
+            person = alice if person_id == "user-alice" else bob
+            if kind == "schedules.list":
+                rows = [
+                    ops._wire_schedule(s, person)
+                    for s in store.list_scheduled_messages(team_id=TEAM_EX)
+                    if getattr(getattr(s.payload_meta, "gateway_context", None), "canonical_user_id", None) == person.person_id
+                ]
+                return {"outcome": "ok", "schedules": rows, "total": len(rows)}
+            if kind == "schedules.install":
+                actor = InstallActorCheck(
+                    person=person,
+                    person_id=person.person_id,
+                    from_gateway=True,
+                    from_agent=False,
+                    is_lead_host=False,
+                    session_agent_role=None,
+                    owner_vouched=True,
+                    reason="",
+                )
+                captured: list[Any] = []
+                outcome = CommandOutcome(
+                    team_id=TEAM_EX,
+                    retry_key=f"req_{uuid.uuid4().hex[:8]}",
+                    person_id=person.person_id,
+                    kind="schedules.install",
+                    body_digest="0" * 64,
+                    now=now,
+                    reply_for=lambda write: {
+                        "outcome": "ok",
+                        "schedule_id": write.result.schedule_id,
+                        "state": write.result.state,
+                    },
+                )
+                return ops._install(
+                    actor,
+                    body,
+                    outcome,
+                    None,
+                    resolved_instruction=None,
+                    captured=captured,
+                )
+            raise AssertionError(f"Unexpected command {kind}")
+
+    class _FakeReqContext:
+        users_enabled = True
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str | None:
+            return route.canonical_user_id
+
+        def manager_principal(self, route: GatewayRequestRoute) -> Any:
+            return SimpleNamespace(canonical_user_id=route.canonical_user_id)
+
+    app = GatewayScheduleApplication(
+        settings=GatewayScheduleSettings(
+            instance_name="inst",
+            response_route="gw",
+            user_display_name="Alice",
+            request_timezone="UTC",
+            default_session_key="webchat:alice",
+            default_owner_canonical_user_id="user-alice",
+            manager_unavailable_text="down",
+        ),
+        sessions=SimpleNamespace(),  # type: ignore[arg-type]
+        request_context=_FakeReqContext(),  # type: ignore[arg-type]
+        delivery=SimpleNamespace(),  # type: ignore[arg-type]
+        manager=SimpleNamespace(),  # type: ignore[arg-type]
+        team_commands=_DirectTeamCommands(),  # type: ignore[arg-type]
+        id_generator=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    alice_route = GatewayRequestRoute(channel_name="webchat", user_id="alice", canonical_user_id="user-alice")
+    bob_route = GatewayRequestRoute(channel_name="webchat", user_id="bob", canonical_user_id="user-bob")
+
+    # 1) Bob cannot toggle Alice's schedule (not_found / refused).
+    with pytest.raises(ScheduleControlRefused):
+        await app.switch_to_fixed_message("sched_toggle_1", route=bob_route)
+
+    # 2) Alice cannot toggle a SYSTEM schedule.
+    with pytest.raises(ScheduleControlRefused) as sys_exc:
+        await app.switch_to_fixed_message("sched_toggle_sys", route=alice_route)
+    assert sys_exc.value.outcome == "not_allowed"
+
+    # 3) Alice toggles task -> fixed_message: full >500-char text preserved, delivery_ref preserved, claim worker cleared!
+    digest1 = schedule_record_digest(store.get_scheduled_message("sched_toggle_1"))  # type: ignore[arg-type]
+    assert await app.switch_to_fixed_message(
+        "sched_toggle_1", route=alice_route, expected_record_digest=digest1
+    )
+    after_fm = store.get_scheduled_message("sched_toggle_1")
+    assert after_fm is not None
+    assert after_fm.action_type == "fixed_message"
+    assert after_fm.fixed_message_text == long_text.strip()
+    assert after_fm.claim_named_agent_type is None
+
+    # 4) Alice toggles fixed_message -> task: full >500-char text preserved AND stored worker restored!
+    digest2 = schedule_record_digest(after_fm)
+    assert await app.switch_to_task(
+        "sched_toggle_1", route=alice_route, expected_record_digest=digest2
+    )
+    after_task = store.get_scheduled_message("sched_toggle_1")
+    assert after_task is not None
+    assert after_task.action_type == "task"
+    assert after_task.payload.problem_statement == long_text.strip()
+    assert after_task.claim_named_agent_type == "AnalystAgent"
+
+
+def test_create_scheduled_job_explicit_action_type_and_plain_reminder_default() -> None:
+    """C09: create_scheduled_job defaults to fixed_message only when fixed_message_text is passed without instruction."""
+    from custom_tools.providers.schedules import create_scheduled_job
+    from custom_tools.runtime_context import get_agent_ref, set_agent_ref
+
+    import inspect
+
+    sig = inspect.signature(create_scheduled_job)
+    assert "action_type" in sig.parameters
+    assert "fixed_message_text" in sig.parameters
+
+    prev_agent = get_agent_ref()
+    set_agent_ref(SimpleNamespace())  # type: ignore[arg-type]
+    try:
+        res_task = create_scheduled_job(instruction="", interval_seconds=60)
+        assert isinstance(res_task, dict) and "instruction is required" in json.dumps(res_task)
+        res_fm = create_scheduled_job(action_type="fixed_message", fixed_message_text="", interval_seconds=60)
+        assert isinstance(res_fm, dict) and "fixed_message_text" in json.dumps(res_fm)
+        res_bad = create_scheduled_job(instruction="hi", action_type="bogus", interval_seconds=60)
+        assert isinstance(res_bad, dict) and "action_type must be" in json.dumps(res_bad)
+    finally:
+        set_agent_ref(prev_agent)

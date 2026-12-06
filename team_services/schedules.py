@@ -544,6 +544,7 @@ class ScheduleOperations:
         body: dict[str, Any],
         *,
         resolved_instruction: Optional[str],
+        existing: Optional[ScheduledMessage] = None,
     ) -> tuple[ScheduledMessage, Optional[str]]:
         assert actor.person is not None
         person = actor.person
@@ -592,6 +593,31 @@ class ScheduleOperations:
             if not instruction.strip():
                 raise ScheduleInstallRefused("invalid_request", "Schedule instruction must not be empty.")
 
+        # C09: when the gateway toggles a user schedule between task and fixed_message via
+        # schedules.install(mode="replace"), preserve full stored text (if the list preview was
+        # truncated), stored attachments, and the stored worker assignment.
+        is_gateway_action_toggle = (
+            existing is not None
+            and actor.from_gateway
+            and str(body.get("mode") or "") == "replace"
+            and (getattr(existing, "action_type", "task") or "task") != action_type
+        )
+        if is_gateway_action_toggle and existing is not None:
+            existing_full = str(
+                existing.fixed_message_text
+                if (getattr(existing, "action_type", "task") or "task") == "fixed_message"
+                and existing.fixed_message_text
+                else existing.payload.problem_statement
+            ).strip()
+            existing_preview = " ".join(existing_full.split())[:_PREVIEW_MAX]
+            incoming_preview = " ".join(instruction.split())[:_PREVIEW_MAX]
+            if existing_full and incoming_preview == existing_preview:
+                instruction = existing_full
+                if action_type == "fixed_message":
+                    fixed_message_text = existing_full
+            if action_type == "fixed_message" and fixed_message_attachments is None and existing.fixed_message_attachments:
+                fixed_message_attachments = [dict(item) for item in existing.fixed_message_attachments]
+
         timing = body["timing"]
         timing_kind = timing["kind"]
         interval_ms: Optional[int] = None
@@ -639,13 +665,41 @@ class ScheduleOperations:
         worker = body.get("worker") or {}
         agent_type = worker.get("agent_type")
         agent_id = worker.get("agent_id")
+        if not agent_type and not agent_id and is_gateway_action_toggle and existing is not None:
+            # C09: restore stored worker type/id across fixed_message <-> task toggles, or default to lead.
+            agent_type = (
+                existing.claim_named_agent_type
+                or getattr(existing.payload_meta, "to_named_agent_type", None)
+            )
+            agent_id = existing.claim_agent_id
         if not agent_type and not agent_id:
             spec = system_schedule_spec(system_kind) if system_kind is not None else None
             agent_type = (spec.agent_type if spec is not None and spec.agent_type else None) or self._install_defaults.lead_agent_type
 
         deliver_to = body.get("deliver_to")
-        delivery_ref = str(deliver_to["delivery_ref"]) if isinstance(deliver_to, dict) and deliver_to.get("delivery_ref") else None
-        conversation_id = str(deliver_to["conversation_id"]) if isinstance(deliver_to, dict) and deliver_to.get("conversation_id") else None
+        existing_gw = getattr(existing.payload_meta, "gateway_context", None) if existing is not None else None
+        delivery_ref = (
+            str(deliver_to["delivery_ref"])
+            if isinstance(deliver_to, dict) and deliver_to.get("delivery_ref")
+            else (
+                str(existing_gw.delivery_ref)
+                if actor.from_gateway and str(body.get("mode") or "") == "replace" and existing_gw and existing_gw.delivery_ref
+                else None
+            )
+        )
+        conversation_id = (
+            str(deliver_to["conversation_id"])
+            if isinstance(deliver_to, dict) and deliver_to.get("conversation_id")
+            else (
+                str(existing.payload_meta.conversation_id)
+                if actor.from_gateway
+                and str(body.get("mode") or "") == "replace"
+                and existing is not None
+                and existing.payload_meta is not None
+                and existing.payload_meta.conversation_id
+                else None
+            )
+        )
         followup_to_task_id: Optional[str] = None
         if self._conversations is not None:
             seed_task_id = schedule_conversation_seed_task_id(schedule_id)
@@ -781,8 +835,23 @@ class ScheduleOperations:
         person = actor.person
         now = self._clock().astimezone(timezone.utc)
         self._check_permit_source(actor, now)
+        raw_existing = (
+            self._store.get_scheduled_message(str(body["schedule_id"]))
+            if str(body.get("mode") or "") == "replace"
+            else None
+        )
+        # Only inherit metadata/text from an existing schedule that belongs to this same person.
+        existing_for_replace = (
+            raw_existing
+            if raw_existing is not None
+            and owner_canonical_user_id_for_schedule(raw_existing) == person.person_id
+            else None
+        )
         schedule, delivery_ref = self._build_schedule_from_install(
-            actor, body, resolved_instruction=resolved_instruction
+            actor,
+            body,
+            resolved_instruction=resolved_instruction,
+            existing=existing_for_replace,
         )
         allow_team_owner_change = self._authorize_install(
             actor, body, schedule.management_class, schedule.system_schedule_kind
