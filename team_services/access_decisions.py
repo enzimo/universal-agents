@@ -85,11 +85,48 @@ _LOGGER = logging.getLogger(__name__)
 
 ACCESS_RESOLVED_KIND = "access.resolved"
 ACCESS_DECISION_KIND = "access.decision"
+LEAD_WITHDRAW_NOTE_PREFIX = "[lead_withdraw:"
 # Margin past JetStream's 120s duplicate window when re-routing access.decision to a new
 # holder on the same partition stream (same idempotency key / Nats-Msg-Id; F3 / CON-2).
 ACCESS_DECISION_REROUTE_DUPLICATE_WINDOW_SECONDS = 125
 
 _NOTE_MAX_CHARS = 2000
+
+
+def lead_withdraw_note_tag(command_request_id: str) -> str:
+    """Return the exact structured tag prefix recorded on lead-withdrawn access requests (C44)."""
+
+    return f"{LEAD_WITHDRAW_NOTE_PREFIX}{str(command_request_id).strip()}]"
+
+
+def format_lead_withdraw_note(
+    command_request_id: str,
+    reason: str = "",
+    *,
+    max_chars: int = 500,
+) -> str:
+    """Build the tagged ``decision_note`` persisted when a lead withdraws a request (C34, C44)."""
+
+    tag = lead_withdraw_note_tag(command_request_id)
+    cleaned = str(reason or "").strip()
+    return (f"{tag} {cleaned}" if cleaned else tag)[:max_chars]
+
+
+def parse_lead_withdraw_note(decision_note: Optional[str]) -> tuple[bool, str]:
+    """Return ``(is_lead_withdraw, clean_note)`` from a stored withdrawal ``decision_note`` (C44).
+
+    Never guesses from free-text keywords: only notes starting with
+    :data:`LEAD_WITHDRAW_NOTE_PREFIX` classify as lead-initiated withdrawals, and
+    the internal ``[lead_withdraw:<id>]`` tag is stripped from ``clean_note``.
+    """
+
+    raw = str(decision_note or "").strip()
+    if raw.startswith(LEAD_WITHDRAW_NOTE_PREFIX):
+        end_idx = raw.find("]")
+        if end_idx > len(LEAD_WITHDRAW_NOTE_PREFIX):
+            return True, raw[end_idx + 1 :].strip()
+        return True, ""
+    return False, raw
 
 
 def _is_present(value: Any) -> bool:
@@ -904,7 +941,11 @@ class TeamAccessDecisionService:
 __all__ = [
     "ACCESS_DECISION_KIND",
     "ACCESS_RESOLVED_KIND",
+    "LEAD_WITHDRAW_NOTE_PREFIX",
     "TeamAccessDecisionService",
     "build_access_decision_body",
+    "format_lead_withdraw_note",
+    "lead_withdraw_note_tag",
+    "parse_lead_withdraw_note",
     "resolve_granted_decision_terms",
 ]

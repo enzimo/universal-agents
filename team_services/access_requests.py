@@ -58,6 +58,7 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
+from team_services.access_decisions import parse_lead_withdraw_note
 from team_services.ledger_facts import (
     TeamLedgerFactPublisher,
     access_decided_fact,
@@ -360,20 +361,13 @@ class TeamAccessRequestService:
             }, extra_entries
 
         if stored_req.status is AccessRequestStatus.WITHDRAWN:
-            note = str(stored_req.decision_note or "").strip()
-            lower_note = note.lower()
-            decided_by = str(stored_req.decided_by or "").strip().lower()
-            # C41: Preserve whether withdrawal was initiated by the lead vs task end/custody move.
-            if (
-                decided_by == "lead"
-                or ("lead" in lower_note and "task" not in lower_note and "custody" not in lower_note)
-            ):
-                by_value = "lead"
-            else:
-                by_value = "task_ended"
+            is_lead_note, clean_note = parse_lead_withdraw_note(stored_req.decision_note)
+            # C41 / C44: Classify strictly by the shared structured lead-withdrawal prefix
+            # (never by scanning free-text reason words) and strip the internal tag from note.
+            by_value = "lead" if is_lead_note else "task_ended"
             withdrawn_status: dict[str, Any] = {"state": "withdrawn", "by": by_value}
-            if note:
-                withdrawn_status["note"] = note[:_NOTE_MAX_CHARS]
+            if clean_note:
+                withdrawn_status["note"] = clean_note[:_NOTE_MAX_CHARS]
             return {
                 "request_id": stored_req.request_id,
                 "task_id": task_id,

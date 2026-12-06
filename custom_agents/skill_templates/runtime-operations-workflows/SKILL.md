@@ -72,8 +72,8 @@ schedule with the schedule tools (below). When the person only wants a plain
 text reminder delivered at a scheduled time (no agent reasoning or tools needed
 when it fires), set `action_type="fixed_message"` with `fixed_message_text` so
 `team_services` delivers the reminder directly with zero agent turns; use
-`action_type="agent_task"` only when an agent must inspect live state, run
-tools, or draft fresh content on each run.
+`action_type="task"` only when an agent must inspect live state, run tools, or
+draft fresh content on each run.
 
 A saved change can succeed with warnings when task history, reporting or a
 scheduler wake fails afterward. Keep the returned schedule or heartbeat id;
@@ -1495,8 +1495,9 @@ worker question by short label (`relay_question_label`) so the person's answer
 returns straight to the worker without an extra lead turn, forward a finished
 subtask's answer and blob artifacts by short label (`forward_subtask`) without
 rewriting or re-uploading, or attach bounded `decisions_ahead` rules on
-delegation (`forward_result_to_person`, `forward_progress_to_person`,
-`on_blocker_pause_and_ask`) when direct pass-through is appropriate.
+delegation (`forward_result_to_person`, `forward_progress_to_person`, or
+`forward_steering_to_holders`, where `forward_steering_to_holders` is persisted
+for steering forwarding) when direct pass-through is appropriate.
 
 `notify_user` routes through opaque delivery references resolved by the gateway
 (never returning chat, channel, or account identifiers to agents) and defaults

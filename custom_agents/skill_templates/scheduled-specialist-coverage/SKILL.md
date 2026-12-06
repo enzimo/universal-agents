@@ -29,10 +29,10 @@ when creating recurring specialist work or repairing an orphaned occurrence.
   tool calls, workspace inspection, or fresh reasoning at run time), create a
   `fixed_message` schedule (`action_type="fixed_message"`, `fixed_message_text`)
   instead of a specialist job: `team_services` delivers `person.notify` directly
-  with zero agent turns, and the person can toggle it to `agent_task` later in
-  Settings → Tasks.
-- Use an `agent_task` specialist schedule below whenever each run must actually
-  inspect data, call tools, or produce fresh output.
+  with zero agent turns, and the person can toggle it to `task` later in
+  Settings → Schedules & Tasks.
+- Use an `action_type="task"` specialist schedule below whenever each run must
+  actually inspect data, call tools, or produce fresh output.
 
 ## Eligibility And Default Startup Policy
 

@@ -94,6 +94,10 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
+from team_services.access_decisions import (
+    format_lead_withdraw_note,
+    lead_withdraw_note_tag,
+)
 from team_services.custody import TeamCustodyService
 from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, command_person
@@ -1660,7 +1664,7 @@ class TaskOperations:
 
         access_repo = self._access_repository
         cmd_request_id = str(body["request_id"]).strip()
-        withdraw_tag = f"[lead_withdraw:{cmd_request_id}]"
+        withdraw_tag = lead_withdraw_note_tag(cmd_request_id)
 
         def _load_and_withdraw() -> tuple[dict[str, Any], Optional[Any]]:
             req = access_repo.get_request(access_request_id)
@@ -1708,7 +1712,7 @@ class TaskOperations:
                     None,
                 )
             now_dt = self._clock()
-            tagged_note = f"{withdraw_tag} {reason}"[:500]
+            tagged_note = format_lead_withdraw_note(cmd_request_id, reason, max_chars=500)
             withdrawn_req = req.model_copy(
                 update={
                     "status": AccessRequestStatus.WITHDRAWN,

@@ -1653,8 +1653,14 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
     assert f_mismatch["body"]["status"]["state"] == "refused"
     assert f_mismatch["body"]["status"]["code"] == "not_allowed"
 
-    # Withdraw ar_c31_crash by lead -> rebuild reports by='lead' (not 'task_ended')!
-    requests_svc.withdraw("ar_c31_crash", why="Withdrawn by team lead.")
+    # C41 + C44: Lead withdrawal with structured prefix (even when reason contains 'task')
+    # replays as by='lead' with the internal tag stripped; non-prefixed withdrawal replays as by='task_ended'.
+    from team_services.access_decisions import format_lead_withdraw_note
+
+    requests_svc.withdraw(
+        "ar_c31_crash",
+        why=format_lead_withdraw_note("cmd-c44-1", "The task no longer needs this tool."),
+    )
     rebuilt_w, _ = svc._build_replies_from_stored_request(
         repo.get_request("ar_c31_crash"),  # type: ignore[arg-type]
         outbox=outbox,
@@ -1668,6 +1674,27 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
     )
     assert rebuilt_w["status"]["state"] == "withdrawn"
     assert rebuilt_w["status"]["by"] == "lead"
+    assert rebuilt_w["status"]["note"] == "The task no longer needs this tool."
+    assert "[lead_withdraw:" not in rebuilt_w["status"]["note"]
+
+    # Non-prefixed task-end withdrawal (even if reason mentions 'lead') classifies as by='task_ended'.
+    stored_task_ended = repo.get_request("ar_c31_crash").model_copy(  # type: ignore[union-attr]
+        update={"decision_note": "The task ended (cancelled by lead) first."}
+    )
+    rebuilt_te, _ = svc._build_replies_from_stored_request(
+        stored_task_ended,
+        outbox=outbox,
+        installation="install_example",
+        task_id="sub-c30",
+        sender_agent_id="worker-1",
+        custody_row=custody_repo.get(TEAM, "sub-c30"),
+        root_row=None,
+        requests_svc=requests_svc,
+        now=now,
+    )
+    assert rebuilt_te["status"]["state"] == "withdrawn"
+    assert rebuilt_te["status"]["by"] == "task_ended"
+    assert rebuilt_te["status"]["note"] == "The task ended (cancelled by lead) first."
 
 
 def test_c36_cross_thread_handed_down_wakes_idle_agent_loop_immediately(tmp_path: Path) -> None:
