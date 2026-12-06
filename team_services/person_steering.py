@@ -36,6 +36,10 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from custom_messages.contracts.routing_v1 import (
+    PERSON_GUIDANCE_SOURCE,
+    TIMEOUT_GUIDANCE_SOURCE,
+)
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from default_values import AGENT_DEFAULTS
 from storage.operation_outcomes import CommandOutcome
@@ -74,8 +78,6 @@ _LOGGER = logging.getLogger(__name__)
 
 STEER_KIND = "task.steer"
 NOTIFY_KIND = "person.notify"
-PERSON_GUIDANCE_SOURCE = "person_as_is"
-TIMEOUT_GUIDANCE_SOURCE = "person_after_timeout"
 GUIDANCE_ACTION = "guidance"
 HOLD_ACTION = "hold"
 RELEASE_ACTION = "release"

@@ -410,6 +410,7 @@ async def test_a3_hold_during_active_model_call_emits_only_immediate_then_pauses
         wait_for_steering_hold_before_commit=lambda tid, **kw: wait_for_steering_hold_before_commit(
             worker, tid, poll_stop=kw.get("poll_stop")
         ),
+        build_lead_steering_context=lambda _tid: None,
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
@@ -1478,3 +1479,236 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
         "reached": 1,
         "total": 1,
     }
+
+
+@pytest.mark.asyncio
+async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30_commit_window_hold_flushes_safe_point(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C29 + C30: Stop during commit-time hold cancels before outbox even if _stop_reasons_by_task_id is empty; hold during commit stays turn-active and flushes safe_point after commit."""
+
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.context_engine import AssembledContext
+    from custom_agents.worker_steering_hold import mark_turn_ended_and_flush_safe_point
+
+    monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
+    register_protocol1_steering_hooks()
+
+    def _build_executor(
+        worker: Any,
+        tm: _MiniTaskManager,
+        registry: WorkerHoldRegistry,
+        *,
+        invoke_fn: Any,
+        publish_fn: Any,
+    ) -> LLMTurnExecutor:
+        _unexpected: Any = getattr(_turn_boundary_helpers, "unexpected")
+        _bind_async: Any = getattr(_turn_boundary_helpers, "bind_async_operations")
+        effects: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnRuntimeEffects)}
+        effects.update(
+            refresh_runtime_llm_selection=lambda: None,
+            history_task_id_for_content=lambda content: content.task_id,
+            set_active_execution_context=lambda tid: ToolStop(agent_id="worker_1", task_id=tid),
+            select_turn_model=lambda _tid: None,
+            clear_active_execution_context=lambda: None,
+            ensure_fresh_strands_agent_for_new_turn=lambda **_kw: False,
+            reset_llm_conversation=lambda: None,
+            refresh_skills_plugins=lambda: None,
+            resolved_max_tool_calls_per_task=lambda: None,
+            consume_pending_proactive_guidance_message=lambda tid: consume_pending_proactive_guidance_message(worker, tid),
+            raise_if_stop_requested=lambda tid: UniversalAgent._raise_if_stop_requested(worker, tid),
+            transform_result=lambda _c, res: res,
+            record_tool_result_budget_events=lambda **_kw: None,
+            record_model_invocation_success=lambda **_kw: None,
+            turn_decision_from_structured_output=lambda output: output,
+            execute_turn_decision_outbox=publish_fn,
+            emit_activity_event=lambda **_kw: None,
+            mark_steering_turn_active=lambda tid: registry.mark_turn_active(tid) if tid else None,
+            mark_steering_turn_ended=lambda tid: mark_turn_ended_and_flush_safe_point(worker, tid),
+            is_steering_hold_timed_out_locally=lambda tid: registry.is_timed_out_locally(tid) if tid else False,
+            wait_for_steering_hold_before_commit=lambda tid, **kw: wait_for_steering_hold_before_commit(
+                worker, tid, poll_stop=kw.get("poll_stop")
+            ),
+            build_lead_steering_context=lambda _tid: None,
+        )
+        tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
+        tasks_ops.update(
+            runtime=tm.operations_runtime,
+            objective_work_coordinator=None,
+            is_isolated_recovery_task=lambda _tid: False,
+            is_plan_step_task=lambda _tid: False,
+            read_runtime_resume_directive=lambda _tid: None,
+            read_partial_tool_call_limit=lambda _tid: None,
+        )
+        settings = TurnRuntimeSettings(
+            id="worker_1",
+            name="Researcher-1",
+            team_id=TEAM,
+            named_agent_type="Researcher",
+            model_provider="openai",
+            model_id="test",
+            system_prompt="",
+            context_engine={"strands_state_snapshots": {"enabled": False}},
+            debug={},
+            inner_loop_context={},
+            instance_config_path=None,
+            workspace_dir=None,
+            instance_root=None,
+            is_team_lead=False,
+            llm_override_path=None,
+            litellm_api_base=None,
+            litellm_api_mode="chat_completions",
+            reasoning_effort=None,
+            reasoning_summary=None,
+            stream=False,
+            supports_image_input=False,
+            otel_enabled=False,
+            otel_enable_traces=False,
+        )
+        context = SimpleNamespace(
+            assemble=lambda request: AssembledContext(
+                sections=[],
+                prompt=request.incoming_message_json,
+                char_count=len(request.incoming_message_json),
+                estimated_tokens=10,
+                source_lengths=[],
+            ),
+            estimate_tokens=lambda text: len(text) // 4,
+            post_invocation=lambda **_kw: None,
+        )
+        return LLMTurnExecutor(
+            settings=lambda: settings,
+            model=lambda: cast(Any, SimpleNamespace(invoke_async=invoke_fn, messages=[])),
+            context=lambda: cast(Any, context),
+            debug_dump=lambda: None,
+            logger=logging.getLogger("test.a3.c29"),
+            tasks=TurnTaskOperations(**tasks_ops),
+            effects=TurnRuntimeEffects(**_bind_async(TurnRuntimeEffects, effects)),
+        )
+
+    decision = StructuredAgentTurnDecision(
+        actions=[
+            TaskResponseAction(
+                task=StructuredTaskPayload(
+                    task_type=MessageMetaType.RESPONSE,
+                    answer="Stale pre-stop answer",
+                )
+            )
+        ]
+    )
+
+    # --- Part 1 (C29): Stop arrives during commit-time hold wait BEFORE _stop_reasons_by_task_id is set ---
+    sub_c29 = _make_subtask_info("sub_c29", state=ProgressState.IN_PROGRESS)
+    worker1, bridge1, tm1 = _make_worker_agent({"sub_c29": sub_c29})
+    worker1._stop_reasons_by_task_id = {}  # Real raise_if_stop_requested sees NO stop reason yet!
+    reg1 = attach_hold_registry_to_task_manager(worker1)
+    committed1: list[dict[str, Any]] = []
+    model_entered = asyncio.Event()
+    release_model = asyncio.Event()
+
+    async def _invoke1(_prompt: str, **_kw: Any) -> Any:
+        model_entered.set()
+        await release_model.wait()
+        return SimpleNamespace(structured_output=decision)
+
+    async def _publish1(**kw: Any) -> Task:
+        committed1.append(kw)
+        return Task(task_id="sub_c29", task_type=MessageMetaType.RESPONSE, answer="should not commit")
+
+    exec1 = _build_executor(worker1, tm1, reg1, invoke_fn=_invoke1, publish_fn=_publish1)
+    turn_task = asyncio.create_task(
+        exec1.process_llm_interaction(sub_c29.task, sub_c29.header, sub_c29.meta)
+    )
+    await asyncio.wait_for(model_entered.wait(), timeout=2.0)
+    now = datetime.now(timezone.utc)
+    await apply_protocol1_task_steer(
+        worker1,
+        task_info=sub_c29,
+        decoded=DecodedTaskSteer(
+            task_id="sub_c29",
+            steer_id="hold:ps_c29:sub_c29",
+            person_steering_id="ps_c29",
+            action_type="hold",
+            guidance_source=None,
+            guidance_text=None,
+            attachments=(),
+            replied_message=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=now + timedelta(seconds=60),
+            issued_at=now,
+        ),
+        blob_store=None,
+    )
+    release_model.set()
+    for _ in range(40):
+        if len(bridge1.accounts) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    assert [a["stage_type"] for a in bridge1.accounts] == ["immediate", "safe_point"]
+
+    # Simulate control plane calling mark_stopped BEFORE stop_task_execution writes _stop_reasons_by_task_id!
+    reg1.mark_stopped("sub_c29")
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(turn_task, timeout=2.0)
+    assert committed1 == [], "C29: stopped task must NEVER call execute_turn_decision_outbox"
+    assert reg1.is_turn_active("sub_c29") is False
+
+    # --- Part 2 (C30): Hold arrives during _complete_turn decision commit -> active until commit ends, then flushes safe_point ---
+    sub_c30 = _make_subtask_info("sub_c30", state=ProgressState.IN_PROGRESS)
+    worker2, bridge2, tm2 = _make_worker_agent({"sub_c30": sub_c30})
+    worker2._stop_reasons_by_task_id = {}
+    reg2 = attach_hold_registry_to_task_manager(worker2)
+    commit_entered = asyncio.Event()
+    release_commit = asyncio.Event()
+
+    async def _invoke2(_prompt: str, **_kw: Any) -> Any:
+        return SimpleNamespace(structured_output=decision)
+
+    async def _publish2(**_kw: Any) -> Task:
+        commit_entered.set()
+        await release_commit.wait()
+        return Task(task_id="sub_c30", task_type=MessageMetaType.RESPONSE, answer="committed")
+
+    exec2 = _build_executor(worker2, tm2, reg2, invoke_fn=_invoke2, publish_fn=_publish2)
+    turn_task2 = asyncio.create_task(
+        exec2.process_llm_interaction(sub_c30.task, sub_c30.header, sub_c30.meta)
+    )
+    await asyncio.wait_for(commit_entered.wait(), timeout=2.0)
+    assert reg2.is_turn_active("sub_c30") is True
+
+    # Hold arrives mid-commit -> ONLY immediate account is sent (NOT premature 'idle between turns' safe_point!).
+    await apply_protocol1_task_steer(
+        worker2,
+        task_info=sub_c30,
+        decoded=DecodedTaskSteer(
+            task_id="sub_c30",
+            steer_id="hold:ps_c30:sub_c30",
+            person_steering_id="ps_c30",
+            action_type="hold",
+            guidance_source=None,
+            guidance_text=None,
+            attachments=(),
+            replied_message=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=now + timedelta(seconds=60),
+            issued_at=now,
+        ),
+        blob_store=None,
+    )
+    assert [a["stage_type"] for a in bridge2.accounts] == ["immediate"]
+
+    # Commit finishes -> turn ends -> trailing safe_point account flushes automatically!
+    release_commit.set()
+    await asyncio.wait_for(turn_task2, timeout=2.0)
+    for _ in range(40):
+        if len(bridge2.accounts) >= 2:
+            break
+        await asyncio.sleep(0.02)
+    assert [a["stage_type"] for a in bridge2.accounts] == ["immediate", "safe_point"]
+    assert "Turn finished committing" in bridge2.accounts[1]["note"]

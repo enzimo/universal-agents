@@ -119,7 +119,12 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    MessageHeader,
+    MessageMeta,
+    PERSON_GUIDANCE_SOURCE,
+    SESSION_GUIDANCE_SOURCES,
+)
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
     ACCESS_REQUEST_IDS_KEY,
@@ -635,7 +640,7 @@ async def _forward_proactive_guidance_to_pending_subtasks(
                 task_id=subtask.task_id,
                 steer_id=steer_id,
                 action_type="guidance",
-                guidance_source="person_as_is",
+                guidance_source=PERSON_GUIDANCE_SOURCE,
                 guidance_text=forwarded_text,
                 # Unvetted gateway attachments stay with the lead on this forward path (C06);
                 # verified UA1_BLOBS attachments are passed directly via send_task_steer.
@@ -1169,7 +1174,11 @@ async def _call_until_guidance_read(
                 poll_stop=tool_stop.is_requested,
             )
             if hold_outcome == "stopped":
-                return result
+                # C29: Treat registry 'stopped' as authoritative so a concurrent task.stop
+                # never lets the resumed turn commit its pre-stop decision.
+                raise asyncio.CancelledError(
+                    f"Task {session.task_id} stopped while held for steering."
+                )
             guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
             if not guidance:
                 return result
@@ -1619,7 +1628,7 @@ class RuntimeSteeringPlugin:
             )
             has_session_steering = any(
                 getattr(item, "person_steering_id", None) is not None
-                or getattr(item, "guidance_source", None) in {"person_as_is", "person_after_timeout"}
+                or getattr(item, "guidance_source", None) in SESSION_GUIDANCE_SOURCES
                 for item in pending_items
             )
             if not has_session_steering:
@@ -1722,7 +1731,6 @@ async def _guidance_block(
 
 # -- a person's guidance from tasks.steer on the holder (Step 8 A3, C02) -------------
 
-PERSON_GUIDANCE_SOURCE = "person_as_is"
 # How long the holder waits before it takes a person's guidance again whose copies did not
 # reach every delegated subtask's worker: the gateway's held-guidance retry timer before Step 8.
 GUIDANCE_PASS_ON_RETRY_SECONDS = 15.0

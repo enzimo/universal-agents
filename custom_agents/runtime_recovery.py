@@ -2031,6 +2031,12 @@ async def _transition_recovered_tasks(
     if scope is None:
         await _resume_ended_setup_runs(agent)
         await _resume_due_timed_waits(agent)
+    if bool(getattr(agent, "is_team_lead", False)):
+        from custom_agents.lead_steering_runtime import recover_lead_steering_turns_after_restart
+
+        await agent.task_manager.operations_runtime.run(
+            partial(recover_lead_steering_turns_after_restart, agent)
+        )
 
 
 async def _finish_unarchived_terminal_tasks(agent: Any, now_ts: str) -> None:

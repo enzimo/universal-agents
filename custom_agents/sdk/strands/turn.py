@@ -2100,25 +2100,33 @@ class LLMTurnExecutor:
         if completed_session is not None:
             return completed_session
         turn = _TurnState(msg_content, msg_header, msg_meta)
+        # C30: Keep the steering turn-active window open across context assembly,
+        # model invocation, AND _complete_turn decision commit so a hold arriving
+        # mid-preparation or mid-commit never reports 'idle between turns'.
+        steering_task_id = self.effects.history_task_id_for_content(msg_content)
+        self.effects.mark_steering_turn_active(steering_task_id)
         try:
-            early_response = await self._prepare_turn(turn)
-        except BaseException:
-            self.effects.clear_active_execution_context()
-            raise
-        if early_response is not None:
-            # A turn that pauses before the model runs gives back a person's model too.
-            self.effects.clear_active_execution_context()
-            return early_response
-        try:
-            content = await self._run_prepared_turn(turn)
-            if not turn.start_notes_handed_over:
-                await self._release_turn_start_state(turn)
-            return content
-        except asyncio.CancelledError:
-            await self._end_tool_work_of_cancelled_turn(turn)
-            raise
+            try:
+                early_response = await self._prepare_turn(turn)
+            except BaseException:
+                self.effects.clear_active_execution_context()
+                raise
+            if early_response is not None:
+                # A turn that pauses before the model runs gives back a person's model too.
+                self.effects.clear_active_execution_context()
+                return early_response
+            try:
+                content = await self._run_prepared_turn(turn)
+                if not turn.start_notes_handed_over:
+                    await self._release_turn_start_state(turn)
+                return content
+            except asyncio.CancelledError:
+                await self._end_tool_work_of_cancelled_turn(turn)
+                raise
+            finally:
+                self.effects.clear_active_execution_context()
         finally:
-            self.effects.clear_active_execution_context()
+            self.effects.mark_steering_turn_ended(turn.active_task_id or steering_task_id)
 
     async def _release_turn_start_state(self, turn: _TurnState) -> None:
         """Release what this turn read, for a result saved outside the outbox.
@@ -2563,6 +2571,11 @@ class LLMTurnExecutor:
             turn.runtime_instruction_parts.append(
                 f"Runtime steering hold notice: {HOLD_ENDED_WITHOUT_WORD_NOTE}"
             )
+        lead_steering_context = self.effects.build_lead_steering_context(
+            turn.active_task_id
+        )
+        if lead_steering_context:
+            turn.runtime_instruction_parts.append(lead_steering_context)
         if turn.partial_finalization_requested:
             turn.runtime_instruction_parts.append(
                 "Runtime partial-result instruction: the requester asked for the best partial result(s) now. Use existing evidence and task history; avoid broad new research or exploratory tool use. Return the clearest useful partial answer you can."
@@ -2645,65 +2658,65 @@ class LLMTurnExecutor:
             turn.strands_invocation_attempt = 0
             turn.reasoning_summary_repair_attempted = False
             turn.invocation_started = time.monotonic()
-            self.effects.mark_steering_turn_active(turn.active_task_id)
-            try:
-                while True:
-                    try:
-                        strands_prompt_input = self._build_strands_prompt_input(
-                            turn.full_prompt,
-                            turn.prompt_content,
-                            direct_images=await self._direct_images_for_attempt(turn),
-                        )
-                        prompt_input_summary = _strands_prompt_input_summary(
-                            strands_prompt_input
-                        )
-                        self.logger.info(
-                            "[%s] Strands invoke input summary: attempt=%s summary=%s",
-                            self.settings.id,
-                            turn.strands_invocation_attempt,
-                            _compact_debug_preview(prompt_input_summary, max_chars=1600),
-                        )
-                        self._write_strands_prompt_input_debug_dump(
-                            request=turn.context_request,
-                            assembly=turn.assembly,
-                            strands_prompt_input=strands_prompt_input,
-                            attempt=turn.strands_invocation_attempt,
-                        )
-                        model = self._require_model()
-                        tool_stop = self._require_tool_stop(turn)
-                        turn.result = await invoke_with_tool_stop(
-                            model,
-                            strands_prompt_input,
-                            tool_stop=tool_stop,
-                            invoke_kwargs=turn.invoke_kwargs,
-                            callback_handler=turn.callback_handler,
-                            logger=self.logger,
-                        )
-                        if call_paused(turn.result):
-                            # A paused Strands agent takes only interrupt answers:
-                            # called again with text it raises TypeError and stays
-                            # paused. It is marked first, so no later turn reuses
-                            # it even if this one ends before saving the pause.
-                            # For a Task, _complete_turn hands the pause to
-                            # send_interrupt_request_for_result; guidance waits for
-                            # the resumed turn (its next new tool call, or
-                            # task_steering_runtime._call_until_guidance_read).
-                            self._keep_new_turns_off_paused_agent(turn, model)
-                            break
-                        hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
-                            turn.active_task_id,
-                            poll_stop=tool_stop.is_requested,
-                        )
-                        if hold_outcome == "stopped":
-                            self.effects.raise_if_stop_requested(turn.active_task_id)
-                            break
-                        if await self._reinvoke_for_late_guidance(turn):
-                            continue
+            while True:
+                try:
+                    strands_prompt_input = self._build_strands_prompt_input(
+                        turn.full_prompt,
+                        turn.prompt_content,
+                        direct_images=await self._direct_images_for_attempt(turn),
+                    )
+                    prompt_input_summary = _strands_prompt_input_summary(
+                        strands_prompt_input
+                    )
+                    self.logger.info(
+                        "[%s] Strands invoke input summary: attempt=%s summary=%s",
+                        self.settings.id,
+                        turn.strands_invocation_attempt,
+                        _compact_debug_preview(prompt_input_summary, max_chars=1600),
+                    )
+                    self._write_strands_prompt_input_debug_dump(
+                        request=turn.context_request,
+                        assembly=turn.assembly,
+                        strands_prompt_input=strands_prompt_input,
+                        attempt=turn.strands_invocation_attempt,
+                    )
+                    model = self._require_model()
+                    tool_stop = self._require_tool_stop(turn)
+                    turn.result = await invoke_with_tool_stop(
+                        model,
+                        strands_prompt_input,
+                        tool_stop=tool_stop,
+                        invoke_kwargs=turn.invoke_kwargs,
+                        callback_handler=turn.callback_handler,
+                        logger=self.logger,
+                    )
+                    if call_paused(turn.result):
+                        # A paused Strands agent takes only interrupt answers:
+                        # called again with text it raises TypeError and stays
+                        # paused. It is marked first, so no later turn reuses
+                        # it even if this one ends before saving the pause.
+                        # For a Task, _complete_turn hands the pause to
+                        # send_interrupt_request_for_result; guidance waits for
+                        # the resumed turn (its next new tool call, or
+                        # task_steering_runtime._call_until_guidance_read).
+                        self._keep_new_turns_off_paused_agent(turn, model)
                         break
-                    except Exception as invoke_error:
-                        await self._recover_invocation(turn, invoke_error)
-            finally:
-                self.effects.mark_steering_turn_ended(turn.active_task_id)
+                    hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
+                        turn.active_task_id,
+                        poll_stop=tool_stop.is_requested,
+                    )
+                    if hold_outcome == "stopped":
+                        # C29: Treat registry 'stopped' as authoritative even if
+                        # stop_task_execution has not yet written _stop_reasons_by_task_id.
+                        self.effects.raise_if_stop_requested(turn.active_task_id)
+                        raise asyncio.CancelledError(
+                            f"Task {turn.active_task_id or '-'} stopped while held for steering."
+                        )
+                    if await self._reinvoke_for_late_guidance(turn):
+                        continue
+                    break
+                except Exception as invoke_error:
+                    await self._recover_invocation(turn, invoke_error)
 
     def _keep_new_turns_off_paused_agent(self, turn: _TurnState, model: Any) -> None:
         """Mark the agent whose call just paused for replacement before the next turn (``strands_parts.mark_paused``)."""

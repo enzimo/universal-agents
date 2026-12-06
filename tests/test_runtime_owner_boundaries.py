@@ -90,6 +90,7 @@ def build_turn_owner(
         mark_steering_turn_ended=lambda task_id: None,
         is_steering_hold_timed_out_locally=lambda task_id: False,
         wait_for_steering_hold_before_commit=lambda task_id, **kwargs: "clear",
+        build_lead_steering_context=lambda task_id: None,
     )
     tasks = {item.name: unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks.update(

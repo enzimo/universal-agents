@@ -51,6 +51,24 @@ def remove_queue_entry(manager: Any, task_id: str) -> None:
     )
 
 
+def enqueue_priority_task(manager: Any, task_id: str) -> bool:
+    """Place ``task_id`` at the front of ``task_queue`` without duplicating it (Phase 4 Step 5)."""
+
+    if not is_ready(manager, task_id):
+        return False
+    queue = manager.task_state.task_queue
+    previous = deque(queue)
+    filtered = deque(item for item in queue if item != task_id)
+    filtered.appendleft(task_id)
+    manager.task_state.task_queue = filtered
+    try:
+        manager._persist_runtime_state()
+    except Exception:
+        manager.task_state.task_queue = previous
+        raise
+    return True
+
+
 def reconcile_queue(manager: Any) -> None:
     """Remove invalid entries once instead of polling them forever.
 

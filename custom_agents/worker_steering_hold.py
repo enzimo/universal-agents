@@ -1262,6 +1262,52 @@ async def wait_for_steering_hold_before_commit(
     return "clear"
 
 
+def mark_turn_ended_and_flush_safe_point(
+    agent: Any,
+    task_id: Optional[str],
+    *,
+    logger: logging.Logger = _LOGGER,
+) -> None:
+    """Mark a turn ended and, if a hold arrived during commit, schedule its trailing ``safe_point`` account (C30)."""
+
+    if not task_id:
+        return
+    registry = get_worker_hold_registry(agent)
+    registry.mark_turn_ended(task_id)
+    if not registry.is_actively_held(task_id):
+        return
+    pending = registry.sessions_needing_safe_point_account(task_id)
+    if not pending:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if loop.is_closed():
+        return
+
+    async def _flush() -> None:
+        manager = getattr(agent, "task_manager", None)
+        task_info = (
+            await _run_tm_op(manager, manager.get_task_info, task_id)
+            if manager is not None and callable(getattr(manager, "get_task_info", None))
+            else None
+        )
+        if task_info is None:
+            return
+        for session in registry.sessions_needing_safe_point_account(task_id):
+            await send_worker_task_account_best_effort(
+                agent,
+                task_info=task_info,
+                session=session,
+                stage_type="safe_point",
+                note="Turn finished committing; paused at safe point until steering or release arrives.",
+                logger=logger,
+            )
+
+    loop.create_task(_flush())
+
+
 class WorkerSteeringHoldPlugin:
     """Strands hook provider enforcing bounded worker steering holds before access decisions.
 
@@ -1442,6 +1488,7 @@ __all__ = [
     "get_worker_hold_registry",
     "history_closed_person_steering_session",
     "is_outward_or_non_local_tool",
+    "mark_turn_ended_and_flush_safe_point",
     "record_local_hold_timeout_history",
     "resolve_worker_hold_timing",
     "schedule_hold_deadline_wakeup",

@@ -369,6 +369,10 @@ def _noop_steering_hold_timed_out(_task_id: Optional[str]) -> bool:
     return False
 
 
+def _noop_lead_steering_context(_task_id: Optional[str]) -> Optional[str]:
+    return None
+
+
 async def _noop_wait_for_steering_hold(
     task_id: Optional[str], *, poll_stop: Optional[Callable[[], bool]] = None
 ) -> str:
@@ -430,6 +434,9 @@ class TurnRuntimeEffects:
     )
     wait_for_steering_hold_before_commit: WaitForSteeringHoldBeforeCommitOperation = (
         _noop_wait_for_steering_hold
+    )
+    build_lead_steering_context: Callable[[Optional[str]], Optional[str]] = (
+        _noop_lead_steering_context
     )
 
 

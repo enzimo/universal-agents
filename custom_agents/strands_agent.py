@@ -1176,6 +1176,7 @@ class UniversalAgent(BaseModel):
     _processed_task_steering_ids: set[str] = PrivateAttr(default_factory=set)
     _consumed_task_steering_ids: Dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _worker_hold_registry: Optional[Any] = PrivateAttr(default=None)
+    _lead_steering_coordinator: Optional[Any] = PrivateAttr(default=None)
     _runtime_repair_anomaly_counts: Dict[str, int] = PrivateAttr(default_factory=dict)
     _runtime_repair_anomalies: List[Dict[str, Any]] = PrivateAttr(default_factory=list)
     _runtime_repair_anomaly_limit: int = PrivateAttr(default=50)
@@ -5374,6 +5375,7 @@ class UniversalAgent(BaseModel):
                     mark_steering_turn_ended=self._mark_steering_turn_ended,
                     is_steering_hold_timed_out_locally=self._is_steering_hold_timed_out_locally,
                     wait_for_steering_hold_before_commit=self._wait_for_steering_hold_before_commit,
+                    build_lead_steering_context=self._build_lead_steering_context,
                 ),
             )
         return self._llm_turn_executor
@@ -5388,9 +5390,20 @@ class UniversalAgent(BaseModel):
     def _mark_steering_turn_ended(self, task_id: Optional[str]) -> None:
         if not task_id:
             return
-        from custom_agents.worker_steering_hold import get_worker_hold_registry
+        from custom_agents.worker_steering_hold import mark_turn_ended_and_flush_safe_point
 
-        get_worker_hold_registry(self).mark_turn_ended(task_id)
+        mark_turn_ended_and_flush_safe_point(self, task_id)
+        if self.is_team_lead:
+            from custom_agents.lead_steering_runtime import handle_post_steering_turn_check
+
+            handle_post_steering_turn_check(self, task_id)
+
+    def _build_lead_steering_context(self, task_id: Optional[str]) -> Optional[str]:
+        if not task_id or not self.is_team_lead:
+            return None
+        from custom_agents.lead_steering_runtime import build_turn_steering_instruction
+
+        return build_turn_steering_instruction(self, task_id)
 
     def _is_steering_hold_timed_out_locally(self, task_id: Optional[str]) -> bool:
         if not task_id:

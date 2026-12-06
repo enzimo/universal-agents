@@ -78,6 +78,11 @@ from custom_messages.contracts.replied_message_v1 import (
     decode_replied_message,
     encode_replied_message,
 )
+from custom_messages.contracts.routing_v1 import (
+    PERSON_GUIDANCE_SOURCE,
+    SESSION_GUIDANCE_SOURCES,
+    VALID_GUIDANCE_SOURCES,
+)
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import (
     MessageMetaType,
@@ -120,7 +125,6 @@ DEFAULT_MAX_EARLY_STEERS_PER_TASK = 64
 DEFAULT_MAX_STOPPED_TASK_ENTRIES = 4096
 
 VALID_STEER_ACTIONS = frozenset({"hold", "guidance", "release"})
-VALID_GUIDANCE_SOURCES = frozenset({"lead", "person_as_is", "person_after_timeout"})
 def _access_decision_states_from_contract() -> frozenset[str]:
     """Derive valid ``access.decision`` ``status.state`` literals from generated ``AccessDecisionBody`` (ARC-7)."""
 
@@ -1109,8 +1113,6 @@ _SAVED_PROACTIVE_GUIDANCE_FN: Optional[SavedProactiveGuidanceFn] = None
 _MID_TURN_STEERING_ENABLED_FN: Optional[MidTurnSteeringEnabledFn] = None
 _PERSON_GUIDANCE_FN: Optional[PersonGuidanceFn] = None
 _ACCESS_DECISION_HANDLER: Optional[AccessDecisionExecutor] = None
-# The ``task.steer`` guidance source of a person's own message (``tasks.steer``, Step 8 A3).
-PERSON_GUIDANCE_SOURCE = "person_as_is"
 
 
 def register_task_stop_executor(handler: Optional[TaskStopExecutor]) -> None:
@@ -1522,6 +1524,15 @@ async def apply_protocol1_task_steer(
             summary="Person steering applied",
             logger=logger,
         )
+        if bool(getattr(agent, "is_team_lead", False)) and decoded.person_steering_id:
+            from custom_agents.lead_steering_runtime import request_priority_steering_turn
+
+            request_priority_steering_turn(
+                agent,
+                task_id,
+                reason="team_services_lead_wake",
+                logger=logger,
+            )
         return outcome
 
     registry = get_worker_hold_registry(agent)
@@ -1535,14 +1546,14 @@ async def apply_protocol1_task_steer(
             steer_id=decoded.steer_id,
             clear_all_if_unspecified=(
                 decoded.person_steering_id is None
-                and decoded.guidance_source in {"person_as_is", "person_after_timeout"}
+                and decoded.guidance_source in SESSION_GUIDANCE_SOURCES
             ),
         )
     was_held = bool(cleared_holds)
     allow_without_mid_turn = is_subtask and (
         was_held
         or decoded.person_steering_id is not None
-        or decoded.guidance_source in {"person_as_is", "person_after_timeout"}
+        or decoded.guidance_source in SESSION_GUIDANCE_SOURCES
     )
     if not mid_turn_steering_enabled(agent) and not allow_without_mid_turn:
         if was_held:
