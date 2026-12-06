@@ -3748,3 +3748,862 @@ def test_attach_active_call_operation_id_for_ssh_web_and_tool_setup_only(
             assert captured_bodies[-1]["context"]["call_operation_id"] == op_id
         finally:
             end_active_tool_call("use:ctx-1")
+
+
+def _stream_tool_sync(tool_obj: Any, tool_use_id: str, raw_input: dict[str, Any], *, tool_context: Any = None) -> Any:
+    """Invoke a Strands DecoratedFunctionTool via ``stream`` (running Pydantic ``validate_input``)."""
+
+    async def _collect() -> Any:
+        last_result: Any = None
+        kwargs: dict[str, Any] = {}
+        if tool_context is not None:
+            kwargs["_tool_context"] = tool_context
+        async for event in tool_obj.stream(
+            {"toolUseId": tool_use_id, "name": tool_obj.tool_name, "input": raw_input},
+            {},
+            **kwargs,
+        ):
+            result = getattr(event, "tool_result", None)
+            if result is not None:
+                last_result = result
+        return last_result
+
+    return asyncio.run(_collect())
+
+
+def _fake_png_bytes(width: int, height: int) -> bytes:
+    """Minimal PNG header bytes accepted by ``web_service_tools._png_dimensions``."""
+
+    import struct
+
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height) + b"\x08\x02\x00\x00\x00"
+
+
+def _make_linked_account(
+    store: AccessRepository,
+    catalog: Any,
+    *,
+    link_id: str,
+    tool_id: str,
+    owner_kind: str = "team",
+    owner_id: str = TEAM,
+) -> Any:
+    from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind, LinkPurpose
+    from secure_tool_broker.credential_catalog import CatalogCredential
+    from secure_tool_broker.credential_catalog_store import (
+        CredentialCatalogStore,
+        CredentialOwnerScope,
+        resolve_catalog_db_path,
+    )
+
+    credential_key = f"key_{link_id}"
+    scope = (
+        CredentialOwnerScope.team(owner_id)
+        if LinkOwnerKind(owner_kind) is LinkOwnerKind.TEAM
+        else CredentialOwnerScope.user(owner_id)
+    )
+    CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
+        scope,
+        credential_key,
+        CatalogCredential(display_name=credential_key, purpose="test link").model_dump(
+            mode="json", exclude_none=True
+        ),
+    )
+    return store.create_link(
+        AccountLinkV1(
+            link_id=link_id,
+            team_id=TEAM,
+            tool_id=tool_id,
+            owner_kind=LinkOwnerKind(owner_kind),
+            owner_id=owner_id,
+            purpose=LinkPurpose.ACCOUNT,
+            credential_key=credential_key,
+            injections=catalog.tools[tool_id].credential_injections,
+            created_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=NOW,
+        )
+    )
+
+
+def _grant_use_rows(repo: AccessRepository, grant_id: str) -> list[dict[str, Any]]:
+    with repo._connect() as conn:
+        rows = conn.execute(
+            "SELECT operation_id, tool_id, operation, broker_claimed_at FROM access_grant_uses WHERE grant_id = ?",
+            (grant_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def _consumed_event_count(repo: AccessRepository, grant_id: str) -> int:
+    return sum(1 for event in repo.events(TEAM, grant_id=grant_id) if event.kind == "grant_consumed")
+
+
+def test_web_research_and_tool_setup_strands_coercion_and_recorded_url_parity(
+    env: _HookTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C08 + C09: Planner uses Strands validate_input and predicts the exact catalog resolution of the URL each tool sends."""
+
+    import base64
+
+    from access_catalog.http_routes import classify_http_request
+    from custom_tools import exa_tools, tool_setup_check, web_research_artifact_tools, web_service_tools
+    from custom_tools.broker_web_requests import BrokerWebResponse
+    from custom_tools.providers.tool_setup import set_up_tools
+    from custom_tools.runtime_context import task_work
+
+    catalog = env.service.catalog
+    open_worker = env.make_agent(agent_type=WORKER_TYPE, lead=False, task_id="task-url-worker")
+    open_worker.authorization_config = {"enabled": False}
+    open_lead = env.make_agent(agent_type=LEAD_TYPE, lead=True, task_id="task-url-lead")
+    open_lead.authorization_config = {"enabled": False}
+    open_lead.task_manager.get_task_info("task-url-lead").meta.gateway_context.canonical_user_id = OWNER.person_id
+
+    recorded_web: list[tuple[str, str]] = []
+    recorded_setup: list[dict[str, Any]] = []
+
+    def _recording_send_web_request(method: str, url: str, **_kwargs: Any) -> BrokerWebResponse:
+        recorded_web.append((method, url))
+        if "/crawl" in url:
+            shot = base64.b64encode(_fake_png_bytes(800, 600)).decode("ascii")
+            body = {"success": True, "results": [{"success": True, "url": "https://example.com", "screenshot": shot}]}
+        else:
+            body = {"results": [], "web": {"results": []}, "sources": {}, "grounding": {}}
+        return BrokerWebResponse(http_status=200, content_type="application/json", json=body, text=json.dumps(body))
+
+    class _FakeSetupResp:
+        def __enter__(self) -> "_FakeSetupResp":
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"status": "success", "content": {"tools": []}}).encode("utf-8")
+
+    def _recording_urlopen(req: Any, timeout: float = 0.0) -> _FakeSetupResp:
+        del timeout
+        recorded_setup.append(json.loads(req.data.decode("utf-8")))
+        return _FakeSetupResp()
+
+    monkeypatch.setattr(exa_tools, "send_web_request", _recording_send_web_request)
+    monkeypatch.setattr(web_research_artifact_tools, "send_web_request", _recording_send_web_request)
+    monkeypatch.setattr(web_service_tools, "send_web_request", _recording_send_web_request)
+    monkeypatch.setattr(tool_setup_check, "urlopen", _recording_urlopen)
+    monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", "http://127.0.0.1:9999")
+    monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
+
+    # 1. Valid calls (including C08 string-coerced numbers/booleans): recorded broker request matches planner resolution.
+    web_cases: list[tuple[Any, str, dict[str, Any]]] = [
+        (exa_tools.exa_search, "http:exa", {"query": "strands", "num_results": 5}),
+        (exa_tools.exa_search, "http:exa", {"query": "strands", "num_results": "5"}),
+        (exa_tools.exa_get_contents, "http:exa", {"urls": ["https://example.com"]}),
+        (web_research_artifact_tools.brave_web_search_artifact, "http:brave-search", {"query": "strands", "count": "5", "include_raw_response": "false"}),
+        (web_research_artifact_tools.brave_llm_context_artifact, "http:brave-search", {"query": "strands", "count": "5", "enable_source_metadata": "false"}),
+        (web_service_tools.capture_web_screenshot, "http:crawl4ai", {"url": "https://example.com", "width_px": 800, "height_px": 600}),
+        (web_service_tools.capture_web_screenshot, "http:crawl4ai", {"url": "https://example.com", "width_px": "800", "height_px": "600", "wait_seconds": "1.5", "wait_for_images": "true"}),
+        (web_service_tools.capture_web_screenshot, "http:crawl4ai", {"url": "https://example.com", "width_px": "800", "height_px": "600", "wait_for_images": "false"}),
+    ]
+    with task_work(open_worker.task_manager.current_task_id):
+        set_agent_ref(open_worker)
+        try:
+            for idx, (tool_obj, backing_tool_id, raw_args) in enumerate(web_cases):
+                recorded_web.clear()
+                checks = extra_operation_checks(
+                    catalog,
+                    tool_obj.tool_name,
+                    raw_args,
+                    agent=open_worker,
+                    person_id=OWNER.person_id,
+                    context_id=open_worker.work_id,
+                    task_id=open_worker.task_manager.current_task_id,
+                    selected_tool=tool_obj,
+                )
+                assert len(checks) == 1, (tool_obj.tool_name, raw_args)
+                _stream_tool_sync(tool_obj, f"tu-valid-{idx}", raw_args)
+                assert len(recorded_web) == 1, (tool_obj.tool_name, raw_args)
+                method, url = recorded_web[0]
+                recorded_res = classify_http_request(catalog.tools[backing_tool_id], method, url)
+                assert checks[0].resolution == recorded_res, (tool_obj.tool_name, raw_args, method, url)
+
+            # Path-prefixed CRAWL4AI_BASE_URL recorded URL matches planner resolution (post / WRITE).
+            monkeypatch.setenv("CRAWL4AI_BASE_URL", "http://crawl4ai:11235/api")
+            recorded_web.clear()
+            prefixed_args = {"url": "https://example.com", "width_px": "800", "height_px": "600"}
+            prefixed_checks = extra_operation_checks(
+                catalog,
+                "capture_web_screenshot",
+                prefixed_args,
+                agent=open_worker,
+                person_id=OWNER.person_id,
+                context_id=open_worker.work_id,
+                task_id=open_worker.task_manager.current_task_id,
+                selected_tool=web_service_tools.capture_web_screenshot,
+            )
+            _stream_tool_sync(web_service_tools.capture_web_screenshot, "tu-crawl-prefix", prefixed_args)
+            assert len(prefixed_checks) == 1 and len(recorded_web) == 1
+            assert recorded_web[0] == ("POST", "http://crawl4ai:11235/api/crawl")
+            assert prefixed_checks[0].resolution == classify_http_request(
+                catalog.tools["http:crawl4ai"], *recorded_web[0]
+            )
+            monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
+        finally:
+            set_agent_ref(None)
+
+    # Valid set_up_tools call: recorded broker action matches planner resolution.
+    with task_work(open_lead.task_manager.current_task_id):
+        set_agent_ref(open_lead)
+        try:
+            recorded_setup.clear()
+            setup_args = {"tool_ids": ["http:exa"], "level": "read"}
+            setup_checks = extra_operation_checks(
+                catalog,
+                "set_up_tools",
+                setup_args,
+                agent=open_lead,
+                person_id=OWNER.person_id,
+                context_id=open_lead.work_id,
+                task_id=open_lead.task_manager.current_task_id,
+                selected_tool=set_up_tools,
+            )
+            assert len(setup_checks) == 1
+            fake_ctx = SimpleNamespace(tool_use={"toolUseId": "tu-setup-valid"})
+            _stream_tool_sync(set_up_tools, "tu-setup-valid", setup_args, tool_context=fake_ctx)
+            assert len(recorded_setup) == 1
+            body = recorded_setup[0]
+            assert setup_checks[0].resolution == catalog.resolve_broker_action(
+                body["provider"], body["action"], body["params"]
+            )
+        finally:
+            set_agent_ref(None)
+
+    # 2. C08 Pydantic-rejected calls (fractional ints, bad literals, bad bools, non-list tool_ids):
+    #    planner returns () AND tool.stream fails validation without calling the broker.
+    rejected_cases: list[tuple[Any, Any, dict[str, Any]]] = [
+        (exa_tools.exa_search, open_worker, {"query": "strands", "num_results": 5.5}),
+        (exa_tools.exa_search, open_worker, {"query": "strands", "type": "invalid"}),
+        (web_research_artifact_tools.brave_web_search_artifact, open_worker, {"query": "strands", "count": 5.5}),
+        (web_service_tools.capture_web_screenshot, open_worker, {"url": "https://example.com", "width_px": 800.5}),
+        (web_service_tools.capture_web_screenshot, open_worker, {"url": "https://example.com", "wait_for_images": "bogus"}),
+        (set_up_tools, open_lead, {"tool_ids": "http:exa"}),
+        (set_up_tools, open_lead, {}),
+    ]
+    for idx, (tool_obj, agent, bad_args) in enumerate(rejected_cases):
+        recorded_web.clear()
+        recorded_setup.clear()
+        assert (
+            extra_operation_checks(
+                catalog,
+                tool_obj.tool_name,
+                bad_args,
+                agent=agent,
+                person_id=OWNER.person_id,
+                context_id=agent.work_id,
+                task_id=agent.task_manager.current_task_id,
+                selected_tool=tool_obj,
+            )
+            == ()
+        ), (tool_obj.tool_name, bad_args)
+        with task_work(agent.task_manager.current_task_id):
+            set_agent_ref(agent)
+            try:
+                fake_ctx = SimpleNamespace(tool_use={"toolUseId": f"tu-bad-{idx}"}) if tool_obj is set_up_tools else None
+                res = _stream_tool_sync(tool_obj, f"tu-bad-{idx}", bad_args, tool_context=fake_ctx)
+            finally:
+                set_agent_ref(None)
+        assert res["status"] == "error", (tool_obj.tool_name, bad_args, res)
+        assert recorded_web == [] and recorded_setup == [], (tool_obj.tool_name, bad_args)
+
+
+@pytest.mark.asyncio
+async def test_e2e_strands_web_research_through_real_broker_http_spend_one_time_grant_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A1 + C01 + C08: All five fn:web_research tools spend a 2-use grant once across hook and real HTTP broker, and zero on refusal."""
+
+    import base64
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from access_catalog.catalog import CatalogSource
+    from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
+    from access_control.standard_grants import INTERNET_SET, standard_grants as real_standard_grants
+    from custom_tools import exa_tools, web_research_artifact_tools, web_service_tools
+    from custom_tools.runtime_context import task_work
+    from secure_tool_broker import service as broker_service_mod
+    from secure_tool_broker.access_gate import BrokerAccessGate
+    from secure_tool_broker.service import SecureToolBrokerService
+    from secure_tools.providers import ToolResult
+
+    forget_task_context_keys()
+    verifier = use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    folder_access.forget_kept_answers()
+    _data_folder_cache.clear()
+    drop_active_tool_calls()
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
+    monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "access_control.decisions.standard_grants",
+        lambda team_id: [
+            g
+            for g in real_standard_grants(team_id)
+            if not (g.target.kind is TargetKind.TOOL_SET and g.target.id == INTERNET_SET)
+        ],
+    )
+
+    cedar: CedarAccessClient | None = None
+    broker_cedar: CedarAccessClient | None = None
+    server: TestServer | None = None
+    try:
+        instance = tmp_path / "instance"
+        (instance / "workspaces" / "team").mkdir(parents=True)
+        (instance / "workspaces" / "agents").mkdir(parents=True)
+        (instance / "workspaces" / "users" / OWNER.person_id).mkdir(parents=True)
+        storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
+        repo = AccessRepository(storage)
+        catalog = load_catalog(None)
+        cedar = CedarAccessClient(binary=str(BINARY))
+        service = AccessService(store=repo, catalog=catalog, cedar=cedar, team_id=TEAM)
+
+        for link_id, tool_id in (
+            ("link_exa", "http:exa"),
+            ("link_brave", "http:brave-search"),
+            ("link_crawl4ai", "http:crawl4ai"),
+        ):
+            _make_linked_account(repo, catalog, link_id=link_id, tool_id=tool_id, owner_kind="team", owner_id=TEAM)
+
+        signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-web-e2e")
+        meta = SimpleNamespace(
+            gateway_context=SimpleNamespace(task_context=signed, canonical_user_id=OWNER.person_id),
+            conversation_id="conv-web-e2e",
+        )
+        task_manager = SimpleNamespace(
+            storage_settings=storage,
+            current_task_id="task-web-e2e",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            add_task_terminal_callback=lambda _cb: None,
+            add_task_release_callback=lambda _cb: None,
+        )
+        worker = SimpleNamespace(
+            id=f"agent-{WORKER_TYPE}",
+            named_agent_type=WORKER_TYPE,
+            team_id=TEAM,
+            is_team_lead=False,
+            access_role="worker",
+            authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+            task_manager=task_manager,
+            instance_root=instance,
+            workspace_dir=str(instance / "workspaces"),
+            work_id=signed.bound_to.request_id,
+        )
+
+        broker_cedar = CedarAccessClient(binary=str(BINARY))
+        broker_access = AccessService(store=repo, catalog=load_catalog(None), cedar=broker_cedar, team_id=TEAM)
+        gate = BrokerAccessGate(
+            catalogs=CatalogSource(None),
+            verifier=verifier,
+            team_id=TEAM,
+            access=broker_access,
+            links=repo,
+        )
+        root_token = "a1-web-broker-root"
+        broker_svc = SecureToolBrokerService(token=root_token, access_gate=gate)
+        http_responses: list[tuple[str, int]] = []
+
+        @web.middleware
+        async def _record_http(request: web.Request, handler: Any) -> web.StreamResponse:
+            try:
+                resp = await handler(request)
+                http_responses.append((request.path, resp.status))
+                return resp
+            except web.HTTPException as exc:
+                http_responses.append((request.path, exc.status))
+                raise
+
+        def _fake_execute_validated(validated: Any, _context: Any, **_kwargs: Any) -> ToolResult:
+            url = str(validated.params.get("url") or "")
+            if "/crawl" in url:
+                payload = validated.params.get("json") or {}
+                bparams = ((payload.get("browser_config") or {}).get("params") or {})
+                w = int(bparams.get("viewport_width") or 1280)
+                h = int(bparams.get("viewport_height") or 720)
+                shot = base64.b64encode(_fake_png_bytes(w, h)).decode("ascii")
+                body = {"success": True, "results": [{"success": True, "url": "https://example.com", "screenshot": shot}]}
+            elif "api.exa.ai" in url:
+                body = {"results": [{"title": "Example", "url": "https://example.com"}]}
+            else:
+                body = {"web": {"results": [{"title": "Example", "url": "https://example.com"}]}, "sources": {}, "grounding": {}}
+            return ToolResult(
+                status="success",
+                content={"http_status": 200, "content_type": "application/json", "json": body, "text": json.dumps(body)},
+            )
+
+        monkeypatch.setattr(broker_service_mod, "execute_validated_action", _fake_execute_validated)
+        app = broker_svc.build_app()
+        app.middlewares.insert(0, _record_http)
+        server = TestServer(app)
+        await server.start_server()
+        monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", str(server.make_url("/")).rstrip("/"))
+        monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", derive_caller_token(root_token, CALLER_MANAGER))
+
+        def _give_worker(kind: TargetKind, target_id: str, uses: int, *, level: AccessLevel = AccessLevel.READ) -> GrantV1:
+            return service.grant_by_person(
+                OWNER,
+                GrantV1(
+                    grant_id="new",
+                    team_id=TEAM,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                    target=TargetRefV1(kind=kind, id=target_id),
+                    level=level,
+                    lifetime=GrantLifetime.ONE_TIME,
+                    task_id=worker.work_id,
+                    uses_remaining=uses,
+                    for_person_id=OWNER.person_id,
+                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                    created_at_utc=NOW,
+                ),
+            )
+
+        def _revoke_all_worker_grants() -> None:
+            subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}")
+            for g in repo.for_subjects(TEAM, [subj]):
+                if g.status.value == "active":
+                    repo.revoke(g.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+
+        async def _run_web(tool_obj: Any, call_id: str, raw_args: dict[str, Any]) -> Mapping[str, Any]:
+            with task_work(worker.task_manager.current_task_id):
+                set_agent_ref(worker)
+                try:
+                    agent = Agent(
+                        model=_ScriptedModel([[(tool_obj.tool_name, call_id, raw_args)]]),
+                        tools=[tool_obj],
+                        callback_handler=None,
+                        hooks=[AccessDecisionHook(worker)],
+                        tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+                    )
+                    await agent.invoke_async("run")
+                    return _step_results(agent)[0][call_id]
+                finally:
+                    set_agent_ref(None)
+
+        # 1. All 5 fn:web_research tools + C08 coerced inputs with a 2-use tool_set:internet grant ->
+        #    remaining == 1, 1 grant_consumed event, broker_claimed_at stamped on backing (tool_id, operation), HTTP 200.
+        all_cases = [
+            (exa_tools.exa_search, {"query": "strands", "num_results": 5}, "http:exa", "route:search"),
+            (exa_tools.exa_search, {"query": "coerced", "num_results": "5"}, "http:exa", "route:search"),
+            (exa_tools.exa_get_contents, {"urls": ["https://example.com"]}, "http:exa", "route:contents"),
+            (web_research_artifact_tools.brave_web_search_artifact, {"query": "strands"}, "http:brave-search", "get"),
+            (web_research_artifact_tools.brave_llm_context_artifact, {"query": "strands"}, "http:brave-search", "get"),
+            (web_service_tools.capture_web_screenshot, {"url": "https://example.com", "width_px": 800, "height_px": 600}, "http:crawl4ai", "route:crawl"),
+            (web_service_tools.capture_web_screenshot, {"url": "https://example.com", "width_px": "800", "height_px": "600", "wait_for_images": "true"}, "http:crawl4ai", "route:crawl"),
+        ]
+        for idx, (tool_obj, raw_args, exp_tool, exp_op) in enumerate(all_cases):
+            _revoke_all_worker_grants()
+            http_responses.clear()
+            g_set = _give_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
+            res = await _run_web(tool_obj, f"a1-set-{idx}", raw_args)
+            assert res["status"] == "success", (tool_obj.tool_name, raw_args, _result_text(res))
+            assert http_responses == [("/v1/tools/secure_requests", 200)], (tool_obj.tool_name, http_responses)
+            assert repo.get(g_set.grant_id).uses_remaining == 1
+            assert _consumed_event_count(repo, g_set.grant_id) == 1
+            rows = _grant_use_rows(repo, g_set.grant_id)
+            assert len(rows) == 1
+            assert (rows[0]["tool_id"], rows[0]["operation"]) == (exp_tool, exp_op)
+            assert rows[0]["broker_claimed_at"] is not None
+
+        # 2. Separate 2-use fn:web_research + 2-use http:exa grants -> each spent once, backing row claimed.
+        _revoke_all_worker_grants()
+        http_responses.clear()
+        g_fn = _give_worker(TargetKind.TOOL, "fn:web_research", uses=2)
+        g_exa = _give_worker(TargetKind.TOOL, "http:exa", uses=2)
+        res_sep = await _run_web(exa_tools.exa_search, "a1-sep-1", {"query": "separate"})
+        assert res_sep["status"] == "success"
+        assert http_responses == [("/v1/tools/secure_requests", 200)]
+        assert repo.get(g_fn.grant_id).uses_remaining == 1
+        assert repo.get(g_exa.grant_id).uses_remaining == 1
+        assert _consumed_event_count(repo, g_fn.grant_id) == 1
+        assert _consumed_event_count(repo, g_exa.grant_id) == 1
+        exa_rows = _grant_use_rows(repo, g_exa.grant_id)
+        assert len(exa_rows) == 1 and (exa_rows[0]["tool_id"], exa_rows[0]["operation"]) == ("http:exa", "route:search")
+        assert exa_rows[0]["broker_claimed_at"] is not None
+
+        # 3. C08 fractional num_results=5.5 rejected by Strands -> backing http:exa grant NOT spent, 0 broker calls.
+        _revoke_all_worker_grants()
+        http_responses.clear()
+        g_fn_frac = _give_worker(TargetKind.TOOL, "fn:web_research", uses=2)
+        g_exa_frac = _give_worker(TargetKind.TOOL, "http:exa", uses=2)
+        res_frac = await _run_web(exa_tools.exa_search, "a1-frac-1", {"query": "frac", "num_results": 5.5})
+        assert res_frac["status"] == "error"
+        assert http_responses == []
+        assert repo.get(g_exa_frac.grant_id).uses_remaining == 2
+        assert _consumed_event_count(repo, g_exa_frac.grant_id) == 0
+        assert repo.get(g_fn_frac.grant_id).uses_remaining == 1
+
+        # 4. Path-prefixed CRAWL4AI_BASE_URL (requires WRITE / post): READ refuses with zero spend; WRITE spends once.
+        monkeypatch.setenv("CRAWL4AI_BASE_URL", "http://127.0.0.1:11235/api")
+        _revoke_all_worker_grants()
+        http_responses.clear()
+        g_read_only = _give_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2, level=AccessLevel.READ)
+        res_denied_prefix = await _run_web(
+            web_service_tools.capture_web_screenshot, "a1-prefix-deny", {"url": "https://example.com"}
+        )
+        assert res_denied_prefix["status"] == "error" and "access_denied" in _result_text(res_denied_prefix)
+        assert http_responses == []
+        assert repo.get(g_read_only.grant_id).uses_remaining == 2
+        assert _consumed_event_count(repo, g_read_only.grant_id) == 0
+
+        _revoke_all_worker_grants()
+        g_fn_pw = _give_worker(TargetKind.TOOL, "fn:web_research", uses=2, level=AccessLevel.READ)
+        g_c4_pw = _give_worker(TargetKind.TOOL, "http:crawl4ai", uses=2, level=AccessLevel.WRITE)
+        res_ok_prefix = await _run_web(
+            web_service_tools.capture_web_screenshot,
+            "a1-prefix-ok",
+            {"url": "https://example.com", "width_px": 800, "height_px": 600},
+        )
+        assert res_ok_prefix["status"] == "success", _result_text(res_ok_prefix)
+        assert http_responses == [("/v1/tools/secure_requests", 200)]
+        assert repo.get(g_fn_pw.grant_id).uses_remaining == 1
+        assert repo.get(g_c4_pw.grant_id).uses_remaining == 1
+        c4_rows = _grant_use_rows(repo, g_c4_pw.grant_id)
+        assert len(c4_rows) == 1 and (c4_rows[0]["tool_id"], c4_rows[0]["operation"]) == ("http:crawl4ai", "post")
+        assert c4_rows[0]["broker_claimed_at"] is not None
+        monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
+
+        # 5. Zero waste on refusal: missing backing grant, blocked backing tool, or missing primary grant.
+        _revoke_all_worker_grants()
+        http_responses.clear()
+        g_fn_only = _give_worker(TargetKind.TOOL, "fn:web_research", uses=2)
+        res_no_back = await _run_web(exa_tools.exa_search, "a1-noback", {"query": "no-back"})
+        assert res_no_back["status"] == "error" and "access_denied" in _result_text(res_no_back)
+        assert http_responses == []
+        assert repo.get(g_fn_only.grant_id).uses_remaining == 2
+        assert _consumed_event_count(repo, g_fn_only.grant_id) == 0
+
+        _revoke_all_worker_grants()
+        g_set_blk = _give_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                kind=GrantKind.BLOCK,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{WORKER_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="http:brave-search"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        res_blk = await _run_web(web_research_artifact_tools.brave_web_search_artifact, "a1-blk", {"query": "blocked"})
+        assert res_blk["status"] == "error" and "access_denied" in _result_text(res_blk)
+        assert http_responses == []
+        assert repo.get(g_set_blk.grant_id).uses_remaining == 2
+        assert _consumed_event_count(repo, g_set_blk.grant_id) == 0
+
+        _revoke_all_worker_grants()
+        g_back_only = _give_worker(TargetKind.TOOL, "http:exa", uses=2)
+        res_no_prim = await _run_web(exa_tools.exa_search, "a1-noprim", {"query": "no-primary"})
+        assert res_no_prim["status"] == "error" and "access_denied" in _result_text(res_no_prim)
+        assert http_responses == []
+        assert repo.get(g_back_only.grant_id).uses_remaining == 2
+        assert _consumed_event_count(repo, g_back_only.grant_id) == 0
+    finally:
+        if server is not None:
+            await server.close()
+        set_agent_ref(None)
+        drop_active_tool_calls()
+        if broker_cedar is not None:
+            broker_cedar.close()
+        if cedar is not None:
+            cedar.close()
+        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spend_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A1 + C01 + C02 + C10: set_up_tools spends once across hook, HTTP broker, and Strands interrupt/resume; zero on refusal."""
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from access_catalog.catalog import CatalogSource
+    from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
+    from access_control.standard_grants import (
+        INTERNET_SET,
+        TEAM_LEAD_RUNTIME_SET,
+        standard_grants as real_standard_grants,
+    )
+    from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_agents.tool_setup_runs import DONE, settle
+    from custom_tools.providers.tool_setup import set_up_tools
+    from custom_tools.runtime_context import task_work
+    from secure_tool_broker.access_gate import BrokerAccessGate
+    from secure_tool_broker.service import SecureToolBrokerService
+
+    forget_task_context_keys()
+    verifier = use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    folder_access.forget_kept_answers()
+    _data_folder_cache.clear()
+    drop_active_tool_calls()
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
+    monkeypatch.setattr(
+        "access_control.decisions.standard_grants",
+        lambda team_id: [
+            g
+            for g in real_standard_grants(team_id)
+            if not (g.target.kind is TargetKind.TOOL_SET and g.target.id in {TEAM_LEAD_RUNTIME_SET, INTERNET_SET})
+        ],
+    )
+
+    cedar: CedarAccessClient | None = None
+    broker_cedar: CedarAccessClient | None = None
+    server: TestServer | None = None
+    try:
+        instance = tmp_path / "instance"
+        (instance / "workspaces" / "team").mkdir(parents=True)
+        (instance / "workspaces" / "agents").mkdir(parents=True)
+        (instance / "workspaces" / "users" / OWNER.person_id).mkdir(parents=True)
+        storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
+        repo = AccessRepository(storage)
+        catalog = load_catalog(None)
+        cedar = CedarAccessClient(binary=str(BINARY))
+        service = AccessService(store=repo, catalog=catalog, cedar=cedar, team_id=TEAM)
+
+        _make_linked_account(repo, catalog, link_id="link_setup_exa", tool_id="http:exa", owner_kind="team", owner_id=TEAM)
+
+        signed = signed_task_token(OWNER.person_id, team_id=TEAM, roles=OWNER.roles, root_task_id="task-setup-e2e")
+        meta = SimpleNamespace(
+            gateway_context=SimpleNamespace(task_context=signed, canonical_user_id=OWNER.person_id),
+            conversation_id="conv-setup-e2e",
+        )
+        task_manager = SimpleNamespace(
+            storage_settings=storage,
+            current_task_id="task-setup-e2e",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            add_task_terminal_callback=lambda _cb: None,
+            add_task_release_callback=lambda _cb: None,
+        )
+        lead = SimpleNamespace(
+            id=f"agent-{LEAD_TYPE}",
+            named_agent_type=LEAD_TYPE,
+            team_id=TEAM,
+            is_team_lead=True,
+            access_role="team_lead",
+            authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+            task_manager=task_manager,
+            instance_root=instance,
+            workspace_dir=str(instance / "workspaces"),
+            work_id=signed.bound_to.request_id,
+        )
+
+        broker_cedar = CedarAccessClient(binary=str(BINARY))
+        broker_access = AccessService(store=repo, catalog=load_catalog(None), cedar=broker_cedar, team_id=TEAM)
+        gate = BrokerAccessGate(
+            catalogs=CatalogSource(None),
+            verifier=verifier,
+            team_id=TEAM,
+            access=broker_access,
+            links=repo,
+        )
+        root_token = "a1-setup-broker-root"
+        broker_svc = SecureToolBrokerService(token=root_token, access_gate=gate)
+        http_responses: list[tuple[str, int]] = []
+
+        @web.middleware
+        async def _record_http(request: web.Request, handler: Any) -> web.StreamResponse:
+            try:
+                resp = await handler(request)
+                http_responses.append((request.path, resp.status))
+                return resp
+            except web.HTTPException as exc:
+                http_responses.append((request.path, exc.status))
+                raise
+
+        app = broker_svc.build_app()
+        app.middlewares.insert(0, _record_http)
+        server = TestServer(app)
+        await server.start_server()
+        monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", str(server.make_url("/")).rstrip("/"))
+        monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", derive_caller_token(root_token, CALLER_MANAGER))
+
+        def _give_lead(
+            kind: TargetKind,
+            target_id: str,
+            *,
+            level: AccessLevel,
+            lifetime: GrantLifetime = GrantLifetime.ONE_TIME,
+            uses: int | None = 2,
+        ) -> GrantV1:
+            return service.grant_by_person(
+                OWNER,
+                GrantV1(
+                    grant_id="new",
+                    team_id=TEAM,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                    target=TargetRefV1(kind=kind, id=target_id),
+                    level=level,
+                    lifetime=lifetime,
+                    task_id=lead.work_id if lifetime in {GrantLifetime.ONE_TIME, GrantLifetime.TASK} else None,
+                    uses_remaining=uses if lifetime is GrantLifetime.ONE_TIME else None,
+                    for_person_id=OWNER.person_id,
+                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                    created_at_utc=NOW,
+                ),
+            )
+
+        def _revoke_all_lead_grants() -> None:
+            subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}")
+            for g in repo.for_subjects(TEAM, [subj]):
+                if g.status.value == "active":
+                    repo.revoke(g.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=NOW)
+
+        def _make_agent(steps_spec: list[list[tuple[str, str, dict[str, Any]]]]) -> Agent:
+            return Agent(
+                model=_ScriptedModel(steps_spec),
+                tools=[set_up_tools],
+                callback_handler=None,
+                hooks=[AccessDecisionHook(lead)],
+                tool_executor=ChangesFirstToolExecutor(builtin_tool_catalog().record_kind),
+            )
+
+        # 1. 2-use tool_set:team_lead_runtime grant on ready http:exa -> 1 spend, broker HTTP 200, claimed row.
+        _revoke_all_lead_grants()
+        http_responses.clear()
+        _give_lead(TargetKind.TOOL, "http:exa", level=AccessLevel.READ, lifetime=GrantLifetime.TASK, uses=None)
+        g_set = _give_lead(TargetKind.TOOL_SET, TEAM_LEAD_RUNTIME_SET, level=AccessLevel.WRITE, uses=2)
+        with task_work(lead.task_manager.current_task_id):
+            set_agent_ref(lead)
+            try:
+                agent = _make_agent([[("set_up_tools", "su-ready-1", {"tool_ids": ["http:exa"], "level": "read"})]])
+                await agent.invoke_async("run")
+                res = _step_results(agent)[0]["su-ready-1"]
+            finally:
+                set_agent_ref(None)
+        assert res["status"] == "success"
+        payload = json.loads(_result_text(res))
+        assert payload["status"] == "ready" and payload["tools"][0]["tool_id"] == "http:exa"
+        assert http_responses == [("/v1/tools/tool_setup", 200)]
+        assert repo.get(g_set.grant_id).uses_remaining == 1
+        assert _consumed_event_count(repo, g_set.grant_id) == 1
+        rows = _grant_use_rows(repo, g_set.grant_id)
+        assert len(rows) == 1 and (rows[0]["tool_id"], rows[0]["operation"]) == ("procedure:tool_setup", "status")
+        assert rows[0]["broker_claimed_at"] is not None
+
+        # 2. Separate 2-use fn:tool_setup + 2-use procedure:tool_setup grants -> each spent once, broker HTTP 200.
+        _revoke_all_lead_grants()
+        http_responses.clear()
+        _give_lead(TargetKind.TOOL, "http:exa", level=AccessLevel.READ, lifetime=GrantLifetime.TASK, uses=None)
+        g_fn = _give_lead(TargetKind.TOOL, "fn:tool_setup", level=AccessLevel.WRITE, uses=2)
+        g_proc = _give_lead(TargetKind.TOOL, "procedure:tool_setup", level=AccessLevel.READ, uses=2)
+        with task_work(lead.task_manager.current_task_id):
+            set_agent_ref(lead)
+            try:
+                agent = _make_agent([[("set_up_tools", "su-sep-1", {"tool_ids": ["http:exa"], "level": "read"})]])
+                await agent.invoke_async("run")
+                res = _step_results(agent)[0]["su-sep-1"]
+            finally:
+                set_agent_ref(None)
+        assert res["status"] == "success" and json.loads(_result_text(res))["status"] == "ready"
+        assert http_responses == [("/v1/tools/tool_setup", 200)]
+        assert repo.get(g_fn.grant_id).uses_remaining == 1
+        assert repo.get(g_proc.grant_id).uses_remaining == 1
+        assert _consumed_event_count(repo, g_fn.grant_id) == 1
+        assert _consumed_event_count(repo, g_proc.grant_id) == 1
+        proc_rows = _grant_use_rows(repo, g_proc.grant_id)
+        assert len(proc_rows) == 1 and (proc_rows[0]["tool_id"], proc_rows[0]["operation"]) == ("procedure:tool_setup", "status")
+        assert proc_rows[0]["broker_claimed_at"] is not None
+
+        # 3. Blocked procedure:tool_setup refuses in hook before spending fn:tool_setup (zero waste, 0 broker calls).
+        _revoke_all_lead_grants()
+        http_responses.clear()
+        g_fn_blk = _give_lead(TargetKind.TOOL, "fn:tool_setup", level=AccessLevel.WRITE, uses=2)
+        _give_lead(TargetKind.TOOL, "procedure:tool_setup", level=AccessLevel.READ, uses=2)
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEAM,
+                kind=GrantKind.BLOCK,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD_TYPE}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:tool_setup"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=NOW,
+            ),
+        )
+        with task_work(lead.task_manager.current_task_id):
+            set_agent_ref(lead)
+            try:
+                agent = _make_agent([[("set_up_tools", "su-blk-1", {"tool_ids": ["http:exa"], "level": "read"})]])
+                await agent.invoke_async("run")
+                res_blk = _step_results(agent)[0]["su-blk-1"]
+            finally:
+                set_agent_ref(None)
+        assert res_blk["status"] == "error" and "access_denied" in _result_text(res_blk)
+        assert http_responses == []
+        assert repo.get(g_fn_blk.grant_id).uses_remaining == 2
+        assert _consumed_event_count(repo, g_fn_blk.grant_id) == 0
+
+        # 4. C10: Paused and resumed set_up_tools call under the same toolUseId spends ONCE across
+        #    first hook decision, broker claim, and resumed hook decision.
+        _revoke_all_lead_grants()
+        http_responses.clear()
+        # No http:exa grant -> set_up_tools checks broker (HTTP 200), creates an access piece, and interrupts.
+        g_resume = _give_lead(TargetKind.TOOL_SET, TEAM_LEAD_RUNTIME_SET, level=AccessLevel.WRITE, uses=2)
+        with task_work(lead.task_manager.current_task_id):
+            set_agent_ref(lead)
+            try:
+                resume_agent = _make_agent(
+                    [[("set_up_tools", "su-resume-1", {"tool_ids": ["http:exa"], "level": "read"})]]
+                )
+                paused = await resume_agent.invoke_async("run")
+                assert paused.stop_reason == "interrupt" and len(paused.interrupts) == 1
+                assert http_responses == [("/v1/tools/tool_setup", 200)]
+                assert repo.get(g_resume.grant_id).uses_remaining == 1
+                assert _consumed_event_count(repo, g_resume.grant_id) == 1
+                resume_rows = _grant_use_rows(repo, g_resume.grant_id)
+                assert len(resume_rows) == 1
+                assert (resume_rows[0]["tool_id"], resume_rows[0]["operation"]) == ("procedure:tool_setup", "status")
+                assert resume_rows[0]["broker_claimed_at"] is not None
+
+                # Settle the stored ToolSetupRunV1 so the resumed call completes without re-calling the broker.
+                run_repo = run_repository(lead)
+                stored_runs = run_repo.for_task(team_id=TEAM, task_id=lead.task_manager.current_task_id)
+                assert len(stored_runs) == 1
+                settled = settle(
+                    stored_runs[0].model_copy(
+                        update={"pieces": tuple(p.model_copy(update={"status": DONE}) for p in stored_runs[0].pieces)}
+                    )
+                )
+                run_repo.save(settled)
+
+                [interrupt] = paused.interrupts
+                await resume_agent.invoke_async(
+                    [{"interruptResponse": {"interruptId": interrupt.id, "response": "approved"}}]
+                )
+                resumed_result = _step_results(resume_agent)[0]["su-resume-1"]
+            finally:
+                set_agent_ref(None)
+        assert resumed_result["status"] == "success", _result_text(resumed_result)
+        assert json.loads(_result_text(resumed_result))["status"] == "ready"
+        assert http_responses == [("/v1/tools/tool_setup", 200)], "resumed call must not re-call broker"
+        assert repo.get(g_resume.grant_id).uses_remaining == 1
+        assert _consumed_event_count(repo, g_resume.grant_id) == 1
+    finally:
+        if server is not None:
+            await server.close()
+        set_agent_ref(None)
+        drop_active_tool_calls()
+        if broker_cedar is not None:
+            broker_cedar.close()
+        if cedar is not None:
+            cedar.close()
+        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()

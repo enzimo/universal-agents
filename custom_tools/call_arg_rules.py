@@ -127,8 +127,20 @@ SAFE_SHELL_DEVICE_PATHS = frozenset({Path("/dev/null")})
 # (Vite), Deno.env, Bun.env.
 _CODE_ENV_OBJECTS = frozenset({"process", "import.meta", "deno", "bun"})
 
-# Shared broker-reachability constants for fn:web_research and fn:tool_setup.
+# Shared broker-reachability constants and endpoints for fn:web_research and fn:tool_setup.
+EXA_API_BASE_URL = "https://api.exa.ai"
+EXA_SEARCH_PATH = "/search"
+EXA_CONTENTS_PATH = "/contents"
+EXA_SEARCH_URL = f"{EXA_API_BASE_URL}{EXA_SEARCH_PATH}"
+EXA_CONTENTS_URL = f"{EXA_API_BASE_URL}{EXA_CONTENTS_PATH}"
+BRAVE_SEARCH_BASE_URL = "https://api.search.brave.com/res/v1"
+BRAVE_WEB_SEARCH_PATH = "/web/search"
+BRAVE_LLM_CONTEXT_PATH = "/llm/context"
+BRAVE_WEB_SEARCH_URL = f"{BRAVE_SEARCH_BASE_URL}{BRAVE_WEB_SEARCH_PATH}"
+BRAVE_LLM_CONTEXT_URL = f"{BRAVE_SEARCH_BASE_URL}{BRAVE_LLM_CONTEXT_PATH}"
 CRAWL4AI_CRAWL_PATH = "/crawl"
+TOOL_SETUP_BROKER_PROVIDER = "tool_setup"
+TOOL_SETUP_BROKER_ACTION = "status"
 BRAVE_SAFESEARCH_VALUES = frozenset({"off", "moderate", "strict"})
 BRAVE_CONTEXT_THRESHOLD_MODES = frozenset({"disabled", "strict", "balanced", "lenient"})
 MIN_SCREENSHOT_VIEWPORT_PX = 1
@@ -659,9 +671,19 @@ __all__ = [
     "ANY_URL_RE",
     "BLOCKED_CREDENTIAL_COMMANDS",
     "BRAVE_CONTEXT_THRESHOLD_MODES",
+    "BRAVE_LLM_CONTEXT_PATH",
+    "BRAVE_LLM_CONTEXT_URL",
     "BRAVE_SAFESEARCH_VALUES",
+    "BRAVE_SEARCH_BASE_URL",
+    "BRAVE_WEB_SEARCH_PATH",
+    "BRAVE_WEB_SEARCH_URL",
     "CRAWL4AI_CRAWL_PATH",
     "DEFAULT_PYTHON_CODE_PATH",
+    "EXA_API_BASE_URL",
+    "EXA_CONTENTS_PATH",
+    "EXA_CONTENTS_URL",
+    "EXA_SEARCH_PATH",
+    "EXA_SEARCH_URL",
     "KnowledgeLesson",
     "LOOPBACK_HOSTS",
     "LOOPBACK_NETWORK_COMMANDS",
@@ -676,6 +698,8 @@ __all__ = [
     "RISKY_IMPORTS",
     "SAFE_SHELL_DEVICE_PATHS",
     "SECRET_LITERAL_PATTERNS",
+    "TOOL_SETUP_BROKER_ACTION",
+    "TOOL_SETUP_BROKER_PROVIDER",
     "TOOL_SETUP_MAX_TOOLS",
     "URL_TOKEN_RE",
     "aar_review_matches_person",

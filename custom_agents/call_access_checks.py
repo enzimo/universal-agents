@@ -117,10 +117,16 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
 from custom_tools.call_arg_rules import (
+    BRAVE_LLM_CONTEXT_URL,
+    BRAVE_WEB_SEARCH_URL,
     CRAWL4AI_CRAWL_PATH,
     DEFAULT_PYTHON_CODE_PATH,
+    EXA_CONTENTS_URL,
+    EXA_SEARCH_URL,
     PYTHON_ENV_ACTIONS,
     PYTHON_ENV_UNCONFINED_ACTIONS,
+    TOOL_SETUP_BROKER_ACTION,
+    TOOL_SETUP_BROKER_PROVIDER,
     TOOL_SETUP_MAX_TOOLS,
     KnowledgeLesson,
     aar_review_matches_person,
@@ -976,6 +982,31 @@ def execution_guard_check_for_call(
     return None
 
 
+def _validate_selected_tool_args(
+    selected_tool: Any, args: Mapping[str, Any]
+) -> tuple[bool, Mapping[str, Any]]:
+    """Run ``args`` through Strands' ``selected_tool._metadata.validate_input`` when available.
+
+    Returns ``(False, args)`` when Strands input validation rejects the call
+    (so the tool function will not run and no backing broker check is needed),
+    or ``(True, validated_args)`` with the exact converted values the tool
+    receives. Falls back to ``(True, args)`` when ``selected_tool`` has no
+    Strands ``_metadata.validate_input`` (direct unit calls or plain stubs).
+    """
+
+    metadata = getattr(selected_tool, "_metadata", None)
+    validate = getattr(metadata, "validate_input", None)
+    if not callable(validate):
+        return True, args
+    try:
+        validated = validate(dict(args))
+    except ValueError:
+        return False, args
+    if isinstance(validated, Mapping):
+        return True, validated
+    return True, args
+
+
 def _broker_http_extra_op(
     catalog: ToolCatalog,
     tool_id: str,
@@ -992,25 +1023,25 @@ def _broker_http_extra_op(
 def _exa_search_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if exa_search_input_error(args.get("query"), args.get("num_results")) is not None:
         return ()
-    return _broker_http_extra_op(catalog, "http:exa", "POST", "/search")
+    return _broker_http_extra_op(catalog, "http:exa", "POST", EXA_SEARCH_URL)
 
 
 def _exa_get_contents_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if not normalize_exa_urls(args.get("urls")):
         return ()
-    return _broker_http_extra_op(catalog, "http:exa", "POST", "/contents")
+    return _broker_http_extra_op(catalog, "http:exa", "POST", EXA_CONTENTS_URL)
 
 
 def _brave_web_search_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if not brave_web_search_reaches_broker(args.get("query"), args.get("safesearch", "moderate")):
         return ()
-    return _broker_http_extra_op(catalog, "http:brave-search", "GET", "/res/v1/web/search")
+    return _broker_http_extra_op(catalog, "http:brave-search", "GET", BRAVE_WEB_SEARCH_URL)
 
 
 def _brave_llm_context_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
     if not brave_llm_context_reaches_broker(args.get("query"), args.get("context_threshold_mode", "balanced")):
         return ()
-    return _broker_http_extra_op(catalog, "http:brave-search", "GET", "/res/v1/llm/context")
+    return _broker_http_extra_op(catalog, "http:brave-search", "GET", BRAVE_LLM_CONTEXT_URL)
 
 
 def _capture_web_screenshot_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
@@ -1054,7 +1085,7 @@ def _set_up_tools_extra_ops(
     ordered = catalog.setup_order(wanted)
     if not ordered or len(ordered) > TOOL_SETUP_MAX_TOOLS:
         return ()
-    resolution = catalog.resolve_broker_action("tool_setup", "status", {})
+    resolution = catalog.resolve_broker_action(TOOL_SETUP_BROKER_PROVIDER, TOOL_SETUP_BROKER_ACTION, {})
     return (OperationCheck(resolution=resolution, hand_on_for_task=True, broker_claimable=True),)
 
 
@@ -1076,6 +1107,7 @@ def extra_operation_checks(
     person_id: str | None = None,
     context_id: str | None = None,
     task_id: str | None = None,
+    selected_tool: Any = None,
 ) -> tuple[OperationCheck, ...]:
     """Secondary Cedar operation checks that ``function`` will decide inside the tool or broker."""
 
@@ -1087,10 +1119,18 @@ def extra_operation_checks(
     if function == "resolve_after_action_report_review":
         return _aar_review_extra_ops(catalog, args, agent=agent, person_id=person_id)
     if function == "set_up_tools":
-        return _set_up_tools_extra_ops(catalog, args, agent=agent, person_id=person_id, task_id=task_id)
+        valid, checked_args = _validate_selected_tool_args(selected_tool, args)
+        if not valid:
+            return ()
+        return _set_up_tools_extra_ops(
+            catalog, checked_args, agent=agent, person_id=person_id, task_id=task_id
+        )
     broker_http_planner = _BROKER_HTTP_EXTRA_OPS.get(function)
     if broker_http_planner is not None:
-        return broker_http_planner(catalog, args)
+        valid, checked_args = _validate_selected_tool_args(selected_tool, args)
+        if not valid:
+            return ()
+        return broker_http_planner(catalog, checked_args)
     return ()
 
 

@@ -18,11 +18,16 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from strands import tool
 
 from custom_tools.broker_web_requests import BrokerWebRequestError, send_web_request
-from custom_tools.call_arg_rules import exa_search_input_error, normalize_exa_urls
+from custom_tools.call_arg_rules import (
+    EXA_API_BASE_URL,
+    EXA_CONTENTS_PATH,
+    EXA_SEARCH_PATH,
+    exa_search_input_error,
+    normalize_exa_urls,
+)
 
 logger = logging.getLogger(__name__)
 
-EXA_API_BASE_URL = "https://api.exa.ai"
 EXA_TIMEOUT_SECONDS = 60
 # Exa may return full page text for many results; allow larger answers than
 # the broker's 1 MB default.
@@ -198,7 +203,7 @@ def exa_search(
     )
     if contents:
         payload["contents"] = contents
-    return _call_exa("/search", payload, reason="Exa web search")
+    return _call_exa(EXA_SEARCH_PATH, payload, reason="Exa web search")
 
 
 @tool
@@ -256,7 +261,7 @@ def exa_get_contents(
     }
     if context is not None:
         payload["context"] = context
-    return _call_exa("/contents", payload, reason="Exa page contents")
+    return _call_exa(EXA_CONTENTS_PATH, payload, reason="Exa page contents")
 
 
 __all__ = ["exa_get_contents", "exa_search"]

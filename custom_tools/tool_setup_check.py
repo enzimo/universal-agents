@@ -51,6 +51,8 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from access_control.tool_setup_states import SOURCE_SETUP_CHECK, STEP_ACCESS, ToolSetupStates, safely
 from custom_tools.call_arg_rules import (
+    TOOL_SETUP_BROKER_ACTION,
+    TOOL_SETUP_BROKER_PROVIDER,
     TOOL_SETUP_MAX_TOOLS,
     normalize_tool_setup_ids,
     parse_tool_setup_level,
@@ -64,8 +66,8 @@ from storage.access_repository import AccessRepository
 logger = logging.getLogger(__name__)
 
 MAX_TOOLS = TOOL_SETUP_MAX_TOOLS
-BROKER_PROVIDER = "tool_setup"
-BROKER_ACTION = "status"
+BROKER_PROVIDER = TOOL_SETUP_BROKER_PROVIDER
+BROKER_ACTION = TOOL_SETUP_BROKER_ACTION
 BROKER_TIMEOUT_SECONDS = 45
 # Access states.
 ALLOWED = "allowed"

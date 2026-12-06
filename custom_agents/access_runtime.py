@@ -679,6 +679,7 @@ def _decide_call_outcome(
     *,
     operation_id: str | None = None,
     from_hook: bool = False,
+    selected_tool: Any = None,
 ) -> _CallDecisionOutcome | None:
     access = runtime_access(agent)
     catalog = access.catalog
@@ -719,6 +720,7 @@ def _decide_call_outcome(
         person_id=person_id,
         context_id=principal.work_id,
         task_id=task_id,
+        selected_tool=selected_tool,
     )
     folder_plan_box: list[PlannedFolderChecks] = []
     invalid_path_reason_code: list[str | None] = []
@@ -1880,7 +1882,12 @@ class AccessDecisionHook:
         op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
         try:
             outcome = await asyncio.to_thread(
-                partial(_decide_call_outcome, operation_id=op_id, from_hook=True),
+                partial(
+                    _decide_call_outcome,
+                    operation_id=op_id,
+                    from_hook=True,
+                    selected_tool=event.selected_tool,
+                ),
                 self.agent,
                 function,
                 arguments if isinstance(arguments, Mapping) else None,
