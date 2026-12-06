@@ -12,6 +12,7 @@ from id_generation import new_id
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic.json_schema import SkipJsonSchema
 from typing import Any
 from typing import Dict
 from typing import List
@@ -91,7 +92,7 @@ class MessageHeader(BaseModel):
         default=None,
         description="Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
     )
-    verified_issuer_kind: Optional[Literal["gateway", "agent", "scheduler"]] = Field(
+    verified_issuer_kind: SkipJsonSchema[Optional[Literal["gateway", "agent", "scheduler"]]] = Field(
         default=None,
         description=(
             "Runtime-populated verified issuer kind derived from the Protocol 1 certificate/frame "
