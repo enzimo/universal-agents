@@ -2057,6 +2057,7 @@ class TeamCustodyRepository:
                             WHERE team_id = {p} AND task_id = {p}""",
                         (STATE_WITHDRAWN, new_seq, now_text, now_text, now_text, team_id, task_id),
                     )
+                    self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
                     updated = self._select_one(conn, team_id, task_id)
                     assert updated is not None
                     outbox_entry = (
@@ -2479,6 +2480,7 @@ class TeamCustodyRepository:
                         WHERE team_id = {p} AND task_id = {p}""",
                     (outcome_state, progress, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
                 )
+                self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
             else:
                 conn.execute(
                     f"""UPDATE {TEAM_CUSTODY_TABLE}
@@ -3266,6 +3268,7 @@ class TeamCustodyRepository:
                         WHERE team_id = {p} AND task_id = {p} AND state = {p}""",
                     (STATE_EXPIRED_UNSENT, now_text, now_text, now_text, team_id, task_id, STATE_QUEUED),
                 )
+                self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
                 updated = self._select_one(conn, team_id, task_id)
                 if updated is not None and updated.state == STATE_EXPIRED_UNSENT:
                     expired.append(updated)
@@ -3322,6 +3325,7 @@ class TeamCustodyRepository:
                     WHERE team_id = {p} AND task_id = {p}""",
                 (STATE_WITHDRAWN, now_text, now_text, now_text, now_text, team_id, row.task_id),
             )
+            self._delete_pending_access_withdrawals_on_conn(conn, team_id, row.task_id)
             updated = self._select_one(conn, team_id, row.task_id)
             return CustodyStopResult("withdrawn", updated, None, replay_status)
 
@@ -4561,6 +4565,21 @@ class TeamCustodyRepository:
             conn.commit()
             return reply, row.request_id
 
+    def _delete_pending_access_withdrawals_on_conn(
+        self,
+        conn: Any,
+        team_id: str,
+        task_id: str,
+    ) -> int:
+        """Delete any pending access withdrawals for ``task_id`` inside the caller's write tx (C39)."""
+
+        p = self.dialect.bind
+        cur = conn.execute(
+            f"DELETE FROM {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE} WHERE team_id = {p} AND task_id = {p}",
+            (team_id, task_id),
+        )
+        return int(getattr(cur, "rowcount", 0) or 0)
+
     def record_pending_access_withdrawal(
         self,
         *,
@@ -4569,13 +4588,40 @@ class TeamCustodyRepository:
         task_id: str,
         lead_agent_id: str,
         now: Optional[datetime] = None,
-    ) -> None:
-        """Persist a deferred ``access.decision(withdrawn, by='lead')`` until a worker claims ``task_id`` (C34)."""
+    ) -> Optional[str]:
+        """Atomically re-check custody and persist a deferred ``access.decision`` if still unclaimed (C34, C38).
+
+        Serialized under ``begin_write()`` against ``process_claim``:
+        - If ``task_id`` is now ``STATE_CLAIMED`` with a holder, inserts nothing and returns
+          that ``holder_agent_id`` so the caller enqueues ``access.decision`` immediately.
+        - If ``task_id`` is already terminal, removes any stale pending rows, logs, and
+          returns ``None``.
+        - Otherwise persists the pending withdrawal row and returns ``None``.
+        """
 
         p = self.dialect.bind
         now_text = _iso_utc(now or datetime.now(timezone.utc))
         with self._connect() as conn:
             conn.begin_write()
+            row = self._select_one(conn, team_id, task_id, for_update=True)
+            if row is not None and row.is_terminal:
+                dropped = self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
+                conn.commit()
+                _LOGGER.info(
+                    "Dropped pending access withdrawal because task custody is already terminal. "
+                    "event=team_pending_access_withdrawal_dropped_terminal team=%s task_id=%s "
+                    "access_request_id=%s custody_state=%s pruned=%d",
+                    team_id,
+                    task_id,
+                    access_request_id,
+                    row.state,
+                    dropped,
+                )
+                return None
+            if row is not None and row.state == STATE_CLAIMED and row.holder_agent_id:
+                holder = str(row.holder_agent_id)
+                conn.commit()
+                return holder
             conn.execute(
                 f"""INSERT INTO {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}
                     (team_id, access_request_id, task_id, lead_agent_id, created_at)
@@ -4584,6 +4630,36 @@ class TeamCustodyRepository:
                 (team_id, access_request_id, task_id, lead_agent_id, now_text),
             )
             conn.commit()
+            return None
+
+    def prune_terminal_pending_access_withdrawals(self, team_id: str) -> int:
+        """Delete orphaned pending withdrawals whose task is terminal or gone (C39)."""
+
+        p = self.dialect.bind
+        terminal_states = tuple(sorted(TERMINAL_CUSTODY_STATES))
+        placeholders = ", ".join(p for _ in terminal_states)
+        with self._connect() as conn:
+            conn.begin_write()
+            cur = conn.execute(
+                f"""DELETE FROM {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}
+                    WHERE team_id = {p}
+                      AND (
+                          EXISTS (
+                              SELECT 1 FROM {TEAM_CUSTODY_TABLE} c
+                              WHERE c.team_id = {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}.team_id
+                                AND c.task_id = {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}.task_id
+                                AND c.state IN ({placeholders})
+                          )
+                          OR NOT EXISTS (
+                              SELECT 1 FROM {TEAM_CUSTODY_TABLE} c
+                              WHERE c.team_id = {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}.team_id
+                                AND c.task_id = {TEAM_PENDING_ACCESS_WITHDRAWALS_TABLE}.task_id
+                          )
+                      )""",
+                (team_id, *terminal_states),
+            )
+            conn.commit()
+            return int(getattr(cur, "rowcount", 0) or 0)
 
     def list_pending_access_withdrawals(
         self,

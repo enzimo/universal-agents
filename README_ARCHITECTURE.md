@@ -9287,4 +9287,7 @@ counters persist transactionally with task state and survive restarts and handba
   `WITHDRAWN` and delivers signed `access.decision(state='withdrawn', by='lead')` to the current
   holder (or persists a pending withdrawal in `team_services_pending_access_withdrawals` to commit
   atomically when a handed-back or queued task is next claimed) plus `ledger.fact(access_decided)`
-  to the lead. Lead-side callers live in `custom_agents.lead_request_controls`.
+  to the lead. Lead-side callers live in `custom_agents.lead_request_controls`;
+  `pause_own_request` and `resume_own_request` are called from `control_task_queue`, while
+  `withdraw_request_access` has no production caller yet until Step 4/5 wires Protocol 1
+  `access.request` (and its `ledger.fact(access_requested)` updates).

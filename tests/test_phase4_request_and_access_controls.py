@@ -930,3 +930,264 @@ async def test_c35_control_task_queue_surfaces_team_services_refusal_note(
     assert result["state"] == ProgressState.PAUSED.value
     assert result["team_view_note"] == "team record not updated: not_own_request"
     assert "task_queue_team_services_sync_refused" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_c38_access_withdraw_raced_claim_between_lookup_and_pending_insert_delivers_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C38: If a worker claims a HANDED_BACK task in the window between _resolve_waiting_holder
+    and record_pending_access_withdrawal, record_pending_access_withdrawal re-checks custody
+    under begin_write(), inserts no pending row, and returns the new holder so deliver_lead_withdrawal
+    immediately enqueues access.decision(withdrawn, by='lead') alongside ledger.fact."""
+
+    from storage.team_custody_repository import STATE_HANDED_BACK
+
+    now = datetime.now(timezone.utc)
+    settings = _sqlite_settings(tmp_path, "c38.db")
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    custody_repo = TeamCustodyRepository(settings)
+    access_repo = AccessRepository(_sqlite_settings(tmp_path, "c38_access.db"))
+    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js=None,
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_identity,
+    )
+    _seed_open_root_and_child(
+        custody_repo,
+        root_task_id="root-c38",
+        child_task_id="child-c38",
+        custody_request_id="cust-c38",
+        now=now,
+    )
+    with custody_repo._connect() as conn:  # type: ignore[attr-defined]
+        conn.begin_write()
+        conn.execute(
+            """
+            UPDATE team_services_task_custody
+            SET state = ?,
+                holder_agent_id = NULL,
+                holder_runtime_id = NULL,
+                holder_agent_type = NULL,
+                holder_session_id = NULL
+            WHERE team_id = ? AND task_id = ?
+            """,
+            (STATE_HANDED_BACK, TEAM_EX, "child-c38"),
+        )
+        conn.commit()
+
+    access_repo.create_request(
+        AccessRequestV1(
+            request_id="areq-c38",
+            team_id=TEAM_EX,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT, id="worker-1"),
+            requester_agent_id="worker-1",
+            requester_agent_type="ResearchAgent",
+            task_id="child-c38",
+            work_id="root-c38",
+            person_id="person-a",
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.TASK,
+            reason="Need web search",
+            status=AccessRequestStatus.WAITING,
+            created_at_utc=now,
+        )
+    )
+
+    access_decisions = TeamAccessDecisionService(
+        team_id=TEAM_EX,
+        access_repository=access_repo,
+        people=None,  # type: ignore[arg-type]
+        custody_repository=custody_repo,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        replay_ledger=replay_ledger,
+    )
+    ops = TaskOperations(
+        team_id=TEAM_EX,
+        custody_repository=custody_repo,
+        custody_service=None,  # type: ignore[arg-type]
+        stopper=None,  # type: ignore[arg-type]
+        people=None,  # type: ignore[arg-type]
+        access_repository=access_repo,
+        access_decisions=access_decisions,
+        clock=lambda: now,
+    )
+
+    # Inject a racing claim right between DeferDelivery (_resolve_waiting_holder)
+    # and record_pending_access_withdrawal!
+    orig_record_pending = custody_repo.record_pending_access_withdrawal
+    race_injected = {"done": False}
+
+    def _raced_record_pending(**kwargs: Any) -> Any:
+        if not race_injected["done"]:
+            race_injected["done"] = True
+            custody_repo.process_claim(
+                team_id=TEAM_EX,
+                task_id="child-c38",
+                claimant_agent_id="worker-raced",
+                claimant_runtime_id="rt-worker-raced",
+                claimant_agent_type="ResearchAgent",
+                claimant_roles=frozenset({"worker_host"}),
+                claimant_agent_types=frozenset({"ResearchAgent"}),
+                claimant_session_role="worker",
+                custody_window={"renewed_by": "host_record", "seconds": 300},
+                now=now,
+            )
+        return orig_record_pending(**kwargs)
+
+    monkeypatch.setattr(custody_repo, "record_pending_access_withdrawal", _raced_record_pending)
+
+    reply = await ops.handle(
+        _lead_verified_frame(
+            kind="access.withdraw",
+            body={"request_id": "w-c38", "access_request_id": "areq-c38", "reason": "Stop"},
+            token_root_task_id="root-c38",
+        )
+    )
+    assert reply == {"outcome": "ok", "state": "withdrawn"}
+    assert race_injected["done"] is True
+    # No orphaned pending row was inserted!
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c38") == []
+    # BOTH access.decision (addressed to worker-raced!) and ledger.fact were committed immediately!
+    entries = outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))
+    by_kind = {e.kind: json.loads(e.primary_frame_text) for e in entries}
+    assert set(by_kind.keys()) == {"access.decision", LEDGER_FACT_KIND}
+    assert by_kind["access.decision"]["audience"]["id"] == "worker-raced"
+    assert by_kind["access.decision"]["body"] == {
+        "request_id": "areq-c38",
+        "task_id": "child-c38",
+        "status": {"state": "withdrawn", "by": "lead"},
+    }
+    assert by_kind[LEDGER_FACT_KIND]["body"]["fact"] == {
+        "type": "access_decided",
+        "request_id": "areq-c38",
+        "status": "withdrawn",
+    }
+
+
+@pytest.mark.asyncio
+async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and_pruned_in_maintain(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C39: Pending withdrawal rows are deleted when an unclaimed task terminates (stop/expire/result),
+    orphaned rows are pruned and logged during TeamCustodyService.maintain(), and inserts against
+    an already-terminal task are dropped and logged."""
+
+    from storage.team_custody_repository import STATE_CANCELLED, STATE_HANDED_BACK
+    from team_services.custody import TeamCustodyService
+
+    now = datetime.now(timezone.utc)
+    settings = _sqlite_settings(tmp_path, "c39.db")
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    custody_repo = TeamCustodyRepository(settings)
+    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js=None,
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_identity,
+    )
+
+    _seed_open_root_and_child(
+        custody_repo,
+        root_task_id="root-c39-a",
+        child_task_id="child-c39-stop",
+        custody_request_id="cust-c39-a",
+        now=now,
+    )
+    _seed_open_root_and_child(
+        custody_repo,
+        root_task_id="root-c39-b",
+        child_task_id="child-c39-sweep",
+        custody_request_id="cust-c39-b",
+        now=now,
+    )
+    with custody_repo._connect() as conn:  # type: ignore[attr-defined]
+        conn.begin_write()
+        for tid in ("child-c39-stop", "child-c39-sweep"):
+            conn.execute(
+                """
+                UPDATE team_services_task_custody
+                SET state = ?,
+                    holder_agent_id = NULL,
+                    holder_runtime_id = NULL,
+                    holder_agent_type = NULL,
+                    holder_session_id = NULL
+                WHERE team_id = ? AND task_id = ?
+                """,
+                (STATE_HANDED_BACK, TEAM_EX, tid),
+            )
+        conn.commit()
+
+    # Record pending rows while both tasks are HANDED_BACK
+    assert (
+        custody_repo.record_pending_access_withdrawal(
+            team_id=TEAM_EX,
+            access_request_id="areq-stop-1",
+            task_id="child-c39-stop",
+            lead_agent_id="lead-1",
+            now=now,
+        )
+        is None
+    )
+    assert (
+        custody_repo.record_pending_access_withdrawal(
+            team_id=TEAM_EX,
+            access_request_id="areq-sweep-1",
+            task_id="child-c39-sweep",
+            lead_agent_id="lead-1",
+            now=now,
+        )
+        is None
+    )
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c39-stop") == ["areq-stop-1"]
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c39-sweep") == ["areq-sweep-1"]
+
+    # 1. Stopping an unclaimed HANDED_BACK task deletes its pending withdrawal row atomically!
+    stop_res = custody_repo.record_service_task_stop(
+        team_id=TEAM_EX,
+        task_id="child-c39-stop",
+        now=now,
+    )
+    assert stop_res.record is not None and stop_res.record.is_terminal
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c39-stop") == []
+
+    # 2. Attempting to record a pending withdrawal on an already-terminal task drops it and logs!
+    with caplog.at_level(logging.INFO):
+        raced_term = custody_repo.record_pending_access_withdrawal(
+            team_id=TEAM_EX,
+            access_request_id="areq-late-term",
+            task_id="child-c39-stop",
+            lead_agent_id="lead-1",
+            now=now,
+        )
+    assert raced_term is None
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c39-stop") == []
+    assert "team_pending_access_withdrawal_dropped_terminal" in caplog.text
+
+    # 3. Orphaned pending row on a terminal task is pruned and logged by TeamCustodyService.maintain()!
+    with custody_repo._connect() as conn:  # type: ignore[attr-defined]
+        conn.begin_write()
+        conn.execute(
+            "UPDATE team_services_task_custody SET state = ? WHERE team_id = ? AND task_id = ?",
+            (STATE_CANCELLED, TEAM_EX, "child-c39-sweep"),
+        )
+        conn.commit()
+    custody_svc = TeamCustodyService(
+        team_id=TEAM_EX,
+        repository=custody_repo,
+        team_view=None,  # type: ignore[arg-type]
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        clock=lambda: now,
+    )
+    with caplog.at_level(logging.INFO):
+        pruned = await custody_svc.prune_terminal_pending_access_withdrawals(now=now)
+    assert pruned == 1
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c39-sweep") == []
+    assert "team_pending_access_withdrawals_pruned" in caplog.text

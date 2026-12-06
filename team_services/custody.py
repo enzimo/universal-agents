@@ -1852,14 +1852,32 @@ class TeamCustodyService:
             after_stop_requested_at, after_task_id = next_cursor
         return closed
 
+    async def prune_terminal_pending_access_withdrawals(self, *, now: Optional[datetime] = None) -> int:
+        """Prune orphaned pending access withdrawals whose task ended without a new claim (C39)."""
+
+        _ = now
+        pruned = await asyncio.to_thread(
+            self._repository.prune_terminal_pending_access_withdrawals,
+            self._team_id,
+        )
+        if pruned > 0:
+            self._logger.info(
+                "Pruned orphaned pending access withdrawals for terminal custody rows. "
+                "event=team_pending_access_withdrawals_pruned team=%s pruned=%d",
+                self._team_id,
+                pruned,
+            )
+        return pruned
+
     async def maintain(self) -> None:
-        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, and flush team view (C56)."""
+        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, pending withdrawals, and flush team view (C56, C39)."""
 
         now = self._clock()
         steps = (
             ("expire_unsent_copies", self.expire_unsent_copies),
             ("sweep_dead_holder_stop_requested", self.sweep_dead_holder_stop_requested),
             ("close_finished_legacy_migrated_rows", self.close_finished_legacy_migrated_rows),
+            ("prune_terminal_pending_access_withdrawals", self.prune_terminal_pending_access_withdrawals),
             ("sync_pending_team_view", self.sync_pending_team_view),
         )
         for step_name, step_fn in steps:

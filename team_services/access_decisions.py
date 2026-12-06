@@ -773,6 +773,26 @@ class TeamAccessDecisionService:
 
         entries_to_commit: list[Any] = []
         task_id_for_fact = valid_record_id(request.task_id) if request.task_id else None
+        if resolved is None and unclaimed_task_id is not None:
+            raced_holder = await asyncio.to_thread(
+                self._custody_repository.record_pending_access_withdrawal,
+                team_id=self._team_id,
+                access_request_id=request.request_id,
+                task_id=unclaimed_task_id,
+                lead_agent_id=lead_agent_id,
+            )
+            if raced_holder:
+                valid_raced = valid_agent_id(raced_holder)
+                if valid_raced is not None:
+                    self._logger.info(
+                        "Custody was claimed concurrently before pending withdrawal insert; delivering access.decision immediately. "
+                        "event=team_access_withdraw_raced_claim_resolved team=%s request_id=%s task_id=%s holder=%s",
+                        self._team_id,
+                        request.request_id,
+                        unclaimed_task_id,
+                        valid_raced,
+                    )
+                    resolved = (unclaimed_task_id, valid_raced)
         if resolved is not None:
             task_id, holder_agent_id = resolved
             task_id_for_fact = task_id
@@ -800,14 +820,6 @@ class TeamAccessDecisionService:
                         "holder_agent_id": holder_agent_id,
                     },
                 )
-            )
-        elif unclaimed_task_id is not None:
-            await asyncio.to_thread(
-                self._custody_repository.record_pending_access_withdrawal,
-                team_id=self._team_id,
-                access_request_id=request.request_id,
-                task_id=unclaimed_task_id,
-                lead_agent_id=lead_agent_id,
             )
         valid_lead = valid_agent_id(lead_agent_id)
         if valid_lead is not None:
