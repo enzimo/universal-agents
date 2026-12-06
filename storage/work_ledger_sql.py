@@ -36,9 +36,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 from typing import Any, Mapping, Optional, Sequence
 
 from storage.sql_dialect import POSTGRES, SqlDialect
+
+_LOGGER = logging.getLogger(__name__)
 
 LABEL_KIND_SUBTASK = "subtask"
 LABEL_KIND_QUESTION = "question"
@@ -268,6 +271,7 @@ class WorkLedgerLabelAllocation:
     summary: str = ""
     metadata: Optional[Mapping[str, Any]] = None
     explicit_number: Optional[int] = None
+    reopen_if_closed: bool = False
     now: Optional[str] = None
 
 
@@ -346,6 +350,7 @@ class WorkLedgerChanges:
     """Bundled durable WorkLedger mutations applied in one SQLite/PostgreSQL transaction."""
 
     task_upserts: tuple[WorkLedgerTaskUpsert, ...] = ()
+    pre_restore_label_allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
     snapshot_restores: tuple[WorkLedgerSnapshotRestore, ...] = ()
     label_allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
@@ -359,6 +364,7 @@ class WorkLedgerChanges:
     def is_empty(self) -> bool:
         return not (
             self.task_upserts
+            or self.pre_restore_label_allocations
             or self.snapshot_restores
             or self.label_allocations
             or self.label_updates
@@ -1047,6 +1053,11 @@ def upsert_ledger_task_on_conn(
             if spec.intent_version is not None
             else existing.intent_version
         )
+        reopening_closed_task = (
+            not existing.is_open
+            and spec.state is not None
+            and spec.state in TASK_OPEN_STATES
+        )
         conn.execute(
             f"""
             UPDATE agent_work_ledger_tasks
@@ -1094,8 +1105,87 @@ def upsert_ledger_task_on_conn(
                 spec.task_id,
             ),
         )
+        if reopening_closed_task:
+            # C14: Reopening a closed task starts a fresh holding; close any leftover open
+            # labels/waits so only labels re-allocated by attachments or listed open in the
+            # incoming snapshot become open.
+            conn.execute(
+                f"""
+                UPDATE agent_work_ledger_labels
+                SET state = 'closed', updated_at = {b}
+                WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+                  AND state IN ('open', 'standin', 'waiting')
+                """,
+                (ts, team_id, owner_agent_id, spec.task_id),
+            )
+            conn.execute(
+                f"""
+                UPDATE agent_work_ledger_waits
+                SET state = 'cancelled', updated_at = {b}
+                WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+                  AND state = 'open'
+                """,
+                (ts, team_id, owner_agent_id, spec.task_id),
+            )
     updated = get_ledger_task_on_conn(
         conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, task_id=spec.task_id
+    )
+    assert updated is not None
+    return updated
+
+
+def _maybe_reopen_existing_label(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    existing: WorkLedgerLabelRow,
+    spec: WorkLedgerLabelAllocation,
+    ts: str,
+) -> WorkLedgerLabelRow:
+    """Reopen or refresh an existing label row when ``reopen_if_closed`` is requested (C14)."""
+
+    if not spec.reopen_if_closed:
+        return existing
+    merged_meta = dict(existing.metadata)
+    if spec.metadata:
+        merged_meta.update(spec.metadata)
+    new_summary = spec.summary if spec.summary else existing.summary
+    if (
+        existing.state == spec.state
+        and new_summary == existing.summary
+        and merged_meta == existing.metadata
+    ):
+        return existing
+    b = dialect.bind
+    conn.execute(
+        f"""
+        UPDATE agent_work_ledger_labels
+        SET state = {b}, summary = {b}, metadata_json = {b}, updated_at = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+          AND label_kind = {b} AND label_number = {b}
+        """,
+        (
+            spec.state,
+            new_summary,
+            _json_dumps(merged_meta),
+            ts,
+            team_id,
+            owner_agent_id,
+            existing.task_id,
+            existing.label_kind,
+            existing.label_number,
+        ),
+    )
+    updated = get_ledger_label_on_conn(
+        conn,
+        dialect,
+        team_id=team_id,
+        owner_agent_id=owner_agent_id,
+        task_id=existing.task_id,
+        label_kind=existing.label_kind,
+        label_number=existing.label_number,
     )
     assert updated is not None
     return updated
@@ -1109,11 +1199,13 @@ def allocate_ledger_label_on_conn(
     owner_agent_id: str,
     spec: WorkLedgerLabelAllocation,
 ) -> WorkLedgerLabelRow:
-    """Idempotently allocate a monotonic S/Q/A/R label within ``spec.task_id`` (11A.7).
+    """Idempotently allocate a monotonic S/Q/A/R label within ``spec.task_id`` (11A.7, C14, C18).
 
-    Deduplicates first by ``idempotency_key`` (so retried actions return the exact same
-    ``S3`` and ``record_id`` without bumping the counter), then by ``record_id``.
-    Never reuses a closed or cancelled label number.
+    Takes the parent task row lock (``FOR UPDATE`` on PostgreSQL) BEFORE idempotency and
+    record lookups so concurrent same-key retries serialize cleanly without hitting unique
+    violations (C18). Deduplicates first by ``idempotency_key``, then by ``record_id``.
+    Never reuses a closed or cancelled label number for a new record, and refuses explicit
+    snapshot number collisions against a different ``record_id`` with a warning log (C14).
     """
 
     if spec.label_kind not in VALID_LABEL_KINDS:
@@ -1130,30 +1222,8 @@ def allocate_ledger_label_on_conn(
             owner_agent_id=owner_agent_id,
             spec=WorkLedgerTaskUpsert(task_id=spec.task_id, root_task_id=spec.task_id, now=ts),
         )
-    if spec.idempotency_key:
-        existing_idem = get_ledger_label_by_idempotency_on_conn(
-            conn,
-            dialect,
-            team_id=team_id,
-            owner_agent_id=owner_agent_id,
-            task_id=spec.task_id,
-            label_kind=spec.label_kind,
-            idempotency_key=spec.idempotency_key,
-        )
-        if existing_idem is not None:
-            return existing_idem
-    existing_rec = get_ledger_label_by_record_id_on_conn(
-        conn,
-        dialect,
-        team_id=team_id,
-        owner_agent_id=owner_agent_id,
-        task_id=spec.task_id,
-        label_kind=spec.label_kind,
-        record_id=spec.record_id,
-    )
-    if existing_rec is not None:
-        return existing_rec
 
+    # C18: Serialize concurrent allocations for this task BEFORE idempotency/record lookups.
     counter_col = _COUNTER_COLUMN_BY_KIND[spec.label_kind]
     b = dialect.bind
     suffix = " FOR UPDATE" if dialect == POSTGRES else ""
@@ -1167,9 +1237,83 @@ def allocate_ledger_label_on_conn(
     ).fetchone()
     assert counter_row is not None
     current_counter = int(counter_row[0])
+
+    if spec.idempotency_key:
+        existing_idem = get_ledger_label_by_idempotency_on_conn(
+            conn,
+            dialect,
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=spec.task_id,
+            label_kind=spec.label_kind,
+            idempotency_key=spec.idempotency_key,
+        )
+        if existing_idem is not None:
+            return _maybe_reopen_existing_label(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                existing=existing_idem,
+                spec=spec,
+                ts=ts,
+            )
+    existing_rec = get_ledger_label_by_record_id_on_conn(
+        conn,
+        dialect,
+        team_id=team_id,
+        owner_agent_id=owner_agent_id,
+        task_id=spec.task_id,
+        label_kind=spec.label_kind,
+        record_id=spec.record_id,
+    )
+    if existing_rec is not None:
+        return _maybe_reopen_existing_label(
+            conn,
+            dialect,
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            existing=existing_rec,
+            spec=spec,
+            ts=ts,
+        )
+
     if spec.explicit_number is not None and int(spec.explicit_number) >= 1:
         assigned_number = int(spec.explicit_number)
         new_counter = max(current_counter, assigned_number)
+        # C14: Guard against silently overwriting a different record_id already at assigned_number.
+        existing_at_num = get_ledger_label_on_conn(
+            conn,
+            dialect,
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=spec.task_id,
+            label_kind=spec.label_kind,
+            label_number=assigned_number,
+        )
+        if existing_at_num is not None and existing_at_num.record_id != spec.record_id:
+            if new_counter > current_counter:
+                conn.execute(
+                    f"""
+                    UPDATE agent_work_ledger_tasks
+                    SET {counter_col} = {b}, updated_at = {b}
+                    WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+                    """,
+                    (new_counter, ts, team_id, owner_agent_id, spec.task_id),
+                )
+            _LOGGER.warning(
+                "Refused explicit WorkLedger snapshot label number collision against an existing record. "
+                "event=work_ledger_snapshot_number_collision team_id=%s owner_agent_id=%s "
+                "task_id=%s label_kind=%s label_number=%d existing_record_id=%s incoming_record_id=%s",
+                team_id,
+                owner_agent_id,
+                spec.task_id,
+                spec.label_kind,
+                assigned_number,
+                existing_at_num.record_id,
+                spec.record_id,
+            )
+            return existing_at_num
     else:
         assigned_number = current_counter + 1
         new_counter = assigned_number
@@ -1596,6 +1740,7 @@ def restore_ledger_snapshot_on_conn(
                     state=state,
                     metadata=meta,
                     explicit_number=number,
+                    reopen_if_closed=True,
                     now=ts,
                 ),
             )
@@ -1622,6 +1767,7 @@ def restore_ledger_snapshot_on_conn(
                     state="open",
                     metadata={"purpose": purpose},
                     explicit_number=number,
+                    reopen_if_closed=True,
                     now=ts,
                 ),
             )
@@ -1708,6 +1854,11 @@ def transfer_work_ledger_on_conn(
     ts = _utc_now_iso(now)
     b = dialect.bind
     wanted_ids = {str(tid).strip() for tid in (task_ids or ()) if str(tid or "").strip()}
+    # C17: Anchor transferred tasks' digest cursors to the target owner's current event sequence
+    # (never carry over the source owner's independent event sequence space).
+    _target_task_num, target_event_seq = _ensure_agent_counter_row(
+        conn, dialect, team_id=team_id, owner_agent_id=target_owner_agent_id, ts=ts
+    )
     transferred = 0
     for source_id in sources:
         src_tasks = list_ledger_tasks_on_conn(conn, dialect, team_id=team_id, owner_agent_id=source_id)
@@ -1724,10 +1875,40 @@ def transfer_work_ledger_on_conn(
                 conn.execute(
                     f"""
                     UPDATE agent_work_ledger_tasks
-                    SET owner_agent_id = {b}, task_number = {b}, updated_at = {b}
+                    SET owner_agent_id = {b},
+                        task_number = {b},
+                        digest_cursor_seq = {b},
+                        last_event_seq = {b},
+                        updated_at = {b}
                     WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
                     """,
-                    (target_owner_agent_id, new_t_num, ts, team_id, source_id, task.task_id),
+                    (
+                        target_owner_agent_id,
+                        new_t_num,
+                        target_event_seq,
+                        target_event_seq,
+                        ts,
+                        team_id,
+                        source_id,
+                        task.task_id,
+                    ),
+                )
+                append_ledger_event_on_conn(
+                    conn,
+                    dialect,
+                    team_id=team_id,
+                    owner_agent_id=target_owner_agent_id,
+                    spec=WorkLedgerEventAppend(
+                        event_id=f"task_adopted:{task.task_id}:{target_owner_agent_id}",
+                        task_id=task.task_id,
+                        root_task_id=task.root_task_id,
+                        person_ref=task.person_ref,
+                        kind="custody.confirmed",
+                        effect="custody_confirmed",
+                        summary=f"Adopted task {format_task_label(new_t_num)} from {source_id}",
+                        details={"prior_owner": source_id},
+                        now=ts,
+                    ),
                 )
             else:
                 conn.execute(
@@ -1826,23 +2007,64 @@ def delete_work_ledger_for_owners_on_conn(
     conn: Any,
     dialect: SqlDialect,
     owner_agent_ids: Sequence[str],
+    *,
+    delete_counters: bool = False,
+    now: Optional[str] = None,
 ) -> None:
+    """Clean up ledger rows for owners (C12: preserve counters unless the agent identity retired).
+
+    When ``delete_counters=False`` (e.g. ``clear_task_runtime`` when an active agent goes idle),
+    ``agent_work_ledger_counters`` and closed ``T`` task history are preserved while open tasks,
+    labels, and waits are closed so ``T`` numbers and ``event_seq`` never restart at 1.
+    When ``delete_counters=True`` (retired agent identity after takeover), all 5 tables are purged.
+    """
+
     cleaned = [str(o).strip() for o in owner_agent_ids if str(o or "").strip()]
     if not cleaned:
         return
     b = dialect.bind
     placeholders = ", ".join(b for _ in cleaned)
-    for table in (
-        "agent_work_ledger_events",
-        "agent_work_ledger_waits",
-        "agent_work_ledger_labels",
-        "agent_work_ledger_tasks",
-        "agent_work_ledger_counters",
-    ):
-        conn.execute(
-            f"DELETE FROM {table} WHERE owner_agent_id IN ({placeholders})",
-            tuple(cleaned),
-        )
+    if delete_counters:
+        for table in (
+            "agent_work_ledger_events",
+            "agent_work_ledger_waits",
+            "agent_work_ledger_labels",
+            "agent_work_ledger_tasks",
+            "agent_work_ledger_counters",
+        ):
+            conn.execute(
+                f"DELETE FROM {table} WHERE owner_agent_id IN ({placeholders})",
+                tuple(cleaned),
+            )
+        return
+    ts = _utc_now_iso(now)
+    conn.execute(
+        f"""
+        UPDATE agent_work_ledger_tasks
+        SET state = 'completed', updated_at = {b}
+        WHERE owner_agent_id IN ({placeholders})
+          AND state IN ('open', 'waiting', 'paused', 'holding', 'working')
+        """,
+        (ts, *cleaned),
+    )
+    conn.execute(
+        f"""
+        UPDATE agent_work_ledger_labels
+        SET state = 'closed', updated_at = {b}
+        WHERE owner_agent_id IN ({placeholders})
+          AND state IN ('open', 'standin', 'waiting')
+        """,
+        (ts, *cleaned),
+    )
+    conn.execute(
+        f"""
+        UPDATE agent_work_ledger_waits
+        SET state = 'cancelled', updated_at = {b}
+        WHERE owner_agent_id IN ({placeholders})
+          AND state = 'open'
+        """,
+        (ts, *cleaned),
+    )
 
 
 def apply_work_ledger_changes_on_conn(
@@ -1862,6 +2084,14 @@ def apply_work_ledger_changes_on_conn(
     for task_upsert in changes.task_upserts:
         upsert_ledger_task_on_conn(
             conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, spec=task_upsert
+        )
+    # C13: Allocate incoming request attachments BEFORE snapshot_restores so reassigned tasks
+    # keep the exact same A1..An numbers while restore retains the higher counter for later files.
+    for allocation in changes.pre_restore_label_allocations:
+        allocated.append(
+            allocate_ledger_label_on_conn(
+                conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, spec=allocation
+            )
         )
     for restore in changes.snapshot_restores:
         restore_ledger_snapshot_on_conn(

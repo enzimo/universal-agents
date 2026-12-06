@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Sequence
@@ -21,7 +22,10 @@ from custom_agents.protocol1_delegation import (
     decode_reassignment_notice,
     decode_task_handback,
 )
+from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.runtime_state_store import RuntimeStateStore
+from custom_transport.protocol1.durable_outbox import PublishAttemptResult
 from custom_agents.work_ledger import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,
@@ -38,8 +42,12 @@ from custom_agents.work_ledger import (
     WorkLedgerChanges,
     WorkLedgerEventAppend,
     WorkLedgerLabelAllocation,
+    WorkLedgerTaskClosure,
     WorkLedgerTaskUpsert,
     WorkLedgerWaitUpsert,
+    build_admission_work_ledger_changes,
+    is_task_in_own_request,
+    is_task_visible,
     parse_label_ref,
 )
 from custom_messages.contracts.redispatch_v1 import DispatchedActionNoteV1, TaskRedispatchNoticeV1
@@ -52,12 +60,18 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
-from storage.runtime_state_repository import SqliteRuntimeStateRepository
+from storage.runtime_state_repository import (
+    PostgresRuntimeStateRepository,
+    SqliteRuntimeStateRepository,
+    TaskRuntimeSnapshotRow,
+)
 from storage.sql_dialect import POSTGRES
 from storage.sqlite_connection import SQLITE_SYNCHRONOUS
+from storage.thread_record_sql import TaskThreadRecordRow, ThreadRecordChanges
 from storage.work_ledger_sql import (
     apply_work_ledger_changes_on_conn,
     ensure_work_ledger_schema,
+    transfer_work_ledger_on_conn,
 )
 
 
@@ -311,7 +325,15 @@ def test_postgres_dialect_sql_compatibility() -> None:
     )
     assert len(result.allocated_labels) == 1
     assert result.allocated_labels[0].label == "S1"
-    assert any("FOR UPDATE" in sql for sql, _ in executed)
+    for_update_indices = [
+        idx for idx, (sql, _) in enumerate(executed) if "SELECT subtask_counter" in sql and "FOR UPDATE" in sql
+    ]
+    idem_lookup_indices = [
+        idx for idx, (sql, _) in enumerate(executed) if "idempotency_key = %s" in sql
+    ]
+    assert for_update_indices and idem_lookup_indices
+    # C18: Task row FOR UPDATE lock must happen strictly BEFORE idempotency/record lookups.
+    assert for_update_indices[0] < idem_lookup_indices[0]
 
 
 def test_label_resolution_refusals_and_person_scoping_c02(tmp_path: Path) -> None:
@@ -695,3 +717,572 @@ def test_handback_ledger_snapshot_roundtrip_and_250_delegation_bounds_c10(tmp_pa
         current_root_task_id="req-hb-1",
     )
     assert new_holder.resolve_label("S250", scope=new_scope).record_id == "child-250"
+
+
+def _snapshot_json_many(task_states: dict[str, ProgressState]) -> str:
+    records = [
+        TaskSnapshotRecord(
+            task_id=tid,
+            task=Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement=f"Handle {tid}"),
+            header=MessageHeader(
+                from_agent_id="edge-1",
+                to_routing_path="lead-1",
+                response_routing_key="edge-1",
+                agent_signature="",
+            ),
+            meta=MessageMeta(),
+            owner_person_id="person-a",
+            state=st,
+        )
+        for tid, st in task_states.items()
+    ]
+    snap = RuntimeSnapshotV3(schema_version=3, tasks=records)
+    return json.dumps(snap.model_dump(mode="json"))
+
+
+@pytest.mark.asyncio
+async def test_c11_startup_reconciliation_adoption_retirement_and_handback_reason(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _make_store(tmp_path)
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+
+    # 1. Startup recovery calls WorkLedger.reconcile_terminal_tasks even when no snapshot was restored.
+    ledger.register_task(task_id="task-drifted-startup", root_task_id="task-drifted-startup", person_ref="person-a")
+    ledger.allocate_label(task_id="task-drifted-startup", label_kind=LABEL_KIND_SUBTASK, record_id="sub-drift")
+
+    class _SyncOps:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    fake_tm = SimpleNamespace(
+        operations_runtime=_SyncOps(),
+        runtime_state_store=store,
+        get_stored_runtime_team_id=lambda: None,
+        restore_runtime_state=lambda: None,
+        get_task_info=lambda _tid: None,
+        get_task_from_db=lambda tid: {"status": ProgressState.COMPLETED}
+        if tid == "task-drifted-startup"
+        else None,
+        is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
+    )
+    fake_deferred = SimpleNamespace(
+        stored_team_id=lambda: _async_val(None),
+        restore=lambda: _async_val(False),
+    )
+    fake_agent = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=False,
+        same_role_runtime_takeover_enabled=False,
+        task_manager=fake_tm,
+        deferred_inbox=fake_deferred,
+        _logger=logging.getLogger("test_c11"),
+    )
+    with caplog.at_level(logging.WARNING):
+        await recover_runtime_after_restart(fake_agent)
+    drifted = ledger.get_task("task-drifted-startup")
+    assert drifted is not None and not drifted.is_open and drifted.state == "completed"
+    assert ledger.list_labels(task_id="task-drifted-startup", open_only=True) == []
+    assert "work_ledger_terminal_reconciled" in caplog.text
+
+    # 2. commit_incremental_task_adoption retiring excluded source tasks closes their ledger rows & labels.
+    store.save_task_runtime(
+        owner_agent_id="src-agent",
+        owner_agent_name="Src",
+        team_id="team-1",
+        owner_named_agent_type="ResearchAgent",
+        runtime_state_json=_snapshot_json_many(
+            {"task-keep": ProgressState.IN_PROGRESS, "task-retire": ProgressState.IN_PROGRESS}
+        ),
+        expect_existing=False,
+        work_ledger_changes=WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="task-keep", root_task_id="task-keep", person_ref="person-a"),
+                WorkLedgerTaskUpsert(task_id="task-retire", root_task_id="task-retire", person_ref="person-a"),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="task-retire", label_kind=LABEL_KIND_SUBTASK, record_id="sub-retire"
+                ),
+            ),
+        ),
+    )
+    src_row = store.load_task_runtime_by_owner("src-agent")[0]
+    remaining_row = TaskRuntimeSnapshotRow(
+        owner_agent_id="src-agent",
+        owner_agent_name="Src",
+        team_id="team-1",
+        owner_named_agent_type="ResearchAgent",
+        runtime_state_json=_snapshot_json_many({"task-keep": ProgressState.IN_PROGRESS}),
+        updated_at=None,
+    )
+    store.commit_incremental_task_adoption(
+        source=src_row,
+        remaining_source=remaining_row,
+        replacement=None,
+        adopted_task_ids=(),
+        expect_replacement_existing=False,
+    )
+    src_ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="src-agent")
+    retired_row = src_ledger.get_task("task-retire")
+    assert retired_row is not None and not retired_row.is_open and retired_row.state == "abandoned"
+    assert src_ledger.list_labels(task_id="task-retire", open_only=True) == []
+    kept_row = src_ledger.get_task("task-keep")
+    assert kept_row is not None and kept_row.is_open
+
+    # 3. Explicit handed_back closure passed on removal save is NOT overwritten with blanket 'completed'.
+    store.save_task_runtime(
+        owner_agent_id="src-agent",
+        owner_agent_name="Src",
+        team_id="team-1",
+        owner_named_agent_type="ResearchAgent",
+        runtime_state_json=_snapshot_json_many(
+            {"task-keep": ProgressState.IN_PROGRESS, "task-hb": ProgressState.IN_PROGRESS}
+        ),
+        expect_existing=True,
+        work_ledger_changes=WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="task-hb", root_task_id="task-hb", person_ref="person-a"),
+            )
+        ),
+    )
+    store.save_task_runtime(
+        owner_agent_id="src-agent",
+        owner_agent_name="Src",
+        team_id="team-1",
+        owner_named_agent_type="ResearchAgent",
+        runtime_state_json=_snapshot_json_many({"task-keep": ProgressState.IN_PROGRESS}),
+        expect_existing=True,
+        work_ledger_changes=WorkLedgerChanges(
+            task_closures=(WorkLedgerTaskClosure(task_id="task-hb", terminal_state="handed_back"),)
+        ),
+    )
+    hb_row = src_ledger.get_task("task-hb")
+    assert hb_row is not None and hb_row.state == "handed_back"
+
+
+async def _async_val(val: Any) -> Any:
+    return val
+
+
+def test_c12_clear_task_runtime_preserves_monotonic_counters_and_event_seq(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+
+    t1 = ledger.register_task(task_id="task-1", root_task_id="task-1", person_ref="person-a")
+    assert t1.label == "T1"
+    ev1 = ledger.apply_changes(
+        WorkLedgerChanges(
+            events=(
+                WorkLedgerEventAppend(
+                    event_id="ev-before-clear",
+                    task_id="task-1",
+                    root_task_id="task-1",
+                    person_ref="person-a",
+                    kind="task.request",
+                    effect="task_admitted",
+                    summary="T1 admitted",
+                ),
+            )
+        )
+    )
+    assert ev1.appended_event_seqs == (1,)
+
+    # Going idle clears active_task_runtime, but MUST preserve agent_work_ledger_counters & closed T1!
+    store.clear_task_runtime("lead-1")
+    t1_after_clear = ledger.get_task("task-1")
+    assert t1_after_clear is not None and not t1_after_clear.is_open
+
+    t2 = ledger.register_task(task_id="task-2", root_task_id="task-2", person_ref="person-a")
+    assert t2.label == "T2"
+    ev2 = ledger.apply_changes(
+        WorkLedgerChanges(
+            events=(
+                WorkLedgerEventAppend(
+                    event_id="ev-after-clear",
+                    task_id="task-2",
+                    root_task_id="task-2",
+                    person_ref="person-a",
+                    kind="task.request",
+                    effect="task_admitted",
+                    summary="T2 admitted",
+                ),
+            )
+        )
+    )
+    assert ev2.appended_event_seqs == (2,)
+
+    # Model referencing old T1 is refused as closed_label (never silently mapped to T2).
+    scope = LedgerVisibilityScope(
+        verified_person_ref="person-a", is_team_lead=True, current_task_id="task-2", current_root_task_id="task-2"
+    )
+    with pytest.raises(LabelResolutionError) as exc_info:
+        ledger.resolve_label("T1", scope=scope, require_open=True)
+    assert exc_info.value.code == "closed_label"
+    assert exc_info.value.valid_open_labels == ("T2",)
+
+
+def test_c13_reassignment_preserves_attachment_labels_a1_a2_and_higher_counter(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    old_holder = WorkLedger(repository=store, team_id="team-1", owner_agent_id="worker-old")
+    new_holder = WorkLedger(repository=store, team_id="team-1", owner_agent_id="worker-new")
+
+    attachments = [
+        SimpleNamespace(attachment_id="att-a", filename="alpha.csv", kind="file", content_type="text/csv"),
+        SimpleNamespace(attachment_id="att-b", filename="beta.pdf", kind="file", content_type="application/pdf"),
+    ]
+    old_info = SimpleNamespace(
+        task=SimpleNamespace(task_id="task-att", parent_task_id=None, attachments=attachments),
+        meta=SimpleNamespace(redispatch_notice=None),
+        owner_person_id="person-a",
+        protocol1_root_task_id="req-att",
+    )
+    old_changes = build_admission_work_ledger_changes(old_info)
+    assert old_changes is not None
+    old_holder.apply_changes(old_changes, durable=True)
+    assert old_holder.get_label_by_record_id(label_kind=LABEL_KIND_ATTACHMENT, record_id="att-a", task_id="task-att").label == "A1"  # type: ignore[union-attr]
+    assert old_holder.get_label_by_record_id(label_kind=LABEL_KIND_ATTACHMENT, record_id="att-b", task_id="task-att").label == "A2"  # type: ignore[union-attr]
+
+    # Old holder also attached a 3rd file later during execution (counter -> 3).
+    a3 = old_holder.allocate_label(
+        task_id="task-att", label_kind=LABEL_KIND_ATTACHMENT, record_id="att-c"
+    )
+    assert a3.label == "A3"
+    snapshot = old_holder.export_ledger_snapshot("task-att")
+    assert snapshot is not None and snapshot["counters"]["attachment"] == 3
+
+    # New holder admits reassigned task with the same 2 request attachments + ledger_snapshot.
+    new_info = SimpleNamespace(
+        task=SimpleNamespace(task_id="task-att", parent_task_id=None, attachments=attachments),
+        meta=SimpleNamespace(redispatch_notice=SimpleNamespace(ledger_snapshot=snapshot)),
+        owner_person_id="person-a",
+        protocol1_root_task_id="req-att",
+    )
+    new_changes = build_admission_work_ledger_changes(new_info)
+    assert new_changes is not None
+    new_holder.apply_changes(new_changes, durable=True)
+
+    # C13: Request attachments keep identical A1 and A2 (never A3/A4), AND counter stays 3 so next is A4.
+    new_a1 = new_holder.get_label_by_record_id(
+        label_kind=LABEL_KIND_ATTACHMENT, record_id="att-a", task_id="task-att"
+    )
+    new_a2 = new_holder.get_label_by_record_id(
+        label_kind=LABEL_KIND_ATTACHMENT, record_id="att-b", task_id="task-att"
+    )
+    assert new_a1 is not None and new_a1.label == "A1" and new_a1.is_open
+    assert new_a2 is not None and new_a2.label == "A2" and new_a2.is_open
+    new_next = new_holder.allocate_label(
+        task_id="task-att", label_kind=LABEL_KIND_ATTACHMENT, record_id="att-d"
+    )
+    assert new_next.label == "A4"
+
+
+def test_c14_same_agent_readmission_reopens_labels_and_refuses_explicit_collision(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _make_store(tmp_path)
+    worker = WorkLedger(repository=store, team_id="team-1", owner_agent_id="worker-1")
+
+    attachments = [
+        SimpleNamespace(attachment_id="att-1", filename="doc1.txt", kind="file", content_type="text/plain"),
+        SimpleNamespace(attachment_id="att-2", filename="doc2.txt", kind="file", content_type="text/plain"),
+    ]
+    first_info = SimpleNamespace(
+        task=SimpleNamespace(task_id="task-re", parent_task_id=None, attachments=attachments),
+        meta=SimpleNamespace(redispatch_notice=None),
+        owner_person_id="person-a",
+        protocol1_root_task_id="req-re",
+    )
+    worker.apply_changes(build_admission_work_ledger_changes(first_info), durable=True)  # type: ignore[arg-type]
+    worker.allocate_label(task_id="task-re", label_kind=LABEL_KIND_SUBTASK, record_id="sub-1")
+    worker.allocate_label(task_id="task-re", label_kind=LABEL_KIND_SUBTASK, record_id="sub-2")
+    worker.allocate_label(task_id="task-re", label_kind=LABEL_KIND_QUESTION, record_id="q-1")
+    worker.update_label_state(
+        task_id="task-re", label_kind=LABEL_KIND_SUBTASK, record_id="sub-2", state="resolved"
+    )
+
+    snapshot = worker.export_ledger_snapshot("task-re")
+    assert snapshot is not None
+
+    # Close task (e.g. after not_started handback or lease loss) -> all labels closed.
+    worker.close_task(task_id="task-re", terminal_state="handed_back", durable=True)
+    assert worker.list_labels(task_id="task-re", open_only=True) == []
+
+    # Same worker pulls the same task again with the snapshot -> A1, A2, S1, Q1 reopen; S2 stays resolved/closed.
+    readmit_info = SimpleNamespace(
+        task=SimpleNamespace(task_id="task-re", parent_task_id=None, attachments=attachments),
+        meta=SimpleNamespace(redispatch_notice=SimpleNamespace(ledger_snapshot=snapshot)),
+        owner_person_id="person-a",
+        protocol1_root_task_id="req-re",
+    )
+    worker.apply_changes(build_admission_work_ledger_changes(readmit_info), durable=True)  # type: ignore[arg-type]
+
+    scope = LedgerVisibilityScope(
+        verified_person_ref="person-a",
+        is_team_lead=False,
+        current_task_id="task-re",
+        current_root_task_id="req-re",
+    )
+    assert worker.resolve_label("A1", scope=scope, require_open=True).record_id == "att-1"
+    assert worker.resolve_label("A2", scope=scope, require_open=True).record_id == "att-2"
+    assert worker.resolve_label("S1", scope=scope, require_open=True).record_id == "sub-1"
+    assert worker.resolve_label("Q1", scope=scope, require_open=True).record_id == "q-1"
+    with pytest.raises(LabelResolutionError) as s2_exc:
+        worker.resolve_label("S2", scope=scope, require_open=True)
+    assert s2_exc.value.code == "closed_label"
+
+    # C14: Explicit snapshot number colliding with a DIFFERENT record_id refuses with warning, never overwrites.
+    colliding_snapshot = {
+        "delegations": [{"task_id": "sub-DIFFERENT", "number": 1, "state": "open"}],
+        "questions": [],
+        "assumptions": [],
+        "held_actions": [],
+        "counters": {"subtask": 2, "question": 1, "attachment": 2, "report": 0},
+    }
+    with caplog.at_level(logging.WARNING):
+        worker.restore_ledger_snapshot(task_id="task-re", snapshot=colliding_snapshot, durable=True)
+    assert "work_ledger_snapshot_number_collision" in caplog.text
+    s1_after = worker.get_label(task_id="task-re", label_kind=LABEL_KIND_SUBTASK, label_number=1)
+    assert s1_after is not None and s1_after.record_id == "sub-1"
+
+
+def test_c15_admission_canonical_owner_person_id_and_root_task_id(tmp_path: Path) -> None:
+    store = _make_store(tmp_path)
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+
+    # 1. Edge-admitted task with thread record carrying opaque person_ref MUST keep canonical owner_person_id.
+    edge_info = SimpleNamespace(
+        task=SimpleNamespace(task_id="edge-task-1", parent_task_id=None, attachments=[]),
+        meta=MessageMeta(user_id="unchecked-meta-user"),
+        owner_person_id="person-canonical-1",
+        protocol1_root_task_id=None,
+    )
+    thread_changes = ThreadRecordChanges(
+        upsert_records=(
+            TaskThreadRecordRow(
+                team_id="team-1",
+                owner_agent_id="lead-1",
+                task_id="edge-task-1",
+                requester_target="edge",
+                requester_id="edge-gw-1",
+                requester_role="edge",
+                person_ref="opaque-p1-person-ref-xyz",
+                delivery_ref="deliv-1",
+                delivery_edge="edge-gw-1",
+                root_task_id="edge-task-1",
+                parent_task_id=None,
+                origin="edge",
+                authority_token_id=None,
+                authority_bound_type=None,
+                authority_bound_id=None,
+                authority_schedule_id=None,
+                topology="direct",
+                intent_version=1,
+                conversation_id="conv-1",
+                status="open",
+                created_at="2026-12-06T00:00:00+00:00",
+                updated_at="2026-12-06T00:00:00+00:00",
+            ),
+        )
+    )
+    edge_changes = build_admission_work_ledger_changes(edge_info, thread_changes=thread_changes)
+    assert edge_changes is not None
+    ledger.apply_changes(edge_changes, durable=True)
+    edge_row = ledger.get_task("edge-task-1")
+    assert edge_row is not None and edge_row.person_ref == "person-canonical-1"
+    scope_canonical = LedgerVisibilityScope(
+        verified_person_ref="person-canonical-1",
+        is_team_lead=True,
+        current_task_id="edge-task-1",
+        current_root_task_id="edge-task-1",
+    )
+    assert is_task_visible(edge_row, scope_canonical)
+
+    # 2. Ownerless system task whose MessageMeta carries unchecked user_id MUST get person_ref=None.
+    sys_info = SimpleNamespace(
+        task=SimpleNamespace(task_id="sys-task-1", parent_task_id=None, attachments=[]),
+        meta=MessageMeta(user_id="spoofed-body-user"),
+        owner_person_id=None,
+        protocol1_root_task_id=None,
+    )
+    sys_changes = build_admission_work_ledger_changes(sys_info)
+    assert sys_changes is not None
+    ledger.apply_changes(sys_changes, durable=True)
+    sys_row = ledger.get_task("sys-task-1")
+    assert sys_row is not None and sys_row.person_ref is None
+
+    # 3. Child/recovery task without thread record inherits protocol1_root_task_id or parent_root_task_id.
+    child_p1 = SimpleNamespace(
+        task=SimpleNamespace(task_id="plan-step-1", parent_task_id="edge-task-1", attachments=[]),
+        meta=MessageMeta(),
+        owner_person_id="person-canonical-1",
+        protocol1_root_task_id="edge-task-1",
+    )
+    ledger.apply_changes(build_admission_work_ledger_changes(child_p1), durable=True)  # type: ignore[arg-type]
+    child_p1_row = ledger.get_task("plan-step-1")
+    assert child_p1_row is not None and child_p1_row.root_task_id == "edge-task-1"
+    assert is_task_in_own_request(child_p1_row, scope_canonical)
+
+    child_parent = SimpleNamespace(
+        task=SimpleNamespace(task_id="recovery-step-2", parent_task_id="plan-step-1", attachments=[]),
+        meta=MessageMeta(),
+        owner_person_id="person-canonical-1",
+        protocol1_root_task_id=None,
+    )
+    ledger.apply_changes(
+        build_admission_work_ledger_changes(child_parent, parent_root_task_id="edge-task-1"),  # type: ignore[arg-type]
+        durable=True,
+    )
+    child_parent_row = ledger.get_task("recovery-step-2")
+    assert child_parent_row is not None and child_parent_row.root_task_id == "edge-task-1"
+    assert is_task_in_own_request(child_parent_row, scope_canonical)
+
+
+@pytest.mark.asyncio
+async def test_c16_send_task_handback_survives_export_failure_and_closes_handed_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _make_store(tmp_path)
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="worker-1")
+    ledger.register_task(task_id="task-hb-err", root_task_id="req-hb", person_ref="person-a")
+    ledger.register_task(task_id="task-hb-ok", root_task_id="req-hb", person_ref="person-a")
+
+    published: list[dict[str, Any]] = []
+
+    bridge = object.__new__(AgentProtocol1WorkBridge)
+    bridge.team_id = "team-1"
+    bridge.agent_id = "worker-1"
+    bridge._logger = logging.getLogger("test_c16")
+    bridge._outbox = SimpleNamespace(cancel_unsent_for_task=lambda **_kw: 0)  # type: ignore[assignment]
+    bridge._identity_provider = lambda: SimpleNamespace(installation="inst-1", runtime="rt-1")  # type: ignore[assignment,return-value]
+
+    async def _fake_enqueue(**kwargs: Any) -> PublishAttemptResult:
+        published.append(kwargs)
+        return PublishAttemptResult(entry=SimpleNamespace(entry_id="out-1"), status="published", published=True)  # type: ignore[arg-type]
+
+    bridge._enqueue_and_publish_checked = _fake_enqueue  # type: ignore[method-assign]
+
+    # Case 1: export_ledger_snapshot raises -> warning logged, schema-valid task.handback STILL sent without ledger.
+    failing_ledger = SimpleNamespace(
+        export_ledger_snapshot=lambda _tid: (_ for _ in ()).throw(RuntimeError("database is locked")),
+        close_task=ledger.close_task,
+    )
+    bridge._work_ledger = lambda: failing_ledger  # type: ignore[method-assign]
+    with caplog.at_level(logging.WARNING):
+        res_err = await bridge.send_task_handback(
+            task_id="task-hb-err",
+            disposition="not_started",
+            reason="confirmation_timeout",
+            reply_target="agent",
+            reply_id="lead-1",
+            handback_id="hb-err-1",
+        )
+    assert res_err.published is True
+    assert "work_ledger_handback_export_failed" in caplog.text
+    assert len(published) == 1
+    assert "ledger" not in published[0]["body"]
+    body_model("task.handback")[0].validate_python(published[0]["body"])
+    err_row = ledger.get_task("task-hb-err")
+    assert err_row is not None and err_row.state == "handed_back"
+
+    # Case 2: normal handback exports ledger snapshot and closes task as handed_back.
+    bridge._work_ledger = lambda: ledger  # type: ignore[method-assign]
+    res_ok = await bridge.send_task_handback(
+        task_id="task-hb-ok",
+        disposition="not_started",
+        reason="lease_lost",
+        reply_target="agent",
+        reply_id="lead-1",
+        handback_id="hb-ok-1",
+    )
+    assert res_ok.published is True
+    assert "ledger" in published[1]["body"]
+    body_model("task.handback")[0].validate_python(published[1]["body"])
+    ok_row = ledger.get_task("task-hb-ok")
+    assert ok_row is not None and ok_row.state == "handed_back"
+
+
+def test_c17_transfer_work_ledger_reanchors_digest_cursor_to_target_event_seq(tmp_path: Path) -> None:
+    repo = SqliteRuntimeStateRepository(db_path=str(tmp_path / "transfer.db"))
+    src_ledger = WorkLedger(repository=repo, team_id="team-1", owner_agent_id="lead-old")
+    dst_ledger = WorkLedger(repository=repo, team_id="team-1", owner_agent_id="lead-new")
+
+    src_ledger.register_task(task_id="task-adopt", root_task_id="task-adopt", person_ref="person-a")
+    # Advance source event sequence far ahead of target (target is at seq=0).
+    src_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"src-ev-{i}",
+            task_id="task-adopt",
+            root_task_id="task-adopt",
+            person_ref="person-a",
+            kind="task.progress",
+            effect="progress",
+            summary=f"Source step {i}",
+        )
+        for i in range(1, 26)
+    )
+    src_ledger.apply_changes(WorkLedgerChanges(events=src_events), durable=True)
+    src_ledger.advance_digest_cursor(task_id="task-adopt", cursor_seq=25)
+    assert src_ledger.get_task("task-adopt").digest_cursor_seq == 25  # type: ignore[union-attr]
+
+    with repo._connect_durable() as conn:
+        moved = transfer_work_ledger_on_conn(
+            conn,
+            repo._dialect,
+            team_id="team-1",
+            source_owner_agent_ids=("lead-old",),
+            target_owner_agent_id="lead-new",
+            task_ids=("task-adopt",),
+        )
+        conn.commit()
+    assert moved == 1
+
+    adopted = dst_ledger.get_task("task-adopt")
+    assert adopted is not None
+    # C17: Cursor re-anchored to target's pre-transfer sequence (0), NOT source's 25.
+    assert adopted.digest_cursor_seq == 0
+
+    dst_ledger.apply_changes(
+        WorkLedgerChanges(
+            events=(
+                WorkLedgerEventAppend(
+                    event_id="dst-ev-1",
+                    task_id="task-adopt",
+                    root_task_id="task-adopt",
+                    person_ref="person-a",
+                    kind="task.result",
+                    effect="delegated_resolved",
+                    summary="Subtask finished on new lead",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    scope = LedgerVisibilityScope(
+        verified_person_ref="person-a",
+        is_team_lead=True,
+        current_task_id="task-adopt",
+        current_root_task_id="task-adopt",
+    )
+    unseen = dst_ledger.list_events_since(after_seq=adopted.digest_cursor_seq, scope=scope)
+    assert "dst-ev-1" in [ev.event_id for ev in unseen]
+    assert any(ev.event_id.startswith("task_adopted:") for ev in unseen)
+
+
+def test_c18_postgres_real_server_work_ledger_lifecycle() -> None:
+    dsn = (os.environ.get("UA_TEST_POSTGRES_DSN") or os.environ.get("POSTGRES_TEST_DSN") or "").strip()
+    if not dsn:
+        pytest.skip("Set UA_TEST_POSTGRES_DSN or POSTGRES_TEST_DSN to run live PostgreSQL WorkLedger test.")
+    repo = PostgresRuntimeStateRepository(dsn=dsn)
+    team_id = f"team-pg-wl-{int(datetime.now(timezone.utc).timestamp())}"
+    ledger = WorkLedger(repository=repo, team_id=team_id, owner_agent_id="lead-pg-1")
+    t1 = ledger.register_task(task_id="pg-task-1", root_task_id="pg-task-1", person_ref="person-pg")
+    assert t1.label == "T1"
+    s1 = ledger.allocate_label(
+        task_id="pg-task-1", label_kind=LABEL_KIND_SUBTASK, record_id="pg-sub-1", idempotency_key="pg:1"
+    )
+    s1_dup = ledger.allocate_label(
+        task_id="pg-task-1", label_kind=LABEL_KIND_SUBTASK, record_id="pg-sub-dup", idempotency_key="pg:1"
+    )
+    assert s1.label == "S1" and s1_dup.label == "S1" and s1_dup.record_id == "pg-sub-1"

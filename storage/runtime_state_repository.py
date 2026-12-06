@@ -864,7 +864,7 @@ class _RelationalRuntimeStateRepository:
                             target_owner_agent_id=replacement.owner_agent_id,
                             task_ids=adopted_ids,
                         )
-                # F4: Clean up thread records left behind for retired/excluded tasks or emptied source snapshots.
+                # F4 / C11 / C12: Clean up thread records and close retired work ledger tasks.
                 if remaining_source is None or remaining_parts is None:
                     delete_thread_records_for_owners_on_conn(
                         conn,
@@ -875,6 +875,7 @@ class _RelationalRuntimeStateRepository:
                         conn,
                         self._dialect,
                         [source.owner_agent_id],
+                        delete_counters=True,
                     )
                 elif source.team_id:
                     previous_source_task_ids = set(
@@ -892,6 +893,27 @@ class _RelationalRuntimeStateRepository:
                             owner_agent_id=source.owner_agent_id,
                             task_ids=sorted(retired_source_ids),
                         )
+                        close_work_ledger_tasks_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=source.team_id,
+                            owner_agent_id=source.owner_agent_id,
+                            task_ids=sorted(retired_source_ids),
+                            terminal_state="abandoned",
+                        )
+                    self._close_terminal_snapshot_tasks_on_conn(
+                        conn,
+                        team_id=source.team_id,
+                        owner_agent_id=source.owner_agent_id,
+                        records=remaining_parts.records,
+                    )
+                if replacement is not None and replacement_parts is not None and replacement.team_id:
+                    self._close_terminal_snapshot_tasks_on_conn(
+                        conn,
+                        team_id=replacement.team_id,
+                        owner_agent_id=replacement.owner_agent_id,
+                        records=replacement_parts.records,
+                    )
                 conn.commit()
         except RuntimeCustodyLost as lost:
             self._log_custody_refused(lost)
@@ -981,18 +1003,44 @@ class _RelationalRuntimeStateRepository:
                         task_ids=tuple(key for section, key in parts.records if section == "tasks"),
                     )
                     if replacement.team_id:
+                        kept_task_ids = {key for section, key in parts.records if section == "tasks"}
                         transfer_work_ledger_on_conn(
                             conn,
                             self._dialect,
                             team_id=replacement.team_id,
                             source_owner_agent_ids=tuple(expected),
                             target_owner_agent_id=replacement.owner_agent_id,
-                            task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                            task_ids=tuple(sorted(kept_task_ids)),
+                        )
+                        if replacement.owner_agent_id in expected:
+                            raw_self_header = next(
+                                (str(r[4]) for r in rows if str(r[0]) == replacement.owner_agent_id),
+                                None,
+                            )
+                            if raw_self_header:
+                                prev_self_ids = set(parse_storage_header(raw_self_header)["task_order"])
+                                dropped_self_ids = prev_self_ids - kept_task_ids
+                                if dropped_self_ids:
+                                    close_work_ledger_tasks_on_conn(
+                                        conn,
+                                        self._dialect,
+                                        team_id=replacement.team_id,
+                                        owner_agent_id=replacement.owner_agent_id,
+                                        task_ids=sorted(dropped_self_ids),
+                                        terminal_state="abandoned",
+                                    )
+                        self._close_terminal_snapshot_tasks_on_conn(
+                            conn,
+                            team_id=replacement.team_id,
+                            owner_agent_id=replacement.owner_agent_id,
+                            records=parts.records,
                         )
                     retired_sources = [owner for owner in expected if owner != replacement.owner_agent_id]
                     if retired_sources:
                         delete_thread_records_for_owners_on_conn(conn, self._dialect, retired_sources)
-                        delete_work_ledger_for_owners_on_conn(conn, self._dialect, retired_sources)
+                        delete_work_ledger_for_owners_on_conn(
+                            conn, self._dialect, retired_sources, delete_counters=True
+                        )
                 conn.commit()
         except Exception:
             self._logger.exception(
@@ -1229,6 +1277,34 @@ class _RelationalRuntimeStateRepository:
             raise
 
 
+    def _close_terminal_snapshot_tasks_on_conn(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        records: dict[tuple[str, str], str],
+    ) -> None:
+        """Close open WorkLedger entries for every task whose saved snapshot state is terminal (C08, C11)."""
+
+        terminal_by_state: dict[str, list[str]] = {}
+        for section, record_key in records:
+            if section != "tasks":
+                continue
+            task_state, rec_state = _snapshot_terminal_states_from_records(records, record_key)
+            effective_state = rec_state or task_state
+            if effective_state in TERMINALIZED_TASK_STATES:
+                terminal_by_state.setdefault(effective_state.value, []).append(record_key)
+        for term_state, tids in terminal_by_state.items():
+            close_work_ledger_tasks_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_ids=tids,
+                terminal_state=term_state,
+            )
+
     def _write_task_runtime_on_conn(
         self,
         conn: Any,
@@ -1242,6 +1318,7 @@ class _RelationalRuntimeStateRepository:
         schedule_admission: ScheduleOccurrenceV1 | None,
         deferred_message_id: Optional[str],
         consume_deferred_message: bool,
+        explicit_closed_task_ids: Collection[str] = (),
     ) -> None:
         bind = self._dialect.bind
         previous = conn.execute(
@@ -1306,34 +1383,25 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 task_ids=sorted(removed_task_ids),
             )
-            # C08: Close ledger entries for archived/removed tasks in the same snapshot transaction.
-            close_work_ledger_tasks_on_conn(
-                conn,
-                self._dialect,
-                team_id=team_id,
-                owner_agent_id=owner_agent_id,
-                task_ids=sorted(removed_task_ids),
-                terminal_state="completed",
-            )
-        if team_id:
-            # C08: Close ledger entries for any task whose saved runtime state is terminal.
-            terminal_by_state: dict[str, list[str]] = {}
-            for section, record_key in parts.records:
-                if section != "tasks":
-                    continue
-                task_state, rec_state = _snapshot_terminal_states_from_records(parts.records, record_key)
-                effective_state = rec_state or task_state
-                if effective_state in TERMINALIZED_TASK_STATES:
-                    terminal_by_state.setdefault(effective_state.value, []).append(record_key)
-            for term_state, tids in terminal_by_state.items():
+            # C08 / C11: Close ledger entries for archived/removed tasks without overriding explicit
+            # closure reasons (such as handed_back) supplied in work_ledger_changes.
+            default_removed_ids = sorted(removed_task_ids - set(explicit_closed_task_ids))
+            if default_removed_ids:
                 close_work_ledger_tasks_on_conn(
                     conn,
                     self._dialect,
                     team_id=team_id,
                     owner_agent_id=owner_agent_id,
-                    task_ids=tids,
-                    terminal_state=term_state,
+                    task_ids=default_removed_ids,
+                    terminal_state="completed",
                 )
+        if team_id:
+            self._close_terminal_snapshot_tasks_on_conn(
+                conn,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                records=parts.records,
+            )
         if schedule_admission is not None:
             ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
 
@@ -1369,6 +1437,12 @@ class _RelationalRuntimeStateRepository:
             with self._connect() as conn:
                 self._begin_recovery(conn)
 
+                explicit_closed_task_ids = (
+                    tuple(c.task_id for c in work_ledger_changes.task_closures)
+                    if work_ledger_changes is not None
+                    else ()
+                )
+
                 def _apply(tx_conn: Any) -> None:
                     self._write_task_runtime_on_conn(
                         tx_conn,
@@ -1381,6 +1455,7 @@ class _RelationalRuntimeStateRepository:
                         schedule_admission=schedule_admission,
                         deferred_message_id=deferred_message_id,
                         consume_deferred_message=consume_deferred_message,
+                        explicit_closed_task_ids=explicit_closed_task_ids,
                     )
                     apply_thread_record_changes_on_conn(
                         tx_conn,

@@ -960,39 +960,55 @@ def build_admission_work_ledger_changes(
     task_info: Any,
     *,
     thread_changes: Any = None,
+    parent_root_task_id: Optional[str] = None,
 ) -> Optional[WorkLedgerChanges]:
-    """Build atomic ``WorkLedgerChanges`` for a newly admitted task (and any handback snapshot)."""
+    """Build atomic ``WorkLedgerChanges`` for a newly admitted task (and any handback snapshot).
+
+    - ``person_ref`` stores strictly the verified canonical ``TaskInfo.owner_person_id`` (C15);
+      never overwrites it with opaque Protocol 1 ``person_ref`` or unchecked ``MessageMeta.user_id``.
+    - ``root_task_id`` prefers thread record ``root_task_id``, then ``TaskInfo.protocol1_root_task_id``,
+      then ``parent_root_task_id``, before falling back to ``task_id`` (C15).
+    - Incoming task attachments allocate in ``pre_restore_label_allocations`` BEFORE ``snapshot_restores``
+      so reassigned tasks keep identical ``A1..An`` labels (C13) and reopen on same-agent re-admission (C14).
+    """
 
     task = getattr(task_info, "task", None)
     task_id = str(getattr(task, "task_id", "") or "").strip()
     if not task_id:
         return None
     meta = getattr(task_info, "meta", None)
-    root_task_id = task_id
+    root_task_id: Optional[str] = None
     parent_task_id = getattr(task, "parent_task_id", None)
     requester_target: Optional[str] = None
     requester_id: Optional[str] = None
     requester_role: Optional[str] = None
-    person_ref: Optional[str] = getattr(task_info, "owner_person_id", None)
+    raw_owner_person = getattr(task_info, "owner_person_id", None)
+    person_ref: Optional[str] = (
+        raw_owner_person.strip()
+        if isinstance(raw_owner_person, str) and raw_owner_person.strip()
+        else None
+    )
     intent_version = 0
     upsert_records = getattr(thread_changes, "upsert_records", None) or ()
     for rec in upsert_records:
         if getattr(rec, "task_id", None) == task_id:
-            root_task_id = str(getattr(rec, "root_task_id", "") or task_id)
+            rec_root = str(getattr(rec, "root_task_id", "") or "").strip()
+            if rec_root:
+                root_task_id = rec_root
             parent_task_id = getattr(rec, "parent_task_id", parent_task_id)
             requester_target = getattr(rec, "requester_target", None)
             requester_id = getattr(rec, "requester_id", None)
             requester_role = getattr(rec, "requester_role", None)
-            if getattr(rec, "person_ref", None):
-                person_ref = str(rec.person_ref)
             intent_version = int(getattr(rec, "intent_version", 0) or 0)
             break
-    if person_ref is None:
-        raw_person = getattr(meta, "user_id", None)
-        if isinstance(raw_person, str) and raw_person.strip():
-            person_ref = raw_person.strip()
     if not root_task_id:
-        root_task_id = str(parent_task_id or task_id)
+        p1_root = getattr(task_info, "protocol1_root_task_id", None)
+        if isinstance(p1_root, str) and p1_root.strip():
+            root_task_id = p1_root.strip()
+    if not root_task_id and isinstance(parent_root_task_id, str) and parent_root_task_id.strip():
+        root_task_id = parent_root_task_id.strip()
+    if not root_task_id:
+        root_task_id = task_id
 
     task_upsert = WorkLedgerTaskUpsert(
         task_id=task_id,
@@ -1044,13 +1060,14 @@ def build_admission_work_ledger_changes(
                     "kind": str(getattr(attachment, "kind", "") or ""),
                     "content_type": str(getattr(attachment, "content_type", "") or ""),
                 },
+                reopen_if_closed=True,
             )
         )
 
     return WorkLedgerChanges(
         task_upserts=(task_upsert,),
+        pre_restore_label_allocations=tuple(attachment_allocations),
         snapshot_restores=tuple(snapshot_restores),
-        label_allocations=tuple(attachment_allocations),
     )
 
 

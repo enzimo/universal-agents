@@ -3755,22 +3755,54 @@ class AgentProtocol1WorkBridge:
         resolved_handback_id = str(handback_id or new_id("handback")).strip()
         resolved_launch_id = str(launch_id or identity.runtime).strip()
         resolved_ledger: Optional[Mapping[str, Any]] = ledger
-        if resolved_ledger is None:
-            work_ledger = self._work_ledger()
-            if work_ledger is not None:
+        work_ledger = self._work_ledger()
+        if resolved_ledger is None and work_ledger is not None:
+            try:
                 resolved_ledger = await asyncio.to_thread(work_ledger.export_ledger_snapshot, task_id)
-        body = build_task_handback_body(
-            handback_id=resolved_handback_id,
-            task_id=task_id,
-            disposition=disposition,
-            launch_id=resolved_launch_id,
-            reason=reason,
-            custody_token=custody_token,
-            interrupted_at=interrupted_at,
-            actions=actions,
-            scheduler_errors=scheduler_errors,
-            ledger=resolved_ledger,
-        )
+            except Exception as exc:
+                self._logger.warning(
+                    "WorkLedger export failed during task.handback; sending handback without ledger snapshot. "
+                    "event=work_ledger_handback_export_failed task_id=%s handback_id=%s error=%s",
+                    task_id,
+                    resolved_handback_id,
+                    exc,
+                )
+                resolved_ledger = None
+        try:
+            body = build_task_handback_body(
+                handback_id=resolved_handback_id,
+                task_id=task_id,
+                disposition=disposition,
+                launch_id=resolved_launch_id,
+                reason=reason,
+                custody_token=custody_token,
+                interrupted_at=interrupted_at,
+                actions=actions,
+                scheduler_errors=scheduler_errors,
+                ledger=resolved_ledger,
+            )
+        except Exception as exc:
+            if resolved_ledger is None:
+                raise
+            self._logger.warning(
+                "WorkLedger snapshot failed task.handback body validation; sending handback without ledger snapshot. "
+                "event=work_ledger_handback_export_failed task_id=%s handback_id=%s error=%s",
+                task_id,
+                resolved_handback_id,
+                exc,
+            )
+            body = build_task_handback_body(
+                handback_id=resolved_handback_id,
+                task_id=task_id,
+                disposition=disposition,
+                launch_id=resolved_launch_id,
+                reason=reason,
+                custody_token=custody_token,
+                interrupted_at=interrupted_at,
+                actions=actions,
+                scheduler_errors=scheduler_errors,
+                ledger=None,
+            )
         if reply_target == "agent" and reply_id.strip():
             audience = {
                 "installation": identity.installation,
@@ -3797,7 +3829,7 @@ class AgentProtocol1WorkBridge:
                     kind="task.claimed",
                     task_id=task_id,
                 )
-        return await self._enqueue_and_publish_checked(
+        result = await self._enqueue_and_publish_checked(
             kind="task.handback",
             team=self.team_id,
             body=body,
@@ -3810,6 +3842,23 @@ class AgentProtocol1WorkBridge:
             },
             deduplicate_unsent=deduplicate_unsent,
         )
+        if work_ledger is not None:
+            try:
+                await asyncio.to_thread(
+                    work_ledger.close_task,
+                    task_id=task_id,
+                    terminal_state="handed_back",
+                    durable=False,
+                )
+            except Exception as exc:
+                self._logger.warning(
+                    "WorkLedger handed_back closure failed after task.handback enqueue. "
+                    "event=work_ledger_handback_close_failed task_id=%s handback_id=%s error=%s",
+                    task_id,
+                    resolved_handback_id,
+                    exc,
+                )
+        return result
 
     async def send_task_report(
         self,
