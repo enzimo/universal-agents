@@ -280,6 +280,10 @@ class DefaultContextEngine:
             else ""
         )
         verified_sender_line = self._resolve_verified_sender_line(request)
+        incoming_message_context = self._render_incoming_message_context(
+            request,
+            verified_sender_line=verified_sender_line,
+        )
         if incoming_task is not None:
             current_request_context = render_current_request_context(
                 incoming_task,
@@ -409,7 +413,7 @@ class DefaultContextEngine:
                 if request.incoming_content.parent_task_id is None and getattr(request.incoming_meta, "conversation_id", None):
                     available_thread_tokens = self._available_thread_tokens(
                         sections=sections,
-                        incoming_message_summary=self._render_incoming_message_context(request),
+                        incoming_message_summary=incoming_message_context,
                         pending_pinned_texts=[execution_digest, markdown_summary, attachment_inventory],
                     )
                     rendered_thread = self.thread_renderer.render(
@@ -480,7 +484,6 @@ class DefaultContextEngine:
                     source="TaskManager.render_task_runtime_timing_markdown",
                 )
 
-        incoming_message_context = self._render_incoming_message_context(request)
         self._append_prompt_section(
             sections,
             prompt_parts,
@@ -831,12 +834,22 @@ class DefaultContextEngine:
             )
         )
 
-    def _render_incoming_message_context(self, request: ContextAssemblyRequest) -> str:
+    def _render_incoming_message_context(
+        self,
+        request: ContextAssemblyRequest,
+        *,
+        verified_sender_line: Optional[str] = None,
+    ) -> str:
+        resolved_line = (
+            verified_sender_line
+            if verified_sender_line is not None
+            else self._resolve_verified_sender_line(request)
+        )
         return render_incoming_message_summary(
             content=request.incoming_content,
             header=request.incoming_header,
             meta=request.incoming_meta,
-            verified_sender_line=self._resolve_verified_sender_line(request),
+            verified_sender_line=resolved_line,
         )
 
     def _render_task_runtime_timing_context(self, request: ContextAssemblyRequest) -> str:

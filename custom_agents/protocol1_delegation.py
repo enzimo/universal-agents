@@ -796,6 +796,7 @@ def decode_delegated_task_result(
             from_agent_id=sender_id,
             to_routing_path=receiver_agent_id,
             agent_signature="",
+            verified_issuer_kind="agent",
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -951,6 +952,7 @@ def decode_task_report(
                 to_routing_path=receiver_agent_id,
                 timestamp=verified.frame.issued_at,
                 agent_signature="",
+                verified_issuer_kind="agent",
             ),
             msg_meta=MessageMeta(
                 from_agent_name=sender_agent_id or verified.frame.issuer.runtime,
@@ -1235,6 +1237,7 @@ def decode_agent_task_question(
                 to_routing_path=receiver_agent_id,
                 response_routing_key=sender_id,
                 agent_signature="",
+                verified_issuer_kind="agent",
             ),
             msg_meta=MessageMeta(
                 from_agent_name=sender_id,

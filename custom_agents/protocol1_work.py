@@ -479,8 +479,16 @@ def decode_task_request_envelope(
         canonical_user_id=canonical_user_id,
         scheduled_job_id=scheduled_job_id,
     )
-    issuer_agent = verified.frame.issuer.agent
-    sender_id = issuer_agent if isinstance(issuer_agent, str) and issuer_agent else verified.frame.issuer.runtime
+    sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    if origin in {"schedule_run", "system_work"}:
+        verified_issuer_kind = "scheduler"
+    elif sender_is_gateway:
+        verified_issuer_kind = "gateway"
+    elif issuer_agent is not None:
+        verified_issuer_kind = "agent"
+    else:
+        verified_issuer_kind = None
     response_routing = f"{_EDGE_ROUTE_PREFIX}{reply_id}" if reply_target == "edge" else reply_id
     envelope = MessageEnvelope(
         msg_content=task,
@@ -492,6 +500,7 @@ def decode_task_request_envelope(
             response_routing_key=response_routing,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -901,6 +910,9 @@ def decode_task_answer_envelope(
     )
     sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    verified_issuer_kind = (
+        "gateway" if sender_is_gateway else ("agent" if issuer_agent is not None else None)
+    )
     requester_type = (
         RequesterType.USER_REQUESTER
         if sender_is_gateway and verified.authority is not None
@@ -915,6 +927,7 @@ def decode_task_answer_envelope(
             to_routing_path=receiver_agent_id,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -1414,8 +1427,11 @@ def decode_credential_form_result_envelope(
         message=str(body.get("message") or ""),
         error=_optional_str(body, "error"),
     )
-    _, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    verified_issuer_kind = (
+        "gateway" if sender_is_gateway else ("agent" if issuer_agent is not None else None)
+    )
     envelope = MessageEnvelope(
         msg_content=result_content,
         msg_header=MessageHeader(
@@ -1425,6 +1441,7 @@ def decode_credential_form_result_envelope(
             to_routing_path=receiver_agent_id,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -1486,8 +1503,11 @@ def decode_tool_setup_result_envelope(
         broker_session_id=None,
         step_id=step_id,
     )
-    _, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    verified_issuer_kind = (
+        "gateway" if sender_is_gateway else ("agent" if issuer_agent is not None else None)
+    )
     envelope = MessageEnvelope(
         msg_content=result_content,
         msg_header=MessageHeader(
@@ -1497,6 +1517,7 @@ def decode_tool_setup_result_envelope(
             to_routing_path=receiver_agent_id,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -1777,7 +1798,13 @@ class AgentProtocol1WorkBridge:
             return explicit
         try:
             identity = self._identity_provider()
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning(
+                "[%s] Failed to read host identity while resolving topology role; falling back to team view. "
+                "event=protocol1_topology_role_lookup_failed source=identity error=%s",
+                self.agent_id,
+                exc,
+            )
             identity = None
         cert = getattr(identity, "certificate", None) if identity is not None else None
         cert_roles = frozenset(getattr(cert, "roles", ()) or ()) if cert is not None else frozenset()
@@ -1792,12 +1819,17 @@ class AgentProtocol1WorkBridge:
                 role = str(getattr(entry, "role", "") or "").strip().lower()
                 if role in {"lead", "worker"}:
                     return role
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[%s] Failed to read roster role from team view while resolving topology role; "
+                    "failing closed to worker. event=protocol1_topology_role_lookup_failed source=team_view error=%s",
+                    self.agent_id,
+                    exc,
+                )
         return "worker"
 
     def _current_team_lead_id(self) -> Optional[str]:
-        """Resolve the current verified team lead id from TeamViewReader or provider (C20)."""
+        """Resolve the current verified team lead id from TeamViewReader or provider (C20, C24)."""
 
         reader = self._current_team_view_reader()
         if reader is not None:
@@ -1812,14 +1844,25 @@ class AgentProtocol1WorkBridge:
                                 cleaned = str(aid).strip()
                                 if cleaned:
                                     return cleaned
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "[%s] Failed to resolve team lead id from team view snapshot; falling back to provider. "
+                        "event=protocol1_team_lead_id_lookup_failed source=team_view error=%s",
+                        self.agent_id,
+                        exc,
+                    )
         if self._team_lead_id_provider is not None:
             try:
                 resolved = self._team_lead_id_provider()
                 if isinstance(resolved, str) and resolved.strip():
                     return resolved.strip()
-            except Exception:
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[%s] Failed to resolve team lead id from fallback provider. "
+                    "event=protocol1_team_lead_id_lookup_failed source=provider error=%s",
+                    self.agent_id,
+                    exc,
+                )
                 return None
         return None
 
@@ -5010,6 +5053,7 @@ async def _fail_expired_credential_form_request(
             from_agent_id="gateway",
             to_routing_path=target_agent_id,
             idempotency_key=synthetic_id,
+            verified_issuer_kind="gateway",
         ),
         msg_meta=MessageMeta(
             from_agent_name="gateway",
@@ -7673,6 +7717,7 @@ def build_agent_protocol1_work_bridge(
                 to_routing_path=agent_id,
                 response_routing_key=decoded.sender_agent_id,
                 agent_signature="",
+                verified_issuer_kind="agent",
             ),
             msg_meta=enriched_meta,
         )
@@ -7842,6 +7887,7 @@ def build_agent_protocol1_work_bridge(
                 to_routing_path=agent_id,
                 response_routing_key=decoded.sender_agent_id,
                 agent_signature="",
+                verified_issuer_kind="agent",
             ),
             msg_meta=enriched_meta,
         )
@@ -8118,8 +8164,13 @@ def build_agent_protocol1_work_bridge(
                         cleaned = str(item_id).strip()
                         if cleaned:
                             return cleaned
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[%s] Failed to read live team agents while resolving team lead id. "
+                    "event=protocol1_team_lead_id_lookup_failed source=team_agents error=%s",
+                    agent_id,
+                    exc,
+                )
         return None
 
     bridge = create_agent_protocol1_work_bridge(

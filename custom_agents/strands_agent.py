@@ -3242,6 +3242,7 @@ class UniversalAgent(BaseModel):
                 from_agent_id=self.id,
                 to_routing_path=RoutingType.SELF_ROUTE.value,
                 agent_signature="",
+                verified_issuer_kind="scheduler",
             ),
             payload_meta=MessageMeta(
                 from_agent_name=self.name,

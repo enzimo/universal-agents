@@ -631,3 +631,518 @@ def test_default_context_engine_end_to_end_verified_sender_and_fencing(tmp_path:
         RepliedMessage(author="requester", text="Hi"), subject="request"
     )
     _ = AsyncMock  # keep helper available if extended
+
+
+# ---------------------------------------------------------------------------
+# 5. C23 & C24 Regressions: Real Headers, No Fixed-ID Guessing, Warning Logs,
+#    Single Resolution per Assembly, Cached People Store
+# ---------------------------------------------------------------------------
+
+
+def test_c23_verified_sender_from_real_protocol1_and_schedule_headers() -> None:
+    """C23: Verified sender derives strictly from verified thread records, issuer roles, and roster — never literal id lists."""
+
+    from custom_agents.protocol1_work import decode_task_request_envelope
+    from custom_messages.wire.frame import VerifiedFrame
+
+    roster_reader = SimpleNamespace(
+        roster_agent=lambda aid: {
+            "lead_1": SimpleNamespace(agent="lead_1", display_name="Lead", agent_type="TeamArchitect", role="lead"),
+            "worker_1": SimpleNamespace(agent="worker_1", display_name="Coder", agent_type="CodingSpecialist", role="worker"),
+            "user": SimpleNamespace(agent="user", display_name="Agent Named User", agent_type="Researcher", role="worker"),
+            "system": SimpleNamespace(agent="system", display_name="Lead Named System", agent_type="TeamArchitect", role="lead"),
+        }.get(aid)
+    )
+    people_dir = SimpleNamespace(
+        team_person=lambda tid, pid: SimpleNamespace(display_name="Alice") if (tid == TEAM and pid == "alice") else None,
+        team_person_by_ref=lambda tid, pref: SimpleNamespace(display_name="Alice")
+        if (tid == TEAM and pref == "p-alice")
+        else None,
+    )
+
+    # 5a. Real gateway-signed task.request decoded with runtime id 'gw-prod-eu1' (NOT 'gateway').
+    gw_body = {
+        "task_id": "t_gw_1",
+        "instructions": "Please summarize the report.",
+        "work": {
+            "root_task_id": "t_gw_1",
+            "origin": "person_request",
+            "delivery_mode": "interactive",
+            "delivery_ref": "dr_0123456789abcdef",
+            "conversation_id": "conv_gw",
+            "reply_to": {"target": "edge", "id": "gw-prod-eu1"},
+        },
+    }
+    gw_frame = SimpleNamespace(
+        message_id="msg_gw_1",
+        idempotency_key="ik_gw_1",
+        issuer=SimpleNamespace(agent=None, runtime="gw-prod-eu1"),
+        body=gw_body,
+    )
+    gw_verified = VerifiedFrame(
+        frame=gw_frame,  # type: ignore[arg-type]
+        body=gw_body,
+        certificate=SimpleNamespace(roles=("gateway",)),  # type: ignore[arg-type]
+        session=SimpleNamespace(),  # type: ignore[arg-type]
+        authority=None,
+        replay_key="rk_gw_1",
+        frame_digest="dig_gw_1",
+        raw={"body": gw_body},  # type: ignore[arg-type]
+    )
+    decoded_gw = decode_task_request_envelope(
+        gw_verified,
+        receiver_agent_id="lead_1",
+        person_resolver=lambda _ref: "alice",
+    )
+    assert decoded_gw.envelope.msg_header.from_agent_id == "gw-prod-eu1"
+    assert decoded_gw.envelope.msg_header.verified_issuer_kind == "gateway"
+
+    # Without thread record: verified_issuer_kind == "gateway" still attributes to Alice, NEVER "Agent gw-prod-eu1".
+    gw_line_no_record = render_verified_sender_line(
+        resolve_verified_sender(
+            content=decoded_gw.envelope.msg_content,
+            header=decoded_gw.envelope.msg_header,
+            meta=decoded_gw.envelope.msg_meta,
+            team_view_reader=roster_reader,
+            people_directory=people_dir,
+            team_id=TEAM,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+            verified_person_id="alice",
+            task_id="t_gw_1",
+        )
+    )
+    assert "Alice (person, id=alice)" in gw_line_no_record
+    assert "Relation: person you work for" in gw_line_no_record
+    assert "gw-prod-eu1" not in gw_line_no_record
+    assert "specialist worker" not in gw_line_no_record
+
+    # With person_request thread record and raw header 'gw-1' (even without verified_issuer_kind): still Alice.
+    person_record = TaskThreadRecordRow(
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        task_id="t_gw_2",
+        requester_target="edge",
+        requester_id="gw-1",
+        requester_role="gateway",
+        person_ref="p-alice",
+        delivery_ref="dr_0123456789abcdef",
+        delivery_edge="gw-1",
+        root_task_id="t_gw_2",
+        parent_task_id=None,
+        origin="person_request",
+        authority_token_id=None,
+        authority_bound_type=None,
+        authority_bound_id=None,
+        authority_schedule_id=None,
+        topology=DEFAULT_THREAD_TOPOLOGY,
+        intent_version=1,
+        conversation_id="conv_gw",
+        status="open",
+        created_at=NOW_ISO,
+        updated_at=NOW_ISO,
+    )
+    gw_line_with_record = render_verified_sender_line(
+        resolve_verified_sender(
+            content=Task(task_id="t_gw_2", task_type=MessageMetaType.REQUEST, problem_statement="Hi"),
+            header=MessageHeader(from_agent_id="gw-1", to_routing_path="lead_1"),
+            meta=MessageMeta(from_agent_name="gw-1", requester_type=RequesterType.USER_REQUESTER),
+            thread_record=person_record,
+            team_view_reader=roster_reader,
+            people_directory=people_dir,
+            team_id=TEAM,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+            verified_person_id="alice",
+            task_id="t_gw_2",
+        )
+    )
+    assert "Alice (person, id=alice)" in gw_line_with_record
+    assert "gw-1" not in gw_line_with_record
+
+    # 5b. Real schedule_run task.request issued by lead_1 (even though lead_1 IS in roster!).
+    sched_body = {
+        "task_id": "t_sched_lead",
+        "instructions": "Run daily briefing.",
+        "work": {
+            "root_task_id": "t_sched_lead",
+            "origin": "schedule_run",
+            "delivery_mode": "cron",
+            "delivery_ref": "dr_sched_1234567890",
+            "conversation_id": "conv_sched",
+            "reply_to": {"target": "edge", "id": "gw-prod-eu1"},
+        },
+    }
+    sched_frame = SimpleNamespace(
+        message_id="msg_sched_1",
+        idempotency_key="ik_sched_1",
+        issuer=SimpleNamespace(agent="lead_1", runtime="host-lead-1"),
+        body=sched_body,
+    )
+    sched_verified = VerifiedFrame(
+        frame=sched_frame,  # type: ignore[arg-type]
+        body=sched_body,
+        certificate=SimpleNamespace(roles=("lead_host",)),  # type: ignore[arg-type]
+        session=SimpleNamespace(),  # type: ignore[arg-type]
+        authority=None,
+        replay_key="rk_sched_1",
+        frame_digest="dig_sched_1",
+        raw={"body": sched_body},  # type: ignore[arg-type]
+    )
+    decoded_sched = decode_task_request_envelope(sched_verified, receiver_agent_id="worker_1")
+    assert decoded_sched.envelope.msg_header.from_agent_id == "lead_1"
+    assert decoded_sched.envelope.msg_header.verified_issuer_kind == "scheduler"
+
+    sched_record = TaskThreadRecordRow(
+        team_id=TEAM,
+        owner_agent_id="worker_1",
+        task_id="t_sched_lead",
+        requester_target="edge",
+        requester_id="gw-prod-eu1",
+        requester_role="scheduler",
+        person_ref="p-alice",
+        delivery_ref="dr_sched_1234567890",
+        delivery_edge="gw-prod-eu1",
+        root_task_id="t_sched_lead",
+        parent_task_id=None,
+        origin="schedule_run",
+        authority_token_id=None,
+        authority_bound_type=None,
+        authority_bound_id=None,
+        authority_schedule_id="sched_daily",
+        topology=DEFAULT_THREAD_TOPOLOGY,
+        intent_version=1,
+        conversation_id="conv_sched",
+        status="open",
+        created_at=NOW_ISO,
+        updated_at=NOW_ISO,
+    )
+    # Test BOTH with verified_issuer_kind='scheduler' AND with raw header from_agent_id='lead_1' (no issuer kind).
+    for hdr in (
+        decoded_sched.envelope.msg_header,
+        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+    ):
+        sched_line = render_verified_sender_line(
+            resolve_verified_sender(
+                content=decoded_sched.envelope.msg_content,
+                header=hdr,
+                meta=decoded_sched.envelope.msg_meta,
+                thread_record=sched_record,
+                team_view_reader=roster_reader,
+                people_directory=people_dir,
+                team_id=TEAM,
+                receiver_agent_id="worker_1",
+                receiver_is_lead=False,
+                verified_person_id="alice",
+                task_id="t_sched_lead",
+            )
+        )
+        assert "Scheduled run for Alice (id=alice)" in sched_line
+        assert "your team lead" not in sched_line
+        assert "lead_1" not in sched_line
+
+    # 5c. system_work issued by iia_1: ALWAYS System scheduler, NEVER 'Agent iia_1'.
+    sys_record = TaskThreadRecordRow(
+        team_id=TEAM,
+        owner_agent_id="worker_1",
+        task_id="t_sys_1",
+        requester_target="team_services",
+        requester_id="team_services",
+        requester_role="scheduler",
+        person_ref=None,
+        delivery_ref=None,
+        delivery_edge=None,
+        root_task_id="t_sys_1",
+        parent_task_id=None,
+        origin="system_work",
+        authority_token_id=None,
+        authority_bound_type=None,
+        authority_bound_id=None,
+        authority_schedule_id="sys_maint",
+        topology=DEFAULT_THREAD_TOPOLOGY,
+        intent_version=1,
+        conversation_id=None,
+        status="open",
+        created_at=NOW_ISO,
+        updated_at=NOW_ISO,
+    )
+    sys_line = render_verified_sender_line(
+        resolve_verified_sender(
+            content=Task(task_id="t_sys_1", task_type=MessageMetaType.REQUEST, problem_statement="Curate memory"),
+            header=MessageHeader(from_agent_id="iia_1", to_routing_path="worker_1"),
+            meta=MessageMeta(from_agent_name="iia_1", requester_type=RequesterType.TIMER_REQUESTER),
+            thread_record=sys_record,
+            team_view_reader=roster_reader,
+            team_id=TEAM,
+            receiver_agent_id="worker_1",
+            receiver_is_lead=False,
+            task_id="t_sys_1",
+        )
+    )
+    assert "Verified Sender: System scheduler" in sys_line
+    assert "iia_1" not in sys_line
+    assert "verified agent" not in sys_line
+
+    # 5d. Local timer payload header from team_services/schedules.py ('team_services' or response route 'edge:gw-1')
+    #     and local AAR review schedule ('lead_1') with NO thread record.
+    for local_from in ("team_services", "edge:gw-1", "lead_1"):
+        local_timer_line = render_verified_sender_line(
+            resolve_verified_sender(
+                content=Task(task_id="t_local_sched", task_type=MessageMetaType.REQUEST, problem_statement="Periodic check"),
+                header=MessageHeader(
+                    from_agent_id=local_from,
+                    to_routing_path="worker_1",
+                    verified_issuer_kind="scheduler",
+                ),
+                meta=MessageMeta(from_agent_name="team_services", requester_type=RequesterType.TIMER_REQUESTER),
+                thread_record=None,
+                team_view_reader=roster_reader,
+                people_directory=people_dir,
+                team_id=TEAM,
+                receiver_agent_id="worker_1",
+                verified_person_id="alice",
+                task_id="t_local_sched",
+            )
+        )
+        assert "Scheduled run for Alice (id=alice)" in local_timer_line
+        assert "your team lead" not in local_timer_line
+        assert "verified agent" not in local_timer_line
+
+    # 5e. Agents whose roster ids are literally 'user' or 'system' are shown as those agents (no fixed-id trap).
+    user_agent_line = render_verified_sender_line(
+        resolve_verified_sender(
+            content=Task(task_id="sub_u", parent_task_id="root_u", task_type=MessageMetaType.REQUEST, problem_statement="Hi"),
+            header=MessageHeader(from_agent_id="user", to_routing_path="lead_1", verified_issuer_kind="agent"),
+            meta=MessageMeta(from_agent_name="Forged", requester_type=RequesterType.AGENT_REQUESTER),
+            team_view_reader=roster_reader,
+            team_id=TEAM,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+            task_id="sub_u",
+        )
+    )
+    assert "Agent Named User (type=Researcher, id=user)" in user_agent_line
+    assert "Relation: specialist worker on your team" in user_agent_line
+
+    sys_lead_line = render_verified_sender_line(
+        resolve_verified_sender(
+            content=Task(task_id="sub_s", parent_task_id="root_s", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
+            header=MessageHeader(from_agent_id="system", to_routing_path="worker_1", verified_issuer_kind="agent"),
+            meta=MessageMeta(from_agent_name="Forged", requester_type=RequesterType.AGENT_REQUESTER),
+            team_view_reader=roster_reader,
+            team_id=TEAM,
+            receiver_agent_id="worker_1",
+            receiver_is_lead=False,
+            task_id="sub_s",
+        )
+    )
+    assert "Lead Named System (type=TeamArchitect, id=system)" in sys_lead_line
+    assert "Relation: your team lead" in sys_lead_line
+
+    # 5f. Lead answering a worker's question during an active schedule_run still attributes the answer to lead_1.
+    answer_from_lead_line = render_verified_sender_line(
+        resolve_verified_sender(
+            content=TaskQuery(
+                task_query_id="q_sched_1",
+                parent_task_id="t_sched_lead",
+                query_type=MessageMetaType.RESPONSE,
+                message="Proceed with step 2.",
+            ),
+            header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", verified_issuer_kind="agent"),
+            meta=MessageMeta(from_agent_name="Forged", requester_type=RequesterType.AGENT_REQUESTER),
+            thread_record=sched_record,
+            team_view_reader=roster_reader,
+            people_directory=people_dir,
+            team_id=TEAM,
+            receiver_agent_id="worker_1",
+            receiver_is_lead=False,
+            verified_person_id="alice",
+            task_id="t_sched_lead",
+        )
+    )
+    assert "Lead (type=TeamArchitect, id=lead_1)" in answer_from_lead_line
+    assert "Relation: your team lead" in answer_from_lead_line
+
+
+def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once_per_assembly(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C24: Fallback lookups log warnings, people store is cached (no per-call AccessRepository rebuild),
+    and DefaultContextEngine.assemble() resolves verified_sender_line only once per assembly."""
+
+    # 1. People lookup failure logs WARNING and falls back cleanly to verified id.
+    class _BrokenPeopleDirectory:
+        def team_person(self, _team_id: str, _person_id: str) -> Any:
+            raise RuntimeError("people store unreachable")
+
+        def team_person_by_ref(self, _team_id: str, _person_ref: str) -> Any:
+            raise RuntimeError("people ref lookup unreachable")
+
+    with caplog.at_level(logging.WARNING, logger="custom_agents.verified_sender"):
+        info = resolve_verified_sender(
+            content=Task(task_id="t_fail_1", task_type=MessageMetaType.REQUEST, problem_statement="Hi"),
+            header=MessageHeader(from_agent_id="gw-prod-1", verified_issuer_kind="gateway"),
+            meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+            people_directory=_BrokenPeopleDirectory(),
+            team_id=TEAM,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+            verified_person_id="usr_alice",
+            task_id="t_fail_1",
+        )
+    line = render_verified_sender_line(info)
+    assert "Person (id=usr_alice)" in line
+    assert "Relation: person you work for" in line
+    assert any(
+        "verified_sender_people_lookup_failed" in rec.getMessage() and "t_fail_1" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # 2. Team view lookup failure and allowed_topologies bridge failure both log WARNING.
+    caplog.clear()
+    broken_tv = SimpleNamespace(roster_agent=lambda _aid: (_ for _ in ()).throw(RuntimeError("tv broken")))
+    with caplog.at_level(logging.WARNING, logger="custom_agents.verified_sender"):
+        resolve_verified_sender(
+            content=Task(task_id="t_fail_2", task_type=MessageMetaType.REQUEST, problem_statement="Hi"),
+            header=MessageHeader(from_agent_id="worker_7", verified_issuer_kind="agent"),
+            meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+            team_view_reader=broken_tv,
+            team_id=TEAM,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+            task_id="t_fail_2",
+        )
+        broken_bridge_agent = SimpleNamespace(
+            id="worker_7",
+            name="Worker",
+            named_agent_type="Researcher",
+            team_id=TEAM,
+            is_team_lead=False,
+            _protocol1_work_bridge=SimpleNamespace(
+                _current_allowed_topologies=lambda: (_ for _ in ()).throw(RuntimeError("bridge broken"))
+            ),
+            _logger=logging.getLogger("custom_agents.verified_sender"),
+        )
+        ensure_agent_identity_and_topology_prompt(broken_bridge_agent, "Base")
+    assert any("verified_sender_team_view_lookup_failed" in rec.getMessage() for rec in caplog.records)
+    assert any("verified_identity_allowed_topologies_failed" in rec.getMessage() for rec in caplog.records)
+
+    # 3. DefaultContextEngine.assemble() resolves verified_sender_line ONCE even when conversation_id triggers thread budgeting.
+    tm = TaskManager(storage_settings=_sqlite_settings(tmp_path, "c24_once.db"))
+    tm.set_owner_identity(agent_id="lead_1", agent_name="TeamLead", team_id=TEAM, named_agent_type="TeamArchitect")
+    resolve_calls = 0
+
+    def _counting_sender_line(c: Any, h: Any, m: Any, tid: Any) -> str:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        _ = (c, h, m, tid)
+        return "Verified Sender: Alice (person, id=alice) | Relation: person you work for"
+
+    conv_store = SimpleNamespace(
+        get_recent_turns=lambda _cid, **_kw: [],
+        get_latest_context_epoch=lambda _cid: None,
+        get_thread=lambda _cid: None,
+    )
+    engine = DefaultContextEngine(
+        agent_id="lead_1",
+        logger=logging.getLogger("test.c24.engine"),
+        task_manager=tm,
+        conversation_store=conv_store,
+        conversation_compactor=None,
+        model=SimpleNamespace(count_tokens=lambda msgs, **_kw: max(1, sum(len(str(m)) for m in msgs) // 4)),
+        is_team_lead=True,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: "alice",
+            build_verified_sender_line=_counting_sender_line,
+        ),
+    )
+    req_task = Task(task_id="t_once_1", task_type=MessageMetaType.REQUEST, problem_statement="Check once")
+    tm.add_task(
+        task=req_task,
+        header=MessageHeader(from_agent_id="gw-prod-1", verified_issuer_kind="gateway"),
+        meta=MessageMeta(conversation_id="conv_once", requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="alice",
+    )
+    req_meta = MessageMeta(conversation_id="conv_once", requester_type=RequesterType.USER_REQUESTER)
+    assembly = engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=req_task,
+            incoming_header=MessageHeader(from_agent_id="gw-prod-1", verified_issuer_kind="gateway"),
+            incoming_meta=req_meta,
+            identity_meta=req_meta,
+            incoming_message_json="{}",
+            execution_task_id="t_once_1",
+        )
+    )
+    assert resolve_calls == 1
+    assert "Verified Sender: Alice (person, id=alice)" in assembly.prompt
+
+    # 4. build_verified_sender_line_for_agent caches the people store (does NOT reconstruct AccessRepository per call).
+    import storage.access_repository as access_repo_mod
+
+    ctor_calls = 0
+    orig_ctor = access_repo_mod.AccessRepository
+
+    class _CountingAccessRepo:
+        def __init__(self, settings: Any) -> None:
+            nonlocal ctor_calls
+            ctor_calls += 1
+            self._inner = orig_ctor(settings)
+
+        def team_person(self, team_id: str, person_id: str) -> Any:
+            return self._inner.team_person(team_id, person_id)
+
+        def team_person_by_ref(self, team_id: str, person_ref: str) -> Any:
+            return self._inner.team_person_by_ref(team_id, person_ref)
+
+    monkeypatch.setattr(access_repo_mod, "AccessRepository", _CountingAccessRepo)
+    # Force fallback path away from process-cached runtime_access so we directly test per-agent caching.
+    import custom_agents.access_runtime as access_rt_mod
+
+    monkeypatch.setattr(
+        access_rt_mod,
+        "runtime_access",
+        lambda _a: SimpleNamespace(service=None, schedule_runs=None),
+    )
+    monkeypatch.setattr(access_rt_mod, "verified_meta_person_id", lambda _a, _m: "alice")
+
+    cache_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=tm,
+        _team_view_reader=None,
+        _protocol1_work_bridge=None,
+        _logger=logging.getLogger("test.c24.cache"),
+    )
+    for _ in range(3):
+        out_line = build_verified_sender_line_for_agent(
+            cache_agent,
+            content=req_task,
+            header=MessageHeader(from_agent_id="gw-prod-1", verified_issuer_kind="gateway"),
+            meta=req_meta,
+            task_id="t_once_1",
+        )
+        assert "Person (id=alice)" in out_line
+    assert ctor_calls == 1
+
+    # 5. AgentProtocol1WorkBridge._current_team_lead_id logs WARNING when team_view snapshot raises.
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+
+    caplog.clear()
+    fake_bridge = SimpleNamespace(
+        agent_id="worker_1",
+        _current_team_view_reader=lambda: SimpleNamespace(
+            snapshot=lambda: (_ for _ in ()).throw(RuntimeError("snapshot down"))
+        ),
+        _team_lead_id_provider=lambda: (_ for _ in ()).throw(RuntimeError("provider down")),
+    )
+    with caplog.at_level(logging.WARNING, logger="custom_agents.protocol1_work"):
+        resolved_lead = AgentProtocol1WorkBridge._current_team_lead_id(fake_bridge)  # type: ignore[arg-type]
+    assert resolved_lead is None
+    assert sum(1 for rec in caplog.records if "protocol1_team_lead_id_lookup_failed" in rec.getMessage()) == 2

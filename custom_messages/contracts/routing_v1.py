@@ -91,6 +91,13 @@ class MessageHeader(BaseModel):
         default=None,
         description="Optional transport-verified storage timestamp preserved across deferred queuing (decision 52).",
     )
+    verified_issuer_kind: Optional[Literal["gateway", "agent", "scheduler"]] = Field(
+        default=None,
+        description=(
+            "Runtime-populated verified issuer kind derived from the Protocol 1 certificate/frame "
+            "or local schedule dispatcher ('gateway', 'agent', or 'scheduler'); never model-supplied."
+        ),
+    )
 
     model_config = ConfigDict(extra="allow")
 

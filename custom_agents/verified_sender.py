@@ -1,13 +1,15 @@
 """Verified sender lines, strict message content fencing, and verified agent self-identity (11A.6, A3, C08).
 
 Every prompt-facing sender label is derived strictly from verified runtime sources:
-- Verified Protocol 1 frame / thread-record metadata (`TaskThreadRecord` / `header.from_agent_id`)
+- Durable thread-record / delegation / question rows (`TaskThreadRecordRow`, `TaskThreadDelegationRow`,
+  `TaskThreadQuestionRow`)
+- Verified Protocol 1 frame issuer metadata (`header.from_agent_id`, `header.verified_issuer_kind`)
 - Verified `UA1_TEAM_VIEW_<team>` roster (`TeamViewReader.roster_agent`)
 - Verified people directory (`AccessRepository.team_person` / `team_person_by_ref`) keyed by the
   cryptographically verified person identity (`verified_meta_person_id` / `person_ref`)
 
 Model-authored or self-claimed sender names (`meta.from_agent_name`) are NEVER used in the
-verified sender line.
+verified sender line, and sender kind is NEVER guessed from fixed sender-id string lists.
 
 All sender-written text (requests, questions, choices, escalations, answers, errors, steering
 guidance, earlier conversation turns, and replied messages) is placed inside labeled content
@@ -23,8 +25,13 @@ import re
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from custom_agents.protocol1_routing import render_topology_contact_paragraph
-from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, TaskThreadRecordRow
-from custom_messages.enums import RequesterType
+from custom_agents.thread_records import (
+    DEFAULT_THREAD_TOPOLOGY,
+    TaskThreadDelegationRow,
+    TaskThreadQuestionRow,
+    TaskThreadRecordRow,
+)
+from custom_messages.enums import MessageMetaType, RequesterType
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,9 +44,6 @@ _VERIFIED_IDENTITY_BLOCK_RE = re.compile(
     rf"{re.escape(VERIFIED_IDENTITY_START_MARKER)}.*?{re.escape(VERIFIED_IDENTITY_END_MARKER)}",
     re.DOTALL,
 )
-
-_PERSON_SYSTEM_IDS = frozenset({"user", "gateway", "gateway_user", "human", "person"})
-_SCHEDULER_IDS = frozenset({"scheduler", "timer", "system", "cron"})
 
 
 def sanitize_single_line_metadata(
@@ -111,14 +115,30 @@ def render_verified_sender_line(info: VerifiedSenderInfo) -> str:
     return " | ".join(parts)
 
 
-def _roster_lookup(team_view_reader: Any, agent_id: str) -> Any:
+def _roster_lookup(
+    team_view_reader: Any,
+    agent_id: str,
+    *,
+    receiver_agent_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    logger: Optional[logging.Logger] = None,
+) -> Any:
     if team_view_reader is None or not agent_id:
         return None
+    active_logger = logger or _LOGGER
     getter = getattr(team_view_reader, "roster_agent", None)
     if callable(getter):
         try:
             return getter(agent_id)
-        except Exception:
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Verified sender team_view roster lookup failed. "
+                "event=verified_sender_team_view_lookup_failed task_id=%s sender_id=%s error=%s",
+                receiver_agent_id or "-",
+                task_id or "-",
+                agent_id,
+                exc,
+            )
             return None
     snapshot_fn = getattr(team_view_reader, "snapshot", None)
     if callable(snapshot_fn):
@@ -127,7 +147,15 @@ def _roster_lookup(team_view_reader: Any, agent_id: str) -> Any:
             roster = getattr(snap, "roster", None)
             if isinstance(roster, Mapping):
                 return roster.get(agent_id)
-        except Exception:
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Verified sender team_view snapshot lookup failed. "
+                "event=verified_sender_team_view_lookup_failed task_id=%s sender_id=%s error=%s",
+                receiver_agent_id or "-",
+                task_id or "-",
+                agent_id,
+                exc,
+            )
             return None
     return None
 
@@ -139,26 +167,54 @@ def _lookup_person_display_name(
     team_id: Optional[str] = None,
     person_id: Optional[str] = None,
     person_ref: Optional[str] = None,
+    receiver_agent_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    logger: Optional[logging.Logger] = None,
 ) -> Optional[str]:
+    active_logger = logger or _LOGGER
     if callable(person_lookup):
         try:
             name = person_lookup(person_id, person_ref)
             if isinstance(name, str) and name.strip():
                 return sanitize_single_line_metadata(name, max_chars=120)
-        except Exception:
-            pass
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Verified sender custom person lookup failed; falling back to verified identifier. "
+                "event=verified_sender_people_lookup_failed source=person_lookup task_id=%s person_id=%s person_ref=%s error=%s",
+                receiver_agent_id or "-",
+                task_id or "-",
+                person_id or "-",
+                person_ref or "-",
+                exc,
+            )
     if people_directory is None or not team_id:
         return None
     person = None
     if person_id and hasattr(people_directory, "team_person"):
         try:
             person = people_directory.team_person(team_id, person_id)
-        except Exception:
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Verified sender people directory lookup failed; falling back to verified identifier. "
+                "event=verified_sender_people_lookup_failed source=team_person task_id=%s person_id=%s error=%s",
+                receiver_agent_id or "-",
+                task_id or "-",
+                person_id,
+                exc,
+            )
             person = None
     if person is None and person_ref and hasattr(people_directory, "team_person_by_ref"):
         try:
             person = people_directory.team_person_by_ref(team_id, person_ref)
-        except Exception:
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Verified sender people directory lookup by ref failed; falling back to verified identifier. "
+                "event=verified_sender_people_lookup_failed source=team_person_by_ref task_id=%s person_ref=%s error=%s",
+                receiver_agent_id or "-",
+                task_id or "-",
+                person_ref,
+                exc,
+            )
             person = None
     if person is None:
         return None
@@ -188,12 +244,214 @@ def _build_thread_label(
     return ", ".join(bits)
 
 
+def _is_initial_task_request(content: Any, meta: Any) -> bool:
+    """Return True when the incoming payload is an initial task request (not a reply, question, or escalation)."""
+
+    if getattr(meta, "manager_escalation", None) is not None:
+        return False
+    if content is None:
+        return True
+    msg_class = str(getattr(content, "message_class", "") or "").strip()
+    if msg_class in {
+        "TaskQuery",
+        "AfterActionReport",
+        "SecureCredentialCollectionResult",
+        "ToolSetupResultV1",
+    }:
+        return False
+    if hasattr(content, "query_id") or hasattr(content, "query_type"):
+        return False
+    if hasattr(content, "task_type"):
+        task_type = getattr(content, "task_type", None)
+        task_type_val = str(getattr(task_type, "value", task_type) or "").strip().lower()
+        return task_type is MessageMetaType.REQUEST or task_type_val == "request"
+    return False
+
+
+def _format_scheduled_or_system_sender(
+    *,
+    origin: Optional[str],
+    people_directory: Any,
+    person_lookup: Optional[Callable[[Optional[str], Optional[str]], Optional[str]]],
+    team_id: Optional[str],
+    verified_person_id: Optional[str],
+    person_ref: Optional[str],
+    thread_label: str,
+    has_verified_record: bool,
+    receiver_agent_id: Optional[str],
+    task_id: Optional[str],
+    logger: Optional[logging.Logger],
+) -> VerifiedSenderInfo:
+    if origin == "schedule_run" or verified_person_id or person_ref:
+        person_name = _lookup_person_display_name(
+            people_directory=people_directory,
+            person_lookup=person_lookup,
+            team_id=team_id,
+            person_id=verified_person_id,
+            person_ref=person_ref,
+            receiver_agent_id=receiver_agent_id,
+            task_id=task_id,
+            logger=logger,
+        )
+        safe_pid = sanitize_single_line_metadata(verified_person_id, max_chars=96) if verified_person_id else ""
+        safe_pref = sanitize_single_line_metadata(person_ref, max_chars=96) if person_ref else ""
+        if person_name:
+            label = f"Scheduled run for {person_name} (id={safe_pid})" if safe_pid else f"Scheduled run for {person_name}"
+        elif safe_pid:
+            label = f"Scheduled run for person (id={safe_pid})"
+        elif safe_pref:
+            label = f"Scheduled run for person (ref={safe_pref})"
+        else:
+            label = "Scheduled run"
+        return VerifiedSenderInfo(
+            sender_kind="system",
+            display_label=label,
+            relation="scheduled run for the person you work for",
+            thread_label=thread_label,
+            sender_id=verified_person_id or person_ref or "scheduler",
+            verified=bool(verified_person_id or person_ref or has_verified_record),
+        )
+    return VerifiedSenderInfo(
+        sender_kind="system",
+        display_label="System scheduler",
+        relation="team system work",
+        thread_label=thread_label,
+        sender_id="scheduler",
+        verified=True,
+    )
+
+
+def _format_person_sender(
+    *,
+    people_directory: Any,
+    person_lookup: Optional[Callable[[Optional[str], Optional[str]], Optional[str]]],
+    team_id: Optional[str],
+    verified_person_id: Optional[str],
+    person_ref: Optional[str],
+    thread_label: str,
+    receiver_agent_id: Optional[str],
+    task_id: Optional[str],
+    logger: Optional[logging.Logger],
+) -> VerifiedSenderInfo:
+    person_name = _lookup_person_display_name(
+        people_directory=people_directory,
+        person_lookup=person_lookup,
+        team_id=team_id,
+        person_id=verified_person_id,
+        person_ref=person_ref,
+        receiver_agent_id=receiver_agent_id,
+        task_id=task_id,
+        logger=logger,
+    )
+    safe_pid = sanitize_single_line_metadata(verified_person_id, max_chars=96) if verified_person_id else ""
+    safe_pref = sanitize_single_line_metadata(person_ref, max_chars=96) if person_ref else ""
+    if person_name and safe_pid:
+        label = f"{person_name} (person, id={safe_pid})"
+        relation = "person you work for"
+        is_verified = True
+    elif person_name:
+        label = f"{person_name} (person)"
+        relation = "person you work for"
+        is_verified = True
+    elif safe_pid:
+        label = f"Person (id={safe_pid})"
+        relation = "person you work for"
+        is_verified = True
+    elif safe_pref:
+        label = f"Person (ref={safe_pref})"
+        relation = "person you work for"
+        is_verified = True
+    else:
+        label = "Person (unverified identity)"
+        relation = "unverified person sender"
+        is_verified = False
+    return VerifiedSenderInfo(
+        sender_kind="person",
+        display_label=label,
+        relation=relation,
+        thread_label=thread_label,
+        sender_id=verified_person_id or person_ref,
+        verified=is_verified,
+    )
+
+
+def _format_agent_sender(
+    agent_sender_id: str,
+    *,
+    roster_entry: Any,
+    req_role: str,
+    receiver_is_lead: bool,
+    thread_label: str,
+) -> VerifiedSenderInfo:
+    safe_id = sanitize_single_line_metadata(agent_sender_id, max_chars=96)
+    if roster_entry is not None:
+        roster_name = sanitize_single_line_metadata(
+            getattr(roster_entry, "display_name", None) or getattr(roster_entry, "agent_type", None) or safe_id,
+            fallback=safe_id,
+            max_chars=120,
+        )
+        roster_type = sanitize_single_line_metadata(getattr(roster_entry, "agent_type", None), max_chars=96)
+        roster_role = str(getattr(roster_entry, "role", "") or "").strip().lower()
+        if roster_role == "lead":
+            relation = "your team lead"
+        elif receiver_is_lead:
+            relation = "specialist worker on your team"
+        else:
+            relation = "agent on your team"
+        type_part = f"type={roster_type}, " if roster_type else ""
+        display_label = f"{roster_name} ({type_part}id={safe_id})"
+        return VerifiedSenderInfo(
+            sender_kind="agent",
+            display_label=display_label,
+            relation=relation,
+            thread_label=thread_label,
+            sender_id=safe_id,
+            sender_type=roster_type or None,
+            verified=True,
+        )
+    # Roster did not have an entry yet: show ONLY the verified agent id, NEVER meta.from_agent_name.
+    fallback_relation = (
+        "your team lead"
+        if req_role == "lead"
+        else ("specialist worker on your team" if receiver_is_lead else "verified agent")
+    )
+    return VerifiedSenderInfo(
+        sender_kind="agent",
+        display_label=f"Agent {safe_id} (not listed in team roster)",
+        relation=fallback_relation,
+        thread_label=thread_label,
+        sender_id=safe_id,
+        verified=True,
+    )
+
+
+def _known_agent_ids_from_records(
+    *,
+    thread_record: Optional[TaskThreadRecordRow],
+    delegation: Optional[TaskThreadDelegationRow],
+    question: Optional[TaskThreadQuestionRow],
+) -> set[str]:
+    ids: set[str] = set()
+    if thread_record is not None and thread_record.requester_target == "agent" and thread_record.requester_id:
+        ids.add(thread_record.requester_id)
+    if delegation is not None:
+        if delegation.holder_agent_id:
+            ids.add(delegation.holder_agent_id)
+        if delegation.target_kind == "agent" and delegation.target_id:
+            ids.add(delegation.target_id)
+    if question is not None and question.peer_target == "agent" and question.peer_id:
+        ids.add(question.peer_id)
+    return ids
+
+
 def resolve_verified_sender(
     *,
     content: Any = None,
     header: Any = None,
     meta: Any = None,
     thread_record: Optional[TaskThreadRecordRow] = None,
+    delegation: Optional[TaskThreadDelegationRow] = None,
+    question: Optional[TaskThreadQuestionRow] = None,
     team_view_reader: Any = None,
     people_directory: Any = None,
     person_lookup: Optional[Callable[[Optional[str], Optional[str]], Optional[str]]] = None,
@@ -202,8 +460,21 @@ def resolve_verified_sender(
     receiver_is_lead: bool = False,
     verified_person_id: Optional[str] = None,
     task_id: Optional[str] = None,
+    logger: Optional[logging.Logger] = None,
 ) -> VerifiedSenderInfo:
-    """Resolve verified sender attribution strictly from trusted runtime facts (never ``meta.from_agent_name``)."""
+    """Resolve verified sender attribution strictly from trusted runtime facts (never ``meta.from_agent_name``).
+
+    Decision order (C23):
+    1. Durable thread record: top-level ``schedule_run`` / ``system_work`` requests are always attributed
+       to the scheduled/system run regardless of ``header.from_agent_id``; top-level ``person_request``
+       with ``requester_target == 'edge'`` is always attributed to the person regardless of gateway id.
+    2. Verified issuer kind carried from Protocol 1 frame decode or local schedule dispatch
+       (``header.verified_issuer_kind`` in ``{'scheduler', 'gateway', 'agent'}``) and timer/schedule facts.
+    3. Verified delegation/question rows and ``TeamViewReader`` roster for agent senders (treating
+       ``header.from_agent_id`` as an agent only when a record, roster entry, verified agent issuer,
+       or explicit agent requester proves it — never by excluding literal id string lists).
+    4. Person fallback when no thread record exists and verified person/requester facts identify a person.
+    """
 
     resolved_task_id = (
         task_id
@@ -231,169 +502,187 @@ def resolve_verified_sender(
     )
 
     header_from_id = str(getattr(header, "from_agent_id", "") or "").strip() or None
+    verified_issuer_kind = str(getattr(header, "verified_issuer_kind", "") or "").strip().lower() or None
     requester_type = getattr(meta, "requester_type", None)
     requester_type_val = str(getattr(requester_type, "value", requester_type) or "").strip().lower()
+    gw_ctx = getattr(meta, "gateway_context", None) if meta is not None else None
     person_ref = thread_record.person_ref if thread_record is not None else None
-    if person_ref is None and meta is not None:
-        gw_ctx = getattr(meta, "gateway_context", None)
-        tc = getattr(gw_ctx, "task_context", None) if gw_ctx is not None else None
+    if person_ref is None and gw_ctx is not None:
+        tc = getattr(gw_ctx, "task_context", None)
         raw_pref = getattr(tc, "person", None) if tc is not None else None
         if isinstance(raw_pref, str) and raw_pref.strip():
             person_ref = raw_pref.strip()
 
     origin = thread_record.origin if thread_record is not None else None
     req_role = (thread_record.requester_role if thread_record is not None else "") or ""
+    is_initial_request = _is_initial_task_request(content, meta)
+    is_timer_requester = (
+        requester_type in {RequesterType.TIMER_REQUESTER, "timer_req"}
+        or requester_type_val == "timer_req"
+    )
+    has_schedule_context = bool(
+        gw_ctx is not None
+        and (getattr(gw_ctx, "schedule_run", None) is not None or getattr(gw_ctx, "scheduled_job_id", None))
+    )
 
-    # 1. Scheduled / system work origin from verified thread record or timer requester without an agent sender.
-    is_timer_or_system = (
-        origin in {"schedule_run", "system_work"}
-        or req_role == "scheduler"
-        or (
-            requester_type in {RequesterType.TIMER_REQUESTER, "timer_req"}
-            or requester_type_val == "timer_req"
-        )
-    ) and (header_from_id is None or header_from_id.lower() in _SCHEDULER_IDS | _PERSON_SYSTEM_IDS)
-    if is_timer_or_system:
-        if origin == "schedule_run" or verified_person_id or person_ref:
-            person_name = _lookup_person_display_name(
-                people_directory=people_directory,
-                person_lookup=person_lookup,
-                team_id=team_id,
-                person_id=verified_person_id,
-                person_ref=person_ref,
-            )
-            if person_name:
-                label = (
-                    f"Scheduled run for {person_name} (id={verified_person_id})"
-                    if verified_person_id
-                    else f"Scheduled run for {person_name}"
-                )
-            elif verified_person_id:
-                label = f"Scheduled run for person (id={verified_person_id})"
-            elif person_ref:
-                label = f"Scheduled run for person (ref={person_ref})"
-            else:
-                label = "Scheduled run"
-            return VerifiedSenderInfo(
-                sender_kind="system",
-                display_label=label,
-                relation="scheduled run for the person you work for",
-                thread_label=thread_label,
-                sender_id=verified_person_id or person_ref or "scheduler",
-                verified=bool(verified_person_id or person_ref or thread_record is not None),
-            )
-        return VerifiedSenderInfo(
-            sender_kind="system",
-            display_label="System scheduler",
-            relation="team system work",
+    # 1. Top-level durable thread record for scheduled / system runs: always wins over header.from_agent_id
+    #    (which on real Protocol 1 sends is the issuing agent host's id, e.g. the lead or IIA).
+    if (
+        thread_record is not None
+        and thread_record.parent_task_id is None
+        and origin in {"schedule_run", "system_work"}
+        and is_initial_request
+        and verified_issuer_kind != "agent"
+    ):
+        return _format_scheduled_or_system_sender(
+            origin=origin,
+            people_directory=people_directory,
+            person_lookup=person_lookup,
+            team_id=team_id,
+            verified_person_id=verified_person_id,
+            person_ref=person_ref,
             thread_label=thread_label,
-            sender_id="scheduler",
-            verified=True,
+            has_verified_record=True,
+            receiver_agent_id=receiver_agent_id,
+            task_id=resolved_task_id,
+            logger=logger,
         )
 
-    # 2. Agent sender: prefer verified header.from_agent_id (populated from verified Protocol 1 issuer.agent),
-    #    or thread_record.requester_id when requester_target == "agent".
+    # 2. Explicit scheduler issuer (Protocol 1 schedule_run/system_work or local timer dispatch)
+    #    or timer/schedule request when no thread record exists yet.
+    if verified_issuer_kind == "scheduler" or (
+        thread_record is None
+        and is_initial_request
+        and verified_issuer_kind != "agent"
+        and (is_timer_requester or has_schedule_context)
+    ):
+        return _format_scheduled_or_system_sender(
+            origin="schedule_run" if (has_schedule_context or verified_person_id or person_ref) else origin,
+            people_directory=people_directory,
+            person_lookup=person_lookup,
+            team_id=team_id,
+            verified_person_id=verified_person_id,
+            person_ref=person_ref,
+            thread_label=thread_label,
+            has_verified_record=bool(verified_issuer_kind == "scheduler" or thread_record is not None),
+            receiver_agent_id=receiver_agent_id,
+            task_id=resolved_task_id,
+            logger=logger,
+        )
+
+    # 3. Top-level durable thread record for a person's request from an edge/gateway:
+    #    always wins over header.from_agent_id (any gateway runtime id such as 'gw-1').
+    if (
+        thread_record is not None
+        and thread_record.parent_task_id is None
+        and origin == "person_request"
+        and thread_record.requester_target == "edge"
+        and is_initial_request
+        and verified_issuer_kind != "agent"
+    ):
+        return _format_person_sender(
+            people_directory=people_directory,
+            person_lookup=person_lookup,
+            team_id=team_id,
+            verified_person_id=verified_person_id,
+            person_ref=person_ref,
+            thread_label=thread_label,
+            receiver_agent_id=receiver_agent_id,
+            task_id=resolved_task_id,
+            logger=logger,
+        )
+
+    # 4. Gateway-verified frame (decoded from a certificate carrying the 'gateway' role with no issuer.agent).
+    if verified_issuer_kind == "gateway":
+        return _format_person_sender(
+            people_directory=people_directory,
+            person_lookup=person_lookup,
+            team_id=team_id,
+            verified_person_id=verified_person_id,
+            person_ref=person_ref,
+            thread_label=thread_label,
+            receiver_agent_id=receiver_agent_id,
+            task_id=resolved_task_id,
+            logger=logger,
+        )
+
+    # 5. Verified agent sender: from delegation/question/thread record, verified TeamView roster,
+    #    certificate-verified agent issuer, or explicit agent requester metadata.
+    known_record_agent_ids = _known_agent_ids_from_records(
+        thread_record=thread_record,
+        delegation=delegation,
+        question=question,
+    )
     agent_sender_id: Optional[str] = None
-    if header_from_id and header_from_id.lower() not in _PERSON_SYSTEM_IDS | _SCHEDULER_IDS:
+    roster_entry: Any = None
+    roster_checked = False
+    if header_from_id and header_from_id in known_record_agent_ids:
         agent_sender_id = header_from_id
     elif (
-        thread_record is not None
+        is_initial_request
+        and thread_record is not None
         and thread_record.requester_target == "agent"
         and thread_record.requester_id
-        and requester_type_val != "user"
     ):
         agent_sender_id = thread_record.requester_id
+    elif header_from_id:
+        roster_entry = _roster_lookup(
+            team_view_reader,
+            header_from_id,
+            receiver_agent_id=receiver_agent_id,
+            task_id=resolved_task_id,
+            logger=logger,
+        )
+        roster_checked = True
+        if roster_entry is not None:
+            agent_sender_id = header_from_id
+        elif (
+            verified_issuer_kind == "agent"
+            or requester_type in {RequesterType.AGENT_REQUESTER, "agent"}
+            or requester_type_val == "agent"
+            or getattr(meta, "manager_escalation", None) is not None
+        ):
+            agent_sender_id = header_from_id
 
     if agent_sender_id is not None:
-        safe_id = sanitize_single_line_metadata(agent_sender_id, max_chars=96)
-        entry = _roster_lookup(team_view_reader, agent_sender_id)
-        if entry is not None:
-            roster_name = sanitize_single_line_metadata(
-                getattr(entry, "display_name", None) or getattr(entry, "agent_type", None) or safe_id,
-                fallback=safe_id,
-                max_chars=120,
+        if not roster_checked:
+            roster_entry = _roster_lookup(
+                team_view_reader,
+                agent_sender_id,
+                receiver_agent_id=receiver_agent_id,
+                task_id=resolved_task_id,
+                logger=logger,
             )
-            roster_type = sanitize_single_line_metadata(getattr(entry, "agent_type", None), max_chars=96)
-            roster_role = str(getattr(entry, "role", "") or "").strip().lower()
-            if roster_role == "lead":
-                relation = "your team lead"
-            elif receiver_is_lead:
-                relation = "specialist worker on your team"
-            else:
-                relation = "agent on your team"
-            type_part = f"type={roster_type}, " if roster_type else ""
-            display_label = f"{roster_name} ({type_part}id={safe_id})"
-            return VerifiedSenderInfo(
-                sender_kind="agent",
-                display_label=display_label,
-                relation=relation,
-                thread_label=thread_label,
-                sender_id=safe_id,
-                sender_type=roster_type or None,
-                verified=True,
-            )
-        # Roster did not have an entry yet: show ONLY the verified agent id, NEVER meta.from_agent_name.
-        fallback_relation = (
-            "your team lead"
-            if req_role == "lead"
-            else ("specialist worker on your team" if receiver_is_lead else "verified agent")
-        )
-        return VerifiedSenderInfo(
-            sender_kind="agent",
-            display_label=f"Agent {safe_id} (not listed in team roster)",
-            relation=fallback_relation,
+        return _format_agent_sender(
+            agent_sender_id,
+            roster_entry=roster_entry,
+            req_role=req_role,
+            receiver_is_lead=receiver_is_lead,
             thread_label=thread_label,
-            sender_id=safe_id,
-            verified=True,
         )
 
-    # 3. Person sender (gateway / edge_adapter / USER_REQUESTER with verified person identity).
+    # 6. Person sender fallback (when no thread record or verified_issuer_kind is attached).
     is_person_sender = (
         origin == "person_request"
         or req_role in {"gateway", "edge_adapter"}
         or requester_type in {RequesterType.USER_REQUESTER, "user"}
         or requester_type_val == "user"
-        or (header_from_id is not None and header_from_id.lower() in _PERSON_SYSTEM_IDS)
         or verified_person_id is not None
+        or person_ref is not None
     )
     if is_person_sender:
-        person_name = _lookup_person_display_name(
+        return _format_person_sender(
             people_directory=people_directory,
             person_lookup=person_lookup,
             team_id=team_id,
-            person_id=verified_person_id,
+            verified_person_id=verified_person_id,
             person_ref=person_ref,
-        )
-        if person_name and verified_person_id:
-            label = f"{person_name} (person, id={sanitize_single_line_metadata(verified_person_id, max_chars=96)})"
-            relation = "person you work for"
-            is_verified = True
-        elif person_name:
-            label = f"{person_name} (person)"
-            relation = "person you work for"
-            is_verified = True
-        elif verified_person_id:
-            label = f"Person (id={sanitize_single_line_metadata(verified_person_id, max_chars=96)})"
-            relation = "person you work for"
-            is_verified = True
-        elif person_ref:
-            label = f"Person (ref={sanitize_single_line_metadata(person_ref, max_chars=96)})"
-            relation = "person you work for"
-            is_verified = True
-        else:
-            label = "Person (unverified identity)"
-            relation = "unverified person sender"
-            is_verified = False
-        return VerifiedSenderInfo(
-            sender_kind="person",
-            display_label=label,
-            relation=relation,
             thread_label=thread_label,
-            sender_id=verified_person_id or person_ref,
-            verified=is_verified,
+            receiver_agent_id=receiver_agent_id,
+            task_id=resolved_task_id,
+            logger=logger,
         )
 
-    _ = receiver_agent_id
     return VerifiedSenderInfo(
         sender_kind="unknown",
         display_label="Unknown sender (unverified)",
@@ -401,6 +690,63 @@ def resolve_verified_sender(
         thread_label=thread_label,
         verified=False,
     )
+
+
+def _cached_people_directory_for_agent(
+    agent: Any,
+    *,
+    agent_id: Optional[str],
+    task_id: Optional[str],
+    logger: logging.Logger,
+) -> Any:
+    """Return a cached people-directory store for ``agent`` without running repeated schema setup (C24)."""
+
+    explicit = getattr(agent, "_people_directory", None)
+    if explicit is not None:
+        return explicit
+    cached = getattr(agent, "_verified_sender_people_directory", None)
+    if cached is not None:
+        return cached
+    task_manager = getattr(agent, "task_manager", None)
+    storage_settings = getattr(task_manager, "storage_settings", None) if task_manager is not None else None
+    if storage_settings is None:
+        return None
+    people_store: Any = None
+    try:
+        from custom_agents.access_runtime import runtime_access
+
+        access = runtime_access(agent)
+        if access.service is not None and getattr(access.service, "store", None) is not None:
+            people_store = access.service.store
+        elif access.schedule_runs is not None and getattr(access.schedule_runs, "people", None) is not None:
+            people_store = access.schedule_runs.people
+    except Exception as exc:
+        logger.warning(
+            "[%s] Failed to obtain cached people store from runtime_access; falling back to per-agent store. "
+            "event=verified_sender_people_store_fallback task_id=%s error=%s",
+            agent_id or "-",
+            task_id or "-",
+            exc,
+        )
+    if people_store is None:
+        try:
+            from storage.access_repository import AccessRepository
+
+            people_store = AccessRepository(storage_settings)
+        except Exception as exc:
+            logger.warning(
+                "[%s] Failed to open people directory store for verified sender attribution. "
+                "event=verified_sender_people_store_failed task_id=%s error=%s",
+                agent_id or "-",
+                task_id or "-",
+                exc,
+            )
+            return None
+    try:
+        setattr(agent, "_verified_sender_people_directory", people_store)
+    except Exception:
+        pass
+    return people_store
 
 
 def build_verified_sender_line_for_agent(
@@ -413,6 +759,7 @@ def build_verified_sender_line_for_agent(
 ) -> str:
     """Resolve and format the verified sender line using the live agent's stores and TeamViewReader."""
 
+    active_logger = getattr(agent, "_logger", None) or _LOGGER
     team_id = str(getattr(agent, "team_id", "") or "").strip() or None
     agent_id = str(getattr(agent, "id", "") or "").strip() or None
     is_lead = bool(getattr(agent, "is_team_lead", False))
@@ -422,31 +769,55 @@ def build_verified_sender_line_for_agent(
         or (str(getattr(content, "task_id", "") or "").strip() or None)
         or (str(getattr(content, "parent_task_id", "") or "").strip() or None)
     )
+    resolved_question_id = (
+        str(getattr(content, "query_id", "") or getattr(content, "question_id", "") or "").strip() or None
+    )
 
     thread_record: Optional[TaskThreadRecordRow] = None
+    delegation: Optional[TaskThreadDelegationRow] = None
+    question: Optional[TaskThreadQuestionRow] = None
     task_manager = getattr(agent, "task_manager", None)
     runtime_store = getattr(task_manager, "runtime_state_store", None) if task_manager is not None else None
-    if (
-        runtime_store is not None
-        and team_id
-        and agent_id
-        and resolved_task_id
-        and hasattr(runtime_store, "get_task_thread_record")
-    ):
-        try:
-            row = runtime_store.get_task_thread_record(
-                team_id=team_id,
-                owner_agent_id=agent_id,
-                task_id=resolved_task_id,
-            )
-            if isinstance(row, TaskThreadRecordRow):
-                thread_record = row
-        except Exception as exc:
-            _LOGGER.debug(
-                "Could not load thread record for verified sender line. task_id=%s error=%s",
-                resolved_task_id,
-                exc,
-            )
+    if runtime_store is not None and team_id and agent_id and (resolved_task_id or resolved_question_id):
+        if hasattr(runtime_store, "get_task_thread_routing_context"):
+            try:
+                ctx = runtime_store.get_task_thread_routing_context(
+                    team_id=team_id,
+                    owner_agent_id=agent_id,
+                    task_id=resolved_task_id,
+                    question_id=resolved_question_id,
+                )
+                if isinstance(getattr(ctx, "record", None), TaskThreadRecordRow):
+                    thread_record = ctx.record
+                if isinstance(getattr(ctx, "delegation", None), TaskThreadDelegationRow):
+                    delegation = ctx.delegation
+                if isinstance(getattr(ctx, "question", None), TaskThreadQuestionRow):
+                    question = ctx.question
+            except Exception as exc:
+                active_logger.warning(
+                    "[%s] Failed to load thread routing context for verified sender line. "
+                    "event=verified_sender_thread_record_lookup_failed task_id=%s error=%s",
+                    agent_id,
+                    resolved_task_id or "-",
+                    exc,
+                )
+        elif resolved_task_id and hasattr(runtime_store, "get_task_thread_record"):
+            try:
+                row = runtime_store.get_task_thread_record(
+                    team_id=team_id,
+                    owner_agent_id=agent_id,
+                    task_id=resolved_task_id,
+                )
+                if isinstance(row, TaskThreadRecordRow):
+                    thread_record = row
+            except Exception as exc:
+                active_logger.warning(
+                    "[%s] Failed to load thread record for verified sender line. "
+                    "event=verified_sender_thread_record_lookup_failed task_id=%s error=%s",
+                    agent_id,
+                    resolved_task_id,
+                    exc,
+                )
 
     team_view_reader = getattr(agent, "_team_view_reader", None)
     if team_view_reader is None:
@@ -455,7 +826,14 @@ def build_verified_sender_line_for_agent(
         if callable(getter):
             try:
                 team_view_reader = getter()
-            except Exception:
+            except Exception as exc:
+                active_logger.warning(
+                    "[%s] Failed to read team_view_reader from Protocol 1 bridge for verified sender line. "
+                    "event=verified_sender_team_view_reader_failed task_id=%s error=%s",
+                    agent_id or "-",
+                    resolved_task_id or "-",
+                    exc,
+                )
                 team_view_reader = None
 
     verified_person_id: Optional[str] = None
@@ -464,25 +842,30 @@ def build_verified_sender_line_for_agent(
             from custom_agents.access_runtime import verified_meta_person_id
 
             verified_person_id = verified_meta_person_id(agent, meta)
-        except Exception:
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Failed to verify person identity for verified sender line. "
+                "event=verified_sender_person_identity_failed task_id=%s error=%s",
+                agent_id or "-",
+                resolved_task_id or "-",
+                exc,
+            )
             verified_person_id = None
 
-    people_directory = getattr(agent, "_people_directory", None)
-    if people_directory is None and task_manager is not None:
-        storage_settings = getattr(task_manager, "storage_settings", None)
-        if storage_settings is not None:
-            try:
-                from storage.access_repository import AccessRepository
-
-                people_directory = AccessRepository(storage_settings)
-            except Exception:
-                people_directory = None
+    people_directory = _cached_people_directory_for_agent(
+        agent,
+        agent_id=agent_id,
+        task_id=resolved_task_id,
+        logger=active_logger,
+    )
 
     info = resolve_verified_sender(
         content=content,
         header=header,
         meta=meta,
         thread_record=thread_record,
+        delegation=delegation,
+        question=question,
         team_view_reader=team_view_reader,
         people_directory=people_directory,
         team_id=team_id,
@@ -490,6 +873,7 @@ def build_verified_sender_line_for_agent(
         receiver_is_lead=is_lead,
         verified_person_id=verified_person_id,
         task_id=resolved_task_id,
+        logger=active_logger,
     )
     return render_verified_sender_line(info)
 
@@ -543,6 +927,7 @@ def ensure_agent_identity_and_topology_prompt(agent: Any, base_prompt: str) -> s
     was passed directly.
     """
 
+    active_logger = getattr(agent, "_logger", None) or _LOGGER
     agent_id = str(getattr(agent, "id", "") or "").strip() or "unknown"
     display_name = str(getattr(agent, "name", "") or "").strip() or agent_id
     agent_type = str(getattr(agent, "named_agent_type", "") or "").strip() or (
@@ -558,8 +943,13 @@ def ensure_agent_identity_and_topology_prompt(agent: Any, base_prompt: str) -> s
             resolved = tuple(bridge._current_allowed_topologies())
             if resolved:
                 allowed_topologies = resolved
-        except Exception:
-            pass
+        except Exception as exc:
+            active_logger.warning(
+                "[%s] Failed to read allowed_topologies from Protocol 1 bridge; falling back to default topologies. "
+                "event=verified_identity_allowed_topologies_failed error=%s",
+                agent_id,
+                exc,
+            )
     else:
         raw_allowed = getattr(agent, "allowed_topologies", None)
         if isinstance(raw_allowed, Sequence) and not isinstance(raw_allowed, (str, bytes)):
@@ -575,7 +965,7 @@ def ensure_agent_identity_and_topology_prompt(agent: Any, base_prompt: str) -> s
         role=role,
         topology=DEFAULT_THREAD_TOPOLOGY,
         allowed_topologies=allowed_topologies,
-        logger=getattr(agent, "_logger", None),
+        logger=active_logger,
     )
 
     text = str(base_prompt or "")
