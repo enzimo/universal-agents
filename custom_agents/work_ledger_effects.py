@@ -1,0 +1,763 @@
+"""Registry-driven WorkLedger effect applier across all 133 Protocol 1 message kinds (11A.7, A2, C10, C23, C24).
+
+Every message kind in ``custom_messages.wire.kinds.KINDS`` declares a ``ledger`` effect.
+This module maps every non-``"none"`` effect to a deterministic handler producing
+``WorkLedgerChanges``:
+
+- All 108 ``ledger="none"`` kinds return an empty ``WorkLedgerChanges()``.
+- All 6 Step 3 production-wired effects (``fact_recorded``, ``question_closed``,
+  ``question_open``, ``question_answered``, ``delegated_resolved``, ``report_received``)
+  produce concrete label, wait, task-metadata, and event updates without ever emitting
+  competing task closures (task closure belongs exclusively to TaskManager terminalization, C08).
+- All Step 4–8-owned effects (``access_wait_open``, ``access_wait_closed``, ``form_wait_open``,
+  ``form_wait_closed``, ``setup_wait_open``, ``setup_wait_closed``, ``steering_received``,
+  ``standin_holder``, ``standin_progress``, ``standin_returned``, ``custody_confirmed``,
+  ``custody_lost``, ``hold_account``, ``coordination_wait_open``, ``coordination_wait_closed``)
+  and lifecycle-owned effects (``task_held``, ``task_stopped``, ``person_notified``,
+  ``send_refused``) route through one shared event-recording handler that names its owning
+  step (C10, C24) without executing out-of-scope behavior.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, Optional
+
+from custom_messages.wire.kinds import KINDS
+from storage.work_ledger_sql import (
+    LABEL_KIND_QUESTION,
+    LABEL_KIND_REPORT,
+    LABEL_KIND_SUBTASK,
+    WorkLedgerChanges,
+    WorkLedgerEventAppend,
+    WorkLedgerLabelAllocation,
+    WorkLedgerLabelStateUpdate,
+    WorkLedgerTaskUpsert,
+    WorkLedgerWaitClose,
+    WorkLedgerWaitUpsert,
+)
+
+LEDGER_EFFECT_NONE = "none"
+
+# Effects whose full wire runtime flows belong to later Phase 4 steps or admission/terminalization (C10, C24).
+FUTURE_STEP_EFFECT_OWNERS: Mapping[str, str] = {
+    "access_wait_closed": "Phase 4 Step 4",
+    "form_wait_open": "Phase 4 Step 4",
+    "form_wait_closed": "Phase 4 Step 4",
+    "setup_wait_open": "Phase 4 Step 4",
+    "setup_wait_closed": "Phase 4 Step 4",
+    "access_wait_open": "Phase 4 Step 5",
+    "steering_received": "Phase 4 Step 5",
+    "standin_holder": "Phase 4 Step 6",
+    "standin_progress": "Phase 4 Step 6",
+    "standin_returned": "Phase 4 Step 6",
+    "custody_confirmed": "Phase 4 Step 6",
+    "custody_lost": "Phase 4 Step 6",
+    "hold_account": "Phase 4 Step 6",
+    "coordination_wait_open": "Phase 4 Step 8",
+    "coordination_wait_closed": "Phase 4 Step 8",
+}
+
+LIFECYCLE_EVENT_ONLY_OWNERS: Mapping[str, str] = {
+    "task_held": "task admission",
+    "task_stopped": "task terminalization (C08)",
+    "person_notified": "notification delivery",
+    "send_refused": "outbox refusal",
+}
+
+
+@dataclass(frozen=True)
+class LedgerEffectContext:
+    """Inputs supplied to a registry ledger effect handler."""
+
+    kind: str
+    effect: str
+    body: Mapping[str, Any]
+    event_id: str
+    task_id: Optional[str] = None
+    root_task_id: Optional[str] = None
+    person_ref: Optional[str] = None
+    now: Optional[str] = None
+    direction: str = "inbound"
+
+
+EffectHandler = Callable[[LedgerEffectContext], WorkLedgerChanges]
+
+
+def _str_opt(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _resolve_task_id(ctx: LedgerEffectContext, *body_keys: str) -> Optional[str]:
+    if ctx.task_id and ctx.task_id.strip():
+        return ctx.task_id.strip()
+    for key in body_keys:
+        found = _str_opt(ctx.body.get(key))
+        if found:
+            return found
+    return _str_opt(ctx.body.get("task_id"))
+
+
+def _event(
+    ctx: LedgerEffectContext,
+    *,
+    task_id: Optional[str],
+    summary: str,
+    details: Optional[Mapping[str, Any]] = None,
+    root_task_id: Optional[str] = None,
+) -> WorkLedgerEventAppend:
+    return WorkLedgerEventAppend(
+        event_id=ctx.event_id,
+        task_id=task_id,
+        root_task_id=root_task_id or ctx.root_task_id,
+        person_ref=ctx.person_ref,
+        kind=ctx.kind,
+        effect=ctx.effect,
+        summary=summary[:500],
+        details=dict(details) if details else {},
+        now=ctx.now,
+    )
+
+
+def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Apply all 10 ``ledger.fact`` schema variants without waking the model (11A.7, A2, C23)."""
+
+    fact = ctx.body.get("fact")
+    if not isinstance(fact, Mapping):
+        return WorkLedgerChanges()
+    fact_type = str(fact.get("type") or "").strip()
+    fact_id = _str_opt(ctx.body.get("fact_id")) or ctx.event_id
+    body_task_id = _str_opt(ctx.body.get("task_id"))
+    task_id = _resolve_task_id(ctx)
+    child_task_id = body_task_id if (body_task_id and body_task_id != task_id) else None
+
+    task_upserts: list[WorkLedgerTaskUpsert] = []
+    label_updates: list[WorkLedgerLabelStateUpdate] = []
+    wait_upserts: list[WorkLedgerWaitUpsert] = []
+    wait_closes: list[WorkLedgerWaitClose] = []
+    details: dict[str, Any] = {"fact_id": fact_id, "fact_type": fact_type}
+    if child_task_id:
+        details["child_task_id"] = child_task_id
+    summary = f"Ledger fact ({fact_type})"
+    resolved_root = ctx.root_task_id
+
+    if fact_type == "custody_confirmed":
+        holder = _str_opt(fact.get("holder")) or ""
+        token = fact.get("custody_token")
+        window = fact.get("custody_window")
+        details.update({"holder": holder, "custody_token": token})
+        if isinstance(window, Mapping):
+            details["custody_window"] = dict(window)
+        summary = f"Custody confirmed on {holder or 'holder'}" + (
+            f" (token {token})" if token is not None else ""
+        )
+        subtask_record_id = body_task_id or task_id
+        if subtask_record_id:
+            # C23 + F1: Metadata-only patch (state=None) with monotonic custody_token guard so a
+            # late custody_confirmed never reopens a closed S label or overwrites a newer holder.
+            # Keep child task_id as record_id while task_id scopes to the owning task when known.
+            label_updates.append(
+                WorkLedgerLabelStateUpdate(
+                    task_id=task_id if (task_id and task_id != subtask_record_id) else None,
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=subtask_record_id,
+                    state=None,
+                    metadata_patch={
+                        "holder": holder,
+                        "custody_token": token,
+                        "custody_window": dict(window) if isinstance(window, Mapping) else None,
+                    },
+                    monotonic_int_field="custody_token",
+                    now=ctx.now,
+                )
+            )
+    elif fact_type == "access_requested":
+        req_id = _str_opt(fact.get("request_id")) or fact_id
+        by_agent = _str_opt(fact.get("by")) or ""
+        raw_target = fact.get("target")
+        target: Mapping[str, Any] = raw_target if isinstance(raw_target, Mapping) else {}
+        level = _str_opt(fact.get("level")) or ""
+        target_desc = f"{target.get('kind', '')}:{target.get('id', '')}".strip(":")
+        details.update(
+            {"request_id": req_id, "by": by_agent, "target": dict(target), "level": level}
+        )
+        summary = f"Access requested ({level} on {target_desc or 'target'}) by {by_agent or 'agent'}"
+        if task_id:
+            wait_meta: dict[str, Any] = {"by": by_agent, "target": dict(target), "level": level}
+            if child_task_id:
+                wait_meta["child_task_id"] = child_task_id
+            wait_upserts.append(
+                WorkLedgerWaitUpsert(
+                    wait_id=f"access:{req_id}",
+                    task_id=task_id,
+                    wait_kind="access",
+                    target_id=req_id,
+                    state="open",
+                    summary=summary[:300],
+                    metadata=wait_meta,
+                    now=ctx.now,
+                )
+            )
+    elif fact_type == "access_decided":
+        req_id = _str_opt(fact.get("request_id")) or fact_id
+        status = _str_opt(fact.get("status")) or "decided"
+        details.update({"request_id": req_id, "status": status})
+        summary = f"Access request {req_id} decided: {status}"
+        wait_closes.append(
+            WorkLedgerWaitClose(
+                wait_id=f"access:{req_id}",
+                state=status,
+                summary=summary[:300],
+                metadata_patch={"status": status},
+                now=ctx.now,
+            )
+        )
+    elif fact_type == "decision_ahead_used":
+        decision_id = _str_opt(fact.get("decision_id")) or ""
+        produced_msg_id = _str_opt(fact.get("produced_message_id")) or ""
+        details.update({"decision_id": decision_id, "produced_message_id": produced_msg_id})
+        summary = f"Pre-approved decision {decision_id} applied"
+    elif fact_type == "colleague_exchange":
+        qid = _str_opt(fact.get("question_id")) or fact_id
+        asker = _str_opt(fact.get("asker")) or ""
+        answerer = _str_opt(fact.get("answerer")) or ""
+        ex_state = _str_opt(fact.get("state")) or "asked"
+        details.update(
+            {"question_id": qid, "asker": asker, "answerer": answerer, "state": ex_state}
+        )
+        summary = f"Colleague question {ex_state} ({asker} -> {answerer})"
+        if ex_state in ("answered", "closed"):
+            label_updates.append(
+                WorkLedgerLabelStateUpdate(
+                    task_id=task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=qid,
+                    state="answered" if ex_state == "answered" else "closed",
+                    metadata_patch={"asker": asker, "answerer": answerer},
+                    now=ctx.now,
+                )
+            )
+    elif fact_type == "steering_seen":
+        steer_id = _str_opt(fact.get("steer_id")) or ""
+        holder = _str_opt(fact.get("holder")) or ""
+        details.update({"steer_id": steer_id, "holder": holder})
+        summary = f"Steering {steer_id} acknowledged by {holder}"
+    elif fact_type == "wait":
+        w_kind = _str_opt(fact.get("kind")) or "other_request"
+        case_id = _str_opt(fact.get("case_id"))
+        w_state = _str_opt(fact.get("state")) or "open"
+        until = _str_opt(fact.get("until"))
+        wait_key = f"wait:{w_kind}:{case_id or task_id or fact_id}"
+        details.update({"kind": w_kind, "case_id": case_id, "state": w_state, "until": until})
+        summary = f"Wait ({w_kind}) {w_state}" + (f" until {until}" if until else "")
+        if w_state == "open" and task_id:
+            wait_upserts.append(
+                WorkLedgerWaitUpsert(
+                    wait_id=wait_key,
+                    task_id=task_id,
+                    wait_kind=w_kind,
+                    target_id=case_id,
+                    state="open",
+                    deadline_at=until,
+                    summary=summary[:300],
+                    metadata={"case_id": case_id},
+                    now=ctx.now,
+                )
+            )
+        elif w_state == "resolved":
+            wait_closes.append(
+                WorkLedgerWaitClose(
+                    wait_id=wait_key,
+                    state="resolved",
+                    summary=summary[:300],
+                    now=ctx.now,
+                )
+            )
+    elif fact_type == "hold_timed_out":
+        ps_id = _str_opt(fact.get("person_steering_id")) or ""
+        details["person_steering_id"] = ps_id
+        summary = f"Steering hold {ps_id} timed out"
+    elif fact_type == "late_work":
+        former_holder = _str_opt(fact.get("former_holder")) or ""
+        msg_id = _str_opt(fact.get("message_id")) or ""
+        details.update({"former_holder": former_holder, "message_id": msg_id})
+        summary = f"Late work arrived from former holder {former_holder}"
+    elif fact_type == "intent_changed":
+        root_tid = _str_opt(fact.get("root_task_id")) or task_id
+        version = int(fact.get("version") or 0)
+        text = str(fact.get("text") or "").strip()[:2000]
+        resolved_root = root_tid or resolved_root
+        details.update({"root_task_id": root_tid, "version": version, "text": text})
+        summary = f"Intent updated to v{version}"
+        target_tid = task_id or root_tid
+        if target_tid and root_tid:
+            task_upserts.append(
+                WorkLedgerTaskUpsert(
+                    task_id=target_tid,
+                    root_task_id=root_tid,
+                    person_ref=ctx.person_ref,
+                    state=None,
+                    intent_version=version,
+                    intent_text=text or None,
+                    now=ctx.now,
+                )
+            )
+
+    return WorkLedgerChanges(
+        task_upserts=tuple(task_upserts),
+        label_updates=tuple(label_updates),
+        wait_upserts=tuple(wait_upserts),
+        wait_closes=tuple(wait_closes),
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                root_task_id=resolved_root,
+                summary=summary,
+                details=details,
+            ),
+        ),
+    )
+
+
+def _handle_question_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    question_id = _str_opt(ctx.body.get("question_id")) or ""
+    task_id = _resolve_task_id(ctx)
+    reason = _str_opt(ctx.body.get("reason")) or "closed"
+    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
+    if ctx.direction == "outbound":
+        # C26 + F6: Answerer / lead sending question.closed clears its own owed_question wait
+        # and closes its inbound Q<n> label for that question.
+        if question_id:
+            label_updates = (
+                WorkLedgerLabelStateUpdate(
+                    task_id=task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=question_id,
+                    state="expired" if reason == "expired" else "closed",
+                    metadata_patch={"close_reason": reason},
+                    now=ctx.now,
+                ),
+            )
+            wait_closes = (
+                WorkLedgerWaitClose(
+                    wait_id=f"owed_question:{question_id}",
+                    state=reason,
+                    summary=f"Closed owed question ({reason})",
+                    metadata_patch={"reason": reason},
+                    now=ctx.now,
+                ),
+            )
+        return WorkLedgerChanges(
+            label_updates=label_updates,
+            wait_closes=wait_closes,
+            events=(
+                _event(
+                    ctx,
+                    task_id=task_id,
+                    summary=f"Closed owed question ({reason})",
+                    details={"question_id": question_id, "reason": reason, "direction": "outbound"},
+                ),
+            ),
+        )
+    if question_id:
+        label_updates = (
+            WorkLedgerLabelStateUpdate(
+                task_id=task_id,
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=question_id,
+                state="expired" if reason == "expired" else "closed",
+                metadata_patch={"close_reason": reason},
+                now=ctx.now,
+            ),
+        )
+        wait_closes = (
+            WorkLedgerWaitClose(
+                wait_id=f"question:{question_id}",
+                state=reason,
+                summary=f"Question closed ({reason})",
+                metadata_patch={"reason": reason},
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_updates=label_updates,
+        wait_closes=wait_closes,
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Question closed without an answer ({reason})",
+                details={"question_id": question_id, "reason": reason, "direction": "inbound"},
+            ),
+        ),
+    )
+
+
+def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    question_id = _str_opt(ctx.body.get("question_id")) or ""
+    task_id = _resolve_task_id(ctx)
+    raw_purpose = ctx.body.get("purpose")
+    purpose = (
+        _str_opt(raw_purpose.get("type"))
+        if isinstance(raw_purpose, Mapping)
+        else _str_opt(raw_purpose)
+    ) or "input"
+    wait_upserts: tuple[WorkLedgerWaitUpsert, ...] = ()
+    if ctx.direction == "outbound":
+        # C26: Asker sending task.question opens a 'question' wait in its own WorkLedger.
+        if task_id and question_id:
+            wait_upserts = (
+                WorkLedgerWaitUpsert(
+                    wait_id=f"question:{question_id}",
+                    task_id=task_id,
+                    wait_kind="question",
+                    target_id=question_id,
+                    state="open",
+                    summary=f"Waiting on question ({purpose})",
+                    metadata={"purpose": purpose},
+                    now=ctx.now,
+                ),
+            )
+        return WorkLedgerChanges(
+            wait_upserts=wait_upserts,
+            events=(
+                _event(
+                    ctx,
+                    task_id=task_id,
+                    summary=f"Asked question ({purpose})",
+                    details={"question_id": question_id, "purpose": purpose, "direction": "outbound"},
+                ),
+            ),
+        )
+    # C26 + C31 + F6: Receiver getting an inbound task.question records an 'owed_question' wait,
+    # allocates an inbound Q<n> label (direction='inbound') so the lead can answer by short label,
+    # and stores child_task_id from the wire body so finishing/cancelling that subtask automatically
+    # closes both the owed wait and its Q<n> label.
+    child_task_id = _str_opt(ctx.body.get("task_id"))
+    label_allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
+    if task_id and question_id:
+        wait_meta: dict[str, Any] = {"purpose": purpose}
+        label_meta: dict[str, Any] = {"direction": "inbound", "purpose": purpose}
+        if child_task_id:
+            wait_meta["child_task_id"] = child_task_id
+            label_meta["child_task_id"] = child_task_id
+        raw_q = ctx.body.get("question")
+        q_text = ""
+        if isinstance(raw_q, Mapping):
+            q_text = str(raw_q.get("text") or raw_q.get("summary") or "").strip()
+        elif isinstance(raw_q, str):
+            q_text = raw_q.strip()
+        if not q_text:
+            q_text = str(ctx.body.get("text") or "").strip()
+        label_summary = (q_text or f"Worker question ({purpose})")[:200]
+        label_allocations = (
+            WorkLedgerLabelAllocation(
+                task_id=task_id,
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=question_id,
+                idempotency_key=f"inbound_question:{question_id}",
+                summary=label_summary,
+                metadata=label_meta,
+                now=ctx.now,
+            ),
+        )
+        wait_upserts = (
+            WorkLedgerWaitUpsert(
+                wait_id=f"owed_question:{question_id}",
+                task_id=task_id,
+                wait_kind="owed_question",
+                target_id=question_id,
+                state="open",
+                summary=f"Answer owed for question ({purpose})",
+                metadata=wait_meta,
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_allocations=label_allocations,
+        wait_upserts=wait_upserts,
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Question received ({purpose})",
+                details={"question_id": question_id, "purpose": purpose, "direction": "inbound"},
+            ),
+        ),
+    )
+
+
+def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    question_id = _str_opt(ctx.body.get("question_id")) or ""
+    task_id = _resolve_task_id(ctx)
+    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
+    if ctx.direction == "outbound":
+        # C26 + F6: Answerer sending task.answer closes its own 'owed_question' wait and inbound Q<n> label.
+        if question_id:
+            label_updates = (
+                WorkLedgerLabelStateUpdate(
+                    task_id=task_id,
+                    label_kind=LABEL_KIND_QUESTION,
+                    record_id=question_id,
+                    state="answered",
+                    now=ctx.now,
+                ),
+            )
+            wait_closes = (
+                WorkLedgerWaitClose(
+                    wait_id=f"owed_question:{question_id}",
+                    state="answered",
+                    summary="Sent answer to question",
+                    now=ctx.now,
+                ),
+            )
+        return WorkLedgerChanges(
+            label_updates=label_updates,
+            wait_closes=wait_closes,
+            events=(
+                _event(
+                    ctx,
+                    task_id=task_id,
+                    summary="Sent answer to question",
+                    details={"question_id": question_id, "direction": "outbound"},
+                ),
+            ),
+        )
+    if question_id:
+        label_updates = (
+            WorkLedgerLabelStateUpdate(
+                task_id=task_id,
+                label_kind=LABEL_KIND_QUESTION,
+                record_id=question_id,
+                state="answered",
+                now=ctx.now,
+            ),
+        )
+        wait_closes = (
+            WorkLedgerWaitClose(
+                wait_id=f"question:{question_id}",
+                state="answered",
+                summary="Question answered",
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_updates=label_updates,
+        wait_closes=wait_closes,
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary="Question answered",
+                details={"question_id": question_id, "direction": "inbound"},
+            ),
+        ),
+    )
+
+
+def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
+    parent_task_id = ctx.task_id
+    raw_outcome = ctx.body.get("outcome")
+    outcome: Mapping[str, Any] = raw_outcome if isinstance(raw_outcome, Mapping) else {}
+    outcome_state = _str_opt(outcome.get("state")) or "resolved"
+    label_state = "resolved" if outcome_state in ("completed", "partial") else outcome_state
+    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
+    if child_task_id:
+        label_updates = (
+            WorkLedgerLabelStateUpdate(
+                task_id=parent_task_id,
+                label_kind=LABEL_KIND_SUBTASK,
+                record_id=child_task_id,
+                state=label_state,
+                metadata_patch={"outcome_state": outcome_state},
+                now=ctx.now,
+            ),
+        )
+        # C31: Close any open owed_question waits from this finished delegated child so the
+        # lead's Your Work digest stops prompting for answers to a subtask that already ended.
+        wait_closes = (
+            WorkLedgerWaitClose(
+                wait_id=None,
+                wait_kind="owed_question",
+                child_task_id=child_task_id,
+                state=label_state,
+                summary=f"Subtask finished ({outcome_state})",
+                metadata_patch={"outcome_state": outcome_state},
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_updates=label_updates,
+        wait_closes=wait_closes,
+        events=(
+            _event(
+                ctx,
+                task_id=parent_task_id or child_task_id,
+                summary=f"Delegated task finished ({outcome_state})",
+                details={"child_task_id": child_task_id, "outcome_state": outcome_state},
+            ),
+        ),
+    )
+
+
+def _handle_report_received(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    task_id = _resolve_task_id(ctx)
+    report_id = _str_opt(ctx.body.get("report_id")) or ctx.event_id
+    raw_kind = ctx.body.get("kind")
+    report_kind = (
+        _str_opt(raw_kind.get("type")) if isinstance(raw_kind, Mapping) else _str_opt(raw_kind)
+    ) or "report"
+    report_summary = _str_opt(ctx.body.get("summary")) or f"Report ({report_kind})"
+    allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
+    if task_id:
+        allocations = (
+            WorkLedgerLabelAllocation(
+                task_id=task_id,
+                label_kind=LABEL_KIND_REPORT,
+                record_id=report_id,
+                idempotency_key=f"report:{report_id}",
+                state="open",
+                summary=report_summary[:200],
+                metadata={"report_kind": report_kind},
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_allocations=allocations,
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Report received ({report_kind})",
+                details={"report_id": report_id, "report_kind": report_kind},
+            ),
+        ),
+    )
+
+
+def _record_event_only_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Shared event-only handler for Step 4–8 and lifecycle-owned effects (C08, C10, C24)."""
+
+    owner_step = (
+        FUTURE_STEP_EFFECT_OWNERS.get(ctx.effect)
+        or LIFECYCLE_EVENT_ONLY_OWNERS.get(ctx.effect)
+        or "later Phase 4 step"
+    )
+    task_id = _resolve_task_id(ctx)
+    return WorkLedgerChanges(
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Recorded {ctx.effect} ({ctx.kind}; owned by {owner_step})",
+                details={"owning_step": owner_step, "kind": ctx.kind},
+            ),
+        )
+    )
+
+
+LEDGER_EFFECT_HANDLERS: Mapping[str, EffectHandler] = {
+    # Step 3 production-wired concrete handlers
+    "fact_recorded": _handle_ledger_fact,
+    "question_closed": _handle_question_closed,
+    "question_open": _handle_question_open,
+    "question_answered": _handle_question_answered,
+    "delegated_resolved": _handle_delegated_resolved,
+    "report_received": _handle_report_received,
+    # Lifecycle-owned effects (task state owned by admission/terminalization per C08)
+    "task_held": _record_event_only_effect,
+    "task_stopped": _record_event_only_effect,
+    "person_notified": _record_event_only_effect,
+    "send_refused": _record_event_only_effect,
+    # Step 4-8-owned effects mapped to shared event-only handler naming owning step (C10, C24)
+    "access_wait_closed": _record_event_only_effect,
+    "form_wait_open": _record_event_only_effect,
+    "form_wait_closed": _record_event_only_effect,
+    "setup_wait_open": _record_event_only_effect,
+    "setup_wait_closed": _record_event_only_effect,
+    "access_wait_open": _record_event_only_effect,
+    "steering_received": _record_event_only_effect,
+    "standin_holder": _record_event_only_effect,
+    "standin_progress": _record_event_only_effect,
+    "standin_returned": _record_event_only_effect,
+    "custody_confirmed": _record_event_only_effect,
+    "custody_lost": _record_event_only_effect,
+    "hold_account": _record_event_only_effect,
+    "coordination_wait_open": _record_event_only_effect,
+    "coordination_wait_closed": _record_event_only_effect,
+}
+
+
+def verify_ledger_effect_registry_coverage() -> dict[str, str]:
+    """Verify every kind in ``custom_messages.wire.kinds.KINDS`` has a valid registry entry."""
+
+    coverage: dict[str, str] = {}
+    missing: list[tuple[str, str]] = []
+    for kind_name, spec in sorted(KINDS.items()):
+        effect = spec.ledger
+        if effect == LEDGER_EFFECT_NONE:
+            coverage[kind_name] = LEDGER_EFFECT_NONE
+            continue
+        if effect not in LEDGER_EFFECT_HANDLERS:
+            missing.append((kind_name, effect))
+        else:
+            coverage[kind_name] = effect
+    if missing:
+        raise RuntimeError(
+            f"Unhandled KindSpec.ledger effects in work_ledger_effects: {missing!r}"
+        )
+    return coverage
+
+
+def build_ledger_effect_changes(
+    kind: str,
+    body: Mapping[str, Any],
+    *,
+    event_id: str,
+    task_id: Optional[str] = None,
+    root_task_id: Optional[str] = None,
+    person_ref: Optional[str] = None,
+    now: Optional[str] = None,
+    direction: str = "inbound",
+) -> WorkLedgerChanges:
+    """Build ``WorkLedgerChanges`` for any Protocol 1 kind via ``KINDS[kind].ledger``."""
+
+    spec = KINDS.get(kind)
+    if spec is None:
+        raise ValueError(f"Unknown Protocol 1 message kind: {kind!r}")
+    if spec.ledger == LEDGER_EFFECT_NONE:
+        return WorkLedgerChanges()
+    handler = LEDGER_EFFECT_HANDLERS.get(spec.ledger)
+    if handler is None:
+        raise RuntimeError(f"No ledger effect handler registered for {kind!r} ({spec.ledger!r})")
+    ctx = LedgerEffectContext(
+        kind=kind,
+        effect=spec.ledger,
+        body=body,
+        event_id=event_id,
+        task_id=task_id,
+        root_task_id=root_task_id,
+        person_ref=person_ref,
+        now=now,
+        direction=direction,
+    )
+    return handler(ctx)
+
+
+__all__ = [
+    "FUTURE_STEP_EFFECT_OWNERS",
+    "LEDGER_EFFECT_HANDLERS",
+    "LEDGER_EFFECT_NONE",
+    "LIFECYCLE_EVENT_ONLY_OWNERS",
+    "LedgerEffectContext",
+    "build_ledger_effect_changes",
+    "verify_ledger_effect_registry_coverage",
+]

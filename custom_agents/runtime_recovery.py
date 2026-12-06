@@ -1766,6 +1766,25 @@ async def recover_runtime_after_restart(agent: Any) -> None:
         await _discover_gone_prior_lead_ids(agent)
         _trigger_gone_lead_protocol1_drains(agent)
 
+    # C08 / C11: Reconcile any drifted open WorkLedger rows against restored/archived task state
+    # before waiting roots are re-queued (and even when no active runtime snapshot remained).
+    from custom_agents.work_ledger import work_ledger_for_agent
+
+    work_ledger = work_ledger_for_agent(agent)
+    if work_ledger is not None:
+        try:
+            await agent.task_manager.operations_runtime.run(
+                work_ledger.reconcile_terminal_tasks,
+                agent.task_manager,
+            )
+        except Exception as exc:
+            agent._logger.warning(
+                "Startup WorkLedger terminal reconciliation failed. "
+                "event=work_ledger_terminal_reconcile_failed agent_id=%s error=%s",
+                agent.id,
+                exc,
+            )
+
     if not restored_runtime and not restored_deferred:
         return
 

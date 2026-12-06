@@ -70,6 +70,7 @@ class AssembledContext:
     context_epoch_id: Optional[str] = None
     recovery_attempt: int = 0
     degraded_sections: list[str] = field(default_factory=list)
+    assembly_token: str = ""
 
 
 @dataclass

@@ -33,7 +33,7 @@ import contextlib
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.encoding import format_timestamp
@@ -63,6 +63,11 @@ from storage.team_custody_repository import (
     is_untransferred_legacy_migration,
 )
 from team_services.blobs import BlobService
+from team_services.ledger_facts import (
+    TeamLedgerFactPublisher,
+    custody_confirmed_fact,
+    normalize_fact_id,
+)
 from team_services.sessions import AGENT_SESSION, session_key
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.team_view import TeamViewTaskWriter
@@ -922,6 +927,64 @@ class TeamCustodyService:
                 correlation={"task_id": rec.task_id, "holder": claimant_agent_id},
             )
 
+        ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+
+        def _build_confirmed_extra(rec: TeamTaskCustodyRecord) -> tuple[NewDurableOutboxEntry, ...]:
+            # C07 / A2: Commit ledger.fact(custody_confirmed) for the delegating agent in the
+            # exact same DB transaction as process_claim so the requester's WorkLedger learns
+            # the confirmed holder without waking its model.
+            if (
+                rec.requester_target == "agent"
+                and rec.requester_id
+                and rec.requester_id != claimant_agent_id
+            ):
+                fact_entry = ledger_fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=rec.requester_id,
+                    fact_id=normalize_fact_id(
+                        "custody_confirmed",
+                        rec.task_id,
+                        str(rec.custody_token),
+                        claimant_agent_id,
+                    ),
+                    task_id=rec.task_id,
+                    fact=custody_confirmed_fact(
+                        holder=claimant_agent_id,
+                        custody_token=int(rec.custody_token),
+                        custody_window=window,
+                    ),
+                )
+                if fact_entry is not None:
+                    return (fact_entry,)
+            return ()
+
+        def _build_pending_withdrawals(
+            rec: TeamTaskCustodyRecord,
+            access_request_ids: Sequence[str],
+        ) -> Sequence[NewDurableOutboxEntry]:
+            # C34: Deliver deferred access.decision(withdrawn, by='lead') atomically upon claim.
+            out_entries: list[NewDurableOutboxEntry] = []
+            for req_id in access_request_ids:
+                out_entries.append(
+                    outbox.prepare_entry(
+                        kind="access.decision",
+                        team=self._team_id,
+                        body={
+                            "request_id": req_id,
+                            "task_id": rec.task_id,
+                            "status": {"state": "withdrawn", "by": "lead"},
+                        },
+                        audience=audience,
+                        correlation={
+                            "request_id": req_id,
+                            "task_id": rec.task_id,
+                            "holder_agent_id": claimant_agent_id,
+                        },
+                    )
+                )
+            return out_entries
+
         def _build_moved(rec: TeamTaskCustodyRecord, reason: str) -> NewDurableOutboxEntry:
             moved_body: dict[str, Any] = {
                 "task_id": rec.task_id,
@@ -968,6 +1031,8 @@ class TeamCustodyService:
             clock_skew_seconds=CLOCK_SKEW_SECONDS,
             replay_admission=delivery.admission,
             build_confirmed_outbox=_build_confirmed,
+            build_confirmed_extra_outbox=_build_confirmed_extra,
+            build_pending_withdrawal_outbox=_build_pending_withdrawals,
             build_moved_outbox=_build_moved,
         )
 
@@ -992,6 +1057,8 @@ class TeamCustodyService:
         if outcome.decision == "confirmed" and outcome.record is not None:
             await self._sync_view_best_effort(outcome.record, now)
             await self._publish_entry_best_effort(outcome.outbox_entry)
+            for extra_entry in outcome.extra_outbox_entries:
+                await self._publish_entry_best_effort(extra_entry)
             self._logger.info(
                 "Confirmed task custody. event=team_custody_confirmed team=%s task_id=%s "
                 "holder=%s custody_token=%d sequence=%d",
@@ -1785,14 +1852,32 @@ class TeamCustodyService:
             after_stop_requested_at, after_task_id = next_cursor
         return closed
 
+    async def prune_terminal_pending_access_withdrawals(self, *, now: Optional[datetime] = None) -> int:
+        """Prune orphaned pending access withdrawals whose task ended without a new claim (C39)."""
+
+        _ = now
+        pruned = await asyncio.to_thread(
+            self._repository.prune_terminal_pending_access_withdrawals,
+            self._team_id,
+        )
+        if pruned > 0:
+            self._logger.info(
+                "Pruned orphaned pending access withdrawals for terminal custody rows. "
+                "event=team_pending_access_withdrawals_pruned team=%s pruned=%d",
+                self._team_id,
+                pruned,
+            )
+        return pruned
+
     async def maintain(self) -> None:
-        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, and flush team view (C56)."""
+        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, pending withdrawals, and flush team view (C56, C39)."""
 
         now = self._clock()
         steps = (
             ("expire_unsent_copies", self.expire_unsent_copies),
             ("sweep_dead_holder_stop_requested", self.sweep_dead_holder_stop_requested),
             ("close_finished_legacy_migrated_rows", self.close_finished_legacy_migrated_rows),
+            ("prune_terminal_pending_access_withdrawals", self.prune_terminal_pending_access_withdrawals),
             ("sync_pending_team_view", self.sync_pending_team_view),
         )
         for step_name, step_fn in steps:

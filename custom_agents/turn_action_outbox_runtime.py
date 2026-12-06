@@ -1034,12 +1034,22 @@ async def _schedule_turn_action_recovery(
     )
 
     # Another attempt would meet the same refusal (custom_agents.turn_action_refusal or Layer 2 topology guard, C28).
+    # Short-label intent errors (C37) cannot succeed on blind automatic_retry either, so skip automatic_retry
+    # and go directly into model recovery with ``valid_labels`` attached to ``failure_report``.
+    from custom_agents.label_intent import LabelIntentError
     from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
+
+    is_label_intent_error = False
+    if isinstance(exc, LabelIntentError):
+        is_label_intent_error = True
+        failure_report["error_code"] = exc.code
+        failure_report["valid_labels"] = list(exc.valid_labels)
 
     refused = isinstance(exc, (TurnActionRefused, TopologyEdgeNotAllowedError))
     automatic_retry_phases = {"persist", "publish", "post_publish_finalize"}
     if (
         not refused
+        and not is_label_intent_error
         and record.recoverability == "automatic_retry"
         and record.phase in automatic_retry_phases
         and record.attempt_count < max_auto_attempts
@@ -1547,10 +1557,29 @@ async def _execute_turn_action_record(
                         f"{existing_delegated_task_id}, but the local task record is missing."
                     )
             else:
-                # The model names the subtask's files by id only (``delegated_files``).
+                # The model names the subtask's files by id or short A<n> label (``delegated_files``, C32).
+                resolved_delegated_attachments: Optional[list[str]] = None
+                if isinstance(action, DelegateTaskAction) and action.attachment_ids:
+                    from custom_agents.label_intent import resolve_target_reference
+                    from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+
+                    current_tid = (
+                        getattr(incoming_content, "task_id", None)
+                        or getattr(incoming_content, "parent_task_id", None)
+                    )
+                    resolved_delegated_attachments = [
+                        resolve_target_reference(
+                            self,
+                            att_ref,
+                            expected_kind=LABEL_KIND_ATTACHMENT,
+                            current_task_id=current_tid,
+                            require_open=False,
+                        )
+                        for att_ref in action.attachment_ids
+                    ]
                 task_info = await self._create_subtask_request(
                     comms_message,
-                    attachment_ids=action.attachment_ids if isinstance(action, DelegateTaskAction) else None,
+                    attachment_ids=resolved_delegated_attachments,
                 )
                 delegated_target_verified = task_info is not None
             if not task_info:
@@ -1574,6 +1603,27 @@ async def _execute_turn_action_record(
                     "target_route": header.to_routing_path,
                 },
             )
+            if content.parent_task_id:
+                # C09: Commit-before-show idempotent S<n> label allocation keyed by outbox action_id.
+                from custom_agents.label_intent import allocate_action_label_idempotent
+                from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        allocate_action_label_idempotent,
+                        self,
+                        task_id=content.parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=content.task_id,
+                        idempotency_key=f"outbox:{record_id}",
+                        summary=str(content.problem_statement or "")[:200],
+                        metadata={
+                            "target": delegated_target_type,
+                            "outbox_action_id": record_id,
+                        },
+                        durable=True,
+                    )
+                )
         elif (
             isinstance(incoming_content, Task)
             and content.task_type == MessageMetaType.RESPONSE
@@ -1775,6 +1825,26 @@ async def _execute_turn_action_record(
                     agent_name=self.name,
                     agent_id=self.id,
                 )
+                # C09: Commit-before-show idempotent Q<n> label allocation keyed by outbox action_id.
+                from custom_agents.label_intent import allocate_action_label_idempotent
+                from custom_agents.work_ledger import LABEL_KIND_QUESTION
+
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        allocate_action_label_idempotent,
+                        self,
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_QUESTION,
+                        record_id=content.task_query_id,
+                        idempotency_key=f"outbox:{record_id}",
+                        summary=str(content.message or "")[:200],
+                        metadata={
+                            "query_reason": getattr(content.query_reason, "value", None),
+                            "outbox_action_id": record_id,
+                        },
+                        durable=True,
+                    )
+                )
                 if self._conversation_store:
                     await self.task_manager.operations_runtime.run(
                         self._conversation_store.append_clarification,
@@ -1782,6 +1852,22 @@ async def _execute_turn_action_record(
                         message=f"{content.query_type.value} from {self.name}: {content.message}",
                     )
         else:
+            # C32: Resolve short Q<n> / T<m>.Q<n> question labels when a model answers by reference.
+            if content.task_query_id and content.task_query_id.strip():
+                from custom_agents.label_intent import resolve_target_reference
+                from custom_agents.work_ledger import LABEL_KIND_QUESTION
+
+                content.task_query_id = resolve_target_reference(
+                    self,
+                    content.task_query_id,
+                    expected_kind=LABEL_KIND_QUESTION,
+                    current_task_id=(
+                        content.parent_task_id
+                        or getattr(incoming_content, "parent_task_id", None)
+                        or getattr(incoming_content, "task_id", None)
+                    ),
+                    require_open=True,
+                )
             self.emit_activity_event(
                 activity_type=TaskActivityType.SYNTHESIZING,
                 stage=TaskActivityStage.SYNTHESIZING,

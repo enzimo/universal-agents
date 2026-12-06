@@ -30,6 +30,14 @@ from storage.thread_record_sql import (
     ThreadRecordChanges,
     ThreadRoutingContext,
 )
+from storage.work_ledger_sql import (
+    WorkLedgerApplyResult,
+    WorkLedgerChanges,
+    WorkLedgerEventRow,
+    WorkLedgerLabelRow,
+    WorkLedgerTaskRow,
+    WorkLedgerWaitRow,
+)
 
 
 class RuntimeStateStore:
@@ -73,6 +81,7 @@ class RuntimeStateStore:
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> None:
         self._repository.save_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -85,6 +94,7 @@ class RuntimeStateStore:
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
             thread_changes=thread_changes,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def admit_protocol1_task_runtime(
@@ -101,8 +111,9 @@ class RuntimeStateStore:
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
-        """Atomically record a protocol 1 replay entry, runtime snapshot, and thread-record changes."""
+        """Atomically record a protocol 1 replay entry, runtime snapshot, thread-record, and work-ledger changes."""
 
         return self._repository.admit_protocol1_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -116,6 +127,7 @@ class RuntimeStateStore:
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
             thread_changes=thread_changes,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def commit_protocol1_replay_with_thread_changes(
@@ -124,15 +136,17 @@ class RuntimeStateStore:
         team_id: str,
         owner_agent_id: str,
         replay_admission: ReplayAdmission,
-        thread_changes: ThreadRecordChanges,
+        thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> ReplayStatus:
-        """Atomically commit a protocol 1 control replay entry and thread-record changes."""
+        """Atomically commit a protocol 1 replay entry with thread-record and/or work-ledger changes."""
 
         return self._repository.commit_protocol1_replay_with_thread_changes(
             team_id=team_id,
             owner_agent_id=owner_agent_id,
             replay_admission=replay_admission,
             thread_changes=thread_changes,
+            work_ledger_changes=work_ledger_changes,
         )
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
@@ -164,16 +178,28 @@ class RuntimeStateStore:
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
         terminalization_record: Optional[TaskTerminalizationRecord] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> None:
         self._repository.save_task_runtime_task(
             owner_agent_id=owner_agent_id, task=task, task_plan_links=task_plan_links,
             task_objective_links=task_objective_links, plan_objective_links=plan_objective_links,
             deferred_message_id=deferred_message_id,
             terminalization_record=terminalization_record,
+            work_ledger_changes=work_ledger_changes,
         )
 
-    def clear_task_runtime(self, owner_agent_id: str) -> None:
-        self._repository.clear_task_runtime(owner_agent_id)
+    def clear_task_runtime(
+        self,
+        owner_agent_id: str,
+        *,
+        team_id: Optional[str] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
+    ) -> None:
+        self._repository.clear_task_runtime(
+            owner_agent_id,
+            team_id=team_id,
+            work_ledger_changes=work_ledger_changes,
+        )
 
     def commit_task_runtime_recovery(
         self, *, sources: Sequence[TaskRuntimeSnapshotRow], replacement: TaskRuntimeSnapshotRow,
@@ -520,4 +546,184 @@ class RuntimeStateStore:
             owner_agent_id=owner_agent_id,
             task_id=task_id,
             status=status,
+        )
+
+    def apply_work_ledger_changes(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        changes: WorkLedgerChanges,
+        durable: bool = False,
+    ) -> WorkLedgerApplyResult:
+        return self._repository.apply_work_ledger_changes(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            changes=changes,
+            durable=durable,
+        )
+
+    def get_work_ledger_task(
+        self, *, team_id: str, owner_agent_id: str, task_id: str
+    ) -> Optional[WorkLedgerTaskRow]:
+        return self._repository.get_work_ledger_task(
+            team_id=team_id, owner_agent_id=owner_agent_id, task_id=task_id
+        )
+
+    def get_work_ledger_task_by_number(
+        self, *, team_id: str, owner_agent_id: str, task_number: int
+    ) -> Optional[WorkLedgerTaskRow]:
+        return self._repository.get_work_ledger_task_by_number(
+            team_id=team_id, owner_agent_id=owner_agent_id, task_number=task_number
+        )
+
+    def list_work_ledger_tasks(
+        self, *, team_id: str, owner_agent_id: str, open_only: bool = False
+    ) -> List[WorkLedgerTaskRow]:
+        return self._repository.list_work_ledger_tasks(
+            team_id=team_id, owner_agent_id=owner_agent_id, open_only=open_only
+        )
+
+    def list_work_ledger_visible_task_ids(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        person_ref: Optional[str],
+        root_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> frozenset[str]:
+        return self._repository.list_work_ledger_visible_task_ids(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            person_ref=person_ref,
+            root_task_id=root_task_id,
+            task_id=task_id,
+        )
+
+    def get_work_ledger_label(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        label_kind: str,
+        label_number: int,
+    ) -> Optional[WorkLedgerLabelRow]:
+        return self._repository.get_work_ledger_label(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+            label_kind=label_kind,
+            label_number=label_number,
+        )
+
+    def get_work_ledger_label_by_record_id(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        label_kind: str,
+        record_id: str,
+        task_id: Optional[str] = None,
+    ) -> Optional[WorkLedgerLabelRow]:
+        return self._repository.get_work_ledger_label_by_record_id(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            label_kind=label_kind,
+            record_id=record_id,
+            task_id=task_id,
+        )
+
+    def get_work_ledger_label_by_idempotency(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        label_kind: str,
+        idempotency_key: str,
+    ) -> Optional[WorkLedgerLabelRow]:
+        return self._repository.get_work_ledger_label_by_idempotency(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+            label_kind=label_kind,
+            idempotency_key=idempotency_key,
+        )
+
+    def list_work_ledger_labels(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        label_kind: Optional[str] = None,
+        open_only: bool = False,
+    ) -> List[WorkLedgerLabelRow]:
+        return self._repository.list_work_ledger_labels(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+            label_kind=label_kind,
+            open_only=open_only,
+        )
+
+    def list_work_ledger_waits(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        open_only: bool = False,
+    ) -> List[WorkLedgerWaitRow]:
+        return self._repository.list_work_ledger_waits(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+            open_only=open_only,
+        )
+
+    def list_work_ledger_events_since(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        after_seq: int = 0,
+        limit: int = 50,
+    ) -> List[WorkLedgerEventRow]:
+        return self._repository.list_work_ledger_events_since(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            after_seq=after_seq,
+            limit=limit,
+        )
+
+    def query_work_ledger_events_since(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        after_seq: int = 0,
+        limit: int = 50,
+        newest_first: bool = False,
+        filter_scope: bool = False,
+        person_ref: Optional[str] = None,
+        is_team_lead: bool = False,
+        current_root_task_id: Optional[str] = None,
+        current_task_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+    ) -> Any:
+        return self._repository.query_work_ledger_events_since(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            after_seq=after_seq,
+            limit=limit,
+            newest_first=newest_first,
+            filter_scope=filter_scope,
+            person_ref=person_ref,
+            is_team_lead=is_team_lead,
+            current_root_task_id=current_root_task_id,
+            current_task_id=current_task_id,
+            task_id=task_id,
         )

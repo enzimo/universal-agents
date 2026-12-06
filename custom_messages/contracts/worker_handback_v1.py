@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
-from typing import Final, Literal, Optional
+from typing import Any, Final, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -110,6 +110,7 @@ class HandedBackTaskV1(HandbackContract):
     dispatched_actions: tuple[DispatchedActionNoteV1, ...] = Field(
         default=(), max_length=MAX_HANDBACK_ACTION_NOTES
     )
+    ledger_snapshot: Optional[dict[str, Any]] = None
 
 
 class WorkerHandbackRecord(HandbackContract):

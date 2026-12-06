@@ -9333,3 +9333,55 @@ The default startup policy covers the specialist types that ship with
 Universal Agents; tool and credential access remain separate. Memory-review timers
 target MemReviewAgent after the explicit one-time upgrade described in
 [user documentation](user_docs_source/scheduled-workers.md).
+
+## Unified work ledger, short labels, and lead request controls (Phase 4 Step 3)
+
+Each agent maintains a unified, persistent per-agent **work ledger** (`custom_agents.work_ledger`,
+SQLite `synchronous=FULL` and PostgreSQL-compatible tables in `storage.work_ledger_sql` inside the
+agent's `RuntimeStateStore`) alongside its task snapshots. Every tracked task (`T<n>`) and its scoped subtasks (`S<n>`), questions (`Q<n>`),
+attachments (`A<n>`), and reports (`R<n>`) receive monotonic, crash-safe short labels whose
+counters persist transactionally with task state and survive restarts and handbacks:
+
+- **Handback snapshots:** When a worker sends `task.handback`, `AgentProtocol1WorkBridge.send_task_handback`
+  exports a schema-valid `common.$defs.ledger_snapshot` (active delegations, questions,
+  assumptions, held actions, and monotonic label counters) directly into `task.handback.ledger`.
+  The adopting holder restores that snapshot via `WorkLedger.restore_ledger_snapshot` and continues
+  numbering without collisions.
+- **Registry-driven ledger effects and `ledger.fact`:** `custom_agents.work_ledger_effects` maps
+  every wire message kind in `KINDS` to a deterministic effect (`WorkLedgerChanges`), ensuring
+  inbound and outbound frames keep labels, waits, and recent events aligned with runtime state.
+  `team_services.ledger_facts` (`TeamLedgerFactPublisher`) commits durable signed `ledger.fact`
+  frames atomically with custody and access-withdrawal transactions on `work.control.<agent>`.
+  Receiving agents apply `ledger.fact` atomically with replay admission via
+  `Protocol1ControlCoordinator.handle_ledger_fact` without waking the model (`wakes_model: never`).
+- **`question.closed`:** `AgentProtocol1WorkBridge.send_question_closed` and
+  `_handle_question_closed` support all six contract closure reasons (`answered_elsewhere`,
+  `case_closed`, `expired`, `replaced`, `request_ended`, `withdrawn_by_guidance`), closing the
+  open `Q<n>` label and `question:<qid>` wait and waking the waiting asker (`wakes_model: always`)
+  with a fenced, line-quoted summary.
+- **Every-turn `Your Work:` digest, `inspect_work_ledger`, and short-label intent resolution:**
+  `DefaultContextEngine` injects a bounded `Your Work:` digest (`custom_agents.work_ledger_digest`)
+  on every model turn (tasks, worker questions with full fenced text, steering/`question.closed`,
+  and resumed turns), filtered to the active verified person and task scope in SQL
+  (`query_scoped_ledger_events_on_conn`). The digest cursor advances only after the model call
+  succeeds, keyed by a per-assembly `assembly_token` so retried or cancelled turns never lose
+  unseen events. `inspect_work_ledger` (`custom_tools.providers.work_ledger`, catalog entry
+  `fn:work_ledger` at level `read`) lets an agent page through full task, label, wait, and event
+  detail on demand. `custom_agents.label_intent` resolves short labels (`S<n>`, `Q<n>`, `A<n>`,
+  `T<n>`) back to raw runtime IDs across `cancel_delegated_task`, `control_task_queue`,
+  `inspect_user_attachment`, `load_local_media_for_model_context`,
+  `DelegateTaskAction.attachment_ids`, and `TaskQuery` responses while rejecting raw transport
+  subjects and routing bad labels straight into model recovery with the current valid labels.
+- **Lead request and access controls on `svc.team`:** `team_services.tasks.TaskOperations`
+  handles `requests.pause`, `requests.resume`, and `access.withdraw` for lead hosts presenting a
+  verified `root_task` authority token matching the target request (`not_own_request` on any
+  mismatch, idempotent by `request_id` via `CommandOnce`). Pausing and resuming update
+  `team_services_task_custody.request_paused` and transition `UA1_TEAM_VIEW_<team>`
+  `request.state` between `open` and `paused`. `access.withdraw` marks the waiting access request
+  `WITHDRAWN` and delivers signed `access.decision(state='withdrawn', by='lead')` to the current
+  holder (or persists a pending withdrawal in `team_services_pending_access_withdrawals` to commit
+  atomically when a handed-back or queued task is next claimed) plus `ledger.fact(access_decided)`
+  to the lead. Lead-side callers live in `custom_agents.lead_request_controls`;
+  `pause_own_request` and `resume_own_request` are called from `control_task_queue`, while
+  `withdraw_request_access` has no production caller yet until Step 4/5 wires Protocol 1
+  `access.request` (and its `ledger.fact(access_requested)` updates).

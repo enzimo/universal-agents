@@ -205,7 +205,27 @@ def inspect_user_attachment(
     """
     requested_chars = _safe_int(max_chars, default=DEFAULT_MAX_CHARS, minimum=1, maximum=HARD_MAX_CHARS)
     requested_lines = _safe_int(max_lines, default=DEFAULT_MAX_LINES, minimum=1, maximum=HARD_MAX_LINES)
-    source = _source(attachment_id, path)
+    resolved_attachment_id = attachment_id
+    if attachment_id and attachment_id.strip():
+        from custom_agents.label_intent import LabelIntentError, resolve_target_reference
+        from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+        from custom_tools.runtime_context import get_agent_ref
+
+        agent = get_agent_ref()
+        if agent is not None:
+            try:
+                resolved_attachment_id = resolve_target_reference(
+                    agent,
+                    attachment_id,
+                    expected_kind=LABEL_KIND_ATTACHMENT,
+                    require_open=False,
+                )
+            except LabelIntentError as exc:
+                return tool_result(
+                    exc.code,
+                    {"error": str(exc), "valid_labels": list(exc.valid_labels)},
+                )
+    source = _source(resolved_attachment_id, path)
     if isinstance(source, dict):
         return source
     summary = source.summary()

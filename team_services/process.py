@@ -616,6 +616,16 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        access_decisions = TeamAccessDecisionService(
+            team_id=team_id,
+            access_repository=access_repo,
+            people=people,
+            custody_repository=custody_repo,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            replay_ledger=replay_ledger,
+            logger=_LOGGER,
+        )
         task_operations = TaskOperations(
             team_id=team_id,
             custody_repository=custody_repo,
@@ -635,6 +645,9 @@ def team_operations(
             mid_turn_steering_for=mid_turn_steering_settings(config),
             attachment_owned_by=blob_service.attachment_owned_by if blob_service is not None else None,
             lead_agent_type=config.manager.named_agent_type,
+            team_view=team_view_writer,
+            access_repository=access_repo,
+            access_decisions=access_decisions,
             clock=clock,
             logger=_LOGGER,
         )
@@ -667,16 +680,6 @@ def team_operations(
             logger=_LOGGER,
         )
         families.append(objective_operations.family())
-        access_decisions = TeamAccessDecisionService(
-            team_id=team_id,
-            access_repository=access_repo,
-            people=people,
-            custody_repository=custody_repo,
-            outbox_fn=lambda: shared_outbox,
-            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
-            replay_ledger=replay_ledger,
-            logger=_LOGGER,
-        )
         work_inbox = TeamWorkInbox(
             team_id=team_id,
             live_fn=lambda: host.live,

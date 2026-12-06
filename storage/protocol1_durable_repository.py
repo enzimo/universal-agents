@@ -28,7 +28,7 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Literal, Mapping, Optional, Sequence
 
 from storage.config import StorageSettings
 from storage.postgres_connection import (
@@ -539,12 +539,54 @@ class Protocol1DurableOutboxRepository:
             conn.commit()
         return stored
 
+    def enqueue_many(
+        self,
+        entries: Sequence[NewDurableOutboxEntry],
+        *,
+        deduplicate_unsent: bool = False,
+    ) -> list[DurableOutboxEntry]:
+        """Atomically persist multiple outbox entries in a single transaction (C07, C34)."""
+
+        if not entries:
+            return []
+        p = self.dialect.bind
+        stored: list[DurableOutboxEntry] = []
+        with self._connect() as conn:
+            conn.begin_write()
+            for item in entries:
+                if deduplicate_unsent:
+                    existing = conn.execute(
+                        f"""SELECT {_SELECT_COLUMNS}
+                            FROM protocol1_durable_outbox
+                            WHERE owner_scope = {p} AND team_id = {p} AND kind = {p}
+                              AND primary_idempotency_key = {p}
+                              AND status IN ({p}, {p})
+                            ORDER BY created_at_utc ASC, message_id ASC
+                            LIMIT 1""",
+                        (
+                            item.owner_scope,
+                            item.team_id,
+                            item.kind,
+                            item.primary_idempotency_key,
+                            _ACTIVE_STATUSES[0],
+                            _ACTIVE_STATUSES[1],
+                        ),
+                    ).fetchone()
+                    if existing is not None:
+                        stored.append(_row_to_entry(existing))
+                        continue
+                stored.append(self._insert_entry_on_conn(conn, item))
+            conn.commit()
+        return stored
+
     def enqueue_with_replay(
         self,
         entry: NewDurableOutboxEntry,
         admission: ReplayAdmission,
+        *,
+        extra_entries: Sequence[NewDurableOutboxEntry] = (),
     ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
-        """Atomically record ``admission`` and persist ``entry`` in one transaction (C24).
+        """Atomically record ``admission`` and persist ``entry`` (plus any ``extra_entries``) in one transaction (C24, C07).
 
         When ``admission`` is already present as a duplicate or conflict, no outbox row is
         written and ``None`` is returned alongside the ``ReplayStatus`` so a refusal retry
@@ -556,6 +598,8 @@ class Protocol1DurableOutboxRepository:
         def _apply(conn: Any) -> None:
             nonlocal stored
             stored = self._insert_entry_on_conn(conn, entry)
+            for extra_entry in extra_entries:
+                self._insert_entry_on_conn(conn, extra_entry)
 
         with self._connect() as conn:
             conn.begin_write()

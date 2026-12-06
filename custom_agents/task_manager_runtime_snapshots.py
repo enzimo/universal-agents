@@ -42,6 +42,7 @@ from storage.runtime_state_repository import (
     allows_unarchived_terminal_recovery,
 )
 from storage.thread_record_sql import ThreadRecordChanges
+from storage.work_ledger_sql import WorkLedgerChanges
 from custom_messages.enums import ProgressState, TaskActivityStage, TaskActivityType
 
 import json
@@ -231,6 +232,7 @@ class RuntimeSnapshotCoordinator:
         replay_admission: Optional[ReplayAdmission] = None,
         task_id: Optional[str] = None,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
         if not owner_agent_id:
@@ -253,6 +255,7 @@ class RuntimeSnapshotCoordinator:
                 deferred_admission_task_id,
                 replay_admission=replay_admission,
                 thread_changes=thread_changes,
+                work_ledger_changes=work_ledger_changes,
             )
         except RuntimeCustodyLost as lost:
             if lost.store is CustodyStore.TASK_RUNTIME and lost.lost_task_ids:
@@ -269,6 +272,7 @@ class RuntimeSnapshotCoordinator:
                             deferred_admission_task_id,
                             replay_admission=replay_admission,
                             thread_changes=thread_changes,
+                            work_ledger_changes=work_ledger_changes,
                         )
                     except Exception as retry_error:
                         self._note_failed_save(retry_error, handoff)
@@ -288,9 +292,17 @@ class RuntimeSnapshotCoordinator:
         *,
         replay_admission: Optional[ReplayAdmission] = None,
         thread_changes: Optional[ThreadRecordChanges] = None,
+        work_ledger_changes: Optional[WorkLedgerChanges] = None,
     ) -> Optional[ReplayStatus]:
         if not self.task_state.tasks:
-            self.runtime_state_store.clear_task_runtime(owner_agent_id)
+            if work_ledger_changes is not None and not work_ledger_changes.is_empty:
+                self.runtime_state_store.clear_task_runtime(
+                    owner_agent_id,
+                    team_id=self.identity.team_id,
+                    work_ledger_changes=work_ledger_changes,
+                )
+            else:
+                self.runtime_state_store.clear_task_runtime(owner_agent_id)
             self._holds_custody = False
             self._saved_task_ids = frozenset()
             return None
@@ -298,11 +310,29 @@ class RuntimeSnapshotCoordinator:
             handoff is not None and deferred_admission_task_id is not None
             and deferred_admission_task_id == handoff.admission_task_id
         )
+        effective_ledger_changes = work_ledger_changes
+        if (
+            effective_ledger_changes is None
+            and deferred_admission_task_id is not None
+            and deferred_admission_task_id in self.task_state.tasks
+            and deferred_admission_task_id not in self._saved_task_ids
+        ):
+            from custom_agents.work_ledger import build_admission_work_ledger_changes
+
+            admitted_info = self.task_state.tasks[deferred_admission_task_id]
+            parent_root_task_id = self._resolve_parent_root_task_id(admitted_info)
+            effective_ledger_changes = build_admission_work_ledger_changes(
+                admitted_info,
+                thread_changes=thread_changes,
+                parent_root_task_id=parent_root_task_id,
+            )
         extra_kwargs: dict[str, Any] = {}
         if schedule_admission is not None:
             extra_kwargs["schedule_admission"] = schedule_admission
         if thread_changes is not None and not thread_changes.is_empty():
             extra_kwargs["thread_changes"] = thread_changes
+        if effective_ledger_changes is not None and not effective_ledger_changes.is_empty:
+            extra_kwargs["work_ledger_changes"] = effective_ledger_changes
         if replay_admission is not None:
             status: ReplayStatus = self.runtime_state_store.admit_protocol1_task_runtime(
                 owner_agent_id=owner_agent_id,
@@ -335,6 +365,44 @@ class RuntimeSnapshotCoordinator:
         if handoff is not None and consume_message:
             handoff.committed = True
         return ReplayStatus.NEW if replay_admission is not None else None
+
+    def _resolve_parent_root_task_id(self, task_info: Any) -> Optional[str]:
+        """Resolve a child/recovery task's root_task_id from its parent chain or parent WorkLedger row (C15)."""
+
+        task = getattr(task_info, "task", None)
+        task_id = str(getattr(task, "task_id", "") or "").strip()
+        parent_id = (
+            self.task_state.subtask_to_parent_map.get(task_id)
+            or getattr(task, "parent_task_id", None)
+        )
+        if not parent_id:
+            return None
+        visited: set[str] = {task_id}
+        curr_id: Optional[str] = str(parent_id).strip()
+        last_ancestor: Optional[str] = curr_id
+        while curr_id and curr_id not in visited:
+            visited.add(curr_id)
+            last_ancestor = curr_id
+            parent_info = self.task_state.tasks.get(curr_id)
+            if parent_info is not None:
+                p1_root = getattr(parent_info, "protocol1_root_task_id", None)
+                if isinstance(p1_root, str) and p1_root.strip():
+                    return p1_root.strip()
+            if self.identity.team_id and self.identity.owner_agent_id:
+                get_task = getattr(self.runtime_state_store, "get_work_ledger_task", None)
+                if callable(get_task):
+                    parent_row = get_task(
+                        team_id=self.identity.team_id,
+                        owner_agent_id=self.identity.owner_agent_id,
+                        task_id=curr_id,
+                    )
+                    if parent_row is not None and parent_row.root_task_id:
+                        return str(parent_row.root_task_id)
+            next_parent = self.task_state.subtask_to_parent_map.get(curr_id)
+            if not next_parent and parent_info is not None:
+                next_parent = getattr(getattr(parent_info, "task", None), "parent_task_id", None)
+            curr_id = str(next_parent).strip() if next_parent else None
+        return last_ancestor
 
     def _note_failed_save(self, error: Exception, handoff: Optional[DeferredHandoff]) -> None:
         if handoff is not None:

@@ -314,6 +314,54 @@ def _enum_value(value: Any) -> str:
     return sanitize_single_line_metadata(getattr(value, "value", value), max_chars=80)
 
 
+QUESTION_CLOSED_REASON_DESCRIPTIONS: dict[str, str] = {
+    "answered_elsewhere": "This question was answered through another channel.",
+    "expired": "This question expired without an answer before its deadline.",
+    "withdrawn_by_guidance": "New guidance from the requester made this question unnecessary.",
+    "request_ended": "The parent request ended before this question was answered.",
+    "replaced": "This question was replaced by a newer question.",
+    "case_closed": "The related case or wait closed without an answer to this question.",
+}
+
+
+def render_question_closed_summary(
+    *,
+    question_id: str,
+    reason: str,
+    question_label: Optional[str] = None,
+    original_question: Optional[str] = None,
+) -> str:
+    """Render a strictly fenced ``question.closed`` notice for the waiting asker (A2).
+
+    Covers all 6 contract reasons and fences any quoted question text so untrusted content
+    cannot break prompt boundaries.
+    """
+
+    safe_reason = sanitize_single_line_metadata(reason, fallback="closed", max_chars=64)
+    explanation = QUESTION_CLOSED_REASON_DESCRIPTIONS.get(
+        safe_reason,
+        f"This question closed without an answer ({safe_reason}).",
+    )
+    ref_display = (
+        sanitize_single_line_metadata(question_label, max_chars=32)
+        if question_label
+        else sanitize_single_line_metadata(question_id, max_chars=128)
+    )
+    body_lines = [
+        f"Question {ref_display} ended without an answer (reason: {safe_reason}).",
+        explanation,
+        "Decide how to proceed without waiting further for an answer to this question.",
+    ]
+    if isinstance(original_question, str) and original_question.strip():
+        body_lines.append("")
+        body_lines.append("Original question:")
+        body_lines.append(original_question.strip()[:1000])
+    return render_fenced_message_content(
+        "\n".join(body_lines),
+        label="QUESTION CLOSED",
+    )
+
+
 def sanitize_history_summary_for_prompt(summary: str | None) -> str:
     raw = str(summary or "")
     prefix = "Task received and queued:"

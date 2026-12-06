@@ -186,6 +186,14 @@ tools:
       list_task_queue: read
       control_task_queue: write
 
+  - tool_id: fn:work_ledger
+    provider: work_ledger
+    display_name: Work ledger
+    description: Inspect your open tasks, subtasks, questions, attachments, reports, waits, and recent changes by short label.
+    tool_sets: [agent_runtime, standard]
+    functions:
+      inspect_work_ledger: read
+
   # Worker pools (owner's decision 2026-10-04): delegated tasks wait in their
   # worker type's shared queue and the runtime starts workers up to each pool
   # size. The team lead sees the queues and pools, sets pool sizes inside the

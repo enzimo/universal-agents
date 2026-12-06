@@ -44,7 +44,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Final, Mapping, Optional
+from typing import Any, Awaitable, Callable, Final, Mapping, Optional, Sequence
 
 from nats.errors import Error as NatsError
 from nats.errors import TimeoutError as NatsTimeoutError
@@ -767,6 +767,7 @@ class Protocol1DurableOutbox:
         tracestate: Optional[str] = None,
         next_attempt_at_utc: Optional[datetime] = None,
         signal_wakeup: bool = True,
+        extra_entries: Sequence[NewDurableOutboxEntry] = (),
     ) -> tuple[ReplayStatus, Optional[DurableOutboxEntry]]:
         new_entry = self._prepare_entry(
             kind=kind,
@@ -782,7 +783,11 @@ class Protocol1DurableOutbox:
             tracestate=tracestate,
             next_attempt_at_utc=next_attempt_at_utc,
         )
-        status, stored = self._repo.enqueue_with_replay(new_entry, replay_admission)
+        status, stored = self._repo.enqueue_with_replay(
+            new_entry,
+            replay_admission,
+            extra_entries=extra_entries,
+        )
         if stored is not None and signal_wakeup:
             self._signal_wakeup()
         return status, stored
@@ -1038,8 +1043,9 @@ class Protocol1DurableOutbox:
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
         delay_publish_until_utc: Optional[datetime] = None,
+        extra_entries: Sequence[NewDurableOutboxEntry] = (),
     ) -> tuple[ReplayStatus, Optional[PublishAttemptResult]]:
-        """Atomically record ``replay_admission`` and enqueue the entry, publishing only when NEW (C24)."""
+        """Atomically record ``replay_admission`` and enqueue the entry (plus ``extra_entries``), publishing only when NEW (C24, C07)."""
 
         now = self._clock()
         defer_publish = delay_publish_until_utc is not None and delay_publish_until_utc > now
@@ -1058,6 +1064,7 @@ class Protocol1DurableOutbox:
             tracestate=tracestate,
             next_attempt_at_utc=delay_publish_until_utc if defer_publish else None,
             signal_wakeup=False,
+            extra_entries=extra_entries,
         )
         if status is not ReplayStatus.NEW or entry is None:
             return status, None
@@ -1073,7 +1080,12 @@ class Protocol1DurableOutbox:
         completed_cleanly = False
         try:
             result = await self.publish_entry(entry.message_id)
-            completed_cleanly = result.published or result.expired
+            extra_ok = True
+            for extra in extra_entries:
+                extra_res = await self.publish_entry(extra.message_id)
+                if not (extra_res.published or extra_res.expired):
+                    extra_ok = False
+            completed_cleanly = (result.published or result.expired) and extra_ok
             return status, result
         finally:
             if not completed_cleanly:
@@ -1097,8 +1109,9 @@ class Protocol1DurableOutbox:
         tracestate: Optional[str] = None,
         delay_publish_until_utc: Optional[datetime] = None,
         replay_lookup: Optional[Callable[[ReplayKey], Optional[str]]] = None,
+        extra_entries: Sequence[NewDurableOutboxEntry] = (),
     ) -> tuple[ReplayStatus, Optional[PublishAttemptResult]]:
-        """Record ``replay_admission`` and enqueue+publish across shared or separate replay storage (F10 / ARC-1)."""
+        """Record ``replay_admission`` and enqueue+publish across shared or separate replay storage (F10 / ARC-1 / C07)."""
 
         if self.shares_storage(replay_ledger.settings):
             return await self.enqueue_and_publish_with_replay(
@@ -1115,6 +1128,7 @@ class Protocol1DurableOutbox:
                 traceparent=traceparent,
                 tracestate=tracestate,
                 delay_publish_until_utc=delay_publish_until_utc,
+                extra_entries=extra_entries,
             )
 
         existing_digest = (
@@ -1125,6 +1139,7 @@ class Protocol1DurableOutbox:
         now = self._clock()
         defer_publish = delay_publish_until_utc is not None and delay_publish_until_utc > now
         enqueued: Optional[DurableOutboxEntry] = None
+        extra_stored: list[DurableOutboxEntry] = []
         if existing_digest is None:
             enqueued = await asyncio.to_thread(
                 self._enqueue_entry,
@@ -1143,6 +1158,14 @@ class Protocol1DurableOutbox:
                 deduplicate_unsent=True,
                 signal_wakeup=False,
             )
+            for extra in extra_entries:
+                extra_stored.append(
+                    await asyncio.to_thread(
+                        self._repo.enqueue,
+                        extra,
+                        deduplicate_unsent=True,
+                    )
+                )
         status = await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         if status is not ReplayStatus.NEW or enqueued is None:
             return status, None
@@ -1158,7 +1181,12 @@ class Protocol1DurableOutbox:
         completed_cleanly = False
         try:
             publish_result = await self.publish_entry(enqueued.message_id)
-            completed_cleanly = publish_result.published or publish_result.expired
+            extra_ok = True
+            for stored_extra in extra_stored:
+                extra_res = await self.publish_entry(stored_extra.message_id)
+                if not (extra_res.published or extra_res.expired):
+                    extra_ok = False
+            completed_cleanly = (publish_result.published or publish_result.expired) and extra_ok
             return status, publish_result
         finally:
             if not completed_cleanly:

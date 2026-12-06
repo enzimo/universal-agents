@@ -11,6 +11,7 @@ every change) and see or stop the delegated tasks of its current request.
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any
@@ -19,6 +20,8 @@ from strands import tool
 
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
+
+logger = logging.getLogger(__name__)
 
 _EXPLANATION = {
     "tasks_waiting": "Delegated tasks in the type's queue that no worker has taken yet.",
@@ -346,11 +349,28 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
     """
 
     from custom_agents.delegated_work_runtime import stop_delegated_task
+    from custom_agents.label_intent import LabelIntentError, resolve_target_reference
+    from custom_agents.work_ledger import LABEL_KIND_SUBTASK
     from custom_messages.enums import ProgressState
 
     agent = _agent()
     if not reason.strip():
         return _error("Give a reason.")
+    try:
+        task_id = resolve_target_reference(
+            agent,
+            task_id,
+            expected_kind=LABEL_KIND_SUBTASK,
+            require_open=True,
+        )
+    except LabelIntentError as exc:
+        return json.dumps(
+            {
+                "error": str(exc),
+                "code": exc.code,
+                "valid_labels": list(exc.valid_labels),
+            }
+        )
     root, error = await _current_request(agent)
     if error:
         return _error(error)
@@ -397,6 +417,44 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
         )
     )
     await run(manager.bubble_subtask_result, parent_id, task_id)
+    # C31: Mark the S label cancelled and close any open owed_question waits for this child subtask.
+    from custom_agents.label_intent import work_ledger_for_agent
+    from storage.work_ledger_sql import (
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+    )
+
+    ledger = work_ledger_for_agent(agent)
+    if ledger is not None:
+        await run(
+            partial(
+                ledger.apply_changes,
+                WorkLedgerChanges(
+                    label_updates=(
+                        WorkLedgerLabelStateUpdate(
+                            task_id=parent_id,
+                            label_kind=LABEL_KIND_SUBTASK,
+                            record_id=task_id,
+                            state="cancelled",
+                            metadata_patch={"cancel_reason": reason.strip()},
+                            now=now,
+                        ),
+                    ),
+                    wait_closes=(
+                        WorkLedgerWaitClose(
+                            wait_id=None,
+                            wait_kind="owed_question",
+                            child_task_id=task_id,
+                            state="cancelled",
+                            summary=f"Subtask cancelled: {reason.strip()}"[:300],
+                            now=now,
+                        ),
+                    ),
+                ),
+                durable=True,
+            )
+        )
     reached = await stop_delegated_task(agent, parent_task_id=parent_id, subtask_info=info, reason=reason.strip())
     return json.dumps({"task_id": task_id, "status": "cancelled", "worker_told": reached})
 

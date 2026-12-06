@@ -73,6 +73,11 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     TeamCustodyRepository,
 )
+from team_services.ledger_facts import (
+    TeamLedgerFactPublisher,
+    access_decided_fact,
+    normalize_fact_id,
+)
 from team_services.people import GATEWAY_ROLE
 from team_services.wire_helpers import utc, valid_agent_id, valid_record_id
 
@@ -479,6 +484,7 @@ class TeamAccessDecisionService:
         holder_agent_id: str,
         decision_body: Mapping[str, Any],
         delay_publish_until_utc: Optional[datetime] = None,
+        delegator_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
         audience = {
             "installation": installation,
@@ -491,6 +497,21 @@ class TeamAccessDecisionService:
             "task_id": task_id,
             "holder_agent_id": holder_agent_id,
         }
+        extra_entries: tuple[Any, ...] = ()
+        if delegator_agent_id and delegator_agent_id != holder_agent_id:
+            decision_state = str((decision_body.get("status") or {}).get("state") or "")
+            if decision_state in ("handed_down", "granted", "denied", "withdrawn", "refused"):
+                fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+                fact_entry = fact_pub.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=delegator_agent_id,
+                    fact_id=normalize_fact_id("access_decided", request_id, decision_state),
+                    task_id=task_id,
+                    fact=access_decided_fact(request_id=request_id, status=decision_state),
+                )
+                if fact_entry is not None:
+                    extra_entries = (fact_entry,)
 
         status, publish_result = await outbox.enqueue_and_publish_with_replay_ledger(
             replay_ledger=self._replay_ledger,
@@ -503,6 +524,7 @@ class TeamAccessDecisionService:
             authority=None,
             correlation=correlation,
             delay_publish_until_utc=delay_publish_until_utc,
+            extra_entries=extra_entries,
         )
 
         if status is ReplayStatus.NEW:
@@ -693,6 +715,15 @@ class TeamAccessDecisionService:
             )
             raise DeferDelivery(delay_seconds=1.0, reason="team_services_outbox_unavailable")
 
+        custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, task_id)
+        delegator_agent_id: Optional[str] = None
+        if (
+            custody_row is not None
+            and custody_row.requester_target == "agent"
+            and custody_row.requester_id
+        ):
+            delegator_agent_id = valid_agent_id(custody_row.requester_id)
+
         return await self._enqueue_access_decision(
             delivery,
             outbox=outbox,
@@ -701,7 +732,135 @@ class TeamAccessDecisionService:
             task_id=task_id,
             holder_agent_id=holder_agent_id,
             decision_body=decision_body,
+            delegator_agent_id=delegator_agent_id,
         )
+
+    async def deliver_lead_withdrawal(
+        self,
+        request: AccessRequestV1,
+        *,
+        lead_agent_id: str,
+    ) -> int:
+        """Enqueue signed ``access.decision(withdrawn, by='lead')`` and ``ledger.fact(access_decided)`` atomically (A4, C06, C07)."""
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        if outbox is None or not installation:
+            self._logger.error(
+                "Cannot deliver access.decision/ledger.fact after lead withdrawal because outbox or installation is unavailable. "
+                "event=team_access_withdraw_outbox_unavailable team=%s request_id=%s",
+                self._team_id,
+                request.request_id,
+            )
+            raise RuntimeError(
+                f"Cannot deliver lead access withdrawal for {request.request_id!r}: outbox or installation is unavailable."
+            )
+        unclaimed_task_id: Optional[str] = None
+        try:
+            resolved = await self._resolve_waiting_holder(request)
+        except DeferDelivery as exc:
+            # C34: Do not drop access.decision when the task is QUEUED or HANDED_BACK; persist a
+            # durable pending-withdrawal marker so TeamCustodyService.handle_task_claimed delivers
+            # access.decision(withdrawn, by='lead') atomically the moment a holder claims the task.
+            unclaimed_task_id = valid_record_id(request.task_id) if request.task_id else None
+            self._logger.info(
+                "Waiting task for withdrawn access request is currently unclaimed; persisting durable pending delivery until next claim. "
+                "event=team_access_withdraw_holder_deferred team=%s request_id=%s task_id=%s reason=%s",
+                self._team_id,
+                request.request_id,
+                unclaimed_task_id or "-",
+                exc.reason,
+            )
+            resolved = None
+
+        entries_to_commit: list[Any] = []
+        task_id_for_fact = valid_record_id(request.task_id) if request.task_id else None
+        if resolved is None and unclaimed_task_id is not None:
+            raced_holder = await asyncio.to_thread(
+                self._custody_repository.record_pending_access_withdrawal,
+                team_id=self._team_id,
+                access_request_id=request.request_id,
+                task_id=unclaimed_task_id,
+                lead_agent_id=lead_agent_id,
+            )
+            if raced_holder:
+                valid_raced = valid_agent_id(raced_holder)
+                if valid_raced is not None:
+                    self._logger.info(
+                        "Custody was claimed concurrently before pending withdrawal insert; delivering access.decision immediately. "
+                        "event=team_access_withdraw_raced_claim_resolved team=%s request_id=%s task_id=%s holder=%s",
+                        self._team_id,
+                        request.request_id,
+                        unclaimed_task_id,
+                        valid_raced,
+                    )
+                    resolved = (unclaimed_task_id, valid_raced)
+        if resolved is not None:
+            task_id, holder_agent_id = resolved
+            task_id_for_fact = task_id
+            decision_body: dict[str, Any] = {
+                "request_id": request.request_id,
+                "task_id": task_id,
+                "status": {"state": "withdrawn", "by": "lead"},
+            }
+            entries_to_commit.append(
+                outbox.prepare_entry(
+                    kind=ACCESS_DECISION_KIND,
+                    team=self._team_id,
+                    body=decision_body,
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "agent",
+                        "id": holder_agent_id,
+                    },
+                    agent=None,
+                    authority=None,
+                    correlation={
+                        "request_id": request.request_id,
+                        "task_id": task_id,
+                        "holder_agent_id": holder_agent_id,
+                    },
+                )
+            )
+        valid_lead = valid_agent_id(lead_agent_id)
+        if valid_lead is not None:
+            fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+            fact_entry = fact_pub.prepare_entry(
+                outbox,
+                installation=installation,
+                recipient_agent_id=valid_lead,
+                fact_id=normalize_fact_id("access_decided", request.request_id, "withdrawn"),
+                task_id=task_id_for_fact,
+                fact=access_decided_fact(request_id=request.request_id, status="withdrawn"),
+            )
+            if fact_entry is not None:
+                entries_to_commit.append(fact_entry)
+
+        if not entries_to_commit:
+            return 0
+        stored_entries = await asyncio.to_thread(
+            outbox.repository.enqueue_many,
+            entries_to_commit,
+            deduplicate_unsent=True,
+        )
+        publish_entry = getattr(outbox, "publish_entry", None)
+        if callable(publish_entry):
+            for stored in stored_entries:
+                try:
+                    await publish_entry(stored.message_id)
+                except Exception as exc:
+                    self._logger.warning(
+                        "Immediate publish failed after atomic access.withdraw outbox commit; drainer will retry. "
+                        "event=team_access_withdraw_publish_deferred team=%s request_id=%s message_id=%s error=%s",
+                        self._team_id,
+                        request.request_id,
+                        stored.message_id,
+                        exc,
+                    )
+        else:
+            outbox.signal_wakeup()
+        return len(stored_entries)
 
 
 __all__ = [
