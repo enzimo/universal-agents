@@ -12,7 +12,6 @@ from collections.abc import Callable
 from assistant_gateway.domain.request_state import (
     PendingQueryStatus,
     REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
-    REQUEST_STATUS_WAITING_FOR_STEERING,
     RUN_STATE_RUNNING,
     TOOL_SETUP_RESULT_UNSENT,
     TOOL_SETUP_STATUS_WAITING,
@@ -33,7 +32,6 @@ from storage.retention_runner import (
 LEGACY_ACTIVE_REQUEST_STATUSES: tuple[str, ...] = (
     "queued",
     "in_progress",
-    REQUEST_STATUS_WAITING_FOR_STEERING,
     REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
 )
 

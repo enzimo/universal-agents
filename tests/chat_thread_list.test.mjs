@@ -140,7 +140,7 @@ test("a row's second line is the waiting reason, else the latest message with wh
   assert.deepEqual(threadDetail(thread("c", { lastMessage: { role: "user", text: "Thanks" } }), "Ava"),
     { kind: "message", text: "You: Thanks" });
   assert.equal(threadDetail(thread("d"), "Ava"), null);
-  for (const reason of ["question", "reply", "setup", "credential"]) {
+  for (const reason of ["question", "setup", "credential"]) {
     // Short enough to fit the row's second line beside part 2's agent trail (C24).
     assert.ok(NEEDS_YOU_LABELS[reason].length <= 28, reason);
     assert.ok(NEEDS_YOU_DESCRIPTIONS[reason].endsWith("."), reason);

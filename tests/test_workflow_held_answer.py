@@ -386,16 +386,19 @@ def test_the_queue_runs_the_held_task_again_with_its_note_and_the_guidance_sent_
     async def scenario() -> None:
         assert await agent._check_and_process_next_task()
         _assert_held_to_run_again(manager, agent, task.task_id, workflow.workflow_id)
-        await task_steering_runtime.handle_task_steering_message(
+        async def _no_files(*_args, **_kwargs):
+            return []
+
+        await task_steering_runtime.apply_person_task_steer(
             agent,
-            TaskSteering(
-                steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-                target_task_id=task.task_id,
+            task_info=manager.get_task_info(task.task_id),
+            decoded=SimpleNamespace(
+                steer_id="guidance_prices",
                 guidance_text="Also check the price of the .test domain.",
-                idempotency_key="guidance_prices",
+                attachments=(),
+                replied_message=None,
             ),
-            MessageHeader(from_agent_id="gateway"),
-            MessageMeta(msg_correlation_id="corr_prices", conversation_id="conv_prices"),
+            keep_files=_no_files,
         )
         assert await agent._check_and_process_next_task()  # the same task, at once
         assert not await agent._check_and_process_next_task()

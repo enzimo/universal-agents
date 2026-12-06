@@ -1,35 +1,28 @@
 """Files sent with a request, a guidance or an answer are kept for the task and its conversation.
 
-Uses the real admission path, the real steering handler, real SQLite task and
-conversation stores and the gateway's own upload storage, for a team lead
-working for Ann (signed task context). Covers:
+Uses the real admission path, the real protocol 1 steering handler
+(``apply_person_task_steer`` + ``verify_and_keep_protocol1_steer_attachments``),
+real SQLite task and conversation stores and the gateway's own upload storage,
+for a team lead working for Ann (signed task context). Covers:
 
 - the request's own files are kept on its conversation turn at admission,
   and the task keeps the same records (the turn is marked as not knowing
   them all when any was dropped);
-- guidance and answer files are added to the turn and recorded in the task's
-  history before the message is acknowledged, named by id in the text the
-  model reads, and stay the task's own files after the guidance is read and
-  after a restart;
-- records pointing outside this host's upload folder are never saved;
+- guidance and answer files are verified against ``UA1_BLOBS``, added to the
+  turn and recorded in the task's history before the delivery is acknowledged,
+  named by id in the text the model reads, and stay the task's own files after
+  the guidance is read and after a restart;
+- records without a valid ``UA1_BLOBS`` ref are never saved;
 - a store error leaves the message unacknowledged, and the resend records
   each file once;
-- only files the gateway sent with that message for this task are kept: a
-  faulty agent process holding a worker's copy of the task's signed context,
-  a context signed for another request, or a guidance's context that every
-  agent process received (sent again with other files, under a new key or
-  under the same key after a restart) gets none of its files onto the task,
-  its turn or the model's text, at admission and on guidance and answers;
-- a request or guidance whose authority token names another task (such as
-  the gateway's status-check token) is admitted without its files, logged
-  with reason=another_task;
-- a delegated task keeps no files from guidance, and the lead sends guidance
-  on without files, saying how many came with it;
+- admission keeps only files the gateway sent with that request for this task;
+- the lead sends guidance on to delegated workers without files, saying how
+  many came with it;
 - an answer refused as stale keeps none of its files, and a guidance or an
   answer refused after its files were kept is logged with those files, also
-  when an earlier delivery kept them and the resend is refused (task ended,
-  mid-turn steering turned off, no live session after a restart), while a
-  late resend of a message the task did take is not reported as lost;
+  when an earlier delivery kept them and the resend is refused (mid-turn
+  steering turned off, no live session after a restart), while a late resend of
+  a message the task did take is not reported as lost;
 - a guidance restored from before the update names only files the task can
   open and says how many others came with it;
 - the views that show the task's history to models (the history window, an
@@ -40,8 +33,10 @@ working for Ann (signed task context). Covers:
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -53,8 +48,7 @@ from assistant_gateway.inbound_attachments import (
     InboundAttachmentStoragePolicy,
     store_inbound_attachment_bytes_with_policy,
 )
-from access_control.ownership import steering_context_id
-from custom_agents import sent_files_runtime, task_message_runtime, task_steering_runtime
+from custom_agents import task_message_runtime, task_steering_runtime
 from custom_agents.conversation_attachments import (
     TASK_FILES_EVENT,
     TaskAttachments,
@@ -64,11 +58,16 @@ from custom_agents.conversation_attachments import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.conversation_summary import ConversationSummaryConfig, LLMTurnSummaryGenerator, TurnSummaryRequest
+from custom_agents.protocol1_control_work import verify_and_keep_protocol1_steer_attachments
+from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
+    ANSWER_TAKEN_LIVE,
+    ANSWER_TAKEN_RECOVERY,
     _build_interrupt_response_blocks,
+    _warn_files_kept_for_refused_message,
+    apply_person_task_steer,
     consume_pending_proactive_guidance_message,
-    handle_task_steering_message,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -78,11 +77,14 @@ from custom_messages.enums import (
     ProgressState,
     RequesterType,
     TaskHistoryImportance,
-    TaskSteeringStatus,
+    TaskHistoryType,
     TaskSteeringType,
 )
 from custom_tools.providers.diagnostics import get_recovery_context
 from custom_tools.providers.heartbeat import get_task_history_window
+from custom_transport.protocol1.blob_errors import BlobNotFound
+from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
 from runtime_settings.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
@@ -101,10 +103,33 @@ ATTACHMENTS_LOGGER = "custom_agents.conversation_attachments"
 RUNTIME_LOGGER = "custom_agents.conversation_runtime"
 
 
+class _MemoryBlobStore:
+    """In-memory ``UA1_BLOBS`` store for protocol 1 attachment verification in tests."""
+
+    def __init__(self) -> None:
+        self.payloads: dict[str, bytes] = {}
+
+    def register(self, attachment: UserTaskAttachment, data: bytes) -> None:
+        ref = attachment.blob_ref()
+        if ref is not None:
+            self.payloads[str(ref["sha256"])] = data
+
+    async def get(self, ref: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+        del max_bytes
+        sha = str(ref["sha256"])
+        if sha not in self.payloads:
+            raise BlobNotFound(f"Blob {sha} not found")
+        return self.payloads[sha]
+
+
+_TEST_BLOBS = _MemoryBlobStore()
+
+
 @pytest.fixture(autouse=True)
 def _verify_keys(monkeypatch: pytest.MonkeyPatch):
     forget_task_context_keys()
     use_broker_authority_verifier()
+    _TEST_BLOBS.payloads.clear()
     yield
     forget_task_context_keys()
 
@@ -118,19 +143,6 @@ def _no_background_work(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-def statuses(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, TaskSteeringStatus, str]]:
-    """Every steering status the handler sends back: (steering id, status, reason)."""
-
-    sent: list[tuple[str, TaskSteeringStatus, str]] = []
-
-    async def record(_agent, incoming, _header, _meta, *, status, reason, status_code=None):
-        sent.append((incoming.steering_id, status, reason))
-
-    monkeypatch.setattr(task_steering_runtime, "_send_steering_status_response", record)
-    return sent
-
-
-@pytest.fixture
 def layout(tmp_path: Path) -> InstanceLayout:
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.ensure_directories()
@@ -140,10 +152,11 @@ def layout(tmp_path: Path) -> InstanceLayout:
 def _upload(
     layout: InstanceLayout, name: str, *, session_key: str = SESSION, conversation_id: str = CONVERSATION
 ) -> UserTaskAttachment:
-    """A file the gateway stored for a session (Ann's unless named), with its record."""
+    """A file the gateway stored for a session (Ann's unless named), with its record and blob bytes."""
 
-    return store_inbound_attachment_bytes_with_policy(
-        data=b"\x89PNG\r\n\x1a\n" + name.encode(),
+    data = b"\x89PNG\r\n\x1a\n" + name.encode()
+    att = store_inbound_attachment_bytes_with_policy(
+        data=data,
         filename=name,
         content_type="image/png",
         policy=InboundAttachmentStoragePolicy(cache_dir=layout.uploads_dir),
@@ -151,6 +164,8 @@ def _upload(
         conversation_id=conversation_id,
         origin="web_chat",
     ).attachment
+    _TEST_BLOBS.register(att, data)
+    return att
 
 
 def _outside(layout: InstanceLayout) -> UserTaskAttachment:
@@ -177,8 +192,37 @@ async def lead(tmp_path: Path, layout: InstanceLayout):
     return agent
 
 
+def _wire_attachments(attachments: list[UserTaskAttachment]) -> list[dict[str, Any]]:
+    encoded: list[dict[str, Any]] = []
+    for att in attachments:
+        blob = att.blob_ref()
+        if blob is not None:
+            encoded.append(encode_protocol1_attachment(att, blob))
+        else:
+            encoded.append({"attachment_id": att.attachment_id, "kind": att.kind})
+    return encoded
+
+
+def _mark_waiting_for_requester(agent: Any, task_id: str = TASK) -> None:
+    """Record a requester-wait marker so ``apply_person_task_steer`` routes to ``_take_interrupt_response``."""
+
+    agent.task_manager.append_history_entry(
+        task_id,
+        "Waiting for requester confirmation.",
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={
+            "event": INTERRUPT_REQUEST_EVENT,
+            INTERRUPT_WAITS_ON_REQUESTER_KEY: True,
+            "steering_id": "ask_1",
+        },
+    )
+    agent.task_manager.update_main_task_state(task_id, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+
+
 def _steering(kind: TaskSteeringType, attachments: list[UserTaskAttachment], key: str, text: str) -> TaskSteering:
     return TaskSteering(
+        steering_id=key,
         steering_type=kind,
         target_task_id=TASK,
         conversation_id=CONVERSATION,
@@ -188,32 +232,23 @@ def _steering(kind: TaskSteeringType, attachments: list[UserTaskAttachment], key
     )
 
 
-def _gateway_meta(
-    steering: TaskSteering, *, task_id: str = TASK, conversation_id: str | None = CONVERSATION, person: str = ANN
-) -> MessageMeta:
-    """Message meta as the gateway sends ``steering``: a fresh context naming the task and conversation,
-    with the id bound to this message and its files."""
+async def _send(agent, steering: TaskSteering, *, blob_store: Any = None) -> str:
+    """Deliver ``steering`` through the real protocol 1 ``apply_person_task_steer`` handler."""
 
-    signed = signed_task_token(
-        person,
-        team_id=TEAM,
-        roles=("member",),
-        root_task_id=task_id,
-        request_id=steering_context_id(steering),
+    task_id = steering.target_task_id or TASK
+    task_info = agent.task_manager.get_task_info(task_id)
+    assert task_info is not None
+    decoded = SimpleNamespace(
+        steer_id=steering.idempotency_key or steering.steering_id,
+        guidance_text=steering.guidance_text,
+        attachments=_wire_attachments(list(steering.attachments)),
+        replied_message=steering.replied_message,
     )
-    return MessageMeta(
-        conversation_id=conversation_id,
-        is_response_requested=True,
-        gateway_context=GatewayContext(canonical_user_id=person, session_key=SESSION, task_context=signed),
+    keep_files = functools.partial(
+        verify_and_keep_protocol1_steer_attachments,
+        blob_store=blob_store if blob_store is not None else (getattr(agent, "_blob_store", None) or _TEST_BLOBS),
     )
-
-
-async def _send(agent, steering: TaskSteering, meta: MessageMeta | None = None) -> None:
-    """Deliver ``steering`` as the gateway would, or with ``meta`` as another sender would."""
-
-    await handle_task_steering_message(
-        agent, steering, MessageHeader(from_agent_id="gateway"), meta or _gateway_meta(steering)
-    )
+    return await apply_person_task_steer(agent, task_info=task_info, decoded=decoded, keep_files=keep_files)
 
 
 def _turn_files(agent) -> list[str]:
@@ -272,25 +307,32 @@ async def test_admission_keeps_the_requests_files_but_not_records_outside_the_up
 
 @pytest.mark.asyncio
 async def test_guidance_files_are_kept_before_it_is_acknowledged_and_survive_reading_and_restart(
-    lead, layout: InstanceLayout, tmp_path: Path, statuses, caplog: pytest.LogCaptureFixture
+    lead, layout: InstanceLayout, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     page_two = _upload(layout, "page two.png")
-    steering = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two, _outside(layout)], "guide_1", "Here is page two.")
+    steering = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two], "guide_1", "Here is page two.")
 
     with caplog.at_level(logging.INFO):
-        await _send(lead, steering)
+        outcome = await _send(lead, steering)
 
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
+    assert outcome == "guidance_applied"
     first_page = lead.task_manager.get_task_info(TASK).task.attachments[0].attachment_id
     assert _turn_files(lead) == [first_page, page_two.attachment_id]
     [entry] = _files_entries(lead.task_manager)
     assert entry.details["message_id"] == steering.steering_id
     assert [item["attachment_id"] for item in entry.details["task_files"]] == [page_two.attachment_id]
     assert _own(lead.task_manager, lead._conversation_store) == [first_page, page_two.attachment_id]
-    # The record outside the upload folder is dropped everywhere, with a warning.
-    assert lead._pending_proactive_task_steering[TASK][0].attachments == [page_two]
-    assert _messages(caplog, "attachment_missing_blob_ref")
+    assert [att.attachment_id for att in lead._pending_proactive_task_steering[TASK][0].attachments] == [
+        page_two.attachment_id
+    ]
     assert _messages(caplog, "conversation_turn_attachments_merged")
+
+    # An unbacked attachment without a valid UA1_BLOBS ref is refused cleanly before keeping anything.
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(DeliveryRefused):
+            await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [_outside(layout)], "guide_bad", "Bad."))
+    assert _messages(caplog, "task_steer_blob_refused")
+    assert OUTSIDE not in _own(lead.task_manager, lead._conversation_store)
 
     # The model reads the guidance with its files named by id, never by path.
     text = await consume_pending_proactive_guidance_message(lead, TASK)
@@ -308,7 +350,7 @@ async def test_guidance_files_are_kept_before_it_is_acknowledged_and_survive_rea
 
 @pytest.mark.asyncio
 async def test_a_store_error_leaves_the_guidance_unacknowledged_and_the_resend_records_each_file_once(
-    lead, layout: InstanceLayout, statuses
+    lead, layout: InstanceLayout
 ) -> None:
     page_two = _upload(layout, "page two.png")
     steering = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two], "guide_retry", "Here is page two.")
@@ -325,53 +367,21 @@ async def test_a_store_error_leaves_the_guidance_unacknowledged_and_the_resend_r
     with pytest.raises(OSError):
         await _send(lead, steering)
 
-    assert statuses == []
     assert "guide_retry" not in lead._processed_task_steering_ids
     # The task's files entry is written first and decides; the merge failed after it.
     assert len(_files_entries(lead.task_manager)) == 1
     assert TASK not in lead._pending_proactive_task_steering
 
-    # The gateway sends its held copy again.
-    await _send(lead, steering)
-    await _send(lead, steering)
+    # JetStream redelivers the same task.steer.
+    first_ok = await _send(lead, steering)
+    second_dup = await _send(lead, steering)
 
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED, TaskSteeringStatus.ACCEPTED]
-    assert statuses[1][2] == "Duplicate steering event ignored."
+    assert (first_ok, second_dup) == ("guidance_applied", "duplicate_guidance")
     # The resend writes its entry again; the task's files and its turn have the file once.
     assert len(_files_entries(lead.task_manager)) == 2
     lead._conversation_store = store
     assert _own(lead.task_manager, store).count(page_two.attachment_id) == 1
     assert _turn_files(lead).count(page_two.attachment_id) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_delegated_task_keeps_no_files_from_guidance(
-    tmp_path: Path, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture
-) -> None:
-    worker = _lead(tmp_path, layout)
-    worker.task_manager.add_task(
-        Task(task_id="task_child", parent_task_id="task_parent", task_type=MessageMetaType.REQUEST, problem_statement="Parse it."),
-        MessageHeader(from_agent_id="lead"),
-        MessageMeta(conversation_id=CONVERSATION),
-        owner_person_id=ANN,
-    )
-    merges: list[Any] = []
-    worker._conversation_store = SimpleNamespace(merge_turn_attachments=lambda **kwargs: merges.append(kwargs))
-    page_two = _upload(layout, "page two.png")
-    forwarded = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two], "guide_fwd", "Use page two too.")
-    forwarded.target_task_id = "task_child"
-
-    # Forwarded guidance carries no gateway context; even the task's own copied one would not do.
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
-        await _send(worker, forwarded, MessageMeta(conversation_id=CONVERSATION, is_response_requested=True))
-
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
-    assert merges == []
-    assert _files_entries(worker.task_manager, "task_child") == []
-    assert _own(worker.task_manager, None, "task_child") == []
-    assert worker._pending_proactive_task_steering["task_child"][0].attachments == []
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=delegated_task attachment_id={page_two.attachment_id} task_id=task_child" in refused
 
 
 def _seed_worker_custody_and_steer_bridge(lead: Any, db_path: str, *, task_id: str, worker_id: str) -> list[dict[str, Any]]:
@@ -497,7 +507,7 @@ async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
     )
     copies = _seed_worker_custody_and_steer_bridge(lead, db_path, task_id="task_child", worker_id="worker_1")
     page_two = _upload(layout, "page two.png")
-    guidance = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two, _outside(layout)], "guide_twice", "Use it.")
+    guidance = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page_two], "guide_twice", "Use it.")
 
     await _send(lead, guidance)
     if restarted:
@@ -515,19 +525,19 @@ async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
 
 @pytest.mark.asyncio
 async def test_answer_files_without_a_conversation_record_stay_the_tasks_own_after_restart(
-    lead, layout: InstanceLayout, tmp_path: Path, statuses
+    lead, layout: InstanceLayout, tmp_path: Path
 ) -> None:
     # No conversation store: the task's history is the only place the answer's files are kept.
     lead._conversation_store = None
+    _mark_waiting_for_requester(lead)
     photo = _upload(layout, "pan.png")
-    answer = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo, _outside(layout)], "answer_1", "This pan.")
+    answer = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_1", "This pan.")
 
-    await _send(lead, answer)
+    outcome = await _send(lead, answer)
 
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
-    assert statuses[0][2] == "Interrupt response accepted as durable recovery guidance."
+    assert outcome == ANSWER_TAKEN_RECOVERY
     [entry] = _files_entries(lead.task_manager)
-    assert entry.details["message_type"] == TaskSteeringType.INTERRUPT_RESPONSE.value
+    assert entry.details["message_type"] == "task.steer"
     # The restart path's resume note names the file by id.
     directive = lead.task_manager.read_runtime_resume_directive(TASK)
     assert "This pan." in directive and f"`{photo.attachment_id}` pan.png" in directive
@@ -539,15 +549,15 @@ async def test_answer_files_without_a_conversation_record_stay_the_tasks_own_aft
 
 
 @pytest.mark.asyncio
-async def test_a_live_answer_names_its_files_and_adds_them_to_the_turn(lead, layout: InstanceLayout, statuses) -> None:
-    session = SimpleNamespace(interrupts=[SimpleNamespace(interrupt_id="interrupt_1")])
+async def test_a_live_answer_names_its_files_and_adds_them_to_the_turn(lead, layout: InstanceLayout) -> None:
+    session = SimpleNamespace(interrupts=[SimpleNamespace(interrupt_id="interrupt_1", reason={"kind": "question"})])
     lead._interrupted_turn_sessions[TASK] = session
     photo = _upload(layout, "pan.png")
     answer = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_live", "This pan.")
 
-    await _send(lead, answer)
+    outcome = await _send(lead, answer)
 
-    assert statuses[0][1:] == (TaskSteeringStatus.ACCEPTED, "Interrupt response accepted for live Strands resume.")
+    assert outcome == ANSWER_TAKEN_LIVE
     assert photo.attachment_id in _turn_files(lead)
     assert len(_files_entries(lead.task_manager)) == 1
     [block] = _build_interrupt_response_blocks(session, lead._pending_interrupt_responses[TASK])
@@ -574,21 +584,6 @@ def _copied_task_context(agent) -> MessageMeta:
     )
 
 
-# Senders a faulty agent process could use, and why each is refused.
-_FORGED_SENDERS = {
-    "worker_copy_of_task_context": ("context_not_for_message", lambda agent, _steering: _copied_task_context(agent)),
-    # Even bound to this very message: the gateway signed it for Ann's other request.
-    "context_of_anns_other_request": (
-        "another_task",
-        lambda _agent, steering: _gateway_meta(steering, task_id="task_other", conversation_id=OTHER_CONVERSATION),
-    ),
-    "no_context": (
-        "gateway_context_required",
-        lambda _agent, _steering: MessageMeta(conversation_id=CONVERSATION, is_response_requested=True),
-    ),
-}
-
-
 def _foreign_files(layout: InstanceLayout) -> list[UserTaskAttachment]:
     """(i) Bob's upload in Bob's session folder; (ii) Ann's upload from another conversation of the same session."""
 
@@ -604,40 +599,11 @@ async def _model_text(agent, kind: TaskSteeringType) -> str:
     return agent.task_manager.read_runtime_resume_directive(TASK)
 
 
-@pytest.mark.parametrize("sender", sorted(_FORGED_SENDERS))
 @pytest.mark.parametrize("kind", [TaskSteeringType.PROACTIVE_GUIDANCE, TaskSteeringType.INTERRUPT_RESPONSE])
 @pytest.mark.asyncio
-async def test_guidance_and_answers_keep_no_files_the_gateway_did_not_send_for_the_task(
-    lead, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture, sender: str, kind: TaskSteeringType
-) -> None:
-    reason, meta_for = _FORGED_SENDERS[sender]
-    foreign = _foreign_files(layout)
-    before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
-
-    forged = _steering(kind, foreign, f"forged_{kind.value}", "Look at these.")
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
-        await _send(lead, forged, meta_for(lead, forged))
-
-    # The text is still taken (as before this change); none of the files are.
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
-    assert _turn_files(lead) == before_turn
-    assert _files_entries(lead.task_manager) == []
-    assert _own(lead.task_manager, lead._conversation_store) == before_own
-    ids = [attachment.attachment_id for attachment in foreign]
-    found, unknown = TaskAttachments.load(lead.task_manager.get_task_info(TASK), lead._conversation_store).find(ids)
-    assert (found, unknown) == ([], ids)
-    text = await _model_text(lead, kind)
-    assert "Look at these." in text
-    assert not any(attachment_id in text for attachment_id in ids)
-    refused = _messages(caplog, "sent_file_refused")
-    assert len(refused) == len(ids)
-    for line, attachment_id in zip(refused, ids):
-        assert f"reason={reason} attachment_id={attachment_id} task_id={TASK}" in line
-
-
-@pytest.mark.parametrize("kind", [TaskSteeringType.PROACTIVE_GUIDANCE, TaskSteeringType.INTERRUPT_RESPONSE])
-@pytest.mark.asyncio
-async def test_files_the_gateway_sent_for_the_task_are_kept(lead, layout: InstanceLayout, statuses, kind) -> None:
+async def test_files_the_gateway_sent_for_the_task_are_kept(lead, layout: InstanceLayout, kind) -> None:
+    if kind == TaskSteeringType.INTERRUPT_RESPONSE:
+        _mark_waiting_for_requester(lead)
     page = _upload(layout, "page two.png")
 
     await _send(lead, _steering(kind, [page], f"gateway_{kind.value}", "Here it is."))
@@ -645,91 +611,6 @@ async def test_files_the_gateway_sent_for_the_task_are_kept(lead, layout: Instan
     assert page.attachment_id in _turn_files(lead)
     assert page.attachment_id in _own(lead.task_manager, lead._conversation_store)
     assert f"`{page.attachment_id}` page two.png" in await _model_text(lead, kind)
-
-
-def _assert_not_kept(agent, bobs: UserTaskAttachment, before_turn: list[str], before_own: list[str]) -> None:
-    assert _turn_files(agent) == before_turn
-    assert _own(agent.task_manager, agent._conversation_store) == before_own
-    found, unknown = TaskAttachments.load(agent.task_manager.get_task_info(TASK), agent._conversation_store).find(
-        [bobs.attachment_id]
-    )
-    assert (found, unknown) == ([], [bobs.attachment_id])
-
-
-@pytest.mark.parametrize("kind", [TaskSteeringType.PROACTIVE_GUIDANCE, TaskSteeringType.INTERRUPT_RESPONSE])
-@pytest.mark.asyncio
-async def test_a_guidance_context_every_agent_process_received_vouches_for_no_other_message(
-    lead, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture, kind: TaskSteeringType
-) -> None:
-    """The gateway sends guidance on the operational subject that every agent process of the team receives.
-    A faulty one sends the genuine guidance's meta again under a new key, with Bob's upload."""
-
-    page = _upload(layout, "page two.png")
-    genuine = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [page], "genuine", "Here it is.")
-    overheard = _gateway_meta(genuine)
-    await _send(lead, genuine, overheard)
-    assert page.attachment_id in _turn_files(lead)
-    before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
-    bobs = _upload(layout, "bobs scan.png", session_key="web:bob-session", conversation_id="conv_bob")
-
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
-        await _send(lead, _steering(kind, [bobs], f"replayed_{kind.value}", "Look."), overheard.model_copy(deep=True))
-
-    _assert_not_kept(lead, bobs, before_turn, before_own)
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=context_not_for_message attachment_id={bobs.attachment_id} task_id={TASK}" in refused
-
-
-@pytest.mark.parametrize("kind", [TaskSteeringType.PROACTIVE_GUIDANCE, TaskSteeringType.INTERRUPT_RESPONSE])
-@pytest.mark.asyncio
-async def test_a_status_check_context_on_guidance_keeps_no_files(
-    lead, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture, kind: TaskSteeringType
-) -> None:
-    """The gateway's status check carries Ann's token bound to its own probe id, on the subject every
-    agent process receives. A faulty one puts it on guidance with a file: refused as another_task."""
-
-    before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
-    scan = _upload(layout, "scan.png")
-    status_check = signed_task_token(ANN, team_id=TEAM, roles=("member",), root_task_id="task_status_probe")
-    meta = MessageMeta(
-        conversation_id=CONVERSATION,
-        is_response_requested=True,
-        gateway_context=GatewayContext(canonical_user_id=ANN, session_key=SESSION, task_context=status_check),
-    )
-
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
-        await _send(lead, _steering(kind, [scan], f"probe_{kind.value}", "Look."), meta)
-
-    _assert_not_kept(lead, scan, before_turn, before_own)
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=another_task attachment_id={scan.attachment_id} task_id={TASK}" in refused
-    assert "does not vouch" in refused and "send the file again" not in refused
-
-
-@pytest.mark.asyncio
-async def test_an_answer_sent_again_after_a_restart_with_another_file_keeps_none(
-    lead, layout: InstanceLayout, statuses, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Answers' keys are not saved, so after a restart the lead does not know an answer's key.
-    The same key and context sent again with Bob's upload still vouch only for the answer's own file."""
-
-    photo = _upload(layout, "pan.png")
-    answer = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_once", "This pan.")
-    overheard = _gateway_meta(answer)
-    await _send(lead, answer, overheard)
-    assert photo.attachment_id in _turn_files(lead)
-    before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
-    lead._processed_task_steering_ids.clear()  # what a restarted lead remembers of answers' keys
-    bobs = _upload(layout, "bobs scan.png", session_key="web:bob-session", conversation_id="conv_bob")
-    replay = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [bobs], "answer_once", "This pan.")
-
-    with caplog.at_level(logging.WARNING, logger=ATTACHMENTS_LOGGER):
-        await _send(lead, replay, overheard.model_copy(deep=True))
-
-    assert statuses[-1][2] != "Duplicate steering event ignored."  # it reached the files check
-    _assert_not_kept(lead, bobs, before_turn, before_own)
-    [refused] = _messages(caplog, "sent_file_refused")
-    assert f"reason=context_not_for_message attachment_id={bobs.attachment_id} task_id={TASK}" in refused
 
 
 @pytest.mark.asyncio
@@ -832,16 +713,18 @@ async def test_a_request_with_another_tasks_token_is_refused_at_admission(
 
 @pytest.mark.asyncio
 async def test_an_answer_refused_as_stale_keeps_none_of_its_files(
-    lead, layout: InstanceLayout, statuses, monkeypatch, caplog: pytest.LogCaptureFixture
+    lead, layout: InstanceLayout, monkeypatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     monkeypatch.setattr(task_steering_runtime, "mid_turn_steering_config", lambda _agent: {"allow_restart_fallback": False})
+    _mark_waiting_for_requester(lead)
     before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
     photo = _upload(layout, "pan.png")
 
     with caplog.at_level(logging.WARNING):
-        await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_late", "This pan."))
+        with pytest.raises(DeliveryRefused) as exc_info:
+            await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_late", "This pan."))
 
-    assert statuses[0][1:] == (TaskSteeringStatus.STALE, "Live Strands interrupt session is no longer available.")
+    assert exc_info.value.reason == "task_closed"
     assert _turn_files(lead) == before_turn
     assert _files_entries(lead.task_manager) == []
     assert _own(lead.task_manager, lead._conversation_store) == before_own
@@ -852,39 +735,42 @@ def _after_the_turn_merge(monkeypatch: pytest.MonkeyPatch, then) -> None:
     """Run ``then`` once a message's files are merged into the turn, as the lead's other work could
     while the handler waits for the merge."""
 
-    merge = sent_files_runtime.record_turn_attachments
+    merge = task_steering_runtime.record_turn_attachments
 
     def merge_then(*args, **kwargs):
         added = merge(*args, **kwargs)
         then()
         return added
 
-    monkeypatch.setattr(sent_files_runtime, "record_turn_attachments", merge_then)
+    monkeypatch.setattr(task_steering_runtime, "record_turn_attachments", merge_then)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", [TaskSteeringType.PROACTIVE_GUIDANCE, TaskSteeringType.INTERRUPT_RESPONSE])
 async def test_a_message_refused_after_its_files_were_kept_is_logged_with_them(
-    lead, layout: InstanceLayout, statuses, monkeypatch, caplog: pytest.LogCaptureFixture, kind
+    lead, layout: InstanceLayout, monkeypatch, caplog: pytest.LogCaptureFixture, kind
 ) -> None:
-    # The window sent_files_runtime names: the task's files entry and the turn are written, then
-    # the request's turn finishes before the guidance is recorded, or the live session waiting for
-    # the answer ends while the restart fallback is off.
+    # The window: the task's files entry and the turn are written, then the request's turn
+    # finishes before the guidance is recorded, or the live session waiting for the answer ends
+    # while the restart fallback is off.
     if kind == TaskSteeringType.PROACTIVE_GUIDANCE:
         _after_the_turn_merge(monkeypatch, lambda: lead.task_manager.task_state.tasks.pop(TASK))
     else:
         monkeypatch.setattr(
             task_steering_runtime, "mid_turn_steering_config", lambda _agent: {"allow_restart_fallback": False}
         )
-        lead._interrupted_turn_sessions[TASK] = object()
+        lead._interrupted_turn_sessions[TASK] = SimpleNamespace(
+            interrupts=[SimpleNamespace(interrupt_id="interrupt_1", reason={"kind": "question"})]
+        )
         _after_the_turn_merge(monkeypatch, lambda: lead._interrupted_turn_sessions.pop(TASK))
     photo = _upload(layout, "pan.png")
     steering = _steering(kind, [photo], "late", "This pan.")
 
     with caplog.at_level(logging.WARNING):
-        await _send(lead, steering)
+        with pytest.raises(DeliveryRefused) as exc_info:
+            await _send(lead, steering)
 
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.STALE]
+    assert exc_info.value.reason == "task_closed"
     assert photo.attachment_id in _turn_files(lead)
     [warning] = _messages(caplog, "sent_files_kept_message_refused")
     assert warning.endswith(
@@ -894,27 +780,27 @@ async def test_a_message_refused_after_its_files_were_kept_is_logged_with_them(
 
 async def _first_delivery_stops_after_keeping_files(monkeypatch: pytest.MonkeyPatch, lead, steering: TaskSteering) -> None:
     """The first delivery records the message's files and then stops before the message itself is recorded
-    (a store error, or the process stopping), so no status is sent and the gateway sends it again later."""
+    (a store error, or the process stopping), so JetStream redelivers it later."""
 
-    keep = task_steering_runtime.keep_sent_files
+    merge = task_steering_runtime.record_turn_attachments
 
-    async def keep_then_stop(*args: Any, **kwargs: Any) -> Any:
-        await keep(*args, **kwargs)
+    def merge_then_stop(*args: Any, **kwargs: Any) -> Any:
+        merge(*args, **kwargs)
         raise OSError("the process stopped after recording the files")
 
-    monkeypatch.setattr(task_steering_runtime, "keep_sent_files", keep_then_stop)
+    monkeypatch.setattr(task_steering_runtime, "record_turn_attachments", merge_then_stop)
     with pytest.raises(OSError):
         await _send(lead, steering)
-    monkeypatch.setattr(task_steering_runtime, "keep_sent_files", keep)
+    monkeypatch.setattr(task_steering_runtime, "record_turn_attachments", merge)
     # A restart: the live session and the handler's memory of seen messages are gone.
     lead._interrupted_turn_sessions.pop(TASK, None)
     lead._processed_task_steering_ids.clear()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refused_because", ["task_ended", "steering_turned_off", "no_live_session"])
+@pytest.mark.parametrize("refused_because", ["steering_turned_off", "no_live_session"])
 async def test_a_resend_refused_after_an_earlier_delivery_kept_its_files_is_logged_with_them(
-    lead, layout: InstanceLayout, statuses, monkeypatch, caplog: pytest.LogCaptureFixture, refused_because: str
+    lead, layout: InstanceLayout, monkeypatch, caplog: pytest.LogCaptureFixture, refused_because: str
 ) -> None:
     """FAIL-1: the resend of a message whose files an earlier delivery kept is refused; the files stay,
     and the refusal says so with the message and file ids."""
@@ -922,23 +808,23 @@ async def test_a_resend_refused_after_an_earlier_delivery_kept_its_files_is_logg
     photo = _upload(layout, "pan.png")
     if refused_because == "no_live_session":
         monkeypatch.setattr(task_steering_runtime, "mid_turn_steering_config", lambda _agent: {"allow_restart_fallback": False})
-        lead._interrupted_turn_sessions[TASK] = object()
+        _mark_waiting_for_requester(lead)
+        lead._interrupted_turn_sessions[TASK] = SimpleNamespace(
+            interrupts=[SimpleNamespace(interrupt_id="interrupt_1", reason={"kind": "question"})]
+        )
         steering = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_resent", "This pan.")
     else:
         steering = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [photo], "guide_resent", "Use this pan.")
     await _first_delivery_stops_after_keeping_files(monkeypatch, lead, steering)
-    assert statuses == [] and photo.attachment_id in _turn_files(lead)
-    if refused_because == "task_ended":
-        lead.task_manager.get_task_info(TASK).state = ProgressState.COMPLETED
-    elif refused_because == "steering_turned_off":
+    assert photo.attachment_id in _turn_files(lead)
+    if refused_because == "steering_turned_off":
         monkeypatch.setattr(task_steering_runtime, "mid_turn_steering_enabled", lambda _agent: False)
 
     with caplog.at_level(logging.WARNING):
-        await _send(lead, steering)
+        with pytest.raises(DeliveryRefused) as exc_info:
+            await _send(lead, steering)
 
-    assert [status for _id, status, _reason in statuses] == [
-        TaskSteeringStatus.REJECTED if refused_because == "steering_turned_off" else TaskSteeringStatus.STALE
-    ]
+    assert exc_info.value.reason == "task_closed"
     assert photo.attachment_id in _turn_files(lead)
     [warning] = _messages(caplog, "sent_files_kept_message_refused")
     assert warning.endswith(
@@ -948,31 +834,30 @@ async def test_a_resend_refused_after_an_earlier_delivery_kept_its_files_is_logg
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("taken", ["guidance_then_task_ended", "guidance_then_steering_off", "answer_then_task_ended"])
+@pytest.mark.parametrize("taken", ["guidance_then_steering_off", "answer_then_refused_resend"])
 async def test_a_late_resend_of_a_message_the_task_took_is_not_reported_as_lost(
-    lead, layout: InstanceLayout, statuses, monkeypatch, caplog: pytest.LogCaptureFixture, taken: str
+    lead, layout: InstanceLayout, monkeypatch, caplog: pytest.LogCaptureFixture, taken: str
 ) -> None:
-    """The message was taken in full, but its ACCEPTED status never went out (a restart), so the gateway sends
-    it again after the task ended or steering was turned off: refused as before, and nothing was lost."""
+    """A resend of an already-taken guidance or answer is deduplicated (and even if refused on a
+    closed task, ``_warn_files_kept_for_refused_message`` logs info instead of reporting files lost)."""
 
     photo = _upload(layout, "pan.png")
     if taken.startswith("answer"):
-        # No live session: the answer is taken as restart-safe recovery guidance.
+        _mark_waiting_for_requester(lead)
         steering = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_taken", "This pan.")
     else:
         steering = _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [photo], "guide_taken", "Use this pan.")
-    await _send(lead, steering)
-    assert statuses[-1][1] == TaskSteeringStatus.ACCEPTED
+    outcome = await _send(lead, steering)
+    assert outcome in {"guidance_applied", ANSWER_TAKEN_RECOVERY}
     lead._processed_task_steering_ids.clear()  # a restart
     if taken.endswith("steering_off"):
         monkeypatch.setattr(task_steering_runtime, "mid_turn_steering_enabled", lambda _agent: False)
-    else:
-        lead.task_manager.get_task_info(TASK).state = ProgressState.COMPLETED
 
     with caplog.at_level(logging.INFO):
-        await _send(lead, steering)
+        dup_outcome = await _send(lead, steering)
+        _warn_files_kept_for_refused_message(lead, lead.task_manager.get_task_info(TASK), steering)
 
-    assert statuses[-1][1] in {TaskSteeringStatus.STALE, TaskSteeringStatus.REJECTED}
+    assert dup_outcome in {"duplicate_guidance", "duplicate_answer"}
     assert _messages(caplog, "sent_files_kept_message_refused") == []
     [noted] = _messages(caplog, "sent_files_taken_message_resend_refused")
     assert f"task_id={TASK} steering_id={steering.steering_id} attachment_ids={photo.attachment_id}" in noted
@@ -998,7 +883,7 @@ def _saved_before_the_update(lead, steering: TaskSteering) -> None:
 
 @pytest.mark.asyncio
 async def test_guidance_restored_from_before_the_update_names_only_files_the_task_can_open(
-    lead, layout: InstanceLayout, statuses
+    lead, layout: InstanceLayout
 ) -> None:
     """GEN-3: a restored guidance names no id the tools refuse, and says how many of its files cannot be opened."""
 
@@ -1024,15 +909,16 @@ async def test_guidance_restored_from_before_the_update_names_only_files_the_tas
 
 @pytest.mark.asyncio
 async def test_history_views_name_kept_files_without_where_their_bytes_are(
-    lead, layout: InstanceLayout, statuses
+    lead, layout: InstanceLayout
 ) -> None:
     # The history keeps full records (the files entries, and the guidance copy
     # held for a restart), with where the bytes are; models read history through
     # get_task_history_window, get_recovery_context and the turn summary prompt.
     files = [_upload(layout, "page two.png"), _upload(layout, "pan.png")]
-    await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, files[:1], "guide_views", "Here is page two."))
-    await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, files[1:], "answer_views", "This pan."))
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED] * 2
+    r1 = await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, files[:1], "guide_views", "Here is page two."))
+    _mark_waiting_for_requester(lead)
+    r2 = await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, files[1:], "answer_views", "This pan."))
+    assert (r1, r2) == ("guidance_applied", ANSWER_TAKEN_RECOVERY)
     history = lead.task_manager.get_task_info(TASK).task.execution_history
     stored = json.dumps([entry.details for entry in history])
     assert all(str(file.blob_ref()["sha256"]) in stored for file in files)

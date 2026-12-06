@@ -19,7 +19,6 @@ from custom_agents import (
     runtime_recovery,
     scheduled_runtime,
     subtask_watchdog_runtime,
-    task_steering_runtime,
     task_terminalization_runtime,
     timed_wait_runtime,
     turn_failure_runtime,
@@ -30,14 +29,12 @@ from custom_agents.task_manager import TaskManager
 from custom_agents.task_manager_terminalization import MIN_SPACED_RETRY_INTERVAL_SECONDS
 from custom_agents.task_records import ReportedWorkIdentity
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskSteering
+from custom_messages.contracts.task_v1 import AfterActionReport, Task
 from custom_messages.contracts.worker_handback_v1 import WIND_DOWN_LEASE_LOST
 from custom_messages.enums import (
     MessageMetaType,
     PlanStatus,
     ProgressState,
-    TaskSteeringStatus,
-    TaskSteeringType,
 )
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from tests.test_terminalization_engine import _inject_single_fault
@@ -436,12 +433,11 @@ async def test_cancel_and_recovery_and_wind_down_callers_archive_on_single_histo
 
 
 @pytest.mark.asyncio
-async def test_subtask_watchdog_and_task_steering_callers_archive_on_post_write_fault(
+async def test_subtask_watchdog_caller_archives_on_post_write_fault(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """subtask_watchdog_runtime and task_steering_runtime (pre-notified) recover and archive on post-write fault."""
-    # 1. subtask_watchdog_runtime._fail_subtask_and_reconcile_parent
+    """subtask_watchdog_runtime recovers and archives on post-write fault."""
     mgr_wd = _manager(tmp_path, "watchdog_caller")
     parent_info = _add_requested_task(mgr_wd, "p-1", custody_token=23)
     mgr_wd.add_subtask(
@@ -467,36 +463,6 @@ async def test_subtask_watchdog_and_task_steering_callers_archive_on_post_write_
     assert mgr_wd.get_task_from_db("p-1")["status"] == ProgressState.FAILED
     assert agent_wd._send_task_error_response.await_count == 1
     assert agent_wd._send_task_error_response.await_args.kwargs.get("custody_token") == 23
-
-    # 2. task_steering_runtime REJECTED worker interruption status (sends error reply first, then fails)
-    mgr_st = _manager(tmp_path, "steering_caller")
-    _add_requested_task(mgr_st, "t-steer")
-    mgr_st.get_next_task_to_process()
-    agent_st = _fake_agent(mgr_st)
-    agent_st._interrupted_turn_sessions = {
-        "t-steer": SimpleNamespace(
-            steering_id="st-1",
-            msg_header=MessageHeader(from_agent_id="lead-1"),
-        )
-    }
-    _inject_single_fault(mgr_st, monkeypatch, "history", "t-steer")
-    monkeypatch.setattr(task_steering_runtime, "discard_task_steering_state", AsyncMock())
-    steering = TaskSteering(
-        steering_id="st-1",
-        target_task_id="t-steer",
-        steering_type=TaskSteeringType.STATUS,
-        status=TaskSteeringStatus.REJECTED,
-        status_reason="Parent no longer waiting",
-    )
-    await task_steering_runtime.handle_task_steering_message(
-        agent_st,
-        steering,
-        MessageHeader(from_agent_id="lead-1"),
-        MessageMeta(conversation_id="conv-t-steer"),
-    )
-    assert mgr_st.get_task_info("t-steer") is None
-    assert mgr_st.get_task_from_db("t-steer")["status"] == ProgressState.FAILED
-    assert agent_st._send_task_error_response.await_count == 1
     assert parent_info.task.task_id == "p-1"
 
 

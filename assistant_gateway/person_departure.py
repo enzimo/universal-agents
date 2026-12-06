@@ -55,9 +55,13 @@ from assistant_gateway.application.person_lifecycle import (
     HeldPersonData,
     PersonStandingResult,
     PersonTeamDataDeletionResult,
+    PersonTeamDataRetryDisposition,
 )
 from assistant_gateway.application.ports import GatewayClock, GatewayPersonSchedules, GatewaySecureBroker
 from assistant_gateway.application.team_commands import (
+    DEFAULT_REFUSAL_ALERT_AFTER,
+    DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER,
+    TRANSIENT_REFUSAL_CODES,
     GatewayPersonReferences,
     GatewayTeamCommandService,
     PersonCopyNotCurrent,
@@ -424,9 +428,6 @@ class GatewayPersonDeparture:
 
 
 
-_PERMANENT_TEAM_COMMAND_REFUSAL_CODES = frozenset({"not_allowed", "wrong_sender", "invalid_body", "unsupported"})
-
-
 class GatewayTeamData:
     """``GatewayPersonTeamData`` over ``GatewayTeamCommandService`` (``team.delete_person_data``)."""
 
@@ -436,10 +437,28 @@ class GatewayTeamData:
         team_commands: GatewayTeamCommandService,
         references: GatewayPersonReferences,
         logger_: logging.Logger = logger,
+        refusal_alert_after: int = DEFAULT_REFUSAL_ALERT_AFTER,
+        transient_refusal_alert_after: int = DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER,
     ) -> None:
         self._team_commands = team_commands
         self._references = references
         self._logger = logger_
+        self._refusal_alert_after = max(1, int(refusal_alert_after))
+        self._transient_refusal_alert_after = max(1, int(transient_refusal_alert_after))
+        # Consecutive unsigned UA-Refused counts per departed person; cleared on a
+        # signed reply (success or signed refusal/error) or when the person returns.
+        self._unsigned_refusal_counts: dict[str, int] = {}
+        self._transient_refusal_counts: dict[str, int] = {}
+
+    def clear_refusal_state(self, person_id: str | None = None) -> None:
+        """Clear consecutive unsigned refusal counts for ``person_id``, or all people when ``person_id is None``."""
+
+        if person_id is None:
+            self._unsigned_refusal_counts.clear()
+            self._transient_refusal_counts.clear()
+            return
+        self._unsigned_refusal_counts.pop(person_id, None)
+        self._transient_refusal_counts.pop(person_id, None)
 
     async def _send_delete_batch(
         self,
@@ -448,8 +467,8 @@ class GatewayTeamData:
         target_ref: str,
         actor_person_id: str,
         batch: list[str],
-    ) -> tuple[dict[str, Any] | None, str | None, bool]:
-        """Send one ``team.delete_person_data`` batch; returns ``(reply, problem, refused)``."""
+    ) -> tuple[dict[str, Any] | None, str | None, PersonTeamDataRetryDisposition]:
+        """Send one ``team.delete_person_data`` batch; returns ``(reply, problem, retry_disposition)``."""
 
         payload: dict[str, Any] = {"person": target_ref}
         if batch:
@@ -471,33 +490,88 @@ class GatewayTeamData:
                 None,
                 "Their temporary blob storage and set-aside message copies could not be cleared yet; "
                 "the gateway and team services will retry automatically.",
-                False,
+                PersonTeamDataRetryDisposition.RETRY,
             )
         except TeamCommandRefused as exc:
-            permanent = exc.code in _PERMANENT_TEAM_COMMAND_REFUSAL_CODES
-            log_fn = self._logger.error if permanent else self._logger.warning
-            event = "person_team_data_delete_refused" if permanent else "person_team_data_delete_unavailable"
-            log_fn(
-                "Team services refused deleting a departed person's team data. "
-                "event=%s person_id=%s code=%s error=%s",
-                event,
-                person_id,
-                exc.code,
-                exc,
-            )
+            if exc.code in TRANSIENT_REFUSAL_CODES:
+                count = self._transient_refusal_counts.get(person_id, 0) + 1
+                self._transient_refusal_counts[person_id] = count
+                if count % self._transient_refusal_alert_after == 0:
+                    self._logger.error(
+                        "Deleting a departed person's team data keeps receiving a transient unsigned refusal header; "
+                        "upkeep will keep retrying on the plain cadence. "
+                        "event=person_team_data_delete_repeated_transient_refusal person_id=%s code=%s "
+                        "consecutive_refusals=%d error=%s",
+                        person_id,
+                        exc.code,
+                        count,
+                        exc,
+                    )
+                else:
+                    self._logger.warning(
+                        "Deleting a departed person's team data received a transient unsigned refusal header; "
+                        "upkeep will retry. "
+                        "event=person_team_data_delete_unavailable person_id=%s code=%s "
+                        "consecutive_refusals=%d error=%s",
+                        person_id,
+                        exc.code,
+                        count,
+                        exc,
+                    )
+                return (
+                    None,
+                    f"Their temporary blob storage and set-aside message copies could not be cleared yet ({exc}).",
+                    PersonTeamDataRetryDisposition.RETRY,
+                )
+            count = self._unsigned_refusal_counts.get(person_id, 0) + 1
+            self._unsigned_refusal_counts[person_id] = count
+            if count < self._refusal_alert_after:
+                self._logger.warning(
+                    "Deleting a departed person's team data received an unsigned refusal header; "
+                    "not treating it as a decision and retrying with backoff. "
+                    "event=person_team_data_delete_unconfirmed person_id=%s code=%s "
+                    "consecutive_refusals=%d error=%s",
+                    person_id,
+                    exc.code,
+                    count,
+                    exc,
+                )
+            else:
+                self._logger.error(
+                    "Deleting a departed person's team data keeps receiving an unsigned refusal header; "
+                    "not treating it as a decision and continuing to retry with backoff. "
+                    "event=person_team_data_delete_repeated_refusal person_id=%s code=%s "
+                    "consecutive_refusals=%d error=%s",
+                    person_id,
+                    exc.code,
+                    count,
+                    exc,
+                )
             return (
                 None,
-                f"Their temporary blob storage and set-aside message copies could not be cleared ({exc}).",
-                permanent,
+                f"Their temporary blob storage and set-aside message copies could not be cleared yet ({exc}).",
+                PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
             )
         outcome = reply.get("outcome")
         if outcome not in {"ok", "retry_later"}:
+            self.clear_refusal_state(person_id)
             message = str(reply.get("message") or outcome or "unknown error")
-            permanent = outcome == "not_allowed"
-            log_fn = self._logger.error if permanent else self._logger.warning
-            log_fn(
-                "Team services refused or could not finish deleting a departed person's team data. "
-                "event=person_team_data_delete_refused person_id=%s outcome=%s message=%s",
+            if outcome == "not_allowed":
+                self._logger.error(
+                    "Team services refused deleting a departed person's team data. "
+                    "event=person_team_data_delete_refused person_id=%s outcome=%s message=%s",
+                    person_id,
+                    outcome,
+                    message,
+                )
+                return (
+                    None,
+                    f"Their temporary blob storage and set-aside message copies could not be cleared ({message}).",
+                    PersonTeamDataRetryDisposition.REFUSED_BACKOFF,
+                )
+            self._logger.warning(
+                "Team services could not finish deleting a departed person's team data; upkeep will retry. "
+                "event=person_team_data_delete_unavailable person_id=%s outcome=%s message=%s",
                 person_id,
                 outcome,
                 message,
@@ -505,9 +579,9 @@ class GatewayTeamData:
             return (
                 None,
                 f"Their temporary blob storage and set-aside message copies could not be cleared ({message}).",
-                permanent,
+                PersonTeamDataRetryDisposition.RETRY,
             )
-        return reply, None, False
+        return reply, None, PersonTeamDataRetryDisposition.RETRY
 
     async def delete_person_data(
         self, person_id: str, *, actor_person_id: str, delivery_refs: Sequence[str] = ()
@@ -543,7 +617,7 @@ class GatewayTeamData:
         dlq_copies_kept = 0
         continuing_in_background = False
         for batch in batches:
-            reply, problem, refused = await self._send_delete_batch(
+            reply, problem, retry_disposition = await self._send_delete_batch(
                 person_id=person_id,
                 target_ref=target_ref,
                 actor_person_id=actor_person_id,
@@ -558,7 +632,7 @@ class GatewayTeamData:
                     dlq_copies_kept=dlq_copies_kept,
                     continuing_in_background=continuing_in_background,
                     problem=problem,
-                    refused=refused,
+                    retry_disposition=retry_disposition,
                 )
             owners_removed += int(reply.get("owners_removed", 0))
             blobs_deleted += int(reply.get("blobs_deleted", 0))
@@ -566,6 +640,7 @@ class GatewayTeamData:
             dlq_copies_deleted += int(reply.get("dlq_copies_deleted", 0))
             dlq_copies_kept = int(reply.get("dlq_copies_kept", 0))
             continuing_in_background = continuing_in_background or (reply.get("outcome") == "retry_later")
+        self.clear_refusal_state(person_id)
         result = PersonTeamDataDeletionResult(
             owners_removed=owners_removed,
             blobs_deleted=blobs_deleted,

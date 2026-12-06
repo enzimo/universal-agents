@@ -15,14 +15,15 @@ from assistant_gateway.application.deferred_delivery import (
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
+    apply_person_task_steer,
     consume_pending_proactive_guidance_message,
-    handle_task_steering_message,
 )
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, RequesterType, TaskSteeringType
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, RequesterType
+from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from custom_tools.providers import agent_management
 
 
@@ -165,11 +166,15 @@ def test_live_status_says_why_when_this_process_cannot_ask(monkeypatch):
 
 def _steering_agent(manager):
     return SimpleNamespace(
-        id="lead", name="Lead", team_id="team", task_manager=manager,
+        id="lead", name="Lead", team_id="team", paused=True, task_manager=manager,
         mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
         _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
         _logger=logging.getLogger(__name__),
     )
+
+
+async def _no_steer_files(*_args, **_kwargs):
+    return []
 
 
 @pytest.mark.asyncio
@@ -178,14 +183,29 @@ async def test_accepted_guidance_and_deduplication_survive_restart(tmp_path):
     manager = TaskManager(db_path=path)
     manager.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
     manager.add_task(Task(task_id="root", task_type=MessageMetaType.REQUEST), MessageHeader(), MessageMeta(), owner_person_id=None)
-    steering = TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root", guidance_text="Use the revised budget.", idempotency_key="budget-change")
-    header, meta = MessageHeader(), MessageMeta(is_response_requested=False)
-    await handle_task_steering_message(_steering_agent(manager), steering, header, meta)
+    decoded = SimpleNamespace(
+        steer_id="budget-change",
+        guidance_text="Use the revised budget.",
+        attachments=(),
+        replied_message=None,
+    )
+    await apply_person_task_steer(
+        _steering_agent(manager),
+        task_info=manager.get_task_info("root"),
+        decoded=decoded,
+        keep_files=_no_steer_files,
+    )
     restored = TaskManager(db_path=path)
     restored.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
     assert restored.restore_runtime_state()
     restarted = _steering_agent(restored)
-    await handle_task_steering_message(restarted, steering, header, meta)
+    outcome = await apply_person_task_steer(
+        restarted,
+        task_info=restored.get_task_info("root"),
+        decoded=decoded,
+        keep_files=_no_steer_files,
+    )
+    assert outcome == "duplicate_guidance"
     accepted = [entry for entry in restored.get_task_info("root").task.execution_history if entry.details and entry.details.get("event") == "task_steering_proactive_guidance_accepted"]
     assert len(accepted) == 1
     assert "Use the revised budget." in await consume_pending_proactive_guidance_message(restarted, "root")
@@ -212,8 +232,19 @@ async def test_guidance_is_not_accepted_when_task_history_cannot_be_saved(tmp_pa
     original_history = list(manager.get_task_info("root").task.execution_history)
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "persist_task_history", lambda _task_id: False)
     agent = _steering_agent(manager)
-    steering = TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id="root", guidance_text="Use the revised budget.")
-    await handle_task_steering_message(agent, steering, MessageHeader(), MessageMeta(is_response_requested=False))
+    decoded = SimpleNamespace(
+        steer_id="budget-change-fail",
+        guidance_text="Use the revised budget.",
+        attachments=(),
+        replied_message=None,
+    )
+    with pytest.raises(DeliveryRefused):
+        await apply_person_task_steer(
+            agent,
+            task_info=manager.get_task_info("root"),
+            decoded=decoded,
+            keep_files=_no_steer_files,
+        )
     assert agent._pending_proactive_task_steering == {}
     assert agent._processed_task_steering_ids == set()
     assert manager.get_task_info("root").task.execution_history == original_history

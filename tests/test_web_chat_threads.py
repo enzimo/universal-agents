@@ -36,10 +36,7 @@ from assistant_gateway.application.website_application import (
     web_chat_threads_revision,
 )
 from assistant_gateway.application.website_services import WebsiteSessionApplication
-from assistant_gateway.domain.request_state import (
-    REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
-    REQUEST_STATUS_WAITING_FOR_STEERING,
-)
+from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
 from assistant_gateway.domain.sessions import WebChatThreadRecord
 from assistant_gateway.domain.transcript import TranscriptAppendRequest, TranscriptAttachmentReference
 from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
@@ -287,12 +284,11 @@ def test_what_a_thread_waits_on_is_checked_in_order() -> None:
     assert needs_you_reason(_record(), now=NOW) is None
     everything = _record(
         has_open_question=True,
-        running_request_status=REQUEST_STATUS_WAITING_FOR_STEERING,
+        running_request_status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
         has_waiting_setup=True,
         credential_form_expiries=(LATER,),
     )
     assert needs_you_reason(everything, now=NOW) is NeedsYouReason.QUESTION
-    assert needs_you_reason(_record(running_request_status=REQUEST_STATUS_WAITING_FOR_STEERING), now=NOW) is NeedsYouReason.REPLY
     own_task_setup = _record(running_request_status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL, has_waiting_setup=True)
     assert needs_you_reason(own_task_setup, now=NOW) is NeedsYouReason.SETUP, "a setup page is labelled as one (C05)"
     assert needs_you_reason(_record(running_request_status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL), now=NOW) is NeedsYouReason.CREDENTIAL

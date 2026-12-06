@@ -54,7 +54,7 @@ from custom_agents.conversation_attachments import (
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage
 from custom_messages.contracts.task_v1 import TaskSteering
-from custom_messages.enums import ProgressState, TaskSteeringStatus, TaskSteeringType
+from custom_messages.enums import ProgressState, TaskSteeringType
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_tools.providers.context_memory import get_conversation_context_slice, get_conversation_turns
 from custom_tools.task_uploads import RESULT_UNKNOWN_ATTACHMENT
@@ -73,12 +73,10 @@ from tests.test_conversation_attachments_regression import (
     _payload,
 )
 from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
-    _gateway_meta,
     _no_background_work,
     _send,
     _upload,
     _verify_keys,
-    statuses,
 )
 
 pytestmark = pytest.mark.integration
@@ -174,7 +172,6 @@ def _photo_id(lead: Any) -> str:
     return lead._conversation_store.get_turn_by_task_id(FIRST)["attachments"][0]["attachment_id"]
 
 
-@pytest.mark.usefixtures("statuses")
 @pytest.mark.asyncio
 async def test_the_prompt_lists_earlier_and_mid_request_files_but_not_the_current_requests(
     lead: Any, layout: InstanceLayout
@@ -190,8 +187,8 @@ async def test_the_prompt_lists_earlier_and_mid_request_files_but_not_the_curren
         idempotency_key="key_page_two",
         attachments=[page_two],
     )
-    # As the gateway sends it: a context for this message and its file, naming the request.
-    await _send(lead, guidance, _gateway_meta(guidance, task_id=CURRENT))
+    # Delivered via protocol 1 task.steer with verified blob-backed attachments.
+    assert await _send(lead, guidance) == "guidance_applied"
 
     assembly = _assemble(lead)
 
@@ -490,7 +487,6 @@ async def test_a_turn_saved_before_files_were_recorded_is_not_shown_as_a_turn_wi
 async def test_a_file_sent_to_a_turn_saved_before_files_were_recorded_leaves_its_requests_files_unknown(
     lead: Any,
     layout: InstanceLayout,
-    statuses: list[tuple[str, TaskSteeringStatus, str]],  # noqa: F811 - the imported pytest fixture
 ) -> None:
     """A request saved before the upgrade that receives a file afterwards (review finding FAIL-1).
 
@@ -515,8 +511,7 @@ async def test_a_file_sent_to_a_turn_saved_before_files_were_recorded_leaves_its
         idempotency_key="key_pot_sizes",
         attachments=[late],
     )
-    await _send(lead, guidance, _gateway_meta(guidance, task_id=RUNNING))
-    assert [status for _id, status, _reason in statuses] == [TaskSteeringStatus.ACCEPTED]
+    assert await _send(lead, guidance) == "guidance_applied"
     await _answer(lead, RUNNING, "The 30 cm pot.")
     await _admit(lead, task_id=CURRENT, text="Use the photo of my old pot again.", attachments=[])
     use_agent(lead, CURRENT)

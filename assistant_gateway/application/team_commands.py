@@ -79,6 +79,26 @@ _REFUSALS = {
                       "happening, an administrator can find the reason in the team services' log.",
 }
 
+# Default consecutive unsigned ``UA-Refused`` counts before escalating from WARNING to ERROR
+# (internal defaults, not operator config parameters).
+DEFAULT_REFUSAL_ALERT_AFTER = 3
+DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER = 10
+
+# Unsigned ``UA-Refused`` codes that are known to be temporary receiver states
+# (``handler_failed`` from ``custom_messages.wire.refusals.HANDLER_FAILED`` and
+# ``revocations_not_current`` from ``custom_messages.wire.kinds.TEMPORARY_REFUSALS``).
+# Callers never treat any unsigned ``UA-Refused`` code as a final decision.
+# Non-transient codes (everything outside this set, including future refusal codes)
+# enter backoff and escalate to ERROR at ``DEFAULT_REFUSAL_ALERT_AFTER`` so persistent
+# mismatches such as ``unknown_key``, ``bad_authority``, or ``invalid_body`` cannot
+# wedge or silently hammer a retry loop. Transient codes intentionally stay on the
+# plain retry cadence without backoff, and log ERROR every
+# ``DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER`` consecutive refusals (WARNING otherwise)
+# so a persistently failing handler alerts operators without flooding logs.
+TRANSIENT_REFUSAL_CODES: frozenset[str] = frozenset(
+    {"handler_failed", "revocations_not_current"}
+)
+
 
 class GatewayTeamServices(Protocol):
     async def command(self, kind: str, body: dict[str, Any], *, person_ref: str,
