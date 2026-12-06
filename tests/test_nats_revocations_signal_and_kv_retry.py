@@ -84,8 +84,19 @@ def _fresh_user_key() -> str:
     return NatsSigningKey.generate("user").public_key
 
 
+def _current_time() -> datetime:
+    """Real wall-clock time, to the second.
+
+    Signal readers check a signal's lifetime against the real clock, so a test that
+    signs a signal must sign it "now"; a fixed date makes the test fail once that
+    date is more than one signal lifetime in the past.
+    """
+
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
 def _make_trust_fixture(tmp_path: Path) -> tuple[AuthorityKeys, PersistentTrustStore, datetime]:
-    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    now = _current_time()
     priv = Ed25519PrivateKey.generate()
     pub = b64url(priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
     authority = AuthorityKeys(INSTALLATION, "auth-key-cp3", priv)
@@ -545,7 +556,7 @@ def test_c07_authority_seeds_revocations_signal_sequence_across_restart_and_fail
     layout = InstanceLayout.at(tmp_path / "instance")
     authority_keys, _ = host_keys.ensure_authority_keys(layout, INSTALLATION)
     auth_host_keys, _ = host_keys.ensure_host_keys(layout, AUTHORITY_RUNTIME)
-    now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+    now = _current_time()
     pub = b64url(authority_keys.private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
     bundle = BootstrapBundle(INSTALLATION, ((authority_keys.key_id, pub),), partitions=PARTITIONS)
     trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
