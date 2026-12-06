@@ -30,7 +30,6 @@ from access_control.ownership import (
     request_files_access,
     scheduler_request_access,
     sent_files_access,
-    steering_context_id,
     task_request_access,
 )
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
@@ -47,9 +46,8 @@ from custom_messages.contracts.task_v1 import (
     TaskAnswer,
     TaskHistoryEntry,
     TaskQuery,
-    TaskSteering,
 )
-from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringType
+from custom_messages.enums import MessageMetaType, ProgressState
 
 
 @pytest.mark.parametrize("action", [PRIVATE_READ, PRIVATE_UPDATE, PRIVATE_DELETE])
@@ -310,11 +308,12 @@ def _file(attachment_id: str = "att_1", sha256: str = "a" * 64) -> UserTaskAttac
     ).to_blob_attachment()
 
 
-def _guidance(key: str = "corr_guidance", files: list[UserTaskAttachment] | None = None) -> TaskSteering:
-    return TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        steering_id="task_steer_id_1",
-        idempotency_key=key,
+def _answer(task_query_id: str = "task_query_1", files: list[UserTaskAttachment] | None = None) -> TaskQuery:
+    return TaskQuery(
+        task_query_id=task_query_id,
+        query_type=MessageMetaType.RESPONSE,
+        parent_task_id="task_1",
+        message="This one.",
         attachments=[_file()] if files is None else files,
     )
 
@@ -325,15 +324,15 @@ def _request(files: list[UserTaskAttachment] | None = None, task_id: str = "task
     )
 
 
-GUIDANCE_CONTEXT_ID = steering_context_id(_guidance())
+ANSWER_CONTEXT_ID = answer_context_id(_answer())
 
 
 def _sent(**changes) -> TaskContextV1:
-    """The context the gateway signed for ``_guidance()`` to task_1 in c1, for usr_a."""
+    """The context the gateway signed for ``_answer()`` to task_1 in c1, for usr_a."""
 
     now = datetime.now(timezone.utc)
     fields = {
-        "context_id": GUIDANCE_CONTEXT_ID,
+        "context_id": ANSWER_CONTEXT_ID,
         "issuer": "gateway",
         "team_id": "team",
         "person_id": "usr_a",
@@ -368,7 +367,7 @@ def test_a_messages_files_are_kept_only_when_the_gateway_sent_them_for_the_task(
         task_id="task_1",
         conversation_id="c1",
         person_id="usr_a",
-        message_context_id=GUIDANCE_CONTEXT_ID,
+        message_context_id=ANSWER_CONTEXT_ID,
     )
     assert (decision.allowed, decision.reason) == (reason == "sent_by_gateway_for_task", reason)
 
@@ -376,7 +375,7 @@ def test_a_messages_files_are_kept_only_when_the_gateway_sent_them_for_the_task(
 def test_work_for_no_person_matches_only_a_context_for_no_person() -> None:
     nobody = sent_files_access(
         sender=_sent(person_id=None), task_id="task_1", conversation_id="c1", person_id=" ",
-        message_context_id=GUIDANCE_CONTEXT_ID,
+        message_context_id=ANSWER_CONTEXT_ID,
     )
     assert nobody.allowed
 
@@ -386,39 +385,26 @@ def test_a_message_context_id_names_one_message_and_its_files_exactly() -> None:
 
     request = _request([_file()])
     ids = {
-        GUIDANCE_CONTEXT_ID,
-        steering_context_id(_guidance(key="corr_other")),  # another message
-        steering_context_id(_guidance(files=[])),  # its files left out
-        steering_context_id(_guidance(files=[_file(), _file("att_2")])),  # a file added
-        steering_context_id(_guidance(files=[_file("att_bob")])),  # another file id
-        steering_context_id(_guidance(files=[_file(sha256="b" * 64)])),  # same id, other bytes
-        steering_context_id(_guidance(files=[_file().model_copy(update={"filename": "other.png"})])),
+        ANSWER_CONTEXT_ID,
+        answer_context_id(_answer(task_query_id="task_query_other")),  # another message
+        answer_context_id(_answer(files=[])),  # its files left out
+        answer_context_id(_answer(files=[_file(), _file("att_2")])),  # a file added
+        answer_context_id(_answer(files=[_file("att_bob")])),  # another file id
+        answer_context_id(_answer(files=[_file(sha256="b" * 64)])),  # same id, other bytes
+        answer_context_id(_answer(files=[_file().model_copy(update={"filename": "other.png"})])),
         request_context_id(request),
-        # A request whose task id is the guidance's key: the kinds still differ.
-        request_context_id(request.model_copy(update={"task_id": "corr_guidance"})),
+        # A request whose task id is the answer's query id: the kinds still differ.
+        request_context_id(request.model_copy(update={"task_id": "task_query_1"})),
     }
     assert len(ids) == 9
     assert all(value.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(value) <= 120 for value in ids)
-    # Every resend of the same held message, and the message as the lead parses it, gets the same id.
-    resent = TaskSteering.model_validate_json(_guidance().model_dump_json())
-    assert steering_context_id(resent) == GUIDANCE_CONTEXT_ID
-    # Without an idempotency key the lead deduplicates on the steering id, and so does the id.
-    unkeyed = _guidance().model_copy(update={"idempotency_key": None})
-    assert steering_context_id(unkeyed) == steering_context_id(_guidance(key="task_steer_id_1"))
-
-
-def _answer(task_query_id: str = "task_query_1", files: list[UserTaskAttachment] | None = None) -> TaskQuery:
-    return TaskQuery(
-        task_query_id=task_query_id,
-        query_type=MessageMetaType.RESPONSE,
-        parent_task_id="task_1",
-        message="This one.",
-        attachments=[_file()] if files is None else files,
-    )
+    # Every resend of the same answer, and the message as the lead parses it, gets the same id.
+    resent = TaskQuery.model_validate_json(_answer().model_dump_json())
+    assert answer_context_id(resent) == ANSWER_CONTEXT_ID
 
 
 def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactly() -> None:
-    """An answer's id differs from any guidance's or request's, and from another answer's or files'."""
+    """An answer's id differs from any request's, and from another answer's or files'."""
 
     answer_id = answer_context_id(_answer())
     ids = {
@@ -426,11 +412,10 @@ def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactl
         answer_context_id(_answer("task_query_2")),  # an answer to another question
         answer_context_id(_answer(files=[])),  # its files left out
         answer_context_id(_answer(files=[_file("att_bob")])),  # another file
-        # A guidance and a request keyed on the question's id: the kinds still differ.
-        steering_context_id(_guidance(key="task_query_1")),
+        # A request keyed on the question's id: the kinds still differ.
         request_context_id(_request([_file()], task_id="task_query_1")),
     }
-    assert len(ids) == 6
+    assert len(ids) == 5
     assert answer_id.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(answer_id) <= 120
     # The answer's text is not part of it; the answer as the lead parses it gets the same id.
     assert answer_context_id(_answer().model_copy(update={"message": "Another text."})) == answer_id

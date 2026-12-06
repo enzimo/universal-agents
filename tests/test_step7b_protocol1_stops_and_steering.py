@@ -2114,13 +2114,10 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
 def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) -> None:
     """Feature 3 / C05: task.steer build/decode uses custom_messages.contracts.replied_message_v1."""
 
-    from access_control.ownership import steering_context_id
     from custom_messages.contracts.replied_message_v1 import (
         decode_replied_message,
         encode_replied_message,
     )
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)
@@ -2211,13 +2208,3 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
     )
     decoded_bad = decode_task_steer(raw_bad)  # type: ignore[arg-type]
     assert decoded_bad.replied_message is None
-
-    # Guidance digests (steering_context_id) do not cover replied_message and stay unchanged.
-    base_steering = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        target_task_id="root_codec",
-        guidance_text="Follow up",
-        idempotency_key="corr_codec_1",
-    )
-    with_replied = base_steering.model_copy(update={"replied_message": full_replied})
-    assert steering_context_id(with_replied) == steering_context_id(base_steering)
