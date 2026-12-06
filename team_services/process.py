@@ -473,6 +473,15 @@ def team_operations(
             if item is not None:
                 edges = item.edges.get(install_team_id, ())
                 if edges:
+                    if len(edges) > 1:
+                        _LOGGER.warning(
+                            "Gateway runtime serves multiple edges for team; selecting first edge for fixed_message schedule (C50). "
+                            "event=team_services_gateway_multiple_edges_ambiguous team=%s runtime=%s edges=%s selected_edge=%s",
+                            install_team_id,
+                            runtime_id,
+                            list(edges),
+                            edges[0],
+                        )
                     return str(edges[0])
             return None
         except Exception:

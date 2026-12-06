@@ -83,6 +83,9 @@ class BrokerWebRequestError(Exception):
         retryable: bool = False,
         tool_id: str = "",
         next_step: str = "",
+        operation: str = "",
+        level: str = "",
+        action_digest: str = "",
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -90,6 +93,9 @@ class BrokerWebRequestError(Exception):
         self.retryable = retryable
         self.tool_id = tool_id
         self.next_step = next_step
+        self.operation = operation
+        self.level = level
+        self.action_digest = action_digest
 
 
 def send_web_request(
@@ -158,7 +164,12 @@ def _post(url: str, body: Mapping[str, Any], token: str, timeout: float) -> dict
         with urlopen(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", errors="replace")
     except HTTPError as exc:
-        raise _refusal(exc.code, exc.read().decode("utf-8", errors="replace")) from exc
+        raw_params = body.get("params")
+        raise _refusal(
+            exc.code,
+            exc.read().decode("utf-8", errors="replace"),
+            request_params=raw_params if isinstance(raw_params, Mapping) else None,
+        ) from exc
     except (URLError, TimeoutError, OSError) as exc:
         logger.warning("The broker did not answer a web request. event=broker_web_request_unreachable error=%s", exc)
         raise BrokerWebRequestError(
@@ -175,7 +186,12 @@ def _post(url: str, body: Mapping[str, Any], token: str, timeout: float) -> dict
     return payload if isinstance(payload, dict) else {}
 
 
-def _refusal(status: int, detail: str) -> BrokerWebRequestError:
+def _refusal(
+    status: int,
+    detail: str,
+    *,
+    request_params: Mapping[str, Any] | None = None,
+) -> BrokerWebRequestError:
     """The broker's refusal (access denied, no linked key, identity) as one plain message."""
 
     try:
@@ -185,7 +201,14 @@ def _refusal(status: int, detail: str) -> BrokerWebRequestError:
     payload = payload if isinstance(payload, dict) else {}
     reason_code = str(payload.get("reason_code") or REASON_BROKER_ERROR)
     tool_id = str(payload.get("tool_id") or "")
+    operation = str(payload.get("operation") or "")
+    level = str(payload.get("level") or "")
+    action_digest = str(payload.get("action_digest") or "")
     next_step = str(payload.get("next_step") or "").strip()
+    if status == 403 and reason_code == REASON_ACCESS_DENIED:
+        from custom_agents.access_runtime import record_broker_access_refusal
+
+        record_broker_access_refusal(payload, arguments=request_params, http_status=status)
     message = " ".join(part for part in (str(payload.get("error") or detail[:500]).strip(), next_step) if part)
     logger.warning(
         "The broker refused a web request. event=broker_web_request_refused http_status=%s reason_code=%s tool_id=%s",
@@ -198,6 +221,9 @@ def _refusal(status: int, detail: str) -> BrokerWebRequestError:
         reason_code=reason_code,
         tool_id=tool_id,
         next_step=next_step,
+        operation=operation,
+        level=level,
+        action_digest=action_digest,
     )
 
 

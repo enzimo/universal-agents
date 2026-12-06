@@ -97,6 +97,10 @@ def _parse_error_response(status: int, raw: str) -> ExecutionSSHBrokerError:
         parsed = {}
     reason_code = str(parsed.get("reason_code") or "").strip() or None
     if status == 403 and reason_code in {"access_denied", "access_identity_rejected"}:
+        if reason_code == "access_denied":
+            from custom_agents.access_runtime import record_broker_access_refusal
+
+            record_broker_access_refusal(parsed, http_status=status)
         error_code = "execution_access_refused"
     elif status == 403:
         error_code = "execution_access_refused"

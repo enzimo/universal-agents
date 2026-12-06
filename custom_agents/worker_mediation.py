@@ -59,6 +59,37 @@ class SubtaskHolderResolution:
     custody_token: Optional[int] = None
 
 
+def _asking_run_from_question_meta(
+    q_meta: Mapping[str, Any],
+    *,
+    fallback_holder: Optional[SubtaskHolderResolution] = None,
+) -> tuple[Optional[str], Optional[int]]:
+    """Extract ``(asking_holder_agent_id, asking_custody_token)`` recorded when the worker asked (C48).
+
+    Prefers the ``sender_agent_id`` and ``asking_custody_token`` recorded on the inbound
+    ``Q<n>`` label at question receipt. Never adopts a newer re-claimed holder's agent id or
+    custody token when the question metadata already identifies a different asking agent.
+    """
+
+    asking_holder = str(q_meta.get("sender_agent_id") or "").strip() or None
+    raw_token = q_meta.get("asking_custody_token")
+    asking_token: Optional[int] = (
+        int(raw_token)
+        if isinstance(raw_token, int) and not isinstance(raw_token, bool) and raw_token >= 1
+        else None
+    )
+    if asking_holder is None and fallback_holder is not None and fallback_holder.holder_agent_id:
+        asking_holder = fallback_holder.holder_agent_id
+    if (
+        asking_token is None
+        and fallback_holder is not None
+        and fallback_holder.custody_token is not None
+        and (asking_holder is None or fallback_holder.holder_agent_id == asking_holder)
+    ):
+        asking_token = fallback_holder.custody_token
+    return asking_holder, asking_token
+
+
 def _is_same_asking_run(meta: Mapping[str, Any], holder: SubtaskHolderResolution) -> bool:
     """True when ``holder`` matches the exact custody run (agent + custody_token) that asked the question (F2)."""
 
@@ -561,18 +592,21 @@ async def relay_worker_question_to_person(
     resolved_lead_qid = str(lead_question_id or "").strip() or new_id("q_relay")
     deadline = str(meta.get("deadline") or "").strip() or None
 
-    # Commit the durable relay link keyed to worker_task_id BEFORE publishing (C06, F2).
-    # Snapshot the asking subtask's current holder & custody_token so a later handback+re-claim
-    # before the person answers delivers as guidance rather than an invalid task.answer for a
-    # question_id the new run never asked.
+    # Commit the durable relay link keyed to worker_task_id BEFORE publishing (C06, F2, C48).
+    # Take the asking run (holder + custody_token) from the inbound Q<n> label recorded when the
+    # worker asked (never overwriting an earlier asking run with a newer re-claimed holder).
     effective_custody = getattr(active_bridge, "team_custody_repo", None)
-    asking_holder = await asyncio.to_thread(
+    current_holder = await asyncio.to_thread(
         resolve_current_subtask_holder,
         team_id=active_bridge.team_id,
         subtask_id=worker_task_id,
         root_task_id=root_task_id,
         custody_repo=effective_custody,
         thread_store=_bridge_thread_store(active_bridge),
+    )
+    asking_holder_agent_id, asking_custody_token = _asking_run_from_question_meta(
+        meta,
+        fallback_holder=current_holder,
     )
     now_iso = _utc_now_iso()
     wait_row_id = relay_wait_id(resolved_lead_qid)
@@ -594,8 +628,8 @@ async def relay_worker_question_to_person(
                         "worker_question_label": q_row.label,
                         "worker_task_id": worker_task_id,
                         "fallback_worker_agent_id": fallback_worker_agent_id,
-                        "asking_holder_agent_id": asking_holder.holder_agent_id or fallback_worker_agent_id,
-                        "asking_custody_token": asking_holder.custody_token,
+                        "asking_holder_agent_id": asking_holder_agent_id or fallback_worker_agent_id,
+                        "asking_custody_token": asking_custody_token,
                         "root_task_id": root_task_id,
                         "reply_edge": reply_edge,
                     },
@@ -1228,6 +1262,14 @@ async def answer_coordination_from_subtask(
         custody_repo=effective_custody,
         thread_store=_bridge_thread_store(active_bridge),
     )
+    asking_holder_agent_id, asking_custody_token = _asking_run_from_question_meta(
+        q_meta,
+        fallback_holder=holder if holder.status == "claimed" else None,
+    )
+    asking_meta: dict[str, Any] = {
+        "asking_holder_agent_id": asking_holder_agent_id,
+        "asking_custody_token": asking_custody_token,
+    }
     if holder.status == "unclaimed":
         # F8: Persist pending_delivery on the durable coordination wait instead of raising RuntimeError
         # when the asking subtask is temporarily unclaimed/handed back.
@@ -1262,6 +1304,8 @@ async def answer_coordination_from_subtask(
                             "worker_question_id": worker_question_id,
                             "worker_question_label": q_row.label,
                             "worker_task_id": worker_task_id,
+                            "asking_holder_agent_id": asking_holder_agent_id,
+                            "asking_custody_token": asking_custody_token,
                             "root_task_id": root_task_id,
                             "dependency_subtask_id": source_subtask_id,
                             "dependency_label": s_row.label,
@@ -1286,16 +1330,41 @@ async def answer_coordination_from_subtask(
     if holder.status in {"terminal", "unknown"} or not holder.holder_agent_id:
         raise ValueError(f"Asking subtask {worker_task_id!r} has no active holder (status={holder.status}).")
 
-    await active_bridge.send_task_answer(
-        recipient_agent_id=holder.holder_agent_id,
-        question_id=worker_question_id,
-        task_id=worker_task_id,
-        text=text,
-        wire_text_file=wire_text_file,
-        wire_attachments=result_artifacts,
-        passed_on_from="lead" if result_message_id else None,
-        passed_on_message_id=result_message_id,
-    )
+    delivered_as_guidance = False
+    if _is_same_asking_run(asking_meta, holder):
+        await active_bridge.send_task_answer(
+            recipient_agent_id=holder.holder_agent_id,
+            question_id=worker_question_id,
+            task_id=worker_task_id,
+            text=text,
+            wire_text_file=wire_text_file,
+            wire_attachments=result_artifacts,
+            passed_on_from="lead" if result_message_id else None,
+            passed_on_message_id=result_message_id,
+        )
+    else:
+        # C48: Subtask custody moved to a new run after the worker asked worker_question_id;
+        # deliver the sibling result as trusted guidance with preserved wire attachments/text_file.
+        q_label = str(q_row.label or worker_question_id or "Q").strip()
+        steer_payload: dict[str, Any] = {
+            "text": text,
+            "wire_text_file": dict(wire_text_file) if isinstance(wire_text_file, Mapping) else None,
+            "wire_attachments": [dict(a) for a in result_artifacts],
+            "selected_choice_ids": [],
+            "decision": None,
+        }
+        wire_items = _pending_wire_attachments(steer_payload, worker_qid=worker_question_id)
+        guidance_text = _format_pending_guidance_text(steer_payload, wire_items)
+        await active_bridge.send_task_steer(
+            holder_agent_id=holder.holder_agent_id,
+            task_id=worker_task_id,
+            steer_id=new_id("steer_med"),
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text=f"Answer for prior run's question {q_label}:\n{guidance_text}",
+            attachments=wire_items,
+        )
+        delivered_as_guidance = True
     now_iso = _utc_now_iso()
     await asyncio.to_thread(
         ledger.apply_changes,
@@ -1323,6 +1392,7 @@ async def answer_coordination_from_subtask(
         "source_subtask_label": s_row.label,
         "recipient_agent_id": holder.holder_agent_id,
         "delivered": True,
+        "delivered_as_guidance": delivered_as_guidance,
     }
 
 
@@ -1449,7 +1519,14 @@ async def link_coordination_wait_to_subtask(
             custody_repo=effective_custody,
             thread_store=_bridge_thread_store(active_bridge),
         )
-        if holder.status == "claimed" and holder.holder_agent_id:
+        asking_holder_id, asking_tok = _asking_run_from_question_meta(
+            q_meta,
+            fallback_holder=holder if holder.status == "claimed" else None,
+        )
+        if holder.status == "claimed" and holder.holder_agent_id and _is_same_asking_run(
+            {"asking_holder_agent_id": asking_holder_id, "asking_custody_token": asking_tok},
+            holder,
+        ):
             await active_bridge.send_question_closed(
                 question_id=worker_question_id,
                 task_id=worker_task_id,
@@ -1485,13 +1562,17 @@ async def link_coordination_wait_to_subtask(
             "closed_immediately": True,
         }
 
-    asking_holder = await asyncio.to_thread(
+    current_holder = await asyncio.to_thread(
         resolve_current_subtask_holder,
         team_id=active_bridge.team_id,
         subtask_id=worker_task_id,
         root_task_id=root_task_id,
         custody_repo=effective_custody,
         thread_store=_bridge_thread_store(active_bridge),
+    )
+    asking_holder_agent_id, asking_custody_token = _asking_run_from_question_meta(
+        q_meta,
+        fallback_holder=current_holder if current_holder.status == "claimed" else None,
     )
     now_iso = _utc_now_iso()
     wait_row_id = coordination_wait_id(worker_question_id)
@@ -1512,8 +1593,8 @@ async def link_coordination_wait_to_subtask(
                         "worker_question_label": q_row.label,
                         "worker_task_id": worker_task_id,
                         "fallback_worker_agent_id": fallback_worker_agent_id,
-                        "asking_holder_agent_id": asking_holder.holder_agent_id or fallback_worker_agent_id,
-                        "asking_custody_token": asking_holder.custody_token,
+                        "asking_holder_agent_id": asking_holder_agent_id or fallback_worker_agent_id,
+                        "asking_custody_token": asking_custody_token,
                         "root_task_id": root_task_id,
                         "dependency_subtask_id": dep_subtask_id,
                         "dependency_label": s_row.label,

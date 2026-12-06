@@ -213,6 +213,89 @@ def record_refused_action(
     return binding
 
 
+def record_broker_access_refusal(
+    payload: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    task_id: str | None = None,
+    arguments: Mapping[str, Any] | None = None,
+    http_status: int | None = None,
+) -> RefusedActionBinding | None:
+    """Record a trusted broker HTTP 403 ``access_denied`` refusal for ``(task_id, tool_id)`` (F1, C47).
+
+    Called strictly from trusted broker client 403 handlers (``broker_web_requests``,
+    ``secure_cli_tool``, ``BrokeredMCPClient``, ``broker_execution_ssh``) — never by
+    parsing untrusted tool output. Uses the broker's canonical ``action_digest`` so
+    ``request_access(..., lifetime="one_time")`` binds to the exact broker action.
+    """
+
+    if http_status is not None and http_status != 403:
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    if str(payload.get("reason_code") or "").strip() != REASON_ACCESS_DENIED:
+        return None
+    tool_id = str(payload.get("tool_id") or "").strip()
+    operation = str(payload.get("operation") or "").strip()
+    level = str(payload.get("level") or "").strip().lower()
+    if not tool_id or not operation or not level:
+        return None
+    try:
+        from access_control.action_binding import (
+            compute_action_digest,
+            summarize_refused_action,
+            validate_action_digest,
+        )
+        from custom_tools.runtime_context import active_task_context, get_agent_ref
+
+        resolved_agent = agent if agent is not None else get_agent_ref()
+        if resolved_agent is None:
+            return None
+        resolved_tid = str(task_id or "").strip()
+        if not resolved_tid:
+            active_tid, _ = active_task_context(resolved_agent)
+            resolved_tid = str(active_tid or "").strip()
+        if not resolved_tid:
+            resolved_tid = str(getattr(resolved_agent, "current_task_id", None) or "").strip()
+        if not resolved_tid:
+            return None
+        access = runtime_access(resolved_agent)
+        if access is None:
+            return None
+        digest: str | None = None
+        if payload.get("action_digest"):
+            try:
+                digest = validate_action_digest(payload.get("action_digest"))
+            except ValueError:
+                digest = None
+        if not digest:
+            if arguments is None:
+                return None
+            digest = compute_action_digest(
+                tool_id=tool_id,
+                operation=operation,
+                level=level,
+                arguments=arguments,
+            )
+        return record_refused_action(
+            access,
+            task_id=resolved_tid,
+            tool_id=tool_id,
+            operation=operation,
+            level=level,
+            action_digest=digest,
+            summary=summarize_refused_action(
+                tool_id=tool_id,
+                operation=operation,
+                level=level,
+                arguments=arguments,
+            ),
+        )
+    except Exception:  # noqa: BLE001 - refusal tracking must never break broker error reporting
+        logger.debug("Could not record broker access refusal for %s.", tool_id, exc_info=True)
+        return None
+
+
 def latest_refused_action(agent: Any, task_id: str | None, tool_id: str | None) -> RefusedActionBinding | None:
     """Return the trusted-code refused action binding for ``(task_id, tool_id)``, if any (C27, C42)."""
 
@@ -2692,92 +2775,9 @@ class AccessDecisionHook:
                 nested=nested,
             )
 
-    def _record_broker_or_mcp_refusal_from_result(self, event: AfterToolCallEvent) -> None:
-        """Record trusted refused-action digest when a broker-dispatched or MCP tool returns access_denied (F1)."""
-
-        result = getattr(event, "result", None)
-        if not isinstance(result, Mapping):
-            return
-        content = result.get("content")
-        if not isinstance(content, (list, tuple)):
-            return
-        parsed_payload: Mapping[str, Any] | None = None
-        for block in content:
-            if not isinstance(block, Mapping):
-                continue
-            raw_json = block.get("json")
-            if isinstance(raw_json, Mapping):
-                if raw_json.get("reason_code") == REASON_ACCESS_DENIED or raw_json.get("status") == REASON_ACCESS_DENIED:
-                    parsed_payload = raw_json
-                    break
-            raw_text = block.get("text")
-            if isinstance(raw_text, str) and REASON_ACCESS_DENIED in raw_text:
-                try:
-                    candidate = json.loads(raw_text)
-                except ValueError:
-                    continue
-                if isinstance(candidate, Mapping) and (
-                    candidate.get("reason_code") == REASON_ACCESS_DENIED
-                    or candidate.get("status") == REASON_ACCESS_DENIED
-                ):
-                    parsed_payload = candidate
-                    break
-        if parsed_payload is None:
-            return
-        tool_id = str(parsed_payload.get("tool_id") or "").strip()
-        operation = str(parsed_payload.get("operation") or "").strip()
-        level = str(parsed_payload.get("level") or "").strip().lower()
-        if not tool_id or not operation or not level:
-            return
-        task_id = str(getattr(self.agent, "current_task_id", None) or "").strip() or None
-        if not task_id:
-            return
-        access = runtime_access(self.agent)
-        if access is None:
-            return
-        from access_control.action_binding import (
-            compute_action_digest,
-            summarize_refused_action,
-            validate_action_digest,
-        )
-
-        raw_input = event.tool_use.get("input") if isinstance(getattr(event, "tool_use", None), Mapping) else None
-        tool_args = raw_input if isinstance(raw_input, Mapping) else None
-        digest: str | None = None
-        if parsed_payload.get("action_digest"):
-            try:
-                digest = validate_action_digest(parsed_payload.get("action_digest"))
-            except ValueError:
-                digest = None
-        if not digest:
-            digest = compute_action_digest(
-                tool_id=tool_id,
-                operation=operation,
-                level=level,
-                arguments=tool_args,
-            )
-        record_refused_action(
-            access,
-            task_id=task_id,
-            tool_id=tool_id,
-            operation=operation,
-            level=level,
-            action_digest=digest,
-            summary=summarize_refused_action(
-                tool_id=tool_id,
-                operation=operation,
-                level=level,
-                arguments=tool_args,
-            ),
-        )
-
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
         from custom_tools.runtime_context import end_active_tool_call
 
-        try:
-            self._record_broker_or_mcp_refusal_from_result(event)
-        except Exception:  # noqa: BLE001 - refusal tracking must never break tool teardown
-            logger.debug("Could not inspect tool result for broker/MCP access refusal.", exc_info=True)
         end_active_tool_call(_hook_call_key(event))
 
 

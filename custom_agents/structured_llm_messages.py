@@ -1021,6 +1021,34 @@ DELEGATION_DECISIONS_AHEAD_DESCRIPTION = (
 )
 
 
+def _validate_model_escalation_payload(
+    escalation: ManagerEscalationContext,
+    problem_statement: str,
+) -> None:
+    """Validate escalation question/notice fields at model-action parse time (C49)."""
+
+    from custom_agents.protocol1_delegation import build_escalation_task_question_body
+
+    if getattr(escalation, "for_person", False) and not getattr(escalation, "blocking", True):
+        urgency = str(getattr(escalation, "notice_urgency", None) or "normal").strip()
+        if urgency not in {"normal", "urgent"}:
+            raise ValueError(
+                f"Unsupported notice_urgency {urgency!r}; expected 'normal' or 'urgent'."
+            )
+        return
+    if (
+        getattr(escalation, "blocking", True)
+        or getattr(escalation, "question_purpose_type", None)
+        or getattr(escalation, "question_purpose_details", None)
+    ):
+        build_escalation_task_question_body(
+            question_id="q_validate",
+            task_id="task_validate",
+            text=str(problem_statement or "").strip() or "Worker requires manager guidance.",
+            escalation=escalation,
+        )
+
+
 class ModelDelegateTaskAction(_ModelTurnSchemaBase):
     """Delegate a task."""
 
@@ -1062,6 +1090,8 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             )
         if self.decisions_ahead is not None and len(set(self.decisions_ahead)) != len(self.decisions_ahead):
             raise ValueError("decisions_ahead must not contain duplicate kinds.")
+        if self.manager_escalation is not None:
+            _validate_model_escalation_payload(self.manager_escalation, str(self.task.problem_statement or ""))
         return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":
@@ -1121,6 +1151,7 @@ class ModelManagerEscalationAction(_ModelTurnSchemaBase):
                 f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
                 "shorten them or pass large content by reference via attachment_ids (A<n>)."
             )
+        _validate_model_escalation_payload(self.escalation, str(self.task.problem_statement or ""))
         return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":

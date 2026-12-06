@@ -828,14 +828,21 @@ class ScheduleOperations:
                 "Fixed-message schedules require deliver_to.delivery_ref so team_services knows where to deliver the reminder.",
             )
         fixed_message_edge_id: Optional[str] = None
-        if actor.from_gateway and actor.gateway_runtime_id and self._edge_for_gateway_runtime is not None:
-            resolved_edge = self._edge_for_gateway_runtime(actor.gateway_runtime_id)
-            if resolved_edge and str(resolved_edge).strip():
-                fixed_message_edge_id = str(resolved_edge).strip()
-        elif actor.from_agent and actor.bound_root_task_id and self._custody_repository is not None:
-            root_row = self._custody_repository.get(person.team_id, actor.bound_root_task_id)
-            if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id:
-                fixed_message_edge_id = str(root_row.requester_id).strip() or None
+        if (
+            str(body.get("mode") or "") == "replace"
+            and existing is not None
+            and existing.fixed_message_edge_id
+        ):
+            fixed_message_edge_id = str(existing.fixed_message_edge_id).strip() or None
+        if fixed_message_edge_id is None:
+            if actor.from_gateway and actor.gateway_runtime_id and self._edge_for_gateway_runtime is not None:
+                resolved_edge = self._edge_for_gateway_runtime(actor.gateway_runtime_id)
+                if resolved_edge and str(resolved_edge).strip():
+                    fixed_message_edge_id = str(resolved_edge).strip()
+            elif actor.from_agent and actor.bound_root_task_id and self._custody_repository is not None:
+                root_row = self._custody_repository.get(person.team_id, actor.bound_root_task_id)
+                if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id:
+                    fixed_message_edge_id = str(root_row.requester_id).strip() or None
         if fixed_message_edge_id is None and existing is not None and existing.fixed_message_edge_id:
             fixed_message_edge_id = str(existing.fixed_message_edge_id).strip() or None
         schedule = ScheduledMessage(

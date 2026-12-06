@@ -82,6 +82,7 @@ class LedgerEffectContext:
     direction: str = "inbound"
     sender_agent_id: Optional[str] = None
     message_id: Optional[str] = None
+    asking_custody_token: Optional[int] = None
 
 
 EffectHandler = Callable[[LedgerEffectContext], WorkLedgerChanges]
@@ -463,6 +464,8 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             label_meta["assumption"] = dict(raw_assumption)
         if ctx.sender_agent_id:
             label_meta["sender_agent_id"] = ctx.sender_agent_id
+        if isinstance(ctx.asking_custody_token, int) and not isinstance(ctx.asking_custody_token, bool) and ctx.asking_custody_token >= 1:
+            label_meta["asking_custody_token"] = int(ctx.asking_custody_token)
         raw_q = ctx.body.get("question")
         q_text = ""
         if isinstance(raw_q, Mapping):
@@ -819,6 +822,7 @@ def build_ledger_effect_changes(
     direction: str = "inbound",
     sender_agent_id: Optional[str] = None,
     message_id: Optional[str] = None,
+    asking_custody_token: Optional[int] = None,
 ) -> WorkLedgerChanges:
     """Build ``WorkLedgerChanges`` for any Protocol 1 kind via ``KINDS[kind].ledger``."""
 
@@ -842,6 +846,7 @@ def build_ledger_effect_changes(
         direction=direction,
         sender_agent_id=sender_agent_id,
         message_id=message_id,
+        asking_custody_token=asking_custody_token,
     )
     return handler(ctx)
 

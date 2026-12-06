@@ -1057,6 +1057,11 @@ def _encode_escalation_choices(choices: Sequence[TaskQueryChoiceOption]) -> list
     return encoded
 
 
+MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES = frozenset(
+    {"input", "scope", "budget", "coordination", "help", "outside_help"}
+)
+
+
 def build_escalation_task_question_body(
     *,
     question_id: str,
@@ -1065,7 +1070,7 @@ def build_escalation_task_question_body(
     escalation: ManagerEscalationContext,
     sequence: int = 1,
 ) -> dict[str, Any]:
-    """Encode a blocking worker ``ManagerEscalationContext`` into a protocol 1 ``task.question`` body (F7)."""
+    """Encode a blocking worker ``ManagerEscalationContext`` into a protocol 1 ``task.question`` body (F7, C49)."""
 
     from custom_agents.worker_mediation import build_worker_need_question_body
 
@@ -1084,6 +1089,11 @@ def build_escalation_task_question_body(
         else True
     )
     if explicit_purpose_type:
+        if explicit_purpose_type not in MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES:
+            raise ValueError(
+                f"Unsupported escalation question_purpose_type {explicit_purpose_type!r}; "
+                f"allowed worker need types: {sorted(MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES)}."
+            )
         purpose = {"type": explicit_purpose_type, **purpose_details}
         if explicit_purpose_type == "input":
             purpose.setdefault("allow_free_text", allow_free_text)

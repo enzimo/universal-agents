@@ -2895,6 +2895,43 @@ class AgentProtocol1WorkBridge:
             if isinstance(raw_issuer_agent, str) and raw_issuer_agent.strip()
             else None
         )
+        asking_custody_token: Optional[int] = None
+        if kind == "task.question":
+            # C48: Capture the asking worker run's custody_token at question receipt so
+            # handback+re-claim before lead relay/link/answer is still detected accurately.
+            child_tid = str(body_map.get("task_id") or task_id or "").strip()
+            if child_tid:
+                custody_repo = getattr(self, "team_custody_repo", None)
+                if custody_repo is not None:
+                    row = await asyncio.to_thread(custody_repo.get, self.team_id, child_tid)
+                    if (
+                        row is not None
+                        and isinstance(row.custody_token, int)
+                        and not isinstance(row.custody_token, bool)
+                        and row.custody_token >= 1
+                        and (not sender_agent_id or row.holder_agent_id == sender_agent_id)
+                    ):
+                        asking_custody_token = int(row.custody_token)
+                if asking_custody_token is None and resolved_tid:
+                    from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+
+                    subtask_label = await asyncio.to_thread(
+                        work_ledger.get_label_by_record_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=child_tid,
+                        task_id=resolved_tid,
+                    )
+                    if subtask_label is not None:
+                        s_meta = dict(subtask_label.metadata or {})
+                        s_holder = str(s_meta.get("holder") or "").strip() or None
+                        raw_tok = s_meta.get("custody_token")
+                        if (
+                            isinstance(raw_tok, int)
+                            and not isinstance(raw_tok, bool)
+                            and raw_tok >= 1
+                            and (not sender_agent_id or not s_holder or s_holder == sender_agent_id)
+                        ):
+                            asking_custody_token = int(raw_tok)
         changes = build_ledger_effect_changes(
             kind,
             body_map,
@@ -2903,6 +2940,7 @@ class AgentProtocol1WorkBridge:
             direction="inbound",
             sender_agent_id=sender_agent_id,
             message_id=getattr(getattr(verified, "frame", None), "message_id", None),
+            asking_custody_token=asking_custody_token,
         )
         if not changes.is_empty:
             await asyncio.to_thread(work_ledger.apply_changes, changes)
@@ -7304,35 +7342,20 @@ async def dispatch_agent_protocol1_outbound(
                     if isinstance(parent_blob, Mapping):
                         propagated_root_blob = dict(parent_blob)
         if not isinstance(propagated_root_blob, Mapping) and root_task_id:
-            # C21 / C26: Read persisted work.root_request ref from the root task's durable thread
-            # record first (survives restarts with zero unbounded process-local cache). If absent,
-            # materialize root_request.json once and persist it onto the root thread record; if
-            # UA1_BLOBS is transiently unavailable for a short root, log and continue delegating
-            # instead of stalling every delegation in outbox recovery.
-            _ts_getter = getattr(bridge, "_thread_record_store", None)
-            thread_store = _ts_getter() if callable(_ts_getter) else getattr(bridge, "thread_store", None)
+            # C21 / C26 / F6 / C50: Read persisted work.root_request ref from the root task's
+            # durable ThreadRecordStore (survives restarts with zero unbounded process-local cache).
+            # If absent, materialize root_request.json once and persist it onto the root thread
+            # record; if UA1_BLOBS is transiently unavailable for a short root, log and continue
+            # delegating instead of stalling every delegation in outbox recovery.
+            thread_store = bridge._thread_record_store() if callable(getattr(bridge, "_thread_record_store", None)) else None
             owner_agent_id = str(getattr(bridge, "agent_id", None) or getattr(agent, "id", "") or "").strip()
             bridge_team_id = str(getattr(bridge, "team_id", None) or getattr(agent, "team_id", "") or "").strip()
             if thread_store is not None:
                 try:
-                    raw_ref_json: Any = None
-                    if callable(getattr(thread_store, "get_root_request_ref_json", None)):
-                        raw_ref_json = await asyncio.to_thread(
-                            thread_store.get_root_request_ref_json,
-                            root_task_id,
-                        )
-                    elif (
-                        bridge_team_id
-                        and owner_agent_id
-                        and callable(getattr(thread_store, "get_task_thread_record", None))
-                    ):
-                        root_thread = await asyncio.to_thread(
-                            thread_store.get_task_thread_record,
-                            team_id=bridge_team_id,
-                            owner_agent_id=owner_agent_id,
-                            task_id=root_task_id,
-                        )
-                        raw_ref_json = getattr(root_thread, "root_request_ref_json", None) if root_thread is not None else None
+                    raw_ref_json = await asyncio.to_thread(
+                        thread_store.get_root_request_ref_json,
+                        root_task_id,
+                    )
                     if isinstance(raw_ref_json, str) and raw_ref_json.strip():
                         parsed_ref = json.loads(raw_ref_json)
                         if isinstance(parsed_ref, Mapping):
@@ -7376,24 +7399,11 @@ async def dispatch_agent_protocol1_outbound(
                         if thread_store is not None:
                             serialized_ref = json.dumps(stored_ref, sort_keys=True, separators=(",", ":"))
                             try:
-                                if callable(getattr(thread_store, "set_root_request_ref", None)):
-                                    await asyncio.to_thread(
-                                        thread_store.set_root_request_ref,
-                                        root_task_id,
-                                        serialized_ref,
-                                    )
-                                elif (
-                                    bridge_team_id
-                                    and owner_agent_id
-                                    and callable(getattr(thread_store, "set_task_thread_root_request_ref", None))
-                                ):
-                                    await asyncio.to_thread(
-                                        thread_store.set_task_thread_root_request_ref,
-                                        team_id=bridge_team_id,
-                                        owner_agent_id=owner_agent_id,
-                                        task_id=root_task_id,
-                                        root_request_ref_json=serialized_ref,
-                                    )
+                                await asyncio.to_thread(
+                                    thread_store.set_root_request_ref,
+                                    root_task_id,
+                                    serialized_ref,
+                                )
                             except Exception:
                                 _LOGGER.warning(
                                     "Could not persist root_request_ref_json onto thread record (C26). "

@@ -199,6 +199,14 @@ def _secure_cli_impl(
         except json.JSONDecodeError:
             error_payload = {}
         if isinstance(error_payload, dict) and error_payload:
+            if exc.code == 403 and error_payload.get("reason_code") == "access_denied":
+                from custom_agents.access_runtime import record_broker_access_refusal
+
+                record_broker_access_refusal(
+                    error_payload,
+                    arguments=validated.params,
+                    http_status=exc.code,
+                )
             message = str(
                 error_payload.get("error")
                 or f"secure_cli broker returned HTTP {exc.code}"
