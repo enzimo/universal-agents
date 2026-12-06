@@ -1652,6 +1652,7 @@ class UniversalAgent(BaseModel):
         user_visible: bool = True,
         details: Optional[Dict[str, Any]] = None,
         created_at: Optional[str] = None,
+        activity_event_id: Optional[str] = None,
     ) -> None:
         if not self._activity_client or not self._activity_client.enabled:
             return
@@ -1684,7 +1685,11 @@ class UniversalAgent(BaseModel):
         manager_agent_id, manager_name = self._resolve_manager_identity()
         trace_id, span_id = current_trace_context()
 
+        event_kwargs: Dict[str, Any] = {}
+        if activity_event_id is not None:
+            event_kwargs["activity_event_id"] = activity_event_id
         event = TaskActivityEvent(
+            **event_kwargs,
             created_at=created_at or datetime.now(timezone.utc).isoformat(),
             sequence=self._activity_client.next_sequence(),
             team_id=self.team_id,
@@ -3249,10 +3254,16 @@ class UniversalAgent(BaseModel):
     async def _complete_task_and_schedule_aar_review(
         self, task_id: str, timestamp: str
     ) -> None:
-        batches = await self.task_manager.operations_runtime.run(
-            self.task_manager.complete_task, task_id, timestamp
+        from custom_agents.task_terminalization_runtime import run_complete_task
+
+        outcome = await run_complete_task(
+            self,
+            task_id,
+            timestamp,
+            post_write_event="task_complete_post_write_error",
+            custody_moved_event="task_complete_custody_moved",
         )
-        for batch in batches:
+        for batch in outcome.aar_batches:
             await self._schedule_after_action_report_batch_review(batch)
 
     def _setup_team_lead_queues(self):

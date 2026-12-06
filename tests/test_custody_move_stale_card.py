@@ -3461,3 +3461,221 @@ async def test_c14_stale_holder_periodic_pass_leaves_successor_request_waiting(
         assert after_err.decision_note == ""
     finally:
         cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_c21_custody_confirm_on_unarchived_terminal_task_withdraws_as_task_ended_without_rebind(
+    tmp_path: Path,
+) -> None:
+    """C21: Confirming custody on an unarchived terminal task skips rebind and withdraws as task-ended."""
+    from access_control.requests import is_custody_move_withdrawal
+    from custom_agents.access_workflows import OUTCOME_WITHDRAWN
+    from custom_agents.task_manager import confirm_protocol1_custody_from_row
+
+    db_path = tmp_path / "c21_terminal_confirm.db"
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    custody_repo = TeamCustodyRepository(storage)
+    wf_service = AccessWorkflowService(AccessWorkflowRepository(storage))
+    repo = wf_service.access_store()
+    cedar = CedarAccessClient(binary=str(BINARY))
+    access_service = AccessService(
+        store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEAM, clock=lambda: NOW
+    )
+
+    async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    try:
+        # Scenario 1: Adopted awaiting_custody task with predecessor ACCESS_REQUEST_BLOCKER
+        # becomes FAILED locally before custody.confirmed arrives from team_services.
+        task_id = "task-c21-terminal-confirm"
+        worker_b, tm_b, token_b = _make_agent(
+            db_path,
+            agent_id="worker-b",
+            agent_type="WebResearchAgent",
+            task_id=task_id,
+            awaiting_custody=True,
+        )
+        ctx_id = token_b.bound_to.id
+        watcher = WorkflowRequestWatcher(lambda: wf_service, lambda: ctx_id)
+        requests = AccessRequests(
+            access_service, inbox=_NullInbox(), lead_agent_type="TeamArchitect", watcher=watcher
+        )
+        wf_record = _publish_tool_workflow(
+            wf_service, task_id="task-lead-c21", context_id=ctx_id, idempotency_key="wf-c21"
+        )
+
+        # Predecessor worker-a created waiting request r1 (linked to workflow step).
+        r1 = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-a",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=ctx_id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="A asks for publish before crash",
+            task_id=task_id,
+        ).request
+        assert r1 is not None and r1.status is AccessRequestStatus.WAITING
+
+        # Adopted snapshot kept ACCESS_REQUEST_BLOCKER pointing at predecessor's r1.
+        record_human_interaction_blocker(
+            tm_b,
+            task_id,
+            {"kind": ACCESS_REQUEST_BLOCKER, "request_ids": [r1.request_id]},
+        )
+
+        # Task fails on worker-b while still awaiting_custody (remains unarchived pending notify).
+        # worker-b's terminal callback withdraws only worker-b's own requests, so r1 survives
+        # and ACCESS_REQUEST_BLOCKER stays on the unarchived terminal task.
+        assert (
+            tm_b.fail_task(
+                task_id,
+                "failed before custody confirmed",
+                NOW.isoformat(),
+                defer_archive_until_notified=True,
+            )
+            is True
+        )
+        assert tm_b.get_task_info(task_id) is not None
+        assert get_human_interaction_blocker(tm_b, task_id) is not None
+        mid_r1 = repo.get_request(r1.request_id)
+        assert mid_r1 is not None
+        assert mid_r1.status is AccessRequestStatus.WAITING
+        assert mid_r1.requester_agent_id == "worker-a"
+
+        # team_services confirms custody to worker-b (STATE_CLAIMED, stop_requested=False).
+        _seed_claimed_custody(custody_repo, task_id=task_id, holder_agent_id="worker-b")
+        coord_b = Protocol1CustodyCoordinator(
+            agent_id=worker_b.id,
+            task_manager=tm_b,
+            on_timeout_handback=_noop_handback,
+            clock=lambda: NOW,
+        )
+        confirmed = await coord_b.handle_custody_confirmed(
+            DecodedCustodyConfirmed(
+                task_id=task_id,
+                custody_token=2,
+                sequence=2,
+                reason="takeover_confirmed",
+                custody_window={"renewed_by": "host_record", "seconds": 300},
+                authority_token=None,
+                authority_token_record=None,
+                authority_person_ref=None,
+                authority_root_task_id=None,
+                access_list=None,
+            ),
+            SimpleNamespace(authority=None),
+            host_connection_class="connected",
+        )
+        assert confirmed == "confirmed"
+
+        # C21: r1 must NOT be rebound to worker-b; it is withdrawn with task-ended wording
+        # so the workflow step keeps blocking as withdrawn (not OUTCOME_TASK_MOVED).
+        after_r1 = repo.get_request(r1.request_id)
+        assert after_r1 is not None
+        assert after_r1.requester_agent_id == "worker-a"
+        assert after_r1.status is AccessRequestStatus.WITHDRAWN
+        assert after_r1.decision_note == "The task ended (failed) first."
+        assert is_custody_move_withdrawal(after_r1) is False
+
+        reloaded_wf = wf_service.repository.get(wf_record.workflow_id)
+        assert reloaded_wf is not None
+        [ev] = wf_service.evidence(reloaded_wf)
+        assert [r["outcome"] for r in ev["requests"] if r["request_id"] == r1.request_id] == [
+            OUTCOME_WITHDRAWN
+        ]
+        assert OUTCOME_TASK_MOVED not in [r["outcome"] for r in ev["requests"]]
+
+        # Archiving the terminal task leaves no waiting Inbox requests for task_id.
+        tm_b.mark_terminal_requester_notified(task_id)
+        res = tm_b.finish_task_terminalization(
+            task_id,
+            timestamp=(NOW + timedelta(seconds=1)).isoformat(),
+            spaced_pass=False,
+            defer_archive_until_notified=False,
+        )
+        assert res is not None and res.archived is True
+        assert tm_b.get_task_info(task_id) is None
+        assert repo.waiting_for_task_id(TEAM, task_id) == []
+
+        # Scenario 2: confirm_protocol1_custody_from_row (held_by_self + stop_requested=True)
+        # on an unarchived FAILED task with an ACCESS_REQUEST_BLOCKER skips rebind, withdraws
+        # own waiting requests with task-ended wording, and leaves foreign requests untouched
+        # because stop_requested=True fails authoritatively_holds_custody.
+        task_id_2 = "task-c21-held-stop-requested"
+        worker_c, tm_c, token_c = _make_agent(
+            db_path,
+            agent_id="worker-c",
+            agent_type="WebResearchAgent",
+            task_id=task_id_2,
+            awaiting_custody=True,
+        )
+        _seed_claimed_custody(custody_repo, task_id=task_id_2, holder_agent_id="worker-c")
+        custody_repo.record_service_task_stop(team_id=TEAM, task_id=task_id_2, now=NOW)
+        stop_row = custody_repo.get(TEAM, task_id_2)
+        assert stop_row is not None and stop_row.stop_requested is True
+
+        own_req = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-c",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token_c.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            reason="C own request before stop_requested confirm",
+            task_id=task_id_2,
+        ).request
+        foreign_req = requests.submit(
+            requester=AgentPrincipal(
+                agent_id="worker-prev",
+                agent_type="WebResearchAgent",
+                role=AGENT_ROLE_WORKER,
+                team_id=TEAM,
+                work_id=token_c.bound_to.id,
+            ),
+            person=PERSON,
+            target=TARGET,
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.TASK,
+            reason="prev foreign request",
+            task_id=task_id_2,
+        ).request
+        assert own_req is not None and foreign_req is not None
+        record_human_interaction_blocker(
+            tm_c,
+            task_id_2,
+            {"kind": ACCESS_REQUEST_BLOCKER, "request_ids": [own_req.request_id, foreign_req.request_id]},
+        )
+        # Simulate adopted already-FAILED task whose own request survived a crash before terminal callback.
+        from custom_messages.enums import ProgressState
+
+        info_c = tm_c.get_task_info(task_id_2)
+        assert info_c is not None
+        info_c.task.task_state.append((ProgressState.FAILED, NOW.isoformat()))
+        info_c.state = ProgressState.FAILED
+        tm_c._persist_runtime_state()
+
+        applied_token = confirm_protocol1_custody_from_row(tm_c, task_id_2, stop_row)
+        assert applied_token is not None
+
+        own_after = repo.get_request(own_req.request_id)
+        foreign_after = repo.get_request(foreign_req.request_id)
+        assert own_after is not None
+        assert own_after.status is AccessRequestStatus.WITHDRAWN
+        assert own_after.decision_note == "The task ended (failed) first."
+        assert foreign_after is not None
+        assert foreign_after.requester_agent_id == "worker-prev"
+        assert foreign_after.status is AccessRequestStatus.WAITING
+    finally:
+        cedar.close()

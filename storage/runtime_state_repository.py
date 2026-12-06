@@ -8,8 +8,14 @@ import logging
 import json
 import sqlite3
 from typing import Any
-from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord, decode_runtime_snapshot
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    TERMINALIZED_TASK_STATES,
+    TaskSnapshotRecord,
+    TaskTerminalizationRecord,
+    decode_runtime_snapshot,
+)
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+from custom_messages.enums import ProgressState
 from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from storage.schedule_worker_repository import ScheduleWorkerRepository
 from storage.schedule_occurrences import ensure_occurrence_schema
@@ -34,7 +40,7 @@ from storage.runtime_snapshot_layout import (
 )
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import List, Optional, Protocol, Sequence
+from typing import Collection, List, Optional, Protocol, Sequence
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
@@ -56,6 +62,91 @@ from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
 
 _CLOSED_TEAM_CUSTODY_STATES = TERMINAL_CUSTODY_STATES | frozenset({STATE_HANDED_BACK})
+
+
+@dataclass(frozen=True)
+class TeamCustodyGuardState:
+    """Subset of a ``team_services_task_custody`` row checked by recovery guards."""
+
+    state: str
+    holder_agent_id: Optional[str]
+    prior_holder_agent_id: Optional[str]
+    stop_requested: bool
+
+
+def allows_unarchived_terminal_recovery(
+    custody_state: TeamCustodyGuardState,
+    *,
+    allowed_holders: Collection[str],
+    task_progress_state: Optional[ProgressState],
+    record_terminal_state: Optional[ProgressState],
+) -> bool:
+    """Whether recovery may keep an unarchived terminal task whose team custody row closed or stopped.
+
+    Shared by ``_transfer_task_custody``, ``_tasks_not_held_by_owner``, and
+    ``_taken_by_other_agents`` (C01, C13, F1):
+    - The snapshot must carry a terminal ``TaskProgressState``. When a
+      ``TaskTerminalizationRecord`` is present, its ``terminal_state`` must match
+      (legacy unarchived terminal tasks without a record are also allowed so neither
+      restart nor ``--fail-runtime-task`` destroys them without archiving).
+    - The effective custody holder (``holder_agent_id`` when set, else ``prior_holder_agent_id``)
+      must belong to ``allowed_holders`` so another agent's subsequent claim or completion is never overridden.
+    - Any terminal custody state (``TERMINAL_CUSTODY_STATES``) is allowed when this lineage
+      was the effective holder (for example a ``FAILED`` task whose row was closed as ``cancelled``
+      by dead-holder stop cleanup), so recovery keeps the task and finishes archiving without a reply.
+    - An open ``STATE_CLAIMED`` row with ``stop_requested`` held by an allowed holder is also
+      allowed because ``team_services`` still expects the holder's ``task.result`` to close the row.
+    - ``STATE_HANDED_BACK``, ``STATE_QUEUED``, and rows held or closed by another agent stay refused.
+    """
+    if task_progress_state not in TERMINALIZED_TASK_STATES:
+        return False
+    if record_terminal_state is not None and record_terminal_state != task_progress_state:
+        return False
+    effective_holder = custody_state.holder_agent_id or custody_state.prior_holder_agent_id
+    if not effective_holder or effective_holder not in allowed_holders:
+        return False
+    if custody_state.state in TERMINAL_CUSTODY_STATES:
+        return True
+    if custody_state.state == STATE_CLAIMED and custody_state.stop_requested:
+        return True
+    return False
+
+
+def _parse_progress_state(raw_value: Any) -> Optional[ProgressState]:
+    if isinstance(raw_value, ProgressState):
+        return raw_value
+    if not isinstance(raw_value, str) or not raw_value:
+        return None
+    try:
+        return ProgressState(raw_value)
+    except ValueError:
+        return None
+
+
+def _snapshot_terminal_states_from_records(
+    records: dict[tuple[str, str], str],
+    task_id: str,
+) -> tuple[Optional[ProgressState], Optional[ProgressState]]:
+    raw_task_json = records.get(("tasks", task_id))
+    if not raw_task_json:
+        return None, None
+    try:
+        task_payload = json.loads(raw_task_json)
+    except (ValueError, TypeError):
+        return None, None
+    if not isinstance(task_payload, dict):
+        return None, None
+    task_state = _parse_progress_state(task_payload.get("state"))
+    raw_rec_json = records.get(("terminalization_records", task_id))
+    if not raw_rec_json:
+        return task_state, None
+    try:
+        rec_payload = json.loads(raw_rec_json)
+    except (ValueError, TypeError):
+        return task_state, None
+    if not isinstance(rec_payload, dict):
+        return task_state, None
+    return task_state, _parse_progress_state(rec_payload.get("terminal_state"))
 
 
 @dataclass
@@ -119,6 +210,7 @@ class RuntimeStateRepository(Protocol):
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
+        terminalization_record: Optional[TaskTerminalizationRecord] = None,
     ) -> None: ...
 
     def commit_task_runtime_recovery(
@@ -173,7 +265,7 @@ class RuntimeStateRepository(Protocol):
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]: ...
     def get_team_custody_states(
         self, team_id: str, task_ids: Sequence[str]
-    ) -> dict[str, tuple[str, Optional[str], bool]]: ...
+    ) -> dict[str, TeamCustodyGuardState]: ...
     def holds_local_scheduled_run(
         self,
         team_id: str,
@@ -377,6 +469,7 @@ class _RelationalRuntimeStateRepository:
                                 team_id=replacement.team_id,
                                 owner_agent_id=replacement.owner_agent_id,
                                 task_ids=preexisting_confirmed,
+                                records=replacement_parts.records,
                             )
                         )
                         for tid in sorted(preexisting_confirmed - lost_replacement_ids):
@@ -610,24 +703,39 @@ class _RelationalRuntimeStateRepository:
                 ):
                     pending_takeover_holder[tid] = parsed["takeover_from_agent_id"].strip()
             rows = conn.execute(
-                f"""SELECT task_id, state, holder_agent_id, stop_requested_at
+                f"""SELECT task_id, state, holder_agent_id, prior_holder_agent_id, stop_requested_at
                     FROM team_services_task_custody
                     WHERE team_id = {p} AND task_id IN ({placeholders})""",
                 (team_id, *adopted),
             ).fetchall()
             for row in rows:
                 tid = str(row[0])
-                state = str(row[1])
-                holder = None if row[2] is None else str(row[2])
-                stop_requested = row[3] is not None
+                custody_state = TeamCustodyGuardState(
+                    state=str(row[1]),
+                    holder_agent_id=None if row[2] is None else str(row[2]),
+                    prior_holder_agent_id=None if row[3] is None else str(row[3]),
+                    stop_requested=row[4] is not None,
+                )
                 task_allowed = allowed | ({pending_takeover_holder[tid]} if tid in pending_takeover_holder else set())
-                if state == STATE_CLAIMED and holder is not None and holder not in task_allowed:
+                if (
+                    custody_state.state == STATE_CLAIMED
+                    and custody_state.holder_agent_id is not None
+                    and custody_state.holder_agent_id not in task_allowed
+                ):
                     raise RuntimeRecoveryConflict(
-                        f"Task {tid} is held by agent {holder}. (during recovery)"
+                        f"Task {tid} is held by agent {custody_state.holder_agent_id}. (during recovery)"
                     )
-                if state in _CLOSED_TEAM_CUSTODY_STATES or stop_requested:
+                if custody_state.state in _CLOSED_TEAM_CUSTODY_STATES or custody_state.stop_requested:
+                    task_prog_state, rec_term_state = _snapshot_terminal_states_from_records(records, tid)
+                    if allows_unarchived_terminal_recovery(
+                        custody_state,
+                        allowed_holders=task_allowed,
+                        task_progress_state=task_prog_state,
+                        record_terminal_state=rec_term_state,
+                    ):
+                        continue
                     raise RuntimeRecoveryConflict(
-                        f"Task {tid} is no longer claimable in team custody (state={state}). (during recovery)"
+                        f"Task {tid} is no longer claimable in team custody (state={custody_state.state}). (during recovery)"
                     )
 
     @staticmethod
@@ -952,6 +1060,7 @@ class _RelationalRuntimeStateRepository:
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
+        terminalization_record: Optional[TaskTerminalizationRecord] = None,
     ) -> None:
         """Commit one admitted task and links resolved while writing its history.
 
@@ -965,6 +1074,15 @@ class _RelationalRuntimeStateRepository:
             ("plan_to_objective_id", plan_objective_links),
         ):
             records.update({(section, key): canonical_json(value) for key, value in links.items()})
+        if terminalization_record is not None:
+            if terminalization_record.task_id != task.task_id:
+                raise ValueError(
+                    f"Terminalization record task_id {terminalization_record.task_id!r} "
+                    f"does not match task {task.task_id!r}"
+                )
+            records[("terminalization_records", task.task_id)] = canonical_json(
+                terminalization_record.model_dump(mode="json")
+            )
         try:
             with self._connect() as conn:
                 self._begin_recovery(conn)
@@ -1141,6 +1259,7 @@ class _RelationalRuntimeStateRepository:
         team_id: str,
         owner_agent_id: str,
         task_ids: Sequence[str] | set[str] | frozenset[str],
+        records: Optional[dict[tuple[str, str], str]] = None,
     ) -> tuple[str, ...]:
         """Return any ``task_ids`` whose ``team_services_task_custody`` row is not actively claimed by ``owner_agent_id``."""
 
@@ -1150,13 +1269,33 @@ class _RelationalRuntimeStateRepository:
         p = self._dialect.bind
         placeholders = ",".join(p for _ in ids)
         rows = conn.execute(
-            f"""SELECT task_id FROM team_services_task_custody
+            f"""SELECT task_id, state, holder_agent_id, prior_holder_agent_id, stop_requested_at
+                FROM team_services_task_custody
                 WHERE team_id = {p}
                   AND task_id IN ({placeholders})
                   AND (state != {p} OR holder_agent_id IS NULL OR holder_agent_id != {p})""",
             (team_id, *ids, STATE_CLAIMED, owner_agent_id),
         ).fetchall()
-        return tuple(sorted(str(row[0]) for row in rows))
+        not_held: list[str] = []
+        for row in rows:
+            tid = str(row[0])
+            if records is not None:
+                custody_state = TeamCustodyGuardState(
+                    state=str(row[1]),
+                    holder_agent_id=None if row[2] is None else str(row[2]),
+                    prior_holder_agent_id=None if row[3] is None else str(row[3]),
+                    stop_requested=row[4] is not None,
+                )
+                task_prog_state, rec_term_state = _snapshot_terminal_states_from_records(records, tid)
+                if allows_unarchived_terminal_recovery(
+                    custody_state,
+                    allowed_holders={owner_agent_id},
+                    task_progress_state=task_prog_state,
+                    record_terminal_state=rec_term_state,
+                ):
+                    continue
+            not_held.append(tid)
+        return tuple(sorted(not_held))
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
         """Who holds each of these tasks in ``team_services_task_custody`` (A4)."""
@@ -1190,8 +1329,8 @@ class _RelationalRuntimeStateRepository:
 
     def get_team_custody_states(
         self, team_id: str, task_ids: Sequence[str]
-    ) -> dict[str, tuple[str, Optional[str], bool]]:
-        """Return ``task_id -> (state, holder_agent_id, stop_requested)`` from ``team_services_task_custody``."""
+    ) -> dict[str, TeamCustodyGuardState]:
+        """Return ``task_id -> TeamCustodyGuardState`` from ``team_services_task_custody``."""
 
         ids = sorted({str(task_id) for task_id in task_ids if task_id})
         if not ids:
@@ -1202,17 +1341,18 @@ class _RelationalRuntimeStateRepository:
             p = self._dialect.bind
             placeholders = ",".join(p for _ in ids)
             rows = conn.execute(
-                f"""SELECT task_id, state, holder_agent_id, stop_requested_at
+                f"""SELECT task_id, state, holder_agent_id, prior_holder_agent_id, stop_requested_at
                     FROM team_services_task_custody
                     WHERE team_id = {p}
                       AND task_id IN ({placeholders})""",
                 (team_id, *ids),
             ).fetchall()
         return {
-            str(row[0]): (
-                str(row[1]),
-                None if row[2] is None else str(row[2]),
-                row[3] is not None,
+            str(row[0]): TeamCustodyGuardState(
+                state=str(row[1]),
+                holder_agent_id=None if row[2] is None else str(row[2]),
+                prior_holder_agent_id=None if row[3] is None else str(row[3]),
+                stop_requested=row[4] is not None,
             )
             for row in rows
         }

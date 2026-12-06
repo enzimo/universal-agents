@@ -2898,6 +2898,164 @@
       "title": "TaskStateProjectionRecord",
       "type": "object"
     },
+    "TaskTerminalizationRecord": {
+      "additionalProperties": false,
+      "description": "Runtime-owned progress record for a task's terminal effects and archival.\n\nCreated in memory right before the terminal state transition is persisted so\nthe first durable write saves both the terminal state and this record. Serves\nas the sole trigger for startup and periodic sweeps, keeping terminal\ndelegated subtasks (which are not terminalized through fail/cancel/complete)\nuntouched.",
+      "properties": {
+        "archive_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Archive Id"
+        },
+        "awaiting_custody_attempts": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Awaiting Custody Attempts",
+          "type": "integer"
+        },
+        "completed_effects": {
+          "items": {
+            "$ref": "#/$defs/TerminalEffect"
+          },
+          "title": "Completed Effects",
+          "type": "array"
+        },
+        "failed_attempts": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Failed Attempts",
+          "type": "integer"
+        },
+        "first_failed_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "First Failed At"
+        },
+        "last_awaiting_custody_attempt_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Awaiting Custody Attempt At"
+        },
+        "last_error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Error"
+        },
+        "last_spaced_attempt_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Last Spaced Attempt At"
+        },
+        "objective_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Objective Id"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reason"
+        },
+        "requester_notified": {
+          "default": false,
+          "title": "Requester Notified",
+          "type": "boolean"
+        },
+        "review_objective": {
+          "default": true,
+          "title": "Review Objective",
+          "type": "boolean"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        },
+        "terminal_state": {
+          "$ref": "#/$defs/ProgressState"
+        },
+        "timestamp": {
+          "default": "",
+          "title": "Timestamp",
+          "type": "string"
+        },
+        "turn_finalized": {
+          "default": false,
+          "title": "Turn Finalized",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "task_id",
+        "terminal_state"
+      ],
+      "title": "TaskTerminalizationRecord",
+      "type": "object"
+    },
+    "TerminalEffect": {
+      "description": "Named effects recorded once in ``TaskTerminalizationRecord.completed_effects``.",
+      "enum": [
+        "tracking_and_callbacks",
+        "errors",
+        "history",
+        "activity",
+        "recovery_merge",
+        "plan_step_merge",
+        "objective_finish",
+        "objective_review",
+        "archive"
+      ],
+      "title": "TerminalEffect",
+      "type": "string"
+    },
     "TurnActionBatchRecord": {
       "additionalProperties": false,
       "description": "Runtime-owned durable state for one ordered set of LLM-requested actions.",
@@ -3484,6 +3642,13 @@
       },
       "title": "Tasks",
       "type": "array"
+    },
+    "terminalization_records": {
+      "additionalProperties": {
+        "$ref": "#/$defs/TaskTerminalizationRecord"
+      },
+      "title": "Terminalization Records",
+      "type": "object"
     },
     "turn_action_batches": {
       "additionalProperties": {

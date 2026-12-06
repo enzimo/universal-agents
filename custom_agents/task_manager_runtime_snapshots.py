@@ -17,7 +17,11 @@ from custom_agents.runtime_snapshot_codec import (
     restore_snapshot_state,
     shallow_clone_workflow_state,
 )
-from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    TERMINALIZED_TASK_STATES,
+    TaskSnapshotRecord,
+    decode_runtime_snapshot,
+)
 
 from custom_agents.task_manager_ports import RuntimeSnapshotCoordinatorOperations
 from custom_agents.task_runtime_state import (
@@ -33,7 +37,11 @@ import logging
 from custom_agents.deferred_message_runtime import DeferredHandoff, pending_deferred_handoff
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost, RuntimeRecoveryConflict
-from storage.runtime_state_repository import RuntimeStateRepository
+from storage.runtime_state_repository import (
+    RuntimeStateRepository,
+    allows_unarchived_terminal_recovery,
+)
+from custom_messages.enums import ProgressState, TaskActivityStage, TaskActivityType
 
 import json
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence
@@ -45,7 +53,33 @@ from storage.team_custody_repository import (
     STATE_HANDED_BACK,
     TERMINAL_CUSTODY_STATES,
 )
-from custom_messages.enums import TaskActivityStage, TaskActivityType
+
+
+def _keep_terminal_despite_cancellation_tombstone(
+    item: TaskSnapshotRecord, source: SnapshotSource
+) -> bool:
+    """Keep unarchived terminal tasks across restore/adoption even when a cancellation tombstone exists (F1)."""
+    if item.state not in TERMINALIZED_TASK_STATES:
+        return False
+    rec = source.snapshot.terminalization_records.get(item.task_id)
+    if rec is not None and rec.terminal_state == item.state:
+        return True
+    return item.task_id not in source.snapshot.subtask_to_parent_map
+
+
+def _needs_unnotified_failed_custody(info: Any, terminalization_records: Any) -> bool:
+    """Whether a restored ``FAILED`` task still needs Protocol 1 custody to notify its requester."""
+    if getattr(info, "state", None) != ProgressState.FAILED:
+        return False
+    if not isinstance(terminalization_records, dict):
+        return False
+    record = terminalization_records.get(info.task.task_id)
+    return bool(
+        record is not None
+        and record.terminal_state == ProgressState.FAILED
+        and not record.requester_notified
+        and getattr(getattr(info, "meta", None), "is_response_requested", False)
+    )
 
 
 
@@ -187,6 +221,7 @@ class RuntimeSnapshotCoordinator:
             self.state,
             plans_enabled=self.operations.plans_enabled(),
             objectives_enabled=self.operations.objectives_enabled(),
+            logger=self._logger,
         ).model_dump(mode="json")
 
     def _persist_runtime_state(
@@ -309,13 +344,35 @@ class RuntimeSnapshotCoordinator:
         try:
             if handoff is not None and isinstance(handoff.failure, RuntimeCustodyLost):
                 raise handoff.failure
+            task_info = self.task_state.tasks[task_id]
+            terminalization_record = self.execution_state.terminalization_records.get(task_id)
+            if (
+                terminalization_record is not None
+                and task_info.state != terminalization_record.terminal_state
+            ):
+                self._logger.warning(
+                    "Skipped terminalization record during task history save whose task is not in its recorded terminal state. "
+                    "event=terminalization_record_state_mismatch phase=persist_task_history task_id=%s record_state=%s task_state=%s",
+                    task_id,
+                    terminalization_record.terminal_state.value,
+                    task_info.state.value,
+                    extra={
+                        "event": "terminalization_record_state_mismatch",
+                        "phase": "persist_task_history",
+                        "task_id": task_id,
+                        "record_state": terminalization_record.terminal_state.value,
+                        "task_state": task_info.state.value,
+                    },
+                )
+                terminalization_record = None
             self.runtime_state_store.save_task_runtime_task(
                 owner_agent_id=self.identity.owner_agent_id,
-                task=capture_task(self.task_state.tasks[task_id]),
+                task=capture_task(task_info),
                 task_plan_links=self.plan_state.task_to_plan_id if self.operations.plans_enabled() else {},
                 task_objective_links=self.objective_state.task_to_objective_id if self.operations.objectives_enabled() else {},
                 plan_objective_links=self.objective_state.plan_to_objective_id if self.operations.objectives_enabled() else {},
                 deferred_message_id=None if handoff is None else handoff.message_id,
+                terminalization_record=terminalization_record,
             )
             return True
         except RuntimeCustodyLost as lost:
@@ -366,6 +423,7 @@ class RuntimeSnapshotCoordinator:
             cancelled = {
                 item.task_id for source in sources for item in source.snapshot.tasks
                 if self.operations.is_execution_cancelled(item.task_id)
+                and not _keep_terminal_despite_cancellation_tombstone(item, source)
             }
             restored = restore_snapshot_state(
                 sources, cancelled=cancelled, plans_enabled=self.operations.plans_enabled(),
@@ -396,7 +454,12 @@ class RuntimeSnapshotCoordinator:
                 if task_id not in restored.task_state.subtask_to_parent_map
                 and task_id in source_owner_by_task
                 and source_owner_by_task[task_id] != self.identity.owner_agent_id
-                and info.state.value not in {"completed", "failed", "cancelled", "abandoned"}
+                and (
+                    info.state.value not in {"completed", "failed", "cancelled", "abandoned"}
+                    or _needs_unnotified_failed_custody(
+                        info, restored.execution_state.terminalization_records
+                    )
+                )
             }
             return {
                 "stored_team_id": rows[0].team_id,
@@ -437,28 +500,44 @@ class RuntimeSnapshotCoordinator:
             if item.task_id not in source.snapshot.subtask_to_parent_map
         })
         pending_takeover_holder: dict[str, str] = {}
+        snapshot_terminal_states: dict[str, tuple[ProgressState, Optional[ProgressState]]] = {}
         for source in sources:
+            records_map = source.snapshot.terminalization_records
             for item in source.snapshot.tasks:
-                if (
-                    item.task_id not in source.snapshot.subtask_to_parent_map
-                    and item.awaiting_custody
-                    and item.takeover_from_agent_id
-                ):
+                if item.task_id in source.snapshot.subtask_to_parent_map:
+                    continue
+                rec = records_map.get(item.task_id)
+                snapshot_terminal_states[item.task_id] = (
+                    item.state,
+                    rec.terminal_state if rec is not None else None,
+                )
+                if item.awaiting_custody and item.takeover_from_agent_id:
                     pending_takeover_holder[item.task_id] = item.takeover_from_agent_id
         allowed = source_owner_ids | {self.identity.owner_agent_id}
         taken: dict[str, str] = {}
-        for task_id, (state, holder, stop_requested) in self.runtime_state_store.get_team_custody_states(
+        for task_id, custody_state in self.runtime_state_store.get_team_custody_states(
             team_id, executed
         ).items():
             task_allowed = allowed | (
                 {pending_takeover_holder[task_id]} if task_id in pending_takeover_holder else set()
             )
-            if state == STATE_CLAIMED and holder is not None and holder not in task_allowed:
+            if (
+                custody_state.state == STATE_CLAIMED
+                and custody_state.holder_agent_id is not None
+                and custody_state.holder_agent_id not in task_allowed
+            ):
                 taken[task_id] = HELD_BY_ANOTHER_AGENT
-            elif state == STATE_HANDED_BACK:
+            elif custody_state.state == STATE_HANDED_BACK:
                 taken[task_id] = HELD_BY_ANOTHER_AGENT
-            elif stop_requested or state in TERMINAL_CUSTODY_STATES:
-                taken[task_id] = ALREADY_FINISHED
+            elif custody_state.stop_requested or custody_state.state in TERMINAL_CUSTODY_STATES:
+                task_prog_state, rec_term_state = snapshot_terminal_states.get(task_id, (None, None))
+                if not allows_unarchived_terminal_recovery(
+                    custody_state,
+                    allowed_holders=task_allowed,
+                    task_progress_state=task_prog_state,
+                    record_terminal_state=rec_term_state,
+                ):
+                    taken[task_id] = ALREADY_FINISHED
         for task_id in executed:
             if task_id in taken:
                 continue
@@ -545,7 +624,9 @@ class RuntimeSnapshotCoordinator:
         cancelled = {
             item.task_id
             for item in source_snapshot.tasks
-            if item.task_id in adopt_tree and self.operations.is_execution_cancelled(item.task_id)
+            if item.task_id in adopt_tree
+            and self.operations.is_execution_cancelled(item.task_id)
+            and not _keep_terminal_despite_cancellation_tombstone(item, source)
         }
         taken_elsewhere = self._taken_by_other_agents([source], {source_row.owner_agent_id})
         excluded: dict[str, str] = {
@@ -612,7 +693,12 @@ class RuntimeSnapshotCoordinator:
                 continue
             info.needs_takeover_transition = True
             if protocol1_awaiting_custody:
-                if info.state.value in {"completed", "failed", "cancelled", "abandoned"}:
+                if (
+                    info.state.value in {"completed", "failed", "cancelled", "abandoned"}
+                    and not _needs_unnotified_failed_custody(
+                        info, adopted_workflow.execution_state.terminalization_records
+                    )
+                ):
                     continue
                 info.protocol1_custody = True
                 info.awaiting_custody = True
@@ -620,6 +706,10 @@ class RuntimeSnapshotCoordinator:
                 if custody_token is not None and custody_token >= 1:
                     info.custody_token = int(custody_token)
                 info.takeover_from_agent_id = takeover_from_agent_id
+                adopted_rec = adopted_workflow.execution_state.terminalization_records.get(tid)
+                if adopted_rec is not None:
+                    adopted_rec.awaiting_custody_attempts = 0
+                    adopted_rec.last_awaiting_custody_attempt_at = None
 
         adopted_ids = sorted(adopted_workflow.task_state.tasks)
         adopted_executed_ids = sorted(
@@ -662,6 +752,7 @@ class RuntimeSnapshotCoordinator:
                     preview_state,
                     plans_enabled=plans_enabled,
                     objectives_enabled=objectives_enabled,
+                    logger=self._logger,
                 ).model_dump(mode="json")
             )
             replacement_row = TaskRuntimeSnapshotRow(

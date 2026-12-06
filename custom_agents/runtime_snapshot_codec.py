@@ -25,9 +25,13 @@ from custom_agents.task_runtime_state import (
     WorkflowRuntimeState,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import (
+    TERMINALIZED_TASK_STATES,
     RuntimeSnapshotV3,
     TaskSnapshotRecord,
+    TaskTerminalizationRecord,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 # Why recovery left a saved task out (logged as ``reason``).
@@ -80,8 +84,41 @@ def capture_task(task: TaskInfo) -> TaskSnapshotRecord:
     )
 
 
+def _capture_terminalization_records(
+    tasks: Mapping[str, TaskInfo],
+    records: Mapping[str, TaskTerminalizationRecord],
+    logger: logging.Logger,
+) -> dict[str, TaskTerminalizationRecord]:
+    captured: dict[str, TaskTerminalizationRecord] = {}
+    for task_id, record in records.items():
+        info = tasks.get(task_id)
+        if info is not None and info.state == record.terminal_state:
+            captured[task_id] = record
+            continue
+        actual_state = info.state.value if info is not None else None
+        logger.warning(
+            "Skipped terminalization record during snapshot capture whose task is not in its recorded terminal state. "
+            "event=terminalization_record_state_mismatch phase=capture task_id=%s record_state=%s task_state=%s",
+            task_id,
+            record.terminal_state.value,
+            actual_state,
+            extra={
+                "event": "terminalization_record_state_mismatch",
+                "phase": "capture",
+                "task_id": task_id,
+                "record_state": record.terminal_state.value,
+                "task_state": actual_state,
+            },
+        )
+    return captured
+
+
 def capture_runtime_snapshot(
-    state: WorkflowRuntimeState, *, plans_enabled: bool, objectives_enabled: bool,
+    state: WorkflowRuntimeState,
+    *,
+    plans_enabled: bool,
+    objectives_enabled: bool,
+    logger: logging.Logger | None = None,
 ) -> RuntimeSnapshotV3:
     task, plan, objective, execution = (
         state.task_state, state.plan_state, state.objective_state, state.execution_state,
@@ -97,6 +134,9 @@ def capture_runtime_snapshot(
         runtime_leases=execution.runtime_leases,
         runtime_mailbox_events=execution.runtime_mailbox_events,
         task_state_projection_records=execution.task_state_projection_records,
+        terminalization_records=_capture_terminalization_records(
+            task.tasks, execution.terminalization_records, logger or _logger
+        ),
         task_to_plan_id=plan.task_to_plan_id if plans_enabled else {},
         task_to_objective_id=objective.task_to_objective_id if objectives_enabled else {},
         plan_to_objective_id=objective.plan_to_objective_id if objectives_enabled else {},
@@ -134,6 +174,20 @@ def _restore_tasks(
                         "Snapshot task left in source row for later adoption",
                         extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
                                "reason": reason},
+                    )
+                elif item.state in TERMINALIZED_TASK_STATES or item.task_id in source.snapshot.terminalization_records:
+                    logger.warning(
+                        "Unarchived terminal snapshot task excluded by recovery policy. "
+                        "event=unarchived_terminal_task_excluded_on_restore task_id=%s "
+                        "source_owner_agent_id=%s state=%s has_record=%s reason=%s",
+                        item.task_id,
+                        source.owner_agent_id,
+                        item.state.value,
+                        item.task_id in source.snapshot.terminalization_records,
+                        reason,
+                        extra={"task_id": item.task_id, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": reason, "state": item.state.value,
+                               "has_record": item.task_id in source.snapshot.terminalization_records},
                     )
                 else:
                     logger.warning(
@@ -184,11 +238,23 @@ def _leave_out_orphaned_delegations(
                 left_out.append(LeftOutDelegation(parent_task_id=parent, task_info=tasks.pop(child)))
                 del kept_from[child]
                 changed = True
-                logger.warning(
-                    "Snapshot task excluded by recovery policy",
-                    extra={"task_id": child, "source_owner_agent_id": source.owner_agent_id,
-                           "reason": PARENT_LEFT_OUT, "parent_task_id": parent},
-                )
+                if child in source.snapshot.terminalization_records:
+                    logger.warning(
+                        "Delegated subtask with pending terminalization record left out with excluded parent. "
+                        "event=terminalization_record_dropped_parent_left_out task_id=%s "
+                        "source_owner_agent_id=%s parent_task_id=%s",
+                        child,
+                        source.owner_agent_id,
+                        parent,
+                        extra={"task_id": child, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": PARENT_LEFT_OUT, "parent_task_id": parent},
+                    )
+                else:
+                    logger.warning(
+                        "Snapshot task excluded by recovery policy",
+                        extra={"task_id": child, "source_owner_agent_id": source.owner_agent_id,
+                               "reason": PARENT_LEFT_OUT, "parent_task_id": parent},
+                    )
 
 
 def _from_source(kept_from: dict[str, int], index: int) -> set[str]:
@@ -359,6 +425,33 @@ def _link_plans_from_task_links(state: PlanRuntimeState, tasks: dict[str, TaskIn
             state.task_to_plan_id.setdefault(step_link.root_task_id, step_link.plan_id)
 
 
+def _drop_mismatched_terminalization_records(
+    workflow: WorkflowRuntimeState, logger: logging.Logger
+) -> None:
+    """Drop terminalization records whose task is not in the recorded terminal state."""
+    records = workflow.execution_state.terminalization_records
+    for task_id in list(records):
+        record = records[task_id]
+        task_info = workflow.task_state.tasks.get(task_id)
+        if task_info is not None and task_info.state == record.terminal_state:
+            continue
+        records.pop(task_id, None)
+        actual_state = task_info.state.value if task_info is not None else None
+        logger.warning(
+            "Dropped terminalization record whose task is not in its recorded terminal state. "
+            "event=terminalization_record_state_mismatch task_id=%s record_state=%s task_state=%s",
+            task_id,
+            record.terminal_state.value,
+            actual_state,
+            extra={
+                "event": "terminalization_record_state_mismatch",
+                "task_id": task_id,
+                "record_state": record.terminal_state.value,
+                "task_state": actual_state,
+            },
+        )
+
+
 def _recover_interrupted_operations(state: ExecutionRuntimeState, logger: logging.Logger) -> None:
     for key, record in state.turn_action_outbox.items():
         if record.status != "dispatching":
@@ -407,6 +500,7 @@ def restore_snapshot_state(
     _restore_scoped_records(
         workflow, sources, kept_from, enabled_states=enabled_states, logger=logger, deferred_batch=deferred_batch,
     )
+    _drop_mismatched_terminalization_records(workflow, logger)
     for task_id in tasks:
         workflow.task_state.task_to_taskquery_list.setdefault(task_id, [])
     if plans_enabled:
@@ -450,6 +544,7 @@ def shallow_clone_workflow_state(state: WorkflowRuntimeState) -> WorkflowRuntime
             runtime_leases=dict(es.runtime_leases),
             runtime_mailbox_events=dict(es.runtime_mailbox_events),
             task_state_projection_records=dict(es.task_state_projection_records),
+            terminalization_records=dict(es.terminalization_records),
         ),
     )
 
@@ -582,6 +677,7 @@ def extract_remaining_snapshot(
         runtime_leases=filtered["runtime_leases"],
         runtime_mailbox_events=filtered["runtime_mailbox_events"],
         task_state_projection_records=filtered["task_state_projection_records"],
+        terminalization_records=filtered["terminalization_records"],
         task_to_plan_id=filtered["task_to_plan_id"],
         task_to_objective_id=filtered["task_to_objective_id"],
         plan_to_objective_id=filtered["plan_to_objective_id"],

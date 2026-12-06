@@ -37,6 +37,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     RuntimeMailboxEventRecord,
     TaskRuntimeLeaseRecord,
     TaskStateProjectionRecord,
+    TaskTerminalizationRecord,
     TurnActionBatchRecord,
     TurnActionOutboxRecord,
     decode_runtime_snapshot,
@@ -117,6 +118,9 @@ def _fill_every_field(manager: TaskManager, task_id: str, other: str) -> None:
     )
     es.task_state_projection_records[f"proj_{task_id}"] = TaskStateProjectionRecord(
         projection_id=f"proj_{task_id}", task_id=task_id, from_state="accepted", to_state="in_progress", reason="r",
+    )
+    es.terminalization_records[task_id] = TaskTerminalizationRecord(
+        task_id=task_id, terminal_state=ProgressState.FAILED, reason="r",
     )
 
 

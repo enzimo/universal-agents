@@ -418,7 +418,15 @@ class OutsideRecords:
         if task_id in self.waiting_access_task_ids:
             return WaitReason.ACCESS_REQUEST
         plan_id = work.snapshot.task_to_plan_id.get(task_id)
-        if plan_id and plan_scope and plan_execution_active(self._plan(plan_id, plan_scope, task_id), task_id):
+        if (
+            plan_id
+            and plan_scope
+            and plan_execution_active(
+                self._plan(plan_id, plan_scope, task_id),
+                task_id,
+                active_task_ids=work.tasks,
+            )
+        ):
             return WaitReason.PLAN_EXECUTION
         run_id = work.setup_run_waited.get(task_id)
         if run_id is not None and self._setup_run_waits(task_id, run_id):
