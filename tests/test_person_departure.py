@@ -1760,11 +1760,12 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     world: World,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """C13 + C03 + C07: GatewayTeamData maps signed not_allowed replies to REFUSED_BACKOFF (ERROR),
-    unsigned mismatch TeamCommandRefused headers (invalid_body/not_allowed/wrong_sender/unsupported)
-    to UNCONFIRMED_BACKOFF (WARNING, never refused), transient unsigned codes (handler_failed) and
-    TeamServicesUnavailable to RETRY (WARNING), and person_lifecycle backs off on unsigned
-    invalid_body without hammering every 60s."""
+    """C13 + C03 + C07 + C08: GatewayTeamData maps signed not_allowed replies to REFUSED_BACKOFF
+    (ERROR), non-transient unsigned TeamCommandRefused headers (anything outside
+    TRANSIENT_REFUSAL_CODES, e.g. invalid_body/not_allowed/wrong_sender/unsupported/unknown_key/
+    bad_authority) to UNCONFIRMED_BACKOFF (WARNING, never refused), transient unsigned codes
+    (handler_failed, revocations_not_current) and TeamServicesUnavailable to RETRY (WARNING), and
+    person_lifecycle backs off on unsigned invalid_body without hammering every 60s."""
 
     from assistant_gateway.application.person_lifecycle import PersonTeamDataRetryDisposition
     from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
@@ -1824,8 +1825,29 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
             "event=person_team_data_delete_unconfirmed",
         ),
         (
+            "exc_unknown_key",
+            TeamCommandRefused("team.delete_person_data", "unknown_key"),
+            PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
+            logging.WARNING,
+            "event=person_team_data_delete_unconfirmed",
+        ),
+        (
+            "exc_bad_authority",
+            TeamCommandRefused("team.delete_person_data", "bad_authority"),
+            PersonTeamDataRetryDisposition.UNCONFIRMED_BACKOFF,
+            logging.WARNING,
+            "event=person_team_data_delete_unconfirmed",
+        ),
+        (
             "exc_handler_failed",
             TeamCommandRefused("team.delete_person_data", "handler_failed"),
+            PersonTeamDataRetryDisposition.RETRY,
+            logging.WARNING,
+            "event=person_team_data_delete_unavailable",
+        ),
+        (
+            "exc_revocations_not_current",
+            TeamCommandRefused("team.delete_person_data", "revocations_not_current"),
             PersonTeamDataRetryDisposition.RETRY,
             logging.WARNING,
             "event=person_team_data_delete_unavailable",

@@ -1289,8 +1289,16 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
     assert "will be passed" not in off_reply.text.lower()
     assert gw_off._request_service.get_held_guidance("corr_steer_off") is None
 
-    # C07: transient unsigned handler_failed stays on the plain retry path (no refusal count,
-    # no mismatch backoff, no gateway_held_guidance_repeated_refusal ERROR alert).
+    # C07 + C08: TRANSIENT_REFUSAL_CODES matches the contract's temporary refusal codes plus
+    # handler_failed; transient codes stay on the plain retry path (no refusal count, no mismatch
+    # backoff, no repeated_refusal ERROR alert), while every non-transient code (including codes
+    # outside the old four, e.g. unknown_key) enters backoff and emits repeated_refusal ERROR.
+    from assistant_gateway.application.team_commands import TRANSIENT_REFUSAL_CODES
+    from custom_messages.wire.kinds import TEMPORARY_REFUSALS
+    from custom_messages.wire.refusals import HANDLER_FAILED
+
+    assert TRANSIENT_REFUSAL_CODES == frozenset({HANDLER_FAILED, *TEMPORARY_REFUSALS})
+
     held_transient = tg.held_record(
         correlation_id="corr_steer_handler_failed",
         running=running,
@@ -1326,6 +1334,46 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
         w["adapter"].command = orig_cmd  # type: ignore[method-assign]
     await tg.retry_held()
     assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is None
+
+    held_unknown_key = tg.held_record(
+        correlation_id="corr_steer_unknown_key",
+        running=running,
+        text="Key rotation mismatch test",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_unknown_key",
+        session_key=session.session_key,
+        request_text="Key rotation mismatch test",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_unknown_key,
+    )
+    unknown_key_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "unknown_key"))
+    w["adapter"].command = unknown_key_cmd  # type: ignore[method-assign]
+    caplog.clear()
+    try:
+        with caplog.at_level(logging.WARNING):
+            await tg.deliver("corr_steer_unknown_key")
+            await tg.retry_held()
+            await tg.retry_held()
+            assert unknown_key_cmd.await_count == 3
+            assert tg._in_refusal_backoff("corr_steer_unknown_key") is True
+            # Still inside backoff window -> skipped.
+            await tg.retry_held()
+            assert unknown_key_cmd.await_count == 3
+            assert any(
+                rec.levelno == logging.ERROR
+                and "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
+                and "code=unknown_key" in rec.getMessage()
+                for rec in caplog.records
+            )
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    mono["now"] += 600.0
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_steer_unknown_key") is None
 
 
 @pytest.mark.asyncio
