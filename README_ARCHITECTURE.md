@@ -5087,8 +5087,38 @@ this model remain (`assistant_cli.py execution-retire-old-records`).
 
 ## Gateway, tools, and models
 
-The runtime sets message sender names from the sending agent. New delegated
-tasks use `delegate_task`; `send_message` handles other structured messages.
+The runtime sets message sender identity strictly from verified Protocol 1 frame
+and store metadata (`custom_agents.verified_sender`); raw `send_message` (tool
+and `SendMessageAction`) and model-facing `StructuredLLMResponse.msg_meta` are
+deleted so models emit only typed turn actions (`delegate_task`, `task_response`,
+`task_query`, `schedule_message`, `secure_credential_collection_request`,
+`signup_automation_request`, `noop`).
+Every admitted task writes a durable per-task thread record
+(`custom_agents.thread_records`, `storage.thread_record_sql`, SQLite
+`synchronous=FULL` + PostgreSQL compatible) with verified requester, requester
+role, opaque `person_ref`, `delivery_ref`, `root_task_id`, `parent_task_id`,
+`origin`, authority binding, `topology` (default `hub_and_spoke`, configured via
+`agent.allowed_topologies` and published to `UA1_TEAM_VIEW_<team>`),
+`intent_version`, and indexed delegations/questions. Non-named reply and question
+routes resolve deterministically from the thread record without unverified name
+fallbacks (`custom_agents.message_routing` fails with `OutgoingRoutingError`
+instead of guessing from `from_agent_name` or leaving `NULL_ROUTE`).
+Registry-driven routing and 3-layer `hub_and_spoke` topology enforcement
+(`custom_agents.protocol1_routing`, backed by `custom_messages.wire.kinds.KINDS`
+and `custom_messages.wire.topology.edge_allowed`) guard every message at:
+(1) model tool/action exposure plus verified self-identity and generated
+`contact_text` from `team-topologies.yaml` in every agent system prompt,
+(2) sending-host pre-publish checks (returning a plain tool refusal for
+`notify_user` in delegated work without failing the task), and
+(3) receiving-host admission checks on agent and gateway edge queues that refuse
+disallowed edges with durable `delivery.refused(reason='edge_not_allowed')` while
+preserving `fixed_rules` (direct `schedule_run`/`system_work` output to person,
+`task.probe` on `down`, and `access.request` to `team_services`).
+Every prompt renderer replaces self-claimed `from_agent_name` with a code-built
+`Verified Sender:` line derived from thread records, verified issuer roles,
+`TeamViewReader` roster, or verified people directory, and wraps all untrusted
+sender-written text inside `<<<BEGIN ...>>>` / `<<<END ...>>>` fences with
+per-line `> ` quoting (`custom_agents.verified_sender.render_fenced_message_content`).
 Delegated results must match the saved parent and the worker holding the task.
 Active custody, then the completed-task archive, verifies admitted work even
 when its claim announcement was lost. Claims cannot override those records.

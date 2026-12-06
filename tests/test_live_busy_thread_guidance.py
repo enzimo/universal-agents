@@ -465,6 +465,12 @@ async def test_guidance_for_a_queued_thread_is_accepted_before_it_starts(
         bravo = team.send("BRAVO-REQUEST", session_key=session)
         await _wait_until(lambda: bool(team.root_tasks_named("BRAVO-REQUEST")))
         task_b = team.root_tasks_named("BRAVO-REQUEST")[0].task_id
+        # Wait for the busy lead to admit and confirm custody of the queued request
+        # (without a model slot) so team_services has recorded its holder before steering.
+        await _wait_until(
+            lambda: (info := team.lead.task_manager.get_task_info(task_b)) is not None
+            and not getattr(info, "awaiting_custody", False)
+        )
 
         guidance = await asyncio.wait_for(team.send("BRAVO-GUIDANCE", session_key=session), WAIT_SECONDS)
         logger.warning(

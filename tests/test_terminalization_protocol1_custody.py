@@ -927,6 +927,7 @@ async def test_c03_crash_between_outbox_send_and_custody_update_never_sends_seco
         return AgentProtocol1WorkBridge(
             team_id=TEAM,
             agent_id="lead",
+            agent_role="lead",
             outbox=outbox,
             replay_ledger=replay_ledger,
             identity_provider=lambda: env["lead_id"],
@@ -1053,6 +1054,7 @@ async def test_c03_crash_with_unsent_outbox_entry_reuses_exact_message_id_on_res
         return AgentProtocol1WorkBridge(
             team_id=TEAM,
             agent_id="lead",
+            agent_role="lead",
             outbox=outbox,
             replay_ledger=replay_ledger,
             identity_provider=lambda: env["lead_id"],
@@ -1159,6 +1161,7 @@ async def test_c03_delivery_refused_task_closed_marks_notified_and_archives_with
     bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=outbox,
         replay_ledger=replay_ledger,
         identity_provider=lambda: env["lead_id"],

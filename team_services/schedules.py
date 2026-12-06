@@ -653,6 +653,7 @@ class ScheduleOperations:
             to_routing_path=agent_id or RoutingType.SELF_ROUTE.value,
             response_routing_key=response_route,
             agent_signature="",
+            verified_issuer_kind="scheduler",
         )
         correlation_id = (
             f"checkpoint_corr_{schedule_id}"

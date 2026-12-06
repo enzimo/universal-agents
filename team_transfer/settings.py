@@ -147,7 +147,9 @@ class SettingsSection:
     #     agent.memory.review.fact_summary_max_chars (default 240) joined it.
     # 25: retired NATS auth settings (transport.nats_user, transport.nats_password,
     #     transport.credentials_file) left it.
-    schema_version: ClassVar[int] = 25
+    # 26: agent.allowed_topologies (default ['hub_and_spoke'], team topology policy mirrored to
+    #     UA1_TEAM_VIEW_<team>) joined it.
+    schema_version: ClassVar[int] = 26
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -865,10 +867,12 @@ __all__ = [
 # V25 removed retired NATS auth settings (RETIRED_NATS_AUTH_SETTINGS: transport.nats_user,
 # transport.nats_password, transport.credentials_file), replaced by NATS operator mode; an older
 # export's values for them are dropped.
+# V26 added agent.allowed_topologies (default ['hub_and_spoke']); older exports omit it and take
+# the default while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 25 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 26 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -887,6 +891,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

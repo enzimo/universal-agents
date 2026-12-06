@@ -2023,7 +2023,9 @@ async def test_live_resumed_worker_turn_continues_after_the_lead_answers_its_esc
                 assert len(worker_llm.invocations) == 2
 
                 first, resumed = worker_llm.invocations
-                assert "Current Request:\n" + request_text in first
+                assert "Current Request:" in first
+                assert "<<<BEGIN MESSAGE CONTENT>>>" in first
+                assert f"> {request_text}" in first
                 assert "Work already done in this task" not in first
                 assert "Work already done in this task" in resumed
                 assert "called `knowledge_write` (success)" in resumed

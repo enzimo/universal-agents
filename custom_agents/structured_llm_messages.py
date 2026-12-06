@@ -24,16 +24,12 @@ from custom_messages.enums import (
     TaskQueryReason,
 )
 
-from custom_messages.contracts.control_v1 import AgentStatus, ControlInstruction, NoOpMessage, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
-    SecureCredentialCollectionResult,
     SecureCredentialFieldSpec,
     SignupAutomationRequest,
-    SignupAutomationResult,
 )
-from custom_messages.contracts.envelope_v1 import CommsMessage
-from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageMeta
+from custom_messages.contracts.routing_v1 import ManagerEscalationContext
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, new_schedule_id
 from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskAnswer, TaskQueryChoiceOption, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType
@@ -863,281 +859,6 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         )
 
 
-class StructuredLLMResponse(BaseModel):
-    """
-    Direct output contract for structured replies.
-
-    Instructions:
-    - Never submit an empty object. `{}` is invalid.
-    - Set `selected_message_type`.
-    - Fill exactly one matching payload field.
-    - Leave every other payload field empty.
-    - If `selected_message_type` is `Task`, you MUST populate the top-level
-      `task` object. Put `task_type`, `task_id`, `problem_statement`, `answer`,
-      and other Task fields inside `task`; never place them beside
-      `selected_message_type`.
-    - For delegated Task requests, routing metadata is a sibling of `task`.
-      Set `target_named_agent_type` or `target_agent_name` at this
-      `StructuredLLMResponse` top level, never inside the `task` object.
-    - For replies, focus on the payload; the runtime handles correlation and final routing.
-    - Do not emit `AgentCreationRequest` here. Agent creation is a tool-side action in
-      the current runtime (`instantiate_agent(...)` / `instantiate_team_template(...)`).
-    """
-
-    selected_message_type: Literal[
-        "AgentStatus",
-        "ControlInstruction",
-        "NoOpMessage",
-        "ScheduledMessage",
-        "SecureCredentialCollectionRequest",
-        "SecureCredentialCollectionResult",
-        "SignupAutomationRequest",
-        "SignupAutomationResult",
-        "SystemStatusMessage",
-        "Task",
-        "TaskQuery",
-    ] = Field(
-        description=(
-            "Always required. Never call StructuredLLMResponse with an empty object. Pick the outgoing "
-            "message type. After choosing it, populate exactly one matching payload field with the same "
-            "semantic name, e.g. choose `Task` and populate the top-level `task` object."
-        )
-    )
-    agent_status: Optional[AgentStatus] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `AgentStatus`.",
-    )
-    control_instruction: Optional[ControlInstruction] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `ControlInstruction`.",
-    )
-    no_op_message: Optional[NoOpMessage] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `NoOpMessage`.",
-    )
-    scheduled_message: Optional[StructuredScheduledMessagePayload] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `ScheduledMessage`.",
-    )
-    secure_credential_collection_request: Optional[SecureCredentialCollectionRequest] = Field(
-        default=None,
-        description=(
-            "Set this only when `selected_message_type` is `SecureCredentialCollectionRequest`. "
-            "Use this when a task needs named credentials or approved signup/manual fallback. "
-            "When the person wants a temporary credential, set `expires_at` (timezone-aware UTC) "
-            "to pre-fill automatic deletion on the form instead of offering a reminder; the person "
-            "decides the final expiry on the form. "
-            "The gateway creates and sends the broker form URL only for this structured request; "
-            "do not return a normal Task response claiming a form is ready. Never include raw "
-            "passwords, tokens, generated secrets, TOTP seeds, or credential files."
-        ),
-    )
-    secure_credential_collection_result: Optional[SecureCredentialCollectionResult] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `SecureCredentialCollectionResult`.",
-    )
-    signup_automation_request: Optional[SignupAutomationRequest] = Field(
-        default=None,
-        description=(
-            "Set this only when `selected_message_type` is `SignupAutomationRequest`. "
-            "Only use after explicit user approval; secret fields are broker-owned."
-        ),
-    )
-    signup_automation_result: Optional[SignupAutomationResult] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `SignupAutomationResult`.",
-    )
-    system_status_message: Optional[SystemStatusMessage] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `SystemStatusMessage`.",
-    )
-    task: Optional[StructuredTaskPayload] = Field(
-        default=None,
-        description=(
-            "Required when `selected_message_type` is `Task`. This must be a nested object containing "
-            "Task fields such as `task_type`, `task_id`, `problem_statement`, and `answer`. Do not put "
-            "`task_type`, `task_id`, or `answer` at the StructuredLLMResponse top level. Do not put "
-            "`target_named_agent_type`, `target_agent_name`, `requester_type`, "
-            "or `msg_meta` inside `task`; those routing fields belong at the StructuredLLMResponse top level."
-        ),
-    )
-    task_query: Optional[TaskQuery] = Field(
-        default=None,
-        description="Set this only when `selected_message_type` is `TaskQuery`.",
-    )
-    after_action_report: Optional[AfterActionReport] = Field(
-        default=None,
-        description=(
-            "Optional non-blocking follow-up report. Only set this with a terminal "
-            "`Task` response when durable, non-obvious context should be sent to the manager after the answer."
-        ),
-    )
-    target_named_agent_type: Optional[str] = Field(
-        default=None,
-        description=(
-            "Optional top-level sibling of `task`. For a new request, name the specialist queue to handle it, "
-            "for example `CodeWritingAgent`. Do not place this field inside `task`."
-        ),
-    )
-    target_agent_name: Optional[str] = Field(
-        default=None,
-        description=(
-            "Optional top-level sibling of `task`. For a new request, target one specific agent by name. "
-            "Do not place this field inside `task`."
-        ),
-    )
-    requester_type: Optional[RequesterType] = Field(
-        default=None,
-        description="Optional semantic requester type for the outgoing message.",
-    )
-    msg_meta: Optional[MessageMeta] = Field(
-        default=None,
-        description="Optional metadata. Prefer the flat routing fields above for task delegation.",
-    )
-
-    @classmethod
-    def _payload_field_by_type(cls) -> Dict[str, str]:
-        return {
-            "AgentStatus": "agent_status",
-            "ControlInstruction": "control_instruction",
-            "NoOpMessage": "no_op_message",
-            "ScheduledMessage": "scheduled_message",
-            "SecureCredentialCollectionRequest": "secure_credential_collection_request",
-            "SecureCredentialCollectionResult": "secure_credential_collection_result",
-            "SignupAutomationRequest": "signup_automation_request",
-            "SignupAutomationResult": "signup_automation_result",
-            "SystemStatusMessage": "system_status_message",
-            "Task": "task",
-            "TaskQuery": "task_query",
-        }
-
-    @model_validator(mode="after")
-    def validate_selected_payload(self) -> "StructuredLLMResponse":
-        payload_map = self._payload_field_by_type()
-        expected_field = payload_map[self.selected_message_type]
-        populated_fields = [field_name for field_name in payload_map.values() if getattr(self, field_name) is not None]
-
-        if getattr(self, expected_field) is None:
-            raise ValueError(
-                f"{expected_field} must be populated when selected_message_type is {self.selected_message_type}."
-            )
-
-        extra_fields = [field_name for field_name in populated_fields if field_name != expected_field]
-        if extra_fields:
-            raise ValueError(
-                f"Only {expected_field} may be populated when selected_message_type is {self.selected_message_type}; "
-                f"found extra payload fields: {', '.join(extra_fields)}."
-            )
-
-        if self.after_action_report is not None:
-            if self.selected_message_type != "Task" or self.task is None or self.task.task_type != MessageMetaType.RESPONSE:
-                raise ValueError("after_action_report may only accompany a terminal Task response.")
-
-        return self
-
-    @model_validator(mode="before")
-    @classmethod
-    def normalize_misnested_task_routing(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        if data.get("selected_message_type") != "Task":
-            return data
-        task_payload = data.get("task")
-        if not isinstance(task_payload, dict):
-            return data
-
-        normalized = dict(data)
-        normalized_task = dict(task_payload)
-        nested_meta = normalized_task.get("msg_meta")
-
-        def nested_meta_value(field_name: str) -> Any:
-            if isinstance(nested_meta, dict):
-                return nested_meta.get(field_name)
-            return getattr(nested_meta, field_name, None)
-
-        promotions = {
-            "target_named_agent_type": cls._first_present(
-                normalized_task.get("target_named_agent_type"),
-                normalized_task.get("to_named_agent_type"),
-                nested_meta_value("to_named_agent_type"),
-            ),
-            "target_agent_name": cls._first_present(
-                normalized_task.get("target_agent_name"),
-                normalized_task.get("to_agent_name"),
-                nested_meta_value("to_agent_name"),
-            ),
-            "requester_type": cls._first_present(
-                normalized_task.get("requester_type"),
-                nested_meta_value("requester_type"),
-            ),
-        }
-
-        for field_name, nested_value in promotions.items():
-            normalized[field_name] = cls._reconcile_field(
-                field_name,
-                normalized.get(field_name),
-                nested_value,
-            )
-        if normalized.get("msg_meta") is None and nested_meta is not None:
-            normalized["msg_meta"] = nested_meta
-
-        for field_name in (
-            "target_named_agent_type",
-            "target_agent_name",
-            "to_named_agent_type",
-            "to_agent_name",
-            "requester_type",
-            "msg_meta",
-        ):
-            normalized_task.pop(field_name, None)
-        normalized["task"] = normalized_task
-        return normalized
-
-    @staticmethod
-    def _first_present(*values: Any) -> Any:
-        for value in values:
-            if value is not None:
-                return value
-        return None
-
-    @staticmethod
-    def _reconcile_field(field_name: str, outer_value: Any, nested_value: Any) -> Any:
-        if nested_value is None:
-            return outer_value
-        if outer_value is None:
-            return nested_value
-        if outer_value != nested_value:
-            raise ValueError(
-                f"Conflicting routing metadata for {field_name}: top-level value {outer_value!r} "
-                f"does not match nested task value {nested_value!r}."
-            )
-        return outer_value
-
-    def to_comms_message(self) -> CommsMessage:
-        payload_field = self._payload_field_by_type()[self.selected_message_type]
-        payload = getattr(self, payload_field)
-        if isinstance(payload, StructuredTaskPayload):
-            payload = payload.to_task()
-        elif isinstance(payload, StructuredScheduledMessagePayload):
-            payload = payload.to_scheduled_message()
-        synthesized_meta = self.msg_meta.model_copy(deep=True) if self.msg_meta else MessageMeta()
-        if self.target_named_agent_type is not None:
-            synthesized_meta.to_named_agent_type = self.target_named_agent_type
-        if self.target_agent_name is not None:
-            synthesized_meta.to_agent_name = self.target_agent_name
-        if self.requester_type is not None:
-            synthesized_meta.requester_type = self.requester_type
-
-        return CommsMessage(
-            msg_content=payload,
-            msg_meta=(
-                synthesized_meta
-                if synthesized_meta.model_dump(exclude_none=True, exclude_defaults=True)
-                else None
-            ),
-        )
-
-
 # Which files a delegated task gets (``conversation_attachments.delegated_files``):
 # the model names attachment ids only, never records or storage paths. The same
 # text on every model-facing delegation variant and the runtime action.
@@ -1771,29 +1492,14 @@ class ScheduleMessageAction(BaseModel):
     scheduled_message: StructuredScheduledMessagePayload
 
 
-class SendMessageAction(BaseModel):
-    """Runtime action for non-task protocol messages."""
-
-    action_type: Literal["send_message"] = "send_message"
-    message: StructuredLLMResponse
-
-    @model_validator(mode="after")
-    def validate_not_task_request(self) -> "SendMessageAction":
-        comms_message = self.message.to_comms_message()
-        payload = comms_message.msg_content
-        if isinstance(payload, Task) and payload.task_type == MessageMetaType.REQUEST:
-            raise ValueError("Task requests must use delegate_task, not send_message.")
-        return self
-
-
 class SecureCredentialCollectionAction(BaseModel):
     """Runtime action for gateway-assisted credential collection or deletion forms."""
 
     action_type: Literal["secure_credential_collection_request"] = "secure_credential_collection_request"
     secure_credential_collection_request: SecureCredentialCollectionRequest = Field(
         description=(
-            "Secure credential request to send to the gateway. The gateway creates the broker form URL; "
-            "do not wrap this in send_message. Use flow='credential_deletion' for deletion confirmation. "
+            "Secure credential request to send to the gateway. The gateway creates the broker form URL. "
+            "Use flow='credential_deletion' for deletion confirmation. "
             "Set `expires_at` (UTC) to pre-fill automatic deletion for temporary credentials."
         )
     )
@@ -1821,7 +1527,6 @@ TurnAction = Annotated[
         ScheduleMessageAction,
         SecureCredentialCollectionAction,
         SignupAutomationAction,
-        SendMessageAction,
         NoOpAction,
     ],
     Field(discriminator="action_type"),

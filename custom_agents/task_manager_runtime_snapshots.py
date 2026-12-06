@@ -41,6 +41,7 @@ from storage.runtime_state_repository import (
     RuntimeStateRepository,
     allows_unarchived_terminal_recovery,
 )
+from storage.thread_record_sql import ThreadRecordChanges
 from custom_messages.enums import ProgressState, TaskActivityStage, TaskActivityType
 
 import json
@@ -229,6 +230,7 @@ class RuntimeSnapshotCoordinator:
         deferred_admission_task_id: Optional[str] = None,
         replay_admission: Optional[ReplayAdmission] = None,
         task_id: Optional[str] = None,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
         if not owner_agent_id:
@@ -250,6 +252,7 @@ class RuntimeSnapshotCoordinator:
                 handoff,
                 deferred_admission_task_id,
                 replay_admission=replay_admission,
+                thread_changes=thread_changes,
             )
         except RuntimeCustodyLost as lost:
             if lost.store is CustodyStore.TASK_RUNTIME and lost.lost_task_ids:
@@ -265,6 +268,7 @@ class RuntimeSnapshotCoordinator:
                             handoff,
                             deferred_admission_task_id,
                             replay_admission=replay_admission,
+                            thread_changes=thread_changes,
                         )
                     except Exception as retry_error:
                         self._note_failed_save(retry_error, handoff)
@@ -283,6 +287,7 @@ class RuntimeSnapshotCoordinator:
         handoff: Optional[DeferredHandoff], deferred_admission_task_id: Optional[str],
         *,
         replay_admission: Optional[ReplayAdmission] = None,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> Optional[ReplayStatus]:
         if not self.task_state.tasks:
             self.runtime_state_store.clear_task_runtime(owner_agent_id)
@@ -293,6 +298,11 @@ class RuntimeSnapshotCoordinator:
             handoff is not None and deferred_admission_task_id is not None
             and deferred_admission_task_id == handoff.admission_task_id
         )
+        extra_kwargs: dict[str, Any] = {}
+        if schedule_admission is not None:
+            extra_kwargs["schedule_admission"] = schedule_admission
+        if thread_changes is not None and not thread_changes.is_empty():
+            extra_kwargs["thread_changes"] = thread_changes
         if replay_admission is not None:
             status: ReplayStatus = self.runtime_state_store.admit_protocol1_task_runtime(
                 owner_agent_id=owner_agent_id,
@@ -304,7 +314,7 @@ class RuntimeSnapshotCoordinator:
                 replay_admission=replay_admission,
                 deferred_message_id=None if handoff is None else handoff.message_id,
                 consume_deferred_message=consume_message,
-                **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
+                **extra_kwargs,
             )
             if status is not ReplayStatus.NEW:
                 return status
@@ -318,7 +328,7 @@ class RuntimeSnapshotCoordinator:
                 expect_existing=self._holds_custody,
                 deferred_message_id=None if handoff is None else handoff.message_id,
                 consume_deferred_message=consume_message,
-                **({"schedule_admission": schedule_admission} if schedule_admission is not None else {}),
+                **extra_kwargs,
             )
         self._holds_custody = True
         self._saved_task_ids = frozenset(self.task_state.tasks)

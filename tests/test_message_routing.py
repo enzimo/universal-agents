@@ -79,9 +79,6 @@ async def test_response_without_requester_route_fails_before_header_is_mutated(c
                 msg_correlation_id="corr_unroutable",
                 conversation_id="conversation_unroutable",
             ),
-            agent_id_by_name={},
-            named_agent_type_queue_map={},
-            team_id="team_1",
             logger=logging.getLogger("test_message_routing"),
             agent_id="manager",
         )

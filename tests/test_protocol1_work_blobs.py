@@ -307,6 +307,7 @@ def _make_harness(tmp_path: Path, *, retention_days: int = 7) -> dict[str, Any]:
     agent_bridge = create_agent_protocol1_work_bridge(
         team_id=TEAM,
         agent_id=LEAD_ID,
+        agent_role="lead",
         outbox_repository=Protocol1DurableOutboxRepository(storage),
         replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:{LEAD_ID}"),
         js=agent_outbox_js,
@@ -1122,6 +1123,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
         agent_stub = SimpleNamespace(
             id=LEAD_ID,
             team_id=TEAM,
+            is_team_lead=True,
             instance_root=str(h["config"].instance_root),
             instance_config_path=str(Path(h["config"].instance_root) / "instance_config.yaml"),
             task_manager=SimpleNamespace(

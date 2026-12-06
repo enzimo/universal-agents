@@ -46,6 +46,10 @@ from custom_agents.prompt_context_sanitization import (
     render_replied_message_lines,
     sanitize_history_summary_for_prompt,
 )
+from custom_agents.verified_sender import (
+    render_fenced_message_content,
+    sanitize_single_line_metadata,
+)
 from custom_agents.runtime_state_store import RuntimeStateStore, TaskRuntimeSnapshotRow
 from custom_agents.task_manager_after_action_reports import AfterActionReportCoordinator
 from custom_agents.task_manager_objectives import ObjectiveCoordinator
@@ -1707,12 +1711,14 @@ class TaskManager(
         deferred_admission_task_id: Optional[str] = None,
         replay_admission: Any = None,
         task_id: Optional[str] = None,
+        thread_changes: Any = None,
     ) -> Any:
         return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
             deferred_admission_task_id=deferred_admission_task_id,
             replay_admission=replay_admission,
             task_id=task_id,
+            thread_changes=thread_changes,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -2580,10 +2586,16 @@ class TaskManager(
         if not entries:
             return "No execution history available."
 
+        from custom_agents.verified_sender import sanitize_single_line_metadata
+
         recent_entries = entries[-max_entries:]
         lines = []
         for entry in recent_entries:
-            actor = entry.agent_name or entry.agent_id or entry.source.value
+            actor = sanitize_single_line_metadata(
+                entry.agent_name or entry.agent_id or entry.source.value,
+                fallback="system",
+                max_chars=120,
+            )
             summary = sanitize_history_summary_for_prompt(entry.summary)
             if summary.startswith("Task received and queued:"):
                 continue
@@ -2966,6 +2978,7 @@ class TaskManager(
         custody_token: Optional[int] = None,
         custody_sequence: int = 0,
         custody_window: Optional[Mapping[str, Any]] = None,
+        thread_record: Any = None,
         received_request_attachments: Any = None,
     ) -> bool:
         """
@@ -3030,11 +3043,19 @@ class TaskManager(
         try:
             # Establish durable snapshot before history/Plan/Objective side effects.
             # A failed initial admission must not become an in-memory duplicate.
+            from storage.thread_record_sql import ThreadRecordChanges
+
+            admission_thread_changes = (
+                ThreadRecordChanges(upsert_records=(thread_record,))
+                if thread_record is not None
+                else None
+            )
             replay_status = self._persist_runtime_state(
                 schedule_admission=schedule_admission,
                 deferred_admission_task_id=task.task_id,
                 replay_admission=replay_admission,
                 task_id=task.task_id,
+                thread_changes=admission_thread_changes,
             )
             if _replay_status_out is not None:
                 _replay_status_out.append(replay_status)
@@ -3246,11 +3267,38 @@ class TaskManager(
         agent_name: Optional[str] = None,
         agent_id: Optional[str] = None,
         timestamp: Optional[str] = None,
+        direction: Optional[str] = None,
     ):
         """Adds a TaskQuery to the parent task's query history and execution timeline."""
-        if parent_task_id not in self.task_state.task_to_taskquery_list:
+        created_bucket = parent_task_id not in self.task_state.task_to_taskquery_list
+        if created_bucket:
             self.task_state.task_to_taskquery_list[parent_task_id] = []
         self.task_state.task_to_taskquery_list[parent_task_id].append(task_query)
+        from custom_agents.thread_records import build_task_query_thread_changes
+
+        query_thread_changes = build_task_query_thread_changes(
+            team_id=self.identity.team_id,
+            owner_agent_id=self.identity.owner_agent_id,
+            parent_task_id=parent_task_id,
+            task_query=task_query,
+            parent_task_info=self.task_state.tasks.get(parent_task_id),
+            agent_id=agent_id,
+            direction=direction,
+            now=timestamp,
+        )
+        try:
+            # C18: Persist query + thread question delta atomically before history/activity;
+            # roll back in-memory list on save failure so snapshot and thread rows never drift.
+            self._persist_runtime_state(task_id=parent_task_id, thread_changes=query_thread_changes)
+        except Exception as error:
+            if _task_row_taken_over(error):
+                raise
+            bucket = self.task_state.task_to_taskquery_list.get(parent_task_id)
+            if bucket is not None and bucket and bucket[-1] is task_query:
+                bucket.pop()
+                if created_bucket and not bucket:
+                    self.task_state.task_to_taskquery_list.pop(parent_task_id, None)
+            raise
         summary = f"TaskQuery {task_query.query_type.value}: {task_query.message}"
         self.append_history_entry(
             parent_task_id,
@@ -3309,7 +3357,10 @@ class TaskManager(
             return ""
         lines = ["", "## TaskQuery History"]
         for query in queries:
-            lines.append(f"- `{getattr(query, 'query_type', 'N/A')}`: {getattr(query, 'message', query)}")
+            q_type = sanitize_single_line_metadata(getattr(query, "query_type", "N/A"), max_chars=48)
+            q_msg = getattr(query, "message", query)
+            lines.append(f"- `{q_type}`:")
+            lines.append(render_fenced_message_content(str(q_msg or ""), label="CLARIFICATION CONTENT"))
             replied = getattr(query, "replied_message", None)
             if replied is not None:
                 lines.extend(render_replied_message_lines(replied, subject="clarification answer"))
@@ -3382,7 +3433,17 @@ class TaskManager(
         try:
             # Subtasks have their own admission boundary before history or
             # Plan/Objective side effects can describe them as accepted work.
-            self._persist_runtime_state(task_id=parent_task_id)
+            from custom_agents.thread_records import build_subtask_thread_changes
+
+            subtask_thread_changes = build_subtask_thread_changes(
+                team_id=self.identity.team_id,
+                owner_agent_id=self.identity.owner_agent_id,
+                parent_task_id=parent_task_id,
+                subtask_id=subtask.task_id,
+                header=header,
+                meta=meta,
+            )
+            self._persist_runtime_state(task_id=parent_task_id, thread_changes=subtask_thread_changes)
         except Exception as error:
             if _task_row_taken_over(error):
                 # The snapshot coordinator already dropped every task, the parent too.
@@ -4070,23 +4131,28 @@ class TaskManager(
             if task_header is None and task_meta is None:
                 return ""
             lines: list[str] = []
-            from_agent = _metadata_value(getattr(task_meta, "from_agent_name", None))
-            if from_agent:
-                lines.append(f"- **From Agent:** {from_agent}")
+            # Use verified header.from_agent_id only; never render unverified meta.from_agent_name (11A.6).
+            from_agent_id = _metadata_value(getattr(task_header, "from_agent_id", None))
+            if from_agent_id:
+                lines.append(
+                    f"- **Verified Sender ID:** {sanitize_single_line_metadata(from_agent_id, max_chars=120)}"
+                )
             to_agent = _metadata_value(getattr(task_meta, "to_agent_name", None))
             to_named_agent_type = _metadata_value(
                 getattr(task_meta, "to_named_agent_type", None)
             )
             if to_agent:
-                lines.append(f"- **To Agent:** {to_agent}")
+                lines.append(f"- **To Agent:** {sanitize_single_line_metadata(to_agent, max_chars=120)}")
             if to_named_agent_type:
-                lines.append(f"- **To Named Agent Type:** {to_named_agent_type}")
+                lines.append(
+                    f"- **To Named Agent Type:** {sanitize_single_line_metadata(to_named_agent_type, max_chars=120)}"
+                )
             requester_type = _metadata_value(getattr(task_meta, "requester_type", None))
             if requester_type:
-                lines.append(f"- **Requester Type:** {requester_type}")
+                lines.append(f"- **Requester Type:** {sanitize_single_line_metadata(requester_type, max_chars=80)}")
             timestamp = _metadata_value(getattr(task_header, "timestamp", None))
             if timestamp:
-                lines.append(f"- **Envelope Timestamp:** {timestamp}")
+                lines.append(f"- **Envelope Timestamp:** {sanitize_single_line_metadata(timestamp, max_chars=64)}")
             return "\n".join(lines) + ("\n" if lines else "")
 
         history_entries = self.get_task_history_entries(
@@ -4124,9 +4190,12 @@ class TaskManager(
         if getattr(task, "errors", None):
             md += "- **Errors:**\n"
             for err in task.errors:
-                md += f"  - {err}\n"
+                md += render_fenced_message_content(str(err), label="TASK ERROR") + "\n"
         if getattr(task, "answer", None):
-            md += f"- **Answer:** {task.answer}\n"
+            answer_text = getattr(task.answer, "answer", None)
+            raw_ans = answer_text if isinstance(answer_text, str) else str(task.answer)
+            md += "- **Answer:**\n"
+            md += render_fenced_message_content(raw_ans, label="TASK ANSWER") + "\n"
 
         digest_markdown = (
             self.render_execution_digest_markdown(task_id)
@@ -4153,10 +4222,16 @@ class TaskManager(
             md += "\n## Subtasks\n"
             for subtask in subtasks:
                 state = subtask.task_state[-1][0] if subtask.task_state else "unknown"
-                md += f"- **{subtask.task_id}** ({state})"
+                md += f"- **{sanitize_single_line_metadata(subtask.task_id, max_chars=120)}** ({sanitize_single_line_metadata(state, max_chars=64)})\n"
                 if getattr(subtask, "answer", None):
-                    md += f" Answer: {subtask.answer}"
-                md += "\n"
+                    sub_ans_text = getattr(subtask.answer, "answer", None)
+                    raw_sub_ans = sub_ans_text if isinstance(sub_ans_text, str) else str(subtask.answer)
+                    md += "  Answer:\n"
+                    md += render_fenced_message_content(raw_sub_ans, label="SUBTASK ANSWER") + "\n"
+                if getattr(subtask, "errors", None):
+                    md += "  Errors:\n"
+                    for sub_err in subtask.errors:
+                        md += render_fenced_message_content(str(sub_err), label="SUBTASK ERROR") + "\n"
 
         return md
 
@@ -4235,7 +4310,13 @@ def confirm_protocol1_custody(
             if update:
                 info.meta.gateway_context = gw.model_copy(update=update)
     try:
-        task_manager._persist_runtime_state(task_id=task_id)
+        from custom_agents.thread_records import build_custody_confirmed_authority_changes
+
+        authority_thread_changes = build_custody_confirmed_authority_changes(
+            task_id=task_id,
+            task_context=task_context,
+        )
+        task_manager._persist_runtime_state(task_id=task_id, thread_changes=authority_thread_changes)
     except Exception:
         (
             info.protocol1_custody,
@@ -4518,6 +4599,7 @@ def admit_task_with_replay(
     custody_token: Optional[int] = None,
     custody_sequence: int = 0,
     custody_window: Optional[Mapping[str, Any]] = None,
+    thread_record: Any = None,
     received_request_attachments: Any = None,
 ) -> tuple[bool, Any]:
     """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
@@ -4541,6 +4623,7 @@ def admit_task_with_replay(
         custody_token=custody_token,
         custody_sequence=custody_sequence,
         custody_window=custody_window,
+        thread_record=thread_record,
         received_request_attachments=received_request_attachments,
     )
     return admitted, (box[-1] if box else None)

@@ -39,7 +39,8 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # call_tool (fn:tool_loading) was added for round two of the tool index experiment (2026-11-26).
     # wait (fn:wait) and long_wait (fn:long_wait) were added on 2026-11-26.
     # read_memory_facts (fn:memory_read) was added for compact memory hydration lookup (2026-12-02).
-    assert len(ALL_PROVIDER_TOOLS) == 186
+    # send_message was removed from fn:communication in Phase 4 Step 2 (2026-12-06).
+    assert len(ALL_PROVIDER_TOOLS) == 185
 
 
 def test_agent_catalog_does_not_reexport_tool_registry_ownership() -> None:

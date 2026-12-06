@@ -25,6 +25,7 @@ from runtime_settings.timed_waits import (
     refuse_per_type_wait_limits,
 )
 from default_values import AGENT_DEFAULTS, MAX_BLOB_RETENTION_DAYS, MIN_BLOB_RETENTION_DAYS
+from custom_messages.wire.kinds import TOPOLOGIES as WIRE_TOPOLOGIES
 from runtime_settings.common import (
     _default_conversation_compactor_config,
     _merge_missing_defaults,
@@ -35,6 +36,51 @@ from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATIO
 
 
 TOOL_LIST_FIELDS = ("tool_allowlist", "tool_blocklist")
+DEFAULT_TOPOLOGY_NAME = "hub_and_spoke"
+
+
+def validate_allowed_topologies(value: Any) -> list[str]:
+    """Validate team-wide ``agent.allowed_topologies`` against ``custom_messages.wire.kinds.TOPOLOGIES``."""
+
+    if value is None:
+        return [DEFAULT_TOPOLOGY_NAME]
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise ValueError("agent.allowed_topologies must be a list of topology names.")
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, str):
+            raise ValueError("agent.allowed_topologies entries must be topology name strings.")
+        name = raw.strip()
+        if not name:
+            raise ValueError("agent.allowed_topologies entries must be non-empty topology names.")
+        if name not in WIRE_TOPOLOGIES:
+            valid = ", ".join(sorted(WIRE_TOPOLOGIES))
+            raise ValueError(
+                f"agent.allowed_topologies contains unknown topology {name!r}; expected one of: {valid}."
+            )
+        if name not in seen:
+            seen.add(name)
+            deduped.append(name)
+    if not deduped or len(deduped) > len(WIRE_TOPOLOGIES):
+        raise ValueError(
+            f"agent.allowed_topologies must contain 1..{len(WIRE_TOPOLOGIES)} valid topology names."
+        )
+    if DEFAULT_TOPOLOGY_NAME not in deduped:
+        raise ValueError(
+            f"agent.allowed_topologies must include {DEFAULT_TOPOLOGY_NAME!r} as the active default topology."
+        )
+    return deduped
+
+
+def refuse_per_type_allowed_topologies(agent_overrides: Any, agent_type: str = "<agent type>") -> None:
+    """Refuse ``allowed_topologies`` inside per-agent-type overrides (team-wide setting only)."""
+
+    if isinstance(agent_overrides, dict) and "allowed_topologies" in agent_overrides:
+        raise ValueError(
+            f"agent_types.{agent_type}.agent.allowed_topologies is not allowed: "
+            "allowed_topologies is a team-wide setting under top-level agent.allowed_topologies."
+        )
 
 
 def check_tool_presentation(value: Optional[str]) -> Optional[str]:
@@ -125,6 +171,12 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     # the per-type overrides: one value for the team, and agents cannot stage it
     # (OPERATOR_ONLY_RUNTIME_SETTINGS).
     blob_retention_days: int = AGENT_DEFAULTS.blob_retention_days.value
+    # Team communication topologies allowed for new requests (11A.2). Not in per-type
+    # overrides: one policy for the team, mirrored to UA1_TEAM_VIEW_<team>, and agents
+    # cannot stage it (OPERATOR_ONLY_RUNTIME_SETTINGS).
+    allowed_topologies: list[str] = Field(
+        default_factory=lambda: list(AGENT_DEFAULTS.allowed_topologies.value)
+    )
     same_role_runtime_takeover_enabled: bool = (
         AGENT_DEFAULTS.same_role_runtime_takeover_enabled.value
     )
@@ -204,6 +256,11 @@ class AgentRuntimeDefaultsSettings(BaseModel):
             least=MIN_BLOB_RETENTION_DAYS,
             most=MAX_BLOB_RETENTION_DAYS,
         )
+
+    @field_validator("allowed_topologies", mode="before")
+    @classmethod
+    def _validate_allowed_topologies(cls, value: Any) -> list[str]:
+        return validate_allowed_topologies(value)
 
     @field_validator(*TOOL_LIST_FIELDS)
     @classmethod
@@ -332,6 +389,7 @@ class AgentRuntimeOverrideSettings(BaseModel):
         # Unknown keys are otherwise dropped without a word; these must not be.
         if isinstance(value, dict):
             refuse_per_type_wait_limits(value)
+            refuse_per_type_allowed_topologies(value)
         return value
 
     @field_validator("schedule_worker_rules")

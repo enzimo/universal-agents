@@ -28,7 +28,12 @@ from live_nats_client import nats_transport_config_from_env
 from test_turn_action_outbox import _make_agent
 from uuid import uuid4
 from tests.pending_work_support import idle_runtime_coordinator
-from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_scheduler_token,
+    signed_task_token,
+    use_broker_authority_verifier,
+)
 
 
 def _team(prefix: str) -> str:
@@ -139,6 +144,14 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
         for task_id in ["held", *(f"queued_{index}" for index in range(49))]:
             task = Task(task_id=task_id, problem_statement=task_id, task_type=MessageMetaType.REQUEST)
             header = MessageHeader(from_agent_id="gateway", response_routing_key="edge:web")
+            # Under hub_and_spoke, a worker's direct-to-edge tasks are scheduled runs (fixed rule 3).
+            task_token = (
+                signed_task_token("owner", team_id=team, roles=("member",), root_task_id=task_id)
+                if is_team_lead
+                else signed_scheduler_token(
+                    "owner", team_id=team, roles=("member",), root_task_id=task_id, schedule_id="sched_ctrl"
+                )
+            )
             meta = ensure_task_conversation_context(
                 conversation_store=agent._conversation_store, team_id=team,
                 owner_agent_id=agent.id, owner_agent_name="Lead", task_request=task,
@@ -147,7 +160,7 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
                     gateway_context=GatewayContext(
                         canonical_user_id="owner",
                         delivery_ref=delivery_ref,
-                        task_context=signed_task_token("owner", team_id=team, roles=("member",), root_task_id=task_id),
+                        task_context=task_token,
                     ),
                 ),
                 owner_person_id="owner",
@@ -157,6 +170,7 @@ async def test_controls_remain_available_during_model_work_and_after_stop(
             assert agent.task_manager.add_task(
                 task, header, meta,
                 owner_person_id="owner",
+                protocol1_origin="person_request" if is_team_lead else "schedule_run",
             )
             await check_queue_pressure(agent)
 

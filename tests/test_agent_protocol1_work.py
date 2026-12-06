@@ -886,6 +886,7 @@ def test_send_task_result_copy_before_primary_and_gateway_roundtrip(tmp_path: Pa
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=agent_replay,
         identity_provider=lambda: env["lead_id"],
@@ -1563,6 +1564,7 @@ def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_pa
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=agent_replay,
         identity_provider=lambda: env["lead_id"],
@@ -1800,6 +1802,7 @@ def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> No
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=agent_replay,
         identity_provider=lambda: env["lead_id"],
@@ -2863,7 +2866,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         ),
     )
 
-    # Also register an agent-delegated subtask asked by lead_parent_agent with an open question.
+    # Also register an agent-delegated subtask on a worker asked by lead with an open question.
     task_manager.add_task(
         task=Task(
             task_id="task_sub_1",
@@ -2871,7 +2874,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
             task_type=MessageMetaType.REQUEST,
             description="Subtask",
         ),
-        header=MessageHeader(from_agent_id="researcher-2", to_routing_path="lead"),
+        header=MessageHeader(from_agent_id="lead", to_routing_path="researcher-2"),
         meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
         owner_person_id="usr_owner",
     )
@@ -2900,6 +2903,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     fake_agent = SimpleNamespace(
         id="lead",
         team_id=TEAM,
+        is_team_lead=True,
         task_manager=task_manager,
         deferred_inbox=deferred_inbox,
         _logger=logging.getLogger("test.f3"),
@@ -2935,7 +2939,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
             arrived_on=signed.subject,
         )
 
-    # 1. Forged worker_host task.answer (authority=None) to lead's person task is refused with not_holder.
+    # 1. Forged worker_host task.answer (authority=None) to lead's person task is refused with edge_not_allowed (Step 2 Layer 3).
     forged_worker_ans = sign_durable_frame(
         identity=worker_id,
         kind="task.answer",
@@ -2952,7 +2956,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     )
     with pytest.raises(DeliveryRefused) as exc_w:
         await bridge.handle_inbox_delivery(await _lead_delivery(forged_worker_ans))
-    assert exc_w.value.reason == "not_holder"
+    assert exc_w.value.reason == "edge_not_allowed"
     assert len(deferred_inbox.messages) == 0
 
     # 2. Gateway task.answer with authority=None is refused with not_holder.
@@ -3044,9 +3048,48 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     gw_admitted = next(m for m in deferred_inbox.messages if m.msg_header.message_id == gw_valid.message_id)
     assert gw_admitted.msg_meta.requester_type == RequesterType.USER_REQUESTER
 
-    # 6. Agent-to-agent task.answer: wrong question_id is refused, exact open question_id from asked issuer succeeds.
+    # 6. Agent-to-agent task.answer (lead -> worker under hub_and_spoke): wrong question_id is refused with
+    #    not_holder, exact open question_id from asked lead issuer succeeds.
+    worker_agent_stub = SimpleNamespace(
+        id="researcher-2",
+        team_id=TEAM,
+        is_team_lead=False,
+        task_manager=task_manager,
+        deferred_inbox=deferred_inbox,
+        _logger=logging.getLogger("test.f3.worker"),
+    )
+    worker_host_stub = SimpleNamespace(
+        team=TEAM,
+        profile=SimpleNamespace(runtime=worker_id.runtime),
+        host=SimpleNamespace(identity=worker_id, nc=None),
+        loop=None,
+    )
+    worker_bridge = build_agent_protocol1_work_bridge(
+        worker_agent_stub,
+        worker_host_stub,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: admitted_count.__setitem__("n", admitted_count["n"] + 1),
+    )
+
+    async def _worker_delivery(signed: Any) -> DurableDelivery:
+        verified = verify_frame(
+            signed.frame_bytes,
+            trust=trust,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "researcher-2", worker_id.runtime, agent_role="worker"),
+            arrived_on=signed.subject,
+            now=clock.now,
+            replay=lambda _k: None,
+        )
+        return DurableDelivery(
+            verified=verified,
+            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:researcher-2", verified, now=clock.now),
+            message=None,
+            stored_at=clock.now,
+            arrived_on=signed.subject,
+        )
+
     wrong_q_ans = sign_durable_frame(
-        identity=worker_id,
+        identity=lead_id,
         kind="task.answer",
         team=TEAM,
         body={
@@ -3054,16 +3097,16 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
             "task_id": "task_sub_1",
             "text": "Wrong q",
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "researcher-2"},
         issued_at=clock.now,
-        agent="researcher-2",
+        agent="lead",
     )
     with pytest.raises(DeliveryRefused) as exc_a1:
-        await bridge.handle_inbox_delivery(await _lead_delivery(wrong_q_ans))
+        await worker_bridge.handle_inbox_delivery(await _worker_delivery(wrong_q_ans))
     assert exc_a1.value.reason == "not_holder"
 
     valid_agent_ans = sign_durable_frame(
-        identity=worker_id,
+        identity=lead_id,
         kind="task.answer",
         team=TEAM,
         body={
@@ -3071,21 +3114,21 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
             "task_id": "task_sub_1",
             "text": "Use dataset B",
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "researcher-2"},
         issued_at=clock.now,
-        agent="researcher-2",
+        agent="lead",
     )
-    assert await bridge.handle_inbox_delivery(await _lead_delivery(valid_agent_ans)) is ReplayStatus.NEW
+    assert await worker_bridge.handle_inbox_delivery(await _worker_delivery(valid_agent_ans)) is ReplayStatus.NEW
     assert admitted_count["n"] == 2
     agent_admitted = next(
         m for m in deferred_inbox.messages if m.msg_header.message_id == valid_agent_ans.message_id
     )
     assert agent_admitted.msg_meta.requester_type == RequesterType.AGENT_REQUESTER
 
-    # 6b (C73): worker_host task.answer carrying a delegated root_task authority token is still
+    # 6b (C73): agent-sent task.answer (lead -> worker) carrying a delegated root_task authority token is still
     #           decoded as AGENT_REQUESTER (never USER_REQUESTER), even with verified.authority present.
     valid_agent_ans_with_delegated_auth = sign_durable_frame(
-        identity=worker_id,
+        identity=lead_id,
         kind="task.answer",
         team=TEAM,
         body={
@@ -3093,13 +3136,13 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
             "task_id": "task_sub_1",
             "text": "Use dataset C",
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "researcher-2"},
         authority=owner_token,
         issued_at=clock.now,
-        agent="researcher-2",
+        agent="lead",
     )
     assert (
-        await bridge.handle_inbox_delivery(await _lead_delivery(valid_agent_ans_with_delegated_auth))
+        await worker_bridge.handle_inbox_delivery(await _worker_delivery(valid_agent_ans_with_delegated_auth))
         is ReplayStatus.NEW
     )
     assert admitted_count["n"] == 3
@@ -3108,10 +3151,10 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         for m in deferred_inbox.messages
         if m.msg_header.message_id == valid_agent_ans_with_delegated_auth.message_id
     )
-    assert delegated_admitted.msg_header.from_agent_id == "researcher-2"
+    assert delegated_admitted.msg_header.from_agent_id == "lead"
     assert delegated_admitted.msg_meta.requester_type == RequesterType.AGENT_REQUESTER
 
-    # 7. Standalone bridge without validator also refuses non-gateway task.answer.
+    # 7. Standalone bridge without validator also refuses forged worker task.answer (Layer 3 edge_not_allowed).
     standalone = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
@@ -3123,7 +3166,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     )
     with pytest.raises(DeliveryRefused) as exc_st:
         await standalone.handle_inbox_delivery(await _lead_delivery(forged_worker_ans))
-    assert exc_st.value.reason == "not_holder"
+    assert exc_st.value.reason == "edge_not_allowed"
 
     # 8. Defense-in-depth: _handle_task_query_for_parent discards AGENT_REQUESTER response on a USER_REQUESTER task.
     before_queries = len(task_manager.get_task_queries("task_owner_root_1"))
@@ -3388,6 +3431,7 @@ async def test_f14_agent_outbox_on_expired_closes_waiting_question_and_enqueues_
     bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=outbox,
         replay_ledger=replay_ledger,
         identity_provider=lambda: lead_id,
@@ -3580,6 +3624,7 @@ async def test_f14_c76_agent_outbox_expired_uses_live_session_omits_expired_auth
     bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=outbox,
         replay_ledger=replay_ledger,
         identity_provider=lambda: active_identity["id"],

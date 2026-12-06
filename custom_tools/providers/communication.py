@@ -1,6 +1,5 @@
 """Communication support for the trusted Strands tool surface."""
 
-import json
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -14,26 +13,16 @@ from custom_tools.workspace_scope import current_workspace_scope
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_agents.instance_delivery_context import default_notification_gateway_context
 from custom_agents.memory_plugins.config import memory_notification_delivery_target
-from custom_agents.schedule_management import (
-    is_system_managed_schedule,
-)
 from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.envelope_v1 import (
-    CommsMessage,
-    MessageEnvelope,
-)
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
     DELIVERY_MODE_INTERACTIVE,
     GatewayContext,
     MessageHeader,
     MessageMeta,
 )
-from custom_messages.contracts.schedule_v1 import (
-    ScheduledMessage,
-    ScheduleTaskMemory,
-)
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.contracts.schedule_v1 import ScheduleTaskMemory
+from custom_messages.enums import RequesterType, TaskHistoryImportance, TaskHistoryType
 from custom_tools import file_access
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
@@ -72,99 +61,6 @@ _MEMORY_NOTIFICATION_REASON_MARKERS = (
 )
 
 logger = logging.getLogger(__name__)
-
-
-@tool
-async def send_message(message_json: str) -> str:
-    """
-    Send a structured message to another agent via the configured transport.
-
-    Use this tool for non-task messages to other agents. Delegate new tasks
-    through the delegate_task action so the runtime tracks their owner and result. The message
-    should be a valid JSON string representing a CommsMessage object with
-    msg_content, msg_meta, and optionally msg_header fields.
-
-    Args:
-        message_json: JSON string representing a CommsMessage object. Must include
-                     msg_content with the actual message payload, and msg_meta with
-                     routing information like to_agent_name or to_named_agent_type.
-
-    Returns:
-        Status message indicating success or failure of the send operation.
-
-    Example:
-        message = {
-            "msg_content": {"message_class": "TaskQuery", "query_type": "request", "parent_task_id": "task_id", "message": "Which account should I use?"},
-            "msg_meta": {"to_agent_name": "TeamLead"}
-        }
-        send_message(json.dumps(message))
-    """
-    agent = get_agent_ref()
-    if agent is None:
-        return "Error: Agent reference not set. Cannot send message."
-
-    try:
-        # Parse the JSON message
-        comms_obj = CommsMessage.model_validate_json(message_json)
-        if (
-            isinstance(comms_obj.msg_content, Task)
-            and comms_obj.msg_content.task_type == MessageMetaType.REQUEST
-        ):
-            logger.warning(
-                "Rejected an untracked task request. event=send_message_task_request_rejected agent_id=%s",
-                agent.id,
-            )
-            return "Error: Task requests must use delegate_task, not send_message."
-        if isinstance(
-            comms_obj.msg_content, ScheduledMessage
-        ) and is_system_managed_schedule(comms_obj.msg_content):
-            logger.warning(
-                "Agent-authored system schedule message rejected. "
-                "event=reserved_system_schedule_message_rejected agent_id=%s schedule_id=%s",
-                agent.id,
-                comms_obj.msg_content.schedule_id,
-            )
-            return (
-                "Error: System-managed schedule messages are reserved for trusted "
-                "runtime producers and cannot be sent by an agent."
-            )
-
-        # Sender identity comes from this process, never from model-authored JSON.
-        if comms_obj.msg_meta is None:
-            comms_obj.msg_meta = MessageMeta()
-        if (
-            comms_obj.msg_meta.from_agent_name
-            and comms_obj.msg_meta.from_agent_name != agent.name
-        ):
-            logger.warning(
-                "Ignored a model-authored sender name. event=message_sender_name_overridden "
-                "supplied_sender=%s actual_sender=%s agent_id=%s",
-                comms_obj.msg_meta.from_agent_name,
-                agent.name,
-                agent.id,
-            )
-        comms_obj.msg_meta.from_agent_name = agent.name
-
-        # Construct header using agent's method
-        header = await agent._construct_header(comms_message=comms_obj)
-
-        # Create full envelope
-        envelope = MessageEnvelope(
-            msg_content=comms_obj.msg_content,
-            msg_meta=comms_obj.msg_meta,
-            msg_header=header,
-        )
-
-        await agent.team_comms.send_message(
-            message=envelope, routing_key=header.to_routing_path
-        )
-
-        return f"Message sent successfully to {header.to_routing_path}"
-
-    except json.JSONDecodeError as e:
-        return f"Error: Invalid JSON format - {e}"
-    except Exception as e:
-        return f"Error sending message: {e}"
 
 
 def _active_gateway_context_can_receive_notification(active_context: Any) -> bool:
@@ -342,8 +238,7 @@ def notify_user(
 
     Use this when a task came from GitHub, a schedule, automation, or another
     non-chat source but you need to proactively tell the human something before
-    the final task response. Do not use low-level `send_message` for user
-    communication. Prefer `workspace_file_link(path)` (and share its returned
+    the final task response. Prefer `workspace_file_link(path)` (and share its returned
     authenticated download link in text) when the person asks for a link to a
     file in their workspace or when a file is large (audio, video, archives, or
     multi-megabyte documents) instead of sending the whole file as a chat
@@ -514,12 +409,30 @@ def notify_user(
     )
 
     try:
+        from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
         from custom_agents.protocol1_work import send_agent_outbound
 
         _run_agent_coroutine(
             agent,
             send_agent_outbound(agent, message=envelope, routing_key=routing_key),
         )
+    except TopologyEdgeNotAllowedError as exc:
+        logger.warning(
+            "Refused notify_user in delegated work under %s topology (C05). "
+            "event=notify_user_topology_refused agent_id=%s task_id=%s edge=%s topology=%s",
+            exc.topology,
+            getattr(agent, "id", "-"),
+            source_task_id or "-",
+            exc.edge,
+            exc.topology,
+        )
+        return {
+            "status": "error",
+            "error": (
+                "You cannot contact the person directly in delegated work; "
+                "include this update in your task result or report it to your lead."
+            ),
+        }
     except Exception as exc:
         return {
             "status": "error",
@@ -664,7 +577,6 @@ def _record_schedule_notification_if_active(
 PROVIDER = ToolProvider(
     name="communication",
     tools=(
-        send_message,
         notify_user,
     ),
 )
