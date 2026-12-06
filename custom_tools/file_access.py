@@ -30,7 +30,7 @@ import logging
 import os
 import shutil
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +41,7 @@ from access_control.folders import (
     FOLDER_ROOT_DATA,
     PATH_SPELLING_MISMATCH,
     PATH_SPELLING_UNVERIFIABLE,
+    DataFolder,
     FolderRoots,
     PathSpellingError,
     check_spelling_below,
@@ -51,9 +52,9 @@ from custom_tools.path_policy import (
     ensure_allowed_path,
     readable_skill_dir,
 )
-from custom_messages.contracts.access_v2 import AccessLevel
+from custom_tools.path_rules import collect_folder_checks, is_same_or_child, lazy_data_folders
 from custom_tools.runtime_context import get_agent_ref
-from custom_tools.workspace_scope import configured_data_folders, current_workspace_scope
+from custom_tools.workspace_scope import current_workspace_scope
 from runtime_settings.instance_layout import USERS_DIRNAME, WorkspaceScope
 
 logger = logging.getLogger(__name__)
@@ -93,7 +94,12 @@ def _real_roots(scope: WorkspaceScope) -> tuple[Path, ...]:
     return tuple(Path(os.path.realpath(root)) for root in scope.roots)
 
 
-def _root_of(real: Path, scope: WorkspaceScope, agent: Any) -> tuple[Path, bool]:
+def _root_of(
+    real: Path,
+    scope: WorkspaceScope,
+    agent: Any,
+    load_data_folders: Callable[[], tuple[DataFolder, ...]],
+) -> tuple[Path, bool]:
     """The trusted folder holding ``real``, and whether it is one of the task's own."""
 
     skill_dir = readable_skill_dir(real, agent)
@@ -102,15 +108,15 @@ def _root_of(real: Path, scope: WorkspaceScope, agent: Any) -> tuple[Path, bool]
     for root in _real_roots(scope):
         if real == root or root in real.parents:
             return root, True
-    for folder in configured_data_folders(agent):
-        root = Path(os.path.realpath(folder.path))
-        if real == root or root in real.parents:
-            return root, False
     users = Path(os.path.realpath(scope.workspaces_dir)) / USERS_DIRNAME
     if users in real.parents:
         # Another person's folder, reached only through what they shared with
         # the task's person; the access service decides (decision D15).
         return users / real.relative_to(users).parts[0], False
+    for folder in load_data_folders():
+        root = Path(os.path.realpath(folder.path))
+        if real == root or root in real.parents:
+            return root, False
     # ensure_allowed_path refuses every other path first.
     raise PathPolicyError(f"No registered folder holds {real}.", reason_code=UNSAFE_PATH)
 
@@ -126,14 +132,25 @@ def locate(
 
     agent = agent if agent is not None else get_agent_ref()
     scope = current_workspace_scope(agent)
-    real = ensure_allowed_path(str(raw), for_write=for_write, agent=agent)
-    root, task_folder = _root_of(real, scope, agent)
-    roots = FolderRoots(Path(os.path.realpath(scope.workspaces_dir)), configured_data_folders(agent))
-    target_id = roots.folder_id_of(real)
+    load_data_folders = lazy_data_folders(agent)
+    real = ensure_allowed_path(
+        str(raw), for_write=for_write, agent=agent, data_folders=load_data_folders
+    )
+    root, task_folder = _root_of(real, scope, agent, load_data_folders)
+    real_workspaces = Path(os.path.realpath(scope.workspaces_dir))
+    data_folders = (
+        () if is_same_or_child(real, real_workspaces) else load_data_folders()
+    )
+    roots = FolderRoots(real_workspaces, data_folders)
+    checks, _checked_paths = collect_folder_checks(
+        ((real, for_write, is_file),), scope=scope, data_folders=data_folders
+    )
+    check = checks[0] if checks else None
+    target_id = check.target_id if check is not None else None
     # Decide authority first so unauthorized callers never learn whether a file
     # exists or its on-disk spelling; then always verify exact on-disk spelling
     # so kept-answer cache hits cannot bypass it.
-    _decide(real, target_id, for_write=for_write, agent=agent, is_file=is_file)
+    _decide(real, check, agent=agent)
     rel_parts = real.relative_to(root).parts
     if target_id is not None:
         _check_spelling(roots, root, rel_parts, target_id)
@@ -164,23 +181,19 @@ def _check_spelling(
         raise PathPolicyError(str(exc), reason_code=exc.reason_code) from exc
 
 
-def _decide(
-    real: Path, target_id: str | None, *, for_write: bool, agent: Any, is_file: bool | None
-) -> None:
+def _decide(real: Path, check: Any | None, *, agent: Any) -> None:
     """Ask the access service about a path in a registered folder root.
 
     The read-only skill folders are judged by the folder rules alone.
     """
 
-    if target_id is None or agent is None:
+    if check is None or agent is None:
         return
-    if is_file is None:
-        is_file = not os.path.isdir(real)
     from custom_agents.folder_access import decide_folder_use
 
     try:
         decision = decide_folder_use(
-            agent, target_id, is_file=is_file, level=AccessLevel.WRITE if for_write else AccessLevel.READ
+            agent, check.target_id, is_file=check.is_file, level=check.level
         )
     except RuntimeError as exc:
         raise PathPolicyError(f"The access check for {real} could not run: {exc}", reason_code=ACCESS_DENIED) from exc
@@ -347,6 +360,11 @@ def move_file(
     already exists at the destination is left alone.
     """
 
+    # Validate local path policy for both endpoints before any Cedar folder
+    # decision runs, so a sensitive/outside destination never spends source's
+    # one-time grant even when move_file is called directly without the hook.
+    ensure_allowed_path(source, for_write=not keep_original, agent=agent)
+    ensure_allowed_path(destination, for_write=True, agent=agent)
     origin = locate(source, for_write=not keep_original, agent=agent)
     target = _for_writing(destination, agent)
     with _safely(origin):

@@ -64,7 +64,13 @@ from custom_agents.runtime_guardrails import STRUCTURED_OUTPUT_TOOL_NAMES
 from custom_agents.tool_loading import CALL_TOOL_PLUGIN_TOOLS, group_callable_functions, offered
 from custom_agents.tool_presentation import CALL_TOOL_NAME, index_enabled, scripts_enabled, withheld_functions
 from custom_agents.tool_signatures import append_signature_hint_on_error
-from custom_agents.tool_use_unwrap import checked_target_name, resolve_tool_use
+from custom_agents.tool_use_unwrap import (
+    checked_target_name,
+    clear_original_tool_uses,
+    discard_original_tool_use,
+    record_original_tool_use,
+    resolve_tool_use,
+)
 from custom_tools.provider_contract import tool_name
 
 logger = logging.getLogger(__name__)
@@ -296,11 +302,16 @@ class CallToolHook(HookProvider):
         if selected_tool is None and self._cancel_unresolved(event, catalog, registry, target, tool_use_id):
             return
         # Fresh dict so agent.messages keeps the original call_tool block intact for history and interrupt resumes.
-        event.tool_use = {
+        # Record the original block dict in invocation_state so call_operation_id can still locate this
+        # call's exact block index in the assistant message even when two sibling calls share a toolUseId.
+        original_tool_use = event.tool_use
+        rewritten = {
             "toolUseId": event.tool_use.get("toolUseId"),
             "name": target,
             "input": resolved.inputs,
         }
+        event.tool_use = rewritten
+        record_original_tool_use(event.invocation_state, rewritten, original_tool_use)
         event.selected_tool = selected_tool
         if selected_tool is not None and not was_in_registry and tool_use_id:
             self._unshown_calls[tool_use_id] = (target, selected_tool)
@@ -547,6 +558,7 @@ class CallToolHook(HookProvider):
         return False
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
+        discard_original_tool_use(event.invocation_state, event.tool_use)
         tool_use_id = str(event.tool_use.get("toolUseId") or "") if isinstance(event.tool_use, Mapping) else ""
         tracked = self._unshown_calls.pop(tool_use_id, None) if tool_use_id else None
         append_signature_hint_on_error(
@@ -558,7 +570,7 @@ class CallToolHook(HookProvider):
         )
 
     def after_invocation(self, event: AfterInvocationEvent) -> None:
-        del event
+        clear_original_tool_uses(getattr(event, "invocation_state", None))
         self._unshown_calls.clear()
 
 

@@ -125,9 +125,10 @@ Use this skill before calling the Universal Agents `shell` tool.
   `operation`, `level`, `reason`, and `next_step`. Call `request_access` with
   that `tool_id` (or `folder`, for a folder refusal) and `level` and a plain
   reason people will read.
-  Ask for the smallest `lifetime` that fits: `one_time` for one command, `task`
+  Ask for the smallest `lifetime` that fits: `one_time` for one tool call, `task`
   for this task, or the default `until_revoked` when the work recurs. A
-  one-time `code:unconfined` grant covers one unconfined command.
+  one-time `code:unconfined` grant covers one `shell` or `python_env` call (all
+  commands in that call).
 - When TeamLead may hand the access on, you get it at once. Otherwise your task
   pauses until a person decides in the Inbox, and the call returns the
   decision. Never ask people to grant access in chat.

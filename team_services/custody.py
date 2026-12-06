@@ -15,6 +15,13 @@ Processes durable frames on ``UA1_TEAM_WORK_<team>``:
   provenance columns (C03), emit signed failed ``task.result`` to ``work.edge.<edge>`` on
   edge-bound confirmation-timeout ``not_started`` handbacks (C01), and update/clean up
   ``UA1_TEAM_VIEW_<team>``.
+- ``delivery.refused`` (``refused_kind="task.request"``, ``reason="edge_not_allowed"``) ->
+  closes open (``queued`` or ``claimed``) custody rows to ``rejected`` when an eligible target
+  or current holder refuses a top-level request (gateway submissions, gone-lead takeovers, or
+  top-level agent-sent redispatches), emits a failed ``task.result`` with a plain retry message
+  when ``requester_target == "edge"``, updates ``UA1_TEAM_VIEW_<team>``, and marks root blobs
+  ended. Early refusals arriving before the ``task.request`` copy commits are stored and applied
+  atomically when the matching copy arrives.
 - Upkeep -> sweeps expired unsent copies (Step 1 open point), flushes dirty ``UA1_TEAM_VIEW_<team>``
   entries, and removes edge-terminal team-view entries whose 7-day fallback TTL elapsed.
 """
@@ -48,6 +55,7 @@ from storage.team_custody_repository import (
     CustodyStopResult,
     NewTaskCustodyRequest,
     STATE_CLAIMED,
+    STATE_REJECTED,
     STATE_WITHDRAWN,
     ScheduleOccurrenceHandbackSeed,
     TeamCustodyRepository,
@@ -323,6 +331,16 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
     root_task_id = str(work.get("root_task_id") or task_id)
     parent_raw = work.get("parent_task_id")
     parent_task_id = str(parent_raw) if isinstance(parent_raw, str) and parent_raw else None
+    if parent_task_id is None and task_id and root_task_id and task_id != root_task_id:
+        _LOGGER.warning(
+            "Refused top-level task.request copy whose task_id does not match work.root_task_id. "
+            "event=team_custody_request_root_mismatch team=%s task_id=%s root_task_id=%s runtime=%s",
+            team_id,
+            task_id,
+            root_task_id,
+            verified.frame.issuer.runtime,
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=task_id)
     origin = str(work.get("origin") or "delegation")
     reply_to = work.get("reply_to")
     requester_target = str(reply_to.get("target") or "agent") if isinstance(reply_to, Mapping) else "agent"
@@ -461,6 +479,26 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         else None
     )
 
+    # Protocol1DurableOutbox signs the primary frame's message_id into the work.team
+    # copy's causation_id so delivery.refused (which names the primary message_id) can
+    # be bound strictly to the request team_services recorded (F1 / C17 / C20).
+    raw_causation = getattr(verified.frame, "causation_id", None)
+    if isinstance(raw_causation, str) and raw_causation.strip():
+        dispatch_message_id = raw_causation.strip()
+    else:
+        dispatch_message_id = verified.frame.message_id
+        audience = getattr(verified.frame, "audience", None)
+        if getattr(audience, "target", None) == "team_services":
+            _LOGGER.warning(
+                "Received task.request durable copy without causation_id naming the primary frame; "
+                "falling back to the copy message_id (delivery.refused naming the primary frame will not match). "
+                "event=task_request_copy_missing_causation team=%s task_id=%s message_id=%s runtime=%s",
+                team_id,
+                task_id or "-",
+                verified.frame.message_id,
+                verified.frame.issuer.runtime,
+            )
+
     return NewTaskCustodyRequest(
         team_id=team_id,
         task_id=task_id,
@@ -473,7 +511,7 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         requester_target=requester_target,
         target_kind=target_kind,
         target_id=target_id,
-        dispatch_message_id=verified.frame.message_id,
+        dispatch_message_id=dispatch_message_id,
         authority_token=auth_dict,
         person_ref=person_ref,
         schedule_id=schedule_id,
@@ -628,6 +666,46 @@ class TeamCustodyService:
             )
             raise DeliveryRefused("task_closed", task_id=task_id or None)
 
+    def _build_request_refused_edge_failure(
+        self,
+        rec: TeamTaskCustodyRecord,
+        *,
+        reason: str,
+    ) -> NewDurableOutboxEntry:
+        outbox, installation = self._require_outbox_and_installation()
+        result_body: dict[str, Any] = {
+            "task_id": rec.task_id,
+            "sequence": 1,
+            "outcome": {
+                "state": "failed",
+                "custody_token": max(1, int(rec.custody_token)),
+                "failure": {
+                    "category": "error",
+                    "message": (
+                        "This request could not be verified and was not started. "
+                        "Please send it again; if this keeps happening, check that the gateway "
+                        "and agent runtime are on matching versions."
+                    ),
+                },
+            },
+        }
+        if rec.delivery_ref:
+            result_body["delivery_ref"] = rec.delivery_ref
+        if rec.conversation_id:
+            result_body["conversation_id"] = rec.conversation_id
+        return outbox.prepare_entry(
+            kind="task.result",
+            team=self._team_id,
+            body=result_body,
+            audience={
+                "installation": installation,
+                "team": self._team_id,
+                "target": "edge",
+                "id": rec.requester_id,
+            },
+            correlation={"task_id": rec.task_id, "reason": reason},
+        )
+
     # -- Frame handlers --------------------------------------------------------------
 
     async def handle_task_request_copy(self, delivery: DurableDelivery) -> ReplayStatus:
@@ -641,10 +719,13 @@ class TeamCustodyService:
             event="team_custody_departed_request_refused",
         )
         try:
-            status, record, changed = await asyncio.to_thread(
-                self._repository.record_task_request_copy,
+            status, record, changed, early_refusal_outbox = await asyncio.to_thread(
+                self._repository.record_task_request_copy_with_outbox,
                 req,
                 replay_admission=delivery.admission,
+                build_edge_failure_outbox=lambda rec, reason: self._build_request_refused_edge_failure(
+                    rec, reason=reason
+                ),
             )
         except CustodyRequestRefused as exc:
             self._logger.warning(
@@ -690,7 +771,109 @@ class TeamCustodyService:
                     self._team_id,
                     req.task_id,
                 )
+            elif record.state == STATE_REJECTED:
+                await self._publish_entry_best_effort(early_refusal_outbox)
+                if self._blobs is not None and record.task_id == record.root_task_id:
+                    await self._blobs.mark_request_ended_for_task(
+                        req.task_id,
+                        ended_at=delivery.stored_at,
+                        sender_is_lead=False,
+                        sender_is_team_services=True,
+                    )
+                self._logger.warning(
+                    "Applied early refusal to delayed task.request copy%s. "
+                    "event=team_custody_request_rejected_by_early_refusal team=%s task_id=%s",
+                    " and notified edge" if early_refusal_outbox is not None else "",
+                    self._team_id,
+                    req.task_id,
+                )
         return status
+
+    async def handle_task_request_refused(
+        self,
+        delivery: DurableDelivery,
+        *,
+        refused_message_id: str,
+        reason: str,
+        task_id: str,
+    ) -> ReplayStatus:
+        """Close open task custody when an eligible target or holder refuses a ``task.request``.
+
+        Handles gateway-sent requests, gone-lead takeovers on claimed rows, and top-level
+        agent-sent redispatches whose refusal was also delivered to ``team_services``.
+        Records an early refusal when the ``task.request`` copy has not yet committed, and
+        emits a failed ``task.result`` to ``work.edge.<edge>`` when ``requester_target == "edge"``.
+        """
+
+        verified = delivery.verified
+        raw_sender = verified.frame.issuer.agent
+        sender_agent_id = (
+            raw_sender.strip()
+            if isinstance(raw_sender, str) and raw_sender.strip()
+            else None
+        )
+        certificate = verified.certificate
+        session = verified.session
+        sender_roles = frozenset(certificate.roles) if certificate is not None else frozenset()
+        sender_agent_types = frozenset(certificate.agent_types) if certificate is not None else frozenset()
+        sender_agent_type = str(session.agent_type) if session is not None and session.agent_type else None
+        sender_session_role = str(session.agent_role) if session is not None and session.agent_role else None
+        now = self._clock()
+        self._require_outbox_and_installation()
+
+        result = await asyncio.to_thread(
+            self._repository.record_task_request_refused,
+            team_id=self._team_id,
+            task_id=task_id,
+            refused_message_id=refused_message_id,
+            sender_agent_id=sender_agent_id,
+            sender_roles=sender_roles,
+            sender_agent_types=sender_agent_types,
+            sender_agent_type=sender_agent_type,
+            sender_session_role=sender_session_role,
+            now=now,
+            reason=reason,
+            replay_admission=delivery.admission,
+            build_edge_failure_outbox=lambda rec: self._build_request_refused_edge_failure(
+                rec, reason=reason
+            ),
+        )
+        if result.refusal_reason == "early_refusal_recorded":
+            self._logger.info(
+                "Recorded early delivery.refused before task.request copy arrived. "
+                "event=team_custody_early_refusal_recorded team=%s task_id=%s "
+                "refused_message_id=%s sender=%s reason=%s",
+                self._team_id,
+                task_id,
+                refused_message_id,
+                sender_agent_id or "-",
+                reason,
+            )
+            return result.replay_status
+        if result.applied and result.record is not None:
+            await self._sync_view_best_effort(result.record, now)
+            await self._publish_entry_best_effort(result.outbox_entry)
+            if self._blobs is not None and result.record.task_id == result.record.root_task_id:
+                await self._blobs.mark_request_ended_for_task(
+                    result.record.task_id,
+                    ended_at=delivery.stored_at,
+                    sender_is_lead=False,
+                    sender_is_team_services=True,
+                )
+            self._logger.warning(
+                "Closed open task custody after target refusal%s. "
+                "event=team_custody_request_refused_closed team=%s task_id=%s origin=%s "
+                "requester_target=%s refused_message_id=%s sender=%s reason=%s",
+                " and notified edge" if result.outbox_entry is not None else "",
+                self._team_id,
+                task_id,
+                result.record.origin,
+                result.record.requester_target,
+                refused_message_id,
+                sender_agent_id or "-",
+                reason,
+            )
+        return result.replay_status
 
     async def handle_task_claimed(self, delivery: DurableDelivery) -> ReplayStatus:
         """Resolve a ``task.claimed`` frame and atomically enqueue ``custody.confirmed`` or ``custody.moved``."""

@@ -2322,7 +2322,17 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
         emit_claim_on_admit=False,
     )
 
-    token = signed_task_token("alice", team_id=agent.team_id, roles=("member",), root_task_id="task_par_1")
+    from access_control.ownership import request_context_id
+
+    token = signed_task_token(
+        "alice",
+        team_id=agent.team_id,
+        roles=("member",),
+        root_task_id="task_par_1",
+        request_id=request_context_id(
+            Task(task_id="task_par_1", task_type=MessageMetaType.REQUEST, problem_statement="Run this.")
+        ),
+    )
     token_dict = token.model_dump(mode="json", exclude_none=True)
     bridge._person_resolver = lambda ref: "alice" if ref == token.person else None
 
@@ -2353,7 +2363,15 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
             # 2. Full queue (limit=1, task_par_1 occupies the slot): second request is rejected
             #    with an error task.result via protocol 1 BEFORE acknowledgement.
             agent._protocol1_work_bridge = mock_outbound_bridge
-            token2 = signed_task_token("alice", team_id=agent.team_id, roles=("member",), root_task_id="task_overflow")
+            token2 = signed_task_token(
+                "alice",
+                team_id=agent.team_id,
+                roles=("member",),
+                root_task_id="task_overflow",
+                request_id=request_context_id(
+                    Task(task_id="task_overflow", task_type=MessageMetaType.REQUEST, problem_statement="Run this.")
+                ),
+            )
             bridge._person_resolver = lambda ref: "alice" if ref in {token.person, token2.person} else None
             overflow_delivery = _protocol1_task_request_delivery(
                 agent,

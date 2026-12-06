@@ -218,7 +218,7 @@ def _fake_verified_request_frame(
             bound_to=bound_to,
             schedule_id=authority_schedule_id,
         )
-        authority_obj = SimpleNamespace(token=token)
+        authority_obj = SimpleNamespace(token=token, certificate=SimpleNamespace(roles=cert_roles))
         raw_authority = {
             "token_id": authority_token_id,
             "issuer": {
@@ -912,7 +912,7 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
         arrived_on="work.agent.lead-1",
         stored_at=datetime.now(timezone.utc),
     )
-    status = asyncio.run(bridge.handle_inbox_delivery(good_delivery))
+    status = asyncio.run(bridge.handle_pool_delivery(good_delivery))
     assert status is ReplayStatus.NEW
     rec = threads.require("task-live-1")
     assert rec.topology == "hub_and_spoke"

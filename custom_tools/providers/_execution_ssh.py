@@ -59,6 +59,7 @@ from custom_tools.broker_execution_ssh import (
     ExecutionSSHBrokerError,
     call_execution_ssh_broker,
 )
+from custom_tools.call_arg_rules import parse_json_string_list
 from custom_tools.file_access import (
     FILE_TOO_LARGE,
     NOT_A_FOLDER,
@@ -225,12 +226,7 @@ def _require_ssh_enabled(service: ExecutionControlService) -> None:
 
 
 def _json_strings(value: str, *, field_name: str) -> tuple[str, ...]:
-    if not str(value or "").strip():
-        return ()
-    parsed = json.loads(value)
-    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
-        raise ValueError(f"{field_name} must be a JSON list of strings.")
-    return tuple(parsed)
+    return parse_json_string_list(value, field_name=field_name)
 
 
 def _json_dict(value: str, *, field_name: str) -> dict[str, Any] | None:
@@ -496,6 +492,12 @@ def _collect_workspace_bundle_entries(
                     f"Non-regular file cannot be uploaded in an SSH bundle: {child_rel.as_posix()!r}."
                 )
 
+    from custom_tools.path_policy import ensure_allowed_path
+
+    # Pre-validate every requested entry against local path policy before any
+    # Cedar folder decision runs so an invalid sibling path cannot waste an
+    # earlier entry's one-time folder grant.
+    cleaned_paths: list[str] = []
     for raw_item in raw_paths:
         cleaned = str(raw_item or "").strip()
         if not cleaned:
@@ -505,6 +507,10 @@ def _collect_workspace_bundle_entries(
             raise PermissionError(
                 f"Refused to bundle sensitive credential or key path: {cleaned!r}."
             )
+        ensure_allowed_path(cleaned, for_write=False, agent=agent)
+        cleaned_paths.append(cleaned)
+
+    for cleaned in cleaned_paths:
         location, entry_stat = file_access.status(cleaned, agent=agent)
         if entry_stat is None:
             raise FileNotFoundError(f"Workspace path not found: {cleaned!r}.")

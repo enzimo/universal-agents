@@ -265,6 +265,27 @@ words. On an access request:
   also says what approving does to access the agent already has on the tool,
   for example "TeamArchitect now has read access to Schedules until someone
   removes it. Approving replaces it."
+- **One-time approvals** cover one allowed tool call during this task. When a
+  single tool call needs more than one access decision (such as `code:unconfined`,
+  saving a review lesson to `fn:knowledge`, execution or SSH access checks, or
+  opening folders), all required checks are decided together so one-time grants
+  are used in one all-or-nothing step. A refused call, or a check that only
+  looks at access without running the tool, uses nothing, and an agent that
+  already holds lasting or standard access for the call keeps its one-time
+  grant untouched. Once a call's access checks pass,
+  the one-time grants for that call stay used even if the tool fails later for
+  a non-access reason (such as a command exiting with an error or the task
+  being stopped). One use covers one tool call: a one-time `code:unconfined`
+  grant covers one `shell` or `python_env` call (including all commands in that
+  call), a one-time `fn:execution_control` grant covers one allowed
+  broker-backed SSH tool call across both the agent check and the broker check,
+  and a one-time folder grant covers one tool call that may check or
+  open several files in the folder, after which the next tool call is refused.
+  A block or a removal still takes effect at once, even inside that call.
+  Execution jobs and SSH sessions that rely on held access (including polling a
+  running command with `get_execution_ssh_command`) require lasting access
+  rather than one-time approvals, so give lasting access (`Until I remove it`
+  or a time limit) for those tools instead.
 - **Approve**, **Approve reading only** (shown when more than read was asked)
   and **Deny** decide, with an optional note the agent sees.
 
@@ -875,10 +896,11 @@ everything the runtime can, including control files and the access store.
 Full access to shell commands never includes it, and no tool set or starter
 profile contains it. The agent asks with
 `request_access(tool_id='code:unconfined', level='full', reason=...)`,
-preferably with `lifetime='task'`, and says exactly what the command needs. Once
+preferably with `lifetime='task'`, and says exactly what the call needs. Once
 a person approves it in the Inbox, the agent passes `unconfined=true` to
-`shell` (or to `python_env` for `install` and `run`), and that command runs
-outside the sandbox. Every such command is logged
+`shell` (or to `python_env` for `install` and `run`), and that call runs
+outside the sandbox (a one-time `code:unconfined` grant covers one `shell` or
+`python_env` call, including all commands in it). Every such command is logged
 (`event=code_unconfined_run`) with the agent, person, task and grant.
 
 Deterministic execution jobs whose profile runs code on the controller host

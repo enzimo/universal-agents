@@ -414,6 +414,22 @@ class TeamWorkInbox:
                 reason=str(body.get("reason") or ""),
                 sender_agent_id=sender_agent_id,
             )
+        if (
+            self._custody is not None
+            and isinstance(body, Mapping)
+            and body.get("refused_kind") == "task.request"
+            and body.get("reason") == "edge_not_allowed"
+            and str(body.get("task_id") or "").strip()
+        ):
+            status = await self._custody.handle_task_request_refused(
+                delivery,
+                refused_message_id=str(body.get("refused_message_id") or ""),
+                reason=str(body.get("reason") or ""),
+                task_id=str(body.get("task_id") or "").strip(),
+            )
+            if status is ReplayStatus.NEW and self._replay_ledger.lookup(delivery.admission.replay_key) is None:
+                return self._replay_ledger.record_standalone(delivery.admission)
+            return status
         return self._replay_ledger.record_standalone(delivery.admission)
 
     def build_receiver(

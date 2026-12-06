@@ -2833,24 +2833,72 @@ Every function tool call is decided the same way by one Strands
 so an earlier cancellation cannot use up a one-time grant. A one-time use
 belongs to the call that took it. The hook gives each call a stable id
 (`call_operation_id`: a hash of the agent id, the `tracking_id` Strands gives
-the model step's message, and the tool use id), and the store records it with
-the use in the same transaction as the guarded update (`access_grant_uses`,
-`AccessRepository.consume`). This matters because a tool that waits for a
-person inside itself (`apply_change`, `set_up_tools`, the access workflow and
-proposal tools) pauses with a Strands interrupt, and Strands runs the call
-again from its start when it resumes, this hook included. The resumed call
-keeps its use and takes no second one. Before keeping that use, consumption
-rechecks the grant's active status under the access store's write lock. A
-revocation committed before consumption takes that lock refuses the resumed call. A
-sibling call of the same step, a later call (also one whose model server
-repeats the tool use id) and the fresh
-call a task makes after a restart all find the grant used: a paused call lives
-only in its process, so a restart never resumes it, and its use stays spent.
-The use is still taken at the decision, before the call runs, because that
-guarded update is what stops two sibling calls from both passing on one use.
-A use is never given back, also when the call then fails. The broker gate,
-folder decisions and code access decide each request once and take a use
-without a call id. It skips calls the
+the model step's message, the block's position in that step — or
+`script:<parent_idx>` for inner `run_tool_script` calls — and the tool use id,
+so two sibling calls in one step stay distinct even if a model server repeats
+`toolUseId`; or an ephemeral per-call id when no unambiguous model step exists),
+and the store records every spent grant with that id in
+one all-or-nothing transaction (`access_grant_uses`, `AccessRepository.consume`
+and `AccessRepository.consume_all`). When a check is already covered by an
+unlimited or standard grant on the agent side, no one-time grant is spent; when
+multiple checks in one call rely on one-time grants, `AccessService.decide_all`
+selects one minimal cover (preferring grants already held by `operation_id`) and
+commits all needed uses atomically or rolls back every use on refusal or
+conflict.
+
+When one tool call needs more than one access decision — `shell` or `python_env`
+running with `code:unconfined`, `resolve_after_action_report_review` saving a
+lesson to `fn:knowledge`, execution job activation or SSH session tools calling
+`ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose guard call
+depends on in-broker tracked command state), or a file-using tool (including
+`upload_execution_ssh_bundle`) checking folders — the hook bundles every
+required check into one `AccessService.decide_all` call through
+`custom_agents/call_access_checks.py` (using shared `custom_tools/call_arg_rules.py`,
+`assistant_gateway/attachments.py`, and `custom_tools/path_rules.py` helpers so
+`code:unconfined` and `fn:knowledge` are added only after the same cheap input
+and state checks the tool runs first, running the real `ExecutionAccessGuard`
+and local invalid-path refusal via `before_consume` projected past pending
+spends whenever one-time grants would be consumed and exact inputs can be built,
+and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
+primary/extra checks would spend a one-time grant or an active one-time
+folder/file grant exists for the task). A refused secondary decision or invalid
+planned path therefore leaves every one-time grant unspent. For allowed calls, the hook pushes the
+call's `operation_id` onto `ActiveToolCall` (`custom_tools/runtime_context.py`,
+pushing `operation_id=None` for undecided calls so nested `run_tool_script` calls
+never inherit an outer id), and `custom_agents/code_access.py`,
+`custom_agents/folder_access.py`, and `custom_agents/after_action_report_knowledge.py`
+pass that `operation_id` to their in-tool checks so Cedar still evaluates fresh
+(honoring mid-call blocks, removals, levels, and scope) without taking a second
+use, logging `event=unplanned_in_tool_decision` if a post-spend in-tool check
+unexpectedly refuses or spends an unpredicted grant. One use covers one tool
+call — including all commands in an unconfined `shell` or `python_env` call or
+multiple file opens in one folder — and the next tool call is refused.
+
+This per-call `operation_id` also preserves Strands interrupt/resume semantics
+for tools that wait for a person inside themselves (`apply_change`,
+`set_up_tools`, the access workflow and proposal tools): Strands runs the call
+again from its start when it resumes, this hook included, and the resumed call
+keeps its recorded use and takes no second one. Before keeping that use,
+consumption rechecks the grant's active status under the access store's write
+lock. A revocation committed before consumption takes that lock refuses the
+resumed call. A sibling call of the same step, a later call (also one whose
+model server repeats the tool use id) and the fresh call a task makes after a
+restart all find the grant used: a paused call lives only in its process, so a
+restart never resumes it, and its use stays spent. The use is still taken at
+the decision, before the call runs, because that guarded update is what stops
+two sibling calls from both passing on one use. Once a call passes its access
+checks, a later non-access failure (such as a command error or task stop) still
+uses up those one-time grants. For broker-backed `fn:execution_control` SSH
+tools (`custom_tools/broker_execution_ssh.py`), trusted runtime code carries
+the active hook call's `operation_id` (`call_operation_id`, never model-chosen)
+in the broker request context. `secure_tool_broker/access_gate.py` still
+evaluates Cedar fresh (blocks, revocations, levels, and person side) and
+claims a matching hook-held `access_grant_uses` row (bound to team, agent,
+task, person, tool, and allowed operation) at most once (`broker_claimed_at`),
+so one-time `fn:execution_control` grants spend once across hook and broker
+while mismatched, forged, or replayed ids cannot reuse a held use (and direct
+broker callers without a hook continue to be decided normally). Other broker
+actions are decided once at the broker gate without a hook call id. It skips calls the
 broker decides, Strands' structured-output tool (the turn answer), and names the
 agent has no tool for: nothing runs for those, and Strands answers "Unknown
 tool", which the runtime guardrails extend with a hint when the name is a turn
@@ -5865,14 +5913,65 @@ answers (`tasks.steer` / `task.steer` `attachments`), and files sent with an ans
 question on `TaskQuery.attachments`. Web Chat and chat apps send an answer's
 files with the answer.
 
-Which files are kept. The agent side cannot read the gateway's upload records,
-so the team lead keeps a message's files only when the message's own signed
-context vouches for them: it names the person the task works for, the task,
-its conversation, and an id derived from that message and its exact file
+Which files and requests are admitted. The agent side cannot read the gateway's
+upload records, so the team lead keeps a message's files only when the message's
+own signed context vouches for them: it names the person the task works for, the
+task, its conversation, and an id derived from that message and its exact file
 records (`access_control.ownership.sent_files_access`, `request_context_id`,
-`steering_context_id`, `answer_context_id`). The id is needed because other
-agent processes hold copies of a request's signed context and could send one
-again with other files. Refused files are dropped from the message and logged
+`steering_context_id`, `answer_context_id`). For a new top-level request,
+`request_context_id` digests the task id, text (`problem_statement`), canonical
+`replied_message` (`custom_messages/contracts/replied_message_v1.py`, shared across
+inline frames, `work.root_request` blobs, and digesting), `conversation_id`, and
+file records. Top-level admission in `custom_agents.task_message_runtime` resolves identity strictly
+(`custom_agents.access_runtime.resolve_meta_identity_strict_async`, preserving
+`message_stored_at` for JetStream redelivery and takeover, deferring with bounded
+backoff on transient `revocations_not_current` instead of permanently refusing, and
+never silently downgrading invalid tokens to ownerless work) and picks the binding
+check from the verified token issuer:
+`access_control.ownership.task_request_access` (exact `root_task_id == task.task_id`,
+matching `request_context_id`, clean runtime-only `Task` fields) for gateway tokens
+(including gateway autonomous `cron` requests carrying `origin == "schedule_run"`)
+and `access_control.ownership.scheduler_request_access` (exact
+`root_task_id == task_id` for per-run `svc.scheduler` tokens, paired with
+`team_services.scheduler` binding `run_context.sign` to
+`custom_agents.schedule_occurrences.expected_scheduled_run_task_id` for every claimed
+schedule occurrence; bare schedule permits are refused on the wire by `verify_frame`
+so in-process permit runs are not bound to one run task id) for scheduler identities,
+with `origin == "person_request"` additionally requiring a gateway issuer.
+Protocol 1 intake (`custom_agents.protocol1_work.decode_task_request_envelope`) and
+`team_services.custody` also reject top-level `task_id != root_task_id` and
+non-gateway `origin == "person_request"` (and non-`root_task` tokens). Each durable `work.team` copy frame carries its original frame's `message_id` in
+`causation_id` (documented under `contracts/messages/v1/README.md` "Durable copies" and
+`frame.schema.json`), which `team_services.custody` stores as `dispatch_message_id` (and
+logs `event=task_request_copy_missing_causation` when a `task.request` copy omits it). When an eligible target or current holder refuses a
+top-level `task.request` with `DeliveryRefused("edge_not_allowed")` (gateway
+submissions, gone-lead takeovers on `claimed` rows, or agent-sent top-level
+redispatches that passed decode and failed admission context verification, which
+set `notify_team_services=True` to notify `team_services` alongside the sending
+agent), `team_services.custody` closes open custody (`queued` from an eligible
+target, or `claimed` only from the current holder or a replacement lead taking
+over an edge-bound root task — never a peer worker on a claimed pool row) to
+`rejected` only when `refused_message_id == dispatch_message_id` — or stores an
+early refusal in `team_services_early_refusals` if the refusal arrives before
+the copy commits and applies it atomically only when the arriving copy matches
+both target eligibility and `refused_message_id == dispatch_message_id` — and
+sends a failed `task.result` with a plain retry message when
+`requester_target == "edge"`. Handback redispatches
+preserve `replied_message` and any dropped original `received_request_attachments`
+(omitted from serialized `TaskSnapshotRecord` JSON when `None`) so a second pool
+worker verifies the same gateway digest directly. Worker-interruption reviews
+(`custom_agents.worker_interruption_escalation`) verify the handed-back task's own
+token and open as its child task (`parent_task_id = handed_back.task_id`) so a
+person's review stays with that person and notifies them directly, using the
+maintenance schedule owner only for ownerless work.
+
+Upgrade and mixed-version requirements: gateway, agent runtime, and `team_services`
+must be upgraded together when the `request_context_id` digest changes, and operators
+should let queued, deferred, and handed-back work finish before upgrading. Older
+gateways sending old digests, converted pre-upgrade deferred requests, and
+pre-upgrade handed-back or redelivered tasks are refused with the plain retry message
+(closing open custody) rather than downgraded; there is no fallback for legacy
+digests. Refused files on admitted messages are dropped from the message and logged
 one by one.
 
 Who a message is signed for: with gateway users on (`gateway.users.enabled`,
@@ -8545,8 +8644,9 @@ only a task whose authority token the gateway issued for a person, with no sched
 and its `root_task_id` is the gateway's own request task, which delegated tasks carry
 unchanged. A schedule-run identity or a task without an authority token is answered without
 reading the store, and scheduled runs and system work report nothing. The signed
-`context_id` was not used because for a new request it is a digest of the request's task
-and files (`access_control.ownership.request_context_id`), which the gateway does not keep.
+`context_id` was not used because for a new request it is a digest of the request's task,
+text, replied message, conversation and files (`access_control.ownership.request_context_id`),
+which the gateway does not keep.
 Turn start and end report the agent's state (`turn_registry`, through the agent's own
 `_report_record_state`); a changed set rewrites the record within the 2-second rule but
 does not move `since`, which says when the state began. Ids reported since the last

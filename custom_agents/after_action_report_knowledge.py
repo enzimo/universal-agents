@@ -17,7 +17,11 @@ who is acting built from verified identity only:
 Trusted code checks that the review's person is the person the task works
 for before writing, decides the write as the ``knowledge_write`` operation
 (the same access decision as the agent's own knowledge tool, so a block on the
-knowledge base also stops this), and words the note recorded on the review.
+knowledge base also stops this; when invoked via ``resolve_after_action_report_review``
+the pre-tool hook has already bundled ``fn:conversations`` and ``fn:knowledge``
+in one all-or-nothing transaction under the call's ``operation_id``, so this
+nested ``decide_call`` evaluates Cedar fresh without spending a second use),
+and words the note recorded on the review.
 The page and a review-bound receipt commit together before the review is
 resolved. A retry or restart reuses that receipt after checking the same
 identity, access and input digest, so an interrupted resolution saves no
@@ -29,11 +33,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from dataclasses import asdict, dataclass
-from typing import Any, Optional
+from dataclasses import asdict
+from typing import Any
 
 from custom_agents.access_runtime import decide_call, refusal_text
 from custom_messages.records.reviews import AfterActionReportReviewRecord
+from custom_tools.call_arg_rules import KnowledgeLesson, aar_review_matches_person, lesson_problem
 from custom_tools.providers.knowledge import knowledge_service, knowledge_actor, knowledge_write
 from knowledge_base.records import KnowledgeError, KnowledgeWriteKey, KnowledgeWriteReceipt
 from knowledge_base.service import DraftInput
@@ -45,21 +50,6 @@ LESSON_CHANGE_SUMMARY = "Lesson from an after-action report review"
 CODE_PERSON_MISMATCH = "review_person_mismatch"
 
 
-@dataclass(frozen=True)
-class KnowledgeLesson:
-    """The page a review saves: its name, title, summary and text, and the revision edited (0 creates)."""
-
-    page: str = ""
-    title: str = ""
-    # Omitted keeps an existing page's summary; an empty string clears it.
-    summary: Optional[str] = None
-    body: str = ""
-    base_revision: int = 0
-
-    def given(self) -> bool:
-        return self.summary is not None or any((self.page, self.title, self.body, self.base_revision))
-
-
 class LessonRefused(Exception):
     """The lesson was not saved; ``payload`` is the tool's error answer."""
 
@@ -68,21 +58,11 @@ class LessonRefused(Exception):
         self.payload = payload
 
 
-def lesson_problem(saving: bool, lesson: KnowledgeLesson) -> str:
-    """Why the lesson fields do not fit the chosen status, or an empty string."""
-
-    if not saving:
-        return "knowledge_page, knowledge_title, knowledge_summary and knowledge_body are only for saved_to_knowledge." if lesson.given() else ""
-    if not lesson.page.strip() or not lesson.body.strip():
-        return "saved_to_knowledge needs knowledge_page (such as team/release-lessons) and knowledge_body."
-    return ""
-
-
 def save_review_lesson(agent: Any, review: AfterActionReportReviewRecord, lesson: KnowledgeLesson) -> str:
     """Write the lesson for the review's person; the note to record on the review. Raises ``LessonRefused``."""
 
     actor = knowledge_actor(agent)
-    if actor.work_person_id != (review.person_id or ""):
+    if not aar_review_matches_person(review, actor.work_person_id):
         logger.warning(
             "Refused to save a review's lesson for another person's work. event=aar_knowledge_person_mismatch "
             "review_id=%s report_id=%s task_id=%s review_has_person=%s task_has_person=%s",

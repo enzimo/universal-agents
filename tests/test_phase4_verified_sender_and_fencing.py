@@ -679,12 +679,21 @@ def test_c23_verified_sender_from_real_protocol1_and_schedule_headers() -> None:
         issuer=SimpleNamespace(agent=None, runtime="gw-prod-eu1"),
         body=gw_body,
     )
+    gw_authority = SimpleNamespace(
+        certificate=SimpleNamespace(roles=("gateway",)),
+        token=SimpleNamespace(
+            token_id="tok-gw-1",
+            person="p-alice",
+            schedule_id=None,
+            bound_to=SimpleNamespace(type="root_task", id="t_gw_1", request_id="req_gw_1"),
+        ),
+    )
     gw_verified = VerifiedFrame(
         frame=gw_frame,  # type: ignore[arg-type]
         body=gw_body,
         certificate=SimpleNamespace(roles=("gateway",)),  # type: ignore[arg-type]
         session=SimpleNamespace(),  # type: ignore[arg-type]
-        authority=None,
+        authority=gw_authority,  # type: ignore[arg-type]
         replay_key="rk_gw_1",
         frame_digest="dig_gw_1",
         raw={"body": gw_body},  # type: ignore[arg-type]

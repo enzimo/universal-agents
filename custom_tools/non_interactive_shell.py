@@ -12,10 +12,8 @@ service through ``custom_agents.code_access``.
 from __future__ import annotations
 
 import contextvars
-import json
 import logging
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -24,23 +22,23 @@ import uuid
 from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Literal, Tuple, Union
-from urllib.parse import urlparse
 
 from strands import tool
 from strands.types.tools import ToolContext
 
-from access_control.sensitive_paths import (
-    ENV_FILE_SUFFIX,
-    PRIVATE_KEY_FILE_NAMES,
-    SENSITIVE_SUFFIXES,
-    is_sensitive_path,
+from custom_tools.call_arg_rules import (
+    BLOCKED_CREDENTIAL_COMMANDS,
+    blocked_credential_command as _contains_blocked_credential_command,
+    loopback_target as _contains_loopback_target,
+    normalize_shell_commands as _normalize_commands,
+    parse_bool_arg,
+    validate_shell_command as _validate_command,
 )
-from custom_tools.path_policy import (
-    PROTECTED_RUNTIME_CONTROL_DENIED,
-    PathPolicyError,
-    contains_protected_runtime_control_reference,
-    ensure_allowed_path,
-    is_protected_runtime_control_path,
+from custom_tools.path_policy import PathPolicyError
+from custom_tools.path_rules import (
+    lazy_data_folders,
+    resolve_shell_work_dir_in_scope,
+    validate_shell_command_path_tokens_in_scope,
 )
 from custom_tools.workspace_scope import (
     configured_data_folders,
@@ -91,16 +89,6 @@ NON_INTERACTIVE_ENV_OVERRIDES = {
 
 RTK_FALLBACK_WARNING = "rtk is not available on PATH; running command through the normal shell without RTK filtering"
 OPENSHELL_RTK_FALLBACK_WARNING = "rtk is not available inside the OpenShell sandbox; running command without RTK filtering"
-BLOCKED_CREDENTIAL_COMMANDS = {
-    "bw",
-    "gh",
-    "gog",
-    "keepass",
-    "keepassxc",
-    "keepassxc-cli",
-    "op",
-    "vault",
-}
 SECRET_ENV_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "PASS", "DSN", "CREDENTIAL")
 SECRET_ENV_EXACT = {
     "AWS_ACCESS_KEY_ID",
@@ -110,83 +98,18 @@ SECRET_ENV_EXACT = {
     "GH_TOKEN",
     "GITHUB_TOKEN",
 }
-URL_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
-ANY_URL_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
-LOOPBACK_HOSTS = {
-    "localhost",
-    "ip6-localhost",
-    "ip6-loopback",
-    "::",
-    "::1",
-    "0.0.0.0",
-    "0:0:0:0:0:0:0:0",
-    "0:0:0:0:0:0:0:1",
-}
-LOOPBACK_NETWORK_COMMANDS = {
-    "curl",
-    "http",
-    "https",
-    "wget",
-    "nc",
-    "ncat",
-    "netcat",
-    "telnet",
-    "ssh",
-    "socat",
-    "nmap",
-    "openssl",
-    "python",
-    "python3",
-    "node",
-}
-
-SAFE_SHELL_DEVICE_PATHS = frozenset({Path("/dev/null")})
-
-
-def _normalize_commands(
-    command: Union[str, List[Union[str, Dict[str, Any]]], Dict[str, Any]],
-) -> List[Union[str, Dict[str, Any]]]:
-    if isinstance(command, str):
-        stripped = command.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                return [command]
-            if isinstance(parsed, list):
-                return parsed
-        return [command]
-    if isinstance(command, list):
-        return command
-    return [command]
-
-
-def _validate_command(
-    command: Union[str, Dict[str, Any]],
-) -> Tuple[str, Dict[str, Any]]:
-    if isinstance(command, str):
-        cmd = command.strip()
-        if not cmd:
-            raise ValueError("Command is required")
-        return cmd, {}
-    if isinstance(command, dict):
-        normalized = dict(command)
-        cmd = str(normalized.get("command") or "").strip()
-        if not cmd:
-            raise ValueError("Command object must contain a non-empty 'command' string")
-        normalized["command"] = cmd
-        return cmd, normalized
-    raise ValueError("Command must be a string, dict, or list of those values")
 
 
 def _resolve_work_dir(base_dir: str, override: str | None) -> str:
-    raw = str(override or "").strip()
-    if not raw:
-        return str(ensure_allowed_path(str(Path(base_dir).expanduser().resolve())))
-    candidate = Path(raw).expanduser()
-    if not candidate.is_absolute():
-        candidate = Path(base_dir).expanduser().resolve() / candidate
-    return str(ensure_allowed_path(str(candidate)))
+    agent = get_agent_ref()
+    return resolve_shell_work_dir_in_scope(
+        base_dir,
+        override,
+        scope=current_workspace_scope(agent),
+        layout=current_instance_layout(agent),
+        data_folders=lazy_data_folders(agent),
+        shares_decided=False,
+    )
 
 
 def _build_env() -> Dict[str, str]:
@@ -213,27 +136,6 @@ def _build_env() -> Dict[str, str]:
     return env
 
 
-def _command_program(command: str) -> str:
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return ""
-    if not tokens:
-        return ""
-    index = 0
-    while index < len(tokens) and tokens[index] in {"env", "command", "rtk"}:
-        index += 1
-        if index < len(tokens) and tokens[index] == "proxy":
-            index += 1
-    while (
-        index < len(tokens)
-        and "=" in tokens[index]
-        and not tokens[index].startswith("=")
-    ):
-        index += 1
-    return Path(tokens[index]).name if index < len(tokens) else ""
-
-
 def _canonical_command(command: str) -> tuple[str, tuple[str, ...]]:
     tokens = tuple(shlex.split(command, posix=True))
     if not tokens:
@@ -241,173 +143,16 @@ def _canonical_command(command: str) -> tuple[str, tuple[str, ...]]:
     return shlex.join(tokens), tokens
 
 
-def _contains_blocked_credential_command(command: str) -> str:
-    program = _command_program(command)
-    if program in BLOCKED_CREDENTIAL_COMMANDS:
-        return program
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return ""
-    for index, token in enumerate(tokens[:-2]):
-        if Path(token).name in {"sh", "bash", "zsh"} and tokens[index + 1] == "-c":
-            nested = _contains_blocked_credential_command(tokens[index + 2])
-            if nested:
-                return nested
-    return ""
-
-
-def _normalize_host_candidate(raw: str) -> str:
-    token = raw.strip().strip("[]")
-    if "@" in token:
-        token = token.rsplit("@", 1)[1]
-    if token.startswith("[") and "]" in token:
-        return token[1 : token.index("]")].lower()
-    if ":" in token and token.count(":") == 1:
-        token = token.split(":", 1)[0]
-    return token.strip(".,;").lower()
-
-
-def _is_loopback_host(raw: str) -> bool:
-    host = _normalize_host_candidate(raw)
-    if not host:
-        return False
-    if host in LOOPBACK_HOSTS:
-        return True
-    return bool(re.fullmatch(r"127(?:\.\d{1,3}){0,3}", host))
-
-
-def _loopback_url(command: str) -> str:
-    for match in ANY_URL_RE.finditer(command):
-        url = match.group(0)
-        parsed = urlparse(url)
-        if parsed.hostname and _is_loopback_host(parsed.hostname):
-            return url
-    return ""
-
-
-def _contains_loopback_target(command: str) -> str:
-    url = _loopback_url(command)
-    if url:
-        return url
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return ""
-    program = _command_program(command)
-    network_context = program in LOOPBACK_NETWORK_COMMANDS
-    for token in tokens:
-        if "=" in token and not token.startswith(("http://", "https://")):
-            _name, value = token.split("=", 1)
-            if _loopback_url(value):
-                return value
-            continue
-        candidate = token
-        if candidate.startswith("-"):
-            continue
-        if ":" in candidate or network_context:
-            if _is_loopback_host(candidate):
-                return token
-    for index, token in enumerate(tokens[:-2]):
-        if Path(token).name in {"sh", "bash", "zsh"} and tokens[index + 1] == "-c":
-            nested = _contains_loopback_target(tokens[index + 2])
-            if nested:
-                return nested
-    return ""
-
-
-def _strip_redirection_prefix(token: str) -> str:
-    candidate = re.sub(r"^\d*(?:>>?|<)", "", token, count=1)
-    # ``shlex.split`` keeps adjacent command separators on redirect targets,
-    # for example ``2>/dev/null;``. They are shell syntax, not filename bytes.
-    return candidate.rstrip(";&|")
-
-
-def _looks_like_path_token(token: str) -> bool:
-    if not token or URL_TOKEN_RE.match(token) or token.startswith("-"):
-        return False
-    candidate = _strip_redirection_prefix(token)
-    if not candidate or candidate in {".", ".."}:
-        return bool(candidate)
-    if candidate.startswith(("~", "/", "./", "../")):
-        return True
-    if "/" in candidate and ":" not in candidate and "%" not in candidate:
-        return True
-    # A bare credential file name (``.env``, ``team.env``, ``id_rsa``,
-    # ``key.pem``) has no "/", so it is treated as a path here and the path
-    # rules refuse it (the names come from access_control.sensitive_paths).
-    # Words that only look like one are left alone: a folder name such as
-    # ``secrets`` and the environment object of a code runtime such as
-    # ``process.env`` are usually words in a search, and the sandbox is what
-    # bounds the command anyway.
-    return _bare_credential_file_name(candidate)
-
-
-# ``<object>.env`` in code, not a file: process.env (Node), import.meta.env
-# (Vite), Deno.env, Bun.env.
-_CODE_ENV_OBJECTS = frozenset({"process", "import.meta", "deno", "bun"})
-
-
-def _bare_credential_file_name(word: str) -> bool:
-    lowered = word.lower()
-    if lowered.startswith(".") and is_sensitive_path(Path(lowered)):
-        return True
-    if lowered.endswith(ENV_FILE_SUFFIX) and lowered[: -len(ENV_FILE_SUFFIX)] not in _CODE_ENV_OBJECTS:
-        return True
-    return lowered in PRIVATE_KEY_FILE_NAMES or Path(lowered).suffix in SENSITIVE_SUFFIXES
-
-
-def _protected_runtime_control_shell_error(value: str) -> str:
-    del value
-    return (
-        "Team control files, databases, and runtime records cannot be accessed through "
-        "shell. Read them through get_runtime_configuration_context, get_team_composition "
-        "and get_available_agent_types; change them through the typed runtime-settings, "
-        "team composition, agent provisioning, and skill installation tools."
-    )
-
-
 def _validate_command_path_tokens(command: str, *, cwd: str) -> None:
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return
-    for token in tokens:
-        if Path(token).name in {"sh", "bash", "zsh"}:
-            continue
-        candidate = _strip_redirection_prefix(token)
-        if candidate:
-            candidate_path = Path(candidate).expanduser()
-            if not candidate_path.is_absolute():
-                candidate_path = Path(cwd).expanduser().resolve() / candidate_path
-        else:
-            candidate_path = None
-        if candidate_path is not None and is_protected_runtime_control_path(
-            candidate_path
-        ):
-            raise PathPolicyError(
-                _protected_runtime_control_shell_error(candidate),
-                reason_code=PROTECTED_RUNTIME_CONTROL_DENIED,
-            )
-        if not _looks_like_path_token(candidate):
-            continue
-        path = Path(candidate).expanduser()
-        if path in SAFE_SHELL_DEVICE_PATHS:
-            continue
-        if not path.is_absolute():
-            path = Path(cwd).expanduser().resolve() / path
-        ensure_allowed_path(str(path))
-    for index, token in enumerate(tokens[:-2]):
-        if Path(token).name in {"sh", "bash", "zsh"} and tokens[index + 1] == "-c":
-            _validate_command_path_tokens(tokens[index + 2], cwd=cwd)
-
-    # Shell snippets can hide writes behind interpreters or redirection. Treat
-    # any remaining literal runtime-control reference conservatively here.
-    if contains_protected_runtime_control_reference(command):
-        raise PathPolicyError(
-            _protected_runtime_control_shell_error(command),
-            reason_code=PROTECTED_RUNTIME_CONTROL_DENIED,
-        )
+    agent = get_agent_ref()
+    validate_shell_command_path_tokens_in_scope(
+        command,
+        cwd=cwd,
+        scope=current_workspace_scope(agent),
+        layout=current_instance_layout(agent),
+        data_folders=lazy_data_folders(agent),
+        shares_decided=False,
+    )
 
 
 def _plan_command_with_rtk(
@@ -1163,7 +908,7 @@ def shell(
                 ignore_errors=ignore_errors,
                 work_dir=resolved_work_dir,
                 timeout=timeout_seconds,
-                unconfined=bool(unconfined),
+                unconfined=parse_bool_arg(unconfined, default=False),
                 tool_stop=tool_stop,
             )
         except Exception as exc:

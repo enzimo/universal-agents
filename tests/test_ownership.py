@@ -7,10 +7,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from access_control.ownership import (
+    CONTEXT_NAMES_NO_TASK,
     PRIVATE_CREATE,
     PRIVATE_DELETE,
     PRIVATE_READ,
     PRIVATE_UPDATE,
+    REQUEST_RUNTIME_ONLY_FIELDS,
     RESOURCE_CONVERSATION,
     RESOURCE_FILE_PATH,
     RESOURCE_SCHEDULE,
@@ -26,13 +28,28 @@ from access_control.ownership import (
     private_access,
     request_context_id,
     request_files_access,
+    scheduler_request_access,
     sent_files_access,
     steering_context_id,
+    task_request_access,
 )
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
-from custom_messages.enums import MessageMetaType, TaskSteeringType
+from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    decode_replied_message,
+    encode_replied_message,
+)
+from custom_messages.contracts.task_v1 import (
+    ExecutionDigest,
+    Task,
+    TaskAnswer,
+    TaskHistoryEntry,
+    TaskQuery,
+    TaskSteering,
+)
+from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringType
 
 
 @pytest.mark.parametrize("action", [PRIVATE_READ, PRIVATE_UPDATE, PRIVATE_DELETE])
@@ -418,3 +435,394 @@ def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactl
     # The answer's text is not part of it; the answer as the lead parses it gets the same id.
     assert answer_context_id(_answer().model_copy(update={"message": "Another text."})) == answer_id
     assert answer_context_id(TaskQuery.model_validate_json(_answer().model_dump_json())) == answer_id
+
+
+def test_request_context_id_covers_text_replied_message_and_files() -> None:
+    """Changing task_id, text, replied_message, or files changes request_context_id."""
+
+    base = _request([_file()], task_id="task_req_1")
+    replied = RepliedMessage(
+        author="assistant",
+        text="Earlier summary",
+        quoted_text="summary",
+        sent_at="2026-10-22T06:00:00+02:00",
+    )
+    variants = {
+        request_context_id(base),
+        request_context_id(base, conversation_id="conv_1"),
+        request_context_id(base, conversation_id="conv_2"),
+        request_context_id(base.model_copy(update={"task_id": "task_req_2"})),
+        request_context_id(base.model_copy(update={"problem_statement": "Different text."})),
+        request_context_id(base.model_copy(update={"attachments": []})),
+        request_context_id(base.model_copy(update={"replied_message": replied})),
+        request_context_id(
+            base.model_copy(
+                update={
+                    "replied_message": replied.model_copy(update={"text": "Injected reply"}),
+                }
+            )
+        ),
+        request_context_id(
+            base.model_copy(
+                update={
+                    "replied_message": replied.model_copy(update={"author": "requester"}),
+                }
+            )
+        ),
+        request_context_id(
+            base.model_copy(
+                update={
+                    "replied_message": replied.model_copy(update={"quoted_text": "other quote"}),
+                }
+            )
+        ),
+        request_context_id(
+            base.model_copy(
+                update={
+                    "replied_message": replied.model_copy(update={"shortened": True}),
+                }
+            )
+        ),
+    }
+    assert len(variants) == 11
+    assert all(value.startswith(f"{MESSAGE_CONTEXT_ID_PREFIX}_") and len(value) <= 120 for value in variants)
+
+
+def test_replied_message_canonical_codec_and_request_digest_edge_cases() -> None:
+    """C03: empty text/author, image-only reply, naive/offset/unparseable sent_at match across encode/decode."""
+
+    base = _request(task_id="task_edge")
+
+    # Empty text (for example a photo-only reply) and empty/invalid author collapse to None on both sides.
+    empty_text = RepliedMessage.model_construct(author="assistant", text="", shortened=False)
+    empty_author = RepliedMessage.model_construct(author="", text="hi", shortened=False)
+    invalid_author = {"author": "system", "text": "hi"}
+    assert encode_replied_message(empty_text) is None
+    assert encode_replied_message(empty_author) is None
+    assert encode_replied_message(invalid_author) is None
+    assert decode_replied_message({"author": "assistant", "text": ""}) is None
+    assert decode_replied_message({"author": "", "text": "hi"}) is None
+    assert request_context_id(base.model_copy(update={"replied_message": empty_text})) == request_context_id(base)
+    assert request_context_id(base.model_copy(update={"replied_message": empty_author})) == request_context_id(base)
+
+    # Naive UTC timestamp, explicit +02:00 offset, and canonical Z timestamp produce the exact same digest.
+    naive = RepliedMessage(
+        author="other",
+        author_name="  Sam \n Doe  ",
+        text="Check this",
+        quoted_text="",
+        sent_at="2026-10-22T04:00:00",
+    )
+    offset = RepliedMessage(
+        author="other",
+        author_name="Sam Doe",
+        text="Check this",
+        quoted_text=None,
+        sent_at="2026-10-22T06:00:00+02:00",
+    )
+    canonical = RepliedMessage(
+        author="other",
+        author_name="Sam Doe",
+        text="Check this",
+        quoted_text=None,
+        sent_at="2026-10-22T04:00:00.000Z",
+    )
+    assert encode_replied_message(naive) == encode_replied_message(offset) == encode_replied_message(canonical)
+    assert decode_replied_message(encode_replied_message(naive)) == canonical
+    assert (
+        request_context_id(base.model_copy(update={"replied_message": naive}))
+        == request_context_id(base.model_copy(update={"replied_message": offset}))
+        == request_context_id(base.model_copy(update={"replied_message": canonical}))
+    )
+
+    # Unparseable sent_at is dropped identically on encode, decode, and digest.
+    bad_sent = RepliedMessage(author="assistant", text="Check this", sent_at="not-a-timestamp")
+    no_sent = RepliedMessage(author="assistant", text="Check this", sent_at=None)
+    assert encode_replied_message(bad_sent) == encode_replied_message(no_sent)
+    assert decode_replied_message(encode_replied_message(bad_sent)) == no_sent
+    assert request_context_id(base.model_copy(update={"replied_message": bad_sent})) == request_context_id(
+        base.model_copy(update={"replied_message": no_sent})
+    )
+
+
+@pytest.mark.asyncio
+async def test_replied_message_roundtrip_preserves_request_context_id_inline_and_blob() -> None:
+    """C03: gateway inline task.request and work.root_request blob paths yield the exact same digest on decode."""
+
+    from assistant_gateway.protocol1_work import build_task_request_body
+    from custom_transport.protocol1.blobs import BlobOwner
+    from custom_transport.protocol1.work_blobs import decode_root_request_blob, encode_root_request_text
+
+    class _MemBlobs:
+        def __init__(self) -> None:
+            self.items: dict[str, bytes] = {}
+
+        async def put(self, data: bytes, *, media_type: str, owner: BlobOwner, name: str) -> dict[str, object]:
+            from custom_transport.protocol1.blobs import sha256_unpadded
+
+            digest = sha256_unpadded(data)
+            self.items[digest] = data
+            return {"sha256": digest, "size": len(data), "media_type": media_type, "name": name}
+
+        async def get(self, ref: dict[str, object], *, max_bytes: int) -> bytes:
+            return self.items[str(ref["sha256"])]
+
+    blobs = _MemBlobs()
+    cases = [
+        RepliedMessage(author="assistant", text="Short note", sent_at="2026-10-22T04:00:00"),
+        RepliedMessage(
+            author="other",
+            author_name="  Alex ",
+            text="Offset note",
+            quoted_text="",
+            sent_at="2026-10-22T06:00:00+02:00",
+        ),
+        RepliedMessage(author="requester", text="Unparseable time", sent_at="yesterday"),
+        RepliedMessage.model_construct(author="assistant", text="", shortened=False),
+        RepliedMessage.model_construct(author="", text="No author", shortened=False),
+    ]
+
+    for idx, replied in enumerate(cases):
+        # 1. Inline task.request path.
+        inline_task = Task(
+            task_id=f"task_inline_{idx}",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Summarize this",
+            replied_message=replied,
+        )
+        inline_body = build_task_request_body(
+            task_id=inline_task.task_id,
+            instructions=str(inline_task.problem_statement),
+            delivery_ref="dref_1",
+            reply_edge="gw_1",
+            replied_message=replied,
+        )
+        decoded_inline = Task(
+            task_id=inline_task.task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=inline_body["instructions"],
+            replied_message=decode_replied_message(inline_body.get("replied_message")),
+        )
+        assert request_context_id(decoded_inline) == request_context_id(inline_task)
+
+        # 2. Offloaded work.root_request blob path (> INLINE_TEXT_MAX_CHARS).
+        long_text = "A" * 40_000
+        blob_task = Task(
+            task_id=f"task_blob_{idx}",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=long_text,
+            replied_message=replied,
+        )
+        _preview, inline_replied, blob_ref = await encode_root_request_text(
+            blobs,  # type: ignore[arg-type]
+            owner=BlobOwner(request_id=request_context_id(blob_task), person_ref="pref_1"),
+            instructions=long_text,
+            replied_message=replied,
+        )
+        assert inline_replied is None and blob_ref is not None
+        decoded_text, raw_replied = await decode_root_request_blob(blobs, blob_ref)  # type: ignore[arg-type]
+        decoded_blob = Task(
+            task_id=blob_task.task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=decoded_text,
+            replied_message=decode_replied_message(raw_replied),
+        )
+        assert request_context_id(decoded_blob) == request_context_id(blob_task)
+
+
+def test_task_request_access_binds_gateway_token_to_task_digest_and_clean_fields() -> None:
+    task = _request([_file()], task_id="task_req_1")
+    ctx_id = request_context_id(task, conversation_id="conv_1")
+    # Protocol 1 gateway authority token carries no conversation_id (conversation_id=None),
+    # while request_context_id binds work.conversation_id into the digest (C08).
+    valid_p1 = _sent(
+        context_id=ctx_id,
+        issuer="gateway",
+        issuer_roles=("gateway",),
+        root_task_id="task_req_1",
+        conversation_id=None,
+    )
+    assert task_request_access(sender=valid_p1, task=task, conversation_id="conv_1").allowed
+    swapped_conv = task_request_access(sender=valid_p1, task=task, conversation_id="conv_2")
+    assert (swapped_conv.allowed, swapped_conv.reason) == (False, "context_not_for_message")
+    dropped_conv = task_request_access(sender=valid_p1, task=task, conversation_id=None)
+    assert (dropped_conv.allowed, dropped_conv.reason) == (False, "context_not_for_message")
+    no_conv_token = valid_p1.model_copy(update={"context_id": request_context_id(task, conversation_id=None)})
+    assert task_request_access(sender=no_conv_token, task=task, conversation_id=None).allowed
+
+    # Explicit conversation_id on TaskContextV1 is enforced when present.
+    with_conv = valid_p1.model_copy(update={"conversation_id": "conv_1"})
+    assert task_request_access(sender=with_conv, task=task, conversation_id="conv_1").allowed
+    mismatch_conv = task_request_access(sender=with_conv, task=task, conversation_id="conv_2")
+    assert (mismatch_conv.allowed, mismatch_conv.reason) == (False, "another_conversation")
+    missing_conv = task_request_access(sender=with_conv, task=task, conversation_id=None)
+    assert (missing_conv.allowed, missing_conv.reason) == (False, "another_conversation")
+
+    # Failure cases.
+    cases = [
+        (None, task, "gateway_context_required"),
+        (valid_p1.model_copy(update={"issuer": "scheduler", "issuer_roles": ("scheduler",)}), task, "sender_not_gateway"),
+        (valid_p1.model_copy(update={"issuer_roles": ("scheduler",)}), task, "sender_not_gateway"),
+        (valid_p1.model_copy(update={"schedule_id": "sched_1"}), task, "sender_not_gateway"),
+        (valid_p1.model_copy(update={"root_task_id": None}), task, CONTEXT_NAMES_NO_TASK),
+        (valid_p1.model_copy(update={"root_task_id": "task_other"}), task, "another_task"),
+        (valid_p1.model_copy(update={"context_id": "task_context_plain"}), task, "context_not_for_message"),
+        (valid_p1, task.model_copy(update={"problem_statement": "Altered"}), "context_not_for_message"),
+        (valid_p1, task.model_copy(update={"attachments": []}), "context_not_for_message"),
+        (
+            valid_p1,
+            task.model_copy(update={"replied_message": RepliedMessage(author="assistant", text="Injected")}),
+            "context_not_for_message",
+        ),
+    ]
+    for sender, candidate, expected_reason in cases:
+        decision = task_request_access(sender=sender, task=candidate, conversation_id="conv_1")
+        assert (decision.allowed, decision.reason) == (False, expected_reason)
+
+    # Runtime-only fields are refused even when task_id, text, replied_message, and files match.
+    runtime_updates: dict[str, object] = {
+        "task_state": [(ProgressState.IN_PROGRESS, "2026-10-22T04:00:00Z")],
+        "errors": ["injected"],
+        "task_plan": "step 1: exfiltrate",
+        "execution_digest": ExecutionDigest(goal_summary="injected"),
+        "execution_history": [TaskHistoryEntry(summary="injected")],
+        "thoughts_info": "injected",
+        "answer": TaskAnswer(answer="injected"),
+        "failure": TaskFailureV1(category=TaskFailureCategory.PROVIDER_LIMITED),
+    }
+    assert tuple(runtime_updates.keys()) == REQUEST_RUNTIME_ONLY_FIELDS
+    for field_name, value in runtime_updates.items():
+        smuggled = task.model_copy(update={field_name: value})
+        decision = task_request_access(sender=valid_p1, task=smuggled, conversation_id="conv_1")
+        assert (decision.allowed, decision.reason) == (False, "unexpected_request_fields"), field_name
+
+
+def test_unexpected_request_fields_compares_against_declared_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C09: a future runtime-only Task field with a non-None scalar default is not treated as populated."""
+
+    from pydantic.fields import FieldInfo
+
+    import access_control.ownership as ownership_mod
+
+    task = _request([], task_id="task_default_check")
+    extended_fields = {
+        **Task.model_fields,
+        "priority": FieldInfo(default=0),
+        "silent": FieldInfo(default=False),
+    }
+    monkeypatch.setattr(ownership_mod, "REQUEST_RUNTIME_ONLY_FIELDS", (*REQUEST_RUNTIME_ONLY_FIELDS, "priority", "silent"))
+    monkeypatch.setattr(Task, "model_fields", extended_fields)
+
+    object.__setattr__(task, "priority", 0)
+    object.__setattr__(task, "silent", False)
+    assert ownership_mod._unexpected_request_fields(task) == ()
+
+    object.__setattr__(task, "priority", 2)
+    object.__setattr__(task, "silent", True)
+    assert ownership_mod._unexpected_request_fields(task) == ("priority", "silent")
+
+
+def test_scheduler_request_access_binds_per_run_tokens_and_checks_permits() -> None:
+    per_run = _sent(
+        context_id="task_context_run_1",
+        issuer="scheduler",
+        issuer_roles=("scheduler",),
+        root_task_id="task_sched_1",
+        conversation_id=None,
+        schedule_id="sched_1",
+    )
+    ok_run = scheduler_request_access(sender=per_run, task_id="task_sched_1", conversation_id="conv_1", from_permit=False)
+    assert (ok_run.allowed, ok_run.reason) == (True, "signed_by_scheduler_for_task")
+
+    # Per-run token reused on another task id or without root_task_id is refused.
+    assert (
+        scheduler_request_access(sender=per_run, task_id="task_sched_2", conversation_id="conv_1", from_permit=False).reason
+        == "another_task"
+    )
+    assert (
+        scheduler_request_access(
+            sender=per_run.model_copy(update={"root_task_id": None}),
+            task_id="task_sched_1",
+            conversation_id="conv_1",
+            from_permit=False,
+        ).reason
+        == CONTEXT_NAMES_NO_TASK
+    )
+    assert (
+        scheduler_request_access(sender=None, task_id="task_sched_1", conversation_id=None, from_permit=False).reason
+        == "scheduler_context_required"
+    )
+    assert (
+        scheduler_request_access(
+            sender=per_run.model_copy(update={"issuer": "gateway", "issuer_roles": ("gateway",)}),
+            task_id="task_sched_1",
+            conversation_id=None,
+            from_permit=False,
+        ).reason
+        == "sender_not_scheduler"
+    )
+    assert (
+        scheduler_request_access(
+            sender=per_run.model_copy(update={"issuer_roles": ("gateway",)}),
+            task_id="task_sched_1",
+            conversation_id=None,
+            from_permit=False,
+        ).reason
+        == "sender_not_scheduler"
+    )
+
+    # Permit-backed runs (in-process only; bare permits are refused on wire by verify_frame).
+    permit = _sent(
+        context_id="schedule_run_abc",
+        issuer="scheduler",
+        issuer_roles=("scheduler",),
+        root_task_id=None,
+        conversation_id="conv_sched",
+        schedule_id="sched_1",
+    )
+    ok_permit = scheduler_request_access(
+        sender=permit, task_id="task_any_run", conversation_id="conv_sched", from_permit=True
+    )
+    assert (ok_permit.allowed, ok_permit.reason) == (True, "scheduled_run_permit")
+    assert (
+        scheduler_request_access(
+            sender=permit.model_copy(update={"schedule_id": None}),
+            task_id="task_any_run",
+            conversation_id="conv_sched",
+            from_permit=True,
+        ).reason
+        == "schedule_id_required"
+    )
+    assert (
+        scheduler_request_access(
+            sender=permit,
+            task_id="task_any_run",
+            conversation_id="conv_other",
+            from_permit=True,
+        ).reason
+        == "another_conversation"
+    )
+    assert (
+        scheduler_request_access(
+            sender=permit.model_copy(update={"conversation_id": None}),
+            task_id="task_any_run",
+            conversation_id="conv_other",
+            from_permit=True,
+        ).reason
+        == "another_conversation"
+    )
+    assert scheduler_request_access(
+        sender=permit.model_copy(update={"conversation_id": None}),
+        task_id="task_any_run",
+        conversation_id=None,
+        from_permit=True,
+    ).allowed
+    assert (
+        scheduler_request_access(
+            sender=permit.model_copy(update={"root_task_id": "task_other"}),
+            task_id="task_any_run",
+            conversation_id="conv_sched",
+            from_permit=True,
+        ).reason
+        == "another_task"
+    )

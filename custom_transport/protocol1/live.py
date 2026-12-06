@@ -186,7 +186,8 @@ def serving_subject(address: str, team: str, receiver_id: str) -> str:
 
 def build_frame(kind: str, body: Mapping[str, Any], audience: Mapping[str, Any], *, issuer: Mapping[str, Any],
                 issued: datetime, subject: str, authority: Optional[Mapping[str, Any]] = None,
-                answering: Optional[Frame] = None, lifetime_seconds: Optional[int] = None) -> dict[str, Any]:
+                answering: Optional[Frame] = None, causation_id: Optional[str] = None,
+                lifetime_seconds: Optional[int] = None) -> dict[str, Any]:
     """An unsigned frame of ``kind`` from ``issuer``, its body checked against the kind's schema first.
 
     A sender's mistake is caught here rather than refused by the receiver. The caller
@@ -214,6 +215,8 @@ def build_frame(kind: str, body: Mapping[str, Any], audience: Mapping[str, Any],
     frame["body"] = dict(body)
     if answering is not None:
         frame["causation_id"] = answering.message_id
+    elif causation_id is not None:
+        frame["causation_id"] = causation_id
     frame["idempotency_key"] = expected_idempotency_key(frame, spec, is_reply, answering)
     return frame
 

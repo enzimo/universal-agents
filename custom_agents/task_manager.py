@@ -2970,6 +2970,7 @@ class TaskManager(
         custody_sequence: int = 0,
         custody_window: Optional[Mapping[str, Any]] = None,
         thread_record: Any = None,
+        received_request_attachments: Any = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -3022,6 +3023,7 @@ class TaskManager(
             custody_token=custody_token,
             custody_sequence=custody_sequence,
             custody_window=custody_window,
+            received_request_attachments=received_request_attachments,
         )
         self.task_state.tasks[task.task_id] = task_info
         self.task_state.task_queue.append(task.task_id)
@@ -4589,6 +4591,7 @@ def admit_task_with_replay(
     custody_sequence: int = 0,
     custody_window: Optional[Mapping[str, Any]] = None,
     thread_record: Any = None,
+    received_request_attachments: Any = None,
 ) -> tuple[bool, Any]:
     """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
 
@@ -4612,5 +4615,6 @@ def admit_task_with_replay(
         custody_sequence=custody_sequence,
         custody_window=custody_window,
         thread_record=thread_record,
+        received_request_attachments=received_request_attachments,
     )
     return admitted, (box[-1] if box else None)

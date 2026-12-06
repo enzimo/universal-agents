@@ -568,7 +568,7 @@ class GatewayInteractiveSubmissionService:
                     # Vouches for the request's files (sent_files_access).
                     root_task_id=task.task_id,
                     conversation_id=thread.conversation_id,
-                    context_id=request_context_id(task),
+                    context_id=request_context_id(task, conversation_id=thread.conversation_id),
                 )
             except GatewayAuthorityTokenUnavailable as exc:
                 self._logger.warning(
@@ -610,7 +610,7 @@ class GatewayInteractiveSubmissionService:
                 request_timezone=thread.request_timezone,
                 routing_key=manager_id,
                 correlation_id=correlation_id,
-                request_id=request_context_id(task),
+                request_id=request_context_id(task, conversation_id=thread.conversation_id),
                 parallel_thread=parallel_thread,
                 source_attachments=source_attachments,
             ):

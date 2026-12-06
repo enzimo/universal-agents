@@ -41,7 +41,14 @@ from typing import Any
 from access_control.decisions import FILES_TOOL_ID
 from access_control.folders import folder_chain
 from access_control.identity import IdentityRejected
-from custom_agents.access_runtime import authorization_enabled, runtime_access, task_access
+from custom_agents.access_runtime import (
+    active_call_for,
+    authorization_enabled,
+    observe_in_tool_decisions,
+    runtime_access,
+    task_access,
+    tool_call_identity_key,
+)
 from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel
 
 logger = logging.getLogger(__name__)
@@ -169,6 +176,12 @@ def decide_folder_use(agent: Any, target_id: str, *, is_file: bool, level: Acces
         return AccessDecisionV1(
             allowed=True, tool_id=FILES_TOOL_ID, operation=operation, level=level, folder_id=chain[0], reason="allowed"
         )
+    identity_key = tool_call_identity_key(
+        team_id=access.team_id,
+        principal=principal,
+        person=person,
+    )
+    active = active_call_for(task_id, identity_key)
     decision = access.service.decide_folder(
         agent=principal,
         person=person,
@@ -178,7 +191,10 @@ def decide_folder_use(agent: Any, target_id: str, *, is_file: bool, level: Acces
         # Access for one task is bound to the request the task works on.
         task_id=principal.work_id,
         hand_on_for_task=True,
+        operation_id=active.operation_id if active is not None else None,
     )
+    if active is not None:
+        observe_in_tool_decisions(active=active, decisions=(decision,))
     if decision.allowed and not decision.consumed_grant_ids:
         _store_allowed(
             access.service,

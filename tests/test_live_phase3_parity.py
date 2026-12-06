@@ -1495,7 +1495,7 @@ async def _run_telegram_chat_flow(
         problem_statement="Summarize the attached quarterly report.",
         attachments=[inbound_att],
     )
-    root_req_id = request_context_id(inbound_task)
+    root_req_id = request_context_id(inbound_task, conversation_id=conv_id)
 
     # F1: drive Telegram planted identifiers through real GatewayRequestContextService.build_gateway_context.
     tg_gw_ctx = h.gw_context_service.build_gateway_context(
@@ -1645,7 +1645,7 @@ async def _run_whatsapp_phone_flow(h: _ParityWiretapHarness) -> None:
         task_type=MessageMetaType.REQUEST,
         problem_statement="Send a quick status update on the phone channel.",
     )
-    phone_req_id = request_context_id(phone_task)
+    phone_req_id = request_context_id(phone_task, conversation_id=phone_conv_id)
     wa_gw_ctx = h.gw_context_service.build_gateway_context(
         session_key=h.whatsapp_session_key,
         delivery_mode="interactive",
@@ -3267,3 +3267,256 @@ async def test_live_operator_jwt_byte_size_at_max_session_limit_96_partitions_10
                     last_part=last_part,
                     agent=agent,
                 )
+
+
+@pytest.mark.live
+@pytest.mark.asyncio
+async def test_live_gateway_to_lead_real_admission_and_refusal_end_to_end(
+    tmp_path: Path,
+    isolated_broker: Any,  # noqa: F811 - pytest fixture
+) -> None:
+    """F3 + F1 live proof: real gateway -> NATS -> team_services -> AgentProtocol1WorkBridge -> real _handle_task_request.
+
+    Covers:
+    1. Genuine inline request with conversation_id, replied_message (offset sent_at, padded author_name), and attachment.
+    2. Genuine oversized request offloaded to real UA1_BLOBS (work.root_request) with replied_message and conversation_id.
+    3. Refused request with mismatched digest: real copy-first outbox -> lead DeliveryRefused('edge_not_allowed') ->
+       real delivery.refused over NATS -> team_services closes custody to rejected -> failed task.result reaches gateway.
+    """
+    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from custom_agents import access_runtime, task_message_runtime
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage
+    from storage.team_custody_repository import STATE_REJECTED
+    from tests.test_request_context_binding import _make_lead
+
+    clear_spelling_cache()
+    clock = _MutableClock(utc_now())
+    async with AsyncExitStack() as stack:
+        h, _admin, _obs_nc, _obs_sub, _tap, lead_trust = await _build_wiretap_harness(
+            stack, tmp_path=tmp_path, broker=isolated_broker, clock=clock
+        )
+        verifier = AuthorityTokenVerifier(
+            lead_trust,
+            people=h.access_repo,
+            installation=INSTALLATION,
+            clock=clock,
+        )
+        set_process_verifier(verifier)
+        lead_agent = _make_lead(tmp_path / "real_lead", team_id=TEAM)
+        lead_agent.id = LEAD_AGENT_ID
+        lead_agent.task_manager.set_owner_identity(LEAD_AGENT_ID, "TeamArchitect", TEAM, "TeamArchitect")
+        access_runtime.runtime_access(lead_agent).verifier = verifier
+        lead_agent.task_manager.runtime_state_store._repository._authority_verifier = verifier
+
+        lead_replay = h.lead_bridge._replay_ledger
+
+        async def _real_lead_admission(
+            decoded: DecodedProtocol1TaskRequest, adm: ReplayAdmission
+        ) -> ReplayStatus:
+            env = decoded.envelope
+            status = await task_message_runtime._handle_task_request(
+                lead_agent,
+                env.msg_content,
+                env.msg_header,
+                env.msg_meta,
+                source_queue_name=f"protocol1:agent:{LEAD_AGENT_ID}",
+                message_stored_at=decoded.stored_at,
+                replay_admission=adm,
+                replay_ledger=lead_replay,
+                protocol1_custody=True,
+                awaiting_custody=True,
+                protocol1_root_task_id=decoded.root_task_id,
+                protocol1_origin=decoded.origin,
+                from_pool=decoded.from_pool,
+            )
+            h.lead_requests.append(decoded)
+            return status
+
+        h.lead_bridge._on_task_request = _real_lead_admission
+        # Also point lead custody coordinator at lead_agent.task_manager so custody.confirmed settles cleanly
+        h.lead_bridge._custody_coordinator._task_manager = lead_agent.task_manager
+
+        conv_id = "conv_live_bind_1"
+        h.gw_state_repo.upsert_session(
+            session_key=PLANTED_RAW_SESSION_KEY,
+            channel_name="telegram",
+            user_id=PLANTED_RAW_HANDLE,
+            owner_canonical_user_id=ALICE_ID,
+            chat_id=PLANTED_RAW_CHAT_ID,
+            thread_id=PLANTED_RAW_THREAD_ID,
+            conversation_id=conv_id,
+            last_task_id=None,
+            manager_agent_id=LEAD_AGENT_ID,
+        )
+
+        # 1. Genuine inline request with conversation_id, replied_message, and attachment
+        inline_task_id = "task_live_inline_1"
+        inline_reply = RepliedMessage(
+            text="Invoice  #202 \n quarterly details",
+            author="other",
+            author_name="Some   Member\tName",
+            sent_at="2026-12-01T12:00:00.123456+02:00",
+        )
+        att_bytes = b"Quarterly operational report body (synthetic, no personal details)."
+        att = UserTaskAttachment(
+            attachment_id="att_parity_1",
+            sha256=hashlib.sha256(att_bytes).hexdigest(),
+            filename="notes.txt",
+            content_type="text/plain",
+            size_bytes=len(att_bytes),
+        )
+        inline_task = Task(
+            task_id=inline_task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Review the replied invoice and attached notes.",
+            replied_message=inline_reply,
+            attachments=[att.to_blob_attachment()],
+        )
+        inline_req_id = request_context_id(inline_task, conversation_id=conv_id)
+        h.gw_requests.record(
+            correlation_id="corr_live_inline_1",
+            session_key=PLANTED_RAW_SESSION_KEY,
+            request_kind=REQUEST_KIND_INTERACTIVE,
+            request_text=inline_task.problem_statement or "",
+            conversation_id=conv_id,
+            followup_to_task_id=None,
+            owner_canonical_user_id=ALICE_ID,
+            active_task_id=inline_task_id,
+            run_state=RUN_STATE_RUNNING,
+            original_message_id="orig_live_1",
+        )
+        pub_inline = await h.gw_bridge.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id=inline_task_id,
+                manager_id=LEAD_AGENT_ID,
+                instructions=inline_task.problem_statement or "",
+                delivery_ref=h.alice_delivery_ref,
+                person_ref=ALICE_REF,
+                request_id=inline_req_id,
+                correlation_id="corr_live_inline_1",
+                delivery_mode="interactive",
+                conversation_id=conv_id,
+                replied_message=inline_reply,
+                source_attachments=(att,),
+            )
+        )
+        assert pub_inline.published is True
+        await _wait_until(
+            lambda: lead_agent.task_manager.get_task_info(inline_task_id) is not None
+            and h.lead_confirmed.get(inline_task_id) == 1
+        )
+        inline_info = lead_agent.task_manager.get_task_info(inline_task_id)
+        assert inline_info is not None
+        assert inline_info.owner_person_id == ALICE_ID
+        assert inline_info.task.replied_message is not None
+        assert inline_info.task.replied_message.text == inline_reply.text
+
+        # 2. Genuine oversized request offloaded to real UA1_BLOBS (work.root_request)
+        blob_conv_id = "conv_live_blob_1"
+        blob_task_id = "task_live_blob_1"
+        long_instructions = "Oversized live request payload " * 2500
+        blob_reply = RepliedMessage(
+            text="Quoted oversized reply " * 150,
+            author="requester",
+            sent_at="2026-12-01T15:30:00Z",
+        )
+        blob_task = Task(
+            task_id=blob_task_id,
+            task_type=MessageMetaType.REQUEST,
+            problem_statement=long_instructions,
+            replied_message=blob_reply,
+        )
+        blob_req_id = request_context_id(blob_task, conversation_id=blob_conv_id)
+        h.gw_requests.record(
+            correlation_id="corr_live_blob_1",
+            session_key=PLANTED_RAW_SESSION_KEY,
+            request_kind=REQUEST_KIND_INTERACTIVE,
+            request_text=long_instructions[:120],
+            conversation_id=blob_conv_id,
+            followup_to_task_id=None,
+            owner_canonical_user_id=ALICE_ID,
+            active_task_id=blob_task_id,
+            run_state=RUN_STATE_RUNNING,
+            original_message_id="orig_live_blob_1",
+        )
+        pub_blob = await h.gw_bridge.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id=blob_task_id,
+                manager_id=LEAD_AGENT_ID,
+                instructions=long_instructions,
+                delivery_ref=h.alice_delivery_ref,
+                person_ref=ALICE_REF,
+                request_id=blob_req_id,
+                correlation_id="corr_live_blob_1",
+                delivery_mode="interactive",
+                conversation_id=blob_conv_id,
+                replied_message=blob_reply,
+            )
+        )
+        assert pub_blob.published is True
+        await _wait_until(
+            lambda: lead_agent.task_manager.get_task_info(blob_task_id) is not None
+            and h.lead_confirmed.get(blob_task_id) == 1
+        )
+        blob_info = lead_agent.task_manager.get_task_info(blob_task_id)
+        assert blob_info is not None
+        assert blob_info.owner_person_id == ALICE_ID
+        assert blob_info.task.problem_statement == long_instructions
+        assert blob_info.task.replied_message is not None
+        assert blob_info.task.replied_message.text == blob_reply.text
+
+        # 3. Refused request with mismatched digest -> real delivery.refused -> team_services closes custody ->
+        #    failed task.result delivered over NATS to gateway for Alice (proves F1 + F3 live end-to-end)
+        refused_conv_id = "conv_live_refused_1"
+        refused_task_id = "task_live_refused_1"
+        h.gw_requests.record(
+            correlation_id="corr_live_refused_1",
+            session_key=PLANTED_RAW_SESSION_KEY,
+            request_kind=REQUEST_KIND_INTERACTIVE,
+            request_text="Legacy digest request",
+            conversation_id=refused_conv_id,
+            followup_to_task_id=None,
+            owner_canonical_user_id=ALICE_ID,
+            active_task_id=refused_task_id,
+            run_state=RUN_STATE_RUNNING,
+            original_message_id="orig_live_refused_1",
+        )
+        pub_refused = await h.gw_bridge.send_task_request(
+            GatewayTaskRequestDispatch(
+                task_id=refused_task_id,
+                manager_id=LEAD_AGENT_ID,
+                instructions="Legacy digest request",
+                delivery_ref=h.alice_delivery_ref,
+                person_ref=ALICE_REF,
+                request_id="message_context_" + "0" * 64,
+                correlation_id="corr_live_refused_1",
+                delivery_mode="interactive",
+                conversation_id=refused_conv_id,
+            )
+        )
+        assert pub_refused.published is True
+
+        def _gateway_got_failed_result() -> bool:
+            for env in h.received_gw_envelopes:
+                content = env.msg_content
+                if isinstance(content, Task) and content.task_id == refused_task_id:
+                    return content.failure is not None or bool(content.errors)
+            return False
+
+        await _wait_until(
+            lambda: (
+                (row := h.custody_repo.get(TEAM, refused_task_id)) is not None
+                and row.state == STATE_REJECTED
+                and _gateway_got_failed_result()
+            ),
+            timeout=15.0,
+        )
+        assert lead_agent.task_manager.get_task_info(refused_task_id) is None
+        final_row = h.custody_repo.get(TEAM, refused_task_id)
+        assert final_row is not None and final_row.state == STATE_REJECTED
+        failed_env = next(
+            env
+            for env in h.received_gw_envelopes
+            if isinstance(env.msg_content, Task) and env.msg_content.task_id == refused_task_id
+        )
+        assert failed_env.msg_header.to_routing_path == PLANTED_RAW_SESSION_KEY

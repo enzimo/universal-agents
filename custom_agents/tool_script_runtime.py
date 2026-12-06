@@ -218,6 +218,7 @@ async def execute_call(
     inputs: dict[str, Any],
     *,
     parent_tool_use_id: str = "",
+    parent_tool_use: Any = None,
     call_index: int = 0,
 ) -> tuple[bool, Any, list[str]]:
     """Run one call through Strands' tool executor, as a script's call; (succeeded, value or error text, notes).
@@ -250,7 +251,7 @@ async def execute_call(
     interrupt_state = getattr(strands_agent, "_interrupt_state", None)
     prior_interrupt_ids = set(getattr(interrupt_state, "interrupts", None) or ()) if interrupt_state is not None else set()
     was_activated = bool(getattr(interrupt_state, "activated", False)) if interrupt_state is not None else False
-    with tool_script_call(parent_tool_use_id=parent_tool_use_id):
+    with tool_script_call(parent_tool_use_id=parent_tool_use_id, parent_tool_use=parent_tool_use):
         async for event in ToolExecutor._stream(strands_agent, tool_use, results, state):
             if isinstance(event, ToolInterruptEvent):
                 _clear_inner_interrupts(interrupt_state, event, prior_interrupt_ids, was_activated)
@@ -303,6 +304,7 @@ class _Session:
     run: ScriptRun
     limits: ScriptLimits
     parent_tool_use_id: str = ""
+    parent_tool_use: Any = None
     next_call_index: int = 0
 
 
@@ -315,6 +317,7 @@ async def run_script(
     tool_stop: Any = None,
     limits: ScriptLimits = ScriptLimits(),
     parent_tool_use_id: str = "",
+    parent_tool_use: Any = None,
 ) -> ScriptRun:
     """Run one tool script for the agent's current turn; raises ``ScriptRefused`` when it cannot start."""
 
@@ -342,6 +345,7 @@ async def run_script(
         ScriptRun(),
         limits,
         parent_tool_use_id=parent_tool_use_id,
+        parent_tool_use=parent_tool_use,
     )
     scratch = Path(tempfile.mkdtemp(prefix="ua-tool-script-"))
     try:
@@ -533,6 +537,7 @@ async def _answer(session: _Session, message: dict[str, Any]) -> dict[str, Any]:
             str(name),
             dict(inputs or {}),
             parent_tool_use_id=session.parent_tool_use_id,
+            parent_tool_use=session.parent_tool_use,
             call_index=session.next_call_index,
         )
     except Exception as exc:  # noqa: BLE001 - one failed call fails in the script, not the turn

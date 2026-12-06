@@ -496,6 +496,31 @@ def test_a_request_to_run_code_outside_the_sandbox_says_what_that_means(harness:
     assert "runtime's own rights" in event.text
 
 
+def test_one_time_unconfined_request_says_one_use_covers_one_call_and_all_its_commands(
+    harness: Harness,
+) -> None:
+    request = harness.agents.submit(
+        requester=WORKER,
+        person=OWNER,
+        target=TargetRefV1(kind=TargetKind.TOOL, id="code:unconfined"),
+        level=AccessLevel.FULL,
+        lifetime=GrantLifetime.ONE_TIME,
+        reason="Install a system package",
+        task_id="task-1",
+        conversation_id="conv-1",
+    ).request
+
+    asyncio.run(harness.inbox.run_once())
+    [view] = asyncio.run(harness.inbox.inbox("owner-1"))["reviews"]
+
+    assert view["request_id"] == request.request_id
+    assert view["lifetime_words"] == "one use (one call and all its commands), in this task"
+    assert "One use covers one tool call and all its commands." in view["effect"]
+    [event] = harness.emitted
+    assert "one use (one call and all its commands), in this task" in event.text
+    assert "One use covers one tool call and all its commands." in event.text
+
+
 def test_the_card_says_what_approving_does_to_the_holders_access_on_the_same_tool(harness: Harness) -> None:
     def lead_asks(level: AccessLevel, **kwargs):
         return harness.agents.submit(

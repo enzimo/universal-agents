@@ -33,6 +33,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from access_control.ownership import request_context_id
 from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.manager_control_runtime import _runtime_work_roots
@@ -87,8 +88,25 @@ def _lead(tmp_path: Path):
     return agent
 
 
-def _signed_for(person: str | None, *, claims: str | None) -> GatewayContext:
-    signed = signed_task_token(person, team_id=TEAM, roles=("member",)) if person else None
+def _signed_for(
+    person: str | None,
+    *,
+    claims: str | None,
+    task_id: str = "t1",
+    problem_statement: str = "Ann's private question",
+) -> GatewayContext:
+    task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=problem_statement)
+    signed = (
+        signed_task_token(
+            person,
+            team_id=TEAM,
+            roles=("member",),
+            root_task_id=task_id,
+            request_id=request_context_id(task, conversation_id=f"c_{task_id}"),
+        )
+        if person
+        else None
+    )
     return GatewayContext(canonical_user_id=claims, task_context=signed)
 
 

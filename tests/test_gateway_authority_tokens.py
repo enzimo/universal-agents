@@ -22,6 +22,7 @@ from access_control.authority_verifier import (
     set_process_verifier,
 )
 from access_control.ownership import (
+    request_context_id,
     sent_files_access,
 )
 from access_control.task_identity import resolve_task_identity
@@ -445,11 +446,20 @@ async def test_all_gateway_admission_paths_sign_protocol1_root_task_tokens_a1(
     assert transport.durable == []
     auto_frame = p1.js.task_requests()[-1]
     assert auto_frame.authority is not None
+    expected_auto_context_id = request_context_id(
+        Task(
+            task_id=auto_frame.body["task_id"],
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Run daily check",
+        ),
+        conversation_id=session.conversation_id,
+    )
     _assert_valid_raw_authority(
         auto_frame.authority,
         expected_root_task_id=auto_frame.body["task_id"],
-        request_id_prefix="task_context_",
+        request_id_prefix="message_context_",
     )
+    assert auto_frame.authority["bound_to"]["request_id"] == expected_auto_context_id
 
     # 5. Operational commands over svc.team.* (people.set_standing, tasks.inventory, tasks.probe, tasks.progress).
     from assistant_gateway.application.operational_control import GatewayStopControlRequest

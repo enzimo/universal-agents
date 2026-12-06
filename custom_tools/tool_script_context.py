@@ -19,9 +19,11 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Any
 
 _IN_TOOL_SCRIPT: ContextVar[bool] = ContextVar("ua_tool_script_call", default=False)
 _SCRIPT_PARENT_TOOL_USE_ID: ContextVar[str] = ContextVar("ua_tool_script_parent_tool_use_id", default="")
+_SCRIPT_PARENT_TOOL_USE: ContextVar[Any] = ContextVar("ua_tool_script_parent_tool_use", default=None)
 
 
 def in_tool_script() -> bool:
@@ -36,17 +38,25 @@ def script_parent_tool_use_id() -> str:
     return _SCRIPT_PARENT_TOOL_USE_ID.get()
 
 
+def script_parent_tool_use() -> Any:
+    """The outer ``run_tool_script`` toolUse dict for the active script call, or None when unset."""
+
+    return _SCRIPT_PARENT_TOOL_USE.get()
+
+
 @contextmanager
-def tool_script_call(parent_tool_use_id: str = "") -> Iterator[None]:
+def tool_script_call(parent_tool_use_id: str = "", *, parent_tool_use: Any = None) -> Iterator[None]:
     """Mark the tool calls made inside this block as a tool script's."""
 
     token = _IN_TOOL_SCRIPT.set(True)
     parent_token = _SCRIPT_PARENT_TOOL_USE_ID.set(str(parent_tool_use_id or ""))
+    use_token = _SCRIPT_PARENT_TOOL_USE.set(parent_tool_use)
     try:
         yield
     finally:
+        _SCRIPT_PARENT_TOOL_USE.reset(use_token)
         _SCRIPT_PARENT_TOOL_USE_ID.reset(parent_token)
         _IN_TOOL_SCRIPT.reset(token)
 
 
-__all__ = ["in_tool_script", "script_parent_tool_use_id", "tool_script_call"]
+__all__ = ["in_tool_script", "script_parent_tool_use", "script_parent_tool_use_id", "tool_script_call"]
