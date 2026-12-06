@@ -336,7 +336,7 @@ def build_delegated_task_request_body(
     delivery_ref: Optional[str] = None,
     delivery_mode: Optional[str] = None,
     topology: str = "hub_and_spoke",
-    instructions_blob_ref: Optional[Mapping[str, Any]] = None,
+    root_request_blob_ref: Optional[Mapping[str, Any]] = None,
     replied_message: Optional[RepliedMessage | Mapping[str, Any]] = None,
     attachments: Sequence[Mapping[str, Any]] = (),
     reassignment: Optional[TaskRedispatchNoticeV1] = None,
@@ -374,14 +374,17 @@ def build_delegated_task_request_body(
         work["delivery_ref"] = delivery_ref.strip()
     if delivery_mode and delivery_mode in _VALID_DELIVERY_MODES:
         work["delivery_mode"] = delivery_mode
-    if instructions_blob_ref is not None:
-        work["root_request"] = dict(instructions_blob_ref)
+    if root_request_blob_ref is not None:
+        work["root_request"] = dict(root_request_blob_ref)
 
     inline_instructions = str(instructions or "")
     if len(inline_instructions) > LONG_TEXT_MAX:
-        if instructions_blob_ref is None:
+        # C05: Never silently truncate or upload oversized lead delegation instructions as
+        # work.root_request; refuse loudly so callers pass large content by reference.
+        if origin == "delegation" or root_request_blob_ref is None:
             raise ValueError(
-                f"task.request instructions exceed {LONG_TEXT_MAX} chars without instructions_blob_ref"
+                f"task.request instructions ({len(inline_instructions)} chars) exceed {LONG_TEXT_MAX}; "
+                "pass large content by reference via attachment_ids (A<n>) or blob refs instead of inline instructions."
             )
         inline_instructions = inline_instructions[: LONG_TEXT_MAX - 64] + "\n...[full instructions in work.root_request]"
     if not inline_instructions.strip():

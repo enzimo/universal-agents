@@ -210,6 +210,13 @@ async def build_outgoing_meta(
         outgoing_meta.msg_correlation_id = incoming_meta.msg_correlation_id
 
     if (
+        outgoing_meta.root_request_blob_ref is None
+        and incoming_meta is not None
+        and isinstance(incoming_meta.root_request_blob_ref, dict)
+    ):
+        outgoing_meta.root_request_blob_ref = dict(incoming_meta.root_request_blob_ref)
+
+    if (
         not outgoing_meta.conversation_id
         and incoming_meta
         and incoming_meta.conversation_id

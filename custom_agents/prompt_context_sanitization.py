@@ -73,6 +73,18 @@ def render_current_request_context(
         ]
     )
     lines.extend(_replied_message_block(getattr(task, "replied_message", None)))
+    root_req_context = getattr(meta, "root_request_context_text", None) if meta is not None else None
+    if isinstance(root_req_context, str) and root_req_context.strip():
+        lines.extend(
+            [
+                "",
+                "Root Request (read-only background; follow your delegated task instructions above):",
+                render_fenced_message_content(
+                    root_req_context.strip(),
+                    label="ROOT REQUEST",
+                ),
+            ]
+        )
     attachment_lines = _render_attachment_summary(getattr(task, "attachments", None))
     if attachment_lines:
         lines.append("")

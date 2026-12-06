@@ -405,6 +405,8 @@ def decode_task_request_envelope(
     taken_over_from_agent_id: Optional[str] = None,
     instructions_override: Optional[str] = None,
     replied_message_override: Optional[Mapping[str, Any]] = None,
+    root_request_context_text: Optional[str] = None,
+    root_request_blob_ref: Optional[Mapping[str, Any]] = None,
     stored_at: Optional[datetime] = None,
     from_pool: bool = False,
 ) -> DecodedProtocol1TaskRequest:
@@ -414,6 +416,11 @@ def decode_task_request_envelope(
     ``thread_id``, ``original_message_id``) are populated on ``GatewayContext``.
     ``canonical_user_id`` is derived strictly from the verified authority token's
     ``person`` reference via ``person_resolver``.
+
+    CG-4 invariant: ``instructions_override`` replaces ``body["instructions"]`` ONLY when
+    ``work.origin == "person_request"``; for delegations and scheduled/system work,
+    ``body["instructions"]`` is preserved intact and any ``work.root_request`` blob is
+    surfaced strictly as read-only fenced context (``root_request_context_text``).
     """
 
     body = verified.raw.get("body")
@@ -424,8 +431,26 @@ def decode_task_request_envelope(
         raise ValueError("task.request body must include work context")
 
     task_id = str(body["task_id"])
-    instructions = instructions_override if instructions_override is not None else str(body["instructions"])
     origin = str(work.get("origin") or "person_request")
+    if origin == "person_request" and instructions_override is not None:
+        instructions = instructions_override
+    else:
+        instructions = str(body["instructions"])
+    effective_root_context = (
+        root_request_context_text
+        if origin != "person_request"
+        else None
+    )
+    if effective_root_context is None and origin != "person_request" and instructions_override is not None:
+        # Defensive CG-4 guard: if a caller passed decoded root_request text via instructions_override
+        # on a non-person_request frame, keep it as read-only context rather than overwriting instructions.
+        effective_root_context = instructions_override
+    raw_work_root_blob = work.get("root_request")
+    effective_root_blob_ref = (
+        dict(root_request_blob_ref)
+        if isinstance(root_request_blob_ref, Mapping)
+        else (dict(raw_work_root_blob) if isinstance(raw_work_root_blob, Mapping) else None)
+    )
     root_task_id = str(work.get("root_task_id") or task_id)
     parent_task_id = _optional_str(work, "parent_task_id")
     if parent_task_id is None and task_id != root_task_id:
@@ -536,6 +561,8 @@ def decode_task_request_envelope(
             ),
             gateway_context=gateway_context,
             redispatch_notice=reassignment_notice,
+            root_request_blob_ref=effective_root_blob_ref,
+            root_request_context_text=effective_root_context,
         ),
     )
     return DecodedProtocol1TaskRequest(
@@ -2591,7 +2618,10 @@ class AgentProtocol1WorkBridge:
         task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
         instructions_override: Optional[str] = None
         replied_override: Optional[Mapping[str, Any]] = None
+        root_request_context_text: Optional[str] = None
+        root_request_blob_ref: Optional[dict[str, Any]] = None
         work = body.get("work") if isinstance(body, Mapping) else None
+        origin = str(work.get("origin") or "person_request") if isinstance(work, Mapping) else "person_request"
         raw_root_blob = work.get("root_request") if isinstance(work, Mapping) else None
         if isinstance(raw_root_blob, Mapping):
             if self._blob_store is None:
@@ -2604,7 +2634,7 @@ class AgentProtocol1WorkBridge:
                 )
                 raise DeliveryRefused("task_unknown", task_id=task_id or None)
             try:
-                instructions_override, replied_override = await decode_root_request_blob(
+                decoded_root_text, decoded_replied = await decode_root_request_blob(
                     self._blob_store,
                     raw_root_blob,
                 )
@@ -2619,6 +2649,14 @@ class AgentProtocol1WorkBridge:
                     exc,
                 )
                 raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+            root_request_blob_ref = dict(raw_root_blob)
+            if origin == "person_request":
+                instructions_override = decoded_root_text
+                replied_override = decoded_replied
+            else:
+                # CG-4: On delegations and scheduled/system work, never overwrite the lead's
+                # instructions with work.root_request; surface it as read-only fenced context.
+                root_request_context_text = decoded_root_text
         try:
             decoded = decode_task_request_envelope(
                 delivery.verified,
@@ -2627,6 +2665,8 @@ class AgentProtocol1WorkBridge:
                 taken_over_from_agent_id=taken_over_from_agent_id,
                 instructions_override=instructions_override,
                 replied_message_override=replied_override,
+                root_request_context_text=root_request_context_text,
+                root_request_blob_ref=root_request_blob_ref,
                 stored_at=delivery.stored_at,
                 from_pool=from_pool,
             )
@@ -3854,6 +3894,7 @@ class AgentProtocol1WorkBridge:
         parallel_thread: bool = False,
         reassignment_notice: Optional[TaskRedispatchNoticeV1] = None,
         attachments: Sequence[Mapping[str, Any]] = (),
+        root_request_blob_ref: Optional[Mapping[str, Any]] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
@@ -3878,18 +3919,43 @@ class AgentProtocol1WorkBridge:
             if attachments
             else self._encode_task_attachments(task.attachments or ())
         )
-        owner = blob_owner or blob_owner_from_authority(
-            authority,
-            schedule_run=schedule_run,
-            fallback_agent_id=self.agent_id,
-        )
-        inline_instructions, inline_replied, root_request_blob = await encode_root_request_text(
-            self._blob_store,
-            owner=owner,
-            instructions=str(task.problem_statement or ""),
-            replied_message=task.replied_message,
-            attachments=resolved_attachments,
-        )
+        raw_instructions = str(task.problem_statement or "")
+        if origin == "delegation":
+            # C05: Never encode oversized lead delegation instructions into work.root_request
+            # or silently truncate them; propagate the original work.root_request untouched.
+            if len(raw_instructions) > _LONG_TEXT_MAX:
+                raise ValueError(
+                    f"Delegated task.request instructions ({len(raw_instructions)} chars) exceed {_LONG_TEXT_MAX}; "
+                    "pass large content by reference via attachment_ids (A<n>) or blob refs instead."
+                )
+            inline_instructions = raw_instructions
+            inline_replied = (
+                task.replied_message.model_dump(mode="json", exclude_none=True)
+                if hasattr(task.replied_message, "model_dump")
+                else (dict(task.replied_message) if isinstance(task.replied_message, Mapping) else None)
+            )
+            effective_root_blob = dict(root_request_blob_ref) if isinstance(root_request_blob_ref, Mapping) else None
+        elif isinstance(root_request_blob_ref, Mapping):
+            inline_instructions = raw_instructions
+            inline_replied = (
+                task.replied_message.model_dump(mode="json", exclude_none=True)
+                if hasattr(task.replied_message, "model_dump")
+                else (dict(task.replied_message) if isinstance(task.replied_message, Mapping) else None)
+            )
+            effective_root_blob = dict(root_request_blob_ref)
+        else:
+            owner = blob_owner or blob_owner_from_authority(
+                authority,
+                schedule_run=schedule_run,
+                fallback_agent_id=self.agent_id,
+            )
+            inline_instructions, inline_replied, effective_root_blob = await encode_root_request_text(
+                self._blob_store,
+                owner=owner,
+                instructions=raw_instructions,
+                replied_message=task.replied_message,
+                attachments=resolved_attachments,
+            )
         body = build_delegated_task_request_body(
             task_id=task.task_id,
             target_kind=target_kind,
@@ -3906,7 +3972,7 @@ class AgentProtocol1WorkBridge:
             delivery_ref=delivery_ref,
             delivery_mode=delivery_mode,
             time_zone=time_zone,
-            instructions_blob_ref=root_request_blob,
+            root_request_blob_ref=effective_root_blob,
             replied_message=inline_replied,
             attachments=resolved_attachments,
             reassignment=reassignment_notice,
@@ -6975,6 +7041,19 @@ async def dispatch_agent_protocol1_outbound(
             # must address replies to themselves rather than the gone agent.
             reply_id = str(getattr(agent, "id", "") or "").strip() or reply_route
         lifetime_seconds = int(ttl_seconds) if isinstance(ttl_seconds, (int, float)) and ttl_seconds >= 1 else None
+        propagated_root_blob = getattr(meta, "root_request_blob_ref", None)
+        if not isinstance(propagated_root_blob, Mapping):
+            tm = getattr(agent, "task_manager", None)
+            get_info = getattr(tm, "get_task_info", None) if tm is not None else None
+            if callable(get_info):
+                for candidate_tid in (content.parent_task_id, root_task_id):
+                    if not candidate_tid:
+                        continue
+                    parent_info = get_info(candidate_tid)
+                    parent_blob = getattr(getattr(parent_info, "meta", None), "root_request_blob_ref", None)
+                    if isinstance(parent_blob, Mapping):
+                        propagated_root_blob = dict(parent_blob)
+                        break
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -6992,6 +7071,7 @@ async def dispatch_agent_protocol1_outbound(
             delivery_mode=_valid_protocol1_delivery_mode(getattr(gw_ctx, "delivery_mode", None)),
             time_zone=getattr(meta, "request_timezone", None),
             reassignment_notice=getattr(meta, "redispatch_notice", None),
+            root_request_blob_ref=propagated_root_blob,
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,

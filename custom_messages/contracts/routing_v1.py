@@ -265,6 +265,14 @@ class MessageMeta(BaseModel):
         default=None,
         description="(optional) set by the TeamLead when it sends a task out again after a worker handed it back; the receiving worker tells the model what an interrupted run already did",
     )
+    root_request_blob_ref: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Verified Protocol 1 work.root_request blob_ref propagated untouched across delegations.",
+    )
+    root_request_context_text: Optional[str] = Field(
+        default=None,
+        description="Decoded read-only root request text for delegated workers (CG-4), rendered inside content fences.",
+    )
 
     model_config = ConfigDict(extra="allow")
 
