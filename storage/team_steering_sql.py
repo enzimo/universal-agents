@@ -21,6 +21,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from custom_messages.contracts.routing_v1 import (
+    INTENT_TEXT_MAX_CHARS,
+    normalize_intent_text,
+)
 from custom_messages.wire.encoding import format_timestamp
 from storage.operation_outcomes import CommandOutcome
 from storage.protocol1_durable_repository import (
@@ -57,8 +61,6 @@ TERMINAL_STEERING_SESSION_STATES = (
 TARGET_MODE_HELD = "held"
 TARGET_MODE_DIRECT_DECISION_AHEAD = "direct_decision_ahead"
 TARGET_MODE_UNREACHABLE = "unreachable"
-
-INTENT_TEXT_MAX_CHARS = 2000
 
 _SESSION_COLUMNS = (
     "team_id, person_steering_id, root_task_id, request_id, lead_agent_id, person_ref, "
@@ -119,15 +121,6 @@ def _json_loads(raw: Optional[str]) -> Any:
 
 def _lock_clause(dialect: SqlDialect) -> str:
     return " FOR UPDATE" if dialect == POSTGRES else ""
-
-
-def normalize_intent_text(text: str, *, max_chars: int = INTENT_TEXT_MAX_CHARS) -> str:
-    """Normalize intent text to the wire contract's ``note_text`` cap (<= 2000 chars, C06)."""
-
-    cleaned = str(text or "").strip()
-    if len(cleaned) <= max_chars:
-        return cleaned
-    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
 
 
 class SteeringDecisionRefused(Exception):

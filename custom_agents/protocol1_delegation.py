@@ -16,6 +16,7 @@ Covers the Step 7a wire surface between hosts and ``team_services``:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,6 +40,7 @@ from custom_messages.contracts.routing_v1 import (
     ManagerEscalationContext,
     MessageHeader,
     MessageMeta,
+    normalize_intent_text,
 )
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
@@ -63,7 +65,8 @@ from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
-from storage.team_steering_sql import normalize_intent_text
+
+_LOGGER = logging.getLogger(__name__)
 
 # Contract bounds (contracts/messages/v1/schemas/common.schema.json).
 SHORT_TEXT_MAX = 500
@@ -111,11 +114,55 @@ _HELD_ACTION_STATE_MAP: dict[str, str] = {
     "held": "held",
     "held_back": "held",
     "blocked": "held",
+    "dispatching": "outcome_unknown",
     "dispatched": "sent",
     "sent": "sent",
     "completed": "completed",
     "outcome_unknown": "outcome_unknown",
 }
+
+
+def _encode_held_action(
+    item: DispatchedActionNoteV1 | Mapping[str, Any],
+    *,
+    default_state: str = "outcome_unknown",
+) -> Optional[dict[str, Any]]:
+    """Encode one held/dispatched action into a schema-valid Protocol 1 ``held_action`` (C24).
+
+    Defaults unknown and ``dispatching`` statuses to ``outcome_unknown`` so an in-flight
+    outward action is never misreported as ``held`` (not sent). Drops items with invalid
+    ``action_id`` with a warning so one malformed entry never fails the whole frame.
+    """
+
+    if isinstance(item, DispatchedActionNoteV1):
+        action_id = str(item.action_id or "").strip()
+        raw_type = str(item.action_type or "action")
+        raw_status = str(item.status or "").strip().lower()
+        state = _HELD_ACTION_STATE_MAP.get(raw_status, default_state)
+        summary = (item.summary or "").strip() or f"{raw_type} ({raw_status or state})"
+    elif isinstance(item, Mapping):
+        action_id = str(item.get("action_id") or "").strip()
+        raw_type = str(item.get("action_type") or "action")
+        raw_status = str(item.get("state") or item.get("status") or "").strip().lower()
+        state = _HELD_ACTION_STATE_MAP.get(raw_status, default_state)
+        summary = str(item.get("summary") or "").strip() or f"{raw_type} ({raw_status or state})"
+    else:
+        return None
+    if not action_id or not _RECORD_ID_RE.fullmatch(action_id):
+        _LOGGER.warning(
+            "Dropped held_action entry with invalid Protocol 1 record_id action_id. "
+            "event=protocol1_held_action_invalid_id action_type=%s action_id_len=%d",
+            raw_type,
+            len(action_id),
+        )
+        return None
+    action_type = _sanitize_action_type(raw_type)
+    return {
+        "action_id": action_id,
+        "action_type": action_type,
+        "summary": (summary or action_type)[:SHORT_TEXT_MAX],
+        "state": state,
+    }
 
 
 def _optional_str(mapping: Mapping[str, Any], key: str) -> Optional[str]:
@@ -258,17 +305,9 @@ def build_reassignment_body(notice: TaskRedispatchNoticeV1) -> dict[str, Any]:
 
     actions: list[dict[str, Any]] = []
     for note in notice.dispatched_actions[:MAX_HELD_ACTIONS]:
-        raw_status = str(note.status or "").strip().lower()
-        state = _HELD_ACTION_STATE_MAP.get(raw_status, "outcome_unknown")
-        summary = (note.summary or "").strip() or f"{note.action_type} ({raw_status or state})"
-        actions.append(
-            {
-                "action_id": note.action_id,
-                "action_type": _sanitize_action_type(note.action_type),
-                "summary": summary[:SHORT_TEXT_MAX],
-                "state": state,
-            }
-        )
+        encoded = _encode_held_action(note)
+        if encoded is not None:
+            actions.append(encoded)
     body: dict[str, Any] = {
         "handback_id": notice.handback_id,
         "prior_holder": notice.prior_worker_agent_id,
@@ -598,20 +637,9 @@ def build_task_handback_body(
         raise ValueError("interrupted task.handback requires custody_token >= 1")
     encoded_actions: list[dict[str, Any]] = []
     for item in actions[:MAX_HELD_ACTIONS]:
-        if isinstance(item, DispatchedActionNoteV1):
-            raw_status = str(item.status or "").strip().lower()
-            state = _HELD_ACTION_STATE_MAP.get(raw_status, "outcome_unknown")
-            summary = (item.summary or "").strip() or f"{item.action_type} ({raw_status or state})"
-            encoded_actions.append(
-                {
-                    "action_id": item.action_id,
-                    "action_type": _sanitize_action_type(item.action_type),
-                    "summary": summary[:SHORT_TEXT_MAX],
-                    "state": state,
-                }
-            )
-        elif isinstance(item, Mapping):
-            encoded_actions.append(dict(item))
+        encoded = _encode_held_action(item)
+        if encoded is not None:
+            encoded_actions.append(encoded)
     body: dict[str, Any] = {
         "handback_id": handback_id.strip(),
         "task_id": task_id.strip(),
@@ -1608,33 +1636,9 @@ def build_task_account_body(
 
         encoded_held: list[dict[str, Any]] = []
         for item in held_actions[:MAX_HELD_ACTIONS]:
-            if isinstance(item, DispatchedActionNoteV1):
-                raw_status = str(item.status or "").strip().lower()
-                state = _HELD_ACTION_STATE_MAP.get(raw_status, "held")
-                summary = (item.summary or "").strip() or f"{item.action_type} ({raw_status or state})"
-                encoded_held.append(
-                    {
-                        "action_id": item.action_id,
-                        "action_type": _sanitize_action_type(item.action_type),
-                        "summary": summary[:SHORT_TEXT_MAX],
-                        "state": state,
-                    }
-                )
-            elif isinstance(item, Mapping):
-                action_id = str(item.get("action_id") or "").strip()
-                action_type = _sanitize_action_type(str(item.get("action_type") or "action"))
-                raw_state = str(item.get("state") or item.get("status") or "held").strip().lower()
-                state = _HELD_ACTION_STATE_MAP.get(raw_state, "held")
-                summary = str(item.get("summary") or f"{action_type} ({state})").strip()[:SHORT_TEXT_MAX]
-                if action_id and _RECORD_ID_RE.fullmatch(action_id):
-                    encoded_held.append(
-                        {
-                            "action_id": action_id,
-                            "action_type": action_type,
-                            "summary": summary or action_type,
-                            "state": state,
-                        }
-                    )
+            encoded = _encode_held_action(item)
+            if encoded is not None:
+                encoded_held.append(encoded)
 
         encoded_assumptions: list[dict[str, Any]] = []
         for idx, item in enumerate(assumptions[:MAX_LIST_ITEMS]):

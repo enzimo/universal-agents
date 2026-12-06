@@ -191,6 +191,19 @@ class ManagerEscalationContext(BaseModel):
     )
 
 
+# Contract note_text cap for work.intent and intent.set (contracts/messages/v1/schemas/common.schema.json).
+INTENT_TEXT_MAX_CHARS = 2000
+
+
+def normalize_intent_text(text: str, *, max_chars: int = INTENT_TEXT_MAX_CHARS) -> str:
+    """Normalize request intent text to the wire contract's ``note_text`` cap (<= 2000 chars, C06, C25)."""
+
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
 class MessageMeta(BaseModel):
     """
     Optional metadata accompanying the message content.

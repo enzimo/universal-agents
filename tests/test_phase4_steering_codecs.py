@@ -171,6 +171,58 @@ def test_build_task_account_body_immediate_and_safe_point_schema_valid() -> None
         )
 
 
+def test_c24_held_actions_dispatching_and_invalid_action_id(caplog: pytest.LogCaptureFixture) -> None:
+    """C24: 'dispatching' and unknown action statuses map to 'outcome_unknown', and invalid action_ids drop with a warning."""
+
+    caplog.set_level("WARNING")
+    body = build_task_account_body(
+        task_id="sub_1",
+        steer_id="hold:ps_1:sub_1",
+        sequence=1,
+        stage_type="immediate",
+        held_actions=[
+            DispatchedActionNoteV1(
+                action_id="act_dispatching",
+                action_type="send_email",
+                status="dispatching",
+                summary="Email dispatch in flight",
+            ),
+            DispatchedActionNoteV1(
+                action_id="act_mystery",
+                action_type="send_email",
+                status="unrecognized_status",
+                summary="Mystery status",
+            ),
+            {
+                "action_id": "act_map_dispatching",
+                "action_type": "http_post",
+                "status": "dispatching",
+                "summary": "POST in flight",
+            },
+            DispatchedActionNoteV1(
+                action_id="invalid id with spaces and !@#",
+                action_type="send_email",
+                status="held_back",
+                summary="Should be dropped cleanly",
+            ),
+            {
+                "action_id": "x" * 200,
+                "action_type": "write_file",
+                "status": "held",
+                "summary": "Overlong id should be dropped cleanly",
+            },
+        ],
+    )
+    KINDS["task.account"].body_model.validate_python(body)
+    encoded = body["stage"]["held_actions"]
+    assert [(a["action_id"], a["state"]) for a in encoded] == [
+        ("act_dispatching", "outcome_unknown"),
+        ("act_mystery", "outcome_unknown"),
+        ("act_map_dispatching", "outcome_unknown"),
+    ]
+    assert "protocol1_held_action_invalid_id" in caplog.text
+
+
 def test_work_intent_and_task_result_intent_version_steering_seen_roundtrip(tmp_path: Path) -> None:
     """CP5 + C06: work.intent (capped at 2000 chars) and task.result(intent_version, steering_seen) round-trip cleanly."""
 
@@ -395,6 +447,26 @@ async def test_bridge_send_task_account_progress_delegation_and_result_fields(tm
         "type": "safe_point",
         "note": "Stopped cleanly before sending email.",
     }
+
+    # C25: send_task_account refuses non-agent reply targets rather than inventing a team_services audience.
+    with pytest.raises(ValueError, match="reply_target=='agent'"):
+        await bridge.send_task_account(
+            task_id="sub_1",
+            steer_id="hold:ps_1:sub_1",
+            sequence=3,
+            stage_type="immediate",
+            reply_target="edge",
+            reply_id="edge-1",
+        )
+    with pytest.raises(ValueError, match="reply_target=='agent'"):
+        await bridge.send_task_account(
+            task_id="sub_1",
+            steer_id="hold:ps_1:sub_1",
+            sequence=3,
+            stage_type="immediate",
+            reply_target="agent",
+            reply_id="   ",
+        )
 
     # 2. send_task_progress carries steering_seen on both copy and primary.
     js.published.clear()

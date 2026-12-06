@@ -66,6 +66,7 @@ from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
     MessageMeta,
+    normalize_intent_text,
 )
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
@@ -198,7 +199,6 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from storage.team_custody_repository import TeamCustodyRepository
-from storage.team_steering_sql import normalize_intent_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -4848,20 +4848,19 @@ class AgentProtocol1WorkBridge:
             assumptions=assumptions,
             note=note,
         )
-        if reply_target == "agent" and reply_id.strip():
-            audience = {
-                "installation": identity.installation,
-                "team": self.team_id,
-                "target": "agent",
-                "id": reply_id.strip(),
-            }
-        else:
-            audience = {
-                "installation": identity.installation,
-                "team": self.team_id,
-                "target": "team_services",
-                "id": self.team_id,
-            }
+        if reply_target != "agent" or not reply_id.strip():
+            # C25: Registry restricts task.account to work.control.{agent} (lead_host requester);
+            # never invent a team_services audience that violates the contract.
+            raise ValueError(
+                f"send_task_account requires reply_target=='agent' and non-empty reply_id, "
+                f"got {reply_target!r}:{reply_id!r}"
+            )
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": reply_id.strip(),
+        }
         idem_key = idempotency_key("task.account", body["task_id"], body["steer_id"], stage_type)
 
         async def _build_entry() -> IdempotentOutboxEntry:

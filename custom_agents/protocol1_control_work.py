@@ -242,6 +242,7 @@ class DecodedTaskSteer:
     sender_is_team_services: bool
     sender_is_lead: bool
     expires_at: datetime
+    issued_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -432,6 +433,7 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
 
     sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     expires_at = parse_timestamp(str(verified.frame.expires_at))
+    issued_at = parse_timestamp(str(verified.frame.issued_at))
     return DecodedTaskSteer(
         task_id=task_id,
         steer_id=steer_id,
@@ -446,6 +448,7 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
         sender_is_team_services=is_ts,
         sender_is_lead=is_lead,
         expires_at=expires_at,
+        issued_at=issued_at,
     )
 
 
@@ -1240,6 +1243,183 @@ def can_send_team_stop(agent: Any) -> bool:
     return False
 
 
+async def _apply_steer_hold(
+    agent: Any,
+    *,
+    task_info: Any,
+    decoded: DecodedTaskSteer,
+    logger: logging.Logger,
+) -> str:
+    """Apply a verified ``task.steer(hold)`` to a worker task (11A.4, C04, C05, C13)."""
+
+    from custom_agents.worker_steering_hold import (
+        get_worker_hold_registry,
+        resolve_worker_hold_timing,
+        send_worker_task_account_best_effort,
+    )
+
+    task_id = task_info.task.task_id
+    if any(
+        (e.details or {}).get("event") == STEERING_HOLD_APPLIED_EVENT
+        and (e.details or {}).get("steer_id") == decoded.steer_id
+        for e in (task_info.task.execution_history or [])
+    ):
+        return "duplicate_hold"
+
+    registry = get_worker_hold_registry(agent)
+    hold_seconds, margin_seconds = resolve_worker_hold_timing(agent)
+    issued_at = decoded.issued_at or utc_now()
+    session, is_new_hold = registry.apply_hold(
+        task_id=task_id,
+        steer_id=decoded.steer_id,
+        issued_at=issued_at,
+        expires_at=decoded.expires_at,
+        person_steering_id=decoded.person_steering_id,
+        steering_hold_seconds=hold_seconds,
+        steering_hold_margin_seconds=margin_seconds,
+    )
+    entry = await _run_tm_op(
+        agent.task_manager,
+        agent.task_manager.append_history_entry,
+        task_id,
+        (
+            "Protocol 1 steering hold extended."
+            if not is_new_hold
+            else "Protocol 1 steering hold applied."
+        ),
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={
+            "event": STEERING_HOLD_APPLIED_EVENT,
+            "steer_id": decoded.steer_id,
+            "person_steering_id": decoded.person_steering_id,
+            "sender": decoded.sender_agent_id or decoded.sender_runtime,
+            "frame_issued_at": format_timestamp(session.frame_issued_at),
+            "frame_expires_at": (
+                format_timestamp(session.frame_expires_at)
+                if session.frame_expires_at is not None
+                else None
+            ),
+            "deadline_utc": format_timestamp(session.local_deadline),
+            "refreshed": not is_new_hold,
+        },
+    )
+    if entry is None:
+        if is_new_hold:
+            registry.clear_hold(
+                task_id,
+                person_steering_id=decoded.person_steering_id,
+                steer_id=decoded.steer_id,
+            )
+        raise DeliveryRefused("task_closed", task_id=task_id)
+
+    # C04: Only a brand-new hold emits immediate (and idle safe_point) task.account;
+    # a CG-1 extension refresh extends the deadline without duplicating accounts.
+    if is_new_hold:
+        await send_worker_task_account_best_effort(
+            agent,
+            task_info=task_info,
+            session=session,
+            stage_type="immediate",
+            logger=logger,
+        )
+        if not registry.is_turn_active(task_id) and not registry.tools_in_progress(task_id):
+            await send_worker_task_account_best_effort(
+                agent,
+                task_info=task_info,
+                session=session,
+                stage_type="safe_point",
+                note="Task idle between turns when hold arrived; paused at safe point.",
+                logger=logger,
+            )
+    return "hold_recorded" if is_new_hold else "hold_refreshed"
+
+
+async def _apply_steer_release(
+    agent: Any,
+    *,
+    task_info: Any,
+    decoded: DecodedTaskSteer,
+    logger: logging.Logger,
+) -> str:
+    """Apply a verified ``task.steer(release)``, waking any held worker and sending ``steering_seen`` (C04, C09)."""
+
+    from custom_agents.pending_work_runtime import schedule_pending_work
+    from custom_agents.worker_steering_hold import (
+        get_worker_hold_registry,
+        send_steering_seen_progress_best_effort,
+    )
+
+    task_id = task_info.task.task_id
+    if any(
+        (e.details or {}).get("event") == STEERING_RELEASE_APPLIED_EVENT
+        and (e.details or {}).get("steer_id") == decoded.steer_id
+        for e in (task_info.task.execution_history or [])
+    ):
+        return "duplicate_release"
+
+    registry = get_worker_hold_registry(agent)
+    # C04: Clear the matching person_steering_id session; legacy/direct release without
+    # person_steering_id clears all open holds on this task.
+    registry.clear_hold(
+        task_id,
+        person_steering_id=decoded.person_steering_id,
+        steer_id=decoded.steer_id,
+        clear_all_if_unspecified=decoded.person_steering_id is None,
+    )
+    entry = await _run_tm_op(
+        agent.task_manager,
+        agent.task_manager.append_history_entry,
+        task_id,
+        "Protocol 1 steering release applied.",
+        entry_type=TaskHistoryType.TASK_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={
+            "event": STEERING_RELEASE_APPLIED_EVENT,
+            "steer_id": decoded.steer_id,
+            "person_steering_id": decoded.person_steering_id,
+            "sender": decoded.sender_agent_id or decoded.sender_runtime,
+        },
+    )
+    if entry is None:
+        raise DeliveryRefused("task_closed", task_id=task_id)
+    await send_steering_seen_progress_best_effort(
+        agent,
+        task_info=task_info,
+        steer_id=decoded.steer_id,
+        summary="Steering hold released",
+        logger=logger,
+    )
+    schedule_pending_work(agent)
+    return "release_recorded"
+
+
+async def _record_hold_cleared_on_refusal(
+    agent: Any,
+    *,
+    task_id: str,
+    decoded: DecodedTaskSteer,
+) -> None:
+    """Persist release history if a hold was cleared before a guidance refusal so restarts agree (C02, C05)."""
+
+    with contextlib.suppress(Exception):
+        await _run_tm_op(
+            agent.task_manager,
+            agent.task_manager.append_history_entry,
+            task_id,
+            "Protocol 1 steering hold cleared by incoming steering guidance.",
+            entry_type=TaskHistoryType.TASK_EVENT,
+            importance=TaskHistoryImportance.NORMAL,
+            details={
+                "event": STEERING_RELEASE_APPLIED_EVENT,
+                "steer_id": f"clear:{decoded.steer_id}",
+                "person_steering_id": decoded.person_steering_id,
+                "sender": decoded.sender_agent_id or decoded.sender_runtime,
+                "reason": "guidance_cleared_hold_before_refusal",
+            },
+        )
+
+
 async def apply_protocol1_task_steer(
     agent: Any,
     *,
@@ -1250,18 +1430,28 @@ async def apply_protocol1_task_steer(
 ) -> str:
     """Apply a verified ``task.steer`` (``hold``, ``guidance``, or ``release``) to an admitted task.
 
-    Per C18 Option A (``plans/message_contract_plan.md`` Phase 3 scope):
-    - ``hold`` and ``release`` are accepted and recorded in task history (never dead-lettered),
-      without pausing execution until Phase 4 introduces bounded holds and ``task.account``.
-    - ``guidance`` enforces ``mid_turn_steering_enabled(agent)`` (C20(3)), verifies ``UA1_BLOBS``
-      attachments (C06), deduplicates by ``steer_id``, records guidance history, and wakes execution.
-    - A person's own guidance (source ``person_as_is`` from the team services' ``tasks.steer``)
-      goes to ``task_steering_runtime.apply_person_task_steer`` (Step 8 A3/C02): it answers the
-      task's waiting question when there is one, records its files on the request's conversation
-      turn, and a lead passes it on to the workers of its delegated subtasks.
+    Phase 4 Step 5 (11A.4, C02, C04, C05, C07, C13):
+    - ``hold`` records a bounded per-session hold in ``WorkerHoldRegistry``, persists its
+      timing fields in task history for restart recovery, and (for brand-new holds, never
+      CG-1 extension refreshes) emits ``task.account(immediate)`` plus ``safe_point`` when
+      the worker is idle between turns.
+    - ``release`` clears the matching hold session first, records history, emits a
+      ``task.progress(steering_seen=...)`` receipt, and schedules pending work.
+    - ``guidance`` on a **root task** (``parent_task_id is None``) with source
+      ``person_as_is`` from ``team_services`` routes through
+      ``task_steering_runtime.apply_person_task_steer`` and emits ``steering_seen``.
+    - ``guidance`` on a **subtask** (``parent_task_id`` set) clears any matching hold
+      FIRST before any refusal check, never routes to ``apply_person_task_steer`` (so
+      person steering never answers a worker's own waiting question), allows session
+      steering even when ``mid_turn_steering_enabled(agent)`` is off, verifies
+      ``UA1_BLOBS`` attachments, queues guidance, emits ``steering_seen``, and wakes work.
     """
 
     from custom_agents.pending_work_runtime import schedule_pending_work
+    from custom_agents.worker_steering_hold import (
+        get_worker_hold_registry,
+        send_steering_seen_progress_best_effort,
+    )
 
     _record_guidance_history, _saved_proactive_guidance, mid_turn_steering_enabled = (
         _resolve_task_steering_hooks()
@@ -1269,61 +1459,22 @@ async def apply_protocol1_task_steer(
 
     task_id = task_info.task.task_id
     if decoded.action_type == "hold":
-        if any(
-            (e.details or {}).get("event") == STEERING_HOLD_APPLIED_EVENT
-            and (e.details or {}).get("steer_id") == decoded.steer_id
-            for e in (task_info.task.execution_history or [])
-        ):
-            return "duplicate_hold"
-        entry = await _run_tm_op(
-            agent.task_manager,
-            agent.task_manager.append_history_entry,
-            task_id,
-            "Protocol 1 steering hold recorded (hold pause waits for Phase 4).",
-            entry_type=TaskHistoryType.TASK_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            details={
-                "event": STEERING_HOLD_APPLIED_EVENT,
-                "steer_id": decoded.steer_id,
-                "person_steering_id": decoded.person_steering_id,
-                "sender": decoded.sender_agent_id or decoded.sender_runtime,
-            },
-        )
-        if entry is None:
-            raise DeliveryRefused("task_closed", task_id=task_id)
-        return "hold_recorded"
+        return await _apply_steer_hold(agent, task_info=task_info, decoded=decoded, logger=logger)
 
     if decoded.action_type == "release":
-        if any(
-            (e.details or {}).get("event") == STEERING_RELEASE_APPLIED_EVENT
-            and (e.details or {}).get("steer_id") == decoded.steer_id
-            for e in (task_info.task.execution_history or [])
-        ):
-            return "duplicate_release"
-        entry = await _run_tm_op(
-            agent.task_manager,
-            agent.task_manager.append_history_entry,
-            task_id,
-            "Protocol 1 steering release recorded.",
-            entry_type=TaskHistoryType.TASK_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            details={
-                "event": STEERING_RELEASE_APPLIED_EVENT,
-                "steer_id": decoded.steer_id,
-                "person_steering_id": decoded.person_steering_id,
-                "sender": decoded.sender_agent_id or decoded.sender_runtime,
-            },
-        )
-        if entry is None:
-            raise DeliveryRefused("task_closed", task_id=task_id)
-        return "release_recorded"
+        return await _apply_steer_release(agent, task_info=task_info, decoded=decoded, logger=logger)
 
     # action_type == "guidance"
-    if decoded.guidance_source == PERSON_GUIDANCE_SOURCE and decoded.sender_is_team_services:
-        # A person's own message from tasks.steer (Step 8 A3): it may answer the task's
-        # question (C02), and a lead passes it on to its delegated subtasks.
+    is_subtask = bool(str(getattr(task_info.task, "parent_task_id", "") or "").strip())
+    if (
+        not is_subtask
+        and decoded.guidance_source == PERSON_GUIDANCE_SOURCE
+        and decoded.sender_is_team_services
+    ):
+        # A person's own message on a root task from tasks.steer: may answer the root task's
+        # waiting question, and emits steering_seen so 0-hold sessions move with_lead -> passed_on (C02, C07).
         person_guidance = _resolve_person_guidance_hook()
-        return await person_guidance(
+        outcome = await person_guidance(
             agent,
             task_info=task_info,
             decoded=decoded,
@@ -1331,7 +1482,38 @@ async def apply_protocol1_task_steer(
                 verify_and_keep_protocol1_steer_attachments, blob_store=blob_store, logger=logger
             ),
         )
-    if not mid_turn_steering_enabled(agent):
+        await send_steering_seen_progress_best_effort(
+            agent,
+            task_info=task_info,
+            steer_id=decoded.steer_id,
+            summary="Person steering applied",
+            logger=logger,
+        )
+        return outcome
+
+    registry = get_worker_hold_registry(agent)
+    cleared_holds: list[Any] = []
+    if is_subtask:
+        # C02: Subtask guidance clears any matching hold FIRST before any refusal check
+        # so a worker is never left stuck held after steering arrives.
+        cleared_holds = registry.clear_hold(
+            task_id,
+            person_steering_id=decoded.person_steering_id,
+            steer_id=decoded.steer_id,
+            clear_all_if_unspecified=(
+                decoded.person_steering_id is None
+                and decoded.guidance_source in {"person_as_is", "person_after_timeout"}
+            ),
+        )
+    was_held = bool(cleared_holds)
+    allow_without_mid_turn = is_subtask and (
+        was_held
+        or decoded.person_steering_id is not None
+        or decoded.guidance_source in {"person_as_is", "person_after_timeout"}
+    )
+    if not mid_turn_steering_enabled(agent) and not allow_without_mid_turn:
+        if was_held:
+            await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         logger.info(
             "Refused protocol 1 task.steer guidance because mid-turn steering is disabled for this agent. "
             "event=holder_task_steer_disabled agent_id=%s task_id=%s steer_id=%s",
@@ -1342,6 +1524,8 @@ async def apply_protocol1_task_steer(
         raise DeliveryRefused("task_closed", task_id=task_id)
     text = (decoded.guidance_text or "").strip()
     if not text:
+        if was_held:
+            await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_unknown", task_id=task_id)
     seen = getattr(agent, "_processed_task_steering_ids", None)
     if not isinstance(seen, set):
@@ -1349,16 +1533,23 @@ async def apply_protocol1_task_steer(
         agent._processed_task_steering_ids = seen
     _saved, saved_keys = _saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
+        if was_held:
+            schedule_pending_work(agent)
         return "duplicate_guidance"
 
-    verified_attachments = await verify_and_keep_protocol1_steer_attachments(
-        agent,
-        task_info,
-        decoded.attachments,
-        steer_id=decoded.steer_id,
-        blob_store=blob_store,
-        logger=logger,
-    )
+    try:
+        verified_attachments = await verify_and_keep_protocol1_steer_attachments(
+            agent,
+            task_info,
+            decoded.attachments,
+            steer_id=decoded.steer_id,
+            blob_store=blob_store,
+            logger=logger,
+        )
+    except DeliveryRefused:
+        if was_held:
+            await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
+        raise
     steering = TaskSteering(
         steering_id=decoded.steer_id,
         steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
@@ -1369,6 +1560,8 @@ async def apply_protocol1_task_steer(
         replied_message=decoded.replied_message,
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
+        person_steering_id=decoded.person_steering_id,
+        guidance_source=decoded.guidance_source,
     )
     recorded = await _record_guidance_history(agent, task_id, steering, applied=False)
     if not recorded:
@@ -1379,6 +1572,13 @@ async def apply_protocol1_task_steer(
         pending_map = {}
         agent._pending_proactive_task_steering = pending_map
     pending_map.setdefault(task_id, []).append(steering)
+    await send_steering_seen_progress_best_effort(
+        agent,
+        task_info=task_info,
+        steer_id=decoded.steer_id,
+        summary="Steering guidance received",
+        logger=logger,
+    )
     schedule_pending_work(agent)
     return "guidance_applied"
 
@@ -1675,6 +1875,11 @@ class Protocol1ControlCoordinator:
                     and isinstance(getattr(row, "custody_token", None), int)
                     and int(row.custody_token) >= 1
                 )
+                from custom_agents.worker_steering_hold import get_worker_hold_registry
+
+                # C09: Wake any safe-point steering hold wait immediately before stopping the task.
+                get_worker_hold_registry(agent).mark_stopped(decoded.task_id)
+
                 if awaiting_custody:
                     reply_target, reply_id = _reply_target_for_unconfirmed_stop(coordinator, task_info, row)
                     info_seq = int(getattr(task_info, "custody_sequence", 0) or 0)
