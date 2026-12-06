@@ -936,6 +936,17 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION,
     )
 
+    @model_validator(mode="after")
+    def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
+        from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+
+        if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
+            raise ValueError(
+                f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
+                "shorten them or pass large content by reference via attachment_ids (A<n>)."
+            )
+        return self
+
     def to_runtime_action(self) -> "DelegateTaskAction":
         target_named_agent_type = self.target_named_agent_type
         if self.manager_escalation is not None and not target_named_agent_type and not self.target_agent_name:
@@ -974,6 +985,17 @@ class ModelManagerEscalationAction(_ModelTurnSchemaBase):
         description="Task for TeamArchitect describing the decision, help, or result."
     )
     escalation: ManagerEscalationContext = Field(description="Escalation metadata.")
+
+    @model_validator(mode="after")
+    def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
+        from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+
+        if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
+            raise ValueError(
+                f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
+                "shorten them or pass large content by reference via attachment_ids (A<n>)."
+            )
+        return self
 
     def to_runtime_action(self) -> "DelegateTaskAction":
         return DelegateTaskAction(
@@ -1046,6 +1068,22 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
             raise ValueError("note may only be set when forward_subtask is specified.")
         if self.task is None and not self.forward_subtask:
             raise ValueError("task_response requires either task or forward_subtask.")
+        if self.forward_subtask:
+            # C22: Validate forward_subtask against the active agent's WorkLedger DURING the turn
+            # so unknown/open/non-forwardable labels return a structured tool error to the model
+            # immediately instead of failing later in outbox recovery.
+            from custom_tools.runtime_context import bound_task_id, get_agent_ref
+
+            active_agent = get_agent_ref()
+            if active_agent is not None:
+                from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+
+                resolve_forwarded_subtask_answer(
+                    active_agent,
+                    subtask_label=self.forward_subtask.strip(),
+                    current_task_id=bound_task_id(),
+                    note=self.note,
+                )
         return self
 
     def to_runtime_action(self) -> "TaskResponseAction":
@@ -1394,6 +1432,27 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
             raise ValueError("forward_subtask and note may only be set when action_type is task_response.")
         if self.note is not None and not self.forward_subtask:
             raise ValueError("note may only be set when forward_subtask is specified.")
+        if self.action_type == "delegate_task" and self.task is not None:
+            from custom_agents.protocol1_delegation import LONG_TEXT_MAX
+
+            if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:
+                raise ValueError(
+                    f"delegate_task instructions exceed {LONG_TEXT_MAX} characters; "
+                    "shorten them or pass large content by reference via attachment_ids (A<n>)."
+                )
+        if self.action_type == "task_response" and self.forward_subtask:
+            from custom_tools.runtime_context import bound_task_id, get_agent_ref
+
+            active_agent = get_agent_ref()
+            if active_agent is not None:
+                from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+
+                resolve_forwarded_subtask_answer(
+                    active_agent,
+                    subtask_label=self.forward_subtask.strip(),
+                    current_task_id=bound_task_id(),
+                    note=self.note,
+                )
         required_payload_fields_by_action_type = {
             "delegate_task": ("task",),
             "manager_escalation": ("task", "escalation"),

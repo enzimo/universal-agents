@@ -1544,13 +1544,70 @@ async def deliver_coordination_waits_for_subtask(
     return delivered
 
 
+def _pending_wire_attachments(
+    pending: Mapping[str, Any],
+    *,
+    worker_qid: str,
+) -> list[dict[str, Any]]:
+    """Collect every verified wire attachment and file-form answer blob ref from a pending delivery (C19)."""
+
+    wire_items: list[dict[str, Any]] = []
+    raw_text_file = pending.get("wire_text_file")
+    if isinstance(raw_text_file, Mapping):
+        wire_items.append(
+            {
+                "attachment_id": f"ans_file_{worker_qid}"[:64] if worker_qid else new_id("ans_file"),
+                "kind": "document",
+                "blob": dict(raw_text_file),
+                "caption": "Full answer text (file-form response)",
+            }
+        )
+    pending_atts = pending.get("wire_attachments")
+    if isinstance(pending_atts, list):
+        for item in pending_atts:
+            if isinstance(item, Mapping):
+                wire_items.append(dict(item))
+    return wire_items
+
+
+def _format_pending_guidance_text(pending: Mapping[str, Any], wire_items: Sequence[Mapping[str, Any]]) -> str:
+    """Build concise guidance text naming choices, inline text, decision, and attached file names (C19)."""
+
+    parts: list[str] = []
+    pending_choices = pending.get("selected_choice_ids")
+    if isinstance(pending_choices, list) and pending_choices:
+        parts.append(f"Selected choices: {', '.join(str(c) for c in pending_choices)}")
+    raw_text = str(pending.get("text") or "").strip()
+    if raw_text:
+        parts.append(raw_text)
+    decision = str(pending.get("decision") or "").strip()
+    if decision:
+        parts.append(f"Decision: {decision}")
+    if wire_items:
+        file_names: list[str] = []
+        for item in wire_items:
+            raw_blob = item.get("blob")
+            blob: Mapping[str, Any] = raw_blob if isinstance(raw_blob, Mapping) else {}
+            name = str(blob.get("name") or item.get("attachment_id") or "file").strip()
+            file_names.append(name)
+        parts.append(f"Attached files: {', '.join(file_names)}")
+    return "\n".join(parts).strip() or "Prior question answered while task was handed back."
+
+
 async def deliver_pending_mediation_answers_for_subtask(
     *,
     bridge: Any,
     subtask_id: str,
     holder_agent_id: str,
 ) -> int:
-    """Deliver any ``pending_delivery`` relay/coordination answers when ``subtask_id`` is claimed (C13)."""
+    """Deliver any ``pending_delivery`` relay/coordination answers when ``subtask_id`` is claimed (C13, C18, C19).
+
+    A pending entry exists only because custody was unclaimed after a handback, so the claiming
+    run never asked the old ``worker_question_id`` (even when the same agent ID claims again).
+    Always delivers as trusted guidance (``send_task_steer``) carrying all verified wire
+    attachments and any ``wire_text_file`` blob ref, and closes the wait ONLY AFTER the send
+    succeeds (C18, C19).
+    """
 
     from custom_agents.work_ledger import (
         LABEL_KIND_QUESTION,
@@ -1578,74 +1635,26 @@ async def deliver_pending_mediation_answers_for_subtask(
         worker_qid = str(meta.get("worker_question_id") or pending.get("question_id") or "").strip()
         lead_qid = str(meta.get("lead_question_id") or "").strip()
         root_tid = str(meta.get("root_task_id") or wait_row.task_id or "").strip()
-        original_sender = str(meta.get("fallback_worker_agent_id") or "").strip() or None
+        q_label = str(meta.get("worker_question_label") or worker_qid or "Q").strip()
         pending_kind = str(pending.get("kind") or "task_answer").strip()
 
         if pending_kind == "task_answer":
-            same_worker = not original_sender or original_sender == holder_agent_id
-            raw_text = str(pending.get("text") or "")
-            raw_text_file = pending.get("wire_text_file") if isinstance(pending.get("wire_text_file"), Mapping) else None
-            pending_atts = pending.get("wire_attachments")
-            raw_atts = (
-                tuple(dict(a) for a in pending_atts if isinstance(a, Mapping))
-                if isinstance(pending_atts, list)
-                else ()
-            )
-            pending_choices = pending.get("selected_choice_ids")
-            raw_choices = (
-                tuple(str(c) for c in pending_choices if isinstance(c, str))
-                if isinstance(pending_choices, list)
-                else ()
-            )
-            decision = str(pending.get("decision") or "").strip() or None
+            wire_items = _pending_wire_attachments(pending, worker_qid=worker_qid)
+            guidance_text = _format_pending_guidance_text(pending, wire_items)
             passed_from = str(pending.get("passed_on_from") or "").strip() or None
-            passed_msg = str(pending.get("passed_on_message_id") or "").strip() or None
-            if same_worker or not hasattr(bridge, "send_task_steer"):
-                await bridge.send_task_answer(
-                    recipient_agent_id=holder_agent_id,
-                    question_id=worker_qid,
-                    task_id=subtask_id,
-                    text=raw_text,
-                    wire_text_file=raw_text_file,
-                    wire_attachments=raw_atts,
-                    selected_choice_ids=raw_choices,
-                    decision=decision,
-                    passed_on_from=passed_from,
-                    passed_on_message_id=passed_msg,
-                )
-            else:
-                # Replacement worker does not have the old worker's question_id open (C13):
-                # deliver the pending answer as trusted lead guidance instead.
-                guidance_parts: list[str] = []
-                if raw_choices:
-                    guidance_parts.append(f"Selected choices: {', '.join(raw_choices)}")
-                if raw_text:
-                    guidance_parts.append(raw_text)
-                if decision:
-                    guidance_parts.append(f"Decision: {decision}")
-                guidance_text = "\n".join(guidance_parts).strip() or "Prior question answered while task was handed back."
-                await bridge.send_task_steer(
-                    holder_agent_id=holder_agent_id,
-                    task_id=subtask_id,
-                    steer_id=new_id("steer_med"),
-                    action_type="guidance",
-                    guidance_source="person" if passed_from == "person" else "lead",
-                    guidance_text=guidance_text,
-                )
+            await bridge.send_task_steer(
+                holder_agent_id=holder_agent_id,
+                task_id=subtask_id,
+                steer_id=new_id("steer_med"),
+                action_type="guidance",
+                guidance_source="person" if passed_from == "person" else "lead",
+                guidance_text=f"Answer for prior run's question {q_label}:\n{guidance_text}",
+                attachments=wire_items,
+            )
             wait_state = "resolved"
             label_state = "answered"
         else:
             reason = str(pending.get("reason") or "request_ended").strip()
-            same_worker = not original_sender or original_sender == holder_agent_id
-            if same_worker and worker_qid:
-                await bridge.send_question_closed(
-                    question_id=worker_qid,
-                    task_id=subtask_id,
-                    reason=reason,
-                    recipient_target="agent",
-                    recipient_id=holder_agent_id,
-                    deduplicate_unsent=True,
-                )
             wait_state = "expired" if reason == "expired" else "closed"
             label_state = wait_state
 
@@ -1676,27 +1685,29 @@ async def deliver_pending_mediation_answers_for_subtask(
     return delivered
 
 
-def consume_pending_mediation_answers_for_redispatch(
+def prepare_pending_mediation_answers_for_redispatch(
     agent: Any,
     *,
     subtask_id: str,
-) -> list[str]:
-    """Fold pending mediation answers into a redispatched task and close the prior worker's question (C13)."""
+) -> tuple[list[str], list[Any], list[str]]:
+    """Read-only step 1 of redispatch pending-answer folding (C18, C19).
+
+    Returns ``(fenced_context_lines, decoded_attachments, wait_ids_to_close)`` WITHOUT closing
+    any wait or label so a failed or retried redispatch publish never loses the pending answer
+    or its verified blob files. Call ``commit_pending_mediation_answers_for_redispatch`` only
+    after ``send_agent_outbound`` succeeds.
+    """
 
     from custom_agents.label_intent import work_ledger_for_agent
-    from custom_agents.work_ledger import (
-        LABEL_KIND_QUESTION,
-        WorkLedgerChanges,
-        WorkLedgerLabelStateUpdate,
-        WorkLedgerWaitClose,
-    )
+    from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 
     ledger = work_ledger_for_agent(agent)
     if ledger is None or not subtask_id:
-        return []
+        return [], [], []
     open_waits = ledger.list_waits(open_only=True)
     context_lines: list[str] = []
-    now_iso = _utc_now_iso()
+    extra_attachments: list[Any] = []
+    wait_ids: list[str] = []
     for wait_row in open_waits:
         if wait_row.wait_kind not in {RELAY_QUESTION_WAIT_KIND, COORDINATION_WAIT_KIND}:
             continue
@@ -1708,40 +1719,64 @@ def consume_pending_mediation_answers_for_redispatch(
         if wait_worker_tid != subtask_id:
             continue
         worker_qid = str(meta.get("worker_question_id") or pending.get("question_id") or "").strip()
-        lead_qid = str(meta.get("lead_question_id") or "").strip()
-        root_tid = str(meta.get("root_task_id") or wait_row.task_id or "").strip()
         q_label = str(meta.get("worker_question_label") or worker_qid or "Q").strip()
         pending_kind = str(pending.get("kind") or "task_answer").strip()
 
         if pending_kind == "task_answer":
-            parts: list[str] = []
-            raw_choices = pending.get("selected_choice_ids")
-            if isinstance(raw_choices, list) and raw_choices:
-                parts.append(f"Selected choices: {', '.join(str(c) for c in raw_choices)}")
-            raw_text = str(pending.get("text") or "").strip()
-            if raw_text:
-                parts.append(raw_text)
-            raw_dec = str(pending.get("decision") or "").strip()
-            if raw_dec:
-                parts.append(f"Decision: {raw_dec}")
-            body_text = "\n".join(parts).strip() or "(answer attached)"
+            wire_items = _pending_wire_attachments(pending, worker_qid=worker_qid)
+            if wire_items:
+                extra_attachments.extend(decode_protocol1_attachments(wire_items))
+            body_text = _format_pending_guidance_text(pending, wire_items)
             source = str(pending.get("passed_on_from") or "lead")
             context_lines.append(
                 f"Answer received from {sanitize_single_line_metadata(source, max_chars=32)} "
                 f"for prior worker's question {sanitize_single_line_metadata(q_label, max_chars=32)}:"
             )
             context_lines.append(render_fenced_message_content(body_text, label="PENDING MEDIATION ANSWER"))
-            wait_state = "resolved"
-            label_state = "answered"
         else:
             reason = str(pending.get("reason") or "request_ended").strip()
             context_lines.append(
                 f"Prior worker's question {sanitize_single_line_metadata(q_label, max_chars=32)} "
                 f"was closed ({sanitize_single_line_metadata(reason, max_chars=32)})."
             )
-            wait_state = "closed"
-            label_state = "closed"
+        wait_ids.append(wait_row.wait_id)
+    return context_lines, extra_attachments, wait_ids
 
+
+def commit_pending_mediation_answers_for_redispatch(
+    agent: Any,
+    *,
+    subtask_id: str,
+    wait_ids: Sequence[str],
+) -> int:
+    """Step 2 of redispatch pending-answer folding: close waits/labels AFTER publish succeeds (C18)."""
+
+    from custom_agents.label_intent import work_ledger_for_agent
+    from custom_agents.work_ledger import (
+        LABEL_KIND_QUESTION,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+        WorkLedgerWaitClose,
+    )
+
+    ledger = work_ledger_for_agent(agent)
+    target_ids = {str(wid).strip() for wid in wait_ids if str(wid).strip()}
+    if ledger is None or not subtask_id or not target_ids:
+        return 0
+    open_waits = ledger.list_waits(open_only=True)
+    closed_count = 0
+    now_iso = _utc_now_iso()
+    for wait_row in open_waits:
+        if wait_row.wait_id not in target_ids:
+            continue
+        meta = dict(wait_row.metadata or {})
+        pending = meta.get("pending_delivery")
+        pending_kind = str(pending.get("kind") or "task_answer").strip() if isinstance(pending, Mapping) else "task_answer"
+        worker_qid = str(meta.get("worker_question_id") or "").strip()
+        lead_qid = str(meta.get("lead_question_id") or "").strip()
+        root_tid = str(meta.get("root_task_id") or wait_row.task_id or "").strip()
+        wait_state = "resolved" if pending_kind == "task_answer" else "closed"
+        label_state = "answered" if pending_kind == "task_answer" else "closed"
         wait_closes = [WorkLedgerWaitClose(wait_id=wait_row.wait_id, state=wait_state, now=now_iso)]
         if lead_qid:
             wait_closes.append(WorkLedgerWaitClose(wait_id=f"question:{lead_qid}", state=wait_state, now=now_iso))
@@ -1764,7 +1799,8 @@ def consume_pending_mediation_answers_for_redispatch(
             ),
             durable=True,
         )
-    return context_lines
+        closed_count += 1
+    return closed_count
 
 
 async def cleanup_mediation_for_terminal_subtask(
@@ -1866,12 +1902,13 @@ __all__ = [
     "build_worker_need_question_body",
     "cleanup_mediation_for_terminal_subtask",
     "close_open_relays_for_subtask",
-    "consume_pending_mediation_answers_for_redispatch",
+    "commit_pending_mediation_answers_for_redispatch",
     "coordination_wait_id",
     "deliver_coordination_waits_for_subtask",
     "deliver_pending_mediation_answers_for_subtask",
     "is_direct_worker_credential_request_id",
     "link_coordination_wait_to_subtask",
+    "prepare_pending_mediation_answers_for_redispatch",
     "relay_wait_id",
     "relay_worker_question_to_person",
     "render_worker_need_context",

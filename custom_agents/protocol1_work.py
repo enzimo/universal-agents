@@ -112,6 +112,7 @@ from custom_agents.protocol1_custody_runtime import (
     Protocol1CustodyCoordinator,
 )
 from custom_agents.protocol1_delegation import (
+    LONG_TEXT_MAX,
     DecodedAgentTaskQuestion,
     DecodedCustodyConfirmed,
     DecodedCustodyMoved,
@@ -181,6 +182,7 @@ from custom_transport.protocol1.work_blobs import (
     encode_protocol1_attachment,
     encode_protocol1_notify_attachment,
     encode_root_request_text,
+    store_root_request_blob,
     encode_template_variant_blob,
     needs_answer_text_blob,
     normalize_blob_name,
@@ -200,7 +202,7 @@ _LOGGER = logging.getLogger(__name__)
 # Contract text bounds (contracts/messages/v1/schemas/common.schema.json).
 _SHORT_TEXT_MAX = 500
 _NOTE_TEXT_MAX = 2000
-_LONG_TEXT_MAX = 32768
+_LONG_TEXT_MAX = LONG_TEXT_MAX
 # Quiescence grace window for taken-over gone-lead consumer drains so late gateway outbox
 # retries addressed to the replaced lead still arrive and drain cleanly (F16 / CON-6).
 DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS = 65.0
@@ -7097,18 +7099,58 @@ async def dispatch_agent_protocol1_outbound(
             reply_id = str(getattr(agent, "id", "") or "").strip() or reply_route
         lifetime_seconds = int(ttl_seconds) if isinstance(ttl_seconds, (int, float)) and ttl_seconds >= 1 else None
         propagated_root_blob = getattr(meta, "root_request_blob_ref", None)
-        if not isinstance(propagated_root_blob, Mapping):
-            tm = getattr(agent, "task_manager", None)
-            get_info = getattr(tm, "get_task_info", None) if tm is not None else None
-            if callable(get_info):
-                for candidate_tid in (content.parent_task_id, root_task_id):
-                    if not candidate_tid:
-                        continue
-                    parent_info = get_info(candidate_tid)
-                    parent_blob = getattr(getattr(parent_info, "meta", None), "root_request_blob_ref", None)
+        root_info = None
+        tm = getattr(agent, "task_manager", None)
+        get_info = getattr(tm, "get_task_info", None) if tm is not None else None
+        if callable(get_info):
+            for candidate_tid in (content.parent_task_id, root_task_id):
+                if not candidate_tid:
+                    continue
+                candidate_info = get_info(candidate_tid)
+                if candidate_info is None:
+                    continue
+                if root_info is None and candidate_tid == root_task_id:
+                    root_info = candidate_info
+                if not isinstance(propagated_root_blob, Mapping):
+                    parent_blob = getattr(getattr(candidate_info, "meta", None), "root_request_blob_ref", None)
                     if isinstance(parent_blob, Mapping):
                         propagated_root_blob = dict(parent_blob)
-                        break
+        if not isinstance(propagated_root_blob, Mapping) and root_task_id:
+            # C21: Materialize work.root_request as root_request.json on first delegation from a short
+            # person_request/schedule_run root when UA1_BLOBS is available, caching the ref for reuse.
+            blob_cache = getattr(bridge, "_root_request_blob_cache", None)
+            if not isinstance(blob_cache, dict):
+                blob_cache = {}
+                try:
+                    bridge._root_request_blob_cache = blob_cache
+                except Exception:
+                    pass
+            cached = blob_cache.get(root_task_id)
+            if isinstance(cached, Mapping):
+                propagated_root_blob = dict(cached)
+            elif getattr(bridge, "_blob_store", None) is not None and root_info is not None:
+                root_task_obj = getattr(root_info, "task", None)
+                root_text = str(getattr(root_task_obj, "problem_statement", "") or "").strip()
+                if root_text:
+                    root_owner = blob_owner_from_authority(
+                        req_authority,
+                        schedule_run=schedule_run,
+                        fallback_agent_id=getattr(bridge, "agent_id", None) or getattr(agent, "id", None),
+                    )
+                    stored_ref = await store_root_request_blob(
+                        bridge._blob_store,
+                        owner=root_owner,
+                        instructions=root_text,
+                        replied_message=getattr(root_task_obj, "replied_message", None),
+                    )
+                    propagated_root_blob = dict(stored_ref)
+                    blob_cache[root_task_id] = dict(stored_ref)
+                    root_meta = getattr(root_info, "meta", None)
+                    if root_meta is not None and hasattr(root_meta, "root_request_blob_ref"):
+                        try:
+                            root_meta.root_request_blob_ref = dict(stored_ref)
+                        except Exception:
+                            pass
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -8521,6 +8563,16 @@ def build_agent_protocol1_work_bridge(
             else None
         )
         runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+        # C18: Deliver pending mediation answers BEFORE committing the claim replay so a
+        # transient publish failure lets JetStream redelivery retry instead of losing the answer.
+        if authoritative_holder and bridge_holder:
+            from custom_agents.worker_mediation import deliver_pending_mediation_answers_for_subtask
+
+            await deliver_pending_mediation_answers_for_subtask(
+                bridge=bridge_holder[0],
+                subtask_id=decoded.task_id,
+                holder_agent_id=authoritative_holder,
+            )
         if (
             authoritative_holder
             and runtime_store is not None
@@ -8528,7 +8580,7 @@ def build_agent_protocol1_work_bridge(
         ):
             from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
 
-            claim_status = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 runtime_store.commit_protocol1_replay_with_thread_changes,
                 team_id=team_id,
                 owner_agent_id=agent_id,
@@ -8542,25 +8594,7 @@ def build_agent_protocol1_work_bridge(
                     )
                 ),
             )
-            if bridge_holder:
-                from custom_agents.worker_mediation import deliver_pending_mediation_answers_for_subtask
-
-                await deliver_pending_mediation_answers_for_subtask(
-                    bridge=bridge_holder[0],
-                    subtask_id=decoded.task_id,
-                    holder_agent_id=authoritative_holder,
-                )
-            return claim_status
-        claim_status = await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
-        if authoritative_holder and bridge_holder:
-            from custom_agents.worker_mediation import deliver_pending_mediation_answers_for_subtask
-
-            await deliver_pending_mediation_answers_for_subtask(
-                bridge=bridge_holder[0],
-                subtask_id=decoded.task_id,
-                holder_agent_id=authoritative_holder,
-            )
-        return claim_status
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _handle_task_handback(
         decoded: DecodedTaskHandback,

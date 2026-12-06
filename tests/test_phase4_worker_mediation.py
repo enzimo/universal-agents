@@ -611,6 +611,7 @@ class _RecordingRelayBridge:
         self.sent_questions: list[dict[str, Any]] = []
         self.sent_answers: list[dict[str, Any]] = []
         self.sent_closes: list[dict[str, Any]] = []
+        self.sent_steers: list[dict[str, Any]] = []
 
     def _work_ledger(self) -> Any:
         return self._ledger
@@ -625,6 +626,10 @@ class _RecordingRelayBridge:
 
     async def send_question_closed(self, **kwargs: Any) -> dict[str, Any]:
         self.sent_closes.append(dict(kwargs))
+        return {"published": True}
+
+    async def send_task_steer(self, **kwargs: Any) -> dict[str, Any]:
+        self.sent_steers.append(dict(kwargs))
         return {"published": True}
 
 
@@ -811,22 +816,22 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
     assert len(pending_waits) == 1
     assert pending_waits[0].metadata["delivery_status"] == "pending_delivery"
 
-    # C06 + C13: Once the original worker re-claims the subtask, pending answer delivers directly
-    # with 0 lead turns (for a replacement worker, redispatch folds it in or steer delivers it).
+    # C06 + C13 + C19: Once a worker claims after handback (even the same agent ID!),
+    # pending answer delivers as trusted guidance steer (NEVER task.answer for the old question_id).
     delivered_on_claim = await deliver_pending_mediation_answers_for_subtask(
         bridge=reopened_bridge,
         subtask_id=worker_tid,
         holder_agent_id="worker-1",
     )
     assert delivered_on_claim == 1
-    assert len(reopened_bridge.sent_answers) == 1
-    fwd = reopened_bridge.sent_answers[0]
-    assert fwd["recipient_agent_id"] == "worker-1"
-    assert fwd["question_id"] == worker_qid
-    assert fwd["task_id"] == worker_tid
-    assert fwd["selected_choice_ids"] == ("opt_b",)
-    assert fwd["passed_on_from"] == "person"
-    assert fwd["passed_on_message_id"] == "msg-person-ans-1"
+    assert reopened_bridge.sent_answers == []
+    assert len(reopened_bridge.sent_steers) == 1
+    steer = reopened_bridge.sent_steers[0]
+    assert steer["holder_agent_id"] == "worker-1"
+    assert steer["task_id"] == worker_tid
+    assert steer["action_type"] == "guidance"
+    assert steer["guidance_source"] == "person"
+    assert "opt_b" in steer["guidance_text"]
     assert reopened_ledger.list_waits(open_only=True) == []
 
     # Late duplicate person answer after close is dropped cleanly with 0 extra sends.
@@ -840,7 +845,8 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
         sender_is_gateway=True,
     )
     assert handled_late is True
-    assert len(reopened_bridge.sent_answers) == 1
+    assert reopened_bridge.sent_answers == []
+    assert len(reopened_bridge.sent_steers) == 1
 
 
 @pytest.mark.asyncio
@@ -1297,7 +1303,8 @@ async def test_coordination_wait_link_delivers_on_subtask_arrival_survives_resta
     assert len(pending_coord) == 1
     assert pending_coord[0].metadata["delivery_status"] == "pending_delivery"
 
-    # Once S2 is claimed again by its original worker, S1's file-form answer is delivered by reference.
+    # C19: Once S2 is claimed again after handback, S1's file-form answer delivers via guidance steer
+    # carrying the verified text_file blob ref as an attachment (never task.answer for old question_id).
     bridge_claimed = _RecordingRelayBridge(
         ledger=reopened_ledger,
         thread_store=thread_store,
@@ -1311,12 +1318,14 @@ async def test_coordination_wait_link_delivers_on_subtask_arrival_survives_resta
         holder_agent_id="worker-asker-1",
     )
     assert count == 1
-    assert len(bridge_claimed.sent_answers) == 1
-    fwd = bridge_claimed.sent_answers[0]
-    assert fwd["recipient_agent_id"] == "worker-asker-1"
-    assert fwd["wire_text_file"] == text_file_ref
-    assert fwd["passed_on_from"] == "lead"
-    assert fwd["passed_on_message_id"] == "msg-s1-file-done"
+    assert bridge_claimed.sent_answers == []
+    assert len(bridge_claimed.sent_steers) == 1
+    steer = bridge_claimed.sent_steers[0]
+    assert steer["holder_agent_id"] == "worker-asker-1"
+    assert steer["action_type"] == "guidance"
+    assert steer["guidance_source"] == "lead"
+    assert len(steer["attachments"]) == 1
+    assert steer["attachments"][0]["blob"] == text_file_ref
     assert reopened_ledger.list_waits(open_only=True) == []
 
     # Failure path: when dependency subtask S1 fails, linked coordination waiter receives question.closed.
@@ -1365,19 +1374,27 @@ async def test_c13_redispatch_consumes_pending_answer_and_replacement_claim_uses
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C13: Person answer arriving during handback is folded into redispatch or steered to replacement worker."""
+    """C13 + C18 + C19: Two-step redispatch preserves pending answer + files across publish retries; claim uses guidance."""
+
+    import base64
+    import hashlib
 
     from custom_agents.worker_mediation import (
-        consume_pending_mediation_answers_for_redispatch,
+        commit_pending_mediation_answers_for_redispatch,
         deliver_pending_mediation_answers_for_subtask,
+        prepare_pending_mediation_answers_for_redispatch,
         relay_worker_question_to_person,
         try_forward_relayed_task_answer,
     )
     from storage.team_custody_repository import STATE_HANDED_BACK
 
+    def _b64sha(data: bytes) -> str:
+        return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
 
-    # Path A: Redispatch consumes pending answer into fenced context and closes old question_id.
+    # Path A (C18 + C19): Two-step redispatch carries file-form answer + wire attachment,
+    # survives a failed first publish attempt, and closes waits only on commit after publish succeeds.
     db1 = tmp_path / "c13_redispatch.db"
     root_tid = "task-root-relay-1"
     worker_tid = "task-sub-relay-1"
@@ -1391,33 +1408,60 @@ async def test_c13_redispatch_consumes_pending_answer_and_replacement_claim_uses
     await relay_worker_question_to_person(
         lead1, relay_question_label="Q1", current_task_id=root_tid, lead_question_id="q-lead-c13-a"
     )
+    file_blob = {
+        "sha256": _b64sha(b"Long person answer body"),
+        "size": 23,
+        "media_type": "text/plain",
+        "name": "person_answer.txt",
+    }
+    att_wire = {
+        "attachment_id": "att_person_spec",
+        "kind": "document",
+        "blob": {
+            "sha256": _b64sha(b"PDF spec"),
+            "size": 8,
+            "media_type": "application/pdf",
+            "name": "spec.pdf",
+        },
+    }
     verified = _make_fake_verified_answer(
         lead_question_id="q-lead-c13-a",
         root_task_id=root_tid,
         text="Proceed with EU-West",
         selected_choice_ids=["opt_a"],
     )
+    verified.raw["body"]["text_file"] = file_blob
+    verified.raw["body"]["attachments"] = [att_wire]
     assert await try_forward_relayed_task_answer(
         bridge=bridge1, verified=verified, custody_repo=custody_hb, sender_is_gateway=True
     )
-    lines = consume_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid)
-    rendered = "\n".join(lines)
+
+    # Attempt 1: prepare does NOT close waits (simulate send_agent_outbound failing on attempt 1).
+    lines1, atts1, wait_ids1 = prepare_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid)
+    assert len(wait_ids1) == 1
+    assert len(atts1) == 2
+    assert {a.filename for a in atts1} == {"person_answer.txt", "spec.pdf"}
+    assert len(ledger1.list_waits(open_only=True)) >= 1  # Still open after failed publish!
+
+    # Attempt 2 (retry): prepare still sees the exact same pending answer + files!
+    lines2, atts2, wait_ids2 = prepare_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid)
+    assert lines2 == lines1
+    assert [a.filename for a in atts2] == [a.filename for a in atts1]
+    rendered = "\n".join(lines2)
     assert "<<<BEGIN PENDING MEDIATION ANSWER>>>" in rendered
     assert "Proceed with EU-West" in rendered
     assert "opt_a" in rendered
+    assert "spec.pdf" in rendered
+
+    # Commit after publish succeeds -> closes waits once, idempotently.
+    assert commit_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid, wait_ids=wait_ids2) == 1
+    assert commit_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid, wait_ids=wait_ids2) == 0
     assert ledger1.list_waits(open_only=True) == []
 
-    # Path B: Replacement worker claims directly without redispatch consuming first -> gets guidance steer.
+    # Path B (C19): Same agent ID reclaiming directly after handback ALSO gets guidance steer (never old task.answer).
     db2 = tmp_path / "c13_steer.db"
     ledger2 = _seed_relayed_worker_question_ledger(db2)
-    steers: list[dict[str, Any]] = []
     bridge2 = _RecordingRelayBridge(ledger=ledger2, thread_store=thread_store, team_custody_repo=custody_hb)
-
-    async def _send_steer(**kwargs: Any) -> dict[str, Any]:
-        steers.append(dict(kwargs))
-        return {"published": True}
-
-    bridge2.send_task_steer = _send_steer  # type: ignore[attr-defined]
     lead2 = _fake_lead_for_mediation(ledger2, bridge2)
     await relay_worker_question_to_person(
         lead2, relay_question_label="Q1", current_task_id=root_tid, lead_question_id="q-lead-c13-b"
@@ -1425,18 +1469,20 @@ async def test_c13_redispatch_consumes_pending_answer_and_replacement_claim_uses
     verified2 = _make_fake_verified_answer(
         lead_question_id="q-lead-c13-b", root_task_id=root_tid, text="Use US-East", selected_choice_ids=["opt_b"]
     )
+    verified2.raw["body"]["attachments"] = [att_wire]
     assert await try_forward_relayed_task_answer(
         bridge=bridge2, verified=verified2, custody_repo=custody_hb, sender_is_gateway=True
     )
     count = await deliver_pending_mediation_answers_for_subtask(
-        bridge=bridge2, subtask_id=worker_tid, holder_agent_id="worker-replacement-2"
+        bridge=bridge2, subtask_id=worker_tid, holder_agent_id="worker-1"
     )
     assert count == 1
     assert bridge2.sent_answers == []
-    assert len(steers) == 1
-    assert steers[0]["holder_agent_id"] == "worker-replacement-2"
-    assert steers[0]["action_type"] == "guidance"
-    assert "Use US-East" in steers[0]["guidance_text"]
+    assert len(bridge2.sent_steers) == 1
+    assert bridge2.sent_steers[0]["holder_agent_id"] == "worker-1"
+    assert bridge2.sent_steers[0]["action_type"] == "guidance"
+    assert "Use US-East" in bridge2.sent_steers[0]["guidance_text"]
+    assert bridge2.sent_steers[0]["attachments"] == [att_wire]
     assert ledger2.list_waits(open_only=True) == []
 
 
@@ -1471,7 +1517,9 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
     bridge = _RecordingRelayBridge(ledger=ledger, thread_store=thread_store)
 
     completed_tasks: list[str] = []
+    scheduled_aar_batches: list[Any] = []
     marked_records: list[tuple[str, str]] = []
+    fake_batch = SimpleNamespace(batch_id="aar-batch-c20")
 
     class _DirectOps:
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -1489,7 +1537,8 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
         runtime_state_store=ledger._repository,
         operations_runtime=_DirectOps(),
         get_turn_action_record=lambda rid: record if rid == "act-c14-1" else None,
-        complete_task=lambda tid, _ts: completed_tasks.append(tid),
+        complete_task=lambda tid, _ts: (completed_tasks.append(tid), [fake_batch])[1],
+        get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in completed_tasks else None,
         mark_turn_action_record=lambda rid, **kw: marked_records.append((rid, str(kw.get("status")))),
     )
     async def _identity_defaults(content: Any, _incoming: Any) -> Any:
@@ -1497,6 +1546,9 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
 
     async def _none_async(**_kw: Any) -> Any:
         return None
+
+    async def _schedule_aar(batch: Any) -> None:
+        scheduled_aar_batches.append(batch)
 
     fake_lead = SimpleNamespace(
         id="lead-1",
@@ -1516,6 +1568,7 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
         _parsed_comms_routing_snapshot=lambda _msg, _hdr: {},
         _validate_outbound_request_routing=lambda **_kw: None,
         _suppress_post_activation_plan_bypass=_none_async,
+        _schedule_after_action_report_batch_review=_schedule_aar,
     )
 
     relay_action = TaskQueryAction(
@@ -1563,6 +1616,7 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
         incoming_meta=esc_meta,
     )
     assert completed_tasks == [worker_qid]
+    assert scheduled_aar_batches == [fake_batch]
     assert marked_records[-1] == ("act-c14-1", "completed")
     assert len(bridge.sent_questions) == 1
     assert bridge.sent_answers == []
@@ -1622,7 +1676,8 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
             runtime_state_store=coord_ledger._repository,
             operations_runtime=_DirectOps(),
             get_turn_action_record=lambda rid: coord_record if rid == "act-c14-2" else None,
-            complete_task=lambda tid, _ts: coord_completed.append(tid),
+            complete_task=lambda tid, _ts: (coord_completed.append(tid), [fake_batch])[1],
+            get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in coord_completed else None,
             mark_turn_action_record=lambda _rid, **_kw: None,
         ),
         _logger=logging.getLogger("test_c14"),

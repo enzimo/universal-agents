@@ -1358,6 +1358,25 @@ async def _record_delegation_before_publish(
     )
 
 
+async def _complete_escalation_task_for_mediation(agent: Any, task_id: str) -> None:
+    """Complete a lead's synthetic worker-escalation task through ``run_complete_task`` (C14, C20)."""
+
+    from custom_agents.task_terminalization_runtime import run_complete_task
+
+    timestamp = datetime.now(timezone.utc).isoformat()
+    outcome = await run_complete_task(
+        agent,
+        task_id,
+        timestamp,
+        post_write_event="mediation_escalation_complete_post_write_error",
+        custody_moved_event="mediation_escalation_complete_custody_moved",
+    )
+    schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+    if callable(schedule_aar):
+        for batch in outcome.aar_batches:
+            await schedule_aar(batch)
+
+
 async def _execute_turn_action_record(
     self,
     *,
@@ -1852,14 +1871,11 @@ async def _execute_turn_action_record(
                 note=str(content.message or "").strip() or None,
                 lead_question_id=content.task_query_id,
             )
-            # C14: Finish the lead's synthetic worker-escalation task cleanly through the
-            # terminalization engine without sending a duplicate escalation task.answer.
+            # C14 + C20: Finish the lead's synthetic worker-escalation task through run_complete_task
+            # (handling post-save recovery, custody-moved check, and AAR batch review) without sending
+            # a duplicate escalation task.answer.
             if esc_meta is not None and isinstance(incoming_content, Task):
-                await self.task_manager.operations_runtime.run(
-                    self.task_manager.complete_task,
-                    incoming_content.task_id,
-                    datetime.now(timezone.utc).isoformat(),
-                )
+                await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
             await self.task_manager.operations_runtime.run(
                 self.task_manager.mark_turn_action_record,
                 record_id,
@@ -1905,14 +1921,11 @@ async def _execute_turn_action_record(
                     current_task_id=current_tid,
                     note=note,
                 )
-            # C14: Finish the lead's synthetic worker-escalation task cleanly through the
-            # terminalization engine without sending a duplicate escalation task.answer.
+            # C14 + C20: Finish the lead's synthetic worker-escalation task through run_complete_task
+            # (handling post-save recovery, custody-moved check, and AAR batch review) without sending
+            # a duplicate escalation task.answer.
             if esc_meta is not None and isinstance(incoming_content, Task):
-                await self.task_manager.operations_runtime.run(
-                    self.task_manager.complete_task,
-                    incoming_content.task_id,
-                    datetime.now(timezone.utc).isoformat(),
-                )
+                await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
             await self.task_manager.operations_runtime.run(
                 self.task_manager.mark_turn_action_record,
                 record_id,

@@ -703,3 +703,204 @@ def test_forward_subtask_passes_file_form_answer_and_artifacts_by_reference_and_
     assert rendered_short == "Approved and forwarded:\n\nQ4 net margin: 24.5%."
 
 
+# ---------------------------------------------------------------------------
+# Critiques C21 & C22 regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c21_short_person_request_materializes_root_request_blob_on_first_delegation_and_reuses_it() -> None:
+    """C21: Short person_request root stores root_request.json on first delegation; worker gets fenced Root Request."""
+
+    import base64
+    import hashlib
+
+    from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader
+    from custom_transport.protocol1.work_blobs import decode_root_request_blob
+
+    stored_blobs: dict[str, bytes] = {}
+    put_calls = 0
+
+    class _MemBlobStore:
+        async def put(self, data: bytes, *, media_type: str, owner: Any, name: str) -> dict[str, Any]:
+            nonlocal put_calls
+            put_calls += 1
+            sha = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            stored_blobs[sha] = data
+            return {"sha256": sha, "size": len(data), "media_type": media_type, "name": name}
+
+        async def get(self, ref: dict[str, Any], *, max_bytes: int | None = None) -> bytes:
+            _ = max_bytes
+            return stored_blobs[ref["sha256"]]
+
+    blobs = _MemBlobStore()
+    sent_delegations: list[dict[str, Any]] = []
+
+    async def _send_del(**kwargs: Any) -> dict[str, Any]:
+        sent_delegations.append(dict(kwargs))
+        return {"published": True}
+
+    root_meta = MessageMeta(
+        gateway_context=GatewayContext(delivery_ref="dr_short_1", canonical_user_id="alice")
+    )
+    root_info = SimpleNamespace(
+        task=Task(
+            task_id="root-short-1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Compare EU and US Q4 revenue.",
+        ),
+        meta=root_meta,
+    )
+    bridge = SimpleNamespace(
+        agent_id="lead-1",
+        team_id="team-1",
+        _blob_store=blobs,
+        send_delegated_task_request=_send_del,
+    )
+    lead = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        _protocol1_work_bridge=bridge,
+        task_manager=SimpleNamespace(
+            get_task_info=lambda tid: root_info if tid == "root-short-1" else None,
+            resolve_root_task_id=lambda _tid: "root-short-1",
+        ),
+        named_agent_type_queue_map={"researcher": "team-1_researcher"},
+    )
+
+    # First delegation materializes root_request.json in UA1_BLOBS and attaches it as work.root_request.
+    sub1 = Task(
+        task_id="sub-1",
+        parent_task_id="root-short-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Fetch EU Q4 revenue.",
+    )
+    sub_meta = MessageMeta(to_named_agent_type="researcher")
+    sub_hdr = MessageHeader(
+        message_id="msg-sub-1",
+        from_agent_id="lead-1",
+        to_routing_path="team-1_researcher",
+        response_routing_key="lead-1",
+    )
+    assert await dispatch_agent_protocol1_outbound(
+        lead,
+        envelope=SimpleNamespace(msg_content=sub1, msg_meta=sub_meta, msg_header=sub_hdr),  # type: ignore[arg-type]
+        routing_key="team-1_researcher",
+    )
+    assert put_calls == 1
+    ref1 = sent_delegations[0]["root_request_blob_ref"]
+    assert ref1 is not None
+    decoded_text, _ = await decode_root_request_blob(blobs, ref1)  # type: ignore[arg-type]
+    assert decoded_text == "Compare EU and US Q4 revenue."
+    assert root_meta.root_request_blob_ref == ref1
+
+    # Second delegation reuses the cached root_request_blob_ref with ZERO extra blob uploads.
+    sub2 = Task(
+        task_id="sub-2",
+        parent_task_id="root-short-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Fetch US Q4 revenue.",
+    )
+    assert await dispatch_agent_protocol1_outbound(
+        lead,
+        envelope=SimpleNamespace(msg_content=sub2, msg_meta=MessageMeta(to_named_agent_type="researcher"), msg_header=sub_hdr),  # type: ignore[arg-type]
+        routing_key="team-1_researcher",
+    )
+    assert put_calls == 1
+    assert sent_delegations[1]["root_request_blob_ref"] == ref1
+
+
+def test_c22_oversized_delegation_and_open_forward_subtask_fail_during_turn_validation(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C22: Oversized delegate_task and bad forward_subtask raise ValidationError in-turn, not in outbox recovery."""
+
+    from pydantic import ValidationError
+
+    from custom_agents.structured_llm_messages import (
+        FireworksModelAgentTurnDecision,
+        ModelAgentTurnDecision,
+    )
+    from custom_agents.work_ledger import (
+        LABEL_KIND_SUBTASK,
+        WorkLedger,
+        WorkLedgerChanges,
+        WorkLedgerLabelAllocation,
+        WorkLedgerTaskUpsert,
+    )
+    from custom_tools.runtime_context import get_agent_ref, set_agent_ref, task_work
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    # 1. Oversized delegate_task fails inside ModelAgentTurnDecision & FireworksModelAgentTurnDecision validation.
+    oversized = "z" * (LONG_TEXT_MAX + 1)
+    for model_cls in (ModelAgentTurnDecision, FireworksModelAgentTurnDecision):
+        with pytest.raises(ValidationError, match="attachment_ids"):
+            model_cls.model_validate(
+                {
+                    "actions": [
+                        {
+                            "action_type": "delegate_task",
+                            "target_named_agent_type": "researcher",
+                            "task": {"problem_statement": oversized},
+                        }
+                    ],
+                    "summary_for_history": "Delegated",
+                }
+            )
+
+    # 2. forward_subtask naming an open subtask fails inside turn validation when agent+task are bound.
+    repo = create_runtime_state_repository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c22_turn.db")))
+    )
+    ledger = WorkLedger(repository=repo, team_id="team-1", owner_agent_id="lead-1")
+    now = datetime.now(timezone.utc).isoformat()
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="root-1",
+                    root_task_id="root-1",
+                    person_ref="person:alice",
+                    state="open",
+                    now=now,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root-1",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-still-open",
+                    summary="Still running",
+                    now=now,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    fake_lead = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=repo),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+    prev_agent = get_agent_ref()
+    try:
+        set_agent_ref(fake_lead)
+        with task_work("root-1"):
+            with pytest.raises(ValidationError, match="still open"):
+                ModelAgentTurnDecision.model_validate(
+                    {
+                        "actions": [{"action_type": "task_response", "forward_subtask": "S1"}],
+                        "summary_for_history": "Forwarded S1",
+                    }
+                )
+    finally:
+        set_agent_ref(prev_agent)
+
+
+
