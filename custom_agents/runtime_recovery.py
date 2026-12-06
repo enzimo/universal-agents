@@ -1799,6 +1799,15 @@ async def _transition_recovered_tasks(
     """Apply post-restore state transitions to recovered tasks (all at startup, or only ``task_ids`` on live adoption)."""
 
     from custom_agents.task_manager import mark_protocol1_stale_on_confirm
+    from custom_agents.worker_steering_hold import (
+        attach_hold_registry_to_task_manager,
+        record_local_hold_timeout_history,
+        resolve_worker_hold_timing,
+        schedule_hold_deadline_wakeup,
+    )
+
+    hold_registry = attach_hold_registry_to_task_manager(agent)
+    hold_seconds, hold_margin_seconds = resolve_worker_hold_timing(agent)
 
     scope = set(task_ids) if task_ids is not None else None
     now_ts = _recovery_now(agent).isoformat()
@@ -1817,6 +1826,29 @@ async def _transition_recovered_tasks(
             agent.task_manager.is_terminal_state, task_info.state
         ):
             continue
+        # C05 + C28: Rebuild any persisted steering holds and closed-session markers
+        # before recovered tasks are re-queued so held workers stay paused until
+        # released or their local hold deadline expires.
+        hold_registry.rebuild_holds_from_history(
+            task_id=task_id,
+            history=task_info.task.execution_history or (),
+            steering_hold_seconds=hold_seconds,
+            steering_hold_margin_seconds=hold_margin_seconds,
+        )
+        for active_hold in hold_registry.active_sessions(task_id):
+            schedule_hold_deadline_wakeup(
+                agent,
+                task_id=task_id,
+                deadline=active_hold.local_deadline,
+            )
+        if hold_registry.is_timed_out_locally(task_id):
+            unnotified = hold_registry.consume_unnotified_local_timeouts(task_id)
+            if unnotified:
+                await record_local_hold_timeout_history(
+                    agent,
+                    task_id=task_id,
+                    sessions=unnotified,
+                )
         # The supervisor can stop us after another tool has moved this task
         # into a wait, or after recovery has re-queued it. Its saved state
         # does not tell us whether it asked for a restart.

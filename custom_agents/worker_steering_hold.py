@@ -40,7 +40,7 @@ import threading
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence, cast
 
 from strands.hooks import (
     AfterToolCallEvent,
@@ -316,6 +316,7 @@ class WorkerHoldRegistry:
         self._clock = clock
         self._lock = threading.RLock()
         self._sessions: dict[str, dict[str, ActiveHoldSession]] = {}
+        self._closed_sessions: dict[str, set[str]] = {}
         self._stopped_tasks: set[str] = set()
         self._active_turns: set[str] = set()
         self._tools_in_progress: dict[str, dict[str, str]] = {}
@@ -323,8 +324,39 @@ class WorkerHoldRegistry:
         self._account_sequences: dict[str, int] = {}
         self._progress_sequences: dict[str, int] = {}
         self._last_steering_seen: dict[str, str] = {}
+        self._deadline_handles: dict[str, list[asyncio.TimerHandle]] = {}
         self._sync_waiters: dict[str, set[threading.Event]] = {}
         self._async_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+
+    def _cancel_deadline_handles_locked(self, task_id: str) -> None:
+        handles = self._deadline_handles.pop(task_id, None)
+        if not handles:
+            return
+        for handle in handles:
+            with contextlib.suppress(Exception):
+                handle.cancel()
+
+    def register_deadline_handle(self, task_id: str, handle: asyncio.TimerHandle) -> None:
+        with self._lock:
+            self._deadline_handles.setdefault(task_id, []).append(handle)
+
+    def is_session_closed(self, task_id: str, person_steering_id: Optional[str]) -> bool:
+        """Whether ``person_steering_id`` was already released or guided on ``task_id`` (C27)."""
+
+        cleaned = str(person_steering_id or "").strip()
+        if not cleaned:
+            return False
+        with self._lock:
+            return cleaned in self._closed_sessions.get(task_id, ())
+
+    def mark_session_closed(self, task_id: str, person_steering_id: Optional[str]) -> None:
+        """Remember ``person_steering_id`` as closed on ``task_id`` so late refresh holds are ignored (C27)."""
+
+        cleaned = str(person_steering_id or "").strip()
+        if not cleaned:
+            return
+        with self._lock:
+            self._closed_sessions.setdefault(task_id, set()).add(cleaned)
 
     @staticmethod
     def _session_key(person_steering_id: Optional[str], steer_id: str) -> str:
@@ -364,12 +396,14 @@ class WorkerHoldRegistry:
         steering_hold_seconds: int = DEFAULT_STEERING_HOLD_SECONDS,
         steering_hold_margin_seconds: int = DEFAULT_STEERING_HOLD_MARGIN_SECONDS,
         explicit_deadline: Optional[datetime] = None,
-    ) -> tuple[ActiveHoldSession, bool]:
-        """Record a new hold or extend an existing session's deadline (C04, C13).
+    ) -> tuple[Optional[ActiveHoldSession], bool]:
+        """Record a new hold or extend an existing session's deadline (C04, C13, C27).
 
         Returns ``(session, is_new_hold)``. A CG-1 extension refresh carrying the same
         ``person_steering_id`` returns ``is_new_hold=False`` so callers never emit
-        duplicate ``immediate`` or ``safe_point`` ``task.account`` frames.
+        duplicate ``immediate`` or ``safe_point`` ``task.account`` frames. If
+        ``person_steering_id`` was already closed by an earlier release or guidance
+        (C27), returns ``(None, False)`` without re-holding the task.
         """
 
         cleaned_ps = str(person_steering_id or "").strip() or None
@@ -388,6 +422,8 @@ class WorkerHoldRegistry:
             )
         )
         with self._lock:
+            if cleaned_ps is not None and cleaned_ps in self._closed_sessions.get(task_id, ()):
+                return None, False
             task_sessions = self._sessions.setdefault(task_id, {})
             existing = task_sessions.get(session_key)
             if existing is not None:
@@ -423,12 +459,15 @@ class WorkerHoldRegistry:
         person_steering_id: Optional[str] = None,
         steer_id: Optional[str] = None,
         clear_all_if_unspecified: bool = False,
+        mark_closed: bool = True,
     ) -> list[ActiveHoldSession]:
-        """Clear matching hold session(s) on ``task_id`` and wake waiters (C04, C09)."""
+        """Clear matching hold session(s) on ``task_id``, remember closed sessions (C27), and wake waiters (C04, C09)."""
 
         cleaned_ps = str(person_steering_id or "").strip() or None
         cleaned_steer = str(steer_id or "").strip() or None
         with self._lock:
+            if mark_closed and cleaned_ps is not None:
+                self._closed_sessions.setdefault(task_id, set()).add(cleaned_ps)
             task_sessions = self._sessions.get(task_id)
             if not task_sessions:
                 return []
@@ -452,21 +491,34 @@ class WorkerHoldRegistry:
                 ]
                 for key in keys:
                     removed.append(task_sessions.pop(key))
+            if mark_closed:
+                for sess in removed:
+                    if sess.person_steering_id:
+                        self._closed_sessions.setdefault(task_id, set()).add(
+                            sess.person_steering_id
+                        )
             if not task_sessions:
                 self._sessions.pop(task_id, None)
                 self._held_actions.pop(task_id, None)
+                self._cancel_deadline_handles_locked(task_id)
             if removed:
                 self._wake_waiters_locked(task_id)
             return removed
 
     def clear_all_for_task(self, task_id: str) -> None:
-        """Drop all hold state for a completed or closed task and wake any waiters."""
+        """Drop all per-task state on terminalization/archive and wake any waiters (C28)."""
 
         with self._lock:
             self._sessions.pop(task_id, None)
+            self._closed_sessions.pop(task_id, None)
             self._tools_in_progress.pop(task_id, None)
             self._held_actions.pop(task_id, None)
             self._active_turns.discard(task_id)
+            self._stopped_tasks.discard(task_id)
+            self._account_sequences.pop(task_id, None)
+            self._progress_sequences.pop(task_id, None)
+            self._last_steering_seen.pop(task_id, None)
+            self._cancel_deadline_handles_locked(task_id)
             self._wake_waiters_locked(task_id)
 
     def mark_stopped(self, task_id: str) -> None:
@@ -757,6 +809,7 @@ class WorkerHoldRegistry:
 
         with self._lock:
             self._sessions.pop(task_id, None)
+            self._closed_sessions.pop(task_id, None)
             self._held_actions.pop(task_id, None)
             for entry in history or ():
                 details = getattr(entry, "details", None)
@@ -785,8 +838,9 @@ class WorkerHoldRegistry:
                         steering_hold_margin_seconds=steering_hold_margin_seconds,
                         explicit_deadline=explicit_deadline,
                     )
-                    # Immediate account was already sent before restart (or is idempotent in outbox).
-                    session.immediate_account_sent = True
+                    if session is not None:
+                        # Immediate account was already sent before restart (or is idempotent in outbox).
+                        session.immediate_account_sent = True
                 elif event_name == STEERING_RELEASE_APPLIED_EVENT:
                     ps_id = str(details.get("person_steering_id") or "").strip() or None
                     rel_steer_id = str(details.get("steer_id") or "").strip() or None
@@ -821,11 +875,23 @@ class WorkerHoldRegistry:
             return self.all_sessions(task_id)
 
 
+def _clock_for_agent(agent: Any) -> Callable[[], datetime]:
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge_clock = getattr(bridge, "_clock", None) if bridge is not None else None
+    if callable(bridge_clock):
+        return cast(Callable[[], datetime], bridge_clock)
+    return utc_now
+
+
 def get_worker_hold_registry(agent: Any) -> WorkerHoldRegistry:
     """Return the per-agent ``WorkerHoldRegistry``, creating it on first use."""
 
     existing = getattr(agent, "_worker_hold_registry", None)
     if isinstance(existing, WorkerHoldRegistry):
+        if existing._clock is utc_now:
+            agent_clock = _clock_for_agent(agent)
+            if agent_clock is not utc_now:
+                existing._clock = agent_clock
         return existing
     with _FALLBACK_REGISTRY_LOCK:
         existing = getattr(agent, "_worker_hold_registry", None)
@@ -836,8 +902,12 @@ def get_worker_hold_registry(agent: Any) -> WorkerHoldRegistry:
         except TypeError:
             cached = None
         if cached is not None:
+            if cached._clock is utc_now:
+                agent_clock = _clock_for_agent(agent)
+                if agent_clock is not utc_now:
+                    cached._clock = agent_clock
             return cached
-        registry = WorkerHoldRegistry()
+        registry = WorkerHoldRegistry(clock=_clock_for_agent(agent))
         try:
             setattr(agent, "_worker_hold_registry", registry)
             return registry
@@ -1048,6 +1118,150 @@ async def record_local_hold_timeout_history(
             )
 
 
+def history_closed_person_steering_session(
+    history: Sequence[Any], person_steering_id: Optional[str]
+) -> bool:
+    """Return ``True`` when persisted task history already released or guided ``person_steering_id`` (C27)."""
+
+    cleaned = str(person_steering_id or "").strip()
+    if not cleaned:
+        return False
+    for entry in history or ():
+        details = getattr(entry, "details", None)
+        if not isinstance(details, Mapping):
+            continue
+        event_name = details.get("event")
+        if event_name == STEERING_RELEASE_APPLIED_EVENT:
+            if str(details.get("person_steering_id") or "").strip() == cleaned:
+                return True
+        elif event_name in _GUIDANCE_HISTORY_EVENTS:
+            steering_payload = details.get("steering")
+            ps_id = str(
+                details.get("person_steering_id")
+                or (
+                    steering_payload.get("person_steering_id")
+                    if isinstance(steering_payload, Mapping)
+                    else ""
+                )
+                or ""
+            ).strip()
+            if ps_id == cleaned:
+                return True
+    return False
+
+
+def attach_hold_registry_to_task_manager(agent: Any) -> WorkerHoldRegistry:
+    """Connect ``agent``'s ``WorkerHoldRegistry`` to ``task_manager`` queue checks and terminal cleanup (C28)."""
+
+    registry = get_worker_hold_registry(agent)
+    manager = getattr(agent, "task_manager", None)
+    if manager is None:
+        return registry
+    with contextlib.suppress(Exception):
+        setattr(manager, "_is_task_actively_steering_held", registry.is_actively_held)
+    add_terminal_cb = getattr(manager, "add_task_terminal_callback", None)
+    if callable(add_terminal_cb):
+        existing_cb = getattr(manager, "_worker_hold_terminal_callback", None)
+        if existing_cb is None:
+
+            def _on_task_terminal(task_id: str, _state: Any, _timestamp: str) -> None:
+                registry.clear_all_for_task(task_id)
+
+            with contextlib.suppress(Exception):
+                setattr(manager, "_worker_hold_terminal_callback", _on_task_terminal)
+            add_terminal_cb(_on_task_terminal)
+    return registry
+
+
+def schedule_hold_deadline_wakeup(
+    agent: Any,
+    *,
+    task_id: str,
+    deadline: datetime,
+) -> None:
+    """Schedule a one-shot loop timer to wake pending queue work when a queued hold expires locally."""
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if loop.is_closed():
+        return
+    registry = get_worker_hold_registry(agent)
+    delay = max(0.01, (_utc(deadline) - _utc(registry._clock())).total_seconds())
+
+    def _on_deadline() -> None:
+        if registry.is_actively_held(task_id):
+            return
+        with contextlib.suppress(Exception):
+            from custom_agents.pending_work_runtime import schedule_pending_work
+
+            schedule_pending_work(agent)
+
+    handle = loop.call_later(delay, _on_deadline)
+    registry.register_deadline_handle(task_id, handle)
+
+
+async def wait_for_steering_hold_before_commit(
+    agent: Any,
+    task_id: Optional[str],
+    *,
+    poll_stop: Optional[Callable[[], bool]] = None,
+    logger: logging.Logger = _LOGGER,
+) -> str:
+    """Emit ``safe_point`` account and pause before committing a turn decision while ``task_id`` is held (C09, C28).
+
+    Returns ``"clear"``, ``"released"``, ``"timed_out"``, or ``"stopped"``.
+    """
+
+    if not task_id:
+        return "clear"
+    registry = get_worker_hold_registry(agent)
+    if registry.is_stopped(task_id):
+        return "stopped"
+    if registry.is_actively_held(task_id):
+        manager = getattr(agent, "task_manager", None)
+        task_info = (
+            await _run_tm_op(manager, manager.get_task_info, task_id)
+            if manager is not None and callable(getattr(manager, "get_task_info", None))
+            else None
+        )
+        while True:
+            sessions = registry.sessions_needing_safe_point_account(task_id)
+            if sessions and task_info is not None:
+                for session in sessions:
+                    await send_worker_task_account_best_effort(
+                        agent,
+                        task_info=task_info,
+                        session=session,
+                        stage_type="safe_point",
+                        note="Paused at safe point after model step before committing decision; outward actions held.",
+                        logger=logger,
+                    )
+            if not registry.is_actively_held(task_id):
+                break
+            outcome = await registry.wait_while_held(task_id, poll_stop=poll_stop)
+            if outcome == "stopped":
+                return "stopped"
+            if outcome == "timed_out":
+                unnotified = registry.consume_unnotified_local_timeouts(task_id)
+                if unnotified:
+                    await record_local_hold_timeout_history(
+                        agent, task_id=task_id, sessions=unnotified, logger=logger
+                    )
+                return "timed_out"
+            if outcome == "released":
+                return "released"
+    if registry.is_timed_out_locally(task_id):
+        unnotified = registry.consume_unnotified_local_timeouts(task_id)
+        if unnotified:
+            await record_local_hold_timeout_history(
+                agent, task_id=task_id, sessions=unnotified, logger=logger
+            )
+        return "timed_out"
+    return "clear"
+
+
 class WorkerSteeringHoldPlugin:
     """Strands hook provider enforcing bounded worker steering holds before access decisions.
 
@@ -1072,7 +1286,7 @@ class WorkerSteeringHoldPlugin:
         logger: logging.Logger = _LOGGER,
     ) -> None:
         self.runtime_agent = agent
-        self._registry = get_worker_hold_registry(agent)
+        self._registry = attach_hold_registry_to_task_manager(agent)
         self._on_safe_point = on_safe_point
         self._on_local_timeout = on_local_timeout
         self._poll_stop = poll_stop
@@ -1223,11 +1437,15 @@ __all__ = [
     "WORKER_HOLD_BEFORE_TOOL_ORDER",
     "WorkerHoldRegistry",
     "WorkerSteeringHoldPlugin",
+    "attach_hold_registry_to_task_manager",
     "compute_local_hold_deadline",
     "get_worker_hold_registry",
+    "history_closed_person_steering_session",
     "is_outward_or_non_local_tool",
     "record_local_hold_timeout_history",
     "resolve_worker_hold_timing",
+    "schedule_hold_deadline_wakeup",
     "send_steering_seen_progress_best_effort",
     "send_worker_task_account_best_effort",
+    "wait_for_steering_hold_before_commit",
 ]

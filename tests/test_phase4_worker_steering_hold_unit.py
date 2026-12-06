@@ -189,6 +189,7 @@ def test_registry_multi_session_and_cg1_extension_refresh_c04() -> None:
         steering_hold_margin_seconds=15,
     )
     assert is_new1 is True
+    assert s1 is not None
     assert s1.local_deadline == clock.now + timedelta(seconds=75)
     reg.mark_immediate_account_sent("sub_1", s1.session_key)
     reg.mark_safe_point_account_sent("sub_1", s1.session_key)

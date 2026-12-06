@@ -1047,10 +1047,10 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             if (e.details or {}).get("event") == STEERING_HOLD_APPLIED_EVENT
         ]
         assert len(hold_events) == 1
-        # Phase 3 Option A does not pause or block queue scheduling.
-        assert next_ready_task(worker.task_manager) == "sub_steer"
+        # Phase 4 Step 5: an active steering hold keeps the queued task paused until released.
+        assert next_ready_task(worker.task_manager) is None
 
-        # (2) Release is also accepted and recorded cleanly in task history.
+        # (2) Release is also accepted, recorded in task history, and unblocks the queue.
         release_delivery = _make_delivery(
             env=env,
             sender_id=env["lead_id"],
@@ -1069,6 +1069,7 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             if (e.details or {}).get("event") == STEERING_RELEASE_APPLIED_EVENT
         ]
         assert len(release_events) == 1
+        assert next_ready_task(worker.task_manager) == "sub_steer"
 
         # (3) Guidance with verified UA1_BLOBS attachment + replied_message (C06!).
         blob_bytes = b"verified steer attachment payload"

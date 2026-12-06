@@ -269,9 +269,6 @@ def test_work_intent_and_task_result_intent_version_steering_seen_roundtrip(tmp_
     decoded_req = decode_task_request_envelope(verified_req, receiver_agent_id="researcher-2")
     assert decoded_req.intent_version == 0
     assert decoded_req.intent_text == req_body["work"]["intent"]["text"]
-    assert decoded_req.envelope.msg_meta is not None
-    assert decoded_req.envelope.msg_meta.request_intent_version == 0
-    assert decoded_req.envelope.msg_meta.request_intent_text == req_body["work"]["intent"]["text"]
 
     # Round-trip task.result with intent_version + steering_seen.
     task = Task(

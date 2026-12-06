@@ -1250,23 +1250,43 @@ async def _apply_steer_hold(
     decoded: DecodedTaskSteer,
     logger: logging.Logger,
 ) -> str:
-    """Apply a verified ``task.steer(hold)`` to a worker task (11A.4, C04, C05, C13)."""
+    """Apply a verified ``task.steer(hold)`` to a worker task (11A.4, C04, C05, C13, C27)."""
 
     from custom_agents.worker_steering_hold import (
-        get_worker_hold_registry,
+        attach_hold_registry_to_task_manager,
+        history_closed_person_steering_session,
         resolve_worker_hold_timing,
+        schedule_hold_deadline_wakeup,
         send_worker_task_account_best_effort,
     )
 
     task_id = task_info.task.task_id
+    history = task_info.task.execution_history or []
     if any(
         (e.details or {}).get("event") == STEERING_HOLD_APPLIED_EVENT
         and (e.details or {}).get("steer_id") == decoded.steer_id
-        for e in (task_info.task.execution_history or [])
+        for e in history
     ):
         return "duplicate_hold"
 
-    registry = get_worker_hold_registry(agent)
+    registry = attach_hold_registry_to_task_manager(agent)
+    # C27: Ignore a late CG-1 refresh hold arriving after its steering session was already
+    # released or guided, so the worker is never held again with no future release coming.
+    if decoded.person_steering_id and (
+        registry.is_session_closed(task_id, decoded.person_steering_id)
+        or history_closed_person_steering_session(history, decoded.person_steering_id)
+    ):
+        registry.mark_session_closed(task_id, decoded.person_steering_id)
+        logger.info(
+            "Ignored stale steering hold for already-decided steering session. "
+            "event=worker_steering_stale_hold agent_id=%s task_id=%s steer_id=%s person_steering_id=%s",
+            getattr(agent, "id", "-"),
+            task_id,
+            decoded.steer_id,
+            decoded.person_steering_id,
+        )
+        return "stale_hold"
+
     hold_seconds, margin_seconds = resolve_worker_hold_timing(agent)
     issued_at = decoded.issued_at or utc_now()
     session, is_new_hold = registry.apply_hold(
@@ -1278,6 +1298,16 @@ async def _apply_steer_hold(
         steering_hold_seconds=hold_seconds,
         steering_hold_margin_seconds=margin_seconds,
     )
+    if session is None:
+        logger.info(
+            "Ignored stale steering hold rejected by closed-session registry. "
+            "event=worker_steering_stale_hold agent_id=%s task_id=%s steer_id=%s person_steering_id=%s",
+            getattr(agent, "id", "-"),
+            task_id,
+            decoded.steer_id,
+            decoded.person_steering_id or "-",
+        )
+        return "stale_hold"
     entry = await _run_tm_op(
         agent.task_manager,
         agent.task_manager.append_history_entry,
@@ -1310,8 +1340,11 @@ async def _apply_steer_hold(
                 task_id,
                 person_steering_id=decoded.person_steering_id,
                 steer_id=decoded.steer_id,
+                mark_closed=False,
             )
         raise DeliveryRefused("task_closed", task_id=task_id)
+
+    schedule_hold_deadline_wakeup(agent, task_id=task_id, deadline=session.local_deadline)
 
     # C04: Only a brand-new hold emits immediate (and idle safe_point) task.account;
     # a CG-1 extension refresh extends the deadline without duplicating accounts.

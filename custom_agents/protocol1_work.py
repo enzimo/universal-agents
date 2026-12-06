@@ -583,8 +583,6 @@ def decode_task_request_envelope(
             redispatch_notice=reassignment_notice,
             root_request_blob_ref=effective_root_blob_ref,
             root_request_context_text=effective_root_context,
-            request_intent_version=decoded_intent_version,
-            request_intent_text=decoded_intent_text,
         ),
     )
     return DecodedProtocol1TaskRequest(

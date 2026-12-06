@@ -86,6 +86,10 @@ def build_turn_owner(
         turn_decision_from_structured_output=lambda output: output,
         execute_turn_decision_outbox=publish_result,
         emit_activity_event=lambda **kwargs: None,
+        mark_steering_turn_active=lambda task_id: None,
+        mark_steering_turn_ended=lambda task_id: None,
+        is_steering_hold_timed_out_locally=lambda task_id: False,
+        wait_for_steering_hold_before_commit=lambda task_id, **kwargs: "clear",
     )
     tasks = {item.name: unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks.update(

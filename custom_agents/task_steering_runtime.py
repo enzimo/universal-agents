@@ -295,6 +295,10 @@ def _discard_task_steering_memory(
     )
     getattr(agent, "_consumed_task_steering_ids", {}).pop(task_id, None)
     getattr(agent, "_guidance_pass_on_failures", {}).pop(task_id, None)
+    from custom_agents.worker_steering_hold import get_worker_hold_registry
+
+    # C28: Drop per-task steering hold state, closed-session markers, and sequence counters on terminalization.
+    get_worker_hold_registry(agent).clear_all_for_task(task_id)
     if session is not None:
         # Its agent still holds the interrupt; no later turn may reuse it.
         session.strands.replace_before_next_turn = True
@@ -1140,27 +1144,44 @@ async def _call_until_guidance_read(
     caller, which asks for what it waits on.
     """
 
-    while True:
-        result = await invoke_with_tool_stop(
-            session.strands_agent,
-            prompt,
-            tool_stop=tool_stop,
-            invoke_kwargs=session.invoke_kwargs,
-            callback_handler=session.callback_handler,
-            logger=agent._logger,
-        )
-        if call_paused(result):
-            return result
-        guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
-        if not guidance:
-            return result
-        agent._logger.info(
-            "[%s] Calling the resumed turn's model again because guidance arrived before its decision was "
-            "carried out. event=task_steering_resumed_turn_guidance_rerun task_id=%s",
-            agent.id,
-            session.task_id,
-        )
-        prompt = late_guidance_instruction(guidance)
+    from custom_agents.worker_steering_hold import (
+        attach_hold_registry_to_task_manager,
+        wait_for_steering_hold_before_commit,
+    )
+
+    registry = attach_hold_registry_to_task_manager(agent)
+    registry.mark_turn_active(session.task_id)
+    try:
+        while True:
+            result = await invoke_with_tool_stop(
+                session.strands_agent,
+                prompt,
+                tool_stop=tool_stop,
+                invoke_kwargs=session.invoke_kwargs,
+                callback_handler=session.callback_handler,
+                logger=agent._logger,
+            )
+            if call_paused(result):
+                return result
+            hold_outcome = await wait_for_steering_hold_before_commit(
+                agent,
+                session.task_id,
+                poll_stop=tool_stop.is_requested,
+            )
+            if hold_outcome == "stopped":
+                return result
+            guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
+            if not guidance:
+                return result
+            agent._logger.info(
+                "[%s] Calling the resumed turn's model again because guidance arrived before its decision was "
+                "carried out. event=task_steering_resumed_turn_guidance_rerun task_id=%s",
+                agent.id,
+                session.task_id,
+            )
+            prompt = late_guidance_instruction(guidance)
+    finally:
+        registry.mark_turn_ended(session.task_id)
 
 
 async def _run_resumed_turn(
@@ -1586,13 +1607,26 @@ class RuntimeSteeringPlugin:
         # during a pause must not make the resumed call look new.
         resumed = self._paused_calls.start(event)
         agent = self.runtime_agent
+        # The task of the turn this tool call belongs to (runtime_context.task_work).
+        task_id = bound_task_id()
         if not mid_turn_steering_enabled(agent):
-            return
+            # C02: Even when mid-turn steering is disabled on a worker, session steering
+            # (from team_services hold/decision or timeout fallback) must still be delivered.
+            pending_items = (
+                (getattr(agent, "_pending_proactive_task_steering", None) or {}).get(task_id, ())
+                if task_id
+                else ()
+            )
+            has_session_steering = any(
+                getattr(item, "person_steering_id", None) is not None
+                or getattr(item, "guidance_source", None) in {"person_as_is", "person_after_timeout"}
+                for item in pending_items
+            )
+            if not has_session_steering:
+                return
         config = mid_turn_steering_config(agent)
         if not bool(config.get("apply_proactive_guidance_before_tools", True)):
             return
-        # The task of the turn this tool call belongs to (runtime_context.task_work).
-        task_id = bound_task_id()
         if resumed:
             _log_resumed_tool_call(agent, task_id, event)
             return
