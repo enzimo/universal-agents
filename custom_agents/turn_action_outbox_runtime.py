@@ -1651,6 +1651,12 @@ async def _execute_turn_action_record(
                 from custom_agents.label_intent import allocate_action_label_idempotent
                 from custom_agents.work_ledger import LABEL_KIND_SUBTASK
 
+                label_meta: Dict[str, Any] = {
+                    "target": delegated_target_type,
+                    "outbox_action_id": record_id,
+                }
+                if isinstance(action, DelegateTaskAction) and action.decisions_ahead:
+                    label_meta["decisions_ahead"] = list(action.decisions_ahead)
                 await self.task_manager.operations_runtime.run(
                     partial(
                         allocate_action_label_idempotent,
@@ -1660,10 +1666,7 @@ async def _execute_turn_action_record(
                         record_id=content.task_id,
                         idempotency_key=f"outbox:{record_id}",
                         summary=str(content.problem_statement or "")[:200],
-                        metadata={
-                            "target": delegated_target_type,
-                            "outbox_action_id": record_id,
-                        },
+                        metadata=label_meta,
                         durable=True,
                     )
                 )

@@ -459,6 +459,8 @@ class CustodyTransitionResult:
     replay_status: ReplayStatus
     refusal_code: Optional[CustodyRefusalCode] = None
     refusal_reason: str = ""
+    extra_records: tuple[TeamTaskCustodyRecord, ...] = ()
+    extra_outbox_entries: tuple[DurableOutboxEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2366,6 +2368,9 @@ class TeamCustodyRepository:
         outcome_custody_token: Optional[int],
         now: datetime,
         replay_admission: Optional[ReplayAdmission] = None,
+        build_decision_ahead_forward_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord, TeamTaskCustodyRecord], Sequence[NewDurableOutboxEntry]]
+        ] = None,
     ) -> CustodyTransitionResult:
         """Enforce open-claim + holder + custody_token and transition custody on a ``task.result`` copy."""
 
@@ -2515,8 +2520,89 @@ class TeamCustodyRepository:
                     (progress, now_text, team_id, task_id),
                 )
             updated = self._select_one(conn, team_id, task_id)
+            extra_records: list[TeamTaskCustodyRecord] = []
+            extra_outbox_entries: list[DurableOutboxEntry] = []
+            # A3 / C01: Atomically execute pre-approved forward_result_to_person inside the exact
+            # same DB transaction as subtask closure so root closure, forwarded task.result, and
+            # ledger.fact(decision_ahead_used) commit all-or-nothing with single-writer locking.
+            if (
+                updated is not None
+                and not sender_is_team_services
+                and outcome_state in ("completed", "partial")
+                and updated.parent_task_id is not None
+                and updated.root_task_id != updated.task_id
+                and updated.decisions_ahead_json
+                and build_decision_ahead_forward_outbox is not None
+                and any(d.get("kind") == "forward_result_to_person" for d in updated.decisions_ahead)
+            ):
+                root_row = self._select_one(conn, team_id, updated.root_task_id, for_update=True)
+                if (
+                    root_row is not None
+                    and root_row.is_open
+                    and root_row.stop_requested_at is None
+                    and not root_row.request_paused
+                    and root_row.requester_target == "edge"
+                    and bool(root_row.requester_id)
+                    and bool(root_row.delivery_ref)
+                ):
+                    other_open_row = conn.execute(
+                        f"""SELECT COUNT(*) FROM {TEAM_CUSTODY_TABLE}
+                            WHERE team_id = {p}
+                              AND root_task_id = {p}
+                              AND task_id != {p}
+                              AND task_id != {p}
+                              AND state IN ({p}, {p}, {p})""",
+                        (
+                            team_id,
+                            updated.root_task_id,
+                            updated.root_task_id,
+                            updated.task_id,
+                            STATE_QUEUED,
+                            STATE_CLAIMED,
+                            STATE_HANDED_BACK,
+                        ),
+                    ).fetchone()
+                    other_open_count = int(other_open_row[0]) if other_open_row is not None else 0
+                    if other_open_count == 0:
+                        forward_specs = tuple(build_decision_ahead_forward_outbox(updated, root_row))
+                        if forward_specs:
+                            root_delete_after = now_utc + timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                            conn.execute(
+                                f"""UPDATE {TEAM_CUSTODY_TABLE}
+                                    SET state = {p},
+                                        progress_state = {p},
+                                        authority_token_json = NULL,
+                                        team_view_sequence = team_view_sequence + 1,
+                                        team_view_dirty = 1,
+                                        team_view_delete_after = {p},
+                                        ended_at = {p},
+                                        updated_at = {p}
+                                    WHERE team_id = {p} AND task_id = {p}""",
+                                (
+                                    outcome_state,
+                                    progress,
+                                    _iso_utc(root_delete_after),
+                                    now_text,
+                                    now_text,
+                                    team_id,
+                                    root_row.task_id,
+                                ),
+                            )
+                            self._delete_pending_access_withdrawals_on_conn(conn, team_id, root_row.task_id)
+                            updated_root = self._select_one(conn, team_id, root_row.task_id)
+                            if updated_root is not None:
+                                extra_records.append(updated_root)
+                            for spec in forward_specs:
+                                extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
             conn.commit()
-            return CustodyTransitionResult(True, updated, None, status)
+            return CustodyTransitionResult(
+                True,
+                updated,
+                None,
+                status,
+                extra_records=tuple(extra_records),
+                extra_outbox_entries=tuple(extra_outbox_entries),
+            )
 
     def record_task_request_refused(
         self,
@@ -3112,6 +3198,9 @@ class TeamCustodyRepository:
         now: datetime,
         replay_admission: Optional[ReplayAdmission] = None,
         require_custody_token: bool = False,
+        build_decision_ahead_progress_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord, TeamTaskCustodyRecord], Sequence[NewDurableOutboxEntry]]
+        ] = None,
     ) -> CustodyTransitionResult:
         """Enforce open-claim + holder + custody_token on ``task.progress`` / ``task.account`` copies."""
 
@@ -3198,8 +3287,38 @@ class TeamCustodyRepository:
                 (mapped, now_text, team_id, task_id),
             )
             updated = self._select_one(conn, team_id, task_id)
+            extra_outbox_entries: list[DurableOutboxEntry] = []
+            # A3: Atomically enqueue pre-approved forward_progress_to_person person.notify +
+            # ledger.fact(decision_ahead_used) inside the same transaction while root is open.
+            if (
+                updated is not None
+                and updated.parent_task_id is not None
+                and updated.root_task_id != updated.task_id
+                and updated.decisions_ahead_json
+                and build_decision_ahead_progress_outbox is not None
+                and any(d.get("kind") == "forward_progress_to_person" for d in updated.decisions_ahead)
+            ):
+                root_row = self._select_one(conn, team_id, updated.root_task_id)
+                if (
+                    root_row is not None
+                    and root_row.is_open
+                    and root_row.stop_requested_at is None
+                    and not root_row.request_paused
+                    and root_row.requester_target == "edge"
+                    and bool(root_row.requester_id)
+                    and bool(root_row.delivery_ref)
+                ):
+                    progress_specs = tuple(build_decision_ahead_progress_outbox(updated, root_row))
+                    for spec in progress_specs:
+                        extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
             conn.commit()
-            return CustodyTransitionResult(True, updated, None, status)
+            return CustodyTransitionResult(
+                True,
+                updated,
+                None,
+                status,
+                extra_outbox_entries=tuple(extra_outbox_entries),
+            )
 
     def mark_delivery_receipt(
         self,

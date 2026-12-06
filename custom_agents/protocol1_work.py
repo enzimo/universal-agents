@@ -8513,6 +8513,60 @@ def build_agent_protocol1_work_bridge(
                 verified=verified,
                 custody_repo=team_custody_repo,
             )
+        # A3 / C01: If team_services already forwarded this subtask's result via
+        # forward_result_to_person and closed the owning root task, ensure local root
+        # terminalization and skip deferred_inbox admission so the lead takes 0 turns.
+        owner_root_tid = root_task_id or parent_task_id
+        if owner_root_tid and decoded.outcome_state in ("completed", "partial"):
+            has_forward_decision = bool(
+                custody_rec is not None
+                and any(d.get("kind") == "forward_result_to_person" for d in custody_rec.decisions_ahead)
+            )
+            if not has_forward_decision and bridge_holder and parent_task_id:
+                ledger = bridge_holder[0]._work_ledger()
+                if ledger is not None:
+                    sub_lbl = await asyncio.to_thread(
+                        ledger.label_for_record,
+                        parent_task_id,
+                        "subtask",
+                        decoded.task_id,
+                    )
+                    raw_da = (sub_lbl.metadata or {}).get("decisions_ahead") if sub_lbl is not None else None
+                    if isinstance(raw_da, list):
+                        has_forward_decision = any(
+                            isinstance(d, Mapping) and d.get("kind") == "forward_result_to_person"
+                            for d in raw_da
+                        )
+            root_already_closed_by_da = False
+            if has_forward_decision and team_custody_repo is not None:
+                root_custody = await asyncio.to_thread(team_custody_repo.get, team_id, owner_root_tid)
+                if root_custody is not None and root_custody.state in ("completed", "partial"):
+                    root_already_closed_by_da = True
+            if not root_already_closed_by_da and has_forward_decision:
+                local_root_info = await _run_task_manager_op(
+                    agent.task_manager, agent.task_manager.get_task_info, owner_root_tid
+                )
+                if local_root_info is not None and agent.task_manager.is_terminal_state(local_root_info.state):
+                    root_already_closed_by_da = True
+            if root_already_closed_by_da:
+                from custom_agents.task_terminalization_runtime import (
+                    silent_complete_root_for_decision_ahead,
+                )
+
+                await silent_complete_root_for_decision_ahead(
+                    agent,
+                    root_task_id=owner_root_tid,
+                    now_iso=clock().isoformat(),
+                    logger=agent_logger,
+                )
+                agent_logger.info(
+                    "Skipped deferred_inbox admission for subtask result already forwarded by decisions_ahead. "
+                    "event=protocol1_delegated_result_closed_by_decision_ahead team_id=%s task_id=%s root_task_id=%s",
+                    team_id,
+                    decoded.task_id,
+                    owner_root_tid,
+                )
+                return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             if parent_task_id:
                 envelope = envelope.model_copy(
@@ -9274,12 +9328,22 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
+        from custom_agents.task_terminalization_runtime import (
+            silent_complete_root_for_decision_ahead,
+        )
+
         status: ReplayStatus = await control_coordinator.handle_ledger_fact(
             agent,
             decoded=decoded,
             verified=verified,
             replay_admission=replay_admission,
             taken_over_from_agent_id=taken_over_from_agent_id,
+            on_decision_ahead_root_closed=lambda root_tid: silent_complete_root_for_decision_ahead(
+                agent,
+                root_task_id=root_tid,
+                now_iso=clock().isoformat(),
+                logger=agent_logger,
+            ),
         )
         return status
 

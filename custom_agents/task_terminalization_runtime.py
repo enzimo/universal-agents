@@ -702,6 +702,61 @@ async def run_complete_task(
         )
 
 
+async def silent_complete_root_for_decision_ahead(
+    agent: Any,
+    *,
+    root_task_id: str,
+    now_iso: str,
+    logger: Any = None,
+) -> bool:
+    """Idempotently terminalize a lead's local root task in 0 model turns after ``team_services`` forwarded its result (A3)."""
+
+    manager = getattr(agent, "task_manager", None)
+    if manager is None or not root_task_id:
+        return False
+    ops = getattr(manager, "operations_runtime", None)
+    run_ops = getattr(ops, "run", None) if ops is not None else None
+    get_info = getattr(manager, "get_task_info", None)
+    if not callable(get_info):
+        return False
+    info = await run_ops(get_info, root_task_id) if callable(run_ops) else get_info(root_task_id)
+    if info is None:
+        return False
+    is_terminal = getattr(manager, "is_terminal_state", None)
+    if callable(is_terminal) and is_terminal(getattr(info, "state", None)):
+        return False
+    if callable(run_ops):
+        outcome = await run_complete_task(
+            agent,
+            root_task_id,
+            now_iso,
+            post_write_event="decision_ahead_root_complete_post_write_error",
+            custody_moved_event="decision_ahead_root_complete_custody_moved",
+        )
+        schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+        if callable(schedule_aar):
+            for batch in outcome.aar_batches:
+                await schedule_aar(batch)
+    else:
+        complete_fn = getattr(manager, "complete_task", None)
+        if callable(complete_fn):
+            complete_fn(root_task_id, now_iso)
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    custody_coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
+    mark_closed = getattr(custody_coord, "mark_task_closed", None) if custody_coord is not None else None
+    if callable(mark_closed):
+        mark_closed(root_task_id)
+    active_logger = logger or getattr(agent, "_logger", None)
+    if active_logger is not None:
+        active_logger.info(
+            "Silently completed local root task in 0 model turns after team_services applied forward_result_to_person. "
+            "event=agent_decision_ahead_root_completed_silently agent_id=%s root_task_id=%s",
+            getattr(agent, "id", "-"),
+            root_task_id,
+        )
+    return True
+
+
 def _notification_candidate_for_record(
     manager: Any,
     task_id: str,

@@ -1971,6 +1971,7 @@ class Protocol1ControlCoordinator:
         verified: VerifiedFrame,
         replay_admission: Any,
         taken_over_from_agent_id: Optional[str] = None,
+        on_decision_ahead_root_closed: Optional[Callable[[str], Awaitable[bool]]] = None,
     ) -> Any:
         """Apply one verified ``ledger.fact`` to this agent's ``WorkLedger`` without waking the model (A2)."""
 
@@ -2057,7 +2058,86 @@ class Protocol1ControlCoordinator:
             decoded.task_id or "-",
             getattr(status, "value", status),
         )
+        from storage.protocol1_replay_ledger import ReplayStatus
+
+        if status is ReplayStatus.NEW and decoded.fact_type == "decision_ahead_used":
+            await self._maybe_complete_root_for_decision_ahead(
+                agent,
+                team_id=team_id,
+                root_task_id=resolved_owner_tid or decoded.task_id,
+                decision_id=str(decoded.fact.get("decision_id") or "").strip(),
+                repo=repo,
+                on_root_closed=on_decision_ahead_root_closed,
+            )
         return status
+
+    async def _maybe_complete_root_for_decision_ahead(
+        self,
+        agent: Any,
+        *,
+        team_id: str,
+        root_task_id: Optional[str],
+        decision_id: str,
+        repo: Any,
+        on_root_closed: Optional[Callable[[str], Awaitable[bool]]] = None,
+    ) -> bool:
+        """Silently complete a local root task in 0 turns when ``forward_result_to_person`` closed it (A3)."""
+
+        if not root_task_id:
+            return False
+        root_closed = False
+        custody_repo = get_team_custody_repository(agent)
+        if custody_repo is not None and team_id:
+            row = await asyncio.to_thread(custody_repo.get, team_id, root_task_id)
+            if row is not None and row.state in {"completed", "partial"}:
+                root_closed = True
+        if not root_closed and decision_id and hasattr(repo, "list_work_ledger_labels"):
+            from custom_agents.work_ledger import LABEL_KIND_SUBTASK, WorkLedger
+
+            work_ledger = WorkLedger(
+                repository=repo,
+                team_id=team_id,
+                owner_agent_id=self._agent_id,
+                logger=self._logger,
+            )
+            labels = await asyncio.to_thread(work_ledger.list_labels, task_id=root_task_id)
+            for lbl in labels:
+                if lbl.label_kind != LABEL_KIND_SUBTASK:
+                    continue
+                raw_decisions = (lbl.metadata or {}).get("decisions_ahead")
+                if not isinstance(raw_decisions, list):
+                    continue
+                for item in raw_decisions:
+                    if (
+                        isinstance(item, Mapping)
+                        and str(item.get("decision_id") or "").strip() == decision_id
+                        and str(item.get("kind") or "").strip() == "forward_result_to_person"
+                    ):
+                        root_closed = True
+                        break
+                if root_closed:
+                    break
+        if not root_closed:
+            return False
+        if on_root_closed is not None:
+            return await on_root_closed(root_task_id)
+        manager = getattr(agent, "task_manager", None)
+        if manager is None:
+            return False
+        get_info = getattr(manager, "get_task_info", None)
+        info = get_info(root_task_id) if callable(get_info) else None
+        is_terminal = getattr(manager, "is_terminal_state", None)
+        if info is None or (callable(is_terminal) and is_terminal(getattr(info, "state", None))):
+            return False
+        complete_fn = getattr(manager, "complete_task", None)
+        if callable(complete_fn):
+            complete_fn(root_task_id, self._clock().isoformat())
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        custody_coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
+        mark_closed = getattr(custody_coord, "mark_task_closed", None) if custody_coord is not None else None
+        if callable(mark_closed):
+            mark_closed(root_task_id)
+        return True
 
 
 # -- outbound agent helpers ---------------------------------------------------------
