@@ -532,6 +532,136 @@ async def test_c26_pre_join_release_defers_all_unsigned_receipts_and_flushes_aft
 
 
 @pytest.mark.asyncio
+async def test_c29_pending_unsigned_receipts_paginate_past_100_and_flush_late_rows_on_drainer_tick(
+    tmp_path: Path,
+) -> None:
+    """C29: flush_pending_unsigned_receipts drains >100 pending rows across pages in one call,
+    and a late unsigned row saved after the startup flush wakes the running drainer and is
+    flushed on the next tick without requiring a gateway restart."""
+
+    clock = _FakeClock()
+    _trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(
+        tmp_path, clock, partition_count=8
+    )
+    db_path = str(tmp_path / "gateway_c29.db")
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
+    state_repo = create_gateway_state_repository(settings)
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    owner_scope = f"gateway:{gw_id.runtime}:{TEAM}"
+    js = _BindOnlyFakeJetStream()
+    joined = False
+
+    def _identity_provider() -> Any:
+        if not joined:
+            raise GatewayHostUnavailable("The gateway has not joined the installation yet.")
+        return gw_id
+
+    def _js_provider() -> Any:
+        return js if joined else None
+
+    delivery_service = GatewayDeliveryService(repository=state_repo, unit_of_work_factory=state_repo)
+    request_service = GatewayRequestService(repository=state_repo, unit_of_work_factory=state_repo)
+    projection = GatewayDeliveryProjection(
+        settings=GatewayDeliveryProjectionSettings(default_session_key="sess_c29"),
+        sessions=state_repo,
+        delivery=delivery_service,
+        presentation=GatewayDeliveryPresentation(),
+        attachments=_EmptyAttachments(),
+        delivery_refs=DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789"),
+    )
+    manager_client = GatewayManagerClient(
+        settings=GatewayManagerClientSettings(
+            instance_name="gw-c29",
+            user_display_name="Tester",
+            team_id=TEAM,
+            manager_named_agent_type="TeamLead",
+            response_route="gateway_response",
+            initial_manager_id="lead",
+        ),
+        id_generator=_SimpleIdGen(),
+        logger=logging.getLogger("test.c29.client"),
+    )
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        _js_provider,
+        owner_scope=owner_scope,
+        identity_provider=_identity_provider,
+        clock=clock,
+        partitions=8,
+    )
+    bridge = GatewayProtocol1WorkBridge(
+        team_id=TEAM,
+        edge_ids=("web",),
+        outbox=outbox,
+        replay_ledger=Protocol1ReplayLedger(settings, receiver_scope=owner_scope),
+        projection=projection,
+        requests=request_service,
+        manager_client=manager_client,
+        identity_provider=_identity_provider,
+        admin_targets_resolver=lambda: (),
+        clock=clock,
+    )
+
+    # Case (a): 101 pending unsigned receipts accumulate pre-join (exceeds the 100-row page size).
+    for idx in range(101):
+        receipt_id = f"rcpt_c29_{idx:03d}"
+        outbox.save_pending_unsigned_receipt(
+            receipt_id,
+            {
+                "receipt_id": receipt_id,
+                "delivered_message_id": f"01950000-0000-7000-8000-0000000c2{idx:03d}",
+                "task_id": f"task_c29_{idx:03d}",
+                "conversation_id": "conv_c29",
+                "via": "digest",
+                "schedule_id": None,
+            },
+            now_utc=clock(),
+        )
+
+    assert len(outbox.list_pending_unsigned_receipts(limit=100)) == 100
+
+    # Host joins -> one flush_pending_unsigned_receipts() call drains ALL 101 rows across pages.
+    joined = True
+    flushed = await bridge.flush_pending_unsigned_receipts()
+    assert flushed == 101
+    assert outbox.list_pending_unsigned_receipts() == []
+    assert len(js.published) == 101
+
+    # Case (b): Start the drainer with a long poll interval (10s) and simulate a late pre-join
+    # save completing AFTER the initial startup flush; wakeup flushes it immediately without restart.
+    stop = asyncio.Event()
+    drain_task = asyncio.create_task(
+        outbox.run_drainer(
+            stop,
+            poll_interval_seconds=10.0,
+            on_drain_tick=bridge._flush_pending_unsigned_receipts_on_drain,
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)
+        outbox.save_pending_unsigned_receipt(
+            "rcpt_c29_late",
+            {
+                "receipt_id": "rcpt_c29_late",
+                "delivered_message_id": "01950000-0000-7000-8000-0000000c2999",
+                "task_id": "task_c29_late",
+                "conversation_id": "conv_c29",
+                "via": "digest",
+                "schedule_id": None,
+            },
+            now_utc=clock(),
+        )
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while len(js.published) < 102 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert len(js.published) == 102
+        assert outbox.list_pending_unsigned_receipts() == []
+    finally:
+        stop.set()
+        await drain_task
+
+
+@pytest.mark.asyncio
 async def test_c27_disconnected_receipts_do_not_wait_for_slow_js_publish_timeout(
     tmp_path: Path,
 ) -> None:

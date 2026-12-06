@@ -1578,6 +1578,8 @@ class GatewayProtocol1WorkBridge:
         self._delivered_admin_targets: dict[tuple[str, str, str, int, str], set[str]] = {}
         # Bounded recent record of admin notices arriving on an edge with no admin session (C36).
         self._admin_notify_no_target_events: deque[AdminNotifyNoTarget] = deque(maxlen=64)
+        # Last outbox pending_unsigned_generation cleanly observed empty by flush_pending_unsigned_receipts (C29).
+        self._flushed_unsigned_generation: Optional[int] = None
 
     def _clear_admin_notify_no_target(self, edge_id: Optional[str] = None) -> None:
         """Remove recorded AdminNotifyNoTarget events once admin targets exist or deliver (C44)."""
@@ -1870,8 +1872,7 @@ class GatewayProtocol1WorkBridge:
             )
         except GatewayHostUnavailable:
             await asyncio.to_thread(
-                self._outbox._repo.save_pending_unsigned_receipt,
-                self._outbox.owner_scope,
+                self._outbox.save_pending_unsigned_receipt,
                 dispatch.receipt_id,
                 {
                     "receipt_id": dispatch.receipt_id,
@@ -1895,33 +1896,59 @@ class GatewayProtocol1WorkBridge:
             )
             return None
 
-    async def flush_pending_unsigned_receipts(self) -> int:
-        """Sign and enqueue any unsigned ``delivery.receipt`` dispatches persisted pre-join (C26)."""
+    async def flush_pending_unsigned_receipts(self, *, page_size: int = 100) -> int:
+        """Sign and enqueue all unsigned ``delivery.receipt`` dispatches persisted pre-join (C26, C29)."""
 
-        pending = await asyncio.to_thread(
-            self._outbox._repo.list_pending_unsigned_receipts,
-            self._outbox.owner_scope,
-        )
+        limit = max(1, int(page_size))
         flushed = 0
-        for receipt_id, payload in pending:
-            dispatch = GatewayDeliveryReceiptDispatch(
-                receipt_id=str(payload["receipt_id"]),
-                delivered_message_id=str(payload["delivered_message_id"]),
-                task_id=str(payload["task_id"]),
-                conversation_id=str(payload["conversation_id"]),
-                via=str(payload["via"]),
-                schedule_id=payload.get("schedule_id"),
+        while True:
+            gen_before = self._outbox.pending_unsigned_generation
+            pending = await asyncio.to_thread(
+                self._outbox.list_pending_unsigned_receipts,
+                limit=limit,
             )
-            result = await self.send_delivery_receipt(dispatch)
-            if result is None:
+            if not pending:
+                if self._outbox.pending_unsigned_generation == gen_before:
+                    self._flushed_unsigned_generation = gen_before
+                    break
+                continue
+            page_flushed = 0
+            for receipt_id, payload in pending:
+                dispatch = GatewayDeliveryReceiptDispatch(
+                    receipt_id=str(payload["receipt_id"]),
+                    delivered_message_id=str(payload["delivered_message_id"]),
+                    task_id=str(payload["task_id"]),
+                    conversation_id=str(payload["conversation_id"]),
+                    via=str(payload["via"]),
+                    schedule_id=payload.get("schedule_id"),
+                )
+                result = await self.send_delivery_receipt(dispatch)
+                if result is None:
+                    return flushed
+                await asyncio.to_thread(
+                    self._outbox.delete_pending_unsigned_receipt,
+                    receipt_id,
+                )
+                flushed += 1
+                page_flushed += 1
+            if page_flushed == 0:
                 break
-            await asyncio.to_thread(
-                self._outbox._repo.delete_pending_unsigned_receipt,
-                self._outbox.owner_scope,
-                receipt_id,
-            )
-            flushed += 1
         return flushed
+
+    async def _flush_pending_unsigned_receipts_on_drain(self) -> None:
+        """Recurring drainer hook: flush any late pre-join unsigned receipts without steady-state DB polling (C29)."""
+
+        if self._flushed_unsigned_generation == self._outbox.pending_unsigned_generation:
+            return
+        try:
+            await self.flush_pending_unsigned_receipts()
+        except Exception:
+            self._logger.warning(
+                "Could not flush pre-join pending delivery receipts during outbox drain tick. "
+                "event=gateway_pending_unsigned_receipts_flush_failed team=%s",
+                self.team_id,
+                exc_info=True,
+            )
 
     async def send_access_resolved(
         self,
@@ -3679,7 +3706,10 @@ class GatewayProtocol1WorkBridge:
             stop=stop,
         )
         drain_task = asyncio.create_task(
-            self._outbox.run_drainer(stop),
+            self._outbox.run_drainer(
+                stop,
+                on_drain_tick=self._flush_pending_unsigned_receipts_on_drain,
+            ),
             name=f"gateway_p1_outbox_drain_{self.team_id}",
         )
         prune_task = asyncio.create_task(
