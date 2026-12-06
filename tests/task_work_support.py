@@ -210,10 +210,33 @@ def declared_task_id(agent: Any) -> str | None:
     return str(task_id) if task_id else None
 
 
+def _agent_uses_access_bridge(agent: Any) -> bool:
+    """Only auto-attach the fake access bridge + background loop on lightweight access test doubles."""
+    if agent is None:
+        return False
+    # Never stub _protocol1_work_bridge or _runtime_loop on a real UniversalAgent instance.
+    if type(agent).__name__ == "UniversalAgent":
+        return False
+    auth_cfg = getattr(agent, "authorization_config", None)
+    if isinstance(auth_cfg, dict) and auth_cfg.get("enabled") is False:
+        return False
+    return any(
+        getattr(agent, attr, None) is not None
+        for attr in (
+            "access_service",
+            "access_store",
+            "access_requests",
+            "_runtime_access",
+            "authorization_config",
+        )
+    )
+
+
 def set_agent_ref(agent: Any) -> None:
     """``runtime_context.set_agent_ref``, also binding the task the test agent works on (module docstring)."""
 
-    attach_fake_access_bridge(agent)
+    if _agent_uses_access_bridge(agent):
+        attach_fake_access_bridge(agent)
     _set_agent_ref(agent)
     if agent is None:
         return
@@ -225,7 +248,8 @@ def set_agent_ref(agent: Any) -> None:
 def use_agent(agent: Any, task_id: str | None) -> TaskWork:
     """Run the following tool calls as ``agent`` working on ``task_id``."""
 
-    attach_fake_access_bridge(agent)
+    if _agent_uses_access_bridge(agent):
+        attach_fake_access_bridge(agent)
     _set_agent_ref(agent)
     return bind_task(task_id)
 
