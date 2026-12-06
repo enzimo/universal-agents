@@ -516,7 +516,10 @@ def _classify_agent_to_agent_edge(
             if record.requester_target == "agent" and record.requester_id == target_agent_id:
                 return "up"
             return "sideways"
-        # Fail closed when neither roster role nor thread record confirms a lead/requester target (F5).
+        if custody_requester_matches:
+            return "up"
+        # Fail closed when neither roster role, thread record, nor verified admission/custody
+        # requester confirms a lead/requester target (F5, C37).
         return "unknown_target"
 
     if kind == "task.answer":
@@ -587,6 +590,7 @@ def classify_outbound_publish(
     team_view_reader: Any = None,
     resolved_team_lead_id: Optional[str] = None,
     task_info_lookup: Any = None,
+    custody_requester_matches: bool = False,
     team_id: Optional[str] = None,
     authority: Optional[Mapping[str, Any]] = None,
     schedule_run: Any = None,
@@ -686,6 +690,7 @@ def classify_outbound_publish(
                 record=record,
                 delegation=delegation,
                 question_row=question_row,
+                custody_requester_matches=custody_requester_matches,
                 task_info=task_info,
             )
     else:
@@ -908,7 +913,9 @@ async def enforce_inbound_topology_on_agent(
         else (ctx.parent_topology or DEFAULT_THREAD_TOPOLOGY)
     )
 
-    norm_receiver_role = "lead" if str(receiver_role or "").strip().lower() == "lead" else "worker"
+    norm_receiver_role = (
+        "lead" if str(receiver_role or "").strip().lower() in {"lead", "team_lead"} else "worker"
+    )
     custody_requester_matches = False
     if team_custody_repo is not None and team_id and resolved_task_id:
         need_upward_custody = (
@@ -1131,14 +1138,14 @@ async def _gateway_worker_given_by_person(
             is_root = str(getattr(tv_task, "task_id", "")) == str(getattr(tv_task, "request_id", "")) or (
                 int(getattr(tv_task, "number", 0) or 0) == 1 and requester_is_edge_or_scheduler
             )
-            if bound_type == "root_task" and bound_id and bound_id != lookup_task_id:
+            if bound_type and (bound_type != "root_task" or bound_id != lookup_task_id):
                 is_root = False
             return bool(is_root and is_holder and not requester_is_agent)
-        # If the frame already carries a verified authority token without a schedule_id (e.g. a
-        # gateway interactive root_task token) or bound to a different root task, it is definitely
-        # not a worker's direct scheduled run — refuse immediately instead of deferring on cache miss.
+        # If the frame already carries a verified authority token without a schedule_id, not bound
+        # to a root_task, or bound to a different root task, it is definitely not a worker's direct
+        # scheduled run — refuse immediately instead of deferring on cache miss (F1, C38).
         if verified.authority is not None and (
-            not has_schedule_id or (bound_type == "root_task" and bound_id and bound_id != lookup_task_id)
+            not has_schedule_id or bound_type != "root_task" or bound_id != lookup_task_id
         ):
             return False
         if has_schedule_id or targets_registered_schedule:
@@ -1160,13 +1167,10 @@ async def _gateway_worker_given_by_person(
             )
         return False
 
-    # No team_view_tasks attached (or genuinely taskless schedule permit): rely strictly on signed
-    # schedule authority bound to this exact task_id, a schedule-bound permit (bound_type == 'schedule')
-    # when task_id is omitted, or a registered gateway_scheduled_targets ref when team_view_tasks is
-    # inactive. Never accept an unverified root_task token with omitted task_id (F1).
-    if has_schedule_id and task_id and (not bound_id or bound_id == task_id):
-        return True
-    if has_schedule_id and not task_id and bound_type == "schedule" and bound_id:
+    # No team_view_tasks attached (or taskless frame): rely strictly on a signed root_task schedule
+    # token matching task_id, or a registered gateway_scheduled_targets ref when team_view_tasks is
+    # inactive. Refuse any taskless or non-root_task token without deferring (F1, C38).
+    if has_schedule_id and task_id and bound_type == "root_task" and bound_id == task_id:
         return True
     if team_view_tasks is None and targets_registered_schedule:
         return True

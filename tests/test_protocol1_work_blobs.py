@@ -307,6 +307,7 @@ def _make_harness(tmp_path: Path, *, retention_days: int = 7) -> dict[str, Any]:
     agent_bridge = create_agent_protocol1_work_bridge(
         team_id=TEAM,
         agent_id=LEAD_ID,
+        agent_role="lead",
         outbox_repository=Protocol1DurableOutboxRepository(storage),
         replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:{LEAD_ID}"),
         js=agent_outbox_js,

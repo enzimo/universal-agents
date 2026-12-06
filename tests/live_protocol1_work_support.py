@@ -1081,6 +1081,21 @@ async def start_live_agent_protocol1_work(
 
             on_steer_cb = _admit_steer
 
+        def _resolve_live_team_lead_id() -> Optional[str]:
+            from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+
+            known = getattr(getattr(agent, "known_agents", None), "agent_map", None)
+            if isinstance(known, dict):
+                for candidate_id, entry in sorted(known.items()):
+                    if (
+                        getattr(entry, "is_team_lead", False)
+                        or getattr(entry, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE
+                    ):
+                        cleaned = str(candidate_id).strip()
+                        if cleaned:
+                            return cleaned
+            return None
+
         bridge = create_agent_protocol1_work_bridge(
             team_id=team_id,
             agent_id=agent_id,
@@ -1100,6 +1115,7 @@ async def start_live_agent_protocol1_work(
             blob_store=resolved_blobs,
             outgoing_attachment_loader=_load_outgoing_attachment,
             runtime_state_store=getattr(task_manager, "runtime_state_store", None),
+            team_lead_id_provider=_resolve_live_team_lead_id,
             task_info_lookup=getattr(task_manager, "get_task_info", None),
             partitions=partitions,
         )

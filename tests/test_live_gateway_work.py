@@ -783,6 +783,7 @@ async def test_live_operator_chat_request_result_question_answer_notify_and_rece
         lead_bridge = AgentProtocol1WorkBridge(
             team_id=TEAM,
             agent_id=LEAD_AGENT_ID,
+            agent_role="lead",
             outbox=lead_outbox,
             replay_ledger=lead_replay_ledger,
             identity_provider=lambda: trust_env["lead_id"],

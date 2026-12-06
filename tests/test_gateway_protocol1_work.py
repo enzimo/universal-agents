@@ -2424,6 +2424,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=agent_replay_ledger,
         identity_provider=lambda: env["lead_id"],
@@ -2766,6 +2767,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=agent_outbox,
         replay_ledger=Protocol1ReplayLedger(agent_db, receiver_scope=f"agent:{TEAM}:lead"),
         identity_provider=lambda: env["lead_id"],
@@ -3510,7 +3512,8 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_c71_chat:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_spoof)))
-    assert exc_c71_chat.value.reason == "not_holder"
+    # F1: Gateway Layer 3 refuses a worker person.notify omitting body.task_id before holder checks.
+    assert exc_c71_chat.value.reason == "edge_not_allowed"
     assert len(received) == delivered_before_c71
 
     worker_sys_token_req_spoof = sign_durable_frame(

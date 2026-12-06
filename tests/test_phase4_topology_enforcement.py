@@ -2344,25 +2344,165 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
         )
     assert exc3.value.reason == "edge_not_allowed"
 
-    # 4. A genuinely taskless schedule-bound permit (bound_to.type == 'schedule') with no team_view_tasks still passes.
-    sched_permit_verified = SimpleNamespace(
+    # 4. C38: A genuinely taskless person.notify with a non-root_task token (e.g. command-bound)
+    # is refused immediately (never deferred with DeferDelivery) even when team_view_tasks is cold.
+    cmd_token_verified = SimpleNamespace(
         frame=verified.frame,
         session=verified.session,
         authority=SimpleNamespace(
             token=SimpleNamespace(
                 schedule_id="sched_worker_f1",
-                bound_to=SimpleNamespace(type="schedule", id="sched_worker_f1"),
+                bound_to=SimpleNamespace(type="command", id="cmd_f1"),
             )
         ),
         raw=raw_frame,
     )
-    await enforce_inbound_topology_on_gateway(
-        verified=sched_permit_verified,  # type: ignore[arg-type]
-        kind="person.notify",
-        task_id=None,
-        team_view_tasks=None,
-        is_gateway_request=lambda _tid: False,
+    with pytest.raises(DeliveryRefused) as exc4:
+        await enforce_inbound_topology_on_gateway(
+            verified=cmd_token_verified,  # type: ignore[arg-type]
+            kind="person.notify",
+            task_id="sched_task_cmd_f1",
+            team_view_tasks=_LeadHeldView(),  # cold for sched_task_cmd_f1 -> must refuse immediately, not DeferDelivery
+            is_gateway_request=lambda _tid: False,
+        )
+    assert exc4.value.reason == "edge_not_allowed"
+
+    with pytest.raises(DeliveryRefused) as exc5:
+        await enforce_inbound_topology_on_gateway(
+            verified=cmd_token_verified,  # type: ignore[arg-type]
+            kind="person.notify",
+            task_id=None,
+            team_view_tasks=None,
+            is_gateway_request=lambda _tid: False,
+        )
+    assert exc5.value.reason == "edge_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_c37_worker_outbound_claim_and_handback_to_verified_admitted_requester_without_roster_or_lead_provider(
+    tmp_path: Path,
+) -> None:
+    """C37: A freshly started worker with no roster, no team_lead_id_provider, and no
+    runtime_state_store still sends task.claimed, task.handback, task.result, and task.report
+    upward to the verified issuer of an admitted task.request, while still failing closed on
+    any unrelated target."""
+
+    clock = _Clock()
+    ids = _build_trust_identities(clock)
+    storage = _sqlite_settings(tmp_path, "c37_worker.db")
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    js = _CaptureJS()
+    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:worker_1")
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=lambda: ids["w1"],
+        clock=clock,
+        partitions=8,
     )
+
+    async def _admit(_decoded: Any, admission: ReplayAdmission) -> ReplayStatus:
+        return replay_ledger.record_standalone(admission)
+
+    worker_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=replay_ledger,
+        identity_provider=lambda: ids["w1"],
+        on_task_request=_admit,
+        emit_claim_on_admit=True,
+        # Intentionally NO team_view_reader, NO team_lead_id_provider, NO runtime_state_store!
+        clock=clock,
+    )
+
+    # Lead sends a verified delegated task.request to worker_1.
+    req_signed = sign_durable_frame(
+        identity=ids["lead"],
+        kind="task.request",
+        team=TEAM,
+        body={
+            "task_id": "sub_c37_1",
+            "target": {"kind": "agent", "id": "worker_1"},
+            "work": {
+                "origin": "delegation",
+                "root_task_id": "root_c37_1",
+                "parent_task_id": "root_c37_1",
+                "reply_to": {"target": "agent", "id": "lead_1"},
+                "topology": "hub_and_spoke",
+            },
+            "instructions": "Collect diagnostics",
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        agent="lead_1",
+        issued_at=clock.now,
+    )
+    req_verified = verify_frame(
+        req_signed.frame_bytes,
+        arrived_on=req_signed.subject,
+        receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", ids["w1"].runtime, agent_role="worker"),
+        trust=ids["trust"],
+        now=clock.now,
+        replay=lambda _k: None,
+        stored_at=clock.now,
+        headers=req_signed.headers,
+    )
+    req_delivery = DurableDelivery(
+        verified=req_verified,
+        admission=ReplayAdmission.from_verified(f"agent:{TEAM}:worker_1", req_verified, now=clock.now),
+        message=SimpleNamespace(data=req_signed.frame_bytes, subject=req_signed.subject, headers=req_signed.headers),
+        stored_at=clock.now,
+        arrived_on=req_signed.subject,
+    )
+
+    # 1. Admission emits task.claimed upward to lead_1 without needing roster/lead provider.
+    assert await worker_bridge.handle_inbox_delivery(req_delivery) is ReplayStatus.NEW
+    published_kinds = [json.loads(payload.decode("utf-8"))["kind"] for _subj, payload, _hdrs in js.published]
+    assert "task.claimed" in published_kinds
+
+    # 2. Subsequent task.report, task.handback, and task.result back to lead_1 all succeed as 'up'.
+    await worker_bridge.send_task_report(
+        recipient_agent_id="lead_1",
+        worker_result_task=Task(
+            task_id="rep_c37_1",
+            parent_task_id="sub_c37_1",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="Diagnostics report ready",
+        ),
+        source_task_id="sub_c37_1",
+    )
+    await worker_bridge.send_task_handback(
+        task_id="sub_c37_1",
+        disposition="not_started",
+        reason="confirmation_timeout",
+        reply_target="agent",
+        reply_id="lead_1",
+    )
+    await worker_bridge.send_delegated_task_result(
+        task=Task(
+            task_id="sub_c37_1",
+            parent_task_id="root_c37_1",
+            task_type=MessageMetaType.RESPONSE,
+            problem_statement="Collect diagnostics",
+            answer="Diagnostics collected",
+        ),
+        requester_agent_id="lead_1",
+        custody_version=1,
+    )
+    published_kinds = [json.loads(payload.decode("utf-8"))["kind"] for _subj, payload, _hdrs in js.published]
+    assert {"task.claimed", "task.report", "task.handback", "task.result"} <= set(published_kinds)
+
+    # 3. Sending task.claimed or task.handback for the same task to an UNRELATED agent still fails closed!
+    with pytest.raises(TopologyEdgeNotAllowedError) as exc_other:
+        await worker_bridge.send_task_claimed(
+            task_id="sub_c37_1",
+            reply_target="agent",
+            reply_id="unverified_peer",
+            parent_task_id="root_c37_1",
+        )
+    assert exc_other.value.edge == "unknown_target"
 
 
 @pytest.mark.asyncio

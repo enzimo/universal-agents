@@ -1780,8 +1780,52 @@ class AgentProtocol1WorkBridge:
         self._team_view_reader_provider = team_view_reader_provider
         self._team_lead_id_provider = team_lead_id_provider
         self._task_info_lookup = task_info_lookup
+        self._admitted_task_requesters: dict[str, tuple[str, str]] = {}
         self._clock = clock
         self._logger = logger
+
+    def _record_admitted_task_requester(
+        self,
+        task_id: str,
+        reply_target: str,
+        reply_id: str,
+    ) -> None:
+        """Remember the cryptographically verified requester of an admitted task.request (C37)."""
+
+        cleaned_task = str(task_id or "").strip()
+        cleaned_target = str(reply_target or "").strip()
+        cleaned_id = str(reply_id or "").strip()
+        if not cleaned_task or not cleaned_target or not cleaned_id:
+            return
+        self._admitted_task_requesters.pop(cleaned_task, None)
+        self._admitted_task_requesters[cleaned_task] = (cleaned_target, cleaned_id)
+        while len(self._admitted_task_requesters) > 4096:
+            oldest_key = next(iter(self._admitted_task_requesters))
+            self._admitted_task_requesters.pop(oldest_key, None)
+
+    def _outbound_custody_requester_matches(
+        self,
+        *,
+        task_id: Optional[str],
+        audience: Mapping[str, Any],
+    ) -> bool:
+        """Return True when ``audience`` targets the verified agent requester of an admitted/custody task (C37)."""
+
+        if not task_id or str(audience.get("target") or "").strip() != "agent":
+            return False
+        target_id = str(audience.get("id") or "").strip()
+        if not target_id:
+            return False
+        admitted = self._admitted_task_requesters.get(task_id)
+        if admitted is not None and admitted == ("agent", target_id):
+            return True
+        if self._custody_coordinator is not None:
+            lookup_fn = getattr(self._custody_coordinator, "verified_requester_for_task", None)
+            if callable(lookup_fn):
+                custody_req = lookup_fn(task_id)
+                if custody_req == ("agent", target_id):
+                    return True
+        return False
 
     def _current_team_view_reader(self) -> Any:
         if self._team_view_reader is not None:
@@ -1816,15 +1860,19 @@ class AgentProtocol1WorkBridge:
         """Resolve this bridge's own verified topology role ('lead' or 'worker', fail-closed to 'worker')."""
 
         explicit = str(self._agent_role or "").strip().lower()
-        if explicit in {"lead", "worker"}:
-            return explicit
+        if explicit in {"lead", "team_lead"}:
+            return "lead"
+        if explicit == "worker":
+            return "worker"
         reader = self._current_team_view_reader()
         if reader is not None and hasattr(reader, "roster_agent"):
             try:
                 entry = reader.roster_agent(self.agent_id)
                 role = str(getattr(entry, "role", "") or "").strip().lower()
-                if role in {"lead", "worker"}:
-                    return role
+                if role in {"lead", "team_lead"}:
+                    return "lead"
+                if role == "worker":
+                    return "worker"
             except Exception as exc:
                 _LOGGER.warning(
                     "[%s] Failed to read roster role from team view while resolving topology role; "
@@ -1893,9 +1941,23 @@ class AgentProtocol1WorkBridge:
         from custom_agents.protocol1_routing import (
             classify_outbound_publish,
             enforce_outbound_topology,
+            resolve_local_execution_task_id,
         )
 
         sender_role = self._self_topology_role()
+        raw_task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+        if raw_task_id is None and isinstance(correlation, Mapping):
+            raw_corr_task = correlation.get("task_id")
+            if isinstance(raw_corr_task, str) and raw_corr_task.strip():
+                raw_task_id = raw_corr_task.strip()
+        resolved_task_id = resolve_local_execution_task_id(
+            raw_task_id,
+            task_info_lookup=self._task_info_lookup,
+        )
+        custody_requester_matches = self._outbound_custody_requester_matches(
+            task_id=resolved_task_id,
+            audience=audience,
+        )
         decision = classify_outbound_publish(
             kind=kind,
             sender_role=sender_role,
@@ -1908,11 +1970,12 @@ class AgentProtocol1WorkBridge:
             team_view_reader=self._current_team_view_reader(),
             resolved_team_lead_id=self._current_team_lead_id(),
             task_info_lookup=self._task_info_lookup,
+            custody_requester_matches=custody_requester_matches,
             team_id=self.team_id,
             authority=authority,
             schedule_run=schedule_run,
         )
-        task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+        task_id = resolved_task_id or raw_task_id
         enforce_outbound_topology(
             decision,
             sender_id=agent,
@@ -2529,6 +2592,11 @@ class AgentProtocol1WorkBridge:
         admission_started_at = self._clock()
         status = await self._invoke_on_agent_loop(
             lambda: self._on_task_request(decoded, delivery.admission)
+        )
+        self._record_admitted_task_requester(
+            decoded.task_id,
+            decoded.reply_target,
+            decoded.reply_id,
         )
         dropped_by_early_stop = bool(
             self._control_coordinator is not None
