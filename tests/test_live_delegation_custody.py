@@ -2023,6 +2023,7 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
             pool_agent_type=POOL_TYPE,
             pool_ready=lambda: False,
             custody_coordinator=worker_coord,
+            team_lead_id_provider=lambda: LEAD_AGENT_ID,
         )
         worker_bridge_holder.append(worker_bridge)
 

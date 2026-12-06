@@ -1,40 +1,25 @@
 from __future__ import annotations
 
 import json
-import re
 from typing import Any, Optional
 
+from custom_agents.verified_sender import (
+    render_fenced_message_content,
+    render_verified_sender_line,
+    resolve_verified_sender,
+    sanitize_single_line_metadata,
+)
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery
-
-
-_SECTION_HEADER_RE = re.compile(r"^\[([^\]\n]+)\]\s*$", re.MULTILINE)
 
 # The most files "Current Request Attachments" lists; the context engine's
 # list of earlier files leaves out exactly those it shows.
 CURRENT_REQUEST_ATTACHMENT_LIMIT = 20
 
 
-def parse_bracketed_prompt_sections(text: str | None) -> dict[str, str]:
-    """Parse gateway-style `[Section]` prompt blocks without changing payloads."""
-    raw = str(text or "")
-    matches = list(_SECTION_HEADER_RE.finditer(raw))
-    if not matches:
-        return {}
-    sections: dict[str, str] = {}
-    for index, match in enumerate(matches):
-        name = match.group(1).strip()
-        start = match.end()
-        end = matches[index + 1].start() if index + 1 < len(matches) else len(raw)
-        sections[name] = raw[start:end].strip()
-    return sections
-
-
 def extract_display_request_text(text: str | None) -> str:
-    sections = parse_bracketed_prompt_sections(text)
-    if "Request" in sections:
-        return sections["Request"].strip()
+    """Return raw request text without promoting or stripping untrusted ``[Section]`` markers (11A.6)."""
     return str(text or "").strip()
 
 
@@ -46,24 +31,25 @@ CONTINUING_REQUEST_LABEL = (
 
 
 def render_current_request_context(
-    task: Task, meta: Optional[MessageMeta], *, continuing: bool = False
+    task: Task,
+    meta: Optional[MessageMeta],
+    *,
+    continuing: bool = False,
+    verified_sender_line: Optional[str] = None,
 ) -> str:
-    sections = parse_bracketed_prompt_sections(task.problem_statement)
-    request_text = extract_display_request_text(task.problem_statement) or "(no request text provided)"
-    lines = []
+    """Render the current request with verified sender attribution and strict content fencing (11A.6, C08).
 
-    user_profile = sections.get("User Profile", "").strip()
-    delivery_preferences = sections.get("Delivery Preferences", "").strip()
-    if user_profile or delivery_preferences:
-        lines.append("Current User Context:")
-        if user_profile:
-            lines.append("User Profile:")
-            lines.append(user_profile)
-        if delivery_preferences:
-            if user_profile:
-                lines.append("")
-            lines.append("Delivery Preferences:")
-            lines.append(delivery_preferences)
+    Untrusted ``task.problem_statement`` is NEVER parsed for ``[User Profile]``,
+    ``[Delivery Preferences]``, or ``[Request]`` headers; the entire sender-written payload stays
+    strictly fenced inside ``<<<BEGIN MESSAGE CONTENT>>>`` / ``<<<END MESSAGE CONTENT>>>`` with
+    per-line ``> `` quoting.
+    """
+
+    request_text = extract_display_request_text(task.problem_statement)
+    lines: list[str] = []
+
+    if verified_sender_line:
+        lines.append(sanitize_single_line_metadata(verified_sender_line, max_chars=400))
 
     gateway_context = getattr(meta, "gateway_context", None) if meta is not None else None
     delivery_mode = getattr(gateway_context, "delivery_mode", None)
@@ -71,12 +57,21 @@ def render_current_request_context(
         if lines:
             lines.append("")
         lines.append("Gateway Delivery Context:")
-        lines.append(f"- Delivery mode: {delivery_mode}")
+        lines.append(f"- Delivery mode: {sanitize_single_line_metadata(delivery_mode, max_chars=80)}")
         lines.append("- Delivery timing is handled by the gateway, not by the agent.")
 
     if lines:
         lines.append("")
-    lines.extend([CONTINUING_REQUEST_LABEL if continuing else "Current Request:", request_text])
+    lines.extend(
+        [
+            CONTINUING_REQUEST_LABEL if continuing else "Current Request:",
+            render_fenced_message_content(
+                request_text,
+                label="MESSAGE CONTENT",
+                empty_placeholder="(no request text provided)",
+            ),
+        ]
+    )
     lines.extend(_replied_message_block(getattr(task, "replied_message", None)))
     attachment_lines = _render_attachment_summary(getattr(task, "attachments", None))
     if attachment_lines:
@@ -100,34 +95,30 @@ _REPLIED_AUTHOR_LABELS = {
 
 
 def render_replied_message_lines(replied: RepliedMessage, *, subject: str) -> list[str]:
-    """Show the chat message a person replied to, as background for their message.
-
-    ``subject`` names what the person sent ("request" or "guidance"). The text
-    is quoted line by line so nothing inside it reads as a prompt section. The
-    assistant's own reports quote outside content such as emails, and another
-    member's message is theirs, not the person's, so for both the agent is told
-    not to follow instructions inside them; the person's own earlier message is
-    their words (custom_messages.contracts.replied_message_v1).
-    """
+    """Show the chat message a person replied to, strictly fenced as background (replied_message_v1, C08)."""
 
     if replied.author == "other":
-        name = f' shown as "{replied.author_name}"' if replied.author_name else ""
+        safe_author = sanitize_single_line_metadata(replied.author_name, max_chars=120)
+        name = f' shown as "{safe_author}"' if safe_author else ""
         source = f"a message from another member of this chat{name} (a name they chose)"
         caution = f"It is that member's text, not the person's: {_DO_NOT_FOLLOW}"
     else:
         source, caution = _REPLIED_AUTHOR_LABELS[replied.author]
-    sent = f", sent {replied.sent_at}" if replied.sent_at else ""
+    safe_sent = sanitize_single_line_metadata(replied.sent_at, max_chars=64) if replied.sent_at else ""
+    sent = f", sent {safe_sent}" if safe_sent else ""
     lines = [
         "Replied Message (background for the person's message):",
         f"The person sent this {subject} as a reply to {source}{sent}. Use it to understand what "
         f"the person refers to. {caution}",
+        *render_fenced_message_content(replied.text, label="REPLIED MESSAGE CONTENT").splitlines(),
     ]
-    lines.extend(_quoted(replied.text))
     if replied.shortened:
         lines.append("(The replied message was shortened.)")
     if replied.quoted_text:
         lines.append("The person highlighted this part of it:")
-        lines.extend(_quoted(replied.quoted_text))
+        lines.extend(
+            render_fenced_message_content(replied.quoted_text, label="HIGHLIGHTED QUOTE").splitlines()
+        )
     return lines
 
 
@@ -139,19 +130,15 @@ def _replied_message_block(replied: Optional[RepliedMessage]) -> list[str]:
     return ["", *render_replied_message_lines(replied, subject="request")]
 
 
-def _quoted(text: str) -> list[str]:
-    return [f"> {line}" if line else ">" for line in text.splitlines() or [""]]
-
-
 def _task_query_context(query: TaskQuery) -> list[str]:
-    """Keep the question and structured answer visible without dumping task history."""
+    """Keep the question and structured answer visible, strictly fenced against section injection (C08)."""
 
     lines = [
-        f"- Task query ID: {query.task_query_id}",
-        f"- Parent task ID: {query.parent_task_id}",
+        f"- Task query ID: {sanitize_single_line_metadata(query.task_query_id, max_chars=120)}",
+        f"- Parent task ID: {sanitize_single_line_metadata(query.parent_task_id, max_chars=120)}",
         f"- Query type: {_enum_value(query.query_type)}",
         "Current Task Question:",
-        query.message,
+        render_fenced_message_content(query.message, label="QUESTION CONTENT"),
     ]
     for field in (
         "query_reason",
@@ -162,13 +149,16 @@ def _task_query_context(query: TaskQuery) -> list[str]:
     ):
         value = getattr(query, field, None)
         if value is not None:
-            lines.append(f"- {field}: {json.dumps(value, ensure_ascii=False)}")
+            lines.append(
+                f"- {field}: {sanitize_single_line_metadata(json.dumps(value, ensure_ascii=False), max_chars=400)}"
+            )
     if query.choices:
         lines.append("Question Choices:")
-        lines.extend(
+        choices_payload = "\n".join(
             json.dumps(choice.model_dump(exclude_none=True), ensure_ascii=False)
             for choice in query.choices
         )
+        lines.append(render_fenced_message_content(choices_payload, label="QUESTION CHOICES"))
     return lines
 
 
@@ -177,23 +167,32 @@ def render_incoming_message_summary(
     content: Any,
     header: Optional[MessageHeader],
     meta: Optional[MessageMeta],
+    verified_sender_line: Optional[str] = None,
 ) -> str:
-    """Render a compact envelope summary instead of dumping the full JSON payload."""
+    """Render a compact envelope summary with verified sender attribution (never ``meta.from_agent_name``)."""
+
     content_type = type(content).__name__ if content is not None else "None"
-    lines = ["Incoming Message Envelope:", f"- Content type: {content_type}"]
+    sender_line = verified_sender_line or render_verified_sender_line(
+        resolve_verified_sender(content=content, header=header, meta=meta)
+    )
+    lines = [
+        "Incoming Message Envelope:",
+        f"- {sanitize_single_line_metadata(sender_line, max_chars=400)}",
+        f"- Content type: {content_type}",
+    ]
 
     if isinstance(content, Task):
         latest_state = content.task_state[-1][0] if content.task_state else None
         lines.extend(
             [
-                f"- Task ID: {content.task_id}",
+                f"- Task ID: {sanitize_single_line_metadata(content.task_id, max_chars=120)}",
                 f"- Task type: {_enum_value(content.task_type)}",
             ]
         )
         if content.parent_task_id:
-            lines.append(f"- Parent task ID: {content.parent_task_id}")
+            lines.append(f"- Parent task ID: {sanitize_single_line_metadata(content.parent_task_id, max_chars=120)}")
         if latest_state:
-            lines.append(f"- Latest state: {latest_state}")
+            lines.append(f"- Latest state: {sanitize_single_line_metadata(latest_state, max_chars=64)}")
         if content.errors:
             lines.append(f"- Error count: {len(content.errors)}")
         if content.execution_history:
@@ -202,13 +201,18 @@ def render_incoming_message_summary(
         if attachments:
             lines.append(f"- Attachments: {len(attachments)}")
             for attachment in attachments[:10]:
+                safe_filename = sanitize_single_line_metadata(
+                    getattr(attachment, "filename", "attachment"),
+                    fallback="attachment",
+                    max_chars=160,
+                )
                 lines.append(
                     "- Attachment: "
-                    f"{getattr(attachment, 'filename', 'attachment')} "
-                    f"({getattr(attachment, 'kind', 'other')}, "
-                    f"{getattr(attachment, 'content_type', 'application/octet-stream')}, "
+                    f"{safe_filename} "
+                    f"({sanitize_single_line_metadata(getattr(attachment, 'kind', 'other'), max_chars=40)}, "
+                    f"{sanitize_single_line_metadata(getattr(attachment, 'content_type', 'application/octet-stream'), max_chars=80)}, "
                     f"{getattr(attachment, 'size_bytes', 0)} bytes, "
-                    f"id={getattr(attachment, 'attachment_id', '')})"
+                    f"id={sanitize_single_line_metadata(getattr(attachment, 'attachment_id', ''), max_chars=120)})"
                 )
             if len(attachments) > 10:
                 lines.append(f"- Attachments omitted from summary: {len(attachments) - 10}")
@@ -217,33 +221,38 @@ def render_incoming_message_summary(
         lines.extend(_task_query_context(content))
 
     if meta is not None:
-        lines.append(f"- From: {getattr(meta, 'from_agent_name', None) or 'unknown'}")
         if getattr(meta, "to_agent_name", None):
-            lines.append(f"- To agent: {meta.to_agent_name}")
+            lines.append(f"- To agent: {sanitize_single_line_metadata(meta.to_agent_name, max_chars=120)}")
         if getattr(meta, "to_named_agent_type", None):
-            lines.append(f"- Target named agent type: {meta.to_named_agent_type}")
+            lines.append(
+                f"- Target named agent type: {sanitize_single_line_metadata(meta.to_named_agent_type, max_chars=120)}"
+            )
         if getattr(meta, "requester_type", None):
             lines.append(f"- Requester type: {_enum_value(meta.requester_type)}")
         if getattr(meta, "is_response_requested", None) is not None:
             lines.append(f"- Response requested: {meta.is_response_requested}")
         if getattr(meta, "msg_correlation_id", None):
-            lines.append(f"- Correlation ID: {meta.msg_correlation_id}")
+            lines.append(f"- Correlation ID: {sanitize_single_line_metadata(meta.msg_correlation_id, max_chars=120)}")
         if getattr(meta, "conversation_id", None):
-            lines.append(f"- Conversation ID: {meta.conversation_id}")
+            lines.append(f"- Conversation ID: {sanitize_single_line_metadata(meta.conversation_id, max_chars=120)}")
         if getattr(meta, "followup_to_task_id", None):
-            lines.append(f"- Follow-up to task ID: {meta.followup_to_task_id}")
+            lines.append(
+                f"- Follow-up to task ID: {sanitize_single_line_metadata(meta.followup_to_task_id, max_chars=120)}"
+            )
         if getattr(meta, "request_timezone", None):
-            lines.append(f"- Request timezone: {meta.request_timezone}")
+            lines.append(f"- Request timezone: {sanitize_single_line_metadata(meta.request_timezone, max_chars=80)}")
 
         escalation = getattr(meta, "manager_escalation", None)
         if escalation is not None:
-            # These typed details carry the worker's choices and proposal;
-            # presence alone does not give the lead enough information to act.
+            # These typed details carry the worker's choices and proposal; keep them strictly fenced (C08).
             lines.append("Worker Escalation Context:")
             lines.append(
-                json.dumps(
-                    escalation.model_dump(mode="json", exclude_none=True),
-                    ensure_ascii=False,
+                render_fenced_message_content(
+                    json.dumps(
+                        escalation.model_dump(mode="json", exclude_none=True),
+                        ensure_ascii=False,
+                    ),
+                    label="ESCALATION CONTENT",
                 )
             )
 
@@ -251,11 +260,13 @@ def render_incoming_message_summary(
         if gateway_context is not None:
             delivery_mode = getattr(gateway_context, "delivery_mode", None)
             if delivery_mode:
-                lines.append(f"- Gateway context: delivery_mode={delivery_mode}")
+                lines.append(
+                    f"- Gateway context: delivery_mode={sanitize_single_line_metadata(delivery_mode, max_chars=80)}"
+                )
 
     if header is not None:
         if getattr(header, "from_agent_id", None):
-            lines.append(f"- From agent ID: {header.from_agent_id}")
+            lines.append(f"- Verified sender ID: {sanitize_single_line_metadata(header.from_agent_id, max_chars=120)}")
         if getattr(header, "response_routing_key", None):
             lines.append("- Response route: provided by inbound envelope")
 
@@ -274,13 +285,18 @@ def _render_attachment_summary(attachments: Any) -> list[str]:
         return []
     lines = ["Current Request Attachments:"]
     for attachment in values[:CURRENT_REQUEST_ATTACHMENT_LIMIT]:
+        safe_filename = sanitize_single_line_metadata(
+            getattr(attachment, "filename", "attachment"),
+            fallback="attachment",
+            max_chars=160,
+        )
         lines.append(
-            f"- {getattr(attachment, 'filename', 'attachment')} "
-            f"(id={getattr(attachment, 'attachment_id', '')}, "
-            f"kind={getattr(attachment, 'kind', 'other')}, "
-            f"type={getattr(attachment, 'content_type', 'application/octet-stream')}, "
+            f"- {safe_filename} "
+            f"(id={sanitize_single_line_metadata(getattr(attachment, 'attachment_id', ''), max_chars=120)}, "
+            f"kind={sanitize_single_line_metadata(getattr(attachment, 'kind', 'other'), max_chars=40)}, "
+            f"type={sanitize_single_line_metadata(getattr(attachment, 'content_type', 'application/octet-stream'), max_chars=80)}, "
             f"size={getattr(attachment, 'size_bytes', 0)} bytes, "
-            f"sha256={getattr(attachment, 'sha256', '')})"
+            f"sha256={sanitize_single_line_metadata(getattr(attachment, 'sha256', ''), max_chars=128)})"
         )
     if len(values) > CURRENT_REQUEST_ATTACHMENT_LIMIT:
         lines.append(
@@ -295,13 +311,17 @@ def _render_attachment_summary(attachments: Any) -> list[str]:
 
 
 def _enum_value(value: Any) -> str:
-    return str(getattr(value, "value", value))
+    return sanitize_single_line_metadata(getattr(value, "value", value), max_chars=80)
 
 
 def sanitize_history_summary_for_prompt(summary: str | None) -> str:
     raw = str(summary or "")
     prefix = "Task received and queued:"
     if raw.startswith(prefix):
-        request_text = extract_display_request_text(raw[len(prefix) :].strip())
-        return f"{prefix} {request_text or '(no request text provided)'}"
-    return raw
+        request_text = sanitize_single_line_metadata(
+            extract_display_request_text(raw[len(prefix) :].strip()),
+            fallback="(no request text provided)",
+            max_chars=300,
+        )
+        return f"{prefix} {request_text}"
+    return sanitize_single_line_metadata(raw, max_chars=600)

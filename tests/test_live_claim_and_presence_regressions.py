@@ -152,6 +152,7 @@ async def test_same_worker_reclaims_within_duplicate_window(tmp_path):
                 identity_provider=lambda _id=identity: _id,
                 on_task_request=lambda *_a, **_kw: None,
                 agent_role="worker",
+                team_lead_id_provider=lambda: "lead",
             )
             agent = SimpleNamespace(
                 id=worker,

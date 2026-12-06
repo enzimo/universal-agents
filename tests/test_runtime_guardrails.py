@@ -143,37 +143,3 @@ def test_runtime_guardrails_adds_repair_hint_for_empty_model_turn_decision_input
     assert "actions[0].task.answer" in repair_hint
     assert "wrote, updated, or saved a file" in repair_hint
 
-
-def test_runtime_guardrails_keeps_legacy_structured_response_diagnostics():
-    from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
-
-    monitor = RuntimeGuardrailsPlugin(structured_output_failure_threshold=1)
-    invocation_state = {"request_state": {}}
-
-    event = AfterToolCallEvent(
-        agent=SimpleNamespace(),
-        selected_tool=SimpleNamespace(tool_name="StructuredLLMResponse"),
-        tool_use={
-            "name": "StructuredLLMResponse",
-            "toolUseId": "legacy_structured",
-            "input": {
-                "selected_message_type": "Task",
-                "answer": "misnested",
-            },
-        },
-        invocation_state=invocation_state,
-        result={
-            "toolUseId": "legacy_structured",
-            "status": "error",
-            "content": [{"text": "missing task"}],
-        },
-    )
-
-    monitor.after_tool_call(event)
-
-    diagnostics = invocation_state["request_state"][
-        RuntimeGuardrailsPlugin._STRUCTURED_FALLBACK_KEY
-    ]["last_input_diagnostics"]
-    assert diagnostics["expected_payload_field"] == "task"
-    assert diagnostics["has_expected_payload_field"] is False
-    assert diagnostics["likely_misnested_task_fields"] == ["answer"]

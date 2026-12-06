@@ -458,6 +458,61 @@ class VerifiedTeamViewCache:
                 return cast(StateRecords, records)
         return self._records_fn() if self._records_fn is not None else None
 
+    def roster_agent(self, agent_id: str) -> Optional[TeamViewRosterEntry]:
+        return self._roster_by_agent.get(agent_id) if agent_id else None
+
+    async def lookup_roster_agent(
+        self,
+        agent_id: str,
+        *,
+        refresh: bool = False,
+    ) -> Optional[TeamViewRosterEntry]:
+        """Return verified ``UA1_TEAM_VIEW_<team>`` roster entry, doing a direct KV read on miss (C02)."""
+
+        if not agent_id:
+            return None
+        if not refresh:
+            cached = self._roster_by_agent.get(agent_id)
+            if cached is not None:
+                return cached
+        records = self._active_records()
+        if records is None:
+            return self._roster_by_agent.get(agent_id)
+        key = team_view_roster_key(self.team, agent_id)
+        delete_gen_before = self._delete_generations.get(key, 0)
+        try:
+            stored = await records.read_report(TEAM_VIEW_RECORD, key, now=self._now())
+        except FrameRefused as refused:
+            self._logger.warning(
+                "Refused invalid UA1_TEAM_VIEW roster entry during direct lookup. "
+                "event=team_view_roster_lookup_refused team=%s agent_id=%s key=%s code=%s detail=%s",
+                self.team,
+                agent_id,
+                key,
+                refused.code,
+                refused.detail,
+            )
+            return None
+        if stored is None:
+            self._delete_cached_key(key)
+            return None
+        if self._delete_generations.get(key, 0) != delete_gen_before:
+            return self._roster_by_agent.get(agent_id)
+        try:
+            entry = self._accept_verified_entry(key, stored.record)
+            return entry if isinstance(entry, TeamViewRosterEntry) else self._roster_by_agent.get(agent_id)
+        except FrameRefused as refused:
+            self._logger.warning(
+                "Refused UA1_TEAM_VIEW roster entry during direct lookup. "
+                "event=team_view_roster_lookup_refused team=%s agent_id=%s key=%s code=%s detail=%s",
+                self.team,
+                agent_id,
+                key,
+                refused.code,
+                refused.detail,
+            )
+            return self._roster_by_agent.get(agent_id) if refused.code == "replayed" else None
+
     def _active_trust_store(self) -> Any:
         if self._host is not None:
             trust = getattr(self._host, "trust", None)

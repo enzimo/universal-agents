@@ -559,6 +559,7 @@ def team_operations(
             host=host,
             objective_repository=objective_repository,
             people=people,
+            allowed_topologies=tuple(config.agent.allowed_topologies),
             clock=clock,
             logger=_LOGGER,
         )

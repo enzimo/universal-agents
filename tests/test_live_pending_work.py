@@ -39,7 +39,7 @@ async def _wait_until(condition, *, timeout: float = 10.0, what: str) -> None:
     raise AssertionError(f"Timed out waiting for {what}.")
 
 
-def _worker(tmp_path, team_id: str):
+def _worker(tmp_path, team_id: str, *, is_team_lead: bool = False):
     from custom_agents.strands_agent import UniversalAgent
 
     with (
@@ -48,11 +48,11 @@ def _worker(tmp_path, team_id: str):
     ):
         return UniversalAgent(
             **_project_transport(transport_cfg=resolve_live_transport_settings().model_dump()),
-            role="Live Pending Work Worker",
+            role="Live Pending Work Lead" if is_team_lead else "Live Pending Work Worker",
             tools=[],
             team_id=team_id,
-            named_agent_type="WebResearchAgent",
-            is_team_lead=False,
+            named_agent_type="TeamArchitect" if is_team_lead else "WebResearchAgent",
+            is_team_lead=is_team_lead,
             skills_enabled=False,
             task_manager=TaskManager(db_path=str(tmp_path / "pending_work.db")),
             instance_root=str(tmp_path / "instance"),
@@ -130,7 +130,8 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
 
     monkeypatch.setattr(task_message_runtime, "_check_and_process_next_task", empty_queue_check)
     team_id = new_id("live_wake")
-    agent = _worker(tmp_path, team_id)
+    # Under hub_and_spoke, a delegated task.result from a worker travels up to a lead.
+    agent = _worker(tmp_path, team_id, is_team_lead=True)
     dispatched: list[str] = []
 
     async def record_dispatch(**kwargs):

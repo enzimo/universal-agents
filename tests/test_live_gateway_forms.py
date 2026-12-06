@@ -594,6 +594,7 @@ def _make_agent_bridge(
     form_results: list[DecodedProtocol1CredentialFormResult],
     setup_results: list[DecodedProtocol1ToolSetupResult],
     blob_store: ClientBlobStore | None = None,
+    agent_role: str = "lead",
 ) -> AgentProtocol1WorkBridge:
     agent_settings = StorageSettings(
         backend="sqlite",
@@ -632,6 +633,7 @@ def _make_agent_bridge(
     return AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id=agent_id,
+        agent_role=agent_role,
         outbox=outbox,
         replay_ledger=replay_ledger,
         identity_provider=lambda: agent_id_obj,

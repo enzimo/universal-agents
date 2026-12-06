@@ -33,7 +33,6 @@ STRUCTURED_OUTPUT_TOOL_NAMES = {
     "ModelAgentTurnDecision",
     ModelWorkerTurnDecision.__name__,
     "StructuredAgentTurnDecision",
-    "StructuredLLMResponse",
 }
 
 

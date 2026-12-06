@@ -1043,3 +1043,40 @@ def test_version_24_export_drops_retired_nats_auth_settings_in_v25(
     assert "nats_user" not in saved_transport
     assert "nats_password" not in saved_transport
     assert "credentials_file" not in saved_transport
+
+
+def test_version_25_export_upgrades_with_allowed_topologies_default_and_v26_carries_choice(
+    tmp_path: Path,
+) -> None:
+    """Settings v26 adds agent.allowed_topologies (default ['hub_and_spoke']); v25 exports take the default."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV25(SettingsSection):
+        schema_version = 25
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v25")
+    target = tmp_path / "from-v25"
+    plan = _import(_export(tmp_path / "src-v25", path, ExportedAsV25()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v25 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v25.heartbeat.enabled is False
+    assert imported_v25.agent.allowed_topologies == ["hub_and_spoke"]
+
+    def set_allowed_topologies(config: Any) -> None:
+        config.agent.allowed_topologies = ["hub_and_spoke", "same_type_peers"]
+
+    path2, _config2 = _old_instance(tmp_path / "src-v26", set_allowed_topologies)
+    out2 = _export(tmp_path / "src-v26", path2)
+    carried = {record.dotted: record.value for record in _records(out2)}
+    assert carried["agent.allowed_topologies"] == ["hub_and_spoke", "same_type_peers"]
+
+    target2 = tmp_path / "to-v26"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v26 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v26.agent.allowed_topologies == ["hub_and_spoke", "same_type_peers"]

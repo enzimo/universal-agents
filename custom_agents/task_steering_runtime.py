@@ -85,6 +85,7 @@ from custom_agents.conversation_attachments import (
 from custom_agents.message_routing import resolve_requester_routing_key
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
+from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.requester_waits import (
     ANSWER_TAKEN_EVENTS,
     INTERRUPT_REQUEST_EVENT,
@@ -460,13 +461,6 @@ async def _send_steering_status_response(
         return
     routing_key = await resolve_requester_routing_key(
         incoming_header=incoming_header,
-        incoming_meta=incoming_meta,
-        agent_id_by_name=agent._agent_id_by_name,
-        named_agent_type_queue_map=agent.named_agent_type_queue_map,
-        team_id=agent.team_id,
-        logger=agent._logger,
-        agent_id=agent.id,
-        repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
     )
     if not routing_key:
         return
@@ -1834,13 +1828,6 @@ async def send_interrupt_request_for_result(
     if upstream_interrupts:
         routing_key = await resolve_requester_routing_key(
             incoming_header=msg_header,
-            incoming_meta=msg_meta,
-            agent_id_by_name=agent._agent_id_by_name,
-            named_agent_type_queue_map=agent.named_agent_type_queue_map,
-            team_id=agent.team_id,
-            logger=agent._logger,
-            agent_id=agent.id,
-            repair_recorder=getattr(agent, "_record_runtime_repair_anomaly", None),
         )
         # Scheduler supervision is self-authored. Sending its interrupt back to the
         # same agent is acknowledged and discarded by the control receiver, not a
@@ -2230,7 +2217,12 @@ async def _guidance_block(
         if task_id:
             if not await _record_guidance_history(agent, task_id, item, applied=True):
                 raise RuntimeCustodyLost(agent.id, CustodyStore.TASK_RUNTIME)
-        lines.append(f"- {item.guidance_text}")
+        lines.append(
+            render_fenced_message_content(
+                str(item.guidance_text or ""),
+                label="STEERING GUIDANCE",
+            )
+        )
         lines.extend(f"  {line}" for line in _guidance_file_lines(item, openable))
         if item.replied_message is not None:
             lines.extend(

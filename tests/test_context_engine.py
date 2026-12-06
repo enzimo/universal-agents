@@ -361,7 +361,9 @@ def test_default_context_engine_assembles_prompt_sections_with_budgeted_thread_a
     assert "Turn summary:" not in prompt
     assert "Incoming Message Envelope:" in prompt
     assert not prompt.endswith(message_json)
-    assert prompt.rstrip().endswith("Current Request:\nUse the prior turn.")
+    assert prompt.rstrip().endswith(
+        "Current Request:\n<<<BEGIN MESSAGE CONTENT>>>\n> Use the prior turn.\n<<<END MESSAGE CONTENT>>>"
+    )
 
     sources = {item["name"]: item for item in assembly.source_lengths}
     assert sources["system_prompt"]["chars"] == len("System prompt text")
@@ -673,7 +675,7 @@ def test_default_context_engine_adds_model_visible_soft_budget_warning():
     message_json = json.dumps({"message_class": "CommsMessage", "payload": "x" * 200})
 
     assembly = _engine(
-        context_window_tokens=600,
+        context_window_tokens=700,
         soft_context_ratio=0.2,
         reserved_output_tokens=100,
     ).assemble(
@@ -694,7 +696,7 @@ def test_default_context_engine_adds_model_visible_soft_budget_warning():
         warning["warning"] == "context_soft_limit_reached"
         for warning in assembly.warnings
     )
-    assert assembly.hard_limit_tokens == 500
+    assert assembly.hard_limit_tokens == 600
     assert assembly.reserved_output_tokens == 100
 
 
@@ -776,17 +778,23 @@ def test_default_context_engine_compacts_gateway_request_payload():
         )
     )
 
-    assert "Current Request:\nhello" in assembly.prompt
-    assert "Current User Context:" in assembly.prompt
+    # Phase 4 Step 2 (11A.6): untrusted problem_statement is strictly fenced and never promoted into
+    # top-level Current User Context sections, and unverified meta.from_agent_name is never shown.
+    assert "Current Request:\n<<<BEGIN MESSAGE CONTENT>>>" in assembly.prompt
+    assert "> [User Profile]" in assembly.prompt
+    assert "> hello" in assembly.prompt
+    assert "<<<END MESSAGE CONTENT>>>" in assembly.prompt
+    assert "Current User Context:" not in assembly.prompt
+    assert "- From: Taylor" not in assembly.prompt
     assert "Name: Taylor" in assembly.prompt
     assert "Default delivery channel: telegram" in assembly.prompt
     assert "--- Incoming Message ---" not in assembly.prompt
     assert '"problem_statement"' not in assembly.prompt
-    assert assembly.prompt.count("[Request]") == 0
+    assert all(line.strip() != "[Request]" for line in assembly.prompt.splitlines())
     assert assembly.prompt.index("Gateway Delivery Context:") < assembly.prompt.index(
         "Current Request:"
     )
-    assert assembly.prompt.rstrip().endswith("Current Request:\nhello")
+    assert assembly.prompt.rstrip().endswith("<<<END MESSAGE CONTENT>>>")
 
 
 def _soul_layout(tmp_path) -> InstanceLayout:

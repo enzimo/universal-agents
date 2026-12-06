@@ -1012,7 +1012,8 @@ async def test_guidance_restored_from_before_the_update_names_only_files_the_tas
 
     text = await consume_pending_proactive_guidance_message(lead, TASK)
 
-    assert "- Use this receipt instead." in text and "- Here is page two." in text
+    assert "<<<BEGIN STEERING GUIDANCE>>>" in text
+    assert "> Use this receipt instead." in text and "> Here is page two." in text
     assert old_photo.attachment_id not in text
     assert "1 file(s) sent with this guidance were saved before files were recorded, so they cannot be opened" in text
     assert f"`{new_page.attachment_id}` page two.png" in text

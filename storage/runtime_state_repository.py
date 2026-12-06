@@ -60,6 +60,30 @@ from .runtime_custody import (
 from .schema_setup import begin_schema_setup
 from .sqlite_connection import connect_sqlite
 from .table_columns import ensure_column
+from .thread_record_sql import (
+    TaskThreadDelegationRow as TaskThreadDelegationRow,
+    TaskThreadQuestionRow as TaskThreadQuestionRow,
+    TaskThreadRecordRow as TaskThreadRecordRow,
+    ThreadAuthorityUpdate as ThreadAuthorityUpdate,
+    ThreadDelegationHolderUpdate as ThreadDelegationHolderUpdate,
+    ThreadRecordChanges as ThreadRecordChanges,
+    ThreadRoutingContext as ThreadRoutingContext,
+    apply_thread_record_changes_on_conn,
+    close_thread_delegation_on_conn,
+    close_thread_question_on_conn,
+    close_thread_record_on_conn,
+    delete_thread_records_for_owners_on_conn,
+    delete_thread_records_for_tasks_on_conn,
+    ensure_thread_record_schema,
+    get_thread_delegation_by_child_on_conn,
+    get_thread_question_on_conn,
+    get_thread_record_on_conn,
+    get_thread_routing_context_on_conn,
+    list_thread_delegations_on_conn,
+    list_thread_questions_on_conn,
+    list_thread_records_on_conn,
+    transfer_thread_records_on_conn,
+)
 
 _CLOSED_TEAM_CUSTODY_STATES = TERMINAL_CUSTODY_STATES | frozenset({STATE_HANDED_BACK})
 
@@ -263,6 +287,7 @@ class RuntimeStateRepository(Protocol):
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> None: ...
 
     def admit_protocol1_task_runtime(
@@ -278,6 +303,16 @@ class RuntimeStateRepository(Protocol):
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
+        thread_changes: Optional[ThreadRecordChanges] = None,
+    ) -> ReplayStatus: ...
+
+    def commit_protocol1_replay_with_thread_changes(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        replay_admission: ReplayAdmission,
+        thread_changes: ThreadRecordChanges,
     ) -> ReplayStatus: ...
 
     def clear_task_runtime(self, owner_agent_id: str) -> None: ...
@@ -433,6 +468,65 @@ class RuntimeStateRepository(Protocol):
         role: str = "worker",
         now: Optional[str] = None,
     ) -> List[StableAgentIdentityRow]: ...
+
+    def get_task_thread_record(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+    ) -> Optional[TaskThreadRecordRow]: ...
+
+    def list_task_thread_records(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        status: Optional[str] = None,
+    ) -> List[TaskThreadRecordRow]: ...
+
+    def get_task_thread_delegation_by_child(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        child_task_id: str,
+    ) -> Optional[TaskThreadDelegationRow]: ...
+
+    def list_task_thread_delegations(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        parent_task_id: str,
+        status: Optional[str] = None,
+    ) -> List[TaskThreadDelegationRow]: ...
+
+    def get_task_thread_question(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        question_id: str,
+    ) -> Optional[TaskThreadQuestionRow]: ...
+
+    def get_task_thread_routing_context(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+    ) -> ThreadRoutingContext: ...
+
+    def list_task_thread_questions(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        status: Optional[str] = None,
+    ) -> List[TaskThreadQuestionRow]: ...
 
 
 class _RelationalRuntimeStateRepository:
@@ -648,6 +742,37 @@ class _RelationalRuntimeStateRepository:
                         team_id=replacement.team_id,
                         task_ids=adopted_ids,
                     )
+                    transfer_thread_records_on_conn(
+                        conn,
+                        self._dialect,
+                        sources=(source.owner_agent_id,),
+                        replacement_agent_id=replacement.owner_agent_id,
+                        team_id=replacement.team_id,
+                        task_ids=adopted_ids,
+                    )
+                # F4: Clean up thread records left behind for retired/excluded tasks or emptied source snapshots.
+                if remaining_source is None or remaining_parts is None:
+                    delete_thread_records_for_owners_on_conn(
+                        conn,
+                        self._dialect,
+                        [source.owner_agent_id],
+                    )
+                elif source.team_id:
+                    previous_source_task_ids = set(
+                        parse_storage_header(raw_headers[source.owner_agent_id])["task_order"]
+                    )
+                    remaining_task_ids = set(
+                        parse_storage_header(remaining_parts.header_json)["task_order"]
+                    )
+                    retired_source_ids = previous_source_task_ids - remaining_task_ids - set(adopted_ids)
+                    if retired_source_ids:
+                        delete_thread_records_for_tasks_on_conn(
+                            conn,
+                            self._dialect,
+                            team_id=source.team_id,
+                            owner_agent_id=source.owner_agent_id,
+                            task_ids=sorted(retired_source_ids),
+                        )
                 conn.commit()
         except RuntimeCustodyLost as lost:
             self._log_custody_refused(lost)
@@ -731,6 +856,14 @@ class _RelationalRuntimeStateRepository:
                         replacement_agent_id=replacement.owner_agent_id, team_id=replacement.team_id,
                         task_ids=tuple(key for section, key in parts.records if section == "tasks"),
                     )
+                    transfer_thread_records_on_conn(
+                        conn, self._dialect, sources=tuple(expected),
+                        replacement_agent_id=replacement.owner_agent_id, team_id=replacement.team_id,
+                        task_ids=tuple(key for section, key in parts.records if section == "tasks"),
+                    )
+                    retired_sources = [owner for owner in expected if owner != replacement.owner_agent_id]
+                    if retired_sources:
+                        delete_thread_records_for_owners_on_conn(conn, self._dialect, retired_sources)
                 conn.commit()
         except Exception:
             self._logger.exception(
@@ -958,6 +1091,7 @@ class _RelationalRuntimeStateRepository:
                     ON agent_stable_identities(team_id, status, identity_slot)
                     """
                 )
+                ensure_thread_record_schema(conn)
                 conn.commit()
             self._logger.info(f"{backend_name} runtime-state repository initialized at {storage_target}")
         except Exception as exc:
@@ -1032,6 +1166,16 @@ class _RelationalRuntimeStateRepository:
             (owner_agent_id, owner_agent_name, team_id, owner_named_agent_type, parts.header_json, datetime.now(timezone.utc).isoformat()),
         )
         self._write_task_records(conn, owner_agent_id, parts.records, replace_all=True, team_id=team_id)
+        current_task_ids = set(parse_storage_header(parts.header_json)["task_order"])
+        removed_task_ids = previous_task_ids - current_task_ids
+        if removed_task_ids and team_id:
+            delete_thread_records_for_tasks_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_ids=sorted(removed_task_ids),
+            )
         if schedule_admission is not None:
             ScheduleWorkerRepository.commit_admission(conn, self._dialect, schedule_admission)
 
@@ -1048,6 +1192,7 @@ class _RelationalRuntimeStateRepository:
         deferred_message_id: Optional[str],
         consume_deferred_message: bool,
         replay_admission: Optional[ReplayAdmission] = None,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> ReplayStatus:
         if consume_deferred_message and deferred_message_id is None:
             raise ValueError("Consuming a deferred message requires its message id")
@@ -1060,6 +1205,8 @@ class _RelationalRuntimeStateRepository:
         ):
             raise ValueError("Schedule admission must match durable task custody")
         try:
+            # C13 / Decision 82: keep self._connect() (defer_flush=True in agent processes);
+            # send_barrier / flush_local_pause_commits flush the WAL before anything leaves the process.
             with self._connect() as conn:
                 self._begin_recovery(conn)
 
@@ -1075,6 +1222,13 @@ class _RelationalRuntimeStateRepository:
                         schedule_admission=schedule_admission,
                         deferred_message_id=deferred_message_id,
                         consume_deferred_message=consume_deferred_message,
+                    )
+                    apply_thread_record_changes_on_conn(
+                        tx_conn,
+                        self._dialect,
+                        team_id=team_id,
+                        owner_agent_id=owner_agent_id,
+                        changes=thread_changes,
                     )
 
                 if replay_admission is not None:
@@ -1100,6 +1254,7 @@ class _RelationalRuntimeStateRepository:
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> None:
         """Save an owner's whole snapshot; ``expect_existing`` when it already saved one.
 
@@ -1128,6 +1283,7 @@ class _RelationalRuntimeStateRepository:
             schedule_admission=schedule_admission,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
+            thread_changes=thread_changes,
         )
 
     def admit_protocol1_task_runtime(
@@ -1143,8 +1299,9 @@ class _RelationalRuntimeStateRepository:
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> ReplayStatus:
-        """Atomically record a protocol 1 replay entry and save the runtime snapshot in one transaction (C03)."""
+        """Atomically record a protocol 1 replay entry, runtime snapshot, and thread-record changes in one transaction."""
 
         return self._validate_and_save_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -1157,7 +1314,35 @@ class _RelationalRuntimeStateRepository:
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
             replay_admission=replay_admission,
+            thread_changes=thread_changes,
         )
+
+    def commit_protocol1_replay_with_thread_changes(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        replay_admission: ReplayAdmission,
+        thread_changes: ThreadRecordChanges,
+    ) -> ReplayStatus:
+        """Atomically commit a protocol 1 control replay entry and its thread-record updates in one transaction (C12)."""
+
+        with self._connect() as conn:
+            self._begin_recovery(conn)
+
+            def _apply(tx_conn: Any) -> None:
+                apply_thread_record_changes_on_conn(
+                    tx_conn,
+                    self._dialect,
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    changes=thread_changes,
+                )
+
+            status = admit_once(conn, self._dialect, replay_admission, _apply)
+            if status is ReplayStatus.NEW:
+                conn.commit()
+            return status
 
     def _log_custody_refused(self, lost: RuntimeCustodyLost) -> None:
         self._logger.warning(
@@ -1343,6 +1528,32 @@ class _RelationalRuntimeStateRepository:
         if task.state in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.ABANDONED}:
             ScheduleWorkerRepository.record_terminal_task(
                 conn, self._dialect, agent_id=owner_agent_id, task_id=task.task_id, outcome=task.state.value,
+            )
+        if team_id and task.state != previous_state and task.state in TERMINALIZED_TASK_STATES:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            close_thread_record_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task.task_id,
+                now=now_iso,
+            )
+            close_thread_delegation_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                child_task_id=task.task_id,
+                now=now_iso,
+            )
+            close_thread_question_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                question_id=task.task_id,
+                now=now_iso,
             )
 
     @staticmethod
@@ -2149,6 +2360,8 @@ class _RelationalRuntimeStateRepository:
                 placeholders = ",".join(self._dialect.bind for _ in unique_owner_ids)
                 conn.execute(f"SELECT owner_agent_id FROM {table} WHERE owner_agent_id IN ({placeholders}) ORDER BY owner_agent_id{self._recovery_lock_clause}", sorted(unique_owner_ids)).fetchall()
                 self._delete_rows_with_connection(conn, table, unique_owner_ids)
+                if table == "active_task_runtime":
+                    delete_thread_records_for_owners_on_conn(conn, self._dialect, unique_owner_ids)
                 conn.commit()
         except Exception:
             self._logger.exception("Failed to delete runtime state", extra={"state_kind": description})
@@ -2531,6 +2744,126 @@ class _RelationalRuntimeStateRepository:
                 )
             conn.commit()
         return retired
+
+    # -- Per-task thread records (11A.1, C01) ------------------------------------------
+
+    def get_task_thread_record(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+    ) -> Optional[TaskThreadRecordRow]:
+        with self._connect() as conn:
+            return get_thread_record_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+            )
+
+    def list_task_thread_records(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        status: Optional[str] = None,
+    ) -> List[TaskThreadRecordRow]:
+        with self._connect() as conn:
+            return list_thread_records_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                status=status,
+            )
+
+    def get_task_thread_delegation_by_child(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        child_task_id: str,
+    ) -> Optional[TaskThreadDelegationRow]:
+        with self._connect() as conn:
+            return get_thread_delegation_by_child_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                child_task_id=child_task_id,
+            )
+
+    def list_task_thread_delegations(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        parent_task_id: str,
+        status: Optional[str] = None,
+    ) -> List[TaskThreadDelegationRow]:
+        with self._connect() as conn:
+            return list_thread_delegations_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                parent_task_id=parent_task_id,
+                status=status,
+            )
+
+    def get_task_thread_question(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        question_id: str,
+    ) -> Optional[TaskThreadQuestionRow]:
+        with self._connect() as conn:
+            return get_thread_question_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                question_id=question_id,
+            )
+
+    def get_task_thread_routing_context(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: Optional[str] = None,
+        question_id: Optional[str] = None,
+    ) -> ThreadRoutingContext:
+        with self._connect() as conn:
+            return get_thread_routing_context_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                question_id=question_id,
+            )
+
+    def list_task_thread_questions(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        status: Optional[str] = None,
+    ) -> List[TaskThreadQuestionRow]:
+        with self._connect() as conn:
+            return list_thread_questions_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                status=status,
+            )
 
 
 class SqliteRuntimeStateRepository(_RelationalRuntimeStateRepository):

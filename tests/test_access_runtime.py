@@ -93,7 +93,7 @@ def admin_service(storage) -> AccessService:
 def test_own_runtime_tools_need_no_grant_and_other_tools_do(storage) -> None:
     worker = agent(storage)
 
-    assert decide_call(worker, "send_message", {}).allowed
+    assert decide_call(worker, "notify_user", {}).allowed
     # Internet access is standard for every role (decision D14).
     assert decide_call(worker, "exa_search", {}).allowed
     refused = decide_call(worker, "publish_single_page_site", {})
@@ -213,12 +213,12 @@ def test_broker_calls_off_mode_unsigned_tasks_and_system_work(storage) -> None:
     assert decide_call(worker, "secure_cli", {"provider": "google"}) is None, "the broker decides"
     assert decide_call(agent(storage, enabled=False), "shell", {"command": "rm -rf /"}) is None, "authorization off"
 
-    unsigned = decide_call(agent(storage, signed=False), "send_message", {})
+    unsigned = decide_call(agent(storage, signed=False), "notify_user", {})
     assert not unsigned.allowed and "verifiably" in unsigned.reason
 
     memory = agent(storage, agent_type="MemReviewAgent", role="system", person=None)
     assert decide_call(memory, "list_pending_memory_review_jobs", {}).allowed
-    assert not decide_call(agent(storage, person=None), "send_message", {}).allowed, "only system agents work for nobody"
+    assert not decide_call(agent(storage, person=None), "notify_user", {}).allowed, "only system agents work for nobody"
 
 
 def test_the_hook_cancels_a_refused_call_with_the_next_step(storage) -> None:
@@ -227,7 +227,7 @@ def test_the_hook_cancels_a_refused_call_with_the_next_step(storage) -> None:
     refused = SimpleNamespace(
         tool_use={"name": "publish_single_page_site", "input": {"title": "x"}}, cancel_tool=False, selected_tool=registered
     )
-    allowed = SimpleNamespace(tool_use={"name": "send_message", "input": {}}, cancel_tool=False, selected_tool=registered)
+    allowed = SimpleNamespace(tool_use={"name": "notify_user", "input": {}}, cancel_tool=False, selected_tool=registered)
 
     asyncio.run(hook.before_tool_call(refused))
     asyncio.run(hook.before_tool_call(allowed))
