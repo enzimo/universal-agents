@@ -495,6 +495,9 @@ agent:
   blob_retention_days: 7                        # Days to keep protocol 1 blobs (files and long text in OBJ_UA1_BLOBS) per owner before team services delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650). Agents cannot change it.
   allowed_topologies:                           # Team communication topologies allowed for new requests (mirrored to UA1_TEAM_VIEW_<team>; hub_and_spoke is the active default). Agents cannot change it.
     - hub_and_spoke
+  steering_account_wait_seconds: 15             # Seconds team services wait for held workers' task.account reports before starting the lead steering turn (1 to 120). Agents cannot change it.
+  steering_hold_seconds: 300                    # Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout (1 to 3600). Agents cannot change it.
+  steering_hold_margin_seconds: 30              # Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline (1 to 600). Agents cannot change it.
   deferred_message_warning_threshold: 10        # Warn when deferred inbound delivery backlog reaches this count.
   max_deferred_messages: 100                    # Bound durable deferred admission; excess work remains with NATS for redelivery.
   tool_allowlist: null                          # Optional exact tool-name allowlist. null means no allowlist; [] means no tools. A name that is no tool function is refused.

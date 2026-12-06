@@ -24,7 +24,17 @@ from runtime_settings.timed_waits import (
     TimedWaitLimits,
     refuse_per_type_wait_limits,
 )
-from default_values import AGENT_DEFAULTS, MAX_BLOB_RETENTION_DAYS, MIN_BLOB_RETENTION_DAYS
+from default_values import (
+    AGENT_DEFAULTS,
+    MAX_BLOB_RETENTION_DAYS,
+    MAX_STEERING_ACCOUNT_WAIT_SECONDS,
+    MAX_STEERING_HOLD_MARGIN_SECONDS,
+    MAX_STEERING_HOLD_SECONDS,
+    MIN_BLOB_RETENTION_DAYS,
+    MIN_STEERING_ACCOUNT_WAIT_SECONDS,
+    MIN_STEERING_HOLD_MARGIN_SECONDS,
+    MIN_STEERING_HOLD_SECONDS,
+)
 from custom_messages.wire.kinds import TOPOLOGIES as WIRE_TOPOLOGIES
 from runtime_settings.common import (
     _default_conversation_compactor_config,
@@ -81,6 +91,26 @@ def refuse_per_type_allowed_topologies(agent_overrides: Any, agent_type: str = "
             f"agent_types.{agent_type}.agent.allowed_topologies is not allowed: "
             "allowed_topologies is a team-wide setting under top-level agent.allowed_topologies."
         )
+
+
+TEAM_STEERING_SETTING_FIELDS = (
+    "steering_account_wait_seconds",
+    "steering_hold_seconds",
+    "steering_hold_margin_seconds",
+)
+
+
+def refuse_per_type_team_steering_settings(agent_overrides: Any, agent_type: str = "<agent type>") -> None:
+    """Refuse team steering timer settings inside per-agent-type overrides (team-wide only)."""
+
+    if not isinstance(agent_overrides, dict):
+        return
+    for field_name in TEAM_STEERING_SETTING_FIELDS:
+        if field_name in agent_overrides:
+            raise ValueError(
+                f"agent_types.{agent_type}.agent.{field_name} is not allowed: "
+                f"{field_name} is a team-wide setting under top-level agent.{field_name}."
+            )
 
 
 def check_tool_presentation(value: Optional[str]) -> Optional[str]:
@@ -177,6 +207,12 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     allowed_topologies: list[str] = Field(
         default_factory=lambda: list(AGENT_DEFAULTS.allowed_topologies.value)
     )
+    # Team-wide intent-driven steering timers (Phase 4 Section 11A.4). Not in per-type
+    # overrides: one policy for the team, and agents cannot stage them
+    # (OPERATOR_ONLY_RUNTIME_SETTINGS).
+    steering_account_wait_seconds: int = AGENT_DEFAULTS.steering_account_wait_seconds.value
+    steering_hold_seconds: int = AGENT_DEFAULTS.steering_hold_seconds.value
+    steering_hold_margin_seconds: int = AGENT_DEFAULTS.steering_hold_margin_seconds.value
     same_role_runtime_takeover_enabled: bool = (
         AGENT_DEFAULTS.same_role_runtime_takeover_enabled.value
     )
@@ -261,6 +297,36 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     @classmethod
     def _validate_allowed_topologies(cls, value: Any) -> list[str]:
         return validate_allowed_topologies(value)
+
+    @field_validator("steering_account_wait_seconds", mode="before")
+    @classmethod
+    def _validate_steering_account_wait_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.steering_account_wait_seconds",
+            least=MIN_STEERING_ACCOUNT_WAIT_SECONDS,
+            most=MAX_STEERING_ACCOUNT_WAIT_SECONDS,
+        )
+
+    @field_validator("steering_hold_seconds", mode="before")
+    @classmethod
+    def _validate_steering_hold_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.steering_hold_seconds",
+            least=MIN_STEERING_HOLD_SECONDS,
+            most=MAX_STEERING_HOLD_SECONDS,
+        )
+
+    @field_validator("steering_hold_margin_seconds", mode="before")
+    @classmethod
+    def _validate_steering_hold_margin_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.steering_hold_margin_seconds",
+            least=MIN_STEERING_HOLD_MARGIN_SECONDS,
+            most=MAX_STEERING_HOLD_MARGIN_SECONDS,
+        )
 
     @field_validator(*TOOL_LIST_FIELDS)
     @classmethod
@@ -390,6 +456,7 @@ class AgentRuntimeOverrideSettings(BaseModel):
         if isinstance(value, dict):
             refuse_per_type_wait_limits(value)
             refuse_per_type_allowed_topologies(value)
+            refuse_per_type_team_steering_settings(value)
         return value
 
     @field_validator("schedule_worker_rules")

@@ -653,6 +653,18 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
         "Team communication topologies allowed for new requests (default ['hub_and_spoke'], mirrored to "
         "UA1_TEAM_VIEW_<team>). Only the operator changes it."
     ),
+    "agent.steering_account_wait_seconds": (
+        "Seconds team services wait for held workers' task.account reports before starting the lead "
+        "steering turn (default 15, 1 to 120). Only the operator changes it."
+    ),
+    "agent.steering_hold_seconds": (
+        "Seconds a steering hold waits for the lead's decision before releasing held workers with "
+        "person_after_timeout (default 300, 1 to 3600). Only the operator changes it."
+    ),
+    "agent.steering_hold_margin_seconds": (
+        "Extra margin seconds added to steering_hold_seconds for a held worker's local fallback "
+        "deadline (default 30, 1 to 600). Only the operator changes it."
+    ),
     "agent.max_tool_calls_per_task": "Cumulative tool calls across one ordinary local task-processing invocation, not per model turn. Accepted Objective work profiles use their own session total. Set null or <=0 to disable.",
     "agent.max_wait_minutes_without_approval": "Minutes one task may pause itself in total with the wait tool, without anyone's approval (all its waits together). Only the operator changes it.",
     "agent.max_wait_minutes_with_approval": "Minutes one task may pause itself in total once a person approved the long_wait tool for it (or for its scheduled job); at least the value above, at most 1440 (24 hours). Only the operator changes it.",

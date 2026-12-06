@@ -94,6 +94,14 @@ MAX_NATS_CREDENTIAL_LIFETIME_SECONDS = 86_400
 MIN_BLOB_RETENTION_DAYS = 1
 MAX_BLOB_RETENTION_DAYS = 3650
 
+# Bounds for team-wide steering hold timers (Phase 4 Section 11A.4).
+MIN_STEERING_ACCOUNT_WAIT_SECONDS = 1
+MAX_STEERING_ACCOUNT_WAIT_SECONDS = 120
+MIN_STEERING_HOLD_SECONDS = 1
+MAX_STEERING_HOLD_SECONDS = 3600
+MIN_STEERING_HOLD_MARGIN_SECONDS = 1
+MAX_STEERING_HOLD_MARGIN_SECONDS = 600
+
 
 @dataclass(frozen=True)
 class DefaultValue(Generic[T]):
@@ -803,6 +811,21 @@ class AgentDefaultValues:
     allowed_topologies: DefaultValue[tuple[str, ...]] = default_value(
         ("hub_and_spoke",),
         "Team communication topologies allowed for new requests (hub_and_spoke is the active default).",
+        onboarding_overridable=False,
+    )
+    steering_account_wait_seconds: DefaultValue[int] = default_value(
+        15,
+        "Seconds team services wait for held workers' task.account reports before starting the lead steering turn (1 to 120).",
+        onboarding_overridable=False,
+    )
+    steering_hold_seconds: DefaultValue[int] = default_value(
+        300,
+        "Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout (1 to 3600).",
+        onboarding_overridable=False,
+    )
+    steering_hold_margin_seconds: DefaultValue[int] = default_value(
+        30,
+        "Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline (1 to 600).",
         onboarding_overridable=False,
     )
     max_tool_calls_per_task: DefaultValue[Optional[int]] = default_value(
