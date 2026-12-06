@@ -1151,6 +1151,8 @@ class DecodedAgentTaskQuestion:
     escalation_context: Optional[ManagerEscalationContext] = None
     setup_service: Optional[str] = None
     setup_need: Optional[str] = None
+    deadline: Optional[str] = None
+    assumption: Optional[dict[str, Any]] = None
 
 
 def _decode_choices_from_purpose(purpose: Mapping[str, Any]) -> list[TaskQueryChoiceOption]:
@@ -1195,8 +1197,17 @@ def decode_agent_task_question(
     sequence = int(body["sequence"])
     text = str(body["text"])
     can_answer = str(body["can_answer"])
+    can_answer_lit: Literal["lead", "person"] = "person" if can_answer == "person" else "lead"
     purpose_type = str(purpose.get("type") or "")
     relays_question_id = _optional_str(body, "relays_question_id")
+    deadline = _optional_str(body, "deadline")
+    raw_assumption = body.get("assumption")
+    assumption = dict(raw_assumption) if isinstance(raw_assumption, Mapping) else None
+    purpose_details: dict[str, Any] = {k: v for k, v in purpose.items() if k != "type"}
+    if deadline:
+        purpose_details["deadline"] = deadline
+    if assumption is not None:
+        purpose_details["assumption"] = assumption
 
     issuer_agent = verified.frame.issuer.agent
     sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
@@ -1214,6 +1225,7 @@ def decode_agent_task_question(
         choice_mode: Optional[Literal["single", "multiple"]] = (
             "single" if raw_mode == "single" else ("multiple" if raw_mode == "multiple" else None)
         )
+        allow_free_text = bool(purpose.get("allow_free_text", True))
         query_reason = TaskQueryReason.CLARIFICATION
         allowed_decisions: list[TaskQueryDecision] = []
         pause_trigger: Optional[RecoverablePauseTrigger] = None
@@ -1240,7 +1252,7 @@ def decode_agent_task_question(
             recoverable_pause_trigger=pause_trigger,
             choice_mode=choice_mode,
             choices=choices,
-            allow_free_text=bool(purpose.get("allow_free_text", True)),
+            allow_free_text=allow_free_text,
         )
         task_query_envelope = MessageEnvelope(
             msg_content=query,
@@ -1270,6 +1282,10 @@ def decode_agent_task_question(
                 source_named_agent_type=sender_agent_type,
                 choice_mode=choice_mode,
                 choices=choices,
+                can_answer=can_answer_lit,
+                allow_free_text=allow_free_text,
+                question_purpose_type=purpose_type,
+                question_purpose_details=purpose_details,
             )
     elif purpose_type == "help":
         escalation_context = ManagerEscalationContext(
@@ -1280,6 +1296,9 @@ def decode_agent_task_question(
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
             target_specialist_type=_optional_str(purpose, "agent_type"),
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
     elif purpose_type == "scope":
         raw_changes = purpose.get("proposed_changes")
@@ -1296,6 +1315,9 @@ def decode_agent_task_question(
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
             proposed_config_changes=proposed,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
     elif purpose_type == "setup":
         setup_service = _optional_str(purpose, "service")
@@ -1307,6 +1329,9 @@ def decode_agent_task_question(
             source_agent_id=sender_id,
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
     else:
         escalation_context = ManagerEscalationContext(
@@ -1316,6 +1341,9 @@ def decode_agent_task_question(
             source_agent_id=sender_id,
             source_agent_name=sender_id,
             source_named_agent_type=sender_agent_type,
+            can_answer=can_answer_lit,
+            question_purpose_type=purpose_type,
+            question_purpose_details=purpose_details,
         )
 
     return DecodedAgentTaskQuestion(
@@ -1334,6 +1362,8 @@ def decode_agent_task_question(
         escalation_context=escalation_context,
         setup_service=setup_service,
         setup_need=setup_need,
+        deadline=deadline,
+        assumption=assumption,
     )
 
 

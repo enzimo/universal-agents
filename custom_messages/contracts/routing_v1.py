@@ -165,6 +165,30 @@ class ManagerEscalationContext(BaseModel):
         default=None,
         description="Worker task id referenced by the protocol 1 task.question for this lead escalation turn.",
     )
+    can_answer: Optional[Literal["lead", "person"]] = Field(
+        default=None,
+        description="Who the worker believes can answer a protocol 1 task.question ('lead' or 'person').",
+    )
+    allow_free_text: Optional[bool] = Field(
+        default=None,
+        description="Whether free-text replies are allowed alongside choices on a task.question.",
+    )
+    question_purpose_type: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 task.question purpose.type (input, setup, scope, budget, coordination, help, outside_help).",
+    )
+    question_purpose_details: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Typed fields carried by the protocol 1 task.question purpose/deadline/assumption.",
+    )
+    for_person: Optional[bool] = Field(
+        default=None,
+        description="Whether a worker task.report requests telling the person something now.",
+    )
+    notice_urgency: Optional[Literal["normal", "urgent"]] = Field(
+        default=None,
+        description="Urgency of a worker task.report(kind='notice').",
+    )
 
 
 class MessageMeta(BaseModel):

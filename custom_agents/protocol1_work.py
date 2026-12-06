@@ -8504,6 +8504,12 @@ def build_agent_protocol1_work_bridge(
             source_agent_name=decoded.sender_agent_id,
             source_named_agent_type=decoded.sender_agent_type,
             original_requester="worker_schedule" if provenance.schedule_id else "worker_task",
+            for_person=decoded.for_person,
+            notice_urgency=(
+                "urgent"
+                if decoded.notice_urgency == "urgent"
+                else ("normal" if decoded.notice_urgency == "normal" else None)
+            ),
         )
         base_meta = MessageMeta(
             from_agent_name=decoded.sender_agent_id,
@@ -8583,7 +8589,12 @@ def build_agent_protocol1_work_bridge(
             and decoded.question_id.startswith(("task_query_id_", "query_"))
             and task_info_for_query is not None
         )
-        is_setup_question = decoded.purpose_type == "setup"
+        from custom_agents.worker_mediation import is_direct_worker_credential_request_id
+
+        is_direct_setup_refusal = (
+            decoded.purpose_type == "setup"
+            and is_direct_worker_credential_request_id(decoded.question_id)
+        )
         provenance = await asyncio.to_thread(
             verify_report_or_question_holder,
             team_custody_repo,
@@ -8593,7 +8604,7 @@ def build_agent_protocol1_work_bridge(
             sender_agent_id=decoded.sender_agent_id,
             receiver_agent_id=agent_id,
             receiver_is_lead=is_lead,
-            require_lead_receiver=not (is_setup_question or is_direct_task_query),
+            require_lead_receiver=not (is_direct_setup_refusal or is_direct_task_query),
             logger=agent_logger,
         )
         if (
@@ -8606,9 +8617,10 @@ def build_agent_protocol1_work_bridge(
             from custom_transport.protocol1.durable_receiver import DeferDelivery
 
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
-        # Worker credential/signup setup requests are refused directly per message_routing.py
-        # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL instead of admitting a lead turn (C32).
-        if is_setup_question:
+        # Raw worker credential/signup form requests (cred_req_/signup_req_) are refused directly
+        # with DELEGATE_CREDENTIAL_REQUEST_REFUSAL (C32); Phase 4 mediated setup task.question
+        # turns proceed to the lead so the lead opens the form while secrets stay person->gateway->broker.
+        if is_direct_setup_refusal:
             existing_digest = await asyncio.to_thread(replay_ledger.lookup, replay_admission.replay_key)
             if existing_digest is not None:
                 return (
