@@ -88,26 +88,41 @@ async def _preserve_inbound_routing(
         schedule_msg.payload_header = msg_header.model_copy(
             deep=True, update={"verified_issuer_kind": None}
         )
-    if schedule_msg.payload_meta is None and msg_meta is not None:
-        agent._logger.warning(
-            f"[{agent.id}] ScheduledMessage {schedule_msg.schedule_id} omitted payload_meta; "
-            "preserving the inbound metadata at runtime."
+    if msg_meta is not None and (
+        schedule_msg.payload_meta is None
+        or (
+            schedule_msg.payload_meta.gateway_context is None
+            and schedule_msg.payload_meta.conversation_id is None
+            and schedule_msg.payload_meta.decisions_ahead is not None
         )
-        if repair_recorder is not None:
-            await repair_recorder(
-                "scheduled_message_payload_meta_preserved",
-                "ScheduledMessage omitted payload_meta; runtime preserved the inbound metadata.",
-                related_task_id=related_task_id,
-                details={
-                    "schedule_id": schedule_msg.schedule_id,
-                    "schedule_name": schedule_msg.schedule_name,
-                    "payload_type": type(schedule_msg.payload).__name__,
-                    "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
-                    "conversation_id": getattr(msg_meta, "conversation_id", None),
-                },
+    ):
+        existing_decisions = (
+            list(schedule_msg.payload_meta.decisions_ahead)
+            if schedule_msg.payload_meta is not None and schedule_msg.payload_meta.decisions_ahead
+            else None
+        )
+        if schedule_msg.payload_meta is None:
+            agent._logger.warning(
+                f"[{agent.id}] ScheduledMessage {schedule_msg.schedule_id} omitted payload_meta; "
+                "preserving the inbound metadata at runtime."
             )
+            if repair_recorder is not None:
+                await repair_recorder(
+                    "scheduled_message_payload_meta_preserved",
+                    "ScheduledMessage omitted payload_meta; runtime preserved the inbound metadata.",
+                    related_task_id=related_task_id,
+                    details={
+                        "schedule_id": schedule_msg.schedule_id,
+                        "schedule_name": schedule_msg.schedule_name,
+                        "payload_type": type(schedule_msg.payload).__name__,
+                        "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
+                        "conversation_id": getattr(msg_meta, "conversation_id", None),
+                    },
+                )
         normalized_meta = msg_meta.model_copy(deep=True)
         normalized_meta.requester_type = RequesterType.TIMER_REQUESTER
+        if existing_decisions:
+            normalized_meta.decisions_ahead = existing_decisions
         schedule_msg.payload_meta = normalized_meta
 
 

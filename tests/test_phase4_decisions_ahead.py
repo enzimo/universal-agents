@@ -1491,3 +1491,179 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
     assert store.get_scheduled_message("sched_da_1") is None
 
 
+@pytest.mark.asyncio
+async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run_forwarding(
+    tmp_path: Path,
+) -> None:
+    """C32: Lead ModelScheduleMessageAction sets decisions_ahead, non-lead schedule_install_body omits them,
+    and team_services applies forward_progress_to_person + forward_result_to_person on a schedule_run."""
+
+    from custom_agents.structured_llm_messages import (
+        ModelScheduleMessageAction,
+        ModelScheduledMessagePayload,
+    )
+
+    # 1. Lead schedule action sets decisions_ahead cleanly onto ScheduledMessage.payload_meta.
+    action = ModelScheduleMessageAction(
+        scheduled_message=ModelScheduledMessagePayload(
+            payload=ModelTaskRequestPayload(problem_statement="Summarize nightly metrics."),
+            interval_ms=3600_000,
+            repeat_count=None,
+            decisions_ahead=["forward_result_to_person", "forward_progress_to_person"],
+        )
+    )
+    sched = action.to_runtime_action().scheduled_message.to_scheduled_message()
+    assert sched.payload_meta is not None
+    assert [d["kind"] for d in (sched.payload_meta.decisions_ahead or [])] == [
+        DECISION_FORWARD_RESULT,
+        DECISION_FORWARD_PROGRESS,
+    ]
+
+    # 2. Lead schedule_install_body sends decisions_ahead; non-lead omits them (never gets refused on replace!).
+    lead_body = schedule_install_body(
+        sched,
+        request_id="req_c32_lead",
+        mode="replace",
+        delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
+        include_decisions_ahead=True,
+    )
+    assert "decisions_ahead" in lead_body
+    body_model("schedules.install")[0].validate_python(lead_body)
+
+    non_lead_body = schedule_install_body(
+        sched,
+        request_id="req_c32_worker",
+        mode="replace",
+        delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
+        include_decisions_ahead=False,
+    )
+    assert "decisions_ahead" not in non_lead_body
+    body_model("schedules.install")[0].validate_python(non_lead_body)
+
+    # 3. End-to-end scheduled run with origin='schedule_run' + decisions_ahead -> forwards progress & result to edge!
+    storage = _sqlite_settings(tmp_path, "c32_run.db")
+    repo = TeamCustodyRepository(storage)
+    outbox_repo = Protocol1DurableOutboxRepository(storage)
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    published: list[tuple[str, bytes]] = []
+
+    class _FakeJS:
+        async def publish(self, subject: str, payload: bytes, **_kwargs: Any) -> SimpleNamespace:
+            published.append((subject, payload))
+            return SimpleNamespace(stream="UA1", seq=len(published))
+
+    ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        _FakeJS(),
+        owner_scope=f"team_services:{TEAM_EX}",
+        identity_provider=lambda: ts_identity,
+        clock=lambda: now,
+    )
+    custody_svc = TeamCustodyService(
+        team_id=TEAM_EX,
+        repository=repo,
+        team_view=None,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: INSTALL_EX,
+        clock=lambda: now,
+    )
+
+    run_task_id = "sched_run_c32_1"
+    run_req = NewTaskCustodyRequest(
+        team_id=TEAM_EX,
+        task_id=run_task_id,
+        root_task_id=run_task_id,
+        parent_task_id=None,
+        request_id="req_sched_c32",
+        task_number=1,
+        origin="schedule_run",
+        requester_id="edge_main",
+        requester_target="edge",
+        target_kind="pool",
+        target_id="Researcher",
+        dispatch_message_id=_uuid7_like(),
+        authority_token=None,
+        person_ref="pref_alice",
+        schedule_id=sched.schedule_id,
+        objective_id=None,
+        delivery_ref="dr_Wm9vbVJvb21XZWJDaGF0",
+        conversation_id="conv_sched_1",
+        copy_expires_at=now + timedelta(days=7),
+        now=now,
+        decisions_ahead_json=serialize_decisions_ahead(
+            validate_decisions_ahead(sched.payload_meta.decisions_ahead)
+        ),
+    )
+    repo.record_task_request_copy(run_req)
+    claim = repo.process_claim(
+        team_id=TEAM_EX,
+        task_id=run_task_id,
+        claimant_agent_id="worker_sched_1",
+        claimant_runtime_id="rt_worker",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_w1",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    assert claim.record is not None and claim.record.custody_token == 1
+
+    # Progress update on schedule_run -> forwards person.notify directly to edge!
+    prog_delivery = _fake_delivery(
+        kind="task.progress",
+        body={
+            "task_id": run_task_id,
+            "custody_token": 1,
+            "state": "working",
+            "status": "Collecting nightly metrics",
+            "sequence": 1,
+        },
+        cert_roles=("worker_host",),
+        issuer_runtime="rt_worker",
+        issuer_agent="worker_sched_1",
+        agent_role="worker",
+    )
+    await custody_svc.handle_task_progress_copy(prog_delivery)
+    prog_frames = [json.loads(p.decode("utf-8")) for _s, p in published]
+    assert any(
+        f["kind"] == "person.notify"
+        and f["audience"]["target"] == "edge"
+        and f["audience"]["id"] == "edge_main"
+        and f["body"]["reason"]["code"] == "delegated_work_progress"
+        for f in prog_frames
+    )
+
+    # Result on schedule_run -> forwards task.result directly to edge!
+    published.clear()
+    res_delivery = _fake_delivery(
+        kind="task.result",
+        body={
+            "task_id": run_task_id,
+            "outcome": {
+                "state": "completed",
+                "summary": "Nightly metrics ready: 99.98% uptime.",
+                "answer": {"form": "text", "text": "Nightly metrics ready: 99.98% uptime."},
+                "custody_token": 1,
+                "sequence": 2,
+            },
+        },
+        cert_roles=("worker_host",),
+        issuer_runtime="rt_worker",
+        issuer_agent="worker_sched_1",
+        agent_role="worker",
+    )
+    await custody_svc.handle_task_result_copy(res_delivery)
+    res_frames = [json.loads(p.decode("utf-8")) for _s, p in published]
+    assert any(
+        f["kind"] == "task.result"
+        and f["audience"]["target"] == "edge"
+        and f["audience"]["id"] == "edge_main"
+        and f["body"]["task_id"] == run_task_id
+        for f in res_frames
+    )
+
+
+

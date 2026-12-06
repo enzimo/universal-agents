@@ -128,6 +128,7 @@ def schedule_install_body(
     delivery_ref: Optional[str] = None,
     default_timezone: Optional[str] = None,
     instruction_content: Optional[dict[str, Any]] = None,
+    include_decisions_ahead: bool = True,
 ) -> dict[str, Any]:
     """Build a contract-valid ``schedules.install`` request body from a ``ScheduledMessage``."""
 
@@ -190,7 +191,7 @@ def schedule_install_body(
         body["run_notes"] = run_notes
 
     raw_decisions = getattr(getattr(schedule, "payload_meta", None), "decisions_ahead", None)
-    if raw_decisions:
+    if include_decisions_ahead and raw_decisions:
         body["decisions_ahead"] = [dict(entry) for entry in raw_decisions]
 
     if delivery_ref:
@@ -417,6 +418,10 @@ async def install_schedule_via_team_services(
         ),
         timeout=remaining,
     )
+    is_lead_caller = bool(
+        getattr(agent, "is_team_lead", False)
+        or getattr(agent, "named_agent_type", None) == "TeamArchitect"
+    )
     body = schedule_install_body(
         schedule,
         mode=mode,
@@ -425,6 +430,7 @@ async def install_schedule_via_team_services(
         delivery_ref=resolved_delivery_ref,
         default_timezone=getattr(agent, "instance_timezone", None),
         instruction_content=content,
+        include_decisions_ahead=is_lead_caller,
     )
     reply, last_error = await _send_install_with_resend(
         agent,

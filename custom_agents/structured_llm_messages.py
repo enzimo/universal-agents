@@ -130,11 +130,21 @@ class StructuredScheduledMessagePayload(BaseModel):
     next_fire_at: Optional[str] = Field(default=None, description="Optional next-fire timestamp.")
     created_at: Optional[str] = Field(default=None, description="Optional created-at timestamp.")
     enabled: Optional[bool] = Field(default=True, description="Optional enabled flag.")
+    decisions_ahead: Optional[List[Dict[str, str]]] = Field(
+        default=None,
+        description="Optional team-lead pre-approved code-only decisions for runs of this schedule.",
+    )
 
     def to_scheduled_message(self) -> ScheduledMessage:
-        schedule_kwargs = self.model_dump(exclude_none=True)
+        schedule_kwargs = self.model_dump(exclude_none=True, exclude={"decisions_ahead"})
         schedule_kwargs["payload"] = self.payload.to_task()
         schedule_kwargs["management_class"] = ScheduleManagementClass.USER
+        if self.decisions_ahead:
+            from custom_messages.contracts.routing_v1 import MessageMeta
+
+            schedule_kwargs["payload_meta"] = MessageMeta(
+                decisions_ahead=[dict(entry) for entry in self.decisions_ahead]
+            )
         return ScheduledMessage(**schedule_kwargs)
 
 
@@ -878,11 +888,24 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         default=None, description="Optional created-at timestamp."
     )
     enabled: Optional[bool] = Field(default=True, description="Enabled flag.")
+    decisions_ahead: Optional[List[Literal[
+        "forward_result_to_person",
+        "forward_progress_to_person",
+        "forward_steering_to_holders",
+    ]]] = Field(
+        default=None,
+        description="Optional team-lead pre-approved code-only decisions for runs of this schedule.",
+    )
 
     def to_structured_scheduled_message_payload(self) -> StructuredScheduledMessagePayload:
         # The runtime names the new schedule before the outbox saves the action,
         # so running the saved action again finds the schedule it created
         # instead of creating a second one.
+        from team_services.decisions_ahead import normalize_model_decisions_ahead
+
+        normalized_decisions = (
+            normalize_model_decisions_ahead(self.decisions_ahead) if self.decisions_ahead else None
+        )
         return StructuredScheduledMessagePayload(
             schedule_id=new_schedule_id(),
             payload=self.payload.to_structured_task_payload(),
@@ -892,6 +915,7 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
             next_fire_at=self.next_fire_at,
             created_at=self.created_at,
             enabled=self.enabled,
+            decisions_ahead=normalized_decisions or None,
         )
 
 
