@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Collection, Optional
 
+from custom_messages.contracts.schedule_worker_v1 import worker_digest
 from custom_messages.wire.partitions import OWNED, agent_partition
 from custom_transport.protocol1.host_partitions import AGENT_ID_PATTERN
 from storage.runtime_state_repository import (
@@ -255,6 +256,52 @@ def get_persisted_active_stable_agent_id(
     return row
 
 
+# How long the lead waits after replacement attempt n ended before attempt n+1,
+# for n = 1 to 4; after the fifth it gives up (shared with orphaned_work_takeover, acyclic).
+TAKEOVER_RETRY_DELAYS_SECONDS: tuple[float, ...] = (60.0, 300.0, 900.0, 3600.0)
+MAX_TAKEOVER_ATTEMPTS: int = len(TAKEOVER_RETRY_DELAYS_SECONDS) + 1
+
+
+def takeover_request_id(owner_agent_id: str, attempt: int) -> str:
+    """Deterministic launch request id for replacement attempt ``attempt`` of ``owner_agent_id``."""
+
+    return f"takeover:{owner_agent_id}:{attempt}"
+
+
+def _takeover_launch_id(team_id: str, owner_person: str, owner_agent_id: str, attempt: int) -> str:
+    """Deterministic ``AgentLaunchV1.launch_id`` matching ``agent_instantiation_service.launch_id_for``."""
+
+    return "launch_" + worker_digest([team_id, owner_person, takeover_request_id(owner_agent_id, attempt)])[:32]
+
+
+def _is_takeover_replacement_for_owner(
+    agent: Any,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+) -> bool:
+    """Whether ``agent`` is a takeover replacement launched specifically for ``owner_agent_id`` (F1, C31).
+
+    Pool, schedule, and manual launched workers keep their own ``_started_at`` startup grace
+    so an overnight restart never lets a pool or scheduled worker steal a restarting configured
+    worker's saved work (C13, C16). Only a ``delegation`` replacement whose ``launch_id``
+    matches ``orphaned_work_takeover``'s attempt for ``owner_agent_id`` (which already passed
+    the lead's own grace check) bypasses the own-start grace.
+    """
+
+    launch = getattr(agent, "_worker_launch", None)
+    if launch is None or getattr(launch, "source", None) != "delegation":
+        return False
+    launch_id = getattr(launch, "launch_id", None)
+    owner_person = getattr(launch, "owner_canonical_user_id", None)
+    if not launch_id or not owner_person or not team_id:
+        return False
+    for attempt in range(1, MAX_TAKEOVER_ATTEMPTS + 1):
+        if launch_id == _takeover_launch_id(team_id, str(owner_person), owner_agent_id, attempt):
+            return True
+    return False
+
+
 def is_restarting_active_stable_agent(
     agent: Any,
     owner_agent_id: str,
@@ -264,15 +311,15 @@ def is_restarting_active_stable_agent(
     now: Optional[datetime] = None,
     startup_recovery: bool = False,
 ) -> bool:
-    """Shared deferral guard for active configured stable agents during restarts (C13, C16).
+    """Shared deferral guard for active configured stable agents during restarts (C13, C16, F1, C31).
 
     Used by both ``orphaned_work_takeover`` and ``runtime_recovery`` (tasks and deferred
-    messages) so an idle sibling or pool worker cannot steal a restarting configured agent's
-    saved work — including after downtime longer than ``owner_gone_after``. The grace clock
-    starts at the later of the owner's last proof of life and this agent's start time
-    (``agent._started_at``), so startup recovery always defers an active, still-configured
-    stable slot while periodic ``orphaned_work_takeover`` takes over once ``owner_gone_after``
-    elapses after the restart. Retired rows, IDs this agent just reassigned away from
+    messages) so an idle sibling or pool/schedule worker cannot steal a restarting configured
+    agent's saved work — including after downtime longer than ``owner_gone_after``. The grace
+    clock starts at the later of the owner's last proof of life and this agent's start time
+    (``agent._started_at``), except for a ``delegation`` takeover replacement launched
+    specifically for ``owner_agent_id`` (whose grace already elapsed before the lead launched
+    it). Retired rows, IDs this agent just reassigned away from
     (``_recovered_previous_agent_ids``), and non-stable ephemeral workers remain eligible.
     """
 
@@ -304,11 +351,9 @@ def is_restarting_active_stable_agent(
         parsed_seen = None if status is None else parse_utc(status.last_seen_at)
         if parsed_seen is not None:
             proof_times.append(parsed_seen)
-    # Do not apply startup grace for launched replacement/ephemeral workers:
-    # a freshly spawned replacement worker must be able to take over a dead
-    # configured worker's work once that owner's own proof-of-life has elapsed (F1).
-    is_launched_worker = getattr(agent, "_worker_launch", None) is not None
-    if not is_launched_worker:
+    # Skip own-start grace ONLY for a takeover replacement launched specifically for this
+    # owner (F1, C31); pool, schedule, manual, and configured startup workers retain grace.
+    if not _is_takeover_replacement_for_owner(agent, team_id=team_id, owner_agent_id=owner_agent_id):
         agent_started_at = getattr(agent, "_started_at", None)
         if isinstance(agent_started_at, datetime):
             started_utc = (

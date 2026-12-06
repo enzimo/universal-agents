@@ -96,7 +96,12 @@ from custom_agents.agent_liveness import (
     parse_utc,
     retain_decisions,
 )
-from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
+from custom_agents.stable_agent_identity import (
+    MAX_TAKEOVER_ATTEMPTS,
+    TAKEOVER_RETRY_DELAYS_SECONDS,
+    is_restarting_active_stable_agent,
+    takeover_request_id,
+)
 from storage.agent_launch_repository import ACTIVE_LAUNCH_STATES, AgentLaunchRepository
 from custom_agents.contract_drain_state import is_contract_draining
 
@@ -104,13 +109,6 @@ logger = logging.getLogger(__name__)
 
 # How often the lead looks for dead owners holding unfinished work.
 TAKEOVER_CHECK_SECONDS = 60.0
-# How long the lead waits after replacement attempt n ended before attempt n+1,
-# for n = 1 to 4; after the fifth it gives up. Refusals use the same delays, then
-# the last one for good. Fixed: a work stream at its consumer limit or a
-# provider's brief refusal clears within that span, a broken definition does
-# not, and the 60-second check already paces passes.
-TAKEOVER_RETRY_DELAYS_SECONDS = (60.0, 300.0, 900.0, 3600.0)
-MAX_TAKEOVER_ATTEMPTS = len(TAKEOVER_RETRY_DELAYS_SECONDS) + 1
 _TERMINAL_STATE_VALUES = frozenset({"completed", "failed", "cancelled", "abandoned"})
 
 # The logged-once key of a dead owner whose person is not known.
@@ -142,10 +140,6 @@ class _OwnerMemory:
     # The latest proof of life read for it (a heartbeat lasts only until the
     # lead prunes its status row, about ten minutes after it died).
     alive_at: datetime | None = None
-
-
-def takeover_request_id(owner_agent_id: str, attempt: int) -> str:
-    return f"takeover:{owner_agent_id}:{attempt}"
 
 
 def takeover_step(attempts: Mapping[int, AgentLaunchV1], now: datetime) -> TakeoverStep:

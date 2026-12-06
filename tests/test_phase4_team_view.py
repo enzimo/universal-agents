@@ -2481,6 +2481,36 @@ async def test_f4_reconcile_races_with_concurrent_live_mutations_preserve_newer_
     assert bodies[team_view_objective_key(TEAM, "obj_f4_exist")]["title"] == "New Live Title"
     assert bodies[team_view_objective_key(TEAM, "obj_f4_new")]["title"] == "Brand New"
 
+    # C32: Steady-state mutation tracking maps are empty after scans finish, and periodic
+    # reconcile_requests / sync_objectives_from_repository perform ZERO per-key DB reads!
+    assert writer._request_mutated_at == {}
+    assert writer._objective_mutated_at == {}
+    per_request_calls = 0
+    per_objective_calls = 0
+    real_list_for_req = custody_repo.list_open_for_request
+    real_get_obj = objective_repo.get_objective
+
+    def _counting_list_for_req(*args: Any, **kwargs: Any) -> Any:
+        nonlocal per_request_calls
+        per_request_calls += 1
+        return real_list_for_req(*args, **kwargs)
+
+    def _counting_get_obj(*args: Any, **kwargs: Any) -> Any:
+        nonlocal per_objective_calls
+        per_objective_calls += 1
+        return real_get_obj(*args, **kwargs)
+
+    monkeypatch.setattr(custody_repo, "list_open_for_request", _counting_list_for_req)
+    monkeypatch.setattr(objective_repo, "get_objective", _counting_get_obj)
+    await writer.reconcile_requests(now=NOW + timedelta(seconds=8), force=True)
+    await writer.sync_objectives_from_repository(
+        now=NOW + timedelta(seconds=8), delete_untracked_kv_keys=True, force=True
+    )
+    assert per_request_calls == 0
+    assert per_objective_calls == 0
+    assert writer._request_mutated_at == {}
+    assert writer._objective_mutated_at == {}
+
 
 @pytest.mark.asyncio
 async def test_f5_deleted_roster_sequences_bounded_lru_evicts_oldest_ephemeral_keys(

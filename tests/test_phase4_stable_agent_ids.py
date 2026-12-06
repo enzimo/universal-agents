@@ -1177,6 +1177,8 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
 
     import sqlite3
 
+    from custom_agents.agent_instantiation_service import launch_id_for
+    from custom_agents.orphaned_work_takeover import takeover_request_id
     from custom_agents.runtime_recovery import _take_over_saved_tasks
     from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
 
@@ -1184,7 +1186,8 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
     w_runtime = agent_host_runtime("Researcher#1")
     slot = worker_identity_slot(w_runtime, "Researcher")
     dead_worker_id = "worker_dead_f1"
-    old_time = datetime.now(timezone.utc) - timedelta(seconds=600)
+    owner_person = "person_f1_owner"
+    old_time = datetime.now(timezone.utc) - timedelta(hours=8)
 
     store.claim_or_get_stable_agent_identity(
         team_id=TEAM,
@@ -1216,11 +1219,16 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
             return fn(*args, **kwargs)
 
     now = datetime.now(timezone.utc)
+    takeover_launch_id = launch_id_for(TEAM, owner_person, takeover_request_id(dead_worker_id, 1))
     replacement = SimpleNamespace(
         id="rep_worker_f1",
         team_id=TEAM,
         named_agent_type="Researcher",
-        _worker_launch=SimpleNamespace(launch_id="launch_rep_f1"),
+        _worker_launch=SimpleNamespace(
+            launch_id=takeover_launch_id,
+            source="delegation",
+            owner_canonical_user_id=owner_person,
+        ),
         _started_at=now,
         _logger=logging.getLogger("test.f1.replacement"),
         _agent_state_store=None,
@@ -1236,13 +1244,45 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
         ),
     )
 
-    # Replacement worker must NOT treat the dead configured worker as within restart grace.
+    # Takeover replacement aimed at dead_worker_id MUST NOT apply own-start grace.
     assert (
         is_restarting_active_stable_agent(
             replacement, dead_worker_id, updated_at=old_time, now=now, startup_recovery=True
         )
         is False
     )
+
+    # C31: Pool, schedule, and manual launched workers MUST still defer across long overnight
+    # downtime (preserving C13/C16 so a pool worker cannot steal a restarting configured worker's work).
+    for non_takeover_source in ("pool", "schedule", "manual"):
+        launched_peer = SimpleNamespace(
+            id=f"{non_takeover_source}_worker_c31",
+            team_id=TEAM,
+            named_agent_type="Researcher",
+            _worker_launch=SimpleNamespace(
+                launch_id=launch_id_for(TEAM, owner_person, f"{non_takeover_source}_req_1"),
+                source=non_takeover_source,
+                owner_canonical_user_id=owner_person,
+            ),
+            _started_at=now,
+            _logger=logging.getLogger(f"test.c31.{non_takeover_source}"),
+            _agent_state_store=None,
+            task_manager=SimpleNamespace(
+                _db_path=str(tmp_path / "f1_takeover.db"),
+                storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
+                runtime_state_store=store,
+                operations_runtime=_OpsRuntime(),
+                restore_runtime_state_for_owner_ids=lambda oids: (
+                    adopted_owners.extend(oids) or {"task_count": len(oids)}
+                ),
+            ),
+        )
+        assert (
+            is_restarting_active_stable_agent(
+                launched_peer, dead_worker_id, updated_at=old_time, now=now, startup_recovery=True
+            )
+            is True
+        )
 
     # Configured startup worker without _worker_launch still preserves startup grace (C16).
     startup_peer = SimpleNamespace(
@@ -1278,6 +1318,34 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
     )
     monkeypatch.setattr("custom_agents.runtime_recovery._recovery_now", lambda _a: now)
 
+    # Pool worker running _take_over_saved_tasks adopts NOTHING (defers to active stable worker).
+    pool_worker = SimpleNamespace(
+        id="pool_worker_c31_exec",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        _worker_launch=SimpleNamespace(
+            launch_id=launch_id_for(TEAM, owner_person, "pool_work_1"),
+            source="pool",
+            owner_canonical_user_id=owner_person,
+        ),
+        _started_at=now,
+        _logger=logging.getLogger("test.c31.pool_exec"),
+        _agent_state_store=None,
+        _recovered_previous_agent_ids=[],
+        task_manager=SimpleNamespace(
+            _db_path=str(tmp_path / "f1_takeover.db"),
+            storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
+            runtime_state_store=store,
+            operations_runtime=_OpsRuntime(),
+            restore_runtime_state_for_owner_ids=lambda oids: (
+                adopted_owners.extend(oids) or {"task_count": len(oids)}
+            ),
+        ),
+    )
+    assert asyncio.run(_take_over_saved_tasks(pool_worker)) is None
+    assert adopted_owners == []
+
+    # Takeover replacement launched specifically for dead_worker_id DOES adopt its work.
     restored = asyncio.run(_take_over_saved_tasks(replacement))
     assert restored is not None
     assert adopted_owners == [dead_worker_id]
@@ -1364,49 +1432,68 @@ def test_f2_resolve_stable_agent_id_wakes_on_should_exit_and_connect_nats_bails_
     assert attached == []
 
 
-def test_f3_concurrent_stable_identity_claim_and_reassign_on_conflict_safe(tmp_path: Path) -> None:
-    """F3: Concurrent claim_or_get_stable_agent_identity and reassign_stable_agent_identity calls
-    use ON CONFLICT DO NOTHING + re-select and converge cleanly on one active row without IntegrityError."""
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "sqlite",
+        pytest.param("postgres", marks=[pytest.mark.live, pytest.mark.postgres, pytest.mark.integration]),
+    ],
+)
+def test_f3_concurrent_stable_identity_claim_and_reassign_on_conflict_safe(
+    backend: str,
+    tmp_path: Path,
+) -> None:
+    """F3, C34: Concurrent claim_or_get_stable_agent_identity and reassign_stable_agent_identity
+    calls use ON CONFLICT DO NOTHING + re-select and converge cleanly on one active row across
+    both SQLite and PostgreSQL (when LIVE_TEST_POSTGRES_DSN is configured)."""
 
     import concurrent.futures
+    import threading
 
-    store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "f3_concurrent.db"))
-    w_rt = agent_host_runtime("Researcher#1")
-    slot = worker_identity_slot(w_rt, "Researcher")
+    from tests.delegated_task_support import delegated_task_storage
 
-    def _claim(idx: int) -> str:
-        row = store.claim_or_get_stable_agent_identity(
-            team_id=TEAM,
-            identity_slot=slot,
-            host_runtime=w_rt,
-            named_agent_type="Researcher",
-            role=ROLE_WORKER,
-            candidate_agent_id=f"agent_f3_claim_{idx}",
-        )
-        return row.agent_id
+    with delegated_task_storage(backend, tmp_path) as storage:
+        store = RuntimeStateStore(storage_settings=storage)
+        w_rt = agent_host_runtime("Researcher#1")
+        slot = worker_identity_slot(w_rt, "Researcher")
+        claim_barrier = threading.Barrier(6)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        claimed_ids = list(pool.map(_claim, range(6)))
-    assert len(set(claimed_ids)) == 1
+        def _claim(idx: int) -> str:
+            claim_barrier.wait()
+            row = store.claim_or_get_stable_agent_identity(
+                team_id=TEAM,
+                identity_slot=slot,
+                host_runtime=w_rt,
+                named_agent_type="Researcher",
+                role=ROLE_WORKER,
+                candidate_agent_id=f"agent_f3_claim_{idx}",
+            )
+            return row.agent_id
 
-    # Also exercise concurrent reassign_stable_agent_identity on an empty slot (no active row yet).
-    slot2 = worker_identity_slot(agent_host_runtime("Developer#1"), "Developer")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            claimed_ids = list(pool.map(_claim, range(6)))
+        assert len(set(claimed_ids)) == 1
 
-    def _reassign(idx: int) -> str:
-        _retired, active = store.reassign_stable_agent_identity(
-            team_id=TEAM,
-            identity_slot=slot2,
-            host_runtime=agent_host_runtime("Developer#1"),
-            named_agent_type="Developer",
-            role=ROLE_WORKER,
-            new_agent_id=f"agent_f3_re_{idx}",
-        )
-        return active.agent_id
+        # Also exercise barrier-synchronized concurrent reassign_stable_agent_identity on an empty slot.
+        slot2 = worker_identity_slot(agent_host_runtime("Developer#1"), "Developer")
+        reassign_barrier = threading.Barrier(4)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        _ = list(pool.map(_reassign, range(4)))
-    active_rows = store.list_stable_agent_identities(team_id=TEAM, status=STABLE_IDENTITY_ACTIVE)
-    assert sum(1 for r in active_rows if r.identity_slot == slot2) == 1
+        def _reassign(idx: int) -> str:
+            reassign_barrier.wait()
+            _retired, active = store.reassign_stable_agent_identity(
+                team_id=TEAM,
+                identity_slot=slot2,
+                host_runtime=agent_host_runtime("Developer#1"),
+                named_agent_type="Developer",
+                role=ROLE_WORKER,
+                new_agent_id=f"agent_f3_re_{idx}",
+            )
+            return active.agent_id
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            _ = list(pool.map(_reassign, range(4)))
+        active_rows = store.list_stable_agent_identities(team_id=TEAM, status=STABLE_IDENTITY_ACTIVE)
+        assert sum(1 for r in active_rows if r.identity_slot == slot2) == 1
 
 
 def test_f8_close_earlier_session_rearms_cleanup_when_hosted_session_is_none(tmp_path: Path) -> None:
