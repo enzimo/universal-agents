@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Literal
 
@@ -89,7 +89,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from id_generation import new_id
-from storage.access_repository import AccessRepository, AccessStoreConflict, GrantUseScope
+from storage.access_repository import AccessRepository, AccessStoreConflict, GrantUseScope, HeldUseMatch
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +126,7 @@ class OperationCheck:
 
     resolution: OperationResolutionV1
     hand_on_for_task: bool = False
+    broker_claimable: bool = False
 
 
 @dataclass(frozen=True)
@@ -218,6 +219,7 @@ class _EvaluatedDecision:
     to_consume: tuple[str, ...] = ()
     side_requirements: tuple[_SideRequirement, ...] = ()
     has_active_one_time_folder_grant: bool = False
+    broker_claimable: bool = False
 
 
 @dataclass(frozen=True)
@@ -317,9 +319,7 @@ class AccessService:
         person_id: str | None,
         depth: int = 0,
         operation_id: str | None = None,
-        use_scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> bool:
         if depth > 8 or grant.status is not GrantStatus.ACTIVE:
             return False
@@ -335,9 +335,7 @@ class AccessService:
             and not self._use_held(
                 grant,
                 operation_id,
-                scope=use_scope,
-                require_unclaimed_broker=require_unclaimed_broker,
-                allowed_operations=allowed_operations,
+                held_match=held_match,
             )
         ):
             return False
@@ -364,18 +362,14 @@ class AccessService:
         grant: GrantV1,
         operation_id: str | None,
         *,
-        scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> bool:
         """Whether this tool call already took a matching use of the grant (``AccessRepository.consume``)."""
 
         return operation_id is not None and self.store.use_held(
             grant.grant_id,
             operation_id,
-            scope=scope,
-            require_unclaimed_broker=require_unclaimed_broker,
-            allowed_operations=allowed_operations,
+            held_match=held_match,
         )
 
     def valid_grants(
@@ -386,9 +380,7 @@ class AccessService:
         person_id: str | None = None,
         now: datetime | None = None,
         operation_id: str | None = None,
-        use_scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> list[GrantV1]:
         """Grants valid now for the subjects, on a task working for ``person_id``.
 
@@ -413,9 +405,7 @@ class AccessService:
                 task_id=task_id,
                 person_id=person_id,
                 operation_id=operation_id,
-                use_scope=use_scope,
-                require_unclaimed_broker=require_unclaimed_broker,
-                allowed_operations=allowed_operations,
+                held_match=held_match,
             )
         ]
 
@@ -426,9 +416,7 @@ class AccessService:
         task_id: str | None,
         person_id: str | None,
         operation_id: str | None = None,
-        use_scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> list[GrantV1]:
         """Valid grants of an agent (on work for ``person_id``) or of a person."""
 
@@ -438,9 +426,7 @@ class AccessService:
                 task_id=task_id,
                 person_id=person_id,
                 operation_id=operation_id,
-                use_scope=use_scope,
-                require_unclaimed_broker=require_unclaimed_broker,
-                allowed_operations=allowed_operations,
+                held_match=held_match,
             )
         return self.valid_grants(principal.subjects(), task_id=task_id)
 
@@ -452,9 +438,7 @@ class AccessService:
         person_id: str | None,
         now: datetime | None = None,
         operation_id: str | None = None,
-        use_scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> list[GrantV1]:
         """The grants an agent's current work counts ("access follows the work", owner's decision 2026-09-30).
 
@@ -480,9 +464,7 @@ class AccessService:
                 person_id=person_id,
                 now=now,
                 operation_id=operation_id,
-                use_scope=use_scope,
-                require_unclaimed_broker=require_unclaimed_broker,
-                allowed_operations=allowed_operations,
+                held_match=held_match,
             )
             if lead or not _lasting_consent(grant)
         ]
@@ -571,18 +553,14 @@ class AccessService:
         person_id: str | None,
         operation_id: str | None = None,
         *,
-        use_scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
         grants = self._principal_grants(
             agent,
             task_id=task_id,
             person_id=person_id,
             operation_id=operation_id,
-            use_scope=use_scope,
-            require_unclaimed_broker=require_unclaimed_broker,
-            allowed_operations=allowed_operations,
+            held_match=held_match,
         )
         resource, entities = target_entities(
             self.catalog, self.team_id, resolution, owner=self.person_owner(resolution.tool_id, person_id)
@@ -623,9 +601,7 @@ class AccessService:
         hand_on_for_task: bool = False,
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
-        use_scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> _EvaluatedDecision:
         """Evaluate one operation on both sides without consuming grants or recording yet."""
 
@@ -662,9 +638,7 @@ class AccessService:
                 task_id,
                 _person_id(person),
                 operation_id,
-                use_scope=use_scope,
-                require_unclaimed_broker=require_unclaimed_broker,
-                allowed_operations=allowed_operations,
+                held_match=held_match,
             )
             if (
                 hand_on_for_task
@@ -681,9 +655,7 @@ class AccessService:
                     task_id,
                     _person_id(person),
                     operation_id,
-                    use_scope=use_scope,
-                    require_unclaimed_broker=require_unclaimed_broker,
-                    allowed_operations=allowed_operations,
+                    held_match=held_match,
                 )
             if not agent_result.allowed:
                 blocked = _blocks(agent_result.blocking)
@@ -819,8 +791,7 @@ class AccessService:
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
         before_consume: Callable[[frozenset[str]], AccessDecisionV1 | None] | None = None,
-        claim_broker_use: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> tuple[AccessDecisionV1, ...]:
         """Consume (or verify held) all selected agent-side one-time grants in one write, then record."""
 
@@ -847,7 +818,12 @@ class AccessService:
             use_scopes: dict[str, GrantUseScope] | None = None
             if operation_id is not None:
                 use_scopes = {}
-                for item in minimized:
+                # When one grant (for example a tool_set grant) covers both the
+                # hook's fn:* check and a predicted broker-claimable backing
+                # check in one decide_all batch, record the backing check's
+                # (tool_id, operation) so the broker claims that row once.
+                ordered_items = sorted(minimized, key=lambda item: not item.broker_claimable)
+                for item in ordered_items:
                     for grant_id in item.to_consume:
                         if grant_id not in use_scopes:
                             use_scopes[grant_id] = self._use_scope(
@@ -863,8 +839,7 @@ class AccessService:
                     at=self.clock(),
                     operation_id=operation_id,
                     use_scopes=use_scopes,
-                    claim_broker_use=claim_broker_use,
-                    allowed_operations=allowed_operations,
+                    held_match=held_match,
                 )
             except AccessStoreConflict as exc:
                 refusal = self._already_used_decision(
@@ -880,9 +855,7 @@ class AccessService:
         self,
         operation_id: str | None,
         *,
-        scope: GrantUseScope | None = None,
-        require_unclaimed_broker: bool = False,
-        allowed_operations: Iterable[str] | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> Callable[[], frozenset[str]]:
         """Return a lazy per-call loader for grant ids already held by ``operation_id``."""
 
@@ -895,9 +868,7 @@ class AccessService:
                 cached.append(
                     self.store.held_grant_ids(
                         operation_id,
-                        scope=scope,
-                        require_unclaimed_broker=require_unclaimed_broker,
-                        allowed_operations=allowed_operations,
+                        held_match=held_match,
                     )
                 )
             return cached[0]
@@ -913,7 +884,7 @@ class AccessService:
         task_id: str | None,
         operation_id: str | None,
         held_ids_loader: Callable[[], frozenset[str]],
-        use_scope: GrantUseScope | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> _EvaluatedDecision:
         if isinstance(check, FolderCheck):
             return self._evaluate_folder_check(
@@ -923,9 +894,9 @@ class AccessService:
                 task_id=task_id,
                 operation_id=operation_id,
                 held_ids_loader=held_ids_loader,
-                use_scope=use_scope,
+                held_match=held_match,
             )
-        return self._evaluate_operation(
+        evaluated = self._evaluate_operation(
             agent=agent,
             person=person,
             resolution=check.resolution,
@@ -933,8 +904,11 @@ class AccessService:
             hand_on_for_task=check.hand_on_for_task,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
-            use_scope=use_scope,
+            held_match=held_match,
         )
+        if check.broker_claimable and evaluated.decision.allowed:
+            return replace(evaluated, broker_claimable=True)
+        return evaluated
 
     def _evaluate_checks(
         self,
@@ -946,7 +920,7 @@ class AccessService:
         operation_id: str | None,
         held_ids_loader: Callable[[], frozenset[str]],
         evaluated: list[_EvaluatedDecision],
-        use_scope: GrantUseScope | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> _EvaluatedDecision | None:
         for check in checks:
             item = self._evaluate_check(
@@ -956,7 +930,7 @@ class AccessService:
                 task_id=task_id,
                 operation_id=operation_id,
                 held_ids_loader=held_ids_loader,
-                use_scope=use_scope,
+                held_match=held_match,
             )
             evaluated.append(item)
             if not item.decision.allowed:
@@ -988,37 +962,35 @@ class AccessService:
         it takes is bound to it (and to the agent, task, person, tool, and
         operation), so a decision of the same call again (a paused call that
         Strands runs again as it resumes, an in-tool check after the hook, or
-        a broker-backed ``fn:execution_control`` call carrying the hook's id)
-        counts the grant whose use it holds and takes no second use. When
-        ``claim_broker_use`` is True, the broker claims a matching unclaimed
-        hook-held use once and never creates a reusable use for a forged or
-        mismatched id. ``consumed_grant_ids`` names that grant too: the
-        decision rests on a one-time use. Without an id, each decision that
-        relies on a one-time grant takes its own use.
+        a broker-backed call carrying the hook's id) counts the grant whose
+        use it holds and takes no second use. When ``claim_broker_use`` is
+        True, the broker claims a matching unclaimed hook-held use once and
+        never creates a reusable use for a forged or mismatched id.
+        ``consumed_grant_ids`` names that grant too: the decision rests on a
+        one-time use. Without an id, each decision that relies on a one-time
+        grant takes its own use.
         """
 
-        use_scope = (
-            self._use_scope(
+        held_match: HeldUseMatch | None = None
+        if operation_id is not None:
+            use_scope = self._use_scope(
                 agent=agent,
                 person=person,
                 task_id=task_id,
                 tool_id=resolution.tool_id,
                 operation=resolution.operation,
             )
-            if operation_id is not None
-            else None
-        )
-        allowed_ops = (
-            frozenset(allowed_source_operations)
-            if allowed_source_operations is not None
-            else (frozenset({resolution.operation}) if claim_broker_use else None)
-        )
-        held_ids_loader = self._held_ids_loader(
-            operation_id,
-            scope=use_scope,
-            require_unclaimed_broker=claim_broker_use,
-            allowed_operations=allowed_ops,
-        )
+            allowed_ops = (
+                frozenset(allowed_source_operations)
+                if allowed_source_operations is not None
+                else (frozenset({resolution.operation}) if claim_broker_use else None)
+            )
+            held_match = HeldUseMatch(
+                scope=use_scope,
+                broker_claim=claim_broker_use,
+                allowed_operations=allowed_ops,
+            )
+        held_ids_loader = self._held_ids_loader(operation_id, held_match=held_match)
         evaluated = self._evaluate_operation(
             agent=agent,
             person=person,
@@ -1027,9 +999,7 @@ class AccessService:
             hand_on_for_task=hand_on_for_task,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
-            use_scope=use_scope,
-            require_unclaimed_broker=claim_broker_use,
-            allowed_operations=allowed_ops,
+            held_match=held_match,
         )
         return self._commit_evaluated(
             (evaluated,),
@@ -1039,8 +1009,7 @@ class AccessService:
             consume=consume,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
-            claim_broker_use=claim_broker_use,
-            allowed_operations=allowed_ops,
+            held_match=held_match,
         )[0]
 
     def decide_all(
@@ -1089,12 +1058,12 @@ class AccessService:
 
         if not checks:
             return ()
-        use_scope = (
-            self._use_scope(agent=agent, person=person, task_id=task_id)
+        held_match = (
+            HeldUseMatch.for_scope(self._use_scope(agent=agent, person=person, task_id=task_id))
             if operation_id is not None
             else None
         )
-        held_ids_loader = self._held_ids_loader(operation_id, scope=use_scope)
+        held_ids_loader = self._held_ids_loader(operation_id, held_match=held_match)
         evaluated: list[_EvaluatedDecision] = []
         denied = self._evaluate_checks(
             checks,
@@ -1104,7 +1073,7 @@ class AccessService:
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
             evaluated=evaluated,
-            use_scope=use_scope,
+            held_match=held_match,
         )
         if (
             denied is None
@@ -1120,7 +1089,7 @@ class AccessService:
                 operation_id=operation_id,
                 held_ids_loader=held_ids_loader,
                 evaluated=evaluated,
-                use_scope=use_scope,
+                held_match=held_match,
             )
         if denied is not None:
             return self._commit_evaluated(
@@ -1141,6 +1110,7 @@ class AccessService:
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
             before_consume=before_consume,
+            held_match=held_match,
         )
 
     def hand_on_sources(self, agent: AgentPrincipal, person_id: str | None) -> list[GrantV1]:
@@ -1360,14 +1330,14 @@ class AccessService:
         person_id: str | None,
         extra_grants: tuple[GrantV1, ...] = (),
         operation_id: str | None = None,
-        use_scope: GrantUseScope | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
         grants = self._principal_grants(
             agent,
             task_id=task_id,
             person_id=person_id,
             operation_id=operation_id,
-            use_scope=use_scope,
+            held_match=held_match,
         )
         grants += self.shared_with(agent, person, task_id)
         if extra_grants:
@@ -1399,7 +1369,7 @@ class AccessService:
         hand_on_for_task: bool,
         persist_hand_on: bool,
         operation_id: str | None = None,
-        use_scope: GrantUseScope | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> tuple[_SideResult, list[GrantV1]]:
         result, grants = self._evaluate_agent_folder_once(
             agent,
@@ -1410,7 +1380,7 @@ class AccessService:
             task_id=task_id,
             person_id=person_id,
             operation_id=operation_id,
-            use_scope=use_scope,
+            held_match=held_match,
         )
         if not hand_on_for_task or result.allowed or result.blocking or other_person:
             return result, grants
@@ -1427,7 +1397,7 @@ class AccessService:
                 task_id=task_id,
                 person_id=person_id,
                 operation_id=operation_id,
-                use_scope=use_scope,
+                held_match=held_match,
             )
         # Answer as the real read would (hand_on_for_task checks the folder on
         # disk): a folder that has become a file is not readable here either.
@@ -1444,7 +1414,7 @@ class AccessService:
             person_id=person_id,
             extra_grants=(candidate,),
             operation_id=operation_id,
-            use_scope=use_scope,
+            held_match=held_match,
         )
 
     def _evaluate_folder(
@@ -1459,7 +1429,7 @@ class AccessService:
         hand_on_for_task: bool,
         persist_hand_on: bool,
         operation_id: str | None = None,
-        use_scope: GrantUseScope | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> _FolderVerdict:
         """Shared agent-and-person folder evaluation for ``decide_folder`` and ``can_read_folder``.
 
@@ -1501,7 +1471,7 @@ class AccessService:
                 hand_on_for_task=hand_on_for_task,
                 persist_hand_on=persist_hand_on,
                 operation_id=operation_id,
-                use_scope=use_scope,
+                held_match=held_match,
             )
             if not agent_result.allowed:
                 return _FolderVerdict(
@@ -1565,7 +1535,7 @@ class AccessService:
         task_id: str | None,
         operation_id: str | None = None,
         held_ids_loader: Callable[[], frozenset[str]] = _empty_held_ids,
-        use_scope: GrantUseScope | None = None,
+        held_match: HeldUseMatch | None = None,
     ) -> _EvaluatedDecision:
         """Evaluate one file or folder check on both sides without consuming grants or recording yet."""
 
@@ -1579,7 +1549,7 @@ class AccessService:
             hand_on_for_task=check.hand_on_for_task,
             persist_hand_on=True,
             operation_id=operation_id,
-            use_scope=use_scope,
+            held_match=held_match,
         )
         chain = verdict.chain
         folder_id = verdict.folder_id
@@ -2765,12 +2735,7 @@ def _assign_item_cover(
     new_consume = tuple(dict.fromkeys(picks))
     if new_consume == item.to_consume:
         return item
-    return _EvaluatedDecision(
-        decision=item.decision,
-        to_consume=new_consume,
-        side_requirements=item.side_requirements,
-        has_active_one_time_folder_grant=item.has_active_one_time_folder_grant,
-    )
+    return replace(item, to_consume=new_consume)
 
 
 def _minimize_batch_consumption(

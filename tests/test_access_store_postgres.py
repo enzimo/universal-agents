@@ -956,7 +956,7 @@ def test_rebind_requests_and_finish_request_guards_on_postgres(
 def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(settings: StorageSettings) -> None:
     """F2: Under PostgreSQL write lock, a hook-held one-time use can be broker-claimed once and only for its scope."""
 
-    from storage.access_repository import GrantUseScope
+    from storage.access_repository import GrantUseScope, HeldUseMatch
 
     first, second = AccessRepository(settings), AccessRepository(settings)
     subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/WebResearchAgent")
@@ -989,11 +989,14 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
         operation_id="tool_call:pg-ssh-1",
         use_scopes={g_once.grant_id: hook_scope},
     ) == ((g_once.grant_id,), ())
+    broker_match = HeldUseMatch.for_scope(
+        hook_scope,
+        broker_claim=True,
+        allowed_operations=("open_execution_ssh_session",),
+    )
     assert first.held_grant_ids(
         "tool_call:pg-ssh-1",
-        scope=hook_scope,
-        require_unclaimed_broker=True,
-        allowed_operations=("open_execution_ssh_session",),
+        held_match=broker_match,
     ) == frozenset({g_once.grant_id})
 
     # Mismatched agent, task, person, tool, or operation must not match broker claim.
@@ -1007,9 +1010,11 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
         assert not first.use_held(
             g_once.grant_id,
             "tool_call:pg-ssh-1",
-            scope=bad_scope,
-            require_unclaimed_broker=True,
-            allowed_operations=(bad_scope.operation,),
+            held_match=HeldUseMatch.for_scope(
+                bad_scope,
+                broker_claim=True,
+                allowed_operations=(bad_scope.operation,),
+            ),
         )
 
     # Concurrent race of two broker claims for the same hook-held use: exactly one wins, the other conflicts.
@@ -1021,16 +1026,14 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
             at=NOW,
             operation_id="tool_call:pg-ssh-1",
             use_scopes={g_once.grant_id: hook_scope},
-            claim_broker_use=True,
-            allowed_operations=("open_execution_ssh_session",),
+            held_match=broker_match,
         ),
         lambda: second.consume_all(
             (g_once.grant_id,),
             at=NOW,
             operation_id="tool_call:pg-ssh-1",
             use_scopes={g_once.grant_id: hook_scope},
-            claim_broker_use=True,
-            allowed_operations=("open_execution_ssh_session",),
+            held_match=broker_match,
         ),
     )
     assert outcomes.count(((), (g_once.grant_id,))) == 1, outcomes
@@ -1058,8 +1061,7 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
         at=NOW,
         operation_id="tool_call:forged-pg",
         use_scopes={g_forged.grant_id: hook_scope},
-        claim_broker_use=True,
-        allowed_operations=("open_execution_ssh_session",),
+        held_match=broker_match,
     ) == ((g_forged.grant_id,), ())
     assert not first.use_held(g_forged.grant_id, "tool_call:forged-pg")
     with pytest.raises(AccessStoreConflict):
@@ -1068,6 +1070,5 @@ def test_broker_claim_one_time_use_race_and_scope_isolation_under_postgres(setti
             at=NOW,
             operation_id="tool_call:forged-pg",
             use_scopes={g_forged.grant_id: hook_scope},
-            claim_broker_use=True,
-            allowed_operations=("open_execution_ssh_session",),
+            held_match=broker_match,
         )
