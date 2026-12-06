@@ -170,6 +170,16 @@ def crawl4ai_base_url(configured: Any, env: Mapping[str, str] | None = None) -> 
     )
 
 
+def configured_crawl4ai_base_url(
+    config: Any, env: Mapping[str, str] | None = None
+) -> str:
+    """Read ``web_services.crawl4ai.base_url`` from a config object and resolve the Crawl4AI base URL."""
+
+    raw_cfg = config.get("web_services.crawl4ai", {}) if config is not None else {}
+    configured = raw_cfg.get("base_url") if isinstance(raw_cfg, Mapping) else None
+    return crawl4ai_base_url(configured, env)
+
+
 class SearXNGServiceSettings(BaseModel):
     base_url: str = WEB_SERVICES_DEFAULTS.searxng.value["base_url"]
     verify_tls: bool = WEB_SERVICES_DEFAULTS.searxng.value["verify_tls"]

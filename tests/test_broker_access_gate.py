@@ -1531,3 +1531,446 @@ def test_f2_broker_ssh_decides_fresh_and_rejects_forged_replayed_or_mismatched_o
     finally:
         cedar.close()
         forget_task_context_keys()
+
+
+def test_broker_call_operation_id_allowlist_and_exact_operation_matching() -> None:
+    """Only allowlisted broker-backed tools accept call_operation_id, with exact operation matching outside SSH probe."""
+
+    from custom_messages.contracts.access_v2 import ClassificationSource, OperationResolutionV1
+    from secure_tool_broker.access_gate import _allowed_hook_operations, _broker_call_operation_id
+
+    ctx = {"call_operation_id": "  tool_call:op-123  "}
+
+    for tool_id, op in (
+        ("fn:execution_control", "open_execution_ssh_session"),
+        ("http:exa", "route:search"),
+        ("http:exa", "route:contents"),
+        ("http:brave-search", "get"),
+        ("http:crawl4ai", "route:crawl"),
+        ("http:crawl4ai", "post"),
+        ("procedure:tool_setup", "status"),
+    ):
+        res = OperationResolutionV1(
+            tool_id=tool_id, operation=op, level=AccessLevel.READ, source=ClassificationSource.TRUSTED
+        )
+        assert _broker_call_operation_id(res, ctx) == "tool_call:op-123"
+        assert _allowed_hook_operations(res) == (op,)
+
+    # SSH host-key probe keeps its plan_execution_ssh_target alias.
+    probe_res = OperationResolutionV1(
+        tool_id="fn:execution_control",
+        operation="probe_execution_ssh_host_key",
+        level=AccessLevel.READ,
+        source=ClassificationSource.TRUSTED,
+    )
+    assert _allowed_hook_operations(probe_res) == (
+        "probe_execution_ssh_host_key",
+        "plan_execution_ssh_target",
+    )
+
+    # Non-allowlisted tools ignore call_operation_id so secure_cli / MCP / other HTTP tools never claim hook rows.
+    for tool_id, op in (
+        ("cli:github", "issue.list"),
+        ("http:github", "get"),
+        ("procedure:credentials", "credential.get_metadata"),
+        ("mcp:demo", "read"),
+    ):
+        res = OperationResolutionV1(
+            tool_id=tool_id, operation=op, level=AccessLevel.READ, source=ClassificationSource.TRUSTED
+        )
+        assert _broker_call_operation_id(res, ctx) is None
+
+    # Blank, non-string, and overlong ids are ignored.
+    exa_res = OperationResolutionV1(
+        tool_id="http:exa", operation="route:search", level=AccessLevel.READ, source=ClassificationSource.TRUSTED
+    )
+    assert _broker_call_operation_id(exa_res, {"call_operation_id": "   "}) is None
+    assert _broker_call_operation_id(exa_res, {"call_operation_id": 123}) is None
+    assert _broker_call_operation_id(exa_res, {"call_operation_id": "x" * 257}) is None
+
+
+def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A1 + C01 + A2: BrokerAccessGate rejects cross-tool/task/agent/replayed ids, checks Cedar fresh, and keeps direct callers working."""
+
+    from types import SimpleNamespace
+
+    from access_catalog.catalog import load_catalog
+    from access_control.standard_grants import (
+        INTERNET_SET,
+        TEAM_LEAD_RUNTIME_SET,
+        standard_grants as real_standard_grants,
+    )
+    from custom_agents import access_runtime
+    from custom_agents.access_runtime import decide_call
+    from custom_messages.contracts.access_v2 import GrantKind, GrantLifetime
+    from custom_tools.broker_web_requests import WEB_REQUEST_ACTION, WEB_REQUEST_PROVIDER
+    from custom_tools.call_arg_rules import BRAVE_WEB_SEARCH_URL, EXA_CONTENTS_URL, EXA_SEARCH_URL
+    from custom_tools.runtime_context import set_agent_ref, task_work
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+
+    if not BINARY.is_file():
+        pytest.skip("build ua-cedar-authorizer first (cargo build)")
+
+    forget_task_context_keys()
+    verifier = use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(tmp_path / "credential_catalog.db"))
+    monkeypatch.setattr(
+        "access_control.decisions.standard_grants",
+        lambda team_id: [
+            g
+            for g in real_standard_grants(team_id)
+            if not (g.target.kind is TargetKind.TOOL_SET and g.target.id in {INTERNET_SET, TEAM_LEAD_RUNTIME_SET})
+        ],
+    )
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "access.db")}})
+    repo = AccessRepository(storage)
+    catalog = load_catalog(None)
+    cedar = CedarAccessClient(binary=str(BINARY))
+    try:
+        service = AccessService(store=repo, catalog=catalog, cedar=cedar, team_id=TEST_TEAM)
+        gate = BrokerAccessGate(
+            catalogs=CatalogSource(None),
+            verifier=verifier,
+            team_id=TEST_TEAM,
+            access=service,
+            links=repo,
+        )
+        for link_id, tool_id in (("link_exa_bg", "http:exa"), ("link_brave_bg", "http:brave-search")):
+            _make_link(
+                repo,
+                link_id=link_id,
+                tool_id=tool_id,
+                owner_kind="team",
+                owner_id=TEST_TEAM,
+                injections=catalog.tools[tool_id].credential_injections,
+            )
+
+        signed_w = signed_task_token(OWNER.person_id, team_id=TEST_TEAM, roles=OWNER.roles, root_task_id="task-web-bg")
+        meta_w = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed_w), conversation_id="conv-web-bg")
+        worker_agent = SimpleNamespace(
+            id="agent-WebResearchAgent-1",
+            named_agent_type="WebResearchAgent",
+            team_id=TEST_TEAM,
+            is_team_lead=False,
+            access_role="worker",
+            authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+            task_manager=SimpleNamespace(
+                storage_settings=storage,
+                current_task_id="task-web-bg",
+                get_task_info=lambda _tid: SimpleNamespace(meta=meta_w),
+                add_task_terminal_callback=lambda _cb: None,
+                add_task_release_callback=lambda _cb: None,
+            ),
+            instance_root=None,
+            work_id=signed_w.bound_to.request_id,
+        )
+        worker_ctx = {
+            "agent_id": worker_agent.id,
+            "named_agent_type": worker_agent.named_agent_type,
+            "task_id": "task-web-bg",
+            "team_id": TEST_TEAM,
+            "canonical_user_id": OWNER.person_id,
+            "principal_type": "user",
+            "task_context": signed_w.model_dump(mode="json"),
+        }
+
+        def _grant_worker(kind: TargetKind, target_id: str, uses: int) -> GrantV1:
+            return service.grant_by_person(
+                OWNER,
+                GrantV1(
+                    grant_id="new",
+                    team_id=TEST_TEAM,
+                    subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/{worker_agent.named_agent_type}"),
+                    target=TargetRefV1(kind=kind, id=target_id),
+                    level=AccessLevel.READ,
+                    lifetime=GrantLifetime.ONE_TIME,
+                    task_id=worker_agent.work_id,
+                    uses_remaining=uses,
+                    for_person_id=OWNER.person_id,
+                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                    created_at_utc=datetime.now(timezone.utc),
+                ),
+            )
+
+        def _clear_worker_grants() -> None:
+            subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/{worker_agent.named_agent_type}")
+            for g in repo.for_subjects(TEST_TEAM, [subj]):
+                if g.status.value == "active":
+                    repo.revoke(g.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=datetime.now(timezone.utc))
+
+        def _row_claimed_at(grant_id: str, op_id: str) -> str | None:
+            with repo._connect() as conn:
+                row = conn.execute(
+                    "SELECT broker_claimed_at FROM access_grant_uses WHERE grant_id = ? AND operation_id = ?",
+                    (grant_id, op_id),
+                ).fetchone()
+            return None if row is None else row["broker_claimed_at"]
+
+        # 1. C01 case 1: Different backing tool (and different route) in the same task never reuses an exa_search row.
+        g_set_cross = _grant_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=1)
+        op_exa = "tool_call:exa-cross-1"
+        with task_work("task-web-bg"):
+            set_agent_ref(worker_agent)
+            try:
+                assert decide_call(worker_agent, "exa_search", {"query": "q"}, operation_id=op_exa).allowed
+            finally:
+                set_agent_ref(None)
+        assert repo.get(g_set_cross.grant_id).uses_remaining == 0
+        # Present exa_search's op_id on a Brave GET request -> refused; exa row stays unclaimed.
+        brave_cross = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "GET", "url": BRAVE_WEB_SEARCH_URL},
+            {**worker_ctx, "call_operation_id": op_exa},
+        )
+        assert not brave_cross.allowed and brave_cross.reason_code == REASON_ACCESS_DENIED
+        # Present exa_search's op_id on an Exa /contents request (wrong route) -> refused; exa row stays unclaimed.
+        contents_cross = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_CONTENTS_URL},
+            {**worker_ctx, "call_operation_id": op_exa},
+        )
+        assert not contents_cross.allowed and contents_cross.reason_code == REASON_ACCESS_DENIED
+        assert _row_claimed_at(g_set_cross.grant_id, op_exa) is None
+
+        # 2. C01 case 3: Id from another agent or another task cannot claim the row; legitimate call still claims it.
+        other_agent_res = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {**worker_ctx, "agent_id": "agent-WebResearchAgent-other", "call_operation_id": op_exa},
+        )
+        assert not other_agent_res.allowed and other_agent_res.reason_code == REASON_ACCESS_DENIED
+        other_signed = signed_task_token(OWNER.person_id, team_id=TEST_TEAM, roles=OWNER.roles, root_task_id="task-web-other")
+        other_task_res = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {
+                **worker_ctx,
+                "task_id": "task-web-other",
+                "task_context": other_signed.model_dump(mode="json"),
+                "call_operation_id": op_exa,
+            },
+        )
+        assert not other_task_res.allowed and other_task_res.reason_code == REASON_ACCESS_DENIED
+        assert _row_claimed_at(g_set_cross.grant_id, op_exa) is None
+        # Matching Exa /search request succeeds and claims the row.
+        ok_exa = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {**worker_ctx, "call_operation_id": op_exa},
+        )
+        assert ok_exa.allowed
+        assert _row_claimed_at(g_set_cross.grant_id, op_exa) is not None
+
+        # 3. C01 case 2: Replaying an already-claimed op_id on a 2-use grant spends fresh and keeps the claimed row unchanged.
+        _clear_worker_grants()
+        g_replay = _grant_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
+        op_replay = "tool_call:exa-replay-2use"
+        with task_work("task-web-bg"):
+            set_agent_ref(worker_agent)
+            try:
+                assert decide_call(worker_agent, "exa_search", {"query": "q"}, operation_id=op_replay).allowed
+            finally:
+                set_agent_ref(None)
+        assert repo.get(g_replay.grant_id).uses_remaining == 1
+        first_claim = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {**worker_ctx, "call_operation_id": op_replay},
+        )
+        assert first_claim.allowed
+        assert repo.get(g_replay.grant_id).uses_remaining == 1
+        claimed_ts = _row_claimed_at(g_replay.grant_id, op_replay)
+        assert claimed_ts is not None
+        # Replay with the same already-claimed op_id -> spends fresh (uses_remaining 1 -> 0) and leaves claimed_ts unchanged.
+        second_replay = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {**worker_ctx, "call_operation_id": op_replay},
+        )
+        assert second_replay.allowed
+        assert repo.get(g_replay.grant_id).uses_remaining == 0
+        assert _row_claimed_at(g_replay.grant_id, op_replay) == claimed_ts
+        # Third replay with exhausted grant -> refused.
+        third_replay = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {**worker_ctx, "call_operation_id": op_replay},
+        )
+        assert not third_replay.allowed and third_replay.reason_code == REASON_ACCESS_DENIED
+
+        # 4. Mid-call revocation and mid-call block refuse fresh at the broker gate.
+        _clear_worker_grants()
+        g_rev = _grant_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
+        op_rev = "tool_call:exa-mid-rev"
+        with task_work("task-web-bg"):
+            set_agent_ref(worker_agent)
+            try:
+                assert decide_call(worker_agent, "exa_search", {"query": "q"}, operation_id=op_rev).allowed
+            finally:
+                set_agent_ref(None)
+        repo.revoke(g_rev.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=datetime.now(timezone.utc))
+        rev_res = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {**worker_ctx, "call_operation_id": op_rev},
+        )
+        assert not rev_res.allowed and rev_res.reason_code == REASON_ACCESS_DENIED
+
+        _clear_worker_grants()
+        _grant_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
+        op_blk = "tool_call:exa-mid-blk"
+        with task_work("task-web-bg"):
+            set_agent_ref(worker_agent)
+            try:
+                assert decide_call(worker_agent, "exa_search", {"query": "q"}, operation_id=op_blk).allowed
+            finally:
+                set_agent_ref(None)
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEST_TEAM,
+                kind=GrantKind.BLOCK,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/{worker_agent.named_agent_type}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="http:exa"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=datetime.now(timezone.utc),
+            ),
+        )
+        blk_res = gate.check_broker_action(
+            MANAGER,
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            {**worker_ctx, "call_operation_id": op_blk},
+        )
+        assert not blk_res.allowed and blk_res.reason_code == REASON_ACCESS_DENIED
+        assert "blocked" in blk_res.message.lower()
+
+        # 5. Direct broker caller without call_operation_id still spends normally once per call (A2).
+        _clear_worker_grants()
+        g_direct = _grant_worker(TargetKind.TOOL, "http:exa", uses=1)
+        direct_ok = gate.check_broker_action(
+            MANAGER, WEB_REQUEST_PROVIDER, WEB_REQUEST_ACTION, {"method": "POST", "url": EXA_SEARCH_URL}, worker_ctx
+        )
+        assert direct_ok.allowed and repo.get(g_direct.grant_id).uses_remaining == 0
+        direct_denied = gate.check_broker_action(
+            MANAGER, WEB_REQUEST_PROVIDER, WEB_REQUEST_ACTION, {"method": "POST", "url": EXA_SEARCH_URL}, worker_ctx
+        )
+        assert not direct_denied.allowed and direct_denied.reason_code == REASON_ACCESS_DENIED
+
+        # 6. procedure:tool_setup: forged op_id never reuses a held row, mid-call block refuses, direct call works.
+        signed_l = signed_task_token(OWNER.person_id, team_id=TEST_TEAM, roles=OWNER.roles, root_task_id="task-lead-bg")
+        meta_l = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed_l), conversation_id="conv-lead-bg")
+        lead_agent = SimpleNamespace(
+            id="agent-TeamArchitect-1",
+            named_agent_type="TeamArchitect",
+            team_id=TEST_TEAM,
+            is_team_lead=True,
+            access_role="team_lead",
+            authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+            task_manager=SimpleNamespace(
+                storage_settings=storage,
+                current_task_id="task-lead-bg",
+                get_task_info=lambda _tid: SimpleNamespace(meta=meta_l),
+                add_task_terminal_callback=lambda _cb: None,
+                add_task_release_callback=lambda _cb: None,
+            ),
+            instance_root=None,
+            work_id=signed_l.bound_to.request_id,
+        )
+        lead_ctx = {
+            "agent_id": lead_agent.id,
+            "named_agent_type": lead_agent.named_agent_type,
+            "task_id": "task-lead-bg",
+            "team_id": TEST_TEAM,
+            "canonical_user_id": OWNER.person_id,
+            "principal_type": "user",
+            "task_context": signed_l.model_dump(mode="json"),
+        }
+        g_setup = service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEST_TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/TeamArchitect"),
+                target=TargetRefV1(kind=TargetKind.TOOL_SET, id=TEAM_LEAD_RUNTIME_SET),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=lead_agent.work_id,
+                uses_remaining=2,
+                for_person_id=OWNER.person_id,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=datetime.now(timezone.utc),
+            ),
+        )
+        op_setup = "tool_call:setup-bg-1"
+        with task_work("task-lead-bg"):
+            set_agent_ref(lead_agent)
+            try:
+                assert decide_call(lead_agent, "set_up_tools", {"tool_ids": ["http:exa"], "level": "read"}, operation_id=op_setup).allowed
+            finally:
+                set_agent_ref(None)
+        assert repo.get(g_setup.grant_id).uses_remaining == 1
+        # Other agent cannot claim TeamArchitect's held procedure:tool_setup row.
+        setup_other = gate.check_broker_action(
+            MANAGER,
+            "tool_setup",
+            "status",
+            {"tool_ids": ["http:exa"]},
+            {**lead_ctx, "agent_id": "agent-TeamArchitect-other", "call_operation_id": op_setup},
+        )
+        # Note: other agent still has 1 remaining use on the AGENT_TYPE grant, so it spends fresh instead of claiming op_setup!
+        assert setup_other.allowed
+        assert repo.get(g_setup.grant_id).uses_remaining == 0
+        assert _row_claimed_at(g_setup.grant_id, op_setup) is None
+        # Legitimate agent now claims op_setup without needing a remaining use.
+        setup_claim = gate.check_broker_action(
+            MANAGER,
+            "tool_setup",
+            "status",
+            {"tool_ids": ["http:exa"]},
+            {**lead_ctx, "call_operation_id": op_setup},
+        )
+        assert setup_claim.allowed
+        assert _row_claimed_at(g_setup.grant_id, op_setup) is not None
+        # Replaying op_setup now refuses because uses_remaining == 0 and the row is claimed.
+        setup_replay = gate.check_broker_action(
+            MANAGER,
+            "tool_setup",
+            "status",
+            {"tool_ids": ["http:exa"]},
+            {**lead_ctx, "call_operation_id": op_setup},
+        )
+        assert not setup_replay.allowed and setup_replay.reason_code == REASON_ACCESS_DENIED
+    finally:
+        cedar.close()
+        access_runtime._runtime_access.cache_clear()
+        forget_task_context_keys()

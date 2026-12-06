@@ -2848,21 +2848,35 @@ conflict.
 
 When one tool call needs more than one access decision — `shell` or `python_env`
 running with `code:unconfined`, `resolve_after_action_report_review` saving a
-lesson to `fn:knowledge`, execution job activation or SSH session tools calling
-`ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose guard call
-depends on in-broker tracked command state), or a file-using tool (including
-`upload_execution_ssh_bundle`) checking folders — the hook bundles every
-required check into one `AccessService.decide_all` call through
-`custom_agents/call_access_checks.py` (using shared `custom_tools/call_arg_rules.py`,
-`assistant_gateway/attachments.py`, and `custom_tools/path_rules.py` helpers so
-`code:unconfined` and `fn:knowledge` are added only after the same cheap input
-and state checks the tool runs first, running the real `ExecutionAccessGuard`
-and local invalid-path refusal via `before_consume` projected past pending
-spends whenever one-time grants would be consumed and exact inputs can be built,
-and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
-primary/extra checks would spend a one-time grant or an active one-time
-folder/file grant exists for the task). A refused secondary decision or invalid
-planned path therefore leaves every one-time grant unspent. For allowed calls, the hook pushes the
+lesson to `fn:knowledge`, `fn:web_research` tools (`exa_search`,
+`exa_get_contents`, `brave_web_search_artifact`, `brave_llm_context_artifact`,
+`capture_web_screenshot`) calling backing broker web services (`http:exa`,
+`http:brave-search`, `http:crawl4ai`), `set_up_tools` calling
+`procedure:tool_setup#status` when the call reaches the broker (a resumed
+`set_up_tools` call that finds its stored run makes no broker call, so it is
+decided on `fn:tool_setup` alone, spends no `procedure:tool_setup` use, and is
+not stopped by a `procedure:tool_setup` block), execution job activation or SSH session tools
+calling `ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose
+guard call depends on in-broker tracked command state), or a file-using tool
+(including `upload_execution_ssh_bundle`) checking folders — the hook bundles
+every required check into one `AccessService.decide_all` call through
+`custom_agents/call_access_checks.py` (using Strands'
+`selected_tool._metadata.validate_input` — logging
+`event=backing_check_input_unvalidated` when a non-`None` tool lacks it — and
+shared `custom_tools/call_arg_rules.py`, `assistant_gateway/attachments.py`, and
+`custom_tools/path_rules.py` helpers so `code:unconfined`, `fn:knowledge`, and
+`broker_claimable=True` backing broker checks are added only after the same
+cheap input and state checks the tool runs first, running the real
+`ExecutionAccessGuard` and local invalid-path refusal via `before_consume`
+projected past pending spends whenever one-time grants would be consumed and
+exact inputs can be built, and evaluating folder checks lazily via
+`extra_checks_if_consuming` whenever primary/extra checks would spend a one-time
+grant or an active one-time folder/file grant exists for the task). A refused
+secondary or backing-tool decision or invalid planned path therefore leaves
+every one-time grant unspent; when one grant (such as a tool-set grant) covers
+both the primary function check and a `broker_claimable` backing check,
+`decide_all` records the backing `(tool_id, operation)` on `access_grant_uses`
+so the broker can claim that exact row once. For allowed calls, the hook pushes the
 call's `operation_id` onto `ActiveToolCall` (`custom_tools/runtime_context.py`,
 pushing `operation_id=None` for undecided calls so nested `run_tool_script` calls
 never inherit an outer id), and `custom_agents/code_access.py`,
@@ -2887,15 +2901,23 @@ restart all find the grant used: a paused call lives only in its process, so a
 restart never resumes it, and its use stays spent. The use is still taken at
 the decision, before the call runs, because that guarded update is what stops
 two sibling calls from both passing on one use. Once a call passes its access
-checks, a later non-access failure (such as a command error or task stop) still
-uses up those one-time grants. For broker-backed `fn:execution_control` SSH
-tools (`custom_tools/broker_execution_ssh.py`), trusted runtime code carries
-the active hook call's `operation_id` (`call_operation_id`, never model-chosen)
-in the broker request context. `secure_tool_broker/access_gate.py` still
-evaluates Cedar fresh (blocks, revocations, levels, and person side) and
-claims a matching hook-held `access_grant_uses` row (bound to team, agent,
-task, person, tool, and allowed operation) at most once (`broker_claimed_at`),
-so one-time `fn:execution_control` grants spend once across hook and broker
+checks, a later non-access failure (such as a command error, missing or expired
+linked account, unlisted host, or task stop) still uses up those one-time
+grants. For broker-backed `fn:execution_control` SSH tools
+(`custom_tools/broker_execution_ssh.py`), `fn:web_research` HTTP tools
+(`custom_tools/broker_web_requests.py`), and `set_up_tools`
+(`custom_tools/tool_setup_check.py`), trusted runtime code attaches the active
+hook call's `operation_id` via
+`custom_tools/secure_cli_tool.py::attach_active_call_operation_id`
+(`call_operation_id`, never model-chosen, never attached by
+`trusted_broker_context` for `secure_cli` or `model_keys`) in the broker request
+context. `secure_tool_broker/access_gate.py` still evaluates Cedar fresh
+(blocks, revocations, levels, and person side) and, for its explicit 5-tool
+allowlist (`fn:execution_control`, `http:exa`, `http:brave-search`,
+`http:crawl4ai`, `procedure:tool_setup`), claims a matching hook-held
+`access_grant_uses` row via `storage.access_repository.HeldUseMatch` (bound to
+team, agent, task, person, tool, and allowed operation) at most once
+(`broker_claimed_at`), so one-time grants spend once across hook and broker
 while mismatched, forged, or replayed ids cannot reuse a held use (and direct
 broker callers without a hook continue to be decided normally). Other broker
 actions are decided once at the broker gate without a hook call id. It skips calls the

@@ -15,7 +15,12 @@ For each request it:
 4. refuses requests to hosts no web API tool (``http:*``) covers and
    unparsed CLI command lines (``command_line_rejected``), in both modes;
 5. when authorization is enabled, asks the access service for the agent side
-   and the person side (``access_control.decisions``);
+   and the person side (``access_control.decisions``), evaluating Cedar fresh
+   on every request and — only for the explicit hook-handoff allowlist
+   (``fn:execution_control``, ``http:exa``, ``http:brave-search``,
+   ``http:crawl4ai``, ``procedure:tool_setup``) when a trusted caller carries
+   its active hook ``call_operation_id`` — claiming a matching unclaimed
+   hook-held one-time use at most once via ``HeldUseMatch``;
 6. for a tool that uses a linked credential, finds the account link: the
    person's own link first, then the team's (``AccountLinkV1``) while the team
    shares the service (``access_control.account_sharing``; a private
@@ -40,6 +45,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from access_catalog.catalog import (
+    BROKER_HOOK_HANDOFF_TOOL_IDS,
+    EXECUTION_CONTROL_TOOL_ID,
     UNLISTED_WEB_TOOL,
     CatalogSource,
     ToolCatalog,
@@ -91,7 +98,11 @@ logger = logging.getLogger(__name__)
 
 REASON_IDENTITY_REJECTED = "access_identity_rejected"
 REASON_UNLISTED_HOST = "access_unlisted_host"
-_EXECUTION_CONTROL_TOOL_ID = "fn:execution_control"
+_EXECUTION_CONTROL_TOOL_ID = EXECUTION_CONTROL_TOOL_ID
+# Backing broker tools whose agent-side function tools bundle the broker check
+# into the pre-tool hook's decide_all batch and forward the active call's
+# call_operation_id so the broker claims the hook-held one-time use once.
+_BROKER_HOOK_HANDOFF_TOOL_IDS = BROKER_HOOK_HANDOFF_TOOL_IDS
 _MAX_CALL_OPERATION_ID_LEN = 256
 # Hook operations whose held one-time use may be claimed by a broker action
 # executed inside that same tool call (in addition to exact operation matches).
@@ -137,9 +148,9 @@ def _text(context: Mapping[str, Any], key: str) -> str | None:
 def _broker_call_operation_id(
     resolution: OperationResolutionV1, context: Mapping[str, Any]
 ) -> str | None:
-    """Return the hook's call operation id for brokered ``fn:execution_control`` actions, or None."""
+    """Return the hook's call operation id for allowlisted broker-backed tools, or None."""
 
-    if resolution.tool_id != _EXECUTION_CONTROL_TOOL_ID:
+    if resolution.tool_id not in _BROKER_HOOK_HANDOFF_TOOL_IDS:
         return None
     raw = context.get("call_operation_id")
     if not isinstance(raw, str):

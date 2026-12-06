@@ -80,6 +80,21 @@ UNPARSED_COMMAND_OPERATION = "command:unparsed"
 # The one secure_cli action of an installed CLI: run a checked argument list.
 INSTALLED_CLI_ACTION = "exec"
 UNLISTED_WEB_TOOL = "http:unlisted"
+EXECUTION_CONTROL_TOOL_ID = "fn:execution_control"
+# Broker-backed agent functions whose pre-tool hook bundles the backing broker
+# check into decide_all and forwards the call's verified call_operation_id so
+# the broker claims the hook-held one-time use once.
+FUNCTION_BACKING_BROKER_TOOLS: Mapping[str, str] = {
+    "exa_search": "http:exa",
+    "exa_get_contents": "http:exa",
+    "brave_web_search_artifact": "http:brave-search",
+    "brave_llm_context_artifact": "http:brave-search",
+    "capture_web_screenshot": "http:crawl4ai",
+    "set_up_tools": "procedure:tool_setup",
+}
+BROKER_HOOK_HANDOFF_TOOL_IDS: frozenset[str] = frozenset(
+    {EXECUTION_CONTROL_TOOL_ID, *FUNCTION_BACKING_BROKER_TOOLS.values()}
+)
 # Every installed MCP server's tool joins this set (declared in functions.yaml;
 # members hold it as a standard set, access_control.standard_grants).
 MCP_SERVERS_TOOL_SET = "mcp_servers"
@@ -1039,6 +1054,7 @@ class CatalogSource:
 
 
 __all__ = [
+    "BROKER_HOOK_HANDOFF_TOOL_IDS",
     "CHANGE_OPERATION_PREFIX",
     "CRAWL4AI_URL_SETTING",
     "DEFAULT_SERVICE_URLS",
@@ -1046,6 +1062,8 @@ __all__ = [
     "CatalogError",
     "CatalogSource",
     "DEFINITIONS_DIR",
+    "EXECUTION_CONTROL_TOOL_ID",
+    "FUNCTION_BACKING_BROKER_TOOLS",
     "FunctionBinding",
     "MCP_SERVERS_TOOL_SET",
     "ToolCatalog",
