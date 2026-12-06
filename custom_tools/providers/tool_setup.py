@@ -126,10 +126,17 @@ class _Start:
             )
         if plan.stops:
             return _stop_answer(plan.stops)
+        run_id = run_id_for(person.team_id, str(context["task_id"]), self.tool_use_id)
         if not plan.pieces:
+            self._complete_approved_own_workflow(
+                team_id=person.team_id,
+                person_id=person.person_id,
+                task_id=str(context["task_id"]),
+                run_id=run_id,
+            )
             return _ready_answer(reports, names, notes)
         run = ToolSetupRunV1(
-            run_id=run_id_for(person.team_id, str(context["task_id"]), self.tool_use_id),
+            run_id=run_id,
             team_id=person.team_id,
             person_id=person.person_id,
             person_roles=tuple(person.roles),
@@ -144,29 +151,30 @@ class _Start:
             notes=tuple(notes),
         )
         repository = run_repository(self.agent)
+        existing_workflow = self._existing_workflow(run)
+        own_attempt = (
+            self._own_workflow_attempt(existing_workflow, run.task_id, run.run_id)
+            if existing_workflow is not None
+            else None
+        )
+        attempt = own_attempt if own_attempt is not None else self._next_open_attempt(run)
         # Validate every access piece before publishing a workflow or submitting any
         # request so a refused call leaves no waiting request, workflow, or setup run.
-        self._check_access_pieces(run)
-        existing_workflow = self._existing_workflow(run)
-        own_workflow_key = f"{run.task_id}:set_up_tools:{run.run_id}"
+        self._check_access_pieces(run, attempt=attempt)
         published_workflow_id: str | None = None
-        if (
-            existing_workflow is not None
-            and existing_workflow.idempotency_key == own_workflow_key
-            and needs_workflow(run.pieces)
-        ):
+        if existing_workflow is not None and own_attempt is not None:
             # Replaying the same tool call after a crash between workflow publish and run
-            # persistence re-runs _publish so every piece (not only access) regains its step link.
-            run = self._publish(run, names, extra_steps)
-            published_workflow_id = run.workflow_id
+            # persistence re-links directly onto that existing workflow without rebuilding a
+            # new proposal (pieces may have changed if a request was approved while down)
+            # and never marks it for rollback cancellation.
+            run = self._resume_own_workflow(run, existing_workflow)
         elif existing_workflow is not None:
             run = self._attach_existing_workflow(run, existing_workflow, repository=repository)
         elif needs_workflow(run.pieces):
-            run = self._publish(run, names, extra_steps)
-            published_workflow_id = run.workflow_id
+            run, published_workflow_id = self._publish(run, names, extra_steps, attempt=attempt)
         submitted_waiting: list[tuple[Any, str, str]] = []
         try:
-            run = settle(self._ask_for_access(run, submitted_waiting=submitted_waiting))
+            run = settle(self._ask_for_access(run, attempt=attempt, submitted_waiting=submitted_waiting))
             # Persist the setup run only after workflow attach/publish and access submission
             # succeed so no refusal leaves a waiting setup run behind.
             run = repository.create(run)
@@ -186,27 +194,96 @@ class _Start:
         )
         return run
 
+    @staticmethod
+    def _attempt_suffix(attempt: int) -> str:
+        return "" if attempt <= 0 else f":retry{attempt}"
+
+    @staticmethod
+    def _own_workflow_attempt(workflow: Any, task_id: str, run_id: str) -> int | None:
+        base_key = f"{task_id}:set_up_tools:{run_id}"
+        if workflow.idempotency_key == base_key:
+            return 0
+        prefix = f"{base_key}:retry"
+        if workflow.idempotency_key.startswith(prefix):
+            tail = workflow.idempotency_key[len(prefix) :]
+            if tail.isdigit() and int(tail) > 0:
+                return int(tail)
+        return None
+
+    def _next_open_attempt(self, run: Any) -> int:
+        """Advance past any earlier attempt whose workflow was cancelled or whose requests were rolled back."""
+
+        from access_control.requests import is_setup_aborted_withdrawal
+        from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
+        from custom_agents.access_workflows import workflow_service_for
+        from custom_agents.tool_setup_runs import PIECE_ACCESS
+        from custom_messages.contracts.access_workflow_v2 import WorkflowPhase
+
+        wf_repo = workflow_service_for(self.agent).repository
+        access_pieces = [piece for piece in run.pieces if piece.kind == PIECE_ACCESS and piece.request_id is None]
+        store = None
+        agent_id = ""
+        if access_pieces:
+            try:
+                requests = runtime_requests(self.agent)
+                principal, _person, _task_id = task_access(self.agent, runtime_access(self.agent))
+                store = requests.service.store
+                agent_id = principal.agent_id
+            except AuthorizationOff:
+                store = None
+        attempt = 0
+        while True:
+            suffix = self._attempt_suffix(attempt)
+            prior_wf = wf_repo.get_by_idempotency_key(
+                team_id=run.team_id,
+                owner_id=run.person_id,
+                idempotency_key=f"{run.task_id}:set_up_tools:{run.run_id}{suffix}",
+            )
+            if prior_wf is not None and prior_wf.phase is WorkflowPhase.CANCELLED:
+                attempt += 1
+                continue
+            if store is not None and any(
+                (existing := store.request_for_tool_use(
+                    team_id=run.team_id,
+                    agent_id=agent_id,
+                    task_id=run.task_id,
+                    tool_use_id=f"{self.tool_use_id}:access:{piece.tool_id}{suffix}",
+                )) is not None
+                and is_setup_aborted_withdrawal(existing)
+                for piece in access_pieces
+            ):
+                attempt += 1
+                continue
+            return attempt
+
     def _access_request_reason(self, tool_id: str) -> str:
         return f"To {self.purpose}"[:2000] if self.purpose else f"The request needs {tool_id}."
 
     def _iter_access_pieces(
-        self, run: Any, requests: Any, principal: Any, person: Any
+        self, run: Any, requests: Any, principal: Any, person: Any, *, attempt: int = 0
     ) -> list[tuple[Any, Any, dict[str, Any]]]:
         """Build shared check/submit arguments for each unsubmitted access piece of ``run``."""
 
+        from access_control.requests import is_setup_aborted_withdrawal
         from custom_agents.tool_setup_runs import PIECE_ACCESS
 
         entries: list[tuple[Any, Any, dict[str, Any]]] = []
         for piece in run.pieces:
             if piece.kind != PIECE_ACCESS or piece.request_id is not None:
                 continue
-            call_id = f"{self.tool_use_id}:access:{piece.tool_id}"
-            existing = requests.service.store.request_for_tool_use(
-                team_id=run.team_id,
-                agent_id=principal.agent_id,
-                task_id=run.task_id,
-                tool_use_id=call_id,
-            )
+            piece_attempt = attempt
+            while True:
+                call_id = f"{self.tool_use_id}:access:{piece.tool_id}{self._attempt_suffix(piece_attempt)}"
+                existing = requests.service.store.request_for_tool_use(
+                    team_id=run.team_id,
+                    agent_id=principal.agent_id,
+                    task_id=run.task_id,
+                    tool_use_id=call_id,
+                )
+                if existing is not None and is_setup_aborted_withdrawal(existing):
+                    piece_attempt += 1
+                    continue
+                break
             submit_kwargs = {
                 "requester": principal,
                 "person": person,
@@ -221,7 +298,14 @@ class _Start:
             entries.append((piece, existing, submit_kwargs))
         return entries
 
-    def _check_access_pieces(self, run: Any) -> None:
+    @staticmethod
+    def _is_stopping_request(request: Any) -> bool:
+        return request is not None and request.status not in {
+            AccessRequestStatus.WAITING,
+            AccessRequestStatus.GRANTED,
+        }
+
+    def _check_access_pieces(self, run: Any, *, attempt: int = 0) -> None:
         """Check every access piece up front so a refusal leaves no partial side effects."""
 
         from access_control.entities import PersonPrincipal
@@ -236,10 +320,108 @@ class _Start:
             return
         principal, _person, _task_id = task_access(self.agent, runtime_access(self.agent))
         person = PersonPrincipal(run.person_id, run.team_id, run.person_roles)
-        for _piece, existing, submit_kwargs in self._iter_access_pieces(run, requests, principal, person):
+        entries = self._iter_access_pieces(run, requests, principal, person, attempt=attempt)
+        if any(self._is_stopping_request(existing) for _piece, existing, _kwargs in entries):
+            return
+        for _piece, existing, submit_kwargs in entries:
             if existing is not None:
                 continue
             requests.check_submit(**submit_kwargs)
+
+    @staticmethod
+    def _step_access_approved(store: Any, step: Any) -> bool:
+        from custom_messages.contracts.access_workflow_v2 import OPEN_STEP_STATES
+
+        if (
+            step.kind != "capability"
+            or step.state not in OPEN_STEP_STATES
+            or step.blocked_by_person
+            or not step.request_ids
+        ):
+            return False
+        linked = [store.get_request(rid) for rid in step.request_ids]
+        has_grant = any(req is not None and req.status is AccessRequestStatus.GRANTED for req in linked)
+        has_pending_or_denied = any(
+            req is None or req.status in {AccessRequestStatus.WAITING, AccessRequestStatus.DENIED}
+            for req in linked
+        )
+        return has_grant and not has_pending_or_denied
+
+    def _complete_approved_workflow_access_steps(self, workflow_id: str) -> None:
+        """Complete any open capability steps on ``workflow_id`` whose linked requests are already approved."""
+
+        from custom_agents.access_workflows import workflow_service_for
+        from custom_agents.tool_setup_runs import ACCESS_APPROVED_CODE
+        from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2
+        from storage.access_workflow_repository import WorkflowConflict
+
+        service = workflow_service_for(self.agent)
+        record = service.repository.get(workflow_id)
+        if record is None or record.terminal:
+            return
+        store = service.access_store()
+        for step in record.steps:
+            if not self._step_access_approved(store, step):
+                continue
+            current = service.repository.get(workflow_id)
+            if current is None or current.terminal:
+                return
+            try:
+                service.trusted_progress(
+                    current,
+                    WorkflowProgressV2(step_id=step.step_id, state="complete", summary="Access approved."),
+                    code=ACCESS_APPROVED_CODE,
+                )
+            except WorkflowConflict:
+                continue
+
+    def _complete_approved_own_workflow(
+        self, *, team_id: str, person_id: str, task_id: str, run_id: str
+    ) -> None:
+        from custom_agents.access_workflows import workflow_service_for
+
+        service = workflow_service_for(self.agent)
+        for wf in service.repository.for_task(task_id=task_id, team_id=team_id):
+            if wf.owner_person_id == person_id and self._own_workflow_attempt(wf, task_id, run_id) is not None:
+                self._complete_approved_workflow_access_steps(wf.workflow_id)
+                return
+
+    def _advance_pending_access_steps(self, service: Any, workflow_id: str, run: Any) -> None:
+        from custom_agents.tool_setup_runs import ACCESS_REQUESTED_CODE, PIECE_ACCESS
+        from custom_messages.contracts.access_workflow_v2 import WorkflowPhase, WorkflowProgressV2, WorkflowStepState
+
+        for step_id in dict.fromkeys(
+            p.workflow_step_id for p in run.pieces if p.kind == PIECE_ACCESS and p.workflow_step_id
+        ):
+            current = service.repository.get(workflow_id)
+            if current is None or current.terminal or current.phase is WorkflowPhase.FAILED:
+                break
+            step = current.step(step_id)
+            if step is None or step.state is not WorkflowStepState.PENDING:
+                continue
+            service.trusted_progress(
+                current,
+                WorkflowProgressV2(step_id=step_id, state="running", summary="Asking for access."),
+                code=ACCESS_REQUESTED_CODE,
+            )
+
+    def _resume_own_workflow(self, run: Any, workflow: Any) -> Any:
+        """Resume an open workflow published by an earlier crashed attempt of this same tool call."""
+
+        from custom_agents.access_workflows import workflow_service_for
+        from custom_agents.tool_setup_runs import piece_step_id
+
+        service = workflow_service_for(self.agent)
+        updated_pieces = [
+            piece.model_copy(update={"workflow_step_id": step.step_id})
+            if piece.workflow_step_id is None and (step := workflow.step(piece_step_id(piece))) is not None
+            else piece
+            for piece in run.pieces
+        ]
+        run = run.model_copy(update={"workflow_id": workflow.workflow_id, "pieces": tuple(updated_pieces)})
+        self._complete_approved_workflow_access_steps(workflow.workflow_id)
+        self._advance_pending_access_steps(service, workflow.workflow_id, run)
+        return run
 
     def _existing_workflow(self, run: Any) -> Any | None:
         """An open workflow already tracking this task for the same person, if any."""
@@ -314,8 +496,10 @@ class _Start:
             }
         )
 
-    def _publish(self, run: Any, names: dict[str, str], extra_steps: list[dict[str, Any]]) -> Any:
-        """One access workflow for the run."""
+    def _publish(
+        self, run: Any, names: dict[str, str], extra_steps: list[dict[str, Any]], *, attempt: int = 0
+    ) -> tuple[Any, str | None]:
+        """One access workflow for the run, plus its id when this call newly inserted it."""
 
         from custom_agents.access_runtime import verified_context_id
         from custom_agents.access_workflows import WorkflowRequester, workflow_service_for
@@ -326,6 +510,7 @@ class _Start:
             WorkflowStepState,
         )
         from custom_tools.runtime_context import active_task_context
+        from storage.access_workflow_repository import WorkflowConflict
 
         service = workflow_service_for(self.agent)
         listed = ", ".join(names.get(tool_id, tool_id) for tool_id in run.tool_ids)
@@ -338,7 +523,7 @@ class _Start:
             extra_steps=extra_steps,
         )
         _task, meta = active_task_context(self.agent)
-        record = service.submit(
+        record, created = service.submit_with_status(
             WorkflowProposalV2.model_validate(proposal),
             requester=WorkflowRequester(
                 agent_id=run.agent_id,
@@ -348,11 +533,13 @@ class _Start:
                 context_id=verified_context_id(self.agent),
             ),
             task_id=run.task_id,
-            idempotency_key=f"set_up_tools:{run.run_id}",
+            idempotency_key=f"set_up_tools:{run.run_id}{self._attempt_suffix(attempt)}",
             catalog=self.catalog,
             conversation_id=getattr(meta, "conversation_id", None),
             correlation_id=getattr(meta, "msg_correlation_id", None),
         )
+        if record.terminal:
+            raise WorkflowConflict("The workflow for this tool setup call is already closed.")
         # Access steps run now, so the requests asked for next are shown on them.
         # On a replay after a crash, leave steps that already moved past pending untouched.
         try:
@@ -368,9 +555,10 @@ class _Start:
                     code=ACCESS_REQUESTED_CODE,
                 )
         except Exception:
-            self._cancel_published_workflow(record.workflow_id, task_id=run.task_id)
+            if created:
+                self._cancel_published_workflow(record.workflow_id, task_id=run.task_id)
             raise
-        return run.model_copy(update={"workflow_id": record.workflow_id})
+        return run.model_copy(update={"workflow_id": record.workflow_id}), (record.workflow_id if created else None)
 
     def _cancel_published_workflow(self, workflow_id: str, *, task_id: str) -> None:
         """Close the workflow this call just published when a later step fails or is refused."""
@@ -407,13 +595,13 @@ class _Start:
     def _withdraw_submitted_requests(
         submitted: list[tuple[Any, str, str]], *, task_id: str
     ) -> None:
-        from access_control.requests import HandDownRefused
+        from access_control.requests import SETUP_ABORTED_WITHDRAWAL_REASON, HandDownRefused
 
         for requests, agent_id, request_id in submitted:
             try:
                 requests.withdraw(
                     request_id,
-                    why="The tool setup call was refused before it could start.",
+                    why=SETUP_ABORTED_WITHDRAWAL_REASON,
                     expected_requester_agent_id=agent_id,
                 )
             except HandDownRefused:
@@ -427,8 +615,42 @@ class _Start:
                     exc_info=True,
                 )
 
+    def _record_stopped_replay_pieces(
+        self,
+        run: Any,
+        requests: Any,
+        agent_id: str,
+        entries: list[tuple[Any, Any, dict[str, Any]]],
+    ) -> Any:
+        """Stop a replayed run when an earlier crashed attempt's request is already denied/stopped."""
+
+        from custom_agents.access_workflows import workflow_service_for
+
+        stale_waiting = [
+            (requests, agent_id, existing.request_id)
+            for _piece, existing, _kwargs in entries
+            if existing is not None and existing.status is AccessRequestStatus.WAITING
+        ]
+        if stale_waiting:
+            self._withdraw_submitted_requests(stale_waiting, task_id=run.task_id)
+        wf_service = workflow_service_for(self.agent) if run.workflow_id else None
+        for piece, existing, _kwargs in entries:
+            if existing is None or existing.status is AccessRequestStatus.WAITING:
+                continue
+            if wf_service is not None and existing.status is AccessRequestStatus.DENIED:
+                try:
+                    wf_service.record_denial(run.workflow_id, existing.request_id)
+                except Exception:  # noqa: BLE001 - workflow view records denial on next read
+                    pass
+            run = run.with_piece(self._piece_after_access_request(piece, existing))
+        return run
+
     def _ask_for_access(
-        self, run: Any, *, submitted_waiting: list[tuple[Any, str, str]] | None = None
+        self,
+        run: Any,
+        *,
+        attempt: int = 0,
+        submitted_waiting: list[tuple[Any, str, str]] | None = None,
     ) -> Any:
         """One access request per tool TeamLead lacks, found again by the call's id."""
 
@@ -447,11 +669,14 @@ class _Start:
         _task, meta = active_task_context(self.agent)
         conversation_id = getattr(meta, "conversation_id", None)
         tracked = submitted_waiting if submitted_waiting is not None else []
-        for piece, request, submit_kwargs in self._iter_access_pieces(run, requests, principal, person):
+        entries = self._iter_access_pieces(run, requests, principal, person, attempt=attempt)
+        if any(self._is_stopping_request(existing) for _piece, existing, _kwargs in entries):
+            return self._record_stopped_replay_pieces(run, requests, principal.agent_id, entries)
+        for piece, request, submit_kwargs in entries:
             if request is None:
                 request = requests.submit(**submit_kwargs, conversation_id=conversation_id).request
-            if request is not None and request.status is AccessRequestStatus.WAITING:
-                tracked.append((requests, principal.agent_id, request.request_id))
+                if request is not None and request.status is AccessRequestStatus.WAITING:
+                    tracked.append((requests, principal.agent_id, request.request_id))
             run = run.with_piece(self._piece_after_access_request(piece, request))
         return run
 

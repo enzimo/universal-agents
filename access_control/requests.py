@@ -108,6 +108,13 @@ CUSTODY_MOVE_WITHDRAWAL_REASON = (
     "Withdrawn because the task moved to another agent; the new agent asks again if it needs this access."
 )
 CUSTODY_MOVE_WITHDRAWAL_CODE = "task_moved"
+# Stored as decision_note when a set_up_tools call rolls back requests it just submitted
+# before persisting its ToolSetupRunV1. Distinct from task-ended withdrawals so an aborted
+# setup attempt never permanently blocks an existing or sibling workflow step.
+SETUP_ABORTED_WITHDRAWAL_REASON = (
+    "Withdrawn because the tool setup call could not start; the agent asks again if it still needs this access."
+)
+SETUP_ABORTED_WITHDRAWAL_CODE = "setup_aborted"
 
 
 def is_custody_move_withdrawal(request: AccessRequestV1) -> bool:
@@ -117,6 +124,16 @@ def is_custody_move_withdrawal(request: AccessRequestV1) -> bool:
         request.status is AccessRequestStatus.WITHDRAWN
         and request.kind in {AccessRequestKind.ACCESS, AccessRequestKind.CHANGE}
         and request.decision_note == CUSTODY_MOVE_WITHDRAWAL_REASON
+    )
+
+
+def is_setup_aborted_withdrawal(request: AccessRequestV1) -> bool:
+    """Whether ``request`` was withdrawn because a ``set_up_tools`` call aborted before starting."""
+
+    return (
+        request.status is AccessRequestStatus.WITHDRAWN
+        and request.kind is AccessRequestKind.ACCESS
+        and request.decision_note == SETUP_ABORTED_WITHDRAWAL_REASON
     )
 # What people may block: an agent type, one agent, a person, a role or the
 # whole team, from a tool set, a tool, one of its operations, a folder or a
@@ -2007,6 +2024,9 @@ __all__ = [
     "FILE_DELIVERY_CHANGE",
     "RequestOutcome",
     "RequestWatcher",
+    "SETUP_ABORTED_WITHDRAWAL_CODE",
+    "SETUP_ABORTED_WITHDRAWAL_REASON",
     "is_custody_move_withdrawal",
+    "is_setup_aborted_withdrawal",
     "refused_when_applied_text",
 ]

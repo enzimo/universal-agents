@@ -191,7 +191,25 @@ class AccessWorkflowRepository:
         with self._connect() as conn:
             return self._get(conn, workflow_id)
 
+    def get_by_idempotency_key(
+        self, *, team_id: str, owner_id: str, idempotency_key: str
+    ) -> AccessWorkflowV2 | None:
+        p = self.dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT payload_json FROM {WORKFLOW_TABLE} "
+                f"WHERE team_id={p} AND owner_id={p} AND idempotency_key={p}",
+                (team_id, owner_id, idempotency_key),
+            ).fetchone()
+        return AccessWorkflowV2.model_validate_json(row[0]) if row else None
+
     def create(self, record: AccessWorkflowV2, event: WorkflowEventV2) -> AccessWorkflowV2:
+        current, _created = self.create_with_status(record, event)
+        return current
+
+    def create_with_status(
+        self, record: AccessWorkflowV2, event: WorkflowEventV2
+    ) -> tuple[AccessWorkflowV2, bool]:
         p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
@@ -223,10 +241,11 @@ class AccessWorkflowRepository:
             current = AccessWorkflowV2.model_validate_json(row[0])
             if current.proposal_digest != record.proposal_digest:
                 raise WorkflowConflict("This request key already names a different workflow.")
-            if inserted.rowcount == 1:
+            created = inserted.rowcount == 1
+            if created:
                 self._append_event(conn, event)
             conn.commit()
-            return current
+            return current, created
 
     def save(
         self,

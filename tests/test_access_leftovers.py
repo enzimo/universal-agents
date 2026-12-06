@@ -42,7 +42,7 @@ from custom_agents.task_human_interaction_blockers import (
 from custom_agents.task_manager import TaskManager, confirm_protocol1_custody_from_row
 from custom_agents.task_terminalization_runtime import finish_terminal_task_without_reply
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_WAITING, TOOL_SETUP_RUN_KIND
+from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, RUN_WAITING, TOOL_SETUP_RUN_KIND
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
@@ -540,7 +540,7 @@ def test_gap1_c02_replay_after_crash_between_publish_and_create_matches_uninterr
     # Crashed run: simulate a crash after service.submit or during repository.create.
     crash_lead = lead_agent(tmp_path / "crash")
     service = workflow_service_for(crash_lead)
-    orig_submit = service.submit
+    orig_submit = service.submit_with_status
     orig_create = ToolSetupRunRepository.create
     failed_once = False
 
@@ -553,7 +553,7 @@ def test_gap1_c02_replay_after_crash_between_publish_and_create_matches_uninterr
                 raise _SimulatedProcessCrash("simulated crash after workflow submit")
             return record
 
-        monkeypatch.setattr(service, "submit", _crash_after_submit)
+        monkeypatch.setattr(service, "submit_with_status", _crash_after_submit)
     else:
         def _crash_at_create(self: ToolSetupRunRepository, run: Any) -> Any:
             nonlocal failed_once
@@ -598,6 +598,352 @@ def test_gap1_c02_replay_after_crash_between_publish_and_create_matches_uninterr
     assert access_piece.workflow_step_id == "access_github"
     assert [s.state for s in replayed_wf.steps] == [s.state for s in clean_wf.steps]
     assert replayed_wf.step("access_github").state is WorkflowStepState.WAITING
+
+
+@pytest.mark.asyncio
+async def test_f1_rollback_on_existing_or_sibling_running_step_allows_retry_and_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1: a set_up_tools rollback withdraws with setup_aborted outcome so an existing or sibling step can still complete."""
+
+    # Case 1: attach path with existing workflow steps already RUNNING.
+    lead = lead_agent(tmp_path / "attach")
+    broker_states(monkeypatch, {GITHUB: SIGNED_IN, GOOGLE: SIGNED_IN})
+    service = workflow_service_for(lead)
+    wf = service.submit(
+        WorkflowProposalV2.model_validate(
+            {
+                "title": "Existing running workflow",
+                "goal": "Check GitHub and Google.",
+                "target_agent_type": "TeamArchitect",
+                "steps": [
+                    {
+                        "step_id": "access_github",
+                        "title": "Access to GitHub",
+                        "reason": "Need GitHub.",
+                        "kind": "capability",
+                        "tool_access": [{"tool_id": GITHUB, "level": "read"}],
+                        "success_criterion": "GitHub approved.",
+                    },
+                    {
+                        "step_id": "access_google",
+                        "title": "Access to Google",
+                        "reason": "Need Google.",
+                        "kind": "capability",
+                        "tool_access": [{"tool_id": GOOGLE, "level": "read"}],
+                        "success_criterion": "Google approved.",
+                    },
+                ],
+            }
+        ),
+        requester=WorkflowRequester(
+            agent_id=lead.id,
+            agent_type=lead.named_agent_type,
+            team_id=TEAM,
+            person_id=OWNER.person_id,
+            context_id=access_runtime.verified_context_id(lead),
+        ),
+        task_id="task-lead",
+        idempotency_key="f1-attach-running",
+        catalog=access_runtime.runtime_access(lead).catalog,
+    )
+    wf = service.progress(wf, WorkflowProgressV2(step_id="access_github", state="running", summary="Asking."))
+    wf = service.progress(wf, WorkflowProgressV2(step_id="access_google", state="running", summary="Asking."))
+
+    orig_submit = AccessRequests.submit
+    calls = 0
+
+    def _fail_second(self: AccessRequests, *args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise HandDownRefused("Concurrent refusal on piece 2.")
+        return orig_submit(self, *args, **kwargs)
+
+    monkeypatch.setattr(AccessRequests, "submit", _fail_second)
+    first = _call_set_up_tools(lead, [GITHUB, GOOGLE], ToolCall("tu-f1-1", "set_up_tools"), purpose="check both")
+    assert first["status"] == "refused"
+    # A second rollback on the same running step also stays replaceable by a single later approval.
+    calls = 0
+    second = _call_set_up_tools(lead, [GITHUB, GOOGLE], ToolCall("tu-f1-1b", "set_up_tools"), purpose="check both")
+    assert second["status"] == "refused"
+    monkeypatch.setattr(AccessRequests, "submit", orig_submit)
+
+    after_rollback = service.repository.get(wf.workflow_id)
+    assert after_rollback is not None
+    gh_ev = next(s for s in service.evidence(after_rollback) if s["step_id"] == "access_github")
+    assert gh_ev["unsuccessful_request_ids"] == []
+    assert gh_ev["reason_code"] == "setup_call_aborted"
+    assert gh_ev["requests"][0]["outcome"] == "setup_aborted"
+    from access_control.requests import is_setup_aborted_withdrawal
+
+    rolled_back_req = _store(lead).get_request(gh_ev["request_ids"][0])
+    assert rolled_back_req is not None and is_setup_aborted_withdrawal(rolled_back_req)
+    # Completing before any approved replacement is still refused.
+    with pytest.raises(WorkflowConflict, match="could not start"):
+        service.trusted_progress(
+            after_rollback,
+            WorkflowProgressV2(step_id="access_github", state="complete", summary="Premature."),
+            code="access_approved",
+        )
+
+    # Retry, approve both requests, and verify both steps complete cleanly.
+    with pytest.raises(InterruptException) as raised:
+        _call_set_up_tools(lead, [GITHUB, GOOGLE], ToolCall("tu-f1-2", "set_up_tools"), purpose="check both")
+    await pause_turn(lead, raised.value.interrupt)
+    for req in _store(lead).waiting_for_task_id(TEAM, "task-lead"):
+        await decide(lead, req.request_id, AccessReviewChoice.APPROVE_TASK)
+    final_wf = service.repository.get(wf.workflow_id)
+    assert final_wf is not None
+    assert final_wf.phase is WorkflowPhase.COMPLETE
+    assert all(step.state is WorkflowStepState.COMPLETE for step in final_wf.steps)
+
+    # Case 2: publish path with a sibling workflow sharing the same signed context.
+    lead2 = lead_agent(tmp_path / "sibling")
+    bind_task("task-lead")
+    shared_ctx = lead2.task_manager.get_task_info("task-lead").meta.gateway_context.task_context
+    shared_context_id = access_runtime.verified_context_id(lead2)
+    sibling_meta = MessageMeta(conversation_id="conv-1", msg_correlation_id="corr-f1-sib")
+    sibling_meta.gateway_context = GatewayContext(
+        task_context=shared_ctx, delivery_ref="dr_" + "C" * 43, canonical_user_id=OWNER.person_id
+    )
+    lead2.task_manager.add_task(
+        Task(task_id="task-sibling", task_type=MessageMetaType.REQUEST),
+        MessageHeader(from_agent_id=GATEWAY_ROUTE),
+        sibling_meta,
+        owner_person_id=None,
+    )
+    svc2 = workflow_service_for(lead2)
+    sib_wf = svc2.submit(
+        WorkflowProposalV2.model_validate(
+            {
+                "title": "Sibling running workflow",
+                "goal": "Check GitHub.",
+                "target_agent_type": "TeamArchitect",
+                "steps": [
+                    {
+                        "step_id": "access_github",
+                        "title": "Access to GitHub",
+                        "reason": "Need GitHub.",
+                        "kind": "capability",
+                        "tool_access": [{"tool_id": GITHUB, "level": "read"}],
+                        "success_criterion": "GitHub approved.",
+                    },
+                ],
+            }
+        ),
+        requester=WorkflowRequester(
+            agent_id=lead2.id,
+            agent_type=lead2.named_agent_type,
+            team_id=TEAM,
+            person_id=OWNER.person_id,
+            context_id=shared_context_id,
+        ),
+        task_id="task-sibling",
+        idempotency_key="f1-sibling-running",
+        catalog=access_runtime.runtime_access(lead2).catalog,
+    )
+    sib_wf = svc2.progress(sib_wf, WorkflowProgressV2(step_id="access_github", state="running", summary="Asking."))
+    bind_task("task-lead")
+    calls = 0
+    monkeypatch.setattr(AccessRequests, "submit", _fail_second)
+    raced_sib = _call_set_up_tools(lead2, [GITHUB, GOOGLE], ToolCall("tu-f1-sib-1", "set_up_tools"), purpose="both")
+    assert raced_sib["status"] == "refused"
+    monkeypatch.setattr(AccessRequests, "submit", orig_submit)
+
+    with pytest.raises(InterruptException):
+        _call_set_up_tools(lead2, [GITHUB], ToolCall("tu-f1-sib-2", "set_up_tools"), purpose="github")
+    [waiting_req] = _store(lead2).waiting_for_task_id(TEAM, "task-lead")
+    people_side(lead2).decide(waiting_req.request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
+    sib_refreshed = svc2.repository.get(sib_wf.workflow_id)
+    assert sib_refreshed is not None
+    sib_done = svc2.trusted_progress(
+        sib_refreshed,
+        WorkflowProgressV2(step_id="access_github", state="complete", summary="Approved."),
+        code="access_approved",
+    )
+    assert sib_done.phase is WorkflowPhase.COMPLETE
+
+
+@pytest.mark.parametrize("mode", ["after_trusted_progress_cancel", "after_run_create_rollback"])
+def test_f5_replay_after_rollback_starts_fresh_without_cancelled_workflow_or_false_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """F5 (FAN-7, FAO-2): replaying the same tool_use_id after rollback creates a fresh open workflow and request."""
+
+    lead = lead_agent(tmp_path)
+    wf_service = workflow_service_for(lead)
+    failed_once = False
+    if mode == "after_trusted_progress_cancel":
+        broker_states(monkeypatch, {GITHUB: SIGNED_IN, GOOGLE: SIGNED_IN})
+        tools = [GITHUB, GOOGLE]
+        orig_tp = wf_service.trusted_progress
+
+        def _fail_tp(*args: Any, **kwargs: Any) -> Any:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise RuntimeError("transient trusted_progress error")
+            return orig_tp(*args, **kwargs)
+
+        monkeypatch.setattr(wf_service, "trusted_progress", _fail_tp)
+    else:
+        broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+        tools = [GITHUB]
+        orig_create = ToolSetupRunRepository.create
+
+        def _fail_create(self: ToolSetupRunRepository, run: Any) -> Any:
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise RuntimeError("transient store write error")
+            return orig_create(self, run)
+
+        monkeypatch.setattr(ToolSetupRunRepository, "create", _fail_create)
+
+    call = ToolCall(f"tu-f5-{mode}", "set_up_tools")
+    first = _call_set_up_tools(lead, tools, call, purpose="check tools")
+    assert first["status"] == "refused"
+    [cancelled_wf] = wf_service.repository.list_owned(
+        owner_id=OWNER.person_id, team_id=TEAM, include_terminal=True
+    )
+    assert cancelled_wf.phase is WorkflowPhase.CANCELLED
+
+    with pytest.raises(InterruptException):
+        _call_set_up_tools(lead, tools, call, purpose="check tools")
+
+    replayed = the_run(lead)
+    assert replayed.status == RUN_WAITING
+    assert replayed.workflow_id is not None and replayed.workflow_id != cancelled_wf.workflow_id
+    fresh_wf = wf_service.repository.get(replayed.workflow_id)
+    assert fresh_wf is not None and fresh_wf.phase is WorkflowPhase.WAITING
+    waiting_reqs = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+    assert len(waiting_reqs) == len(tools)
+    assert set(fresh_wf.linked_request_ids()) == {req.request_id for req in waiting_reqs}
+
+
+def test_f5_crash_replay_piece1_denied_leaves_no_orphan_and_preserves_denial_on_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5 (FAN-3, SEC-1): crash replay after piece 1 denied never orphans piece 2 or erases the denial."""
+
+    lead = lead_agent(tmp_path)
+    broker_states(monkeypatch, {GITHUB: SIGNED_IN, GOOGLE: SIGNED_IN})
+    call = ToolCall("tu-f5-denied", "set_up_tools")
+
+    reqs = access_runtime.runtime_requests(lead)
+    orig_submit = reqs.submit
+    calls = 0
+
+    def _crash_on_second(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise _SimulatedProcessCrash("SIGKILL before piece 2")
+        return orig_submit(*args, **kwargs)
+
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _a: reqs)
+    monkeypatch.setattr(reqs, "submit", _crash_on_second)
+    with pytest.raises(_SimulatedProcessCrash):
+        _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+
+    service = workflow_service_for(lead)
+    [wf] = service.repository.for_task(task_id="task-lead", team_id=TEAM)
+    [req_gh] = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+    people_side(lead).decide(req_gh.request_id, OWNER, AccessReviewChoice.DENY)
+    service.record_denial(wf.workflow_id, req_gh.request_id)
+
+    # SEC-1: replay hits a transient error at repository.create -> rollback must NOT erase the denial.
+    monkeypatch.setattr(reqs, "submit", orig_submit)
+    orig_create = ToolSetupRunRepository.create
+    monkeypatch.setattr(
+        ToolSetupRunRepository,
+        "create",
+        lambda self, run: (_ for _ in ()).throw(RuntimeError("transient store error")),
+    )
+    errored = _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+    assert errored["status"] == "refused"
+    wf_after = service.repository.get(wf.workflow_id)
+    assert wf_after is not None and wf_after.phase is WorkflowPhase.FAILED
+    assert wf_after.step("access_github").state is WorkflowStepState.FAILED
+    assert wf_after.step("access_github").blocked_by_person is True
+    assert _store(lead).waiting_for_task_id(TEAM, "task-lead") == []
+
+    # Direct cancel_aborted also leaves denied steps intact so the workflow stays FAILED.
+    after_cancel_aborted = service.cancel_aborted(wf.workflow_id, summary="aborted", code="setup_aborted")
+    assert after_cancel_aborted is not None and after_cancel_aborted.phase is WorkflowPhase.FAILED
+    assert after_cancel_aborted.step("access_github").blocked_by_person is True
+
+    # Fresh request for GITHUB in the same task is still refused.
+    bind_task("task-lead")
+    principal, person, _ = access_runtime.task_access(lead, access_runtime.runtime_access(lead))
+    with pytest.raises(HandDownRefused, match="denied"):
+        reqs.submit(
+            requester=principal,
+            person=person,
+            target=TargetRefV1(kind=TargetKind.TOOL, id=GITHUB),
+            level=AccessLevel.READ,
+            reason="ask again",
+            task_id="task-lead",
+            tool_use_id="tu-reask-gh",
+        )
+
+    # FAN-3: replay succeeds at repository.create -> RUN_STOPPED, not_ready, ZERO orphan waiting requests for GOOGLE.
+    monkeypatch.setattr(ToolSetupRunRepository, "create", orig_create)
+    replayed = _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+    assert replayed["status"] == "not_ready"
+    [stored_run] = run_repository(lead).for_task(team_id=TEAM, task_id="task-lead")
+    assert stored_run.status == RUN_STOPPED
+    assert _store(lead).waiting_for_task_id(TEAM, "task-lead") == []
+
+
+def test_f5_crash_replay_piece1_approved_resumes_own_workflow_without_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5 (FAN-4): crash replay after piece 1 approved resumes W1, completes step 1, and waits for remaining pieces."""
+
+    lead = lead_agent(tmp_path)
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT, GOOGLE: SIGNED_IN})
+    call = ToolCall("tu-f5-approved", "set_up_tools")
+
+    reqs = access_runtime.runtime_requests(lead)
+    orig_submit = reqs.submit
+    calls = 0
+
+    def _crash_on_second(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise _SimulatedProcessCrash("SIGKILL before piece 2")
+        return orig_submit(*args, **kwargs)
+
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _a: reqs)
+    monkeypatch.setattr(reqs, "submit", _crash_on_second)
+    with pytest.raises(_SimulatedProcessCrash):
+        _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check GitHub and Google")
+
+    service = workflow_service_for(lead)
+    [wf] = service.repository.for_task(task_id="task-lead", team_id=TEAM)
+    [req_gh] = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+    people_side(lead).decide(req_gh.request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
+
+    monkeypatch.setattr(reqs, "submit", orig_submit)
+    with pytest.raises(InterruptException):
+        _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check GitHub and Google")
+
+    stored_run = the_run(lead)
+    assert stored_run.status == RUN_WAITING
+    assert stored_run.workflow_id == wf.workflow_id
+    step_links = {(p.tool_id, p.kind): p.workflow_step_id for p in stored_run.pieces}
+    assert step_links[(GITHUB, TOOL_SETUP_SIGN_IN)] == "sign_in_github"
+    assert step_links[(GOOGLE, PIECE_ACCESS)] == "access_google"
+    refreshed = service.repository.get(wf.workflow_id)
+    assert refreshed is not None
+    assert refreshed.step("access_github").state is WorkflowStepState.COMPLETE
+    assert refreshed.step("access_google").state is WorkflowStepState.WAITING
+    [waiting_google] = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+    assert waiting_google.target.id == GOOGLE
+    assert waiting_google.request_id in refreshed.step("access_google").request_ids
 
 
 @pytest.mark.own_database
