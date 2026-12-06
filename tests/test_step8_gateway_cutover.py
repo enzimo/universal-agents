@@ -1207,8 +1207,11 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
             assert "backoff_seconds=30.0" in error_recs[0].getMessage()
             assert gateway._request_service.get_held_guidance("corr_steer_backoff") is not None
             assert len(emitted) == 1
-            assert "could not be delivered to your running request yet" in emitted[0].text.lower()
-            assert "waiting behind it" in emitted[0].text.lower()
+            stuck_lower = emitted[0].text.lower()
+            assert "hasn't reached your running request yet" in stuck_lower
+            assert "will wait until it goes through or the request finishes" in stuck_lower
+            assert "team services" not in stuck_lower
+            assert "gateway" not in stuck_lower
 
             # Within 30s backoff window: retry_held() skips sending (no hammering).
             mono["now"] = 129.0
@@ -1338,11 +1341,12 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
                 "event=gateway_held_guidance_repeated_transient_refusal" in rec.getMessage()
                 for rec in caplog.records
             )
-            # F2: Persistent transient refusals stay on plain retry cadence and alert at ERROR once
-            # consecutive transient refusals reach transient_refusal_alert_after (10).
-            for _ in range(5):
+            # F2 + C15: Persistent transient refusals stay on plain retry cadence and log ERROR
+            # once at transient_refusal_alert_after (10), then WARNING for attempts 11..15 (and
+            # ERROR again every 10 attempts, e.g. at 20).
+            for _ in range(10):
                 await tg.retry_held()
-            assert transient_cmd.await_count == 10
+            assert transient_cmd.await_count == 15
             assert tg._in_refusal_backoff("corr_steer_handler_failed") is False
             assert "corr_steer_handler_failed" not in tg._refusal_state
             transient_err_recs = [
@@ -1353,6 +1357,17 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
             ]
             assert len(transient_err_recs) == 1
             assert "consecutive_refusals=10" in transient_err_recs[0].getMessage()
+            for _ in range(5):
+                await tg.retry_held()
+            assert transient_cmd.await_count == 20
+            transient_err_recs = [
+                rec
+                for rec in caplog.records
+                if rec.levelno == logging.ERROR
+                and "event=gateway_held_guidance_repeated_transient_refusal" in rec.getMessage()
+            ]
+            assert len(transient_err_recs) == 2
+            assert "consecutive_refusals=20" in transient_err_recs[1].getMessage()
     finally:
         w["adapter"].command = orig_cmd  # type: ignore[method-assign]
     await tg.retry_held()
@@ -1396,8 +1411,11 @@ async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
     finally:
         w["adapter"].command = orig_cmd  # type: ignore[method-assign]
     mono["now"] += 600.0
+    before_accept_count = len(emitted)
     await tg.retry_held()
     assert gateway._request_service.get_held_guidance("corr_steer_unknown_key") is None
+    assert len(emitted) == before_accept_count + 1
+    assert "has now reached your request." in emitted[-1].text.lower()
 
 
 @pytest.mark.asyncio
@@ -1466,7 +1484,8 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
         assert mock_cmd.await_count == 3
         assert tg._in_refusal_backoff("corr_held_1") is True
         assert len(emitted) == 1
-        assert "waiting behind it" in emitted[0].text.lower()
+        assert "hasn't reached your running request yet" in emitted[0].text.lower()
+        assert "will wait until it goes through or the request finishes" in emitted[0].text.lower()
 
         # Delivering corr_held_2 while corr_held_1 is in backoff does not hammer team_services,
         # does not duplicate the stuck notice, and keeps both held in order.
@@ -1537,14 +1556,20 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
         w["adapter"].command = orig_cmd  # type: ignore[method-assign]
     assert tg._in_refusal_backoff("corr_rec_1") is True
     # Advance past 30s backoff -> real adapter accepts corr_rec_1 and immediately flows corr_rec_2.
+    # corr_rec_1 was stuck-notified, so it emits one "has now reached your request." notice;
+    # corr_rec_2 was never stuck-notified, so it emits none.
     mono["now"] = 535.0
     w["adapter"].calls.clear()
+    before_recover_emitted = len(emitted)
     await tg.retry_held()
     assert gateway._request_service.get_held_guidance("corr_rec_1") is None
     assert gateway._request_service.get_held_guidance("corr_rec_2") is None
     assert tg._refusal_state == {}
     steer_texts = [call[1]["text"] for call in w["adapter"].calls if call[0] == "tasks.steer"]
     assert steer_texts == ["First recovered", "Second recovered"]
+    assert len(emitted) == before_recover_emitted + 1
+    assert "first recovered" in emitted[-1].text.lower()
+    assert "has now reached your request." in emitted[-1].text.lower()
 
 
 def test_gateway_delivery_presentation_rejects_legacy_task_steering() -> None:

@@ -5177,19 +5177,21 @@ refused immediately, whereas unsigned `UA-Refused` transport headers
 (`TeamCommandRefused`) are never treated as final decisions. Codes in
 `TRANSIENT_REFUSAL_CODES` (`{"handler_failed", "revocations_not_current"}`,
 defined in `assistant_gateway.application.team_commands`) stay on the plain
-retry cadence (`retry_seconds=15 s`), logging `WARNING`
-(`event=gateway_held_guidance_send_failed`) below internal constant
-`transient_refusal_alert_after` (10) and escalating to `ERROR`
-(`event=gateway_held_guidance_repeated_transient_refusal`) at or above 10.
+retry cadence (`retry_seconds=15 s`), logging `ERROR`
+(`event=gateway_held_guidance_repeated_transient_refusal`) every
+`transient_refusal_alert_after` (10) consecutive refusals and `WARNING`
+(`event=gateway_held_guidance_send_failed`) on all other attempts.
 Every other unsigned `UA-Refused` code stays unconfirmed, logs `WARNING` below
 internal constant `refusal_alert_after` (3), and at or above 3 logs `ERROR`
 (`event=gateway_held_guidance_repeated_refusal`), enters per-message monotonic
 exponential backoff capped at internal constant `max_refusal_backoff_seconds`
-(300 s), and sends the person one notice explaining that the message is stuck
-and later messages in the thread are waiting behind it (cleared on any signed
-reply or when the request finishes; these retry timing and threshold fields on
-`GatewayThreadGuidanceSettings` are internal constants rather than operator
-configuration knobs). Person removal
+(300 s), and sends the person one plain-language notice explaining that the
+message has not reached the running request yet and later messages in the thread
+will wait until it goes through or the request finishes (followed by a one-line
+confirmation notice if that stuck message is later accepted; backoff and alert
+state clear on any signed reply or when the request finishes; these retry timing
+and threshold fields on `GatewayThreadGuidanceSettings` are internal constants
+rather than operator configuration knobs). Person removal
 deletes held guidance in the same transaction as that person's sessions and
 requests, so no private delivery copy waits for background cleanup.
 
@@ -8453,17 +8455,20 @@ when the lead's terminal root `task.result` copy arrives; departure deletion in
 raw copies—including set-aside `credential.form.request` and `tool.setup.request` frames
 naming them only by `delivery_ref`—are deleted). When `team.delete_person_data` receives an
 unsigned `UA-Refused` header, `GatewayTeamData` and `GatewayPersonLifecycle` keep the pending
-`delivery_refs` for retry rather than treating it as a decision: codes in
-`TRANSIENT_REFUSAL_CODES` (`{"handler_failed", "revocations_not_current"}`) stay on the plain
-retry cadence (`RETRY`, 60 s), logging `WARNING` (`event=person_team_data_delete_unavailable`)
-below internal constant `transient_refusal_alert_after` (10) and `ERROR`
-(`event=person_team_data_delete_repeated_transient_refusal`) at or above 10; all other unsigned
-refusal codes return `UNCONFIRMED_BACKOFF` (`300 s` doubling to `3600 s`), logging `WARNING`
-(`event=person_team_data_delete_unconfirmed`, `event=person_delivery_refs_retry_unconfirmed`)
-below internal constant `refusal_alert_after` (3) and escalating to `ERROR`
-(`event=person_team_data_delete_repeated_refusal`,
-`event=person_delivery_refs_retry_repeated_refusal`) at or above 3 (counters clear on success,
-any signed reply, or person restoration). A signed `not_allowed` reply from `team_services`
+`delivery_refs` for retry rather than treating it as a decision. `GatewayTeamData` owns the
+consecutive refusal counters and `ERROR` alerts: codes in `TRANSIENT_REFUSAL_CODES`
+(`{"handler_failed", "revocations_not_current"}`) stay on the plain retry cadence (`RETRY`,
+60 s), logging `ERROR` (`event=person_team_data_delete_repeated_transient_refusal`) every
+`transient_refusal_alert_after` (10) consecutive refusals and `WARNING`
+(`event=person_team_data_delete_unavailable`) otherwise; all other unsigned refusal codes
+return `UNCONFIRMED_BACKOFF`, logging `WARNING` (`event=person_team_data_delete_unconfirmed`)
+below internal constant `refusal_alert_after` (3) and `ERROR`
+(`event=person_team_data_delete_repeated_refusal`) at or above 3. `GatewayPersonLifecycle`
+records the exponential backoff (`300 s` doubling to `3600 s`) at `WARNING`
+(`event=person_delivery_refs_retry_unconfirmed`) and clears `GatewayTeamData` counters through
+`GatewayPersonTeamData.clear_refusal_state` on success, when pending rows are empty or pruned,
+or on person restoration (any signed reply also clears them in `GatewayTeamData`). A signed
+`not_allowed` reply from `team_services`
 logs `ERROR` (`event=person_team_data_delete_refused`,
 `event=person_delivery_refs_retry_refused`) and enters `REFUSED_BACKOFF` while retaining the
 pending `delivery_refs` for retry once an administrator resolves the block.

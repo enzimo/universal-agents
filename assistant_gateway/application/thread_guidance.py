@@ -352,8 +352,11 @@ class GatewayThreadGuidance:
             return _Attempt(GuidanceDelivery.UNCONFIRMED)
         self._in_flight.add(held.correlation_id)
         try:
+            was_stuck_notified = bool(
+                (prev := self._refusal_state.get(held.correlation_id)) is not None and prev.stuck_notified
+            )
             attempt = await self._attempt(held)
-            await self._settle(held, attempt, notify=notify)
+            await self._settle(held, attempt, notify=notify, was_stuck_notified=was_stuck_notified)
             if notify and attempt.outcome == GuidanceDelivery.UNCONFIRMED:
                 state = self._refusal_state.get(held.correlation_id)
                 alert_after = max(1, int(self._settings.refusal_alert_after))
@@ -385,21 +388,21 @@ class GatewayThreadGuidance:
         count = self._transient_refusal_counts.get(correlation_id, 0) + 1
         self._transient_refusal_counts[correlation_id] = count
         alert_after = max(1, int(self._settings.transient_refusal_alert_after))
-        if count < alert_after:
-            self._logger.warning(
-                "Guidance received a transient unsigned refusal header; keeping it held. "
-                "event=gateway_held_guidance_send_failed correlation_id=%s target_task_id=%s "
-                "error_type=TeamCommandRefused code=%s consecutive_refusals=%d",
+        if count % alert_after == 0:
+            self._logger.error(
+                "Guidance keeps receiving a transient unsigned refusal header; keeping it held on plain retry cadence. "
+                "event=gateway_held_guidance_repeated_transient_refusal correlation_id=%s target_task_id=%s "
+                "code=%s consecutive_refusals=%d",
                 correlation_id,
                 target_task_id,
                 code,
                 count,
             )
             return
-        self._logger.error(
-            "Guidance keeps receiving a transient unsigned refusal header; keeping it held on plain retry cadence. "
-            "event=gateway_held_guidance_repeated_transient_refusal correlation_id=%s target_task_id=%s "
-            "code=%s consecutive_refusals=%d",
+        self._logger.warning(
+            "Guidance received a transient unsigned refusal header; keeping it held. "
+            "event=gateway_held_guidance_send_failed correlation_id=%s target_task_id=%s "
+            "error_type=TeamCommandRefused code=%s consecutive_refusals=%d",
             correlation_id,
             target_task_id,
             code,
@@ -646,7 +649,14 @@ class GatewayThreadGuidance:
 
     # Settling ---------------------------------------------------------------
 
-    async def _settle(self, held: HeldGuidanceRecord, attempt: _Attempt, *, notify: bool) -> None:
+    async def _settle(
+        self,
+        held: HeldGuidanceRecord,
+        attempt: _Attempt,
+        *,
+        notify: bool,
+        was_stuck_notified: bool = False,
+    ) -> None:
         status = _released_status(attempt)
         if status is None:
             self._logger.info(
@@ -672,35 +682,36 @@ class GatewayThreadGuidance:
             attempt.outcome.value,
             status,
         )
-        if notify and attempt.outcome != GuidanceDelivery.ACCEPTED:
-            await self._notify(held, self._unused_notice(held, attempt))
+        if notify:
+            if attempt.outcome != GuidanceDelivery.ACCEPTED:
+                await self._notify(held, self._unused_notice(held, attempt))
+            elif was_stuck_notified:
+                await self._notify(held, self._delivered_after_stuck_notice(held))
 
     def _stuck_notice(self, held: HeldGuidanceRecord) -> str:
-        quoted: str | None = None
-        try:
-            quoted = _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
-        except (ValidationError, ValueError):
-            quoted = None
+        quoted = _quoted_guidance(held)
         if quoted:
             return (
-                f"Your message “{quoted}” could not be delivered to your running request yet because "
-                "team services did not confirm it. The gateway will keep retrying, and any later "
-                "messages in this thread are waiting behind it until it goes through or the request finishes."
+                f"Your message “{quoted}” hasn't reached your running request yet. "
+                "We'll keep trying; any later messages in this thread will wait until it goes through "
+                "or the request finishes."
             )
         return (
-            "Your earlier message could not be delivered to your running request yet because "
-            "team services did not confirm it. The gateway will keep retrying, and any later "
-            "messages in this thread are waiting behind it until it goes through or the request finishes."
+            "Your earlier message hasn't reached your running request yet. "
+            "We'll keep trying; any later messages in this thread will wait until it goes through "
+            "or the request finishes."
         )
+
+    def _delivered_after_stuck_notice(self, held: HeldGuidanceRecord) -> str:
+        quoted = _quoted_guidance(held)
+        if quoted:
+            return f"Your message “{quoted}” has now reached your request."
+        return "Your earlier message has now reached your request."
 
     def _unused_notice(self, held: HeldGuidanceRecord, attempt: _Attempt) -> str:
         # COR-3: Guard malformed steering_json so settling corrupt rows still notifies cleanly
         # without aborting deliver() or retry_held().
-        quoted: str | None = None
-        try:
-            quoted = _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
-        except (ValidationError, ValueError):
-            quoted = None
+        quoted = _quoted_guidance(held)
         if attempt.outcome == GuidanceDelivery.REQUEST_FINISHED:
             if quoted:
                 return (
@@ -860,6 +871,13 @@ def _released_status(attempt: _Attempt) -> str | None:
 def _excerpt(text: str | None, limit: int = 80) -> str:
     value = " ".join(str(text or "").split())
     return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def _quoted_guidance(held: HeldGuidanceRecord) -> str | None:
+    try:
+        return _excerpt(TaskSteering.model_validate_json(held.steering_json).guidance_text)
+    except (ValidationError, ValueError):
+        return None
 
 
 __all__ = [

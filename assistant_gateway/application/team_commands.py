@@ -92,9 +92,9 @@ DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER = 10
 # enter backoff and escalate to ERROR at ``DEFAULT_REFUSAL_ALERT_AFTER`` so persistent
 # mismatches such as ``unknown_key``, ``bad_authority``, or ``invalid_body`` cannot
 # wedge or silently hammer a retry loop. Transient codes intentionally stay on the
-# plain retry cadence without backoff, and escalate to ERROR at
-# ``DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER`` so a persistently failing handler still
-# alerts operators.
+# plain retry cadence without backoff, and log ERROR every
+# ``DEFAULT_TRANSIENT_REFUSAL_ALERT_AFTER`` consecutive refusals (WARNING otherwise)
+# so a persistently failing handler alerts operators without flooding logs.
 TRANSIENT_REFUSAL_CODES: frozenset[str] = frozenset(
     {"handler_failed", "revocations_not_current"}
 )

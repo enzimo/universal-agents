@@ -450,9 +450,13 @@ class GatewayTeamData:
         self._unsigned_refusal_counts: dict[str, int] = {}
         self._transient_refusal_counts: dict[str, int] = {}
 
-    def clear_refusal_state(self, person_id: str) -> None:
-        """Clear consecutive unsigned refusal counts for ``person_id``."""
+    def clear_refusal_state(self, person_id: str | None = None) -> None:
+        """Clear consecutive unsigned refusal counts for ``person_id``, or all people when ``person_id is None``."""
 
+        if person_id is None:
+            self._unsigned_refusal_counts.clear()
+            self._transient_refusal_counts.clear()
+            return
         self._unsigned_refusal_counts.pop(person_id, None)
         self._transient_refusal_counts.pop(person_id, None)
 
@@ -492,11 +496,11 @@ class GatewayTeamData:
             if exc.code in TRANSIENT_REFUSAL_CODES:
                 count = self._transient_refusal_counts.get(person_id, 0) + 1
                 self._transient_refusal_counts[person_id] = count
-                if count < self._transient_refusal_alert_after:
-                    self._logger.warning(
-                        "Deleting a departed person's team data received a transient unsigned refusal header; "
-                        "upkeep will retry. "
-                        "event=person_team_data_delete_unavailable person_id=%s code=%s "
+                if count % self._transient_refusal_alert_after == 0:
+                    self._logger.error(
+                        "Deleting a departed person's team data keeps receiving a transient unsigned refusal header; "
+                        "upkeep will keep retrying on the plain cadence. "
+                        "event=person_team_data_delete_repeated_transient_refusal person_id=%s code=%s "
                         "consecutive_refusals=%d error=%s",
                         person_id,
                         exc.code,
@@ -504,10 +508,10 @@ class GatewayTeamData:
                         exc,
                     )
                 else:
-                    self._logger.error(
-                        "Deleting a departed person's team data keeps receiving a transient unsigned refusal header; "
-                        "upkeep will keep retrying on the plain cadence. "
-                        "event=person_team_data_delete_repeated_transient_refusal person_id=%s code=%s "
+                    self._logger.warning(
+                        "Deleting a departed person's team data received a transient unsigned refusal header; "
+                        "upkeep will retry. "
+                        "event=person_team_data_delete_unavailable person_id=%s code=%s "
                         "consecutive_refusals=%d error=%s",
                         person_id,
                         exc.code,
