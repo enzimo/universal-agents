@@ -32,7 +32,13 @@ import pytest
 from strands.interrupt import InterruptException
 
 from access_control.entities import AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER, AgentPrincipal
-from access_control.requests import AccessRequests, HandDownRefused, is_custody_move_withdrawal
+from access_control.requests import (
+    SETUP_ABORTED_WITHDRAWAL_REASON,
+    AccessRequests,
+    HandDownRefused,
+    is_custody_move_withdrawal,
+    is_setup_aborted_withdrawal,
+)
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.access_workflows import OUTCOME_WITHDRAWN, WorkflowRequester, workflow_service_for
 from custom_agents.task_human_interaction_blockers import (
@@ -675,8 +681,6 @@ async def test_f1_rollback_on_existing_or_sibling_running_step_allows_retry_and_
     assert gh_ev["unsuccessful_request_ids"] == []
     assert gh_ev["reason_code"] == "setup_call_aborted"
     assert gh_ev["requests"][0]["outcome"] == "setup_aborted"
-    from access_control.requests import is_setup_aborted_withdrawal
-
     rolled_back_req = _store(lead).get_request(gh_ev["request_ids"][0])
     assert rolled_back_req is not None and is_setup_aborted_withdrawal(rolled_back_req)
     # Completing before any approved replacement is still refused.
@@ -822,47 +826,106 @@ def test_f5_replay_after_rollback_starts_fresh_without_cancelled_workflow_or_fal
     assert set(fresh_wf.linked_request_ids()) == {req.request_id for req in waiting_reqs}
 
 
+@pytest.mark.parametrize("crash_point", ["before_piece2_submit", "before_run_create"])
 def test_f5_crash_replay_piece1_denied_leaves_no_orphan_and_preserves_denial_on_rollback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    crash_point: str,
 ) -> None:
-    """F5 (FAN-3, SEC-1): crash replay after piece 1 denied never orphans piece 2 or erases the denial."""
+    """F5 (FAN-3, SEC-1, C13, C14): crash replay after piece 1 denied withdraws waiting siblings, logs denial-record errors, and preserves denial on rollback."""
 
     lead = lead_agent(tmp_path)
     broker_states(monkeypatch, {GITHUB: SIGNED_IN, GOOGLE: SIGNED_IN})
-    call = ToolCall("tu-f5-denied", "set_up_tools")
+    call = ToolCall(f"tu-f5-denied-{crash_point}", "set_up_tools")
+    orig_create = ToolSetupRunRepository.create
 
     reqs = access_runtime.runtime_requests(lead)
     orig_submit = reqs.submit
-    calls = 0
+    if crash_point == "before_piece2_submit":
+        calls = 0
 
-    def _crash_on_second(*args: Any, **kwargs: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise _SimulatedProcessCrash("SIGKILL before piece 2")
-        return orig_submit(*args, **kwargs)
+        def _crash_on_second(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise _SimulatedProcessCrash("SIGKILL before piece 2")
+            return orig_submit(*args, **kwargs)
 
-    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _a: reqs)
-    monkeypatch.setattr(reqs, "submit", _crash_on_second)
+        monkeypatch.setattr(access_runtime, "runtime_requests", lambda _a: reqs)
+        monkeypatch.setattr(reqs, "submit", _crash_on_second)
+    else:
+        monkeypatch.setattr(
+            ToolSetupRunRepository,
+            "create",
+            lambda self, run: (_ for _ in ()).throw(_SimulatedProcessCrash("SIGKILL before run create")),
+        )
+
     with pytest.raises(_SimulatedProcessCrash):
         _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
 
+    monkeypatch.setattr(reqs, "submit", orig_submit)
+    monkeypatch.setattr(ToolSetupRunRepository, "create", orig_create)
     service = workflow_service_for(lead)
     [wf] = service.repository.for_task(task_id="task-lead", team_id=TEAM)
-    [req_gh] = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+    waiting_before = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+    req_gh = next(r for r in waiting_before if r.target.id == GITHUB)
+
+    if crash_point == "before_run_create":
+        # C13: both requests were already WAITING before the crash; deny piece 1 and replay directly.
+        req_google = next(r for r in waiting_before if r.target.id == GOOGLE)
+        assert len(waiting_before) == 2
+        people_side(lead).decide(req_gh.request_id, OWNER, AccessReviewChoice.DENY)
+
+        replayed = _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+        assert replayed["status"] == "not_ready"
+        [stored_run] = run_repository(lead).for_task(team_id=TEAM, task_id="task-lead")
+        assert stored_run.status == RUN_STOPPED
+        assert _store(lead).waiting_for_task_id(TEAM, "task-lead") == []
+
+        google_after = _store(lead).get_request(req_google.request_id)
+        assert google_after is not None
+        assert google_after.status is AccessRequestStatus.WITHDRAWN
+        assert google_after.decision_note == SETUP_ABORTED_WITHDRAWAL_REASON
+        assert is_setup_aborted_withdrawal(google_after) is True
+
+        wf_after = service.repository.get(wf.workflow_id)
+        assert wf_after is not None and wf_after.phase is WorkflowPhase.FAILED
+        assert wf_after.step("access_github").state is WorkflowStepState.FAILED
+        assert wf_after.step("access_github").blocked_by_person is True
+        assert wf_after.step("access_google").blocked_by_person is False
+        google_ev = next(s for s in service.evidence(wf_after) if s["step_id"] == "access_google")
+        assert google_ev["unsuccessful_request_ids"] == []
+        return
+
+    assert len(waiting_before) == 1
     people_side(lead).decide(req_gh.request_id, OWNER, AccessReviewChoice.DENY)
     service.record_denial(wf.workflow_id, req_gh.request_id)
 
-    # SEC-1: replay hits a transient error at repository.create -> rollback must NOT erase the denial.
-    monkeypatch.setattr(reqs, "submit", orig_submit)
-    orig_create = ToolSetupRunRepository.create
+    # SEC-1 + C14: replay hits a transient error at repository.create (and record_denial fails once) ->
+    # denial-record failure is logged, and rollback must NOT erase the denial.
+    orig_record_denial = service.record_denial
+    monkeypatch.setattr(
+        service,
+        "record_denial",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("denial write glitch")),
+    )
     monkeypatch.setattr(
         ToolSetupRunRepository,
         "create",
         lambda self, run: (_ for _ in ()).throw(RuntimeError("transient store error")),
     )
-    errored = _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+    with caplog.at_level(logging.WARNING, logger="custom_tools.providers.tool_setup"):
+        errored = _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
     assert errored["status"] == "refused"
+    assert any(
+        "event=tool_setup_replay_denial_record_failed" in rec.getMessage()
+        and wf.workflow_id in rec.getMessage()
+        and req_gh.request_id in rec.getMessage()
+        for rec in caplog.records
+    )
+    monkeypatch.setattr(service, "record_denial", orig_record_denial)
+
     wf_after = service.repository.get(wf.workflow_id)
     assert wf_after is not None and wf_after.phase is WorkflowPhase.FAILED
     assert wf_after.step("access_github").state is WorkflowStepState.FAILED
@@ -895,6 +958,85 @@ def test_f5_crash_replay_piece1_denied_leaves_no_orphan_and_preserves_denial_on_
     [stored_run] = run_repository(lead).for_task(team_id=TEAM, task_id="task-lead")
     assert stored_run.status == RUN_STOPPED
     assert _store(lead).waiting_for_task_id(TEAM, "task-lead") == []
+
+
+def test_c12_crash_replay_rollback_clears_prior_waiting_and_cancels_own_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C12: a replayed set_up_tools call that rolls back withdraws earlier waiting requests, cancels its own workflow, and recovers on next replay."""
+
+    lead = lead_agent(tmp_path)
+    broker_states(monkeypatch, {GITHUB: SIGNED_IN, GOOGLE: SIGNED_IN})
+    call = ToolCall("tu-c12-replay-rollback", "set_up_tools")
+    reqs = access_runtime.runtime_requests(lead)
+    orig_submit = reqs.submit
+    orig_create = ToolSetupRunRepository.create
+    calls = 0
+
+    def _crash_second(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise _SimulatedProcessCrash("SIGKILL after piece 1")
+        return orig_submit(*args, **kwargs)
+
+    monkeypatch.setattr(access_runtime, "runtime_requests", lambda _a: reqs)
+    monkeypatch.setattr(reqs, "submit", _crash_second)
+    with pytest.raises(_SimulatedProcessCrash):
+        _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+
+    service = workflow_service_for(lead)
+    [wf_first] = service.repository.for_task(task_id="task-lead", team_id=TEAM)
+    [prior_req] = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+
+    # Replay hits a transient error at repository.create -> both reused and new requests are withdrawn
+    # with setup_aborted, the call's own unstarted workflow is cancelled, and no setup run exists.
+    monkeypatch.setattr(reqs, "submit", orig_submit)
+    monkeypatch.setattr(
+        ToolSetupRunRepository,
+        "create",
+        lambda self, run: (_ for _ in ()).throw(RuntimeError("transient store error")),
+    )
+    refused = _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+    assert refused["status"] == "refused"
+    assert _store(lead).waiting_for_task_id(TEAM, "task-lead") == []
+    prior_after = _store(lead).get_request(prior_req.request_id)
+    assert prior_after is not None
+    assert prior_after.status is AccessRequestStatus.WITHDRAWN
+    assert is_setup_aborted_withdrawal(prior_after) is True
+    assert service.repository.for_task(task_id="task-lead", team_id=TEAM) == []
+    wf_first_after = service.repository.get(wf_first.workflow_id)
+    assert wf_first_after is not None and wf_first_after.phase is WorkflowPhase.CANCELLED
+    assert run_repository(lead).for_task(team_id=TEAM, task_id="task-lead") == []
+
+    # A subsequent replay advances to :retry1 and opens a fresh workflow and requests cleanly.
+    monkeypatch.setattr(ToolSetupRunRepository, "create", orig_create)
+    with pytest.raises(InterruptException):
+        _call_set_up_tools(lead, [GITHUB, GOOGLE], call, purpose="check both")
+    replayed_run = the_run(lead)
+    assert replayed_run.status == RUN_WAITING
+    assert replayed_run.workflow_id is not None and replayed_run.workflow_id != wf_first.workflow_id
+    fresh_wf = service.repository.get(replayed_run.workflow_id)
+    assert fresh_wf is not None and fresh_wf.phase is WorkflowPhase.WAITING
+    waiting_reqs = _store(lead).waiting_for_task_id(TEAM, "task-lead")
+    assert len(waiting_reqs) == 2
+    assert set(fresh_wf.linked_request_ids()) == {r.request_id for r in waiting_reqs}
+
+    # Defense in depth: cancel_aborted leaves a workflow with an already-COMPLETE step open
+    # rather than omitting its remaining steps into WorkflowPhase.COMPLETE.
+    gh_req = next(r for r in waiting_reqs if r.target.id == GITHUB)
+    people_side(lead).decide(gh_req.request_id, OWNER, AccessReviewChoice.APPROVE_TASK)
+    fresh_wf = service.trusted_progress(
+        service.repository.get(fresh_wf.workflow_id),
+        WorkflowProgressV2(step_id="access_github", state="complete", summary="Approved."),
+        code="access_approved",
+    )
+    untouched = service.cancel_aborted(fresh_wf.workflow_id, summary="aborted", code="setup_aborted")
+    assert untouched is not None
+    assert untouched.phase is not WorkflowPhase.COMPLETE
+    assert untouched.phase is WorkflowPhase.WAITING
+    assert untouched.step("access_github").state is WorkflowStepState.COMPLETE
+    assert untouched.step("access_google").state is WorkflowStepState.WAITING
 
 
 def test_f5_crash_replay_piece1_approved_resumes_own_workflow_without_conflict(

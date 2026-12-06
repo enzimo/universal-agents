@@ -16,9 +16,10 @@ are where the person agrees. Trusted code does the whole routine:
 4. pre-checks every unsubmitted access piece for a denied covering step,
    asks for TeamLead's missing access (``AccessRequests.submit``, one request
    per tool, found again by the tool call's id), stores the run only after
-   workflow publish/attach and access submission succeed (rolling back newly
-   submitted requests and cancelling a newly published workflow on failure so
-   refusals leave no waiting setup run, access request, or open workflow), and
+   workflow publish/attach and access submission succeed (rolling back waiting
+   requests belonging to this call and cancelling its own unstarted workflow on
+   failure so refusals leave no waiting setup run, access request, or open
+   workflow), and
    pauses the task with a local Strands interrupt. ``custom_agents.tool_setup_run_runtime``
    then opens the setup pages, hands the worker its access, offers expired
    pages again, and resumes the task when everything is done or the person
@@ -158,31 +159,35 @@ class _Start:
             else None
         )
         attempt = own_attempt if own_attempt is not None else self._next_open_attempt(run)
-        # Validate every access piece before publishing a workflow or submitting any
-        # request so a refused call leaves no waiting request, workflow, or setup run.
-        self._check_access_pieces(run, attempt=attempt)
-        published_workflow_id: str | None = None
-        if existing_workflow is not None and own_attempt is not None:
-            # Replaying the same tool call after a crash between workflow publish and run
-            # persistence re-links directly onto that existing workflow without rebuilding a
-            # new proposal (pieces may have changed if a request was approved while down)
-            # and never marks it for rollback cancellation.
-            run = self._resume_own_workflow(run, existing_workflow)
-        elif existing_workflow is not None:
-            run = self._attach_existing_workflow(run, existing_workflow, repository=repository)
-        elif needs_workflow(run.pieces):
-            run, published_workflow_id = self._publish(run, names, extra_steps, attempt=attempt)
+        # Cancel on rollback only when this tool call owns the workflow: either an earlier
+        # crashed attempt of this same tool_use_id (cancel_aborted preserves any denial or
+        # completed step) or a workflow newly inserted by _publish below.
+        rollback_workflow_id: str | None = existing_workflow.workflow_id if own_attempt is not None else None
         submitted_waiting: list[tuple[Any, str, str]] = []
         try:
+            # Validate every access piece before publishing a workflow or submitting any
+            # request so a refused call leaves no waiting request, workflow, or setup run.
+            self._check_access_pieces(run, attempt=attempt, reused_waiting=submitted_waiting)
+            if existing_workflow is not None and own_attempt is not None:
+                # Replaying the same tool call after a crash between workflow publish and run
+                # persistence re-links directly onto that existing workflow without rebuilding a
+                # new proposal (pieces may have changed if a request was approved while down).
+                run = self._resume_own_workflow(run, existing_workflow)
+            elif existing_workflow is not None:
+                run = self._attach_existing_workflow(run, existing_workflow, repository=repository)
+            elif needs_workflow(run.pieces):
+                run, rollback_workflow_id = self._publish(run, names, extra_steps, attempt=attempt)
             run = settle(self._ask_for_access(run, attempt=attempt, submitted_waiting=submitted_waiting))
             # Persist the setup run only after workflow attach/publish and access submission
             # succeed so no refusal leaves a waiting setup run behind.
             run = repository.create(run)
         except Exception:
             self._withdraw_submitted_requests(submitted_waiting, task_id=run.task_id)
-            if published_workflow_id is not None:
-                self._cancel_published_workflow(published_workflow_id, task_id=run.task_id)
+            if rollback_workflow_id is not None:
+                self._cancel_published_workflow(rollback_workflow_id, task_id=run.task_id)
             raise
+        if own_attempt is not None and run.workflow_id:
+            self._complete_approved_workflow_access_steps(run.workflow_id)
         complete_access_steps(self.agent, run)
         logger.info(
             "Tool setup started. event=tool_setup_run_started run_id=%s task_id=%s tools=%s pieces=%s workflow_id=%s",
@@ -305,7 +310,26 @@ class _Start:
             AccessRequestStatus.GRANTED,
         }
 
-    def _check_access_pieces(self, run: Any, *, attempt: int = 0) -> None:
+    @staticmethod
+    def _track_waiting(
+        tracked: list[tuple[Any, str, str]],
+        requests: Any,
+        agent_id: str,
+        request: Any,
+    ) -> None:
+        if request is None or request.status is not AccessRequestStatus.WAITING:
+            return
+        if any(rid == request.request_id for _reqs, _aid, rid in tracked):
+            return
+        tracked.append((requests, agent_id, request.request_id))
+
+    def _check_access_pieces(
+        self,
+        run: Any,
+        *,
+        attempt: int = 0,
+        reused_waiting: list[tuple[Any, str, str]] | None = None,
+    ) -> None:
         """Check every access piece up front so a refusal leaves no partial side effects."""
 
         from access_control.entities import PersonPrincipal
@@ -321,6 +345,9 @@ class _Start:
         principal, _person, _task_id = task_access(self.agent, runtime_access(self.agent))
         person = PersonPrincipal(run.person_id, run.team_id, run.person_roles)
         entries = self._iter_access_pieces(run, requests, principal, person, attempt=attempt)
+        if reused_waiting is not None:
+            for _piece, existing, _kwargs in entries:
+                self._track_waiting(reused_waiting, requests, principal.agent_id, existing)
         if any(self._is_stopping_request(existing) for _piece, existing, _kwargs in entries):
             return
         for _piece, existing, submit_kwargs in entries:
@@ -419,7 +446,6 @@ class _Start:
             for piece in run.pieces
         ]
         run = run.model_copy(update={"workflow_id": workflow.workflow_id, "pieces": tuple(updated_pieces)})
-        self._complete_approved_workflow_access_steps(workflow.workflow_id)
         self._advance_pending_access_steps(service, workflow.workflow_id, run)
         return run
 
@@ -641,7 +667,14 @@ class _Start:
                 try:
                     wf_service.record_denial(run.workflow_id, existing.request_id)
                 except Exception:  # noqa: BLE001 - workflow view records denial on next read
-                    pass
+                    logger.warning(
+                        "Could not record a denied request on the workflow during set_up_tools replay. "
+                        "event=tool_setup_replay_denial_record_failed workflow_id=%s request_id=%s task_id=%s",
+                        run.workflow_id,
+                        existing.request_id,
+                        run.task_id,
+                        exc_info=True,
+                    )
             run = run.with_piece(self._piece_after_access_request(piece, existing))
         return run
 
@@ -675,8 +708,7 @@ class _Start:
         for piece, request, submit_kwargs in entries:
             if request is None:
                 request = requests.submit(**submit_kwargs, conversation_id=conversation_id).request
-                if request is not None and request.status is AccessRequestStatus.WAITING:
-                    tracked.append((requests, principal.agent_id, request.request_id))
+            self._track_waiting(tracked, requests, principal.agent_id, request)
             run = run.with_piece(self._piece_after_access_request(piece, request))
         return run
 

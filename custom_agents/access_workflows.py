@@ -644,7 +644,9 @@ class AccessWorkflowService:
         no longer holds back task completion or appears as an open plan. Steps
         that already hold a person's denial (or are ``failed`` /
         ``blocked_by_person``) are left intact so rollback can never erase a
-        denial and let an agent ask again. Retries optimistic version conflicts
+        denial and let an agent ask again. A workflow that already has a
+        ``complete`` step is left open rather than marked ``complete`` by
+        omitting its remaining steps. Retries optimistic version conflicts
         like ``record_denial``.
         """
 
@@ -652,6 +654,8 @@ class AccessWorkflowService:
             try:
                 record = self.repository.get(workflow_id)
                 if record is None or record.terminal:
+                    return record
+                if any(step.state is WorkflowStepState.COMPLETE for step in record.steps):
                     return record
                 now = utc_now()
                 pairs = [self._cancel_aborted_step(step, now=now, summary=summary) for step in record.steps]
