@@ -110,6 +110,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_messages.wire.partitions import account_mappings, agent_partition
 from custom_messages.wire.queues import QueueLimits
+from custom_messages.wire.refusals import FrameRefused
 from custom_transport.nats_adapter import (
     NatsJwtCredentialSource,
     NatsTransportAdapter,
@@ -1171,15 +1172,31 @@ async def test_live_operator_mode_b2_durable_delivery_receipt_survives_disconnec
             assert len(fetched) == 1
             raw_msg = fetched[0]
             receiver = Receiver(installation, TEAM, "team_services", TEAM, TEAM_SERVICES_RUNTIME)
-            verified = verify_frame(
-                raw_msg.data,
-                trust=ts_host.live.trust.store,
-                receiver=receiver,
-                arrived_on=raw_msg.subject,
-                replay=lambda _k: None,
-                headers=raw_msg.headers or {},
-                now=utc_now(),
-            )
+            try:
+                verified = verify_frame(
+                    raw_msg.data,
+                    trust=ts_host.live.trust.store,
+                    receiver=receiver,
+                    arrived_on=raw_msg.subject,
+                    replay=lambda _k: None,
+                    headers=raw_msg.headers or {},
+                    now=utc_now(),
+                )
+            except FrameRefused as refused:
+                if refused.code != "unknown_key":
+                    raise
+                # Production receivers fetch the issuer's certificate on unknown_key and retry verify_frame
+                # (retry unconditionally in case a background watcher added the certificate concurrently).
+                await ts_host.fetch_trust(raw_msg.data)
+                verified = verify_frame(
+                    raw_msg.data,
+                    trust=ts_host.live.trust.store,
+                    receiver=receiver,
+                    arrived_on=raw_msg.subject,
+                    replay=lambda _k: None,
+                    headers=raw_msg.headers or {},
+                    now=utc_now(),
+                )
             await raw_msg.ack()
             body = verified.body.model_dump() if hasattr(verified.body, "model_dump") else dict(verified.body)
             assert verified.frame.kind == "delivery.receipt"
