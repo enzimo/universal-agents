@@ -18,6 +18,10 @@ from custom_agents.conversation_compaction.synopsis import build_manual_epoch_su
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
+from custom_tools.call_arg_rules import (
+    lookup_pending_aar_review_for_lesson,
+    parse_after_action_report_review_status,
+)
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.providers._runtime import (
     _new_conversation_id,
@@ -827,11 +831,7 @@ _RESOLUTION_STATUSES = tuple(
 def _parse_after_action_report_review_status(
     status: str,
 ) -> Optional[AfterActionReportReviewStatus]:
-    normalized = (status or "").strip().lower()
-    for item in AfterActionReportReviewStatus:
-        if normalized == item.value:
-            return item
-    return None
+    return parse_after_action_report_review_status(status)
 
 
 def _render_after_action_report_review(review: Any) -> Dict[str, Any]:
@@ -1057,19 +1057,17 @@ def _resolution_failed(exc: Exception, saved_note: str, *, review_id: str, repor
 def _save_lesson(agent: Any, lesson: KnowledgeLesson, *, review_id: str, report_id: str) -> Dict[str, Any]:
     """Save a pending review's lesson; ``{"note": ...}`` to record on the review, or an error answer."""
 
-    tasks = agent.task_manager
     person_id = _current_private_history_owner(agent)
-    review = None
-    if review_id:
-        review = tasks.operations_runtime.run_sync(tasks.get_after_action_report_review, review_id, person_id=person_id)
-    if review is None and report_id:
-        review = tasks.operations_runtime.run_sync(
-            tasks.get_after_action_report_review_by_report_id, report_id, person_id=person_id
-        )
+    review, error = lookup_pending_aar_review_for_lesson(
+        agent,
+        person_id=person_id,
+        review_id=review_id,
+        report_id=report_id,
+    )
+    if error is not None:
+        return error
     if review is None:
         return {"error": "AfterActionReport review not found", "review_id": review_id or None, "report_id": report_id or None}
-    if review.status is not AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW:
-        return {"error": f"This review is already resolved ({review.status.value}); a lesson is saved once."}
     try:
         return {"note": save_review_lesson(agent, review, lesson)}
     except LessonRefused as refused:

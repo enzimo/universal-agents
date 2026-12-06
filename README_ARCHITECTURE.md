@@ -2833,24 +2833,72 @@ Every function tool call is decided the same way by one Strands
 so an earlier cancellation cannot use up a one-time grant. A one-time use
 belongs to the call that took it. The hook gives each call a stable id
 (`call_operation_id`: a hash of the agent id, the `tracking_id` Strands gives
-the model step's message, and the tool use id), and the store records it with
-the use in the same transaction as the guarded update (`access_grant_uses`,
-`AccessRepository.consume`). This matters because a tool that waits for a
-person inside itself (`apply_change`, `set_up_tools`, the access workflow and
-proposal tools) pauses with a Strands interrupt, and Strands runs the call
-again from its start when it resumes, this hook included. The resumed call
-keeps its use and takes no second one. Before keeping that use, consumption
-rechecks the grant's active status under the access store's write lock. A
-revocation committed before consumption takes that lock refuses the resumed call. A
-sibling call of the same step, a later call (also one whose model server
-repeats the tool use id) and the fresh
-call a task makes after a restart all find the grant used: a paused call lives
-only in its process, so a restart never resumes it, and its use stays spent.
-The use is still taken at the decision, before the call runs, because that
-guarded update is what stops two sibling calls from both passing on one use.
-A use is never given back, also when the call then fails. The broker gate,
-folder decisions and code access decide each request once and take a use
-without a call id. It skips calls the
+the model step's message, the block's position in that step — or
+`script:<parent_idx>` for inner `run_tool_script` calls — and the tool use id,
+so two sibling calls in one step stay distinct even if a model server repeats
+`toolUseId`; or an ephemeral per-call id when no unambiguous model step exists),
+and the store records every spent grant with that id in
+one all-or-nothing transaction (`access_grant_uses`, `AccessRepository.consume`
+and `AccessRepository.consume_all`). When a check is already covered by an
+unlimited or standard grant on the agent side, no one-time grant is spent; when
+multiple checks in one call rely on one-time grants, `AccessService.decide_all`
+selects one minimal cover (preferring grants already held by `operation_id`) and
+commits all needed uses atomically or rolls back every use on refusal or
+conflict.
+
+When one tool call needs more than one access decision — `shell` or `python_env`
+running with `code:unconfined`, `resolve_after_action_report_review` saving a
+lesson to `fn:knowledge`, execution job activation or SSH session tools calling
+`ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose guard call
+depends on in-broker tracked command state), or a file-using tool (including
+`upload_execution_ssh_bundle`) checking folders — the hook bundles every
+required check into one `AccessService.decide_all` call through
+`custom_agents/call_access_checks.py` (using shared `custom_tools/call_arg_rules.py`,
+`assistant_gateway/attachments.py`, and `custom_tools/path_rules.py` helpers so
+`code:unconfined` and `fn:knowledge` are added only after the same cheap input
+and state checks the tool runs first, running the real `ExecutionAccessGuard`
+and local invalid-path refusal via `before_consume` projected past pending
+spends whenever one-time grants would be consumed and exact inputs can be built,
+and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
+primary/extra checks would spend a one-time grant or an active one-time
+folder/file grant exists for the task). A refused secondary decision or invalid
+planned path therefore leaves every one-time grant unspent. For allowed calls, the hook pushes the
+call's `operation_id` onto `ActiveToolCall` (`custom_tools/runtime_context.py`,
+pushing `operation_id=None` for undecided calls so nested `run_tool_script` calls
+never inherit an outer id), and `custom_agents/code_access.py`,
+`custom_agents/folder_access.py`, and `custom_agents/after_action_report_knowledge.py`
+pass that `operation_id` to their in-tool checks so Cedar still evaluates fresh
+(honoring mid-call blocks, removals, levels, and scope) without taking a second
+use, logging `event=unplanned_in_tool_decision` if a post-spend in-tool check
+unexpectedly refuses or spends an unpredicted grant. One use covers one tool
+call — including all commands in an unconfined `shell` or `python_env` call or
+multiple file opens in one folder — and the next tool call is refused.
+
+This per-call `operation_id` also preserves Strands interrupt/resume semantics
+for tools that wait for a person inside themselves (`apply_change`,
+`set_up_tools`, the access workflow and proposal tools): Strands runs the call
+again from its start when it resumes, this hook included, and the resumed call
+keeps its recorded use and takes no second one. Before keeping that use,
+consumption rechecks the grant's active status under the access store's write
+lock. A revocation committed before consumption takes that lock refuses the
+resumed call. A sibling call of the same step, a later call (also one whose
+model server repeats the tool use id) and the fresh call a task makes after a
+restart all find the grant used: a paused call lives only in its process, so a
+restart never resumes it, and its use stays spent. The use is still taken at
+the decision, before the call runs, because that guarded update is what stops
+two sibling calls from both passing on one use. Once a call passes its access
+checks, a later non-access failure (such as a command error or task stop) still
+uses up those one-time grants. For broker-backed `fn:execution_control` SSH
+tools (`custom_tools/broker_execution_ssh.py`), trusted runtime code carries
+the active hook call's `operation_id` (`call_operation_id`, never model-chosen)
+in the broker request context. `secure_tool_broker/access_gate.py` still
+evaluates Cedar fresh (blocks, revocations, levels, and person side) and
+claims a matching hook-held `access_grant_uses` row (bound to team, agent,
+task, person, tool, and allowed operation) at most once (`broker_claimed_at`),
+so one-time `fn:execution_control` grants spend once across hook and broker
+while mismatched, forged, or replayed ids cannot reuse a held use (and direct
+broker callers without a hook continue to be decided normally). Other broker
+actions are decided once at the broker gate without a hook call id. It skips calls the
 broker decides, Strands' structured-output tool (the turn answer), and names the
 agent has no tool for: nothing runs for those, and Strands answers "Unknown
 tool", which the runtime guardrails extend with a hint when the name is a turn

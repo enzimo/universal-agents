@@ -91,6 +91,16 @@ logger = logging.getLogger(__name__)
 
 REASON_IDENTITY_REJECTED = "access_identity_rejected"
 REASON_UNLISTED_HOST = "access_unlisted_host"
+_EXECUTION_CONTROL_TOOL_ID = "fn:execution_control"
+_MAX_CALL_OPERATION_ID_LEN = 256
+# Hook operations whose held one-time use may be claimed by a broker action
+# executed inside that same tool call (in addition to exact operation matches).
+_BROKER_HOOK_OPERATION_ALIASES: Mapping[tuple[str, str], tuple[str, ...]] = {
+    (_EXECUTION_CONTROL_TOOL_ID, "probe_execution_ssh_host_key"): (
+        "probe_execution_ssh_host_key",
+        "plan_execution_ssh_target",
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -122,6 +132,31 @@ class GateResult:
 
 def _text(context: Mapping[str, Any], key: str) -> str | None:
     return str(context.get(key) or "").strip() or None
+
+
+def _broker_call_operation_id(
+    resolution: OperationResolutionV1, context: Mapping[str, Any]
+) -> str | None:
+    """Return the hook's call operation id for brokered ``fn:execution_control`` actions, or None."""
+
+    if resolution.tool_id != _EXECUTION_CONTROL_TOOL_ID:
+        return None
+    raw = context.get("call_operation_id")
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > _MAX_CALL_OPERATION_ID_LEN:
+        return None
+    return cleaned
+
+
+def _allowed_hook_operations(resolution: OperationResolutionV1) -> tuple[str, ...]:
+    """Hook operations whose held one-time use may be claimed by this broker operation."""
+
+    return _BROKER_HOOK_OPERATION_ALIASES.get(
+        (resolution.tool_id, resolution.operation),
+        (resolution.operation,),
+    )
 
 
 @dataclass
@@ -295,6 +330,8 @@ class BrokerAccessGate:
                 schedule_id=schedule_id,
                 work_id=work_id,
             )
+            call_op_id = _broker_call_operation_id(resolution, context)
+            allowed_hook_ops = _allowed_hook_operations(resolution) if call_op_id is not None else None
             decision = self.access.decide(
                 agent=agent,
                 person=person,
@@ -302,6 +339,9 @@ class BrokerAccessGate:
                 # The verified token request id, never the task id the caller names.
                 task_id=work_id,
                 hand_on_for_task=True,
+                operation_id=call_op_id,
+                claim_broker_use=call_op_id is not None,
+                allowed_source_operations=allowed_hook_ops,
             )
             if not decision.allowed:
                 return GateResult(False, REASON_ACCESS_DENIED, decision.reason, decision.next_step, resolution)

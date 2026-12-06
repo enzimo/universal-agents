@@ -71,7 +71,67 @@ class TaskWork:
     request_task_id: str | None = None
 
 
+@dataclass(frozen=True)
+class ActiveToolCall:
+    """Per-call identity and operation id propagated from the access hook into the tool.
+
+    Carries no authorization authority: in-tool enforcement points still evaluate
+    ``AccessService`` / Cedar fresh on every check, passing ``operation_id`` so
+    one-time grants already taken by this call's pre-tool hook are kept without
+    spending a second use, and ``hook_consumed_grant_ids`` so unplanned
+    post-spend refusals or extra consumptions are logged. Calls the hook does
+    not decide (such as ``decided_elsewhere`` tools inside a ``run_tool_script``
+    call) push a frame with ``operation_id=None`` so in-tool checks never
+    inherit an outer call's id.
+    """
+
+    task_id: str | None
+    identity_key: tuple[Any, ...] | None
+    operation_id: str | None
+    call_key: str
+    function_name: str = ""
+    hook_consumed_grant_ids: frozenset[str] = frozenset()
+
+
 _task_work: ContextVar[TaskWork | None] = turn_scoped(ContextVar("task_work", default=None), None)
+_active_tool_calls: ContextVar[tuple[ActiveToolCall, ...]] = turn_scoped(
+    ContextVar("active_tool_calls", default=()), ()
+)
+
+
+def begin_active_tool_call(call: ActiveToolCall, *, nested: bool = False) -> ActiveToolCall:
+    """Bind ``call`` for the active tool execution (stacking only for nested tool-script calls)."""
+
+    if nested:
+        _active_tool_calls.set((*_active_tool_calls.get(), call))
+    else:
+        _active_tool_calls.set((call,))
+    return call
+
+
+def end_active_tool_call(call_key: str | None = None) -> None:
+    """Pop the active tool call frame (when ``call_key`` is given, only if it matches the top frame)."""
+
+    stack = _active_tool_calls.get()
+    if not stack:
+        return
+    if call_key is not None and stack[-1].call_key != call_key:
+        return
+    _active_tool_calls.set(stack[:-1])
+
+
+def drop_active_tool_calls() -> None:
+    """Clear any stale active tool-call frames before a new top-level tool call."""
+
+    if _active_tool_calls.get():
+        _active_tool_calls.set(())
+
+
+def active_tool_call() -> ActiveToolCall | None:
+    """The innermost active tool call in this context, or None outside a tool call."""
+
+    stack = _active_tool_calls.get()
+    return stack[-1] if stack else None
 
 
 def set_agent_ref(agent: UniversalAgent | None) -> None:
@@ -94,10 +154,12 @@ def task_work(task_id: str | None) -> Iterator[TaskWork]:
 
     work = TaskWork(task_id=task_id)
     token = _task_work.set(work)
+    calls_token = _active_tool_calls.set(())
     try:
         yield work
     finally:
         work.handling_finished = True
+        _active_tool_calls.reset(calls_token)
         _task_work.reset(token)
 
 

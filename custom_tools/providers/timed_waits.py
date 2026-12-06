@@ -116,7 +116,7 @@ def _agent_has_tool(agent: Any, name: str) -> bool:
 
 
 def _call_id(agent: Any, tool_context: ToolContext, tool_use_id: str, tool_id_name: str) -> str:
-    """Stable call id for this tool invocation (step tracking_id + toolUseId), falling back to tool_use_id."""
+    """Stable call id for this tool invocation (step tracking_id + block position + toolUseId), falling back to tool_use_id."""
 
     from custom_agents.access_runtime import step_tool_call_id
 
@@ -125,6 +125,8 @@ def _call_id(agent: Any, tool_context: ToolContext, tool_use_id: str, tool_id_na
         getattr(tool_context, "agent", None),
         tool_use_id,
         tool_name=tool_id_name,
+        tool_use=getattr(tool_context, "tool_use", None),
+        invocation_state=getattr(tool_context, "invocation_state", None),
     )
     return resolved or tool_use_id
 

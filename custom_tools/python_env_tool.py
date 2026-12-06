@@ -2,34 +2,45 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import logging
 import os
-import re
 import stat
 import shlex
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Mapping, Optional
 
 from strands import tool
 from strands.types.tools import ToolContext
 
 from custom_tools import file_access
+from custom_tools.call_arg_rules import (
+    DEFAULT_PYTHON_CODE_PATH as DEFAULT_CODE_PATH,
+    PYTHON_ENV_ACTIONS,
+    normalize_python_env_action,
+    normalize_python_env_args as _normalize_args,
+    normalize_python_env_packages as _normalize_packages,
+    parse_bool_arg,
+    parse_python_env_command,
+    resolve_python_env_slug,
+)
 from custom_tools.non_interactive_shell import execute_non_interactive_command
-from custom_tools.tool_stop import ToolStop, tracked_tool_call
-from custom_tools.path_policy import (
-    contains_protected_runtime_control_reference,
-    ensure_allowed_path,
-    is_protected_runtime_control_path,
+from custom_tools.path_policy import ensure_allowed_path
+from custom_tools.path_rules import (
+    inspect_python_source_in_scope,
+    is_same_or_child as _same_or_child,
+    lazy_data_folders,
+    resolve_python_env_path_in_scope,
 )
 from custom_tools.runtime_context import get_agent_ref
-from custom_tools.workspace_scope import current_instance_layout, current_workspace_scope
-from python_env_lifecycle import (
-    LAST_USED_FIELD, REQUEST_DEFAULT_FIELD, environment_lock, request_environment_name,
+from custom_tools.tool_stop import ToolStop, tracked_tool_call
+from custom_tools.workspace_scope import (
+    current_instance_layout,
+    current_workspace_scope,
 )
+from python_env_lifecycle import LAST_USED_FIELD, REQUEST_DEFAULT_FIELD, environment_lock
 from runtime_settings.instance_layout import PERSON_PYTHON_ENVS_DIRNAME
 
 
@@ -42,50 +53,10 @@ PYTHON_ENV_TOOL_NAME = "python_env"
 CODE_PYTHON_TOOL_ID = "code:python"
 
 MANIFEST_SCHEMA_VERSION = 1
-DEFAULT_CODE_PATH = "src/main.py"
 DEFAULT_CREATE_TIMEOUT_SECONDS = 120
 DEFAULT_INSTALL_TIMEOUT_SECONDS = 900
 DEFAULT_RUN_TIMEOUT_SECONDS = 300
 MAX_TEXT_RESULT_CHARS = 20000
-PYTHON_COMMAND_NAMES = {"python", "python3", "python.exe"}
-PYTHON_RUN_OPTIONS = {"-u", "-B", "-I", "-S", "-s", "-E", "-O", "-OO"}
-SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
-SECRET_LITERAL_PATTERNS = (
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"),
-    re.compile(r"(?i)\b(?:api[_-]?key|token|secret|password)\s*[:=]\s*['\"][^'\"]{8,}['\"]"),
-)
-RISKY_IMPORTS = {
-    "ftplib",
-    "http",
-    "httpx",
-    "os",
-    "pathlib",
-    "requests",
-    "shlex",
-    "shutil",
-    "smtplib",
-    "socket",
-    "subprocess",
-    "urllib",
-}
-RISKY_CALL_NAMES = {
-    "compile",
-    "eval",
-    "exec",
-    "open",
-    "__import__",
-}
-RISKY_ATTR_CALLS = {
-    "os.system",
-    "os.popen",
-    "subprocess.call",
-    "subprocess.check_call",
-    "subprocess.check_output",
-    "subprocess.Popen",
-    "subprocess.run",
-    "shutil.rmtree",
-    "socket.socket",
-}
 
 
 def _utc_now() -> str:
@@ -117,19 +88,13 @@ def _exists(path: Path) -> bool:
 
 
 def _safe_env_name(env_name: str | None) -> str:
-    raw = str(env_name or "").strip()
-    if not raw:
+    context_id: str | None = None
+    if not str(env_name or "").strip():
         from custom_agents.access_runtime import verified_context_id
 
         agent = get_agent_ref()
         context_id = verified_context_id(agent) if agent is not None else None
-        if context_id is None:
-            raise ValueError("A default Python environment needs a verified request. Provide env_name for deliberate reuse.")
-        return request_environment_name(context_id)
-    slug = SAFE_NAME_RE.sub("-", raw).strip(".-")
-    if not slug:
-        raise ValueError("env_name must contain a letter or number")
-    return slug[:80]
+    return resolve_python_env_slug(env_name, context_id=context_id)
 
 
 def _env_dir(env_name: str | None) -> Path:
@@ -137,19 +102,18 @@ def _env_dir(env_name: str | None) -> Path:
     return file_access.locate(root / _safe_env_name(env_name), for_write=True).path
 
 
-def _same_or_child(path: Path, parent: Path) -> bool:
-    return path == parent or parent in path.parents
-
-
 def _resolve_env_path(env_dir: Path, raw_path: str | None, *, default: str, for_write: bool = False) -> Path:
-    rendered = str(raw_path or default).strip() or default
-    candidate = Path(rendered).expanduser()
-    if not candidate.is_absolute():
-        candidate = env_dir / candidate
-    resolved = ensure_allowed_path(str(candidate), for_write=for_write)
-    if not _same_or_child(resolved, env_dir):
-        raise PermissionError(f"Python environment path is outside env root: {resolved}")
-    return resolved
+    agent = get_agent_ref()
+    return resolve_python_env_path_in_scope(
+        env_dir,
+        raw_path,
+        default=default,
+        scope=current_workspace_scope(agent),
+        layout=current_instance_layout(agent),
+        data_folders=lazy_data_folders(agent),
+        for_write=for_write,
+        shares_decided=False,
+    )
 
 
 def _relative_to_env(env_dir: Path, path: Path) -> str:
@@ -162,11 +126,6 @@ def _relative_between(from_dir: Path, target: Path) -> str:
 
 def _venv_python_rel() -> str:
     return ".venv/bin/python"
-
-
-def _is_python_command_name(raw_command: str) -> bool:
-    name = Path(raw_command).name.lower()
-    return name in PYTHON_COMMAND_NAMES or re.fullmatch(r"python\d+(?:\.\d+)?(?:\.exe)?", name) is not None
 
 
 def _resolve_command_executable(env_dir: Path, run_work_dir: Path, executable: str) -> str:
@@ -196,35 +155,8 @@ def _resolve_command_script(env_dir: Path, run_work_dir: Path, script: str) -> P
 
 
 def _prepare_python_command(env_dir: Path, *, command: str, run_work_dir: Path) -> tuple[str, dict[str, Any] | None]:
-    try:
-        tokens = shlex.split(command)
-    except ValueError as exc:
-        raise ValueError(f"Invalid python_env command syntax: {exc}") from exc
-    if not tokens:
-        raise ValueError("python_env command mode requires a Python script command.")
+    tokens, script_index = parse_python_env_command(command)
     executable = tokens[0]
-    if not _is_python_command_name(executable):
-        raise ValueError(
-            "python_env command mode only supports Python interpreter commands "
-            "that execute a .py script."
-        )
-
-    script_index: int | None = None
-    for index, token in enumerate(tokens[1:], start=1):
-        if token == "--":
-            continue
-        if token in {"-c", "-m"} or token.startswith("-c") or token.startswith("-m"):
-            raise ValueError("python_env command mode blocks inline and module execution.")
-        if token.startswith("-"):
-            if token not in PYTHON_RUN_OPTIONS:
-                raise ValueError(f"python_env command mode does not allow Python option {token!r}.")
-            continue
-        script_index = index
-        break
-
-    if script_index is None:
-        raise ValueError("python_env command mode requires a .py script file.")
-
     script_path = _resolve_command_script(env_dir, run_work_dir, tokens[script_index])
     inspection = _inspect_file_if_python(script_path, env_dir)
     tokens[0] = _resolve_command_executable(env_dir, run_work_dir, executable)
@@ -279,30 +211,6 @@ def _base_manifest(
     }
 
 
-def _normalize_packages(packages: Any) -> list[str]:
-    if packages is None or packages == "":
-        return []
-    if isinstance(packages, str):
-        return shlex.split(packages)
-    if isinstance(packages, Mapping):
-        raise ValueError("packages must be a string or list of package specifiers")
-    if isinstance(packages, Iterable):
-        return [str(item).strip() for item in packages if str(item).strip()]
-    raise ValueError("packages must be a string or list of package specifiers")
-
-
-def _normalize_args(args: Any) -> list[str]:
-    if args is None or args == "":
-        return []
-    if isinstance(args, str):
-        return shlex.split(args)
-    if isinstance(args, Mapping):
-        raise ValueError("args must be a string or list")
-    if isinstance(args, Iterable):
-        return [str(item) for item in args]
-    raise ValueError("args must be a string or list")
-
-
 def _command_result_payload(result: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "command": result.get("command"),
@@ -317,37 +225,6 @@ def _command_result_payload(result: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _attribute_name(node: ast.AST) -> str:
-    parts: list[str] = []
-    current: ast.AST | None = node
-    while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
-        current = current.value
-    if isinstance(current, ast.Name):
-        parts.append(current.id)
-    return ".".join(reversed(parts))
-
-
-def _names_closed_area(literal: str, base_dir: Path | None) -> bool:
-    """Whether a path-like string literal resolves into an area closed to agents.
-
-    Defense in depth only: the code sandbox is the boundary, and code can build
-    paths at run time. Relative literals resolve from ``base_dir``, the
-    folder the code runs in.
-    """
-
-    text = literal.strip()
-    if base_dir is None or "/" not in text or "\n" in text or len(text) > 4096:
-        return False
-    candidate = Path(text).expanduser()
-    if not candidate.is_absolute():
-        candidate = base_dir / candidate
-    try:
-        return is_protected_runtime_control_path(candidate)
-    except (OSError, ValueError):
-        return False
-
-
 def inspect_python_source(
     source: str, *, path: str | None = None, base_dir: Path | None = None
 ) -> dict[str, Any]:
@@ -356,55 +233,15 @@ def inspect_python_source(
     ``base_dir`` is the folder the code runs in; relative path literals are
     resolved from it.
     """
-    warnings: list[str] = []
-    errors: list[str] = []
-    try:
-        tree = ast.parse(source, filename=path or "<python_env>")
-    except SyntaxError as exc:
-        return {
-            "path": path,
-            "status": "error",
-            "errors": [f"SyntaxError line {exc.lineno}: {exc.msg}"],
-            "warnings": [],
-        }
 
-    imports: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imports.update(alias.name.split(".", 1)[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imports.add(node.module.split(".", 1)[0])
-        elif isinstance(node, ast.Call):
-            call_name = _attribute_name(node.func)
-            if isinstance(node.func, ast.Name) and node.func.id in RISKY_CALL_NAMES:
-                warnings.append(f"Uses dynamic or filesystem call `{node.func.id}`.")
-            elif call_name in RISKY_ATTR_CALLS:
-                warnings.append(f"Uses process/filesystem/network call `{call_name}`.")
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            literal = node.value
-            if contains_protected_runtime_control_reference(literal) or _names_closed_area(
-                literal, base_dir
-            ):
-                errors.append(
-                    "Python source references a protected runtime control path; "
-                    "use the typed staged runtime-settings workflow instead."
-                )
-            for pattern in SECRET_LITERAL_PATTERNS:
-                if pattern.search(literal):
-                    warnings.append("Contains a string literal that resembles a secret or credential.")
-                    break
-
-    risky_imports = sorted(imports.intersection(RISKY_IMPORTS))
-    if risky_imports:
-        warnings.append(f"Imports modules with filesystem, process, or network capability: {', '.join(risky_imports)}.")
-
-    deduped_warnings = list(dict.fromkeys(warnings))
-    return {
-        "path": path,
-        "status": "ok" if not errors else "error",
-        "errors": errors,
-        "warnings": deduped_warnings,
-    }
+    agent = get_agent_ref()
+    return inspect_python_source_in_scope(
+        source,
+        path=path,
+        base_dir=base_dir,
+        scope=current_workspace_scope(agent),
+        layout=current_instance_layout(agent),
+    )
 
 
 def _inspect_file_if_python(path: Path, env_dir: Path) -> dict[str, Any] | None:
@@ -680,8 +517,8 @@ def _python_env_action(
 ) -> dict[str, Any]:
     """Carry out one python_env action; its commands stop with ``tool_stop``."""
 
-    normalized_action = str(action or "").strip().lower()
-    if normalized_action not in {"create", "write_file", "inspect", "install", "run", "list", "delete"}:
+    normalized_action = normalize_python_env_action(action)
+    if normalized_action not in PYTHON_ENV_ACTIONS:
         return _tool_result("error", f"Unsupported python_env action: {action}")
 
     try:
@@ -766,7 +603,11 @@ def _python_env_in_directory(
     )
     if normalized_action == "install":
         payload = _install_packages(
-            env_dir, packages, timeout=timeout, unconfined=bool(unconfined), tool_stop=tool_stop
+            env_dir,
+            packages,
+            timeout=timeout,
+            unconfined=parse_bool_arg(unconfined, default=False),
+            tool_stop=tool_stop,
         )
     elif normalized_action == "write_file":
         file_content = content if content is not None else code
@@ -793,7 +634,7 @@ def _python_env_in_directory(
             args=args,
             work_dir=work_dir,
             timeout=timeout,
-            unconfined=bool(unconfined),
+            unconfined=parse_bool_arg(unconfined, default=False),
             tool_stop=tool_stop,
         )
 

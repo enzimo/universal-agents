@@ -44,9 +44,13 @@ from access_control.sensitive_paths import is_sensitive_path
 from runtime_hosting.execution_contracts import (
     SSHSecretRecipe,
     SSHTargetPlatform,
+    parse_ssh_secret_recipe,
     ssh_public_key_sha256_fingerprint,
 )
-from runtime_hosting.ssh_credentials import build_ssh_subprocess_env
+from runtime_hosting.ssh_credentials import (
+    FORBIDDEN_EXTRA_SECRET_FIELDS,
+    build_ssh_subprocess_env,
+)
 from runtime_hosting.ssh_network import (
     LocalAddressChecker,
     SSHHostResolver,
@@ -81,6 +85,18 @@ _TAILSCALE_TAG_RE = re.compile(r"^tag:[A-Za-z0-9][A-Za-z0-9_-]{0,62}\Z")
 _ALLOWED_TAILSCALE_PARAM_KEYS = frozenset(
     {"hostname", "advertise_tags", "ssh", "accept_routes", "accept_dns", "reset"}
 )
+SUDO_RECIPE_REQUIRED_FIELD: dict[SSHSecretRecipe, str] = {
+    SSHSecretRecipe.TAILSCALE_UP: "tailscale_auth_key",
+}
+
+
+@dataclass(frozen=True)
+class ValidatedSudoCallArgs:
+    """Normalized and validated ``run_sudo`` arguments shared by the broker and pre-tool planner."""
+
+    command: str | None
+    secret_recipe: SSHSecretRecipe | None
+    extra_secret_field: str | None
 
 
 class SSHCommandStatus(StrEnum):
@@ -557,6 +573,59 @@ def validate_sudo_secret_recipe_params(
     return validate_tailscale_up_params(params)
 
 
+def validate_sudo_call_args(
+    *,
+    command: str | None = None,
+    secret_recipe: SSHSecretRecipe | str | None = None,
+    recipe_params: Mapping[str, Any] | None = None,
+    extra_secret_field: str | None = None,
+) -> ValidatedSudoCallArgs:
+    """Normalize and validate ``run_sudo`` arguments (shared by ``SSHBroker.run_sudo`` and pre-tool checks)."""
+
+    normalized_cmd = str(command or "").strip() or None
+    normalized_extra = str(extra_secret_field or "").strip() or None
+    if isinstance(secret_recipe, SSHSecretRecipe):
+        parsed_recipe: SSHSecretRecipe | None = secret_recipe
+    else:
+        raw_recipe = str(secret_recipe or "").strip()
+        parsed_recipe = parse_ssh_secret_recipe(raw_recipe) if raw_recipe else None
+
+    if normalized_extra is not None:
+        if normalized_extra in FORBIDDEN_EXTRA_SECRET_FIELDS:
+            raise PermissionError(
+                f"Credential field {normalized_extra!r} is permanently forbidden as extra_secret_field."
+            )
+        if parsed_recipe is None:
+            raise PermissionError(
+                "Sealbox secrets are never piped to arbitrary agent-written commands. "
+                "Use an admin-approved broker secret_recipe (for example 'tailscale_up') instead."
+            )
+        expected_field = SUDO_RECIPE_REQUIRED_FIELD[parsed_recipe]
+        if normalized_extra != expected_field:
+            raise ValueError(
+                f"Secret recipe {parsed_recipe.value!r} requires field {expected_field!r}, not {normalized_extra!r}."
+            )
+
+    if parsed_recipe is not None:
+        if normalized_cmd is not None:
+            raise ValueError(
+                "Do not pass free command text together with a broker secret_recipe."
+            )
+        validate_sudo_secret_recipe_params(parsed_recipe, recipe_params)
+    elif normalized_cmd is None:
+        raise ValueError("run_sudo requires either a command or an approved secret_recipe.")
+    elif recipe_params is not None:
+        raise ValueError(
+            "recipe_params can only be used with an approved broker secret_recipe."
+        )
+
+    return ValidatedSudoCallArgs(
+        command=normalized_cmd,
+        secret_recipe=parsed_recipe,
+        extra_secret_field=normalized_extra,
+    )
+
+
 def build_sudo_secret_recipe_command(
     *,
     recipe: SSHSecretRecipe,
@@ -778,12 +847,14 @@ __all__ = [
     "MAX_BUNDLE_TOTAL_BYTES",
     "SUDO_AUTH_FAILED_MARKER",
     "SUDO_NO_TIMESTAMP_MARKER",
+    "SUDO_RECIPE_REQUIRED_FIELD",
     "TAILSCALE_BIN_MISSING_MARKER",
     "SSHBundleUploadResult",
     "SSHCommandResult",
     "SSHCommandStatus",
     "SSHHostKeyProbeResult",
     "SSHKeyEnrollResult",
+    "ValidatedSudoCallArgs",
     "build_bundle_extract_command",
     "build_key_install_command",
     "build_key_verify_command",
@@ -796,6 +867,7 @@ __all__ = [
     "host_key_verification_commands",
     "probe_ssh_host_key",
     "validate_remote_destination",
+    "validate_sudo_call_args",
     "validate_sudo_secret_recipe_params",
     "validate_tailscale_up_params",
     "validate_trusted_bin_paths",

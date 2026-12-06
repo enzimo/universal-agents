@@ -994,3 +994,540 @@ def test_bare_unparsed_command_group_is_decided_not_refused_as_a_parse_failure(t
     assert group.resolution.level is AccessLevel.FULL
     assert group.reason_code != REASON_COMMAND_LINE_REJECTED
     assert group.allowed, (group.reason_code, group.message)
+
+
+# -- F2: broker-backed fn:execution_control SSH one-time grant single-spend -------
+
+
+def _make_ssh_hook_and_gate(tmp_path: Path):
+    """Build a real Cedar hook agent + BrokerAccessGate sharing one SQLite store."""
+    from types import SimpleNamespace
+
+    from access_catalog.catalog import load_catalog
+    from custom_agents import access_runtime
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+
+    forget_task_context_keys()
+    verifier = use_broker_authority_verifier()
+    access_runtime._runtime_access.cache_clear()
+    layout = InstanceLayout(root=tmp_path / "instance")
+    layout.workspaces_dir.mkdir(parents=True, exist_ok=True)
+    (layout.workspaces_dir / "team").mkdir(parents=True, exist_ok=True)
+    (layout.workspaces_dir / "agents").mkdir(parents=True, exist_ok=True)
+    (layout.workspaces_dir / "users" / OWNER.person_id).mkdir(parents=True, exist_ok=True)
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
+    signed = signed_task_token(OWNER.person_id, team_id=TEST_TEAM, roles=OWNER.roles, root_task_id="task-ssh-1")
+    meta = SimpleNamespace(gateway_context=SimpleNamespace(task_context=signed), conversation_id="conv-ssh-1")
+    task_manager = SimpleNamespace(
+        storage_settings=storage,
+        current_task_id="task-ssh-1",
+        get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+        add_task_terminal_callback=lambda _cb: None,
+        add_task_release_callback=lambda _cb: None,
+    )
+    worker_type = "WebResearchAgent"
+    worker_id = f"agent-{worker_type}-1"
+    ua_agent = SimpleNamespace(
+        id=worker_id,
+        named_agent_type=worker_type,
+        team_id=TEST_TEAM,
+        is_team_lead=False,
+        access_role="worker",
+        authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+        task_manager=task_manager,
+        instance_root=layout.root,
+        workspace_dir=str(layout.workspaces_dir),
+        work_id=signed.bound_to.request_id,
+    )
+    repo = AccessRepository(storage)
+    cedar = CedarAccessClient(binary=str(BINARY))
+    broker_service = AccessService(store=repo, catalog=load_catalog(None), cedar=cedar, team_id=TEST_TEAM)
+    gate = BrokerAccessGate(
+        catalogs=CatalogSource(None),
+        verifier=verifier,
+        team_id=TEST_TEAM,
+        access=broker_service,
+        links=repo,
+    )
+    return storage, layout, repo, broker_service, gate, ua_agent, signed, cedar
+
+
+def _grant_one_time(
+    service: AccessService,
+    *,
+    agent_type: str,
+    work_id: str,
+    target: TargetRefV1,
+    level: AccessLevel,
+    uses: int = 1,
+) -> GrantV1:
+    from custom_messages.contracts.access_v2 import GrantLifetime
+
+    return service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEST_TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/{agent_type}"),
+            target=target,
+            level=level,
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id=work_id,
+            uses_remaining=uses,
+            for_person_id=OWNER.person_id,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=datetime.now(timezone.utc),
+        ),
+    )
+
+
+@needs_cedar
+def test_f2_ssh_one_time_grant_hook_and_broker_spend_once(tmp_path: Path) -> None:
+    """FA-01 / F2: Broker-backed fn:execution_control SSH tools spend a one-time grant once across hook + broker."""
+    from access_control.data_folders import DataFolderRegistry
+    from custom_agents.access_runtime import decide_call
+    from custom_tools.runtime_context import set_agent_ref, task_work
+    from tests.broker_access_support import forget_task_context_keys
+
+    _storage, _layout, repo, service, gate, ua_agent, signed, cedar = _make_ssh_hook_and_gate(tmp_path)
+    try:
+        base_ctx = {
+            "agent_id": ua_agent.id,
+            "named_agent_type": ua_agent.named_agent_type,
+            "team_id": TEST_TEAM,
+            "task_id": "task-ssh-1",
+            "canonical_user_id": OWNER.person_id,
+            "task_context": signed.model_dump(mode="json"),
+        }
+
+        # Case 1A: 1-use grant across open, read, and run spends once and succeeds.
+        for idx, (action, params) in enumerate(
+            (
+                ("open_execution_ssh_session", {"session_id": "sess-1"}),
+                ("read_execution_ssh_session", {"session_id": "sess-1"}),
+                ("run_execution_ssh_command", {"session_id": "sess-1", "command": "echo ok"}),
+            ),
+            start=1,
+        ):
+            grant = _grant_one_time(
+                service,
+                agent_type=ua_agent.named_agent_type,
+                work_id=ua_agent.work_id,
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.WRITE,
+                uses=1,
+            )
+            op_id = f"tool_call:ssh-1a-{idx}"
+            with task_work("task-ssh-1"):
+                set_agent_ref(ua_agent)
+                try:
+                    hook_dec = decide_call(ua_agent, action, params, operation_id=op_id)
+                    assert hook_dec is not None and hook_dec.allowed
+                    assert repo.get(grant.grant_id).uses_remaining == 0
+                    gate_res = gate.check_broker_action(
+                        MANAGER, "execution_ssh", action, params, {**base_ctx, "call_operation_id": op_id}
+                    )
+                finally:
+                    set_agent_ref(None)
+            assert gate_res.allowed, (action, gate_res.reason_code, gate_res.message)
+            assert repo.get(grant.grant_id).uses_remaining == 0
+            consumed = [e for e in repo.events(TEST_TEAM, grant_id=grant.grant_id) if e.kind == "grant_consumed"]
+            assert len(consumed) == 1
+
+        # Case 1B: 2-use grant loses exactly one use per tool call across two calls.
+        g2 = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=2,
+        )
+        for call_num, expected_left in ((1, 1), (2, 0)):
+            op_id = f"tool_call:ssh-1b-{call_num}"
+            with task_work("task-ssh-1"):
+                set_agent_ref(ua_agent)
+                try:
+                    hook_dec = decide_call(
+                        ua_agent, "open_execution_ssh_session", {"session_id": "sess-1"}, operation_id=op_id
+                    )
+                    assert hook_dec is not None and hook_dec.allowed
+                    gate_res = gate.check_broker_action(
+                        MANAGER,
+                        "execution_ssh",
+                        "open_execution_ssh_session",
+                        {"session_id": "sess-1"},
+                        {**base_ctx, "call_operation_id": op_id},
+                    )
+                finally:
+                    set_agent_ref(None)
+            assert gate_res.allowed, (call_num, gate_res.reason_code, gate_res.message)
+            assert repo.get(g2.grant_id).uses_remaining == expected_left
+            consumed = [e for e in repo.events(TEST_TEAM, grant_id=g2.grant_id) if e.kind == "grant_consumed"]
+            assert len(consumed) == call_num
+
+        # Case 1C: upload_execution_ssh_bundle with 1-use fn:execution_control + 1-use data/bundle.
+        bundle_dir = tmp_path / "data_bundle"
+        bundle_dir.mkdir()
+        (bundle_dir / "deploy.sh").write_text("echo ok\n", encoding="utf-8")
+        DataFolderRegistry(repo, TEST_TEAM).register(
+            OWNER,
+            name="bundle",
+            path=str(bundle_dir),
+            writable=False,
+            reason="test",
+            protected=(),
+            now=datetime.now(timezone.utc),
+        )
+        g_exec = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        g_folder = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/bundle"),
+            level=AccessLevel.READ,
+            uses=1,
+        )
+        op_upload = "tool_call:ssh-1c-upload"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                hook_dec = decide_call(
+                    ua_agent,
+                    "upload_execution_ssh_bundle",
+                    {
+                        "session_id": "sess-1",
+                        "paths_json": json.dumps([str(bundle_dir / "deploy.sh")]),
+                        "remote_destination": "~/deploy",
+                    },
+                    operation_id=op_upload,
+                )
+                assert hook_dec is not None and hook_dec.allowed
+                gate_res = gate.check_broker_action(
+                    MANAGER,
+                    "execution_ssh",
+                    "upload_execution_ssh_bundle",
+                    {"session_id": "sess-1", "entries": [], "remote_destination": "~/deploy"},
+                    {**base_ctx, "call_operation_id": op_upload},
+                )
+            finally:
+                set_agent_ref(None)
+        assert gate_res.allowed, (gate_res.reason_code, gate_res.message)
+        assert repo.get(g_exec.grant_id).uses_remaining == 0
+        assert repo.get(g_folder.grant_id).uses_remaining == 0
+        assert len([e for e in repo.events(TEST_TEAM, grant_id=g_exec.grant_id) if e.kind == "grant_consumed"]) == 1
+        assert len([e for e in repo.events(TEST_TEAM, grant_id=g_folder.grant_id) if e.kind == "grant_consumed"]) == 1
+
+        # Case 1D: plan_execution_ssh_target stages by calling broker probe_execution_ssh_host_key.
+        g_plan = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        op_plan = "tool_call:ssh-1d-plan"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                hook_dec = decide_call(
+                    ua_agent,
+                    "plan_execution_ssh_target",
+                    {"host": "198.51.100.10", "username": "ops", "platform": "linux"},
+                    operation_id=op_plan,
+                )
+                assert hook_dec is not None and hook_dec.allowed
+                gate_res = gate.check_broker_action(
+                    MANAGER,
+                    "execution_ssh",
+                    "probe_execution_ssh_host_key",
+                    {"host": "198.51.100.10", "port": 22},
+                    {**base_ctx, "call_operation_id": op_plan},
+                )
+            finally:
+                set_agent_ref(None)
+        assert gate_res.allowed, (gate_res.reason_code, gate_res.message)
+        assert repo.get(g_plan.grant_id).uses_remaining == 0
+    finally:
+        cedar.close()
+        forget_task_context_keys()
+
+
+@needs_cedar
+def test_f2_broker_ssh_decides_fresh_and_rejects_forged_replayed_or_mismatched_operation_ids(tmp_path: Path) -> None:
+    """F2 security invariants: blocks, revocations, levels, replays, forgeries, and cross-call/agent/task reuse."""
+    from custom_agents.access_runtime import decide_call
+    from custom_messages.contracts.access_v2 import GrantKind, GrantLifetime
+    from custom_tools.runtime_context import set_agent_ref, task_work
+    from tests.broker_access_support import forget_task_context_keys, signed_task_token
+
+    _storage, _layout, repo, service, gate, ua_agent, signed, cedar = _make_ssh_hook_and_gate(tmp_path)
+    try:
+        base_ctx = {
+            "agent_id": ua_agent.id,
+            "named_agent_type": ua_agent.named_agent_type,
+            "team_id": TEST_TEAM,
+            "task_id": "task-ssh-1",
+            "canonical_user_id": OWNER.person_id,
+            "task_context": signed.model_dump(mode="json"),
+        }
+
+        # 1. Replaying the same call_operation_id after the broker already claimed it:
+        #    - on an exhausted 1-use grant -> refused;
+        #    - on a 2-use grant (1 left) -> spends the second use normally (does not reuse held use).
+        g_replay_1 = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        op_replay_1 = "tool_call:ssh-replay-1"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                assert decide_call(ua_agent, "open_execution_ssh_session", {"session_id": "s1"}, operation_id=op_replay_1).allowed
+            finally:
+                set_agent_ref(None)
+        first_claim = gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_replay_1}
+        )
+        second_claim = gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_replay_1}
+        )
+        assert first_claim.allowed
+        assert not second_claim.allowed and second_claim.reason_code == REASON_ACCESS_DENIED
+        assert repo.get(g_replay_1.grant_id).uses_remaining == 0
+
+        g_replay_2 = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=2,
+        )
+        op_replay_2 = "tool_call:ssh-replay-2"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                assert decide_call(ua_agent, "open_execution_ssh_session", {"session_id": "s1"}, operation_id=op_replay_2).allowed
+            finally:
+                set_agent_ref(None)
+        assert gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_replay_2}
+        ).allowed
+        assert repo.get(g_replay_2.grant_id).uses_remaining == 1
+        # Second broker request reusing op_replay_2 cannot reuse the claimed use; it spends the 2nd use normally.
+        assert gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_replay_2}
+        ).allowed
+        assert repo.get(g_replay_2.grant_id).uses_remaining == 0
+        # Third request is now refused (the fallback spend did not create a reusable held use).
+        assert not gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_replay_2}
+        ).allowed
+
+        # 2. Forged call_operation_id (hook never ran):
+        #    spends the 1-use grant normally on request 1 without creating a reusable use -> request 2 refused.
+        g_forged = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        forged_ctx = {**base_ctx, "call_operation_id": "tool_call:forged-never-in-hook"}
+        assert gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, forged_ctx
+        ).allowed
+        assert repo.get(g_forged.grant_id).uses_remaining == 0
+        assert not gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, forged_ctx
+        ).allowed
+
+        # 3. Mismatched operation (local list_execution_ssh_sessions or read_execution_ssh_session -> run_execution_ssh_command),
+        #    mismatched agent_id, and mismatched task_id (work_id) cannot reuse a held use.
+        g_scope = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        op_local = "tool_call:ssh-local-list"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                assert decide_call(ua_agent, "list_execution_ssh_sessions", {}, operation_id=op_local).allowed
+            finally:
+                set_agent_ref(None)
+        # Local-only list_execution_ssh_sessions use cannot be claimed by broker open_execution_ssh_session.
+        assert not gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_local}
+        ).allowed
+        assert repo.get(g_scope.grant_id).uses_remaining == 0
+
+        g_open = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        op_open = "tool_call:ssh-open-mismatch"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                assert decide_call(ua_agent, "open_execution_ssh_session", {"session_id": "s1"}, operation_id=op_open).allowed
+            finally:
+                set_agent_ref(None)
+        # Wrong action (run instead of open) -> refused.
+        assert not gate.check_broker_action(
+            MANAGER, "execution_ssh", "run_execution_ssh_command", {"session_id": "s1", "command": "id"}, {**base_ctx, "call_operation_id": op_open}
+        ).allowed
+        # Wrong agent_id (another worker instance of same agent_type, same task) -> refused.
+        other_agent_ctx = {**base_ctx, "agent_id": "agent-WebResearchAgent-other", "call_operation_id": op_open}
+        assert not gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, other_agent_ctx
+        ).allowed
+        # Wrong task (another signed task context / work_id) -> refused.
+        other_signed = signed_task_token(OWNER.person_id, team_id=TEST_TEAM, roles=OWNER.roles, root_task_id="task-ssh-other")
+        other_task_ctx = {
+            **base_ctx,
+            "task_id": "task-ssh-other",
+            "task_context": other_signed.model_dump(mode="json"),
+            "call_operation_id": op_open,
+        }
+        assert not gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, other_task_ctx
+        ).allowed
+        # Legitimate matching call still succeeds once (none of the failed mismatches consumed or claimed it).
+        assert gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_open}
+        ).allowed
+        assert repo.get(g_open.grant_id).uses_remaining == 0
+
+        # 4. Level check: 1-use READ grant spent by read_execution_ssh_session refuses broker WRITE action.
+        g_read = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.READ,
+            uses=1,
+        )
+        op_read = "tool_call:ssh-read-only"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                assert decide_call(ua_agent, "read_execution_ssh_session", {"session_id": "s1"}, operation_id=op_read).allowed
+            finally:
+                set_agent_ref(None)
+        assert not gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_read}
+        ).allowed
+        assert gate.check_broker_action(
+            MANAGER, "execution_ssh", "read_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_read}
+        ).allowed
+        assert repo.get(g_read.grant_id).uses_remaining == 0
+
+        # 5. Mid-call revocation refuses fresh at the broker gate.
+        g_rev = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        op_rev = "tool_call:ssh-mid-revoke"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                assert decide_call(ua_agent, "open_execution_ssh_session", {"session_id": "s1"}, operation_id=op_rev).allowed
+            finally:
+                set_agent_ref(None)
+        repo.revoke(g_rev.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=datetime.now(timezone.utc))
+        revoked_res = gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_rev}
+        )
+        assert not revoked_res.allowed and revoked_res.reason_code == REASON_ACCESS_DENIED
+
+        # 6. Mid-call block refuses fresh at the broker gate.
+        _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        op_blk = "tool_call:ssh-mid-block"
+        with task_work("task-ssh-1"):
+            set_agent_ref(ua_agent)
+            try:
+                assert decide_call(ua_agent, "open_execution_ssh_session", {"session_id": "s1"}, operation_id=op_blk).allowed
+            finally:
+                set_agent_ref(None)
+        service.grant_by_person(
+            OWNER,
+            GrantV1(
+                grant_id="new",
+                team_id=TEST_TEAM,
+                kind=GrantKind.BLOCK,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/{ua_agent.named_agent_type}"),
+                target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+                created_at_utc=datetime.now(timezone.utc),
+            ),
+        )
+        blocked_res = gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, {**base_ctx, "call_operation_id": op_blk}
+        )
+        assert not blocked_res.allowed and blocked_res.reason_code == REASON_ACCESS_DENIED
+        assert "blocked" in blocked_res.message.lower()
+
+        # 7. Direct broker call without call_operation_id (no agent hook) still works normally.
+        for g in repo.for_subjects(TEST_TEAM, [SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEST_TEAM}/{ua_agent.named_agent_type}")]):
+            if g.kind is GrantKind.BLOCK:
+                repo.revoke(g.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id), at=datetime.now(timezone.utc))
+        g_direct = _grant_one_time(
+            service,
+            agent_type=ua_agent.named_agent_type,
+            work_id=ua_agent.work_id,
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
+            level=AccessLevel.WRITE,
+            uses=1,
+        )
+        direct_res = gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, base_ctx
+        )
+        assert direct_res.allowed
+        assert repo.get(g_direct.grant_id).uses_remaining == 0
+        direct_second = gate.check_broker_action(
+            MANAGER, "execution_ssh", "open_execution_ssh_session", {"session_id": "s1"}, base_ctx
+        )
+        assert not direct_second.allowed and direct_second.reason_code == REASON_ACCESS_DENIED
+    finally:
+        cedar.close()
+        forget_task_context_keys()

@@ -43,6 +43,7 @@ async def run_tool_script(code: str, tool_context: ToolContext) -> dict[str, Any
     """
 
     from custom_agents.tool_script_runtime import TOOL_SCRIPT_NAME, ScriptRefused, run_script
+    from custom_agents.tool_use_unwrap import original_tool_use_for
 
     with tracked_tool_call(tool_context, TOOL_SCRIPT_NAME) as tool_stop:
         if tool_stop is not None and tool_stop.is_requested():
@@ -50,7 +51,11 @@ async def run_tool_script(code: str, tool_context: ToolContext) -> dict[str, Any
         agent = get_agent_ref()
         if agent is None:
             return _result("error", {"error": "No agent is running this tool."})
-        parent_tool_use_id = str((getattr(tool_context, "tool_use", None) or {}).get("toolUseId") or "")
+        parent_tool_use = original_tool_use_for(
+            getattr(tool_context, "tool_use", None),
+            getattr(tool_context, "invocation_state", None),
+        )
+        parent_tool_use_id = str((parent_tool_use or {}).get("toolUseId") or "")
         try:
             run = await run_script(
                 agent,
@@ -59,6 +64,7 @@ async def run_tool_script(code: str, tool_context: ToolContext) -> dict[str, Any
                 code,
                 tool_stop=tool_stop,
                 parent_tool_use_id=parent_tool_use_id,
+                parent_tool_use=parent_tool_use,
             )
         except ScriptRefused as exc:
             return _result("error", {"error": str(exc)})
