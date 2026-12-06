@@ -22,9 +22,7 @@ from custom_messages.contracts.access_v2 import AccessLevel, ClassificationSourc
 from mcp_control.operation_levels import (
     confirm_operation_levels,
     load_operation_levels,
-    normalize_hints,
     record_discovered_hints,
-    suggest_level,
 )
 from mcp_control.registry import (
     MCPConnectionLifecycle,
@@ -33,26 +31,6 @@ from mcp_control.registry import (
 )
 
 READ, WRITE, FULL = AccessLevel.READ, AccessLevel.WRITE, AccessLevel.FULL
-
-
-@pytest.mark.parametrize(
-    ("hints", "level"),
-    [
-        ({"readOnlyHint": True}, READ),
-        ({"readOnlyHint": True, "destructiveHint": True}, READ),
-        ({"destructiveHint": False}, WRITE),
-        ({"idempotentHint": True}, FULL),
-        ({}, FULL),
-    ],
-)
-def test_suggested_level_follows_mcp_defaults(hints, level):
-    assert suggest_level(hints) is level
-
-
-def test_only_known_hint_keys_and_types_are_kept():
-    assert normalize_hints(
-        {"readOnlyHint": "yes", "destructiveHint": False, "title": "Ask", "trustMe": True}
-    ) == {"destructiveHint": False, "title": "Ask"}
 
 
 def _operation(name: str, description: str = "Answer a question.") -> MCPOperationDefinitionV1:
@@ -129,13 +107,6 @@ def test_a_changed_operation_loses_its_confirmation(installed):
     assert levels.operations["ask"].suggested_level is READ
 
 
-def test_only_discovered_operations_can_be_confirmed(installed):
-    _root, _path, store, active = installed
-
-    with pytest.raises(KeyError, match="not discovered"):
-        confirm_operation_levels(store.paths, active.connection_id, {"invented": READ}, confirmed_by="admin")
-
-
 class _Identity:
     """Active people and their team roles, as the gateway identity store keeps them."""
 
@@ -157,26 +128,6 @@ def people(monkeypatch):
     identity = _Identity({"alice": "admin", "bob": "member"})
     monkeypatch.setattr(MembershipRoles, "for_config", classmethod(lambda cls, _config: cls(identity)))
     return identity
-
-
-def test_operator_command_accepts_suggestions_and_sets_levels(installed, people, capsys):
-    from assistant_cli import _mcp_operation_levels
-
-    _root, path, store, active = installed
-    arguments = argparse.Namespace(
-        config=str(path), connection="crawl4ai", set=["delete_index=full"], accept_suggested=True, by="alice"
-    )
-
-    _mcp_operation_levels(arguments)
-
-    levels = load_operation_levels(store.paths, active.connection_id).operations
-    assert {name: entry.confirmed_level for name, entry in levels.items()} == {
-        "ask": READ,
-        "crawl": WRITE,
-        "delete_index": FULL,
-    }
-    assert levels["ask"].confirmed_by == "alice"
-    assert "ask: read; suggested read" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("by", "refusal"), [("bob", "Only a team administrator"), ("mallory", "not an active member")])

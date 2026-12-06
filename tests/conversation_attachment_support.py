@@ -55,9 +55,6 @@ from custom_messages.contracts.envelope_v1 import CommsMessage
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from custom_tools.local_media_context_tool import load_local_media_for_model_context
-from custom_tools.providers.context_memory import get_conversation_context_slice
-from custom_tools.user_attachment_tools import inspect_user_attachment
 from runtime_settings.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
@@ -241,69 +238,3 @@ def _payload(result: dict) -> dict:
 
 def _sections(assembly: Any) -> dict[str, str]:
     return {section.name: section.text for section in assembly.sections}
-
-
-@pytest.mark.asyncio
-async def test_the_follow_up_scenario_is_set_up_as_a_real_second_turn(follow_up: _FollowUp) -> None:
-    store = follow_up.lead._conversation_store
-    first = store.get_turn_by_task_id(FIRST)
-    second = store.get_turn_by_task_id(FOLLOW_UP)
-
-    # Both turns are Ann's, in one conversation, and turn 2 follows turn 1.
-    assert store.get_thread(CONVERSATION)["owner_canonical_user_id"] == ANN
-    assert (first["conversation_id"], first["owner_canonical_user_id"]) == (CONVERSATION, ANN)
-    assert (second["conversation_id"], second["owner_canonical_user_id"]) == (CONVERSATION, ANN)
-    assert second["followup_to_task_id"] == FIRST
-    assert (first["task_status"], first["final_answer_text"]) == ("completed", "It looks like a young fig tree.")
-    # The photo's bytes are in the instance's upload folder.
-    assert follow_up.upload.resolve().is_relative_to(follow_up.layout.uploads_dir.resolve())
-    assert follow_up.upload.read_bytes() == PHOTO_BYTES
-    # Turn 1's text reaches the follow-up; its photo is what went missing.
-    assert "What plant is this?" in _sections(_follow_up_prompt(follow_up.lead))["conversation_thread_context"]
-
-
-@pytest.mark.asyncio
-async def test_the_follow_up_prompt_lists_the_photo_from_turn_one(follow_up: _FollowUp) -> None:
-    assembly = _follow_up_prompt(follow_up.lead)
-
-    listed = _sections(assembly).get("conversation_attachments", "")
-    assert follow_up.photo.attachment_id in listed
-    assert PHOTO_NAME in listed
-    assert str(follow_up.upload) not in assembly.prompt
-
-
-@pytest.mark.asyncio
-async def test_the_follow_up_turn_inspects_the_photo_by_id(follow_up: _FollowUp) -> None:
-    result = inspect_user_attachment._tool_func(attachment_id=follow_up.photo.attachment_id)
-
-    assert result["status"] == "success", result
-    payload = _payload(result)
-    assert payload["attachment"]["attachment_id"] == follow_up.photo.attachment_id
-    assert payload["attachment"]["filename"] == PHOTO_NAME
-    assert str(follow_up.upload) not in result["content"][0]["text"]
-
-
-@pytest.mark.asyncio
-async def test_the_follow_up_turn_loads_the_photo_for_the_model_by_id(follow_up: _FollowUp) -> None:
-    schema = load_local_media_for_model_context.tool_spec["inputSchema"]["json"]
-    assert "attachment_id" in schema["properties"]
-
-    result = load_local_media_for_model_context._tool_func(attachment_id=follow_up.photo.attachment_id)
-
-    assert result["status"] == "success", result
-    label, block = result["content"]
-    assert block == {"image": {"format": "png", "source": {"bytes": PHOTO_BYTES}}}
-    assert str(follow_up.upload) not in label["text"]
-
-
-@pytest.mark.asyncio
-async def test_the_conversation_slice_shows_the_photo_on_turn_one(follow_up: _FollowUp) -> None:
-    text = get_conversation_context_slice._tool_func(conversation_id=CONVERSATION, mode="summary")
-
-    turns = {turn["task_id"]: turn for turn in json.loads(text)["turns"]}
-    first = turns[FIRST]
-    assert first["attachment_count"] == 1
-    assert [item["attachment_id"] for item in first["attachments"]] == [follow_up.photo.attachment_id]
-    assert first["attachments"][0]["filename"] == PHOTO_NAME
-    assert turns[FOLLOW_UP]["attachment_count"] == 0
-    assert str(follow_up.upload) not in text

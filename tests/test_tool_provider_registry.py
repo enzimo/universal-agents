@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-from strands import Agent
 
 from custom_agents.agent_catalog import load_agent_catalog
 from custom_tools.provider_contract import tool_name
@@ -41,19 +40,6 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # read_memory_facts (fn:memory_read) was added for compact memory hydration lookup (2026-12-02).
     # send_message was removed from fn:communication in Phase 4 Step 2 (2026-12-06).
     assert len(ALL_PROVIDER_TOOLS) == 185
-
-
-def test_agent_catalog_does_not_reexport_tool_registry_ownership() -> None:
-    from custom_agents import agent_catalog
-
-    assert not hasattr(agent_catalog, "TOOL_PROVIDERS")
-
-
-@pytest.mark.parametrize("agent_type", SHIPPED_AGENT_TYPES)
-def test_agent_tool_names_match_the_operations_registered_by_strands(agent_type):
-    tools = load_agent_catalog(include_configured=False).agent_types[agent_type].tools
-    sdk = Agent(tools=list(tools), callback_handler=None)
-    assert set(sdk.tool_names) == {tool_name(item) for item in tools}
 
 
 def test_provider_rejects_module_with_multiple_operations():

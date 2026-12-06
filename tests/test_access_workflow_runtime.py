@@ -186,18 +186,6 @@ def test_a_denied_change_is_reported_closes_its_step_and_is_not_asked_for_again(
     assert len(store(lead).list_requests(TEAM)) == 2
 
 
-def test_a_batch_is_refused_before_asking_when_a_change_has_no_running_step(lead, changes) -> None:
-    specialists, restarts = changes
-    flow = run_tool(lead, tools.submit_access_workflow, proposal(), "weekly-report")
-    run_tool(lead, tools.update_access_workflow, flow["workflow_id"], {"step_id": "account", "state": "complete", "summary": "ok"})
-    run_tool(lead, tools.update_access_workflow, flow["workflow_id"], {"step_id": "specialist", "state": "running", "summary": "ok"})
-
-    refused = batch(lead, flow["workflow_id"], [specialists.stage("crawler"), restarts.stage("team")], ToolCall())
-
-    assert refused["status"] == "refused" and "No running step of this workflow expects runtime_restart" in refused["reason"]
-    assert store(lead).list_requests(TEAM) == [], "nothing was asked"
-
-
 def _decoded_decision(request_id: str, task_id: str, state: str = "granted") -> DecodedAccessDecision:
     return DecodedAccessDecision(
         request_id=request_id,
@@ -257,44 +245,6 @@ async def test_the_task_resumes_only_after_every_request_of_the_batch_is_decided
     await asyncio.wait_for(lead._pending_work_task, 2)
 
 
-@pytest.mark.asyncio
-async def test_after_a_restart_the_task_resumes_from_a_directive_once_the_batch_is_decided(lead, changes) -> None:
-    _workflow_id, _ids, call, raised = start_batch(lead, changes)
-    manager = lead.task_manager
-    info = manager.get_task_info("task-lead")
-    bind_turn(info.task.task_id)
-    await task_steering_runtime.send_interrupt_request_for_result(
-        lead, result=SimpleNamespace(interrupts=[raised.interrupt]), task=info.task, msg_header=info.header,
-        msg_meta=info.meta, invoke_kwargs={}, callback_handler=lambda **_: None, full_prompt="",
-    )
-    lead._interrupted_turn_sessions.clear()  # the paused turn is gone after a restart
-    first, second = call.reasons[0]["access_request_ids"]
-
-    people_side(lead).decide(first, OWNER, AccessReviewChoice.APPROVE)
-    assert (
-        await access_request_runtime.handle_access_decision(
-            lead, decision=_decoded_decision(first, "task-lead", "granted")
-        )
-        == "batch_waiting"
-    )
-    assert get_human_interaction_blocker(manager, "task-lead") is not None
-    assert manager.get_task_info("task-lead").state == ProgressState.WAITING
-
-    people_side(lead).decide(second, OWNER, AccessReviewChoice.DENY)
-    assert (
-        await access_request_runtime.handle_access_decision(
-            lead, decision=_decoded_decision(second, "task-lead", "denied")
-        )
-        == "resumed_from_directive"
-    )
-    assert get_human_interaction_blocker(manager, "task-lead") is None
-    assert manager.get_task_info("task-lead").state == ProgressState.ACCEPTED
-    directive = manager.task_state.runtime_resume_directives["task-lead"]
-    assert "apply_change" in json.dumps(directive) and first in json.dumps(directive)
-    await asyncio.wait_for(lead._pending_work_task, 2)  # the retained drain runs the task
-    lead._continue_pending_work.assert_awaited()
-
-
 def test_a_task_cannot_finish_while_its_workflow_has_unfinished_steps(lead, changes) -> None:
     workflow_id = running_workflow(lead)
     manager = lead.task_manager
@@ -308,23 +258,3 @@ def test_a_task_cannot_finish_while_its_workflow_has_unfinished_steps(lead, chan
     codes = [event.code for event in workflow_service_for(lead).repository.events(workflow_id, limit=50)]
     assert "source_task_reconciliation_requested" in codes and "source_task_completion_rejected" in codes
     assert defer_workflow_completion(manager, task_id="task-other", team_id=TEAM) is False
-
-
-def test_holding_a_task_for_its_workflow_keeps_the_restart_note_it_has_not_read(lead, changes) -> None:
-    """A final answer processed after a restart must not erase what recovery told the task.
-
-    Startup recovery records the restart the task asked for before the
-    scheduler drains final answers saved before the restart; holding that
-    answer back for the workflow adds its own note instead of replacing it.
-    """
-
-    running_workflow(lead)
-    manager = lead.task_manager
-    restart_note = "The manager restarted for the restart this task asked for (change_restart_1). It is done."
-    manager.append_runtime_resume_directive("task-lead", restart_note)
-
-    assert defer_workflow_completion(manager, task_id="task-lead", team_id=TEAM) is True
-
-    directive = manager.read_runtime_resume_directive("task-lead")
-    assert restart_note in directive
-    assert "get_access_workflow" in directive

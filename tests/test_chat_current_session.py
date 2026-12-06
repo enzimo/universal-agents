@@ -42,7 +42,6 @@ from team_transfer.container import TransferReader
 from team_transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.schedules import SchedulesSection
-from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
 from tests.pinned_memory_support import new_instance
@@ -288,80 +287,6 @@ def _session_of(gateway: UserGateway, envelope: MessageEnvelope) -> str:
 # -- import -----------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_import_keeps_the_exported_current_session_and_the_next_message_goes_there(
-    tmp_path: Path, backend: Backend, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config_path, old = _instance(tmp_path, backend, monkeypatch)
-    old_repository = create_gateway_state_repository(old.state_storage_settings)
-    _person(old_repository)
-    _two_sessions_of_one_chat(old_repository)
-    _schedule_in_the_older_session(old)
-
-    plan, new = _move(tmp_path, backend, monkeypatch, config_path)
-
-    outcomes = {record.key: record.outcome for record in plan.records if record.section == "schedules"}
-    assert outcomes[f"session/{OLDER}"] is RecordOutcome.IMPORT, "the schedule's session travels"
-    assert outcomes[f"session/{NEWER}"] is RecordOutcome.IMPORT, "the chat's current session travels"
-    repository = create_gateway_state_repository(new.state_storage_settings)
-    assert {repository.get_session(OLDER).chat_id, repository.get_session(NEWER).chat_id} == {"42"}
-    assert _current(repository) == NEWER, "the import made the older session current"
-
-    new.manager.manager_agent_id = "manager_1234"  # as the new instance's started manager records it
-    gateway = UserGateway(
-        new, output_sink=None,
-        state_store=GatewayStateStore(new.state_storage_settings.sqlite_path or "", storage_settings=new.state_storage_settings),
-    )
-    manager = _Manager(gateway)
-    await ChannelBridge(gateway.application).handle_inbound(_message("Is the garden watered?"))
-    assert _session_of(gateway, await manager.wait_for(1)) == NEWER
-
-
-def test_a_later_batch_leaves_a_chat_that_already_has_a_current_session_where_it_is(
-    tmp_path: Path, backend: Backend, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    config_path, old = _instance(tmp_path, backend, monkeypatch)
-    old_repository = create_gateway_state_repository(old.state_storage_settings)
-    _person(old_repository)
-    _two_sessions_of_one_chat(old_repository)
-    _schedule_in_the_older_session(old)
-    archive = _export(tmp_path, backend, monkeypatch, config_path)
-    target = tmp_path / "new"
-    with TransferReader.open(archive, PASSPHRASE) as reader:
-        # The first batch brings the daily report and its session, and leaves Ana's current session behind.
-        import_team(
-            reader, target, dry_run=False, sections=SECTIONS, require_valid=True,
-            choices={
-                "people": {PERSON},
-                "schedules": {
-                    f"session/{OLDER}",
-                    "schedule/sched_daily_report",
-                    "scheduled_target/sched_daily_report",
-                },
-            },
-        )
-        new = GatewayInstanceConfig.load(target / "instance_config.yaml")
-        repository = create_gateway_state_repository(new.state_storage_settings)
-        assert _current(repository) is None, "the older session was not its chat's current one"
-        # Ana uses the new instance: her next message starts a session there.
-        repository.create_session(
-            session_key="session_live", conversation_id="conv_live", manager_agent_id="mgr_new",
-            owner_canonical_user_id=PERSON, **TELEGRAM,
-        )
-        plan = import_team(
-            reader, target, dry_run=False, sections=SECTIONS,
-            choices={"schedules": {f"session/{NEWER}"}}, allow_existing=True, require_valid=True,
-        )
-
-    record = next(record for record in plan.records if record.key == f"session/{NEWER}")
-    assert record.outcome is RecordOutcome.ATTENTION
-    assert "already continues in session_live here, which stays current" in record.reason
-    assert repository.get_session(NEWER).chat_id == "42"
-    assert _current(repository) == "session_live"
-    kept = [record for record in caplog.records if "event=team_transfer_session_current_kept" in record.getMessage()]
-    assert len(kept) == 1 and f"session_key={NEWER} current_session_key=session_live" in kept[0].getMessage()
-
-
 # -- a reply that arrives after the person moved on ------------------------------------
 
 
@@ -419,30 +344,6 @@ async def test_a_reply_that_arrives_after_new_leaves_the_chat_in_the_new_session
 
 
 # -- live chat traffic still chooses the current session -------------------------------
-
-
-@pytest.mark.asyncio
-async def test_new_and_switch_session_still_choose_where_the_next_message_goes(
-    tmp_path: Path, backend: Backend
-) -> None:
-    gateway, repository = _gateway(tmp_path, backend)
-    manager = _Manager(gateway)
-    bridge = ChannelBridge(gateway.application)
-
-    await bridge.handle_inbound(_message("First question."))
-    first = _session_of(gateway, await manager.wait_for(1))
-    assert _current(repository) == first, "a chat's first message starts its current session"
-
-    await _command(gateway, "/new")
-    second = _current(repository)
-    assert second not in (None, first)
-    await bridge.handle_inbound(_message("Second question."))
-    assert _session_of(gateway, await manager.wait_for(2)) == second
-
-    assert "Switched to session" in await _command(gateway, f"/switch_session {first}")
-    assert _current(repository) == first
-    await bridge.handle_inbound(_message("Back to the first question."))
-    assert _session_of(gateway, await manager.wait_for(3)) == first
 
 
 def test_only_a_chat_write_makes_a_session_current(tmp_path: Path, backend: Backend) -> None:

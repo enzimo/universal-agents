@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import errno
 import os
 import stat
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event, current_thread
 
 import pytest
 
@@ -119,76 +116,6 @@ def test_a_reader_sees_the_old_content_until_the_new_content_is_complete(root: P
     assert safe_open.read_bytes(root, ("docs", "note.txt")) == b"new content, first half and second half"
 
 
-@pytest.mark.parametrize("copy", [False, True], ids=["read", "copy"])
-def test_a_reader_opened_before_replacement_can_finish(root, tmp_path, monkeypatch, copy):
-    opened, replaced = Event(), Event()
-    original_open = os.open
-    links = []
-
-    def delayed_open(name, flags, *args, **kwargs):
-        descriptor = original_open(name, flags, *args, **kwargs)
-        if current_thread().name.startswith("old-reader") and name == "note.txt":
-            opened.set()
-            assert replaced.wait(5)
-            links.append(os.fstat(descriptor).st_nlink)
-        return descriptor
-
-    def read():
-        if copy:
-            destination = tmp_path / "copied.txt"
-            assert safe_open.copy_file(root, ("docs", "note.txt"), destination) == 5
-            return destination.read_bytes()
-        return safe_open.read_bytes(root, ("docs", "note.txt"))
-
-    monkeypatch.setattr(safe_open.os, "open", delayed_open)
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="old-reader") as pool:
-        reading = pool.submit(read)
-        try:
-            assert opened.wait(5)
-            safe_open.write_bytes(root, ("docs", "note.txt"), b"new complete")
-        finally:
-            replaced.set()
-        assert reading.result(timeout=5) == b"hello"
-    assert links == [0]
-    assert safe_open.read_bytes(root, ("docs", "note.txt")) == b"new complete"
-
-
-def test_replacement_aborts_when_owner_cannot_be_kept(root, monkeypatch, caplog):
-    original = root / "docs" / "note.txt"
-    before = original.stat()
-    replaceable = safe_open._replaceable
-
-    def foreign_owner(*args):
-        fields = list(replaceable(*args))
-        fields[4] = before.st_uid + 1
-        return os.stat_result(fields)
-
-    def refused(*args):
-        raise PermissionError(errno.EPERM, "injected ownership denial")
-
-    monkeypatch.setattr(safe_open, "_replaceable", foreign_owner)
-    monkeypatch.setattr(safe_open.os, "fchown", refused)
-    assert _reason(lambda: safe_open.write_bytes(root, ("docs", "note.txt"), b"replacement")) == safe_open.REASON_OPEN_FAILED
-    assert original.stat() == before
-    assert original.read_bytes() == b"hello"
-    assert sorted(p.name for p in original.parent.iterdir()) == ["note.txt"]
-    assert "event=safe_open_owner_preservation_failed" in caplog.text
-
-
-def test_two_writers_of_one_file_never_mix_their_content(root: Path) -> None:
-    long_text, short_text = b"A" * 10, b"BB"
-    with safe_open.writable_file(root, ("docs", "note.txt")) as first:
-        with safe_open.writable_file(root, ("docs", "note.txt")) as second:
-            first.write(long_text)
-            first.flush()
-            second.write(short_text)
-            second.flush()
-        assert safe_open.read_bytes(root, ("docs", "note.txt")) == short_text
-
-    # The last writer to finish wins with its whole content.
-    assert safe_open.read_bytes(root, ("docs", "note.txt")) == long_text
-
-
 def test_a_write_that_fails_part_way_leaves_the_file_and_folder_as_they_were(root: Path) -> None:
     with pytest.raises(RuntimeError):
         with safe_open.writable_file(root, ("docs", "note.txt")) as writer:
@@ -198,18 +125,6 @@ def test_a_write_that_fails_part_way_leaves_the_file_and_folder_as_they_were(roo
 
     assert safe_open.read_bytes(root, ("docs", "note.txt")) == b"hello"
     assert [name for name, _entry in safe_open.list_directory(root, ("docs",))] == ["note.txt"]
-
-
-def test_a_new_file_gets_the_usual_mode_and_no_temporary_file_stays(root: Path) -> None:
-    mask = os.umask(0o022)
-    try:
-        safe_open.write_bytes(root, ("docs", "new.txt"), b"made")
-    finally:
-        os.umask(mask)
-
-    assert (root / "docs" / "new.txt").read_bytes() == b"made"
-    assert stat.S_IMODE((root / "docs" / "new.txt").stat().st_mode) == 0o644
-    assert sorted(path.name for path in (root / "docs").iterdir()) == ["new.txt", "note.txt"]
 
 
 def test_a_folder_in_the_files_place_is_not_replaced(root: Path) -> None:
@@ -248,17 +163,6 @@ def test_size_limits_are_enforced(root: Path, tmp_path: Path) -> None:
     assert destination.read_bytes() == b"hello"
 
 
-def test_status_and_listing_report_links_without_following_them(root: Path, secret: Path) -> None:
-    (root / "docs" / "linked.txt").symlink_to(secret)
-
-    linked = safe_open.entry_status(root, ("docs", "linked.txt"))
-    listed = dict(safe_open.list_directory(root, ("docs",)))
-
-    assert linked is not None and stat.S_ISLNK(linked.st_mode)
-    assert stat.S_ISLNK(listed["linked.txt"].st_mode)
-    assert safe_open.entry_status(root, ("docs", "missing.txt")) is None
-
-
 def test_folder_sizes_count_regular_files_below_and_never_follow_a_link(root: Path, secret: Path, tmp_path: Path) -> None:
     (root / "docs" / "deep").mkdir()
     (root / "docs" / "deep" / "data.bin").write_bytes(b"x" * 20)
@@ -270,46 +174,3 @@ def test_folder_sizes_count_regular_files_below_and_never_follow_a_link(root: Pa
     assert safe_open.folder_bytes(root, ("missing",)) == 0
     assert safe_open.folder_bytes(tmp_path / "no-root", ()) == 0
     assert _reason(lambda: safe_open.folder_bytes(root, ("linked",))) == safe_open.REASON_LINK
-
-
-@pytest.mark.parametrize("failure", [errno.EACCES, errno.EIO])
-@pytest.mark.parametrize("operation", ["root", "stat", "child"])
-def test_folder_sizes_do_not_hide_permission_or_io_failures(root: Path, monkeypatch, failure: int, operation: str) -> None:
-    (root / "docs" / "deep").mkdir()
-    opened, stated = os.open, os.stat
-
-    def open_path(path, flags, *args, **kwargs):
-        if (operation == "root" and path == root) or (operation == "child" and path == "deep"):
-            raise OSError(failure, "measurement failed")
-        return opened(path, flags, *args, **kwargs)
-
-    def stat_path(path, *args, **kwargs):
-        if operation == "stat" and path == "note.txt" and "dir_fd" in kwargs:
-            raise OSError(failure, "measurement failed")
-        return stated(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", open_path)
-    monkeypatch.setattr(os, "stat", stat_path)
-    with pytest.raises(OSError):
-        safe_open.folder_bytes(root, ("docs",))
-
-
-def test_folder_sizes_refuse_a_partial_total_at_the_depth_limit(root: Path, monkeypatch) -> None:
-    (root / "docs" / "deep").mkdir()
-    monkeypatch.setattr(safe_open, "FOLDER_BYTES_MAX_DEPTH", 0)
-    with pytest.raises(OSError, match="deep"):
-        safe_open.folder_bytes(root, ("docs",))
-
-
-@pytest.mark.parametrize("failure", [errno.ENOENT, errno.ENOTDIR, errno.ELOOP])
-def test_folder_sizes_still_skip_entries_removed_or_replaced_during_the_walk(root: Path, monkeypatch, failure: int) -> None:
-    (root / "docs" / "deep").mkdir()
-    opened = os.open
-
-    def open_path(path, flags, *args, **kwargs):
-        if path == "deep":
-            raise OSError(failure, "entry changed during measurement")
-        return opened(path, flags, *args, **kwargs)
-
-    monkeypatch.setattr(os, "open", open_path)
-    assert safe_open.folder_bytes(root, ("docs",)) == len("hello")

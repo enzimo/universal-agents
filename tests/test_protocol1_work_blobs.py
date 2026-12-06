@@ -1413,7 +1413,7 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
     from custom_tools.user_attachment_tools import inspect_user_attachment
     from runtime_settings.interactive_apps import WebChatAttachmentSettings
     from tests.task_work_support import use_agent
-    from tests.test_conversation_attachments_regression import _lead
+    from tests.conversation_attachment_support import _lead
 
     # 1. Retired contracts and modules are gone.
     assert not hasattr(UserTaskAttachment, "local_path")
@@ -1555,7 +1555,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     from custom_transport.protocol1.blobs import HEADER_PERSON, HEADER_REQUEST, stat_blob
     from custom_transport.protocol1.work_blobs import sha256_unpadded
     from tests.task_work_support import use_agent
-    from tests.test_conversation_attachments_regression import _lead
+    from tests.conversation_attachment_support import _lead
 
     h = _make_harness(tmp_path)
     gw_requests = h["gw_requests"]
@@ -1851,7 +1851,7 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
     from custom_agents.agent_requests import AgentUnreachable
     from custom_transport.protocol1.work_blobs import sha256_unpadded
     from tests.task_work_support import use_agent
-    from tests.test_conversation_attachments_regression import _lead
+    from tests.conversation_attachment_support import _lead
 
     h = _make_harness(tmp_path)
     png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 64

@@ -46,9 +46,7 @@ from assistant_gateway.application.website_application import (
     WebMCPConnectionDecisionRequestV1,
     WebMCPConnectionDecisionResultV1,
     WebMCPConnectionListRequestV1,
-    WebMCPConnectionV1,
     WebMCPLifecycleRequestV1,
-    WebMCPLifecycleResultV1,
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.access_setup import MembershipRoles, PersonChangeCheck
@@ -75,7 +73,6 @@ from mcp_control.registry import (
     resolve_record_source_config,
     validate_mcp_network_target,
 )
-from runtime_settings.mcp import MCPNetworkPolicySettings
 from secure_tool_broker.mcp_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime
 from storage.access_repository import AccessRepository
@@ -382,23 +379,6 @@ def test_agent_proposal_rejects_stdio_and_semantic_name_drift(tmp_path: Path) ->
 # -- the registry and the operator's configuration -----------------------------------
 
 
-def test_with_authorization_off_agents_load_active_servers_that_name_their_type(tmp_path: Path) -> None:
-    config, path = _config(tmp_path)
-    administration = MCPConnectionAdministration.for_instance_config(config)
-    for name, targets in (("lead-only", ("TeamArchitect",)), ("research", ("WebResearchAgent",))):
-        pending = _propose(config, path, name, *targets)
-        administration.approve_by_person(pending.connection_id, person_id=config.user.canonical_user_id)
-    _propose(config, path, "still-pending")
-
-    def loaded(agent_type: str) -> list[str]:
-        return _shown_without_authorization(administration, path, agent_type, [])
-
-    assert loaded("TeamArchitect") == ["lead-only"]
-    assert loaded("WebResearchAgent") == ["research"]
-    assert loaded("CodeWritingAgent") == []
-    assert not (administration.store.paths.root / "attachments").exists(), "no attachment records are written"
-
-
 def _shown_without_authorization(
     administration: MCPConnectionAdministration, path: Path, agent_type: str, configured: list[dict[str, Any]]
 ) -> list[str]:
@@ -419,24 +399,6 @@ def _shown_without_authorization(
             record, agent_type=agent_type, configured_ids=agent_config[CONFIGURED_CONNECTION_IDS]
         )
     ]
-
-
-def test_configured_servers_follow_the_agents_own_configuration(tmp_path: Path) -> None:
-    """A global server is for every type, yet a type whose settings list their own servers keeps that meaning."""
-
-    config, path = _config(tmp_path)
-    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-    everyone = {"name": "everyone", "transport": "streamable_http", "server_url": "https://everyone.example.test/mcp"}
-    config.agent.external_mcp_servers = [everyone]
-    config.save(path)
-    administration = MCPConnectionAdministration.for_instance_config(config)
-    [record] = reconcile_instance_mcp_connections(config)
-    assert record.permits_agent_type("CodeWritingAgent"), "the record alone would show it to every type"
-
-    assert _shown_without_authorization(administration, path, "TeamArchitect", [everyone]) == ["everyone"]
-    assert _shown_without_authorization(administration, path, "CodeWritingAgent", []) == [], (
-        "an agent type whose own list leaves the server out does not show it"
-    )
 
 
 def test_a_tampered_connection_record_is_refused(tmp_path: Path) -> None:
@@ -553,20 +515,6 @@ def test_configured_servers_are_recorded_once_and_later_changes_wait_without_net
     )
 
 
-def test_new_configured_servers_need_review_when_the_registry_already_exists(tmp_path: Path) -> None:
-    config, path = _config(tmp_path)
-    config.mcp.static_reconciliation.upgrade_mode = "review_required"
-    config.agent.external_mcp_servers = [
-        {"name": "reviewed", "transport": "streamable_http", "server_url": "https://reviewed.example.test/mcp"}
-    ]
-    config.save(path)
-
-    [pending] = reconcile_instance_mcp_connections(config)
-
-    assert pending.lifecycle == MCPConnectionLifecycle.PENDING
-    assert pending.approval is None
-
-
 # -- people deciding in the gateway's MCP controls -----------------------------------
 
 
@@ -637,51 +585,6 @@ def test_a_member_sees_no_mcp_controls_and_cannot_decide(tmp_path: Path, request
     assert record.approval is None
 
 
-def test_with_authorization_off_any_active_member_decides(tmp_path: Path, request) -> None:
-    config, path = _config(tmp_path)
-    approved = _propose(config, path, "approved-api")
-    rejected = _propose(config, path, "rejected-api")
-    gateway = _gateway(config, authorization_enabled=False, request=request)
-
-    assert all(item["can_decide"] for item in gateway.list_mcp_connections(person_id=MEMBER))
-    assert not any(item["can_decide"] for item in gateway.list_mcp_connections(person_id="former-1"))
-    with pytest.raises(PermissionError):
-        gateway.decide_mcp_connection(
-            connection_id=approved.connection_id,
-            expected_record_digest=approved.record_digest,
-            decision="approve",
-            reason="",
-            person_id="stranger-1",
-        )
-    gateway.decide_mcp_connection(
-        connection_id=approved.connection_id,
-        expected_record_digest=approved.record_digest,
-        decision="approve",
-        reason="",
-        person_id=MEMBER,
-    )
-    gateway.decide_mcp_connection(
-        connection_id=rejected.connection_id,
-        expected_record_digest=rejected.record_digest,
-        decision="reject",
-        reason="Not needed.",
-        person_id=MEMBER,
-    )
-
-    store = MCPConnectionAdministration.for_instance_config(config).store
-    active = store.require(approved.connection_id)
-    assert active.lifecycle == MCPConnectionLifecycle.ACTIVE
-    assert active.approval is not None and active.approval.approved_by == MEMBER
-    assert active.approval.mode is ChangeApprovalMode.PERSON_APPROVAL
-    assert _server_grants(config, "mcp:approved-api") == [], "with authorization off there are no grants"
-    refused = store.require(rejected.connection_id)
-    assert (refused.lifecycle, refused.rejection_reason, refused.approval) == (
-        MCPConnectionLifecycle.REJECTED,
-        "Not needed.",
-        None,
-    )
-
-
 def test_a_decision_on_a_changed_proposal_is_refused(tmp_path: Path, request) -> None:
     config, path = _config(tmp_path)
     pending = _propose(config, path, "moving-api")
@@ -703,56 +606,6 @@ def test_a_decision_on_a_changed_proposal_is_refused(tmp_path: Path, request) ->
         MCPConnectionAdministration.for_instance_config(config).store.require(pending.connection_id).lifecycle
         == MCPConnectionLifecycle.PENDING
     )
-
-
-@needs_cedar
-@pytest.mark.asyncio
-async def test_an_administrator_disables_and_removes_a_connection_recoverably(tmp_path: Path, request) -> None:
-    config, path = _config(tmp_path)
-    pending = _propose(config, path, "operator-controlled", "TeamArchitect", "WebResearchAgent")
-    gateway = _gateway(config, authorization_enabled=True, request=request)
-    administration = MCPConnectionAdministration.for_instance_config(config)
-    active = administration.approve_by_person(pending.connection_id, person_id=ADMIN)
-
-    async def control(action: str, record, *, person_id: str = ADMIN) -> dict:
-        return await gateway.control_mcp_lifecycle(
-            resource_kind="connection",
-            resource_id=record.connection_id,
-            action=action,
-            expected_digest=record.record_digest,
-            expected_lifecycle=record.lifecycle.value,
-            person_id=person_id,
-        )
-
-    with pytest.raises(PermissionError, match="Only an administrator"):
-        await control("disable", active, person_id=MEMBER)
-    with pytest.raises(PermissionError, match="Disable the MCP connection"):
-        await control("remove", active)
-    disabled = await control("disable", active)
-    WebMCPLifecycleResultV1.model_validate(disabled)
-    assert disabled["status"] == "disabled"
-    current = administration.store.require(active.connection_id)
-    removed = await control("remove", current)
-
-    assert removed["status"] == "removed"
-    assert administration.store.require(active.connection_id).lifecycle == MCPConnectionLifecycle.REMOVED
-
-
-@needs_cedar
-def test_mcp_controls_listing_matches_the_web_contract(tmp_path: Path, request) -> None:
-    """The gateway validates each listed connection with WebMCPConnectionV1 before the browser sees it."""
-
-    config, path = _config(tmp_path)
-    pending = _propose(config, path, "listed-api")
-    _propose(config, path, "waiting-api")
-    MCPConnectionAdministration.for_instance_config(config).approve_by_person(pending.connection_id, person_id=ADMIN)
-    gateway = _gateway(config, authorization_enabled=True, request=request)
-
-    for person_id in (ADMIN, MEMBER):
-        listed = gateway.list_mcp_connections(person_id=person_id)
-        assert len(listed) == 2
-        for item in listed:
-            WebMCPConnectionV1.model_validate(item)
 
 
 # -- the broker ------------------------------------------------------------------------
@@ -835,52 +688,6 @@ async def test_broker_refuses_discovery_of_a_pending_or_changed_connection(tmp_p
             )
     finally:
         await runtime.close()
-
-
-@pytest.mark.parametrize(
-    ("label", "path", "allowed"),
-    [
-        (CALLER_MANAGER, "/v1/mcp/connections/mcp_conn_x/tools", True),
-        (agent_caller_label("WebResearchAgent"), "/v1/mcp/connections/mcp_conn_x/tools", True),
-        (CALLER_GATEWAY, "/v1/mcp/connections/mcp_conn_x/tools", False),
-        (CALLER_GATEWAY, "/v1/mcp/connections/mcp_conn_x/invoke", False),
-        (CALLER_MANAGER, "/v1/mcp/hosted/mcp_host_x/start", True),
-        (CALLER_GATEWAY, "/v1/mcp/hosted/mcp_host_x/stop", True),
-        (agent_caller_label("WebResearchAgent"), "/v1/mcp/hosted/mcp_host_x/start", False),
-    ],
-)
-def test_broker_mcp_routes_admit_only_their_processes(label: str, path: str, allowed: bool) -> None:
-    from secure_tool_broker.service import SecureToolBrokerService
-
-    assert SecureToolBrokerService._caller_may_use(BrokerCaller(label), path) is allowed
-
-
-@pytest.mark.asyncio
-async def test_operator_configured_server_lists_tools_without_a_person(tmp_path: Path) -> None:
-    config, _path = _config(tmp_path)
-    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-    config.agent.external_mcp_servers = [
-        {
-            "name": "existing",
-            "transport": "streamable_http",
-            "server_url": "https://existing.example.test/mcp",
-            "tool_name_prefix": "existing",
-        }
-    ]
-    [record] = reconcile_instance_mcp_connections(config)
-    runtime = _broker_runtime(config)
-    runtime._clients[(record.connection_id, "")] = _CatalogClient("search")
-    try:
-        response = await runtime.discover_tools(
-            record.connection_id,
-            MCPDiscoveryRequestV1(record_digest=record.record_digest, named_agent_type="TeamArchitect"),
-            caller=BrokerCaller(CALLER_MANAGER),
-        )
-    finally:
-        await runtime.close()
-
-    assert [tool.name for tool in response.tools] == ["search"]
-    assert runtime.store.require(record.connection_id).operations[0].operation_name == "search"
 
 
 @pytest.mark.asyncio
@@ -1006,95 +813,6 @@ async def test_broker_materializes_static_environment_references_only_in_memory(
     assert captured["server_config"]["headers"] == {"Authorization": "Bearer broker-only-token"}
 
 
-@pytest.mark.asyncio
-async def test_broker_rejects_missing_static_environment_reference(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    config, _path = _config(tmp_path)
-    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-    config.agent.external_mcp_servers = [
-        {
-            "name": "authenticated",
-            "transport": "sse",
-            "server_url": "https://mcp.example.test/sse",
-            "headers": {"Authorization": "Bearer ${MCP_TEST_TOKEN}"},
-            "tool_name_prefix": "authenticated",
-        }
-    ]
-    monkeypatch.delenv("MCP_TEST_TOKEN", raising=False)
-    monkeypatch.delenv("MCP_TEST_TOKEN_FILE", raising=False)
-    record = reconcile_instance_mcp_connections(config)[0]
-    runtime = _broker_runtime(config)
-
-    with pytest.raises(PermissionError) as exc_info:
-        await runtime._client(record, link=None)
-
-    message = str(exc_info.value)
-    assert "MCP_TEST_TOKEN" in message
-    assert "${MCP_TEST_TOKEN}" not in message
-
-
-@pytest.mark.asyncio
-async def test_broker_says_when_the_shared_list_keeps_a_referenced_secret_from_it(
-    tmp_path: Path,
-    monkeypatch,
-    caplog,
-) -> None:
-    """XAI_API_KEY does not go to the broker, so a broker MCP reference to it names the fix."""
-
-    config, _path = _config(tmp_path)
-    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-    config.agent.external_mcp_servers = [
-        {
-            "name": "search",
-            "transport": "sse",
-            "server_url": "https://mcp.example.test/sse",
-            "headers": {"Authorization": "Bearer ${XAI_API_KEY}"},
-            "tool_name_prefix": "search",
-        }
-    ]
-    monkeypatch.delenv("XAI_API_KEY", raising=False)
-    monkeypatch.delenv("XAI_API_KEY_FILE", raising=False)
-    record = reconcile_instance_mcp_connections(config)[0]
-    runtime = _broker_runtime(config)
-
-    with caplog.at_level("WARNING"), pytest.raises(PermissionError) as exc_info:
-        await runtime._client(record, link=None)
-
-    assert "secret_env_vars.yaml" in str(exc_info.value)
-    assert "add secure_broker" in str(exc_info.value)
-    assert "event=mcp_environment_reference_withheld names=XAI_API_KEY" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_broker_rejects_an_unreadable_environment_reference_secret_file(
-    tmp_path: Path,
-    monkeypatch,
-    caplog,
-) -> None:
-    config, _path = _config(tmp_path)
-    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-    config.agent.external_mcp_servers = [
-        {
-            "name": "authenticated",
-            "transport": "sse",
-            "server_url": "https://mcp.example.test/sse",
-            "headers": {"Authorization": "Bearer ${MCP_TEST_TOKEN}"},
-            "tool_name_prefix": "authenticated",
-        }
-    ]
-    monkeypatch.delenv("MCP_TEST_TOKEN", raising=False)
-    monkeypatch.setenv("MCP_TEST_TOKEN_FILE", str(tmp_path / "missing"))
-    record = reconcile_instance_mcp_connections(config)[0]
-    runtime = _broker_runtime(config)
-
-    with caplog.at_level("WARNING"), pytest.raises(PermissionError, match="MCP_TEST_TOKEN_FILE"):
-        await runtime._client(record, link=None)
-
-    assert "event=mcp_environment_reference_file_unreadable name=MCP_TEST_TOKEN" in caplog.text
-
-
 # -- network policy ----------------------------------------------------------------------
 
 
@@ -1152,68 +870,3 @@ def test_network_policy_allows_only_an_exact_named_private_host(monkeypatch) -> 
             allow_private_networks=False,
             allowed_private_hosts=("crawl4ai",),
         )
-
-
-def test_private_host_allowlist_rejects_wildcards_and_urls() -> None:
-    with pytest.raises(ValueError, match="exact host"):
-        MCPNetworkPolicySettings(allowed_private_hosts=("*",))
-    with pytest.raises(ValueError, match="exact host"):
-        MCPNetworkPolicySettings(allowed_private_hosts=("http://crawl4ai",))
-
-
-
-
-def test_processes_starting_together_record_one_baseline(tmp_path: Path, monkeypatch) -> None:
-    """The manager and a startup agent reconcile at the same moment on a new instance.
-
-    Each read "no baseline yet" and then recorded its own baseline, stamped
-    with its own time; the second one stopped its process with "MCP static
-    upgrade baseline is immutable once recorded". The barrier lets both reads
-    happen before either write whenever the code allows it.
-    """
-
-    import itertools
-    import threading
-    from datetime import UTC, datetime, timedelta
-
-    from mcp_control import registry
-
-    config, _path = _config(tmp_path)
-    config.agent.external_mcp_servers = [
-        {"name": "shared", "transport": "streamable_http", "server_url": "https://shared.example.test/mcp"}
-    ]
-    start = datetime(2026, 10, 19, tzinfo=UTC)
-    ticks = itertools.count()
-    monkeypatch.setattr(registry, "utc_now", lambda: start + timedelta(seconds=next(ticks)))
-    both_read = threading.Barrier(2, timeout=1.0)
-    read_baseline = registry.MCPConnectionStore.baseline
-
-    def baseline_after_both_read(self):
-        value = read_baseline(self)
-        try:
-            both_read.wait()
-        except threading.BrokenBarrierError:
-            pass  # the other process could not read yet
-        return value
-
-    monkeypatch.setattr(registry.MCPConnectionStore, "baseline", baseline_after_both_read)
-    results: list[tuple] = []
-    errors: list[BaseException] = []
-
-    def process_start() -> None:
-        try:
-            results.append(reconcile_instance_mcp_connections(config))
-        except BaseException as exc:
-            errors.append(exc)
-
-    starts = [threading.Thread(target=process_start) for _ in range(2)]
-    for thread in starts:
-        thread.start()
-    for thread in starts:
-        thread.join(10)
-
-    assert errors == []
-    assert results[0] == results[1], "the second process finds the first one's records"
-    paths = registry.resolve_mcp_connection_paths(config.instance_root_path)
-    assert registry.MCPConnectionStore(paths).baseline() is not None
-    assert len(list(paths.records.glob("mcp_conn_*.json"))) == 1

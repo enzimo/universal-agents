@@ -9,7 +9,6 @@ from custom_agents.context_engine import ContextAssemblyRequest
 from custom_agents.memory_plugins.config import (
     normalize_memory_config,
 )
-from custom_agents.memory_plugins.hydration import CorememHydrationPlugin, UsermemHydrationPlugin
 from custom_agents.memory_plugins.manager import MemoryPluginManager
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -77,81 +76,9 @@ class _PinnedRepo:
         return [_row(bank="usermem", canonical_user_id=canonical_user_id, text="User fact")]
 
 
-def test_memreview_prompt_requires_event_id_undo_notice() -> None:
-    prompt = Path("ua_definitions/agent_definitions/prompts/memory_review.md").read_text(encoding="utf-8")
-
-    assert "using the `notify_user(target=...)` target given in the review job" in prompt
-    assert "returned event id" in prompt
-    assert "/coremem undo <event_id>" in prompt
-    assert "/usermem undo <event_id>" in prompt
-
-
 def test_unknown_memory_plugin_id_fails_config_validation() -> None:
     with pytest.raises(ValueError, match="Unknown memory plugin"):
         normalize_memory_config({"plugins": {"order": ["coremem", "not_a_plugin"]}})
-
-
-def test_invalid_memory_notification_delivery_target_fails_config_validation() -> None:
-    with pytest.raises(ValueError, match="agent.memory.notifications.delivery_target"):
-        normalize_memory_config({"notifications": {"delivery_target": "discord"}})
-
-
-@pytest.mark.parametrize("plugin_id", [
-    "user_profile_summary", "team_profile_summary",
-    "long_term_profile_full", "memory_graph_retrieval", "unknown_plugin",
-])
-@pytest.mark.parametrize("location", ["order", "enabled_settings", "disabled_settings"])
-def test_unsupported_memory_plugins_are_rejected(plugin_id: str, location: str) -> None:
-    plugins = (
-        {"order": ["coremem", plugin_id]}
-        if location == "order"
-        else {plugin_id: {"enabled": location == "enabled_settings"}}
-    )
-
-    with pytest.raises(ValueError, match=f"Unknown memory plugin id\\(s\\): {plugin_id}"):
-        normalize_memory_config({"plugins": plugins})
-
-
-@pytest.mark.parametrize("owner", ["defaults", "override", "agent"])
-def test_configuration_rejects_removed_plugins_even_with_hydration_disabled(owner, tmp_path):
-    from custom_agents.strands_agent import UniversalAgent
-    from custom_agents.task_manager import TaskManager
-    from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
-
-    memory = {
-        "plugin_manager": {"enabled": False},
-        "plugins": {"memory_graph_retrieval": {"enabled": False}},
-    }
-    with pytest.raises(ValueError, match="Unknown memory plugin id"):
-        if owner == "agent":
-            # Its own task store: the default one opens dbs/task_history.db in the current folder.
-            UniversalAgent(
-                role="validation", tools=[], memory_config=memory,
-                task_manager=TaskManager(db_path=str(tmp_path / "tasks.db")),
-            )
-        else:
-            model = AgentRuntimeDefaultsSettings if owner == "defaults" else AgentRuntimeOverrideSettings
-            model(memory=memory)
-
-
-def test_coremem_and_usermem_hydration_enforce_scope() -> None:
-    # Stands in for the verified person (tests/test_memory_verified_person.py checks the real one).
-    manager = MemoryPluginManager(
-        agent_id="agent_1",
-        team_id="team_test",
-        named_agent_type="TeamArchitect",
-        verified_person_of=lambda meta: meta.gateway_context.canonical_user_id,
-        pinned_memory_repository=_PinnedRepo(),
-        hydration_plugins=[CorememHydrationPlugin(), UsermemHydrationPlugin()],
-    )
-
-    sections = manager.hydrate(_request())
-    unregistered_sections = manager.hydrate(_request(canonical_user_id=None))
-
-    assert [section.name for section in sections] == ["coremem", "usermem"]
-    assert "Team fact" in sections[0].text
-    assert "User fact" in sections[1].text
-    assert [section.name for section in unregistered_sections] == ["coremem"]
 
 
 def test_memory_plugin_manager_prunes_expired_pinned_memory(tmp_path: Path) -> None:

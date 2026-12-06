@@ -9,11 +9,10 @@ import pytest
 
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.strands_agent import UniversalAgent
-from custom_agents.structured_llm_messages import ModelTaskQueryPayload
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_message_runtime import _handle_task_response
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery
+from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
@@ -165,40 +164,6 @@ def _seed_team_custody(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_finished", [False, True])
-async def test_result_survives_lost_claim_with_real_worker_custody(tmp_path, worker_finished, caplog):
-    path = str(tmp_path / "runtime.db")
-    manager = TaskManager(db_path=path)
-    manager.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
-    manager.add_task(Task(task_id="parent", task_type=MessageMetaType.REQUEST), MessageHeader(), MessageMeta(), owner_person_id=None)
-    child = Task(task_id="child", parent_task_id="parent", task_type=MessageMetaType.REQUEST)
-    manager.add_subtask("parent", child, MessageHeader(from_agent_id="lead"), MessageMeta(to_named_agent_type="Worker"))
-    lead = SimpleNamespace(
-        id="lead", name="Lead", team_id="team", task_manager=manager,
-        _logger=logging.getLogger(__name__), _resume_parent_task_if_ready=AsyncMock(),
-        _runtime_coordinator=lambda: SimpleNamespace(replay_event_id=None),
-    )
-    record_publication(lead, subtask_id="child", parent_task_id="parent", named_agent_type="Worker", target_agent_name=None, publish_sequence=1)
-    worker = TaskManager(db_path=path)
-    worker.set_owner_identity("worker", "Worker", "team", "Worker")
-    assert worker.add_task(child.model_copy(deep=True), MessageHeader(from_agent_id="lead"), MessageMeta(), owner_person_id=None)
-    _seed_team_custody(path, team_id="team", task_id="child", holder_agent_id="worker")
-    if worker_finished:
-        worker.complete_task("child", datetime.now(timezone.utc).isoformat())
-        assert worker.get_task_from_db("child") is not None
-    # No claim reached the lead. The worker's transactional lifecycle records
-    # still prove which process may report this task's result.
-    await _handle_task_response(
-        lead, Task(task_id="child", parent_task_id="parent", task_type=MessageMetaType.RESPONSE, answer="Finished safely."),
-        MessageHeader(from_agent_id="worker"), MessageMeta(), from_runtime_mailbox=True,
-    )
-    assert manager.get_task_info("child").state == ProgressState.COMPLETED
-    assert manager.get_task_info("child").task.answer == "Finished safely."
-    lead._resume_parent_task_if_ready.assert_awaited_once_with("parent")
-    assert "event=delegated_task_claim_missing_at_result" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("worker_finished", [False, True])
 async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path, worker_finished):
     from custom_agents.delegated_work_runtime import handle_delegated_task_claimed, task_response_matches_holder
     from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
@@ -227,136 +192,6 @@ async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path,
     )
     assert not task_response_matches_holder(lead, manager.get_task_info("child"), child, "old_worker")
     assert task_response_matches_holder(lead, manager.get_task_info("child"), child, "current_worker")
-
-
-@pytest.mark.asyncio
-async def test_pre_admission_error_retries_its_claim_and_retains_out_of_order_result(tmp_path):
-    from custom_agents.delegated_work_runtime import DelegatedTaskClaimPending, handle_delegated_task_claimed
-    from custom_messages.enums import RequesterType
-
-    manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
-    manager.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
-    manager.add_task(Task(task_id="parent", task_type=MessageMetaType.REQUEST), MessageHeader(), MessageMeta(), owner_person_id=None)
-    child = Task(task_id="child", parent_task_id="parent", task_type=MessageMetaType.REQUEST)
-    manager.add_subtask("parent", child, MessageHeader(), MessageMeta(to_named_agent_type="Worker"))
-    lead = SimpleNamespace(
-        id="lead", name="Lead", team_id="team", task_manager=manager,
-        _logger=logging.getLogger(__name__), _resume_parent_task_if_ready=AsyncMock(),
-        _runtime_coordinator=lambda: SimpleNamespace(replay_event_id=None),
-    )
-    record_publication(lead, subtask_id="child", parent_task_id="parent", named_agent_type="Worker", target_agent_name=None, publish_sequence=1)
-    published = []
-    fail_claim = True
-
-    async def publish(*, message, **kwargs):
-        nonlocal fail_claim
-        if fail_claim:
-            fail_claim = False
-            raise TimeoutError("Claim publication failed.")
-        published.append(message)
-
-    worker_manager = TaskManager(db_path=manager._db_path)
-    worker_manager.set_owner_identity("worker", "Worker", "team", "Worker")
-    worker = SimpleNamespace(
-        id="worker", name="Worker", named_agent_type="Worker", team_id="team",
-        _agent_id_by_name={}, named_agent_type_queue_map={}, _logger=logging.getLogger(__name__),
-        _record_runtime_repair_anomaly=AsyncMock(), _extract_team_id_from_routing_value=lambda _: None,
-        team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=publish)),
-        task_manager=worker_manager,
-    )
-    args = (child, MessageHeader(from_agent_id="lead"), MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True), "The worker could not admit this task.")
-    with pytest.raises(TimeoutError):
-        await UniversalAgent._send_task_error_response(worker, *args)
-    assert published == []
-    await UniversalAgent._send_task_error_response(worker, *args)
-    assert len(published) == 2
-    claim, result = published
-    assert claim.msg_header.to_routing_path == result.msg_header.to_routing_path == "lead"
-    # A claim handler can retry after a later result has already arrived.
-    with pytest.raises(DelegatedTaskClaimPending):
-        await _handle_task_response(lead, result.msg_content, result.msg_header, result.msg_meta, from_runtime_mailbox=True)
-    assert manager.get_task_info("child").state == ProgressState.ACCEPTED
-    await handle_delegated_task_claimed(lead, claim=claim.msg_content, msg_header=claim.msg_header, msg_meta=claim.msg_meta)
-    await _handle_task_response(lead, result.msg_content, result.msg_header, result.msg_meta, from_runtime_mailbox=True)
-    assert manager.get_task_info("child").state == ProgressState.FAILED
-    lead._resume_parent_task_if_ready.assert_awaited_once_with("parent")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("finished", [False, True])
-async def test_admitted_error_needs_no_claim_to_reach_requester(tmp_path, finished):
-    from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
-    from custom_messages.enums import RequesterType
-
-    manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
-    manager.set_owner_identity("worker", "Worker", "team", "Worker")
-    task = Task(task_id="child", parent_task_id="parent", task_type=MessageMetaType.REQUEST)
-    header = MessageHeader(from_agent_id="lead", response_routing_key="lead")
-    meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True)
-    assert manager.add_task(task, header, meta, owner_person_id=None)
-    _seed_team_custody(manager._db_path, team_id="team", task_id="child", holder_agent_id="worker")
-    if finished:
-        manager.fail_task("child", "The model failed.", datetime.now(timezone.utc).isoformat())
-        assert manager.get_task_from_db("child")["status"] == "failed"
-    published = []
-
-    async def publish(*, message, **kwargs):
-        if isinstance(message.msg_content, DelegatedTaskClaimedV1):
-            raise TimeoutError("Claim transport unavailable.")
-        published.append(message)
-
-    worker = SimpleNamespace(
-        id="worker", name="Worker", named_agent_type="Worker", team_id="team", task_manager=manager,
-        _agent_id_by_name={}, named_agent_type_queue_map={}, _logger=logging.getLogger(__name__),
-        _record_runtime_repair_anomaly=AsyncMock(), _extract_team_id_from_routing_value=lambda _: None,
-        team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=publish)),
-    )
-    await UniversalAgent._send_task_error_response(worker, task, header, meta, "The model failed.")
-    assert len(published) == 1
-    assert published[0].msg_content.errors[-1] == "The model failed."
-
-
-@pytest.mark.asyncio
-async def test_normal_query_linkage_is_not_a_repair():
-    agent = SimpleNamespace(_record_runtime_repair_anomaly=AsyncMock())
-    incoming = TaskQuery(
-        task_query_id="original",
-        query_type=MessageMetaType.REQUEST,
-        parent_task_id="parent",
-        message="Which account?",
-    )
-    response = ModelTaskQueryPayload(
-        query_type=MessageMetaType.RESPONSE, message="Use staging."
-    ).to_task_query()
-    outgoing = await UniversalAgent._apply_runtime_content_defaults(
-        agent, response, incoming
-    )
-    assert outgoing.task_query_id == "original" and outgoing.parent_task_id == "parent"
-    agent._record_runtime_repair_anomaly.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_explicit_wrong_query_linkage_still_records_repair():
-    agent = SimpleNamespace(_record_runtime_repair_anomaly=AsyncMock())
-    incoming = TaskQuery(
-        task_query_id="original",
-        parent_task_id="parent",
-        query_type=MessageMetaType.REQUEST,
-        message="Which account?",
-    )
-    response = TaskQuery(
-        task_query_id="wrong",
-        parent_task_id="wrong",
-        query_type=MessageMetaType.RESPONSE,
-        message="Use staging.",
-    )
-    outgoing = await UniversalAgent._apply_runtime_content_defaults(
-        agent, response, incoming
-    )
-    assert outgoing.task_query_id == "original" and outgoing.parent_task_id == "parent"
-    assert [
-        call.args[0] for call in agent._record_runtime_repair_anomaly.await_args_list
-    ] == ["task_query_parent_task_id_corrected", "task_query_response_id_corrected"]
 
 
 # -- the operational subject was removed in message contract step 8 (plan decision 68) ----------

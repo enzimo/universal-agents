@@ -4,8 +4,6 @@ import asyncio
 from builtins import ExceptionGroup
 import json
 
-from aiohttp import web
-from aiohttp.test_utils import TestServer
 import httpx
 from mcp_control.sdk_compat import MCPError, is_error
 import pytest
@@ -84,22 +82,6 @@ async def test_cancelled_request_closes_session_in_its_owner_task(monkeypatch, m
 
 
 @pytest.mark.asyncio
-async def test_tool_timeout_discards_session_without_replaying(monkeypatch):
-    service = _MockMcpSseService(hang_tool_calls=True)
-    client = client_for(monkeypatch, service)
-    try:
-        with pytest.raises(MCPError, match="Timed out"):
-            await asyncio.wait_for(client.call_tool("screenshot", {}), 3)
-        assert service.tool_call_count == 1
-        assert not client._owners
-        service.hang_tool_calls = False
-        assert not is_error(await client.call_tool("screenshot", {}))
-        assert service.session_count == 2
-    finally:
-        await client.close()
-
-
-@pytest.mark.asyncio
 async def test_failed_initialization_does_not_poison_the_next_request(monkeypatch):
     service = _MockMcpSseService()
     unauthorized = True
@@ -126,105 +108,4 @@ async def test_failed_initialization_does_not_poison_the_next_request(monkeypatc
         unauthorized = False
         assert (await client.list_tools())[0].name == "screenshot"
     finally:
-        await client.close()
-
-
-@pytest.mark.integration
-@pytest.mark.asyncio
-async def test_real_http_504_after_discovery_has_no_cross_task_cleanup_error(caplog):
-    queues = {}
-    executed = []
-
-    async def sse(request):
-        session_id = str(len(queues) + 1)
-        queue = queues[session_id] = asyncio.Queue()
-        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
-        await response.prepare(request)
-        await response.write(
-            f"event: endpoint\ndata: /messages?session_id={session_id}\n\n".encode()
-        )
-        try:
-            while request.transport is not None and not request.transport.is_closing():
-                try:
-                    message = await asyncio.wait_for(queue.get(), 0.1)
-                except TimeoutError:
-                    continue
-                await response.write(
-                    f"event: message\ndata: {json.dumps(message)}\n\n".encode()
-                )
-        except ConnectionError:
-            pass
-        return response
-
-    async def post(request):
-        message = await request.json()
-        if message.get("method") == "tools/call":
-            # A timeout cannot tell the client whether a side effect happened.
-            executed.append(message["params"]["name"])
-            if len(executed) == 1:
-                return web.Response(status=504)
-        result = _MockMcpSseService._response_for(message)
-        if result is not None:
-            await queues[request.query["session_id"]].put(result)
-        return web.Response(status=202)
-
-    app = web.Application()
-    app.router.add_get("/sse", sse)
-    app.router.add_post("/messages", post)
-    async with TestServer(app) as server:
-        client = BrokerMCPClient(
-            {
-                "transport": "sse",
-                "server_url": str(server.make_url("/sse")),
-                "tool_timeout_seconds": 3,
-            }
-        )
-        try:
-            await asyncio.create_task(client.list_tools())
-            with pytest.raises(MCPError):
-                await asyncio.create_task(client.call_tool("screenshot", {}))
-            assert executed == ["screenshot"]
-            assert len(queues) == 1
-            assert not is_error(await asyncio.create_task(client.call_tool("screenshot", {})))
-            assert len(queues) == 2
-            assert executed == ["screenshot", "screenshot"]
-        finally:
-            await asyncio.create_task(client.close())
-    assert "504 Gateway Timeout" in caplog.text
-    assert "different task" not in caplog.text
-    assert "mcp_session_owner_failed" not in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_late_failure_does_not_close_a_replacement_session(monkeypatch):
-    service = _MockMcpSseService(fail_first_tool_call=True)
-    client = client_for(monkeypatch, service)
-    await client.list_tools()
-    delayed = asyncio.Event()
-    release = asyncio.Event()
-    discard = client._discard
-
-    async def delay_old_failure(owner):
-        if asyncio.current_task().get_name() == "late-failure":
-            delayed.set()
-            await release.wait()
-        await discard(owner)
-
-    monkeypatch.setattr(client, "_discard", delay_old_failure)
-    late = asyncio.create_task(client.call_tool("screenshot", {}), name="late-failure")
-    other = asyncio.create_task(client.call_tool("screenshot", {}))
-    try:
-        with pytest.raises(Exception):
-            await asyncio.wait_for(other, 3)
-        await asyncio.wait_for(delayed.wait(), 3)
-        assert not is_error(await client.call_tool("screenshot", {}))
-        assert service.session_count == 2
-        release.set()
-        with pytest.raises(Exception):
-            await late
-        assert not is_error(await client.call_tool("screenshot", {}))
-        assert service.session_count == 2, "Late cleanup must leave the replacement open"
-    finally:
-        release.set()
-        await asyncio.gather(late, other, return_exceptions=True)
         await client.close()

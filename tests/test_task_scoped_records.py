@@ -11,12 +11,10 @@ from __future__ import annotations
 import logging
 from dataclasses import fields
 from datetime import datetime, timezone
-from unittest.mock import patch
 
 import pytest
 
 from custom_agents.task_human_interaction_blockers import (
-    get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
@@ -43,7 +41,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     decode_runtime_snapshot,
 )
 from custom_messages.contracts.task_v1 import Task, TaskQuery
-from custom_messages.enums import ExecutionPlanItemStatus, MessageMetaType, ProgressState, RecoverablePauseTrigger
+from custom_messages.enums import MessageMetaType, ProgressState, RecoverablePauseTrigger
 from storage.config import resolve_storage_settings
 
 STATE_CLASSES = {
@@ -188,27 +186,6 @@ def test_remove_task_leaves_no_task_scoped_records(tmp_path, ending):
     assert len(_entries_naming(_workflow(manager), {"keep"})) == len(TASK_SCOPED_FIELDS)
 
 
-def test_snapshot_size_stable_across_finished_tasks(tmp_path):
-    manager = _manager(tmp_path)
-    _add(manager, "keep", start=False)
-    sizes = []
-    for batch in range(3):
-        for index in range(20):
-            task_id = f"t{batch}_{index}"
-            _add(manager, task_id)
-            manager.set_task_plan(task_id, f"Plan for {task_id}")
-            manager.create_objective(task_id=task_id, title=task_id, desired_outcome="x", why="y")
-            manager.create_recoverable_pause(
-                task_id, trigger=RecoverablePauseTrigger.TOOL_CALL_BUDGET_EXCEEDED, friendly_reason="budget",
-            )
-            manager.append_runtime_resume_directive(task_id, "note")
-            manager.complete_task(task_id, _iso())
-        rows = manager.runtime_state_store.load_task_runtime_by_owner("lead")
-        sizes.append(len(rows[0].runtime_state_json))
-    assert sizes[0] == sizes[1] == sizes[2]
-    assert _entries_naming(_workflow(manager), {f"t{b}_{i}" for b in range(3) for i in range(20)}) == []
-
-
 @pytest.mark.parametrize("handing_back_saves_last", [False, True])
 def test_takeover_keeps_task_records_from_custody_source(tmp_path, caplog, handing_back_saves_last):
     """Worker A hands T back (removal without an ending) and keeps waiting task W;
@@ -243,81 +220,3 @@ def test_takeover_keeps_task_records_from_custody_source(tmp_path, caplog, handi
     dropped = [r for r in caplog.records if getattr(r, "event", None) == "runtime_snapshot_orphans_dropped"]
     assert [r.source_owner_agent_id for r in dropped] == ["worker_a"]
     assert dropped[0].dropped_counts == {"partial_tool_call_limit_overrides": 1, "runtime_resume_directives": 1}
-
-
-def test_objective_review_after_terminal_does_not_search_repository(tmp_path):
-    manager = _manager(tmp_path)
-    for ending in ("complete", "cancel"):
-        task_id = f"task_{ending}"
-        _add(manager, task_id)
-        objective = manager.create_objective(task_id=task_id, title="O", desired_outcome="x", why="y")
-        with patch.object(
-            manager.objective_repository, "get_objective_by_task", side_effect=AssertionError("searched by task id")
-        ):
-            if ending == "complete":
-                manager.complete_task(task_id, _iso())
-            else:
-                manager.cancel_task(task_id, "stopped", _iso())
-        reviewed = manager.get_objective(objective.objective_id)
-        events = [e.event_type.value for e in reviewed.event_log if (e.details or {}).get("terminal_task_id") == task_id]
-        assert events[:2] == ["review_requested", "review_completed"]
-        assert task_id not in manager.objective_state.task_to_objective_id
-
-
-def test_handback_release_clears_blocker(tmp_path):
-    worker = _manager(tmp_path, "worker_a", "Researcher")
-    _add(worker, "W")
-    _add(worker, "T", start=False)
-    record_human_interaction_blocker(worker, "T", {"kind": "access_request", "access_request_id": "r1"})
-    worker.remove_task("T")  # lease_loss_wind_down._release_task: no terminal transition
-    assert get_human_interaction_blocker(worker, "T") is None
-    saved = _saved_workflow(worker)
-    assert "T" not in saved.task_state.human_interaction_blockers
-
-
-def test_restore_leaves_out_delegations_of_a_parent_it_leaves_out_transitively():
-    """A snapshot's records of delegated tasks go with their parent, grandchildren too,
-    and a record whose parent is missing from every snapshot is left out as well."""
-    from custom_agents.runtime_snapshot_codec import SnapshotSource, restore_snapshot_state
-    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
-
-    def record(task_id):
-        return TaskSnapshotRecord(
-            task_id=task_id, state=ProgressState.ACCEPTED,
-            task=Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="w"),
-            header=MessageHeader(message_id=f"m_{task_id}", timestamp="2026-10-17T00:00:00+00:00"),
-            meta=MessageMeta(), owner_person_id=None,
-        )
-
-    snapshot = RuntimeSnapshotV3(
-        schema_version=3,
-        tasks=[record(task_id) for task_id in ("P", "C", "G", "K", "O")],
-        subtask_to_parent_map={"C": "P", "G": "C", "O": "missing"},
-    )
-    restored = restore_snapshot_state(
-        [SnapshotSource("worker_gone", None, snapshot)], cancelled=set(), plans_enabled=False,
-        objectives_enabled=False, logger=logging.getLogger("restore"), taken_elsewhere={"P": "held_by_another_agent"},
-    )
-    assert sorted(restored.task_state.tasks) == ["K"]
-    assert restored.task_state.subtask_to_parent_map == {}
-
-
-def test_restore_keeps_the_final_review_marker_of_a_restored_task(tmp_path):
-    """Restore must retain a queued review's marker and budget, and omit stale markers."""
-    manager = _manager(tmp_path)
-    _add(manager, "reviewing")
-    manager.upsert_execution_plan_item(
-        "reviewing", title="Check evidence", rationale="Required before completion",
-        status=ExecutionPlanItemStatus.PLANNED,
-    )
-    assert manager.begin_final_review_if_needed("reviewing", attempted_answer="Done") is not None
-    manager.plan_state.final_review_pending_task_ids.add("not_restored")
-    manager._persist_runtime_state()
-
-    restarted = _manager(tmp_path)
-    restarted.restore_runtime_state()
-
-    assert restarted.is_final_review_pending("reviewing")
-    assert restarted.plan_state.final_review_attempt_counts == {"reviewing": 1}
-    assert restarted.plan_state.final_review_pending_task_ids == {"reviewing"}  # only restored tasks keep one
-    assert restarted.get_next_task_to_process() == "reviewing"

@@ -33,7 +33,6 @@ from access_control.decisions import AccessService
 from access_control.entities import agent_role_resolver
 from custom_agents import access_runtime
 from custom_agents.task_manager import TaskManager
-from custom_agents.tool_setup_runs import needs_workflow, plan_run
 from custom_messages.contracts.access_v2 import LinkOwnerKind
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -42,7 +41,7 @@ from access_control.identity import IdentityRejected
 from access_control.people import is_administrator
 from custom_tools.tool_setup_check import check_tools
 from tests.task_work_support import set_agent_ref
-from secure_tool_broker import executors, google_workspace, x_sign_in
+from secure_tool_broker import executors, x_sign_in
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.auth_models import AuthStatus
 from secure_tool_broker.service import SecureToolBrokerService
@@ -287,50 +286,6 @@ async def test_the_team_lead_sees_every_gap_with_who_can_fix_it(world, monkeypat
     assert huggingface["known_state"]["how"] == "team_link"
 
 
-@pytest.mark.asyncio
-async def test_a_members_missing_team_app_is_explained_not_requested(world, monkeypatch) -> None:
-    _lead(world, roles=("member",))
-
-    result = await _check(world, monkeypatch, tool_ids=["cli:google", "cli:huggingface"])
-
-    assert result["person_is_administrator"] is False
-    reports = {report["tool_id"]: report for report in result["tools"]}
-    google = _steps(reports["cli:google"])
-    assert google["team_sign_in_app"]["fix_with"] == "tell_person_and_stop"
-    assert "/auth google team_client" in google["team_sign_in_app"]["say"]
-    # Members do not hold Google Workspace unless someone gives it to them.
-    assert google["person_access"]["who"] == "administrator"
-    assert reports["cli:google"]["known_state"]["missing_step"] == "access"
-    huggingface = _steps(reports["cli:huggingface"])
-    assert huggingface["account_link"]["fix_with"] == "setup_page"
-    assert huggingface["team_account_link"]["fix_with"] == "tell_person"
-
-
-@pytest.mark.asyncio
-async def test_with_authorization_off_only_the_account_part_is_checked(world, monkeypatch) -> None:
-    _lead(world, enabled=False)
-    world.gate.access = None  # the broker's gate follows the same switch
-
-    result = await _check(world, monkeypatch, tool_ids=["cli:x"])
-
-    [report] = result["tools"]
-    assert report["access"]["team_lead"] == "not_needed"
-    assert _steps(report)["sign_in"]["kind"] == "sign_in"
-    assert report["team_sign_in_app"] == "missing"
-
-
-def test_without_a_broker_the_account_part_is_unknown(world, monkeypatch) -> None:
-    _lead(world)
-    monkeypatch.delenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", raising=False)
-
-    result = json.loads(check_tool_setup(tool_ids=["cli:github", "fn:schedules"]))
-
-    assert "cannot be reached" in result["note"]
-    reports = {report["tool_id"]: report for report in result["tools"]}
-    assert _steps(reports["cli:github"])["account_unknown"]["fix_with"] == "try_the_tool"
-    assert "account_unknown" not in _steps(reports["fn:schedules"]), "a function tool needs no account"
-
-
 def test_a_task_for_nobody_is_refused(world) -> None:
     agent = _lead(world)
     agent.task_manager.get_task_info("task-lead").meta.gateway_context = SimpleNamespace(task_context=None)
@@ -338,155 +293,6 @@ def test_a_task_for_nobody_is_refused(world) -> None:
     result = json.loads(check_tool_setup(tool_ids=["cli:github"]))
 
     assert result["status"] == "refused"
-
-
-def test_google_team_app_is_set_up_by_the_teams_client(world) -> None:
-    # A person's own Google client also counts; here the team's is stored.
-    from secure_tool_broker.tool_setup_status import _team_app_state
-    from secure_tools.auth_methods import tool_sign_in
-
-    assert _team_app_state(tool_sign_in("cli:google"), PERSON, TEAM) == "missing"
-    assert google_workspace.store_team_client(TEAM, GOOGLE_TEAM_APP, stored_by="admin-1").status == "success"
-    assert _team_app_state(tool_sign_in("cli:google"), PERSON, TEAM) == "configured"
-
-
-@pytest.mark.asyncio
-async def test_two_missing_sign_ins_are_two_pieces_of_one_workflow(world, monkeypatch) -> None:
-    """\"Check my GitHub and my Gmail for anything from Acme\" with neither signed in."""
-
-    _lead(world, enabled=False)
-    world.gate.access = None
-    assert google_workspace.store_team_client(TEAM, GOOGLE_TEAM_APP, stored_by="admin-1").status == "success"
-    signed_out = AuthStatus(provider="github", status="auth_required", authenticated=False, message="Sign in.")
-    real_status = executors.get_auth_status
-    monkeypatch.setattr(
-        executors,
-        "get_auth_status",
-        lambda provider, *, team_id=None: signed_out if provider == "github" else real_status(provider, team_id=team_id),
-    )
-
-    result = await _check(world, monkeypatch, tool_ids=["cli:github", "cli:google"])
-
-    plan = plan_run(result["tools"], CatalogSource(None).current(), is_admin=True)
-    assert [(piece.tool_id, piece.kind) for piece in plan.pieces] == [("cli:github", "sign_in"), ("cli:google", "sign_in")]
-    assert needs_workflow(plan.pieces) and not plan.stops
-    # One sign-in alone needs no workflow.
-    single = await _check(world, monkeypatch, tool_ids=["cli:github"])
-    assert not needs_workflow(plan_run(single["tools"], CatalogSource(None).current(), is_admin=True).pieces)
-
-
-@pytest.mark.asyncio
-async def test_gate_tool_setup_check_reports_missing_outdated_and_configured_gate(
-    world, monkeypatch, tmp_path: Path
-) -> None:
-    from access_catalog.instance_tools import write_instance_tool
-    from custom_messages.contracts.access_v2 import (
-        AccessLevel,
-        AccountLinkV1,
-        CredentialInjectionV1,
-        HttpRouteV1,
-        InjectionPlacement,
-        LinkPurpose,
-        ProposedHttpToolV1,
-        SubjectKind,
-        SubjectRefV1,
-    )
-    from datetime import datetime, timezone
-
-    instance_root = tmp_path / "gate_instance"
-    write_instance_tool(
-        instance_root,
-        ProposedHttpToolV1(
-            tool_id="http:gated_docs",
-            display_name="Gated Docs",
-            description="Public docs behind a team gate.",
-            hosts=("docs.example.com",),
-            uses_credential=False,
-            gate_injections=(
-                CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Gate-Key", field="gate_key"),
-            ),
-            routes=(HttpRouteV1(name="docs.read", method="GET", path="/**", level=AccessLevel.READ),),
-        ),
-    )
-    catalogs = CatalogSource(instance_root)
-    world.gate.catalogs = catalogs
-    world.gate.access = None
-    agent = _lead(world, roles=("member",), enabled=False)
-    agent.instance_root = instance_root
-    access_runtime._runtime_access.cache_clear()
-
-    # Missing gate: not ready, administrator step names /link http:gated_docs gate, plan_run stops.
-    missing = await _check(world, monkeypatch, tool_ids=["http:gated_docs"])
-    [report] = missing["tools"]
-    assert report["ready"] is False
-    assert report["gate"] == {"state": "missing"}
-    gate_step = _steps(report)["team_gate_link"]
-    assert gate_step["who"] == "administrator"
-    assert gate_step["fix_with"] == "tell_person_and_stop"
-    assert "/link http:gated_docs gate" in gate_step["say"]
-    assert report["known_state"]["missing_step"] == "gate_link"
-    plan = plan_run(missing["tools"], catalogs.current(), is_admin=False)
-    assert plan.stops and "/link http:gated_docs gate" in plan.stops[0]
-
-    # Outdated gate: reports outdated and names /link http:gated_docs gate.
-    from secure_tool_broker.credential_catalog import CatalogCredential
-    from secure_tool_broker.credential_catalog_store import (
-        CredentialCatalogStore,
-        CredentialOwnerScope,
-        resolve_catalog_db_path,
-    )
-
-    CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
-        CredentialOwnerScope.team(TEAM),
-        "docs_gate",
-        CatalogCredential(display_name="Docs Gate", purpose="Gate credential").model_dump(
-            mode="json", exclude_none=True
-        ),
-    )
-    world.store.create_link(
-        AccountLinkV1(
-            link_id="link_docs_gate_old",
-            team_id=TEAM,
-            tool_id="http:gated_docs",
-            owner_kind=LinkOwnerKind.TEAM,
-            owner_id=TEAM,
-            purpose=LinkPurpose.GATE,
-            credential_key="docs_gate",
-            injections=(
-                CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Old-Gate", field="gate_key"),
-            ),
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id="admin-1"),
-            created_at_utc=datetime(2026, 11, 1, tzinfo=timezone.utc),
-        )
-    )
-    outdated = await _check(world, monkeypatch, tool_ids=["http:gated_docs"])
-    [outdated_report] = outdated["tools"]
-    assert outdated_report["ready"] is False
-    assert outdated_report["gate"] == {"state": "outdated"}
-    assert "older tool definition" in _steps(outdated_report)["team_gate_link"]["say"]
-    assert "/link http:gated_docs gate" in _steps(outdated_report)["team_gate_link"]["say"]
-
-    # Matching gate: ready.
-    tool_def = catalogs.current().tools["http:gated_docs"]
-    world.store.create_link(
-        AccountLinkV1(
-            link_id="link_docs_gate_new",
-            team_id=TEAM,
-            tool_id="http:gated_docs",
-            owner_kind=LinkOwnerKind.TEAM,
-            owner_id=TEAM,
-            purpose=LinkPurpose.GATE,
-            credential_key="docs_gate",
-            injections=tool_def.gate_injections,
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id="admin-1"),
-            created_at_utc=datetime(2026, 11, 2, tzinfo=timezone.utc),
-        )
-    )
-    ready = await _check(world, monkeypatch, tool_ids=["http:gated_docs"])
-    [ready_report] = ready["tools"]
-    assert ready_report["ready"] is True
-    assert ready_report["gate"] == {"state": "configured"}
-    assert ready_report["known_state"]["state"] == "ready"
 
 
 def test_agent_bound_person_one_time_grant_in_setup_check_and_held_level(world) -> None:

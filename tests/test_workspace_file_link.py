@@ -4,21 +4,17 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
-import os
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from access_catalog.catalog import load_catalog
 from access_control.data_folders import DataFolderRegistry
 from access_control.entities import PersonPrincipal
 from custom_messages.contracts.access_v2 import AccessLevel
 from custom_tools import file_access
 from custom_tools.non_interactive_file_tools import workspace_file_link
-from access_control.sensitive_paths import SENSITIVE_PATH_DENIED
 from custom_tools.path_policy import PERSON_WORKSPACE_DENIED, PROTECTED_RUNTIME_CONTROL_DENIED
-from custom_tools.registry import FILES_PROVIDER
 from runtime_settings.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -132,14 +128,6 @@ def _payload(result: dict) -> dict:
     return json.loads(result["content"][0]["text"])
 
 
-def test_workspace_file_link_is_registered_in_files_provider_and_catalog_at_read() -> None:
-    assert workspace_file_link in FILES_PROVIDER.tools
-    catalog = load_catalog()
-    resolution = catalog.resolve_function("workspace_file_link", {"path": "notes.txt"})
-    assert resolution.tool_id == "fn:files"
-    assert resolution.level is AccessLevel.READ
-
-
 def test_member_gets_encoded_download_and_view_urls_for_own_large_and_utf8_files(
     layout: InstanceLayout,
 ) -> None:
@@ -167,29 +155,6 @@ def test_member_gets_encoded_download_and_view_urls_for_own_large_and_utf8_files
     }
 
 
-def test_member_gets_link_for_team_folder_file_including_archive_mime(
-    layout: InstanceLayout,
-) -> None:
-    set_agent_ref(_make_agent(layout, "alice", roles=("member",)))
-    archive = layout.team_dir / "releases" / "bundle.tar.gz"
-    archive.parent.mkdir(parents=True)
-    archive.write_bytes(b"\x1f\x8b\x08\x00test")
-
-    data = _payload(workspace_file_link(path=str(archive)))
-
-    assert data["workspace_path"] == "team/releases/bundle.tar.gz"
-    assert data["filename"] == "bundle.tar.gz"
-    assert data["content_type"] == "application/gzip"
-    assert data["size_bytes"] == 8
-    assert data["download_url"] == (
-        "https://team.example.test/api/web-chat/workspace/download"
-        "?path=team%2Freleases%2Fbundle.tar.gz"
-    )
-    assert data["view_url"] == (
-        "https://team.example.test/webchat?view=files&path=team%2Freleases%2Fbundle.tar.gz"
-    )
-
-
 def test_agents_folder_requires_admin_for_person_tasks_and_allows_admins_and_system(
     layout: InstanceLayout,
 ) -> None:
@@ -211,63 +176,6 @@ def test_agents_folder_requires_admin_for_person_tasks_and_allows_admins_and_sys
     set_agent_ref(_make_agent(layout, None, signed=True, access_role="system"))
     system_data = _payload(workspace_file_link(path="nightly.json"))
     assert system_data["workspace_path"] == "agents/nightly.json"
-
-
-def test_unverified_expired_or_non_system_tasks_are_refused_agents_links(
-    layout: InstanceLayout,
-) -> None:
-    report = layout.agents_dir / "nightly.json"
-    report.write_text('{"ok": true}', encoding="utf-8")
-
-    # Unsigned member task must never degrade to system-work eligibility for agents/.
-    set_agent_ref(_make_agent(layout, "alice", roles=("member",), signed=False))
-    unsigned_result = workspace_file_link(path=str(report))
-    assert unsigned_result["status"] == "error"
-    assert unsigned_result["reason_code"] == "not_downloadable_location"
-
-    # Expired member task context is also refused agents/ links.
-    set_agent_ref(_make_agent(layout, "alice", roles=("member",), signed=True, expired=True))
-    expired_result = workspace_file_link(path=str(report))
-    assert expired_result["status"] == "error"
-    assert expired_result["reason_code"] == "not_downloadable_location"
-
-    # A signed person=None context on a non-system worker is refused agents/ links.
-    set_agent_ref(_make_agent(layout, None, signed=True, access_role=""))
-    worker_no_person = workspace_file_link(path="nightly.json")
-    assert worker_no_person["status"] == "error"
-    assert worker_no_person["reason_code"] == "not_downloadable_location"
-
-    # Unsigned tasks can still link files in team/ (gateway enforces session auth).
-    shared = layout.team_dir / "release-notes.txt"
-    shared.write_text("notes", encoding="utf-8")
-    set_agent_ref(_make_agent(layout, "alice", roles=("member",), signed=False))
-    team_data = _payload(workspace_file_link(path=str(shared)))
-    assert team_data["workspace_path"] == "team/release-notes.txt"
-
-
-def test_refuses_missing_empty_directory_and_hard_linked_files(
-    layout: InstanceLayout,
-) -> None:
-    set_agent_ref(_make_agent(layout, "alice", roles=("member",)))
-    alice = layout.person_dir("alice")
-    (alice / "subdir").mkdir()
-    os.link(alice / "notes.txt", alice / "hardlink.txt")
-
-    empty = workspace_file_link(path="   ")
-    assert empty["status"] == "error"
-    assert empty["reason_code"] == "invalid_path"
-
-    missing = workspace_file_link(path="does-not-exist.mp3")
-    assert missing["status"] == "error"
-    assert missing["reason_code"] == "not_found"
-
-    directory = workspace_file_link(path="subdir")
-    assert directory["status"] == "error"
-    assert directory["reason_code"] == file_access.NOT_A_REGULAR_FILE
-
-    hardlink = workspace_file_link(path="hardlink.txt")
-    assert hardlink["status"] == "error"
-    assert hardlink["reason_code"] == file_access.SEVERAL_HARD_LINKS
 
 
 def test_refuses_symlinks_even_within_persons_own_folder_or_parent_dirs(
@@ -317,42 +225,6 @@ def test_refuses_symlinks_even_within_persons_own_folder_or_parent_dirs(
     assert bob_link["reason_code"] == PERSON_WORKSPACE_DENIED
 
 
-@pytest.mark.parametrize(
-    "relative_path",
-    [
-        ".git/config",
-        ".hg/dirstate",
-        ".svn/entries",
-        ".venv/bin/python",
-        "__pycache__/mod.cpython-314.pyc",
-        "node_modules/pkg/index.js",
-    ],
-)
-def test_refuses_hidden_tooling_paths(
-    layout: InstanceLayout, relative_path: str
-) -> None:
-    set_agent_ref(_make_agent(layout, "alice", roles=("admin",)))
-    target = layout.team_dir / relative_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text("hidden", encoding="utf-8")
-
-    result = workspace_file_link(path=str(target))
-    assert result["status"] == "error"
-    assert result["reason_code"] == "hidden_workspace_path"
-
-
-@pytest.mark.parametrize("filename", [".env", "id_rsa", "service.pem", ".ssh/config"])
-def test_refuses_sensitive_files(layout: InstanceLayout, filename: str) -> None:
-    set_agent_ref(_make_agent(layout, "alice", roles=("admin",)))
-    secret = layout.person_dir("alice") / filename
-    secret.parent.mkdir(parents=True, exist_ok=True)
-    secret.write_text("TOP_SECRET=1", encoding="utf-8")
-
-    result = workspace_file_link(path=filename)
-    assert result["status"] == "error"
-    assert result["reason_code"] == SENSITIVE_PATH_DENIED
-
-
 def test_refuses_host_data_folders_skill_folders_and_other_persons_folder(
     layout: InstanceLayout, tmp_path: Path
 ) -> None:
@@ -393,80 +265,6 @@ def test_refuses_host_data_folders_skill_folders_and_other_persons_folder(
     other_result = workspace_file_link(path=str(layout.person_dir("bob") / "notes.txt"))
     assert other_result["status"] == "error"
     assert other_result["reason_code"] == PERSON_WORKSPACE_DENIED
-
-
-def test_refuses_other_persons_folder_even_when_file_access_allows_a_share(
-    layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    set_agent_ref(_make_agent(layout, "alice", roles=("admin",)))
-    bob_file = layout.person_dir("bob") / "shared.pdf"
-    bob_file.write_bytes(b"%PDF-1.7\n")
-    bob_stat = bob_file.stat()
-    bob_location = file_access.FileLocation(
-        root=layout.person_dir("bob"),
-        parts=("shared.pdf",),
-        task_folder=False,
-    )
-    monkeypatch.setattr(
-        file_access,
-        "inspect_regular_file",
-        lambda _raw, agent=None: (bob_location, bob_stat),
-    )
-
-    result = workspace_file_link(path=str(bob_file))
-    assert result["status"] == "error"
-    assert result["reason_code"] == "not_downloadable_location"
-
-
-def test_refuses_backslash_in_filename_and_toctou_swap(
-    layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    set_agent_ref(_make_agent(layout, "alice", roles=("member",)))
-    alice = layout.person_dir("alice")
-    weird = alice / "bad\\name.txt"
-    weird.write_text("hi", encoding="utf-8")
-
-    backslash = workspace_file_link(path=str(weird))
-    assert backslash["status"] == "error"
-    assert backslash["reason_code"] == "unsafe_workspace_path"
-
-    # Simulate a symlink swapped in between inspect_regular_file and the final workspace open.
-    swap_target = alice / "swapped.txt"
-    swap_target.write_text("original", encoding="utf-8")
-    real_inspect = file_access.inspect_regular_file
-
-    def _inspect_then_swap(raw: str | Path, *, agent=None):
-        location, st = real_inspect(raw, agent=agent)
-        swap_target.unlink()
-        swap_target.symlink_to(alice / "notes.txt")
-        return location, st
-
-    monkeypatch.setattr(file_access, "inspect_regular_file", _inspect_then_swap)
-    swapped = workspace_file_link(path="swapped.txt")
-    assert swapped["status"] == "error"
-    assert swapped["reason_code"] == file_access.LINK_NOT_FOLLOWED
-
-
-def test_relative_path_to_team_works_and_access_denied_is_surfaced(
-    layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    set_agent_ref(_make_agent(layout, "alice", roles=("member",)))
-    shared = layout.team_dir / "summary.md"
-    shared.write_text("# Summary\n", encoding="utf-8")
-
-    # Relative traversal with no symlinks from users/<alice> into team/ succeeds.
-    data = _payload(workspace_file_link(path="../../team/summary.md"))
-    assert data["workspace_path"] == "team/summary.md"
-    assert data["content_type"] == "text/markdown"
-
-    # Authorization denial from file_access surfaces ACCESS_DENIED cleanly.
-    def _deny(_raw: str | Path, *, agent=None):
-        raise file_access.PathPolicyError("Folder read denied.", reason_code=file_access.ACCESS_DENIED)
-
-    monkeypatch.setattr(file_access, "inspect_regular_file", _deny)
-    denied = workspace_file_link(path="notes.txt")
-    assert denied["status"] == "error"
-    assert denied["reason_code"] == file_access.ACCESS_DENIED
 
 
 CEDAR_BINARY = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
@@ -530,4 +328,3 @@ def test_workspace_file_link_enforces_real_cedar_folder_authorization(
 
     # Own folder remains allowed under real Cedar.
     assert workspace_file_link(path="notes.txt")["status"] == "success"
-

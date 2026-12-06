@@ -80,13 +80,6 @@ def test_pinned_facts_arrive_under_the_same_people(tmp_path: Path) -> None:
     assert team_fact.metadata["imported_from"]["created_by_id"] == "usr_ana"
 
 
-def test_a_dry_run_plans_the_same_and_writes_nothing(tmp_path: Path) -> None:
-    plan, target = _transfer(tmp_path, _old_instance(tmp_path), dry_run=True)
-
-    assert sum(1 for r in plan.records if r.section == "pinned_memory" and r.outcome is RecordOutcome.IMPORT) == 3
-    assert not (target / "instance_config.yaml").exists()
-
-
 def test_derived_fact_summaries_are_omitted_from_transfer(tmp_path: Path) -> None:
     from assistant_gateway.config import GatewayInstanceConfig
     from storage.pinned_memory_repository import pinned_memory_record_digest

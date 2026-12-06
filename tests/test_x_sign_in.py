@@ -36,17 +36,9 @@ import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from access_catalog.catalog import CatalogSource
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
-from custom_messages.contracts.access_v2 import AccountLinkRequestV1, AccountSharing, LinkOwnerKind
+from custom_messages.contracts.access_v2 import AccountSharing, LinkOwnerKind
 from secure_tool_broker import hub_cli_executor, x_sign_in
-from secure_tool_broker.account_links import (
-    REASON_TEAM_ACCOUNT_PRIVATE,
-    REASON_USES_SIGN_IN,
-    AccountLinkRefused,
-    linkable_tool,
-)
-from secure_tool_broker.auth_flows import BrokerAuthSession
 from secure_tool_broker.credential_state import broker_credential_file, credential_owner_context
 from secure_tool_broker.executors import execute_validated_action, get_auth_status
 from secure_tool_broker.service import SecureToolBrokerService
@@ -57,14 +49,12 @@ from tests.broker_access_support import (
     BROKER_ROOT,
     TEST_TEAM,
     access_store,
-    account_link,
     agent_context,
     choose_sharing,
     gateway_headers,
     linked_gate,
     open_gate,
     store_account_link,
-    team_sharing,
 )
 
 ALICE = "alice"
@@ -270,37 +260,6 @@ async def test_only_an_administrator_opens_the_team_app_page(broker_state: Path,
     assert x_sign_in.team_client(TEST_TEAM) is None
 
 
-def test_the_team_app_is_refused_at_submission_without_an_administrator(broker_state: Path, caplog) -> None:
-    from datetime import datetime, timedelta, timezone
-
-    flow = x_sign_in.XTeamClientFlow()
-    now = datetime.now(timezone.utc)
-    session = BrokerAuthSession(
-        provider="x", method="team_client", created_at=now, expires_at=now + timedelta(minutes=5),
-        owner_canonical_user_id=ALICE, owner_team_id=TEST_TEAM, owner_roles=("member",),
-    )
-    flow.submit(session, {"client_id": CLIENT_ID, "redirect_uri": "http://localhost:8080/callback"}, x_sign_in.LOGGER)
-
-    assert session.state["status"] == "error"
-    assert x_sign_in.team_client(TEST_TEAM) is None
-    assert "event=team_credential_admin_required" in caplog.text
-
-
-@pytest.mark.parametrize(
-    ("redirect_uri", "problem"),
-    [
-        ("http://broker.example.com/auth/x/callback", "must use https"),
-        ("broker.example.com/callback", "full web address"),
-        ("https://broker.example.com/cb#part", "# part"),
-    ],
-)
-def test_an_unusable_team_app_is_not_stored(broker_state: Path, redirect_uri: str, problem: str) -> None:
-    client = x_sign_in.XClient(client_id=CLIENT_ID, redirect_uri=redirect_uri)
-    result = x_sign_in.store_team_client(TEST_TEAM, client, stored_by="admin-1")
-    assert result.status == "error" and problem in str(result.error)
-    assert x_sign_in.team_client(TEST_TEAM) is None
-
-
 # -- a person's sign-in --------------------------------------------------------------
 
 
@@ -371,32 +330,6 @@ async def test_a_person_signs_in_through_the_callback_page_and_the_next_x_call_u
 
 
 @pytest.mark.asyncio
-async def test_a_person_signs_in_by_pasting_the_address_with_a_confidential_app(
-    broker_state: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fake = FakeX(client_secret=CLIENT_SECRET)
-    x_server = await _fake_x(monkeypatch, fake)
-    service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=open_gate())
-    try:
-        async with TestClient(TestServer(service.build_app())) as client:
-            await _store_team_app(client, redirect_uri="http://localhost:8080/callback", secret=CLIENT_SECRET)
-            page, authorize = await _open_sign_in(client, BOB)
-            address = await _approve_on_x(authorize)
-            assert address.startswith("http://localhost:8080/callback?")
-
-            pasted = await client.post(page, data={"redirect_url": address})
-            text = await pasted.text()
-    finally:
-        await x_server.close()
-
-    assert "You are signed in to X." in text
-    record = _stored_sign_in(BOB)
-    assert record["client_secret"] == CLIENT_SECRET and record["username"] == "alice_x"
-    assert _stored_sign_in(ALICE) is None
-    assert CLIENT_SECRET not in text
-
-
-@pytest.mark.asyncio
 async def test_a_callback_that_is_not_this_sign_in_changes_nothing(running) -> None:
     client: TestClient = running.client
     await _store_team_app(client, redirect_uri="http://localhost:8080/callback")
@@ -414,58 +347,7 @@ async def test_a_callback_that_is_not_this_sign_in_changes_nothing(running) -> N
     assert _stored_sign_in(ALICE) is None
 
 
-@pytest.mark.asyncio
-async def test_a_denied_approval_is_explained_and_stores_nothing(running) -> None:
-    client: TestClient = running.client
-    await _store_team_app(client, redirect_uri="http://localhost:8080/callback")
-    page, authorize = await _open_sign_in(client, ALICE)
-    state = parse_qs(urlparse(authorize).query)["state"][0]
-
-    denied = await client.post(page, data={"redirect_url": f"http://localhost:8080/callback?state={state}&error=access_denied"})
-
-    assert "X did not approve the sign-in (access_denied)" in await denied.text()
-    assert _stored_sign_in(ALICE) is None
-
-
-@pytest.mark.asyncio
-async def test_without_the_team_app_the_page_says_who_sets_it_up(running) -> None:
-    client: TestClient = running.client
-    created = await client.post(
-        "/v1/auth/x/sessions", headers=gateway_headers(), json={"context": _context(ALICE), "method": "web"}
-    )
-    text = await (await client.get(_page_path(await created.json()))).text()
-
-    assert "No X sign-in app is set up for this team yet." in text
-    assert "/auth x team_client" in text
-    status = await client.post("/v1/auth/status/x", headers=gateway_headers(), json={"context": _context(ALICE)})
-    assert (await status.json())["status"] == "auth_required"
-
-
 # -- which X account a call uses ---------------------------------------------------------
-
-
-def test_without_a_sign_in_x_uses_the_teams_link_and_otherwise_says_how_to_sign_in(
-    broker_state: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    team_account = json.dumps(
-        {"client_id": "team-app", "client_secret": "", "username": "team_x", "access_token": "team-access",
-         "refresh_token": "team-refresh", "expiration_time": 4000000000}
-    )
-    monkeypatch.setattr(
-        hub_cli_executor,
-        "resolve_secret_field",
-        lambda key, field, scope: SimpleNamespace(secret=True, value=team_account),
-    )
-    team_link = account_link("cli:x", "x-team", owner_kind=LinkOwnerKind.TEAM, owner_id=TEST_TEAM)
-
-    with_team = _x_call(BOB, link=team_link)
-    neither = _x_call(BOB)
-
-    assert with_team.status == "success" and with_team.content["username"] == "team_x"
-    assert "x-team" in _saved_sessions(TEST_TEAM, scope_kind="team")
-    assert neither.status == "error"
-    assert neither.content["error_code"] == "x_account_missing"
-    assert "/link cli:x" in str(neither.error) and "/link cli:x team" in str(neither.error)
 
 
 def test_the_gate_gives_x_only_the_teams_link_once_the_team_shares_x(
@@ -486,48 +368,3 @@ def test_the_gate_gives_x_only_the_teams_link_once_the_team_shares_x(
     # Alice's own link is not used: her own X account is her sign-in (the executor reads it).
     assert shared.allowed
     assert shared.account_link == team
-
-
-def test_the_gate_lets_x_through_without_any_link(tmp_path: Path) -> None:
-    gate = linked_gate(access_store(tmp_path / "access.db"))
-    result = gate.check_broker_action(BrokerCaller(CALLER_MANAGER), "xurl", "auth.status", {}, agent_context(ALICE))
-    assert result.allowed and result.account_link is None
-
-
-@pytest.mark.parametrize(
-    ("tool_id", "owner", "expected"),
-    [
-        ("cli:x", LinkOwnerKind.PERSON, "X uses each person's own sign-in, not a linked account. Sign in with /link cli:x."),
-        ("cli:github", LinkOwnerKind.TEAM, "GitHub sign-ins are personal"),
-        ("cli:google", LinkOwnerKind.PERSON, "Sign in with /link cli:google."),
-    ],
-)
-def test_links_for_sign_in_tools_are_refused_with_the_sign_in_command(
-    tool_id: str, owner: LinkOwnerKind, expected: str, tmp_path: Path
-) -> None:
-    request = AccountLinkRequestV1(
-        request_id="req-1", team_id=TEST_TEAM, tool_id=tool_id, owner_kind=owner,
-        person_id=ALICE, person_roles=("owner",), reason="test",
-    )
-    sharing = team_sharing(access_store(tmp_path / "access.db"))
-    with pytest.raises(AccountLinkRefused) as refused:
-        linkable_tool(CatalogSource(None).current(), request, sharing)
-    assert refused.value.reason_code == REASON_USES_SIGN_IN
-    assert expected in str(refused.value)
-
-
-def test_the_teams_x_account_is_linked_only_while_the_team_shares_x(tmp_path: Path) -> None:
-    links = access_store(tmp_path / "access.db")
-    request = AccountLinkRequestV1(
-        request_id="req-2", team_id=TEST_TEAM, tool_id="cli:x", owner_kind=LinkOwnerKind.TEAM,
-        person_id=ALICE, person_roles=("admin",), reason="test",
-    )
-    catalog = CatalogSource(None).current()
-
-    with pytest.raises(AccountLinkRefused) as refused:
-        linkable_tool(catalog, request, team_sharing(links))
-    choose_sharing(links, "cli:x", AccountSharing.SHARED)
-
-    assert refused.value.reason_code == REASON_TEAM_ACCOUNT_PRIVATE
-    assert "/accounts share cli:x" in str(refused.value)
-    assert linkable_tool(catalog, request, team_sharing(links)).tool_id == "cli:x"

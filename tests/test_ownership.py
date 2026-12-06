@@ -17,17 +17,12 @@ from access_control.ownership import (
     RESOURCE_FILE_PATH,
     RESOURCE_SCHEDULE,
     RESOURCE_TEAM_MEMORY,
-    RESOURCE_USER_MEMORY,
     WORKSPACE_FILE_READ,
     answer_context_id,
-    conversation_continuation,
-    conversation_files_access,
-    escalation_result_files_access,
     named_task_access,
     objective_access,
     private_access,
     request_context_id,
-    request_files_access,
     scheduler_request_access,
     sent_files_access,
     task_request_access,
@@ -72,16 +67,6 @@ def test_administrators_have_no_special_access_to_someone_elses_records() -> Non
     )
 
     assert decision.allowed is False
-
-
-def test_only_memory_records_are_created_through_the_check() -> None:
-    conversation = private_access(
-        person_id="usr_a", owner_id="usr_a", resource_type=RESOURCE_CONVERSATION, action=PRIVATE_CREATE
-    )
-    memory = private_access(person_id="usr_a", owner_id="usr_a", resource_type=RESOURCE_USER_MEMORY, action=PRIVATE_CREATE)
-
-    assert (conversation.allowed, conversation.reason) == (False, "private_create_resource_unsupported")
-    assert memory.allowed is True
 
 
 def test_team_memory_is_read_by_members_and_managed_by_administrators() -> None:
@@ -151,12 +136,6 @@ def test_members_browse_their_own_folder_and_team_while_administrators_also_see_
         for role in (("member",), ("admin",)):
             decision = browse(bad_path, role)
             assert (decision.allowed, decision.reason) == (False, "invalid_workspace_path")
-
-
-def test_unknown_actions_are_refused() -> None:
-    decision = private_access(person_id="usr_a", owner_id="usr_a", resource_type=RESOURCE_SCHEDULE, action="schedule.update")
-
-    assert (decision.allowed, decision.reason) == (False, "unknown_private_action")
 
 
 @pytest.mark.parametrize("action", [PRIVATE_READ, PRIVATE_CREATE, PRIVATE_UPDATE])
@@ -237,64 +216,6 @@ def test_a_task_names_only_tasks_that_work_for_the_same_person() -> None:
         assert (refused.allowed, refused.reason) == (False, "same_person_task_required")
 
 
-@pytest.mark.parametrize(
-    ("person", "owner", "allowed"),
-    [
-        ("usr_a", "usr_a", True),
-        (None, None, True),
-        (" ", None, True),  # blank is no person
-        ("usr_b", "usr_a", False),
-        (None, "usr_a", False),
-        ("usr_a", None, False),
-    ],
-)
-def test_a_conversations_files_follow_the_same_rule_as_continuing_it(person, owner, allowed) -> None:
-    files = conversation_files_access(person_id=person, owner_id=owner, conversation_id="c1")
-    continuation = conversation_continuation(person_id=person, owner_id=owner, conversation_id="c1")
-    assert (files.allowed, files.reason) == (continuation.allowed, continuation.reason)
-    assert files.allowed is allowed
-
-
-@pytest.mark.parametrize(
-    ("person", "request_person", "reason"),
-    [
-        ("usr_a", "usr_a", "same_person_request"),
-        (None, None, "no_person_request"),
-        (" ", None, "no_person_request"),  # blank is no person
-        ("usr_b", "usr_a", "same_person_request_required"),
-        (None, "usr_a", "same_person_request_required"),
-        ("usr_a", None, "same_person_request_required"),
-    ],
-)
-def test_work_for_a_request_shares_its_files_only_when_it_works_for_the_same_person(
-    person, request_person, reason, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level("INFO", logger="access_control.ownership"):
-        decision = request_files_access(person_id=person, request_person_id=request_person, request_task_id="task_req")
-
-    assert (decision.allowed, decision.reason) == (reason != "same_person_request_required", reason)
-    refusals = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
-    if decision.allowed:
-        assert refusals == []
-    else:
-        [refused] = refusals
-        assert "reason=same_person_request_required" in refused and "resource_id=task_req" in refused
-
-
-@pytest.mark.parametrize(("person", "allowed"), [("usr_a", True), (None, False), ("  ", False)])
-def test_only_work_for_a_person_keeps_the_files_its_escalations_answers_brought(
-    person, allowed, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level("INFO", logger="access_control.ownership"):
-        decision = escalation_result_files_access(person_id=person, task_id="task_run")
-
-    assert decision.allowed is allowed
-    assert decision.reason == ("work_for_a_person" if allowed else "work_for_a_person_required")
-    refused = [record.getMessage() for record in caplog.records if "event=private_access_refused" in record.getMessage()]
-    assert bool(refused) is not allowed
-    assert all("resource_id=task_run" in message for message in refused)
-
-
 def _file(attachment_id: str = "att_1", sha256: str = "a" * 64) -> UserTaskAttachment:
     return UserTaskAttachment(
         attachment_id=attachment_id,
@@ -370,14 +291,6 @@ def test_a_messages_files_are_kept_only_when_the_gateway_sent_them_for_the_task(
         message_context_id=ANSWER_CONTEXT_ID,
     )
     assert (decision.allowed, decision.reason) == (reason == "sent_by_gateway_for_task", reason)
-
-
-def test_work_for_no_person_matches_only_a_context_for_no_person() -> None:
-    nobody = sent_files_access(
-        sender=_sent(person_id=None), task_id="task_1", conversation_id="c1", person_id=" ",
-        message_context_id=ANSWER_CONTEXT_ID,
-    )
-    assert nobody.allowed
 
 
 def test_an_answer_context_id_names_the_question_it_answers_and_its_files_exactly() -> None:

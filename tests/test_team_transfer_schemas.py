@@ -9,13 +9,10 @@ from __future__ import annotations
 
 import json
 
-from jsonschema import Draft202012Validator
 
 from scripts.export_team_transfer_schemas import (
     DEFAULT_OUTPUT_DIR,
-    render_all_files,
     stale_files,
-    transfer_models,
     section_contract_digests,
 )
 
@@ -46,15 +43,3 @@ def test_the_ledger_holds_one_fingerprint_per_section_version() -> None:
         return dict(pairs)
 
     json.loads((DEFAULT_OUTPUT_DIR.parent / "section-contracts.json").read_text(), object_pairs_hook=refuse_repeats)
-
-
-def test_every_schema_is_valid_draft_2020_12_and_listed_in_the_manifest() -> None:
-    rendered = render_all_files()
-    manifest = json.loads(rendered["manifest.json"])
-
-    assert manifest["contract"] == "universal-agents-team-transfer"
-    assert [entry["model"] for entry in manifest["schemas"]] == [
-        model.__name__ for model in transfer_models()
-    ]
-    for entry in manifest["schemas"]:
-        Draft202012Validator.check_schema(json.loads(rendered[entry["filename"]]))

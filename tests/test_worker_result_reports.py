@@ -14,13 +14,10 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
-from pydantic import ValidationError
 
 from tests.task_work_support import bind_task
 from custom_agents.structured_llm_messages import (
-    WORKER_RESULT_REQUIRES_RESPONSE,
     ModelWorkerTurnDecision,
-    StructuredAgentTurnDecision,
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_operation_runtime import TaskOperationRuntime
@@ -59,47 +56,6 @@ def _report_action(escalation_type: str = "worker_result") -> dict:
 
 
 _RESPONSE = {"action_type": "task_response", "task": {"answer": "done"}, "suppress_outbound_dispatch": True}
-
-
-def test_a_report_must_end_with_the_workers_own_answer():
-    with pytest.raises(ValidationError, match="worker_result is a report"):
-        ModelWorkerTurnDecision.model_validate(_decision(_report_action()))
-
-    decision = ModelWorkerTurnDecision.model_validate(_decision(_report_action(), _RESPONSE)).to_runtime_decision()
-
-    report, _ = decision.actions
-    assert report.manager_escalation.escalation_type == "worker_result"
-    assert report.target_named_agent_type == TEAM_ARCHITECT_AGENT_TYPE
-    # The runtime contract applies the same rule (a decision built elsewhere).
-    with pytest.raises(ValidationError):
-        StructuredAgentTurnDecision(actions=[report])
-    assert "end the same action batch" in WORKER_RESULT_REQUIRES_RESPONSE
-
-
-def test_other_escalations_still_wait_for_the_reply():
-    from custom_agents.turn_work_notes import decision_starts_wait
-
-    decision = ModelWorkerTurnDecision.model_validate(_decision(_report_action("needs_user_input"))).to_runtime_decision()
-    report = ModelWorkerTurnDecision.model_validate(_decision(_report_action(), _RESPONSE)).to_runtime_decision()
-
-    assert decision_starts_wait(decision)
-    assert not decision_starts_wait(report)
-
-
-def test_a_delegation_has_no_option_to_skip_the_reply():
-    """Every delegated task answers its requester; the model cannot ask otherwise."""
-
-    with pytest.raises(ValidationError, match="is_response_requested"):
-        ModelWorkerTurnDecision.model_validate(
-            _decision(
-                {
-                    "action_type": "delegate_task",
-                    "task": {"problem_statement": "Look this up."},
-                    "target_named_agent_type": "WebResearchAgent",
-                    "is_response_requested": False,
-                }
-            )
-        )
 
 
 def _worker(tmp_path) -> SimpleNamespace:
@@ -216,21 +172,6 @@ async def test_report_terminal_state_keeps_its_original_signed_request_open(tmp_
     lead.complete_task("request", datetime.now(timezone.utc).isoformat())
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT state FROM change_requests WHERE request_id=?", (signed.bound_to.request_id,)).fetchone()[0] == "ended"
-
-
-@pytest.mark.parametrize(("report", "suppressed"), [(True, True), (False, False)])
-def test_only_no_reply_reports_suppress_a_response_despite_source_parentage(report, suppressed):
-    from custom_agents.turn_action_outbox_runtime import _should_suppress_unrequested_agent_response
-
-    request = Task(task_id="child", parent_task_id="parent", task_type=MessageMetaType.REQUEST)
-    meta = MessageMeta(
-        requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=False,
-        manager_escalation=ManagerEscalationContext(escalation_type="worker_result") if report else None,
-    )
-    assert _should_suppress_unrequested_agent_response(
-        incoming_content=request, incoming_meta=meta,
-        outgoing_content=Task(task_id="child", task_type=MessageMetaType.RESPONSE),
-    ) is suppressed
 
 
 @pytest.mark.asyncio

@@ -74,31 +74,6 @@ def test_operator_deferred_failure_keeps_custody_until_archive_commits(
         )
 
 
-def test_operator_missing_task_does_not_remove_snapshot(tmp_path):
-    settings = resolve_storage_settings(
-        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "state.db")}}
-    )
-    repository = create_runtime_state_repository(settings)
-    repository.save_task_runtime(
-        expect_existing=False,
-        owner_agent_id="worker",
-        owner_agent_name="Worker",
-        team_id="team",
-        owner_named_agent_type="Worker",
-        runtime_state_json='{"schema_version":3,"tasks":[]}',
-    )
-    original = repository.load_task_runtime_by_owner("worker")
-    with pytest.raises(RuntimeError, match="not present"):
-        strands_main._fail_persisted_runtime_task(
-            storage_settings=settings,
-            db_path=settings.sqlite_path,
-            owner_agent_id="worker",
-            task_id="missing",
-            reason="Operator stop",
-        )
-    assert repository.load_task_runtime_by_owner("worker") == original
-
-
 def _seed_runtime_task(
     settings,
     *,

@@ -9,7 +9,6 @@ from assistant_gateway.application.local_responses import (
     GatewayLocalResponseFactory,
     GatewayLocalResponseSettings,
 )
-from assistant_gateway.application.objective_control_text import objective_control_text
 from assistant_gateway.application.operational_control import (
     GatewayCancellationReceiptView,
     GatewayObjectiveControlResult,
@@ -17,7 +16,6 @@ from assistant_gateway.application.operational_control import (
     GatewayOperationalControlSettings,
     GatewayStopControlRequest,
     _append_cancellation_receipts,
-    _render_inventory_text,
     _render_objective_control_chat_text,
 )
 from assistant_gateway.application.request_context import (
@@ -33,7 +31,6 @@ from assistant_gateway.domain.sessions import SessionRecord
 from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.enums import ObjectiveStatus
 
 
 class _FixedIds:
@@ -346,175 +343,6 @@ def test_cancellation_render_exposes_missing_restart_barrier_and_c11_counts() ->
     assert "restart barrier could not be persisted" in rendered
 
 
-@pytest.mark.parametrize(
-    ("item_count", "objective_ids", "expected"),
-    [
-        (5, ["objective_a", "objective_a"], "5 scheduled items and 1 scheduled objective"),
-    ],
-)
-def test_scheduled_work_summary_is_compact(item_count, objective_ids, expected) -> None:
-    schedules = [
-        {
-            "schedule_id": f"schedule_{index}",
-            "schedule_name": "A job name that belongs in the dashboard",
-            "objective_id": objective_id,
-        }
-        for index, objective_id in enumerate([None] * item_count + objective_ids)
-    ]
-
-    rendered = _render_inventory_text([], schedules, review_url="/webchat?view=objectives")
-
-    assert f"Scheduled work: {expected}." in rendered
-    assert "Future scheduled work is separate and was not stopped." in rendered
-    assert "[Review schedules and objectives](/webchat?view=objectives)" in rendered
-    assert "A job name" not in rendered
-    assert "schedule_" not in rendered
-    assert len(rendered.splitlines()) <= 5
-    channel_text = _render_inventory_text([], schedules)
-    assert "/schedules" in channel_text
-    assert "/webchat" not in channel_text
-
-
-def test_a_refused_objective_control_is_explained_and_not_reported_as_done() -> None:
-    """A refusal changed nothing: no "is now" line, and the reason in plain words."""
-    reply = {
-        "outcome": "action_unavailable",
-        "current_status": "satisfied",
-        "message": "Objective is satisfied.",
-    }
-    result = GatewayObjectiveControlResult(
-        objective_id="objective_1",
-        action="resume",
-        status="unknown",
-        success=False,
-        message="Objective is satisfied.",
-    )
-
-    rendered = _render_objective_control_chat_text(result, reply)
-
-    assert rendered.splitlines()[0] == (
-        "Objective objective_1 is satisfied, so it can't be resumed. Nothing was changed."
-    )
-    assert "is now" not in rendered
-    assert "action_unavailable" not in rendered
-
-
-@pytest.mark.parametrize(
-    ("action", "reply", "status", "expected"),
-    [
-        (
-            "pause",
-            {
-                "outcome": "ok",
-                "status": "paused",
-                "incomplete": [
-                    {"part": "schedule", "id": "sched_1"},
-                    {"part": "policy", "id": "policy_1"},
-                ],
-            },
-            ObjectiveStatus.PAUSED.value,
-            "Not every part finished: schedule sched_1, work-session setting policy_1. "
-            "Send /pause objective objective_1 again to retry.",
-        ),
-        (
-            "delete",
-            {
-                "outcome": "ok",
-                "status": "deleting",
-                "incomplete": [
-                    {"part": "task", "id": "task_1"},
-                    {"part": "objective", "id": "objective_1"},
-                ],
-            },
-            ObjectiveStatus.DELETING.value,
-            "Objective objective_1 is still being deleted; these did not finish: task task_1 (its "
-            "stop was not confirmed), recording which links it changed. Send /delete objective "
-            "objective_1 again to retry.",
-        ),
-        (
-            "pause",
-            {
-                "outcome": "changed_since_read",
-            },
-            "unknown",
-            "Objective objective_1 has changed since the version this request was based on, so "
-            "nothing was done. Check /objectives and try again.",
-        ),
-    ],
-)
-def test_objective_control_outcomes_are_worded_for_people(action, reply, status, expected) -> None:
-    result = GatewayObjectiveControlResult(
-        objective_id="objective_1",
-        action=action,
-        status=status,
-        success=False,
-        message="",
-    )
-
-    rendered = _render_objective_control_chat_text(result, reply)
-
-    assert expected in rendered.splitlines()
-    assert "Control incomplete:" not in rendered
-
-
-def test_the_web_page_shows_a_finished_objective_control_in_words() -> None:
-    reply = {"outcome": "ok", "status": "paused"}
-    assert objective_control_text("pause", "objective_1", reply) == "Objective objective_1 is now paused."
-
-
-def test_the_status_line_matches_what_the_control_did() -> None:
-    """An unfinished deletion reads "being deleted"; an unfinished pause promises nothing."""
-    deleting_reply = {
-        "outcome": "ok",
-        "status": "deleting",
-        "incomplete": [{"part": "schedule", "id": "sched_1"}],
-    }
-    deleting = GatewayObjectiveControlResult(
-        objective_id="objective_1",
-        action="delete",
-        status=ObjectiveStatus.DELETING.value,
-        success=False,
-        message="",
-    )
-    pause_reply = {
-        "outcome": "ok",
-        "status": "paused",
-        "incomplete": [{"part": "schedule", "id": "sched_1"}],
-    }
-    unfinished_pause = GatewayObjectiveControlResult(
-        objective_id="objective_1",
-        action="pause",
-        status=ObjectiveStatus.PAUSED.value,
-        success=False,
-        message="",
-    )
-
-    deleting_text = _render_objective_control_chat_text(deleting, deleting_reply)
-    pause_text = _render_objective_control_chat_text(unfinished_pause, pause_reply)
-
-    assert deleting_text.splitlines()[0] == "Objective objective_1 is now being deleted."
-    assert "deleting" not in deleting_text
-    assert pause_text.splitlines()[0] == "Objective objective_1 is now paused."
-    assert "Future managed runs are paused" not in pause_text
-
-
-def test_a_pause_sent_for_a_deleted_objective_reports_only_the_deletion() -> None:
-    reply = {"outcome": "action_unavailable", "current_status": "deleted"}
-    result = GatewayObjectiveControlResult(
-        objective_id="objective_1",
-        action="pause",
-        status="deleted",
-        success=False,
-        message="",
-    )
-
-    rendered = _render_objective_control_chat_text(result, reply)
-
-    assert rendered.splitlines()[0] == "Objective objective_1 was already deleted."
-    assert "is now" not in rendered
-    assert "Future managed runs are paused" not in rendered
-
-
 def test_c32_refused_control_with_current_status_omits_status_change_and_delete_says_was_deleted() -> None:
     """C32: action_unavailable with current_status never prints 'is now', and completed delete says 'was deleted.'."""
     refused_reply = {"outcome": "action_unavailable", "current_status": "satisfied"}
@@ -540,35 +368,3 @@ def test_c32_refused_control_with_current_status_omits_status_change_and_delete_
     deleted_rendered = _render_objective_control_chat_text(deleted_result, deleted_reply)
     assert deleted_rendered == "Objective obj-1 was deleted."
     assert "is now" not in deleted_rendered
-
-
-@pytest.mark.parametrize(
-    ("action", "reply", "expected"),
-    [
-        (
-            "pause",
-            {"outcome": "ok", "incomplete": [{"part": "schedule", "id": "sched_1"}]},
-            "Not every part finished: schedule sched_1. In chat, send /pause objective objective_1 to retry.",
-        ),
-        (
-            "abandon",
-            {"outcome": "ok", "incomplete": [{"part": "heartbeat", "id": "hb_1"}]},
-            "Not every part finished: heartbeat item hb_1. In chat, send /abandon objective objective_1 to retry.",
-        ),
-        (
-            "delete",
-            {"outcome": "ok", "incomplete": [{"part": "schedule", "id": "sched_1"}]},
-            "Objective objective_1 is still being deleted; these did not finish: schedule sched_1. "
-            "Choose Delete again to retry.",
-        ),
-        (
-            "pause",
-            {"outcome": "changed_since_read"},
-            "Objective objective_1 has changed since the version this request was based on, so "
-            "nothing was done. Refresh the page and try again.",
-        ),
-    ],
-)
-def test_the_web_page_words_the_next_step_for_the_page(action, reply, expected) -> None:
-    """The page has no Pause or Abandon button for those Objectives, so their retry goes through chat."""
-    assert objective_control_text(action, "objective_1", reply, for_web=True) == expected

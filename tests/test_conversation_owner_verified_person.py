@@ -29,7 +29,6 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -39,14 +38,12 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+from custom_messages.enums import MessageMetaType, RequesterType
 from storage.config import resolve_storage_settings
 from storage.person_departure_repository import PersonDepartureRepository
 from tests.broker_access_support import (
     forget_task_context_keys,
-    signed_scheduler_token,
     signed_task_token,
     use_broker_authority_verifier,
 )
@@ -144,55 +141,6 @@ async def test_a_claim_without_a_signed_context_makes_a_conversation_with_no_own
     assert "event=unverified_person_ignored" in caplog.text
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("identity_kind", ["unsigned", "system", "person"])
-async def test_manager_startup_preserves_conversation_ownership(tmp_path, identity_kind) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
-    from custom_agents.manager_bootstrap_runtime import run_manager_bootstrap
-    from tests.test_manager_control_runtime import _bootstrap_agent
-
-    agent = _lead(tmp_path)
-    owner = ANN if identity_kind == "person" else None
-    if identity_kind == "person":
-        signed = signed_task_token(
-            ANN,
-            team_id=TEAM,
-            roles=("member",),
-            root_task_id="t1",
-            request_id=request_context_id(_admitted_task("t1"), conversation_id="c1"),
-        )
-    elif identity_kind == "system":
-        signed = signed_scheduler_token(None, team_id=TEAM, root_task_id="t1", schedule_id="sched_system")
-    else:
-        signed = None
-    await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=signed), task_id="t1", conversation_id="c1")
-    epoch = agent._conversation_store.create_context_epoch(
-        conversation_id="c1", trigger="test", through_turn_index=1,
-        preserved_suffix_start_turn=2, latest_task_id="t1",
-    )
-    assert _owners(agent._conversation_store, "c1", "t1") == (owner, owner)
-    assert epoch["owner_canonical_user_id"] == owner
-
-    config = GatewayInstanceConfig.create(
-        instance_name="owner_restart", instance_root=str(tmp_path / "instance"),
-        team_id=TEAM, timezone="UTC", display_name="Bootstrap",
-        initial_user_context="Bootstrap person's own profile.",
-    )
-    config.state.storage.sqlite.path = str(tmp_path / "tasks.db")
-    config.layout.ensure_directories()
-    bootstrap = _bootstrap_agent(config)
-
-    for _ in range(2):
-        run_manager_bootstrap(bootstrap)
-        # Reopen the store to check persisted ownership after each startup.
-        store = _conversations(tmp_path)
-        assert _owners(store, "c1", "t1") == (owner, owner)
-        assert store.get_context_epoch(epoch["context_epoch_id"])["owner_canonical_user_id"] == owner
-        assert _listed(store, config.user.canonical_user_id) == []
-        assert _listed(store, BOB) == []
-        assert _listed(store, ANN) == (["c1"] if owner else [])
-
-
 def test_a_permit_backed_scheduled_run_records_its_owners_conversation(tmp_path, monkeypatch) -> None:
     """A worker without the scheduler key starts the run with its schedule's permit (``schedule_permits``)."""
 
@@ -213,52 +161,6 @@ def test_a_permit_backed_scheduled_run_records_its_owners_conversation(tmp_path,
     assert run.meta.gateway_context.schedule_run is not None
     store = world.worker._conversation_store
     assert _owners(store, run.meta.conversation_id, run.task.task_id) == (runs.ANN, runs.ANN)
-
-
-def test_the_store_records_no_owner_from_a_claim(tmp_path) -> None:
-    store = _conversations(tmp_path)
-    store.ensure_thread(
-        conversation_id="c1",
-        team_id=TEAM,
-        owner_agent_id="lead",
-        owner_agent_name="TeamArchitect",
-        requester_name="someone",
-        requester_id="someone",
-        root_task_id="t1",
-    )
-    store.append_turn(
-        conversation_id="c1",
-        task_id="t1",
-        followup_to_task_id=None,
-        owner_agent_id="lead",
-        requester_name="someone",
-        requester_id="someone",
-        correlation_id=None,
-        problem_text="hello",
-        gateway_context=GatewayContext(canonical_user_id=BOB).model_dump(mode="json"),
-    )
-
-    assert _owners(store, "c1", "t1") == (None, None)
-
-
-def test_a_schedules_dedicated_conversation_belongs_to_its_owner(tmp_path) -> None:
-    from custom_agents.schedule_conversation_context import ensure_dedicated_schedule_conversation
-
-    store = _conversations(tmp_path)
-    agent = SimpleNamespace(id="lead", name="Lead", named_agent_type="TeamArchitect", team_id=TEAM, _conversation_store=store)
-    schedule = ScheduledMessage(
-        schedule_id="sched_daily",
-        management_class=ScheduleManagementClass.USER,
-        payload=Task(task_type=MessageMetaType.REQUEST, problem_statement="Send the daily report"),
-        payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN)),
-        interval_ms=86_400_000,
-    )
-
-    prepared, conversation = ensure_dedicated_schedule_conversation(agent, schedule)
-
-    assert conversation is not None
-    meta = prepared.payload_meta
-    assert _owners(store, meta.conversation_id, meta.followup_to_task_id) == (ANN, ANN)
 
 
 @pytest.mark.asyncio

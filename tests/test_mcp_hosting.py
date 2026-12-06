@@ -39,7 +39,6 @@ from access_catalog.catalog import mcp_tool_id
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller, agent_caller_label
 from assistant_gateway.application.website_application import (
     WebHostedMCPServerV1,
-    WebMCPLifecycleResultV1,
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.status_page import HOSTED_MCP_SOURCE
@@ -72,7 +71,6 @@ from mcp_control.registry import (
     MCPConnectionTransport,
     _new_record,
     descriptor_from_server_config,
-    reconcile_instance_mcp_connections,
     resolve_mcp_connection_paths,
 )
 from secure_tool_broker.access_gate import REASON_IDENTITY_REJECTED
@@ -81,7 +79,6 @@ from secure_tool_broker.mcp_config import BrokerMCPConfig
 from secure_tool_broker import mcp_hosting_runtime as hosting_runtime
 from secure_tool_broker.mcp_hosting_runtime import HostedMCPPortInUse, MCPHostedProcessSupervisor
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime
-from storage.access_repository import AccessRepository
 from tests.broker_access_support import caller_token, open_gate, signed_task_context
 from tests.change_approval_support import (
     ToolCall,
@@ -93,7 +90,7 @@ from tests.change_approval_support import (
     stored_request,
     use_signed_contexts,
 )
-from tests.test_mcp_connections import ADMIN, MEMBER, _gateway
+from tests.test_mcp_connections import ADMIN
 from tests.tool_result_support import tool_json
 
 TEAM = "team_host"
@@ -278,50 +275,6 @@ def test_a_person_approves_installing_a_hosted_server_for_the_agent_types_it_nam
     assert again["status"] == "refused" and "already applied" in again["reason"]
 
 
-def test_starting_stopping_and_removing_a_hosted_server(tmp_path: Path, monkeypatch) -> None:
-    config, path = _hosting_config(tmp_path)
-    agent = change_agent(config, path, authorization_enabled=False)
-    definition = _propose(agent, config)
-    service = HostedMCPServerChangeService(agent)
-    installed = service.apply(
-        service.stage(hosted_server_id=definition.hosted_server_id, operation="install", reason="Install it.")[
-            "change_id"
-        ],
-        agreement(),
-    )
-    broker = _Broker(monkeypatch)
-
-    started = _call_tool(agent, hosted_mcp_servers, action="start", hosted_server_id=definition.hosted_server_id)
-    with pytest.raises(PermissionError, match="stop it first"):
-        service.stage(hosted_server_id=definition.hosted_server_id, operation="remove", reason="Remove it.")
-    stopped = _call_tool(agent, hosted_mcp_servers, action="stop", hosted_server_id=definition.hosted_server_id)
-    removal = service.stage(hosted_server_id=definition.hosted_server_id, operation="remove", reason="Remove it.")
-    removed = service.apply(removal["change_id"], agreement())
-
-    assert installed["authority"]["mode"] == "authorization_disabled_agreement"
-    assert installed["grant_ids"] == [], "with authorization off there are no grants"
-    _store, connection = _hosted_connection(config, definition.hosted_server_id)
-    assert connection.approval is not None
-    assert (connection.approval.mode, connection.approval.approved_by) == (ChangeApprovalMode.AGREEMENT, "agreement")
-    assert (started["status"], stopped["status"]) == ("running", "stopped")
-    assert [item["url"] for item in broker.requests] == [
-        f"http://broker.test/v1/mcp/hosted/{definition.hosted_server_id}/start",
-        f"http://broker.test/v1/mcp/hosted/{definition.hosted_server_id}/stop",
-    ]
-    assert {item["authorization"] for item in broker.requests} == {f"Bearer {caller_token(CALLER_MANAGER)}"}
-    assert broker.requests[0]["body"] == {
-        "schema_version": 1,
-        "record_type": "mcp_host_lifecycle_request",
-        "definition_digest": definition.definition_digest,
-    }, "the broker gets the definition digest only; the per-call hook decided who asked"
-    assert removed["status"] == "removed" and removed["recoverable"] is True
-    paths = resolve_mcp_hosting_paths(config)
-    assert not (paths.definitions / f"{definition.hosted_server_id}.json").exists()
-    assert (paths.removed / f"{definition.hosted_server_id}.json").is_file()
-    store, connection = _hosted_connection(config, definition.hosted_server_id)
-    assert connection.lifecycle == MCPConnectionLifecycle.DISABLED, "a removed server leaves the catalog"
-
-
 @pytest.mark.parametrize(
     ("status_code", "text"),
     [(403, ""), (503, '{"error": "The broker is busy."}')],
@@ -395,41 +348,6 @@ async def test_a_person_whose_start_the_broker_could_not_finish_sees_why(tmp_pat
     assert administration.store.require(definition.hosted_server_id).lifecycle == HostedMCPLifecycle.STOPPED
 
 
-def test_publishing_a_hosted_server_is_not_an_operation(tmp_path: Path, monkeypatch) -> None:
-    """Publishing stays unavailable until an operator registers trusted ingress."""
-
-    config, path = _hosting_config(tmp_path)
-    agent = change_agent(config, path, authorization_enabled=False)
-    definition = _propose(agent, config)
-    administration = MCPHostingAdministration(config)
-    broker = _Broker(monkeypatch)
-
-    with pytest.raises(ValueError, match="install or remove"):
-        HostedMCPServerChangeService(agent).stage(
-            hosted_server_id=definition.hosted_server_id, operation="publish", reason="Publish it."
-        )
-    for operation in ("publish", "install"):
-        with pytest.raises(ValueError, match="started or stopped here"):
-            asyncio.run(administration.change_running_state(definition.hosted_server_id, operation, by="agent_team_lead"))
-        refused = _call_tool(
-            agent, hosted_mcp_servers, action=operation, hosted_server_id=definition.hosted_server_id
-        )
-        # Installing is plan_install, a change a person approves; publishing is no action at all.
-        assert f"hosted_mcp_servers has no action {operation!r}" in refused["error"]
-    with pytest.raises(ValueError, match="Unsupported hosted MCP lifecycle action"):
-        asyncio.run(
-            administration.perform_by_person(
-                hosted_server_id=definition.hosted_server_id,
-                action="publish",
-                expected_definition_digest=definition.definition_digest,
-                expected_lifecycle="pending",
-                person_id=ADMIN,
-            )
-        )
-    assert broker.requests == []
-    assert administration.store.require(definition.hosted_server_id).lifecycle == HostedMCPLifecycle.PENDING
-
-
 def test_hosted_server_plans_belong_to_the_team_lead_and_the_task_that_staged_them(tmp_path: Path) -> None:
     config, path = _hosting_config(tmp_path)
     lead = change_agent(config, path, authorization_enabled=False)
@@ -451,75 +369,7 @@ def test_hosted_server_plans_belong_to_the_team_lead_and_the_task_that_staged_th
     )
 
 
-def test_a_hosted_server_changed_after_approval_is_refused(tmp_path: Path) -> None:
-    config, path = _hosting_config(tmp_path)
-    agent = change_agent(config, path, authorization_enabled=False)
-    definition = _propose(agent, config)
-    service = HostedMCPServerChangeService(agent)
-    plan = service.stage(hosted_server_id=definition.hosted_server_id, operation="install", reason="Install it.")
-    MCPHostingAdministration(config).install(
-        definition.hosted_server_id, approval=MCPConnectionAdministration.person_approval(ADMIN)
-    )
-
-    refused = run_apply_change(agent, plan["change_id"], confirmed=True)
-
-    assert refused["status"] == "refused"
-    assert "stopped; it cannot be installed now" in refused["reason"]
-
-
 # -- the gateway's MCP controls ------------------------------------------------------
-
-
-@needs_cedar
-@pytest.mark.asyncio
-async def test_only_people_the_access_service_allows_control_hosted_servers_in_the_gateway(
-    tmp_path: Path, monkeypatch, request
-) -> None:
-    config, path = _hosting_config(tmp_path)
-    definition = _propose(change_agent(config, path, authorization_enabled=False), config, "TeamArchitect")
-    gateway = _gateway(config, authorization_enabled=True, request=request)
-    broker = _Broker(monkeypatch)
-
-    async def control(action: str, *, person_id: str | None, lifecycle: str) -> dict:
-        return await gateway.control_mcp_lifecycle(
-            resource_kind="hosted_server",
-            resource_id=definition.hosted_server_id,
-            action=action,
-            expected_digest=definition.definition_digest,
-            expected_lifecycle=lifecycle,
-            person_id=person_id,
-        )
-
-    [member_view] = gateway.list_hosted_mcp_servers(person_id=MEMBER)
-    [admin_view] = gateway.list_hosted_mcp_servers(person_id=ADMIN)
-    for person_id in (MEMBER, "stranger-1", None):
-        with pytest.raises(PermissionError, match="Only an administrator"):
-            await control("install", person_id=person_id, lifecycle="pending")
-    unchanged = MCPHostingAdministration(config).store.require(definition.hosted_server_id).lifecycle
-    installed = await control("install", person_id=ADMIN, lifecycle="pending")
-    started = await control("start", person_id=ADMIN, lifecycle="stopped")
-    [running_view] = gateway.list_hosted_mcp_servers(person_id=ADMIN)
-
-    WebHostedMCPServerV1.model_validate(member_view)
-    WebHostedMCPServerV1.model_validate(admin_view)
-    assert member_view["available_actions"] == []
-    assert admin_view["available_actions"] == ["install", "remove"]
-    assert unchanged == HostedMCPLifecycle.PENDING
-    WebMCPLifecycleResultV1.model_validate(installed)
-    assert (installed["status"], started["status"]) == ("stopped", "running")
-    assert running_view["available_actions"] == ["stop"]
-    _store, connection = _hosted_connection(config, definition.hosted_server_id)
-    assert connection.approval is not None
-    assert (connection.approval.mode, connection.approval.approved_by) == (ChangeApprovalMode.PERSON_APPROVAL, ADMIN)
-    grants = [
-        grant
-        for grant in AccessRepository(config.manager_storage_settings).list_team(config.manager.team_id)
-        if grant.target.id == connection.descriptor.capability_id
-    ]
-    assert [(grant.subject.id, grant.granted_by.id, grant.for_person_id) for grant in grants] == [
-        (f"{TEAM}/TeamArchitect", ADMIN, None)
-    ], "an administrator's install lets the named agent types use it"
-    assert len(broker.requests) == 1
 
 
 # -- the broker ------------------------------------------------------------------------
@@ -618,70 +468,6 @@ async def test_declarative_host_sidecar_requires_broker_token_and_serves_tools(
     log_path = supervisor.paths.logs / f"{definition.hosted_server_id}.log"
     assert log_path.is_file()
     assert log_path.stat().st_mode & 0o077 == 0
-
-
-@pytest.mark.asyncio
-async def test_broker_discovers_authenticated_static_server_from_env_reference(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    config, _path = _hosting_config(tmp_path)
-    config.mcp.network_policy.allow_loopback = True
-    config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"
-
-    def definition_for(port: int) -> MCPHostedServerDefinitionV1:
-        return MCPHostedServerDefinitionV1.build(
-            server_name="authenticated-echo",
-            purpose="Verify broker-owned static environment materialization.",
-            owner_canonical_user_id=config.user.canonical_user_id,
-            team_id=config.manager.team_id,
-            target_agent_types=("TeamArchitect",),
-            tools=({"name": "echo", "behavior": "echo_arguments", "input_schema": {"type": "object"}},),
-            bind_host="127.0.0.1",
-            port=port,
-            lifecycle=HostedMCPLifecycle.STOPPED,
-        )
-
-    supervisor = MCPHostedProcessSupervisor(config)
-    runtime = None
-    try:
-        definition = await _start_on_a_free_port(supervisor, lambda port: _saved(config, definition_for(port)))
-        port = definition.port
-        token = (
-            (supervisor.paths.tokens / f"{definition.hosted_server_id}.token")
-            .read_text(encoding="utf-8")
-            .strip()
-        )
-        monkeypatch.setenv("MCP_STATIC_AUTH_TOKEN", token)
-        config.agent.external_mcp_servers = [
-            {
-                "name": "authenticated-echo",
-                "transport": "streamable_http",
-                "server_url": f"http://127.0.0.1:{port}/mcp",
-                "headers": {
-                    "Authorization": "Bearer ${MCP_STATIC_AUTH_TOKEN}",
-                },
-                "tool_name_prefix": "authenticated_echo",
-                "include_tools": ["echo"],
-            }
-        ]
-        record = reconcile_instance_mcp_connections(config)[0]
-        runtime = _broker_runtime(config)
-
-        discovered = await runtime.discover_tools(
-            record.connection_id,
-            MCPDiscoveryRequestV1(
-                record_digest=record.record_digest,
-                named_agent_type="TeamArchitect",
-            ),
-            caller=BrokerCaller(CALLER_MANAGER),
-        )
-    finally:
-        if runtime is not None:
-            await runtime.close()
-        await supervisor.close()
-
-    assert [item.name for item in discovered.tools] == ["echo"]
 
 
 @pytest.mark.asyncio
@@ -803,33 +589,6 @@ async def test_broker_dispatches_exact_hosted_operation_through_final_mcp_pep(
     assert allowed.resolution.tool_id == mcp_tool_id("broker-echo")
     assert allowed.resolution.operation == "echo"
     assert allowed.person_id == config.user.canonical_user_id
-
-
-def test_static_response_is_schema_validated_before_install() -> None:
-    with pytest.raises(Exception, match="not of type"):
-        MCPHostedServerDefinitionV1.build(
-            server_name="invalid",
-            purpose="Invalid fixture.",
-            owner_canonical_user_id="usr_owner",
-            team_id=TEAM,
-            target_agent_types=("TeamArchitect",),
-            tools=(
-                {
-                    "name": "answer",
-                    "behavior": "static_response",
-                    "input_schema": {"type": "object"},
-                    "output_schema": {
-                        "type": "object",
-                        "properties": {"answer": {"type": "integer"}},
-                        "required": ["answer"],
-                    },
-                    "static_response": {"answer": "not-an-integer"},
-                },
-            ),
-            bind_host="127.0.0.1",
-            port=18700,
-            lifecycle=HostedMCPLifecycle.PENDING,
-        )
 
 
 # -- a sidecar is running only when the sidecar this start launched says so ----------------

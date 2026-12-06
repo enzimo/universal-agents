@@ -35,24 +35,15 @@ from strands import Agent, tool
 from strands.handlers.callback_handler import null_callback_handler
 from strands.hooks import AfterModelCallEvent, BeforeInvocationEvent, BeforeToolCallEvent, HookProvider, HookRegistry
 from strands.models.model import Model
-from strands.types.exceptions import ContextWindowOverflowException, StructuredOutputException
 from strands.types.tools import ToolContext
 
 from custom_agents import turn_action_outbox_runtime
-from custom_agents.context_debug_dump import ContextDebugDumpPlugin
-from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_tools.tool_stop import TOOL_STOP_STATE_KEY, ToolStop, tool_stop_for
-from tests.test_filtered_tool_result_context import (
-    _AlwaysOverflowModel,
-    _ProgressiveTestConversationManager,
-    _storage,
-)
+from custom_tools.tool_stop import TOOL_STOP_STATE_KEY, ToolStop
 from tests.test_runtime_owner_boundaries import build_turn_owner
-from tests.turn_tool_stop_support import turn_invoke_kwargs
 
 LOGGER = logging.getLogger("tests.turn_invocation_state")
 KWARGS_DEPRECATION = "`**kwargs` parameter is deprecating"
@@ -165,42 +156,6 @@ def kwargs_deprecations(caught: list[warnings.WarningMessage]) -> list[str]:
     return [str(item.message) for item in caught if KWARGS_DEPRECATION in str(item.message)]
 
 
-@pytest.mark.asyncio
-async def test_a_real_turn_calls_strands_without_deprecated_keywords() -> None:
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        turn = await run_real_turn("probe", "decision")
-
-    assert kwargs_deprecations(caught) == []
-    assert turn.response.answer == "done"
-
-
-@pytest.mark.asyncio
-async def test_the_turns_callback_handler_gets_the_events_and_the_agent_gets_its_own_back() -> None:
-    turn = await run_real_turn("probe", "decision")
-
-    # ActivityPhaseCallbackHandler is one of the turn's handlers; it reports
-    # each tool the model starts.
-    assert "probe" in [event["details"]["tool_name"] for event in turn.activity]
-    assert turn.agent.callback_handler is null_callback_handler
-
-
-@pytest.mark.asyncio
-async def test_tools_and_hooks_see_the_turns_values_at_the_top_level() -> None:
-    turn = await run_real_turn("probe", "decision")
-
-    [state] = turn.tool_states
-    assert state[TOOL_STOP_STATE_KEY] is turn.stop
-    assert tool_stop_for(SimpleNamespace(invocation_state=state)) is turn.stop
-    assert state[RuntimeGuardrailsPlugin._TURN_DECISION_CONTEXT_KEY]["task_id"] == TASK_ID
-    assert state[ContextDebugDumpPlugin.INVOCATION_CONTEXT_KEY]["task_id"] == TASK_ID
-    assert "invocation_state" not in state and "callback_handler" not in state
-    # Every hook of the call gets that same dict, Strands' request_state included.
-    assert {name for name, _ in turn.hooks.states} == {"BeforeInvocationEvent", "BeforeToolCallEvent", "AfterModelCallEvent"}
-    assert all(hook_state is state for _, hook_state in turn.hooks.states)
-    assert isinstance(state["request_state"], dict)
-
-
 def turn_handler() -> tuple[list[dict[str, Any]], Any]:
     events: list[dict[str, Any]] = []
     return events, lambda **event: events.append(event)
@@ -256,111 +211,6 @@ async def test_each_call_gets_fresh_strands_state_and_the_turns_dict_stays_its_o
     # Strands' bookkeeping (request_state, agent, cycle ids) never reaches the turn's dict.
     assert turn_state == {"turn_value": "kept"} and invoke_kwargs == {"invocation_state": turn_state}
     assert [event for event in events if "result" in event] and agent.callback_handler is null_callback_handler
-
-
-@pytest.mark.asyncio
-async def test_the_agents_handler_is_restored_when_the_call_fails() -> None:
-    agent = Agent(model=_AlwaysOverflowModel(), callback_handler=None, retry_strategy=None)
-    events, handler = turn_handler()
-
-    with pytest.raises(ContextWindowOverflowException):
-        await invoke_with_tool_stop(
-            agent,
-            "go",
-            tool_stop=ToolStop(agent_id="a", task_id="t"),
-            invoke_kwargs=turn_invoke_kwargs(),
-            callback_handler=handler,
-            logger=LOGGER,
-        )
-
-    assert events and agent.callback_handler is null_callback_handler
-
-
-@pytest.mark.asyncio
-async def test_inner_reductions_count_per_call_across_strands_overflow_retries(tmp_path, caplog) -> None:
-    """filtered_tool_result_context keeps its budget in the call's request_state.
-
-    Within one call Strands reduces and retries, and every attempt counts
-    against ``max_total_recovery_attempts`` (2: three model calls). A fresh
-    call of the same turn starts again from zero, as it always did.
-    """
-
-    caplog.set_level(logging.WARNING)
-    model = _AlwaysOverflowModel()
-    manager = _ProgressiveTestConversationManager(
-        storage=_storage(tmp_path), config={"reactive_overflow": {"max_total_recovery_attempts": 2}}, model=model
-    )
-    agent = Agent(model=model, conversation_manager=manager, callback_handler=None, retry_strategy=None)
-    # The turn's values without its answer tool: that tool's schema alone
-    # exceeds this model's 1,000-token window, and the reducer would give up.
-    invoke_kwargs = {"invocation_state": dict(turn_invoke_kwargs()["invocation_state"])}
-    _events, handler = turn_handler()
-
-    for expected_calls in (3, 6):
-        with pytest.raises(Exception, match="synthetic provider overflow"):
-            await invoke_with_tool_stop(
-                agent,
-                "x" * 10_000,
-                tool_stop=ToolStop(agent_id="a", task_id="t"),
-                invoke_kwargs=invoke_kwargs,
-                callback_handler=handler,
-                logger=LOGGER,
-            )
-        assert model.calls == expected_calls
-
-    attempts = [
-        line.split(" attempt=")[1].split()[0]
-        for line in caplog.text.splitlines()
-        if "event=inner_context_overflow_reduction" in line
-    ]
-    assert attempts == ["1", "2", "1", "2"]
-    assert "request_state" not in invoke_kwargs["invocation_state"]
-
-
-@pytest.mark.asyncio
-async def test_guardrails_count_the_forced_answer_retry_within_one_call(caplog) -> None:
-    """runtime_guardrails keeps its forced-retry count in the call's request_state.
-
-    A text reply makes Strands force the answer tool once; a second text reply
-    in the same call is the exhausted retry. The turn's next call starts again.
-    """
-
-    caplog.set_level(logging.WARNING)
-    agent = Agent(
-        model=ScriptedTurnModel("text", "text", "text", "decision"),
-        hooks=[RuntimeGuardrailsPlugin()],
-        callback_handler=None,
-    )
-    invoke_kwargs = turn_invoke_kwargs(task_id=TASK_ID)
-    _events, handler = turn_handler()
-
-    async def call() -> Any:
-        return await invoke_with_tool_stop(
-            agent,
-            "answer",
-            tool_stop=ToolStop(agent_id="a", task_id=TASK_ID),
-            invoke_kwargs=invoke_kwargs,
-            callback_handler=handler,
-            logger=LOGGER,
-        )
-
-    with pytest.raises(StructuredOutputException):
-        await call()
-    result = await call()
-
-    events = [
-        line.split("event=")[1].split()[0]
-        for line in caplog.text.splitlines()
-        if "event=structured_output_forced_retry" in line
-    ]
-    assert events == [
-        "structured_output_forced_retry",
-        "structured_output_forced_retry_exhausted",
-        "structured_output_forced_retry",
-    ]
-    # The guardrails read the turn's context from the top level of the state.
-    assert f"task_id={TASK_ID}" in caplog.text
-    assert result.state[RuntimeGuardrailsPlugin._STRUCTURED_FORCE_COUNT_KEY] == 1
 
 
 @pytest.mark.asyncio

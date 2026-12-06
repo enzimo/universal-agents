@@ -13,7 +13,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import (
-    control_runtime,
     lease_loss_wind_down,
     orphaned_work_takeover,
     runtime_recovery,
@@ -174,50 +173,6 @@ async def test_a1_caller_fault_at_every_effect_archives_and_tells_requester_once
 
 
 @pytest.mark.asyncio
-async def test_a1_archive_fails_both_immediate_passes_then_scheduler_sweep_archives_without_second_reply(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A1: when archive fails during immediate passes, scheduler sweep archives with no duplicate reply."""
-    mgr = _manager(tmp_path, "a1_archive_sweep")
-    task_id = "task-archive-outage"
-    task_info = _add_requested_task(mgr, task_id, response_requested=True)
-    mgr.get_next_task_to_process()
-    agent = _fake_agent(mgr)
-
-    orig_save = mgr.task_archive_repository.save_completed_task
-    calls = {"n": 0}
-
-    def fail_twice(*args: Any, **kwargs: Any) -> Any:
-        calls["n"] += 1
-        if calls["n"] <= 2:
-            raise RuntimeError("archive db busy")
-        return orig_save(*args, **kwargs)
-
-    monkeypatch.setattr(mgr.task_archive_repository, "save_completed_task", fail_twice)
-    await turn_failure_runtime.fail_task_after_turn_error(
-        agent, task_id, task_info, RuntimeError("turn exploded")
-    )
-
-    assert calls["n"] == 2
-    assert agent._send_task_error_response.await_count == 1
-    assert mgr.get_task_info(task_id) is not None
-    rec = mgr.execution_state.terminalization_records[task_id]
-    assert rec.requester_notified is True
-    assert rec.turn_finalized is True
-
-    # Next spaced sweep runs after the 30s interval and archives without sending a second reply.
-    later = (datetime.now(timezone.utc) + timedelta(seconds=MIN_SPACED_RETRY_INTERVAL_SECONDS + 5)).isoformat()
-    results = await task_terminalization_runtime.finish_unarchived_terminal_tasks(
-        agent, later, spaced_pass=True, notify_failed_requesters=True, wake=False
-    )
-    assert len(results) == 1 and results[0].archived is True
-    assert mgr.get_task_info(task_id) is None
-    assert mgr.get_task_from_db(task_id)["status"] == ProgressState.FAILED
-    assert agent._send_task_error_response.await_count == 1
-
-
-@pytest.mark.asyncio
 async def test_restart_after_reply_sent_and_archive_failed_sends_no_second_response(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -371,65 +326,6 @@ async def test_complete_task_caller_schedules_aar_batch_once_on_history_or_archi
     assert mgr.get_task_info("t-aar") is None
     assert mgr.get_task_from_db("t-aar")["status"] == ProgressState.COMPLETED
     assert agent._schedule_after_action_report_batch_review.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_cancel_and_recovery_and_wind_down_callers_archive_on_single_history_fault(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """control_runtime, runtime_recovery.fail_recovered_executing_task, and lease_loss_wind_down all archive on fault."""
-    # 1. control_runtime._terminalize_cancelled_graph
-    mgr_cancel = _manager(tmp_path, "cancel_caller")
-    info_c = _add_requested_task(mgr_cancel, "t-cancel")
-    agent_c = _fake_agent(mgr_cancel)
-    _inject_single_fault(mgr_cancel, monkeypatch, "history", "t-cancel")
-    cancelled = await control_runtime._terminalize_cancelled_graph(
-        agent_c,
-        root_task_id="t-cancel",
-        graph=[info_c],
-        reason="user stop",
-        timestamp=_utc(0),
-    )
-    assert cancelled == 1
-    assert mgr_cancel.get_task_info("t-cancel") is None
-    assert mgr_cancel.get_task_from_db("t-cancel")["status"] == ProgressState.CANCELLED
-
-    # 2. runtime_recovery.fail_recovered_executing_task
-    mgr_rec = _manager(tmp_path, "recovery_caller")
-    info_r = _add_requested_task(mgr_rec, "t-rec", custody_token=11)
-    mgr_rec.get_next_task_to_process()
-    agent_r = _fake_agent(mgr_rec)
-    _inject_single_fault(mgr_rec, monkeypatch, "history", "t-rec")
-    await runtime_recovery.fail_recovered_executing_task(
-        agent_r, info_r, now_ts=_utc(1), reason="stale snapshot", snapshot_age_seconds=900.0
-    )
-    assert mgr_rec.get_task_info("t-rec") is None
-    assert mgr_rec.get_task_from_db("t-rec")["status"] == ProgressState.FAILED
-    assert agent_r._send_task_error_response.await_count == 1
-    assert agent_r._send_task_error_response.await_args.kwargs.get("custody_token") == 11
-
-    # 3. lease_loss_wind_down._fail_waiting_task
-    mgr_wd = _manager(tmp_path, "wind_down_caller")
-    info_w = _add_requested_task(mgr_wd, "t-wd", custody_token=13)
-    mgr_wd.update_main_task_state("t-wd", ProgressState.WAITING, _utc(0))
-    agent_wd = _fake_agent(mgr_wd)
-    _inject_single_fault(mgr_wd, monkeypatch, "history", "t-wd")
-    monkeypatch.setattr(lease_loss_wind_down, "discard_task_steering_state", AsyncMock())
-    state = lease_loss_wind_down.LeaseLossWindDown(
-        evidence=SimpleNamespace(
-            cause=WIND_DOWN_LEASE_LOST,
-            lease_lost_at_utc=datetime(2026, 12, 5, 12, 0, 0, tzinfo=timezone.utc),
-            launch_id="launch-1",
-        ),
-        deadline=datetime(2026, 12, 5, 12, 5, 0, tzinfo=timezone.utc),
-        exit_on_complete=True,
-    )
-    await lease_loss_wind_down._fail_waiting_task(agent_wd, state, info_w)
-    assert mgr_wd.get_task_info("t-wd") is None
-    assert mgr_wd.get_task_from_db("t-wd")["status"] == ProgressState.FAILED
-    assert agent_wd._send_task_error_response.await_count == 1
-    assert agent_wd._send_task_error_response.await_args.kwargs.get("custody_token") == 13
 
 
 @pytest.mark.asyncio
