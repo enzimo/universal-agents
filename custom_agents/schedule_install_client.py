@@ -189,6 +189,10 @@ def schedule_install_body(
     if run_notes is not None:
         body["run_notes"] = run_notes
 
+    raw_decisions = getattr(getattr(schedule, "payload_meta", None), "decisions_ahead", None)
+    if raw_decisions:
+        body["decisions_ahead"] = [dict(entry) for entry in raw_decisions]
+
     if delivery_ref:
         deliver_to: dict[str, Any] = {"delivery_ref": delivery_ref}
         meta = schedule.payload_meta

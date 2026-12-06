@@ -2119,25 +2119,17 @@ class Protocol1ControlCoordinator:
                     break
         if not root_closed:
             return False
-        if on_root_closed is not None:
-            return await on_root_closed(root_task_id)
-        manager = getattr(agent, "task_manager", None)
-        if manager is None:
+        if on_root_closed is None:
+            self._logger.warning(
+                "Skipped silent root completion for decision_ahead_used because no run_complete_task "
+                "callback was supplied (C24). event=agent_decision_ahead_missing_completion_callback "
+                "agent_id=%s root_task_id=%s decision_id=%s",
+                self._agent_id,
+                root_task_id,
+                decision_id or "-",
+            )
             return False
-        get_info = getattr(manager, "get_task_info", None)
-        info = get_info(root_task_id) if callable(get_info) else None
-        is_terminal = getattr(manager, "is_terminal_state", None)
-        if info is None or (callable(is_terminal) and is_terminal(getattr(info, "state", None))):
-            return False
-        complete_fn = getattr(manager, "complete_task", None)
-        if callable(complete_fn):
-            complete_fn(root_task_id, self._clock().isoformat())
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
-        custody_coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
-        mark_closed = getattr(custody_coord, "mark_task_closed", None) if custody_coord is not None else None
-        if callable(mark_closed):
-            mark_closed(root_task_id)
-        return True
+        return await on_root_closed(root_task_id)
 
 
 # -- outbound agent helpers ---------------------------------------------------------

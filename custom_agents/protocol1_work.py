@@ -7126,41 +7126,97 @@ async def dispatch_agent_protocol1_outbound(
                     if isinstance(parent_blob, Mapping):
                         propagated_root_blob = dict(parent_blob)
         if not isinstance(propagated_root_blob, Mapping) and root_task_id:
-            # C21: Materialize work.root_request as root_request.json on first delegation from a short
-            # person_request/schedule_run root when UA1_BLOBS is available, caching the ref for reuse.
-            blob_cache = getattr(bridge, "_root_request_blob_cache", None)
-            if not isinstance(blob_cache, dict):
-                blob_cache = {}
+            # C21 / C26: Read persisted work.root_request ref from the root task's durable thread
+            # record first (survives restarts with zero unbounded process-local cache). If absent,
+            # materialize root_request.json once and persist it onto the root thread record; if
+            # UA1_BLOBS is transiently unavailable for a short root, log and continue delegating
+            # instead of stalling every delegation in outbox recovery.
+            thread_store = getattr(bridge, "thread_store", None)
+            owner_agent_id = str(getattr(bridge, "agent_id", None) or getattr(agent, "id", "") or "").strip()
+            bridge_team_id = str(getattr(bridge, "team_id", None) or getattr(agent, "team_id", "") or "").strip()
+            if (
+                thread_store is not None
+                and bridge_team_id
+                and owner_agent_id
+                and callable(getattr(thread_store, "get_task_thread_record", None))
+            ):
                 try:
-                    bridge._root_request_blob_cache = blob_cache
+                    root_thread = await asyncio.to_thread(
+                        thread_store.get_task_thread_record,
+                        team_id=bridge_team_id,
+                        owner_agent_id=owner_agent_id,
+                        task_id=root_task_id,
+                    )
+                    raw_ref_json = getattr(root_thread, "root_request_ref_json", None) if root_thread is not None else None
+                    if isinstance(raw_ref_json, str) and raw_ref_json.strip():
+                        parsed_ref = json.loads(raw_ref_json)
+                        if isinstance(parsed_ref, Mapping):
+                            propagated_root_blob = dict(parsed_ref)
                 except Exception:
-                    pass
-            cached = blob_cache.get(root_task_id)
-            if isinstance(cached, Mapping):
-                propagated_root_blob = dict(cached)
-            elif getattr(bridge, "_blob_store", None) is not None and root_info is not None:
+                    _LOGGER.warning(
+                        "Failed to read persisted root_request_ref_json from thread record; will re-materialize if needed. "
+                        "event=protocol1_root_request_ref_read_failed team_id=%s agent_id=%s root_task_id=%s",
+                        bridge_team_id,
+                        owner_agent_id,
+                        root_task_id,
+                        exc_info=True,
+                    )
+            if not isinstance(propagated_root_blob, Mapping) and getattr(bridge, "_blob_store", None) is not None and root_info is not None:
                 root_task_obj = getattr(root_info, "task", None)
                 root_text = str(getattr(root_task_obj, "problem_statement", "") or "").strip()
                 if root_text:
                     root_owner = blob_owner_from_authority(
                         req_authority,
                         schedule_run=schedule_run,
-                        fallback_agent_id=getattr(bridge, "agent_id", None) or getattr(agent, "id", None),
+                        fallback_agent_id=owner_agent_id or None,
                     )
-                    stored_ref = await store_root_request_blob(
-                        bridge._blob_store,
-                        owner=root_owner,
-                        instructions=root_text,
-                        replied_message=getattr(root_task_obj, "replied_message", None),
-                    )
-                    propagated_root_blob = dict(stored_ref)
-                    blob_cache[root_task_id] = dict(stored_ref)
-                    root_meta = getattr(root_info, "meta", None)
-                    if root_meta is not None and hasattr(root_meta, "root_request_blob_ref"):
-                        try:
-                            root_meta.root_request_blob_ref = dict(stored_ref)
-                        except Exception:
-                            pass
+                    try:
+                        stored_ref = await store_root_request_blob(
+                            bridge._blob_store,
+                            owner=root_owner,
+                            instructions=root_text,
+                            replied_message=getattr(root_task_obj, "replied_message", None),
+                        )
+                    except Exception as exc:
+                        _LOGGER.warning(
+                            "Could not store short root_request.json blob in UA1_BLOBS; continuing delegation without work.root_request (C26). "
+                            "event=protocol1_root_request_blob_store_failed team_id=%s agent_id=%s root_task_id=%s error=%s",
+                            bridge_team_id or "-",
+                            owner_agent_id or "-",
+                            root_task_id,
+                            exc,
+                        )
+                    else:
+                        propagated_root_blob = dict(stored_ref)
+                        if (
+                            thread_store is not None
+                            and bridge_team_id
+                            and owner_agent_id
+                            and callable(getattr(thread_store, "set_task_thread_root_request_ref", None))
+                        ):
+                            try:
+                                await asyncio.to_thread(
+                                    thread_store.set_task_thread_root_request_ref,
+                                    team_id=bridge_team_id,
+                                    owner_agent_id=owner_agent_id,
+                                    task_id=root_task_id,
+                                    root_request_ref_json=json.dumps(stored_ref, sort_keys=True, separators=(",", ":")),
+                                )
+                            except Exception:
+                                _LOGGER.warning(
+                                    "Could not persist root_request_ref_json onto thread record (C26). "
+                                    "event=protocol1_root_request_ref_persist_failed team_id=%s agent_id=%s root_task_id=%s",
+                                    bridge_team_id,
+                                    owner_agent_id,
+                                    root_task_id,
+                                    exc_info=True,
+                                )
+                        root_meta = getattr(root_info, "meta", None)
+                        if root_meta is not None and hasattr(root_meta, "root_request_blob_ref"):
+                            try:
+                                root_meta.root_request_blob_ref = dict(stored_ref)
+                            except Exception:
+                                pass
         raw_decisions_ahead = getattr(meta, "decisions_ahead", None)
         if raw_decisions_ahead and not (
             getattr(agent, "is_team_lead", False)
@@ -8425,6 +8481,12 @@ def build_agent_protocol1_work_bridge(
             on_admitted()
         return status
 
+    _DECISION_AHEAD_DEFER_DELAY_SECONDS = 0.5
+    _DECISION_AHEAD_MAX_DEFER_ATTEMPTS = 12
+    _DECISION_AHEAD_MAX_DEFER_SECONDS = 10.0
+    _DECISION_AHEAD_DEFERRAL_CACHE_LIMIT = 1024
+    decision_ahead_deferrals: dict[str, tuple[int, datetime]] = {}
+
     async def _admit_delegated_result(
         decoded: DecodedDelegatedTaskResult,
         verified: VerifiedFrame,
@@ -8489,6 +8551,79 @@ def build_agent_protocol1_work_bridge(
             from custom_transport.protocol1.durable_receiver import DeferDelivery
 
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+        # A3 / C01 / C23: When this subtask carries forward_result_to_person, team_services'
+        # verdict on work.team is the single authority. If the lead receives the worker's
+        # primary task.result before team_services has closed the subtask copy, defer delivery
+        # cleanly (bounded) BEFORE any WorkLedger/relay/inbox side effects so the lead never
+        # starts a model turn while team_services is still forwarding the result.
+        owner_root_tid = root_task_id or parent_task_id
+        has_forward_decision = False
+        if owner_root_tid and decoded.outcome_state in ("completed", "partial"):
+            has_forward_decision = bool(
+                custody_rec is not None
+                and any(d.get("kind") == "forward_result_to_person" for d in custody_rec.decisions_ahead)
+            )
+            if not has_forward_decision and bridge_holder and parent_task_id:
+                ledger = bridge_holder[0]._work_ledger()
+                if ledger is not None:
+                    sub_lbl = await asyncio.to_thread(
+                        ledger.label_for_record,
+                        parent_task_id,
+                        "subtask",
+                        decoded.task_id,
+                    )
+                    raw_da = (sub_lbl.metadata or {}).get("decisions_ahead") if sub_lbl is not None else None
+                    if isinstance(raw_da, list):
+                        has_forward_decision = any(
+                            isinstance(d, Mapping) and d.get("kind") == "forward_result_to_person"
+                            for d in raw_da
+                        )
+        root_already_closed_by_da = False
+        if has_forward_decision and owner_root_tid:
+            now_dt = clock()
+            subtask_still_open_in_custody = False
+            if team_custody_repo is not None:
+                if custody_rec is not None and custody_rec.is_open:
+                    subtask_still_open_in_custody = True
+                else:
+                    root_custody = await asyncio.to_thread(team_custody_repo.get, team_id, owner_root_tid)
+                    if root_custody is not None and root_custody.state in ("completed", "partial"):
+                        root_already_closed_by_da = True
+            else:
+                local_root_info = await _run_task_manager_op(
+                    agent.task_manager, agent.task_manager.get_task_info, owner_root_tid
+                )
+                if local_root_info is not None and agent.task_manager.is_terminal_state(local_root_info.state):
+                    root_already_closed_by_da = True
+                else:
+                    subtask_still_open_in_custody = True
+            if subtask_still_open_in_custody:
+                attempts, first_at = decision_ahead_deferrals.get(decoded.task_id, (0, now_dt))
+                elapsed_s = max(0.0, (now_dt - first_at).total_seconds())
+                if attempts < _DECISION_AHEAD_MAX_DEFER_ATTEMPTS and elapsed_s < _DECISION_AHEAD_MAX_DEFER_SECONDS:
+                    if len(decision_ahead_deferrals) >= _DECISION_AHEAD_DEFERRAL_CACHE_LIMIT and decoded.task_id not in decision_ahead_deferrals:
+                        oldest_key = next(iter(decision_ahead_deferrals))
+                        decision_ahead_deferrals.pop(oldest_key, None)
+                    decision_ahead_deferrals[decoded.task_id] = (attempts + 1, first_at)
+                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+                    raise DeferDelivery(
+                        delay_seconds=_DECISION_AHEAD_DEFER_DELAY_SECONDS,
+                        reason="awaiting_decision_ahead_verdict",
+                    )
+                decision_ahead_deferrals.pop(decoded.task_id, None)
+                agent_logger.warning(
+                    "Timed out waiting for team_services decisions_ahead verdict on subtask result; "
+                    "admitting to lead normally (C23). event=protocol1_decision_ahead_verdict_timeout "
+                    "team_id=%s task_id=%s root_task_id=%s attempts=%d elapsed_s=%.2f",
+                    team_id,
+                    decoded.task_id,
+                    owner_root_tid,
+                    attempts,
+                    elapsed_s,
+                )
+            else:
+                decision_ahead_deferrals.pop(decoded.task_id, None)
         if bridge_holder:
             await bridge_holder[0]._apply_registry_ledger_effect(
                 "task.result",
@@ -8513,60 +8648,25 @@ def build_agent_protocol1_work_bridge(
                 verified=verified,
                 custody_repo=team_custody_repo,
             )
-        # A3 / C01: If team_services already forwarded this subtask's result via
-        # forward_result_to_person and closed the owning root task, ensure local root
-        # terminalization and skip deferred_inbox admission so the lead takes 0 turns.
-        owner_root_tid = root_task_id or parent_task_id
-        if owner_root_tid and decoded.outcome_state in ("completed", "partial"):
-            has_forward_decision = bool(
-                custody_rec is not None
-                and any(d.get("kind") == "forward_result_to_person" for d in custody_rec.decisions_ahead)
+        if root_already_closed_by_da and owner_root_tid:
+            from custom_agents.task_terminalization_runtime import (
+                silent_complete_root_for_decision_ahead,
             )
-            if not has_forward_decision and bridge_holder and parent_task_id:
-                ledger = bridge_holder[0]._work_ledger()
-                if ledger is not None:
-                    sub_lbl = await asyncio.to_thread(
-                        ledger.label_for_record,
-                        parent_task_id,
-                        "subtask",
-                        decoded.task_id,
-                    )
-                    raw_da = (sub_lbl.metadata or {}).get("decisions_ahead") if sub_lbl is not None else None
-                    if isinstance(raw_da, list):
-                        has_forward_decision = any(
-                            isinstance(d, Mapping) and d.get("kind") == "forward_result_to_person"
-                            for d in raw_da
-                        )
-            root_already_closed_by_da = False
-            if has_forward_decision and team_custody_repo is not None:
-                root_custody = await asyncio.to_thread(team_custody_repo.get, team_id, owner_root_tid)
-                if root_custody is not None and root_custody.state in ("completed", "partial"):
-                    root_already_closed_by_da = True
-            if not root_already_closed_by_da and has_forward_decision:
-                local_root_info = await _run_task_manager_op(
-                    agent.task_manager, agent.task_manager.get_task_info, owner_root_tid
-                )
-                if local_root_info is not None and agent.task_manager.is_terminal_state(local_root_info.state):
-                    root_already_closed_by_da = True
-            if root_already_closed_by_da:
-                from custom_agents.task_terminalization_runtime import (
-                    silent_complete_root_for_decision_ahead,
-                )
 
-                await silent_complete_root_for_decision_ahead(
-                    agent,
-                    root_task_id=owner_root_tid,
-                    now_iso=clock().isoformat(),
-                    logger=agent_logger,
-                )
-                agent_logger.info(
-                    "Skipped deferred_inbox admission for subtask result already forwarded by decisions_ahead. "
-                    "event=protocol1_delegated_result_closed_by_decision_ahead team_id=%s task_id=%s root_task_id=%s",
-                    team_id,
-                    decoded.task_id,
-                    owner_root_tid,
-                )
-                return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+            await silent_complete_root_for_decision_ahead(
+                agent,
+                root_task_id=owner_root_tid,
+                now_iso=clock().isoformat(),
+                logger=agent_logger,
+            )
+            agent_logger.info(
+                "Skipped deferred_inbox admission for subtask result already forwarded by decisions_ahead. "
+                "event=protocol1_delegated_result_closed_by_decision_ahead team_id=%s task_id=%s root_task_id=%s",
+                team_id,
+                decoded.task_id,
+                owner_root_tid,
+            )
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             if parent_task_id:
                 envelope = envelope.model_copy(

@@ -2105,6 +2105,18 @@ class ScheduleStore:
                 request_binding=request_binding,
             )
             stored = _stored_message(row).model_copy(update=changes)
+            if (
+                changes.get("enabled") is False
+                and stored.payload_meta is not None
+                and stored.payload_meta.decisions_ahead
+            ):
+                stored = stored.model_copy(
+                    update={
+                        "payload_meta": stored.payload_meta.model_copy(
+                            update={"decisions_ahead": None}
+                        )
+                    }
+                )
             columns = {**changes, "schedule_json": stored.model_dump_json()}
             if "enabled" in columns:
                 columns["enabled"] = 1 if columns["enabled"] else 0

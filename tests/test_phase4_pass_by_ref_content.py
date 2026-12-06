@@ -903,4 +903,227 @@ def test_c22_oversized_delegation_and_open_forward_subtask_fail_during_turn_vali
         set_agent_ref(prev_agent)
 
 
+@pytest.mark.asyncio
+async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failure_does_not_block_delegation(
+    tmp_path: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C26: root_request.json ref is persisted on durable thread record (survives restart, zero unbounded cache)
+    and a UA1_BLOBS outage on a short root logs a warning and continues delegating cleanly."""
+
+    from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import create_runtime_state_repository
+    from storage.thread_record_sql import TaskThreadRecordRow, ThreadRecordChanges
+
+    repo = create_runtime_state_repository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c26.db")))
+    )
+    from datetime import timedelta
+    from storage.protocol1_replay_ledger import ReplayAdmission
+
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    repo.commit_protocol1_replay_with_thread_changes(
+        team_id="team-1",
+        owner_agent_id="lead-1",
+        replay_admission=ReplayAdmission(
+            receiver_scope="agent:lead-1",
+            installation="install-1",
+            runtime="rt-gw",
+            membership_epoch=1,
+            message_id="msg-root-c26",
+            kind="task.request",
+            frame_digest="digest-root-c26",
+            idempotency_key="task.request:root-c26",
+            admitted_at_utc=now_dt,
+            keep_until_utc=now_dt + timedelta(days=7),
+        ),
+        thread_changes=ThreadRecordChanges(
+            upsert_records=(
+                TaskThreadRecordRow(
+                    team_id="team-1",
+                    owner_agent_id="lead-1",
+                    task_id="root-c26",
+                    requester_target="edge",
+                    requester_id="web",
+                    requester_role="person",
+                    person_ref="person:alice",
+                    delivery_ref="dr_short_c26",
+                    delivery_edge="web",
+                    root_task_id="root-c26",
+                    parent_task_id=None,
+                    origin="person_request",
+                    authority_token_id=None,
+                    authority_bound_type=None,
+                    authority_bound_id=None,
+                    authority_schedule_id=None,
+                    topology="hub_and_spoke",
+                    intent_version=1,
+                    conversation_id="conv-1",
+                    status="open",
+                    created_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            )
+        ),
+    )
+
+    from custom_transport.protocol1.blobs import sha256_unpadded
+
+    put_calls = 0
+    stored_blobs: dict[str, bytes] = {}
+
+    class _CountingBlobStore:
+        async def put(self, data: bytes, *, media_type: str, owner: Any, name: str) -> dict[str, Any]:
+            nonlocal put_calls
+            _ = owner
+            put_calls += 1
+            digest = sha256_unpadded(data)
+            stored_blobs[digest] = data
+            return {"sha256": digest, "size": len(data), "media_type": media_type, "name": name}
+
+        async def get(self, ref: Any, *, max_bytes: int = 0) -> bytes:
+            _ = max_bytes
+            return stored_blobs[ref["sha256"]]
+
+    blobs = _CountingBlobStore()
+
+    sent: list[dict[str, Any]] = []
+
+    async def _send_del(**kwargs: Any) -> dict[str, Any]:
+        sent.append(dict(kwargs))
+        return {"published": True}
+
+    def _make_lead(blob_store: Any) -> Any:
+        root_meta = MessageMeta(
+            gateway_context=GatewayContext(delivery_ref="dr_short_c26", canonical_user_id="alice")
+        )
+        root_info = SimpleNamespace(
+            task=Task(
+                task_id="root-c26",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Compare EU and US Q4 revenue.",
+            ),
+            meta=root_meta,
+        )
+        bridge = SimpleNamespace(
+            agent_id="lead-1",
+            team_id="team-1",
+            thread_store=repo,
+            _blob_store=blob_store,
+            send_delegated_task_request=_send_del,
+        )
+        return SimpleNamespace(
+            id="lead-1",
+            team_id="team-1",
+            is_team_lead=True,
+            _protocol1_work_bridge=bridge,
+            task_manager=SimpleNamespace(
+                get_task_info=lambda tid: root_info if tid == "root-c26" else None,
+                resolve_root_task_id=lambda _tid: "root-c26",
+            ),
+            named_agent_type_queue_map={"researcher": "team-1_researcher"},
+        )
+
+    sub_hdr = MessageHeader(
+        message_id="msg-c26",
+        from_agent_id="lead-1",
+        to_routing_path="team-1_researcher",
+        response_routing_key="lead-1",
+    )
+
+    # 1. First delegation stores blob and persists ref on durable thread record (no _root_request_blob_cache).
+    lead1 = _make_lead(blobs)
+    assert await dispatch_agent_protocol1_outbound(
+        lead1,
+        envelope=SimpleNamespace(
+            msg_content=Task(
+                task_id="sub-c26-1",
+                parent_task_id="root-c26",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Step 1",
+            ),
+            msg_meta=MessageMeta(to_named_agent_type="researcher"),
+            msg_header=sub_hdr,
+        ),  # type: ignore[arg-type]
+        routing_key="team-1_researcher",
+    )
+    assert put_calls == 1
+    assert not hasattr(lead1._protocol1_work_bridge, "_root_request_blob_cache")
+    ref1 = sent[0]["root_request_blob_ref"]
+    assert ref1 is not None
+
+    # 2. Fresh lead/bridge after simulated restart (clean in-memory root_meta) reuses persisted ref with 0 puts!
+    lead2 = _make_lead(blobs)
+    assert await dispatch_agent_protocol1_outbound(
+        lead2,
+        envelope=SimpleNamespace(
+            msg_content=Task(
+                task_id="sub-c26-2",
+                parent_task_id="root-c26",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Step 2",
+            ),
+            msg_meta=MessageMeta(to_named_agent_type="researcher"),
+            msg_header=sub_hdr,
+        ),  # type: ignore[arg-type]
+        routing_key="team-1_researcher",
+    )
+    assert put_calls == 1
+    assert sent[1]["root_request_blob_ref"] == ref1
+
+    # 3. Blob store failure on a short root logs a warning naming root_task_id and still delegates cleanly.
+    class _FailingBlobStore:
+        async def put(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("UA1_BLOBS unreachable")
+
+    lead_fail = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        _protocol1_work_bridge=SimpleNamespace(
+            agent_id="lead-1",
+            team_id="team-1",
+            thread_store=None,
+            _blob_store=_FailingBlobStore(),
+            send_delegated_task_request=_send_del,
+        ),
+        task_manager=SimpleNamespace(
+            get_task_info=lambda tid: SimpleNamespace(
+                task=Task(task_id="root-outage", task_type=MessageMetaType.REQUEST, problem_statement="Short ask"),
+                meta=MessageMeta(),
+            )
+            if tid == "root-outage"
+            else None,
+            resolve_root_task_id=lambda _tid: "root-outage",
+        ),
+        named_agent_type_queue_map={"researcher": "team-1_researcher"},
+    )
+    caplog.clear()
+    assert await dispatch_agent_protocol1_outbound(
+        lead_fail,
+        envelope=SimpleNamespace(
+            msg_content=Task(
+                task_id="sub-outage-1",
+                parent_task_id="root-outage",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Do work",
+            ),
+            msg_meta=MessageMeta(to_named_agent_type="researcher"),
+            msg_header=sub_hdr,
+        ),  # type: ignore[arg-type]
+        routing_key="team-1_researcher",
+    )
+    assert sent[2]["root_request_blob_ref"] is None
+    assert any(
+        "protocol1_root_request_blob_store_failed" in rec.message and "root-outage" in rec.message
+        for rec in caplog.records
+    )
+
+
+
 

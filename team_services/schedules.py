@@ -80,6 +80,10 @@ from custom_transport.protocol1.knowledge_blobs import (
 from storage.operation_outcomes import CommandOutcome
 from storage.runtime_state_repository import RuntimeStateRepository, create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
+from team_services.decisions_ahead import (
+    DecisionAheadValidationError,
+    validate_decisions_ahead,
+)
 from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, InstallActorCheck, command_person, schedule_install_actor
 from team_services.service import OperationFamily
@@ -660,6 +664,24 @@ class ScheduleOperations:
             if system_kind == SystemScheduleKind.ISOLATED_RECOVERY_CHECKPOINT
             else f"schedule_corr_{schedule_id}"
         )
+        raw_decisions_ahead = body.get("decisions_ahead")
+        decisions_authorized = bool(
+            actor.from_agent
+            and actor.is_lead_host
+            and actor.session_agent_role == "lead"
+        )
+        try:
+            validated_decisions = validate_decisions_ahead(
+                raw_decisions_ahead,
+                sender_authorized=decisions_authorized,
+            )
+        except DecisionAheadValidationError as exc:
+            raise ScheduleInstallRefused(
+                "not_allowed" if not decisions_authorized else "invalid_request",
+                str(exc),
+            ) from exc
+        decisions_ahead_dicts = [entry.to_wire_dict() for entry in validated_decisions] or None
+
         payload_meta = MessageMeta(
             from_agent_name=(
                 f"{self._install_defaults.instance_name}_gateway"
@@ -674,6 +696,7 @@ class ScheduleOperations:
             requester_type=RequesterType.TIMER_REQUESTER,
             is_response_requested=is_response_requested,
             to_named_agent_type=agent_type if agent_type and agent_type != self._install_defaults.lead_agent_type else None,
+            decisions_ahead=decisions_ahead_dicts,
             gateway_context=GatewayContext(
                 gateway_instance_name=self._install_defaults.instance_name or None,
                 delivery_ref=delivery_ref,
