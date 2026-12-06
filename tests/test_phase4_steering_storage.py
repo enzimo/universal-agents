@@ -330,8 +330,8 @@ def test_account_collection_early_wake_and_pre_extension_id_matching(tmp_path: P
     )
     assert ext_reply["outcome"] == "ok"
     assert ext_reply["state"] == "hold_extended"
-    # C03: Clamped to t_ext + 300s (not t_ext + 900s).
-    assert ext_reply["hold_until"] == "2026-12-06T12:05:05Z"
+    # C03: Clamped to t_ext + 300s (not t_ext + 900s), formatted as contract wire timestamp (.mmmZ).
+    assert ext_reply["hold_until"] == "2026-12-06T12:05:05.000Z"
     assert len(ext_entries) == 1
     assert ext_reply["unreachable"] == ["sub_2"]
 

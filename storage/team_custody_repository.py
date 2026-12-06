@@ -88,6 +88,7 @@ from storage.team_steering_sql import (
     select_active_hold_roots,
     select_all_request_intent_versions,
     select_latest_steering_session_for_root,
+    select_next_steering_deadlines,
     select_open_steering_sessions_for_root,
     select_request_intent,
     select_steering_session,
@@ -500,6 +501,7 @@ class CustodyTransitionResult:
     refusal_reason: str = ""
     extra_records: tuple[TeamTaskCustodyRecord, ...] = ()
     extra_outbox_entries: tuple[DurableOutboxEntry, ...] = ()
+    steering_account_result: Optional[SteeringAccountIngestResult] = None
 
 
 @dataclass(frozen=True)
@@ -3305,6 +3307,10 @@ class TeamCustodyRepository:
         build_steering_seen_fact: Optional[
             Callable[[TeamTaskCustodyRecord, TeamTaskCustodyRecord, str, str], Optional[NewDurableOutboxEntry]]
         ] = None,
+        account_steer_id: Optional[str] = None,
+        account_stage_type: Optional[str] = None,
+        account_body: Optional[Mapping[str, Any]] = None,
+        build_lead_steer_outbox: Optional[Callable[[SteeringSessionRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
         """Enforce open-claim + holder + custody_token on ``task.progress`` / ``task.account`` copies."""
 
@@ -3313,44 +3319,57 @@ class TeamCustodyRepository:
 
         with self._connect() as conn:
             conn.begin_write()
-            prior_replay = self._existing_replay_status(conn, replay_admission)
-            if prior_replay is not None:
-                row = self._select_one(conn, team_id, task_id)
-                conn.commit()
-                return CustodyTransitionResult(False, row, None, prior_replay)
+            try:
+                prior_replay = self._existing_replay_status(conn, replay_admission)
+                if prior_replay is not None:
+                    row = self._select_one(conn, team_id, task_id)
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, prior_replay)
 
-            row = self._select_one(conn, team_id, task_id, for_update=True)
-            if row is None:
-                conn.rollback()
-                return CustodyTransitionResult(
-                    False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
-                )
-            if row.is_terminal:
-                conn.rollback()
-                return CustodyTransitionResult(
-                    False,
-                    row,
-                    None,
-                    ReplayStatus.NEW,
-                    refusal_code="task_closed",
-                    refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
-                )
-            if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
-                conn.rollback()
-                return CustodyTransitionResult(
-                    False,
-                    row,
-                    None,
-                    ReplayStatus.NEW,
-                    refusal_code="not_holder",
-                    refusal_reason=(
-                        f"sender {sender_agent_id!r} is not active holder {row.holder_agent_id!r} "
-                        f"(state={row.state!r})"
-                    ),
-                )
-            if row.custody_token > 0:
-                if custody_token is None:
-                    if require_custody_token:
+                row = self._select_one(conn, team_id, task_id, for_update=True)
+                if row is None:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
+                    )
+                if row.is_terminal:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="task_closed",
+                        refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
+                    )
+                if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="not_holder",
+                        refusal_reason=(
+                            f"sender {sender_agent_id!r} is not active holder {row.holder_agent_id!r} "
+                            f"(state={row.state!r})"
+                        ),
+                    )
+                if row.custody_token > 0:
+                    if custody_token is None:
+                        if require_custody_token:
+                            conn.rollback()
+                            return CustodyTransitionResult(
+                                False,
+                                row,
+                                None,
+                                ReplayStatus.NEW,
+                                refusal_code="stale_custody",
+                                refusal_reason=(
+                                    f"custody_token is required while current custody_token is {row.custody_token}"
+                                ),
+                            )
+                    elif int(custody_token) != row.custody_token:
                         conn.rollback()
                         return CustodyTransitionResult(
                             False,
@@ -3358,115 +3377,139 @@ class TeamCustodyRepository:
                             None,
                             ReplayStatus.NEW,
                             refusal_code="stale_custody",
-                            refusal_reason=(
-                                f"custody_token is required while current custody_token is {row.custody_token}"
-                            ),
+                            refusal_reason=f"custody_token {custody_token} does not match current {row.custody_token}",
                         )
-                elif int(custody_token) != row.custody_token:
-                    conn.rollback()
-                    return CustodyTransitionResult(
-                        False,
-                        row,
-                        None,
-                        ReplayStatus.NEW,
-                        refusal_code="stale_custody",
-                        refusal_reason=f"custody_token {custody_token} does not match current {row.custody_token}",
-                    )
-            if replay_admission is not None:
-                status = record_replay(conn, self.dialect, replay_admission)
-                if status is not ReplayStatus.NEW:
-                    conn.commit()
-                    return CustodyTransitionResult(False, row, None, status)
-            else:
-                status = ReplayStatus.NEW
-
-            mapped = _PROGRESS_FOR_TASK_PROGRESS.get(progress_state or "", progress_state or row.progress_state)
-            conn.execute(
-                f"""UPDATE {TEAM_CUSTODY_TABLE}
-                    SET progress_state = {p},
-                        team_view_sequence = team_view_sequence + 1,
-                        team_view_dirty = 1,
-                        updated_at = {p}
-                    WHERE team_id = {p} AND task_id = {p}""",
-                (mapped, now_text, team_id, task_id),
-            )
-            updated = self._select_one(conn, team_id, task_id)
-            extra_outbox_entries: list[DurableOutboxEntry] = []
-            # A3: Atomically enqueue pre-approved forward_progress_to_person person.notify +
-            # ledger.fact(decision_ahead_used) inside the same transaction while root is open.
-            if (
-                updated is not None
-                and updated.decisions_ahead_json
-                and build_decision_ahead_progress_outbox is not None
-                and any(d.get("kind") == "forward_progress_to_person" for d in updated.decisions_ahead)
-            ):
-                is_delegated_subtask = (
-                    updated.parent_task_id is not None and updated.root_task_id != updated.task_id
-                )
-                is_scheduled_run_root = (
-                    updated.origin == "schedule_run" and updated.root_task_id == updated.task_id
-                )
-                if is_delegated_subtask:
-                    target_root = self._select_one(conn, team_id, updated.root_task_id)
-                    can_forward_progress = (
-                        target_root is not None
-                        and target_root.is_open
-                        and target_root.stop_requested_at is None
-                        and not target_root.request_paused
-                        and target_root.requester_target == "edge"
-                        and bool(target_root.requester_id)
-                        and bool(target_root.delivery_ref)
-                    )
-                elif is_scheduled_run_root:
-                    # C35: Never duplicate progress for edge-replying schedule runs; forward only
-                    # lead-reporting schedule runs (requester_target == 'agent').
-                    target_root = updated
-                    can_forward_progress = (
-                        target_root.is_open
-                        and target_root.stop_requested_at is None
-                        and not target_root.request_paused
-                        and target_root.requester_target == "agent"
-                        and bool(target_root.requester_id)
-                        and bool(target_root.delivery_ref)
-                    )
+                if replay_admission is not None:
+                    status = record_replay(conn, self.dialect, replay_admission)
+                    if status is not ReplayStatus.NEW:
+                        conn.commit()
+                        return CustodyTransitionResult(False, row, None, status)
                 else:
-                    target_root = None
-                    can_forward_progress = False
-                if can_forward_progress and target_root is not None:
-                    progress_specs = tuple(build_decision_ahead_progress_outbox(updated, target_root))
-                    for spec in progress_specs:
-                        extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
-            if updated is not None and steering_seen and sender_agent_id:
-                root_for_seen = (
-                    updated
-                    if updated.task_id == updated.root_task_id
-                    else self._select_one(conn, team_id, updated.root_task_id)
-                )
+                    status = ReplayStatus.NEW
 
-                def _build_seen_fact(steer_id_val: str, holder_id_val: str) -> Optional[NewDurableOutboxEntry]:
-                    if build_steering_seen_fact is None or root_for_seen is None:
-                        return None
-                    return build_steering_seen_fact(updated, root_for_seen, steer_id_val, holder_id_val)
-
-                seen_entries = record_steering_seen_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=team_id,
-                    task_id=updated.task_id,
-                    root_task_id=updated.root_task_id,
-                    steering_seen=steering_seen,
-                    sender_agent_id=sender_agent_id,
-                    now=now,
-                    build_steering_seen_fact=_build_seen_fact,
+                mapped = _PROGRESS_FOR_TASK_PROGRESS.get(progress_state or "", progress_state or row.progress_state)
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET progress_state = {p},
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (mapped, now_text, team_id, task_id),
                 )
-                extra_outbox_entries.extend(seen_entries)
-            conn.commit()
+                updated = self._select_one(conn, team_id, task_id)
+                extra_outbox_entries: list[DurableOutboxEntry] = []
+                steering_account_result: Optional[SteeringAccountIngestResult] = None
+                # A3: Atomically enqueue pre-approved forward_progress_to_person person.notify +
+                # ledger.fact(decision_ahead_used) inside the same transaction while root is open.
+                if (
+                    updated is not None
+                    and updated.decisions_ahead_json
+                    and build_decision_ahead_progress_outbox is not None
+                    and any(d.get("kind") == "forward_progress_to_person" for d in updated.decisions_ahead)
+                ):
+                    is_delegated_subtask = (
+                        updated.parent_task_id is not None and updated.root_task_id != updated.task_id
+                    )
+                    is_scheduled_run_root = (
+                        updated.origin == "schedule_run" and updated.root_task_id == updated.task_id
+                    )
+                    if is_delegated_subtask:
+                        target_root = self._select_one(conn, team_id, updated.root_task_id)
+                        can_forward_progress = (
+                            target_root is not None
+                            and target_root.is_open
+                            and target_root.stop_requested_at is None
+                            and not target_root.request_paused
+                            and target_root.requester_target == "edge"
+                            and bool(target_root.requester_id)
+                            and bool(target_root.delivery_ref)
+                        )
+                    elif is_scheduled_run_root:
+                        # C35: Never duplicate progress for edge-replying schedule runs; forward only
+                        # lead-reporting schedule runs (requester_target == 'agent').
+                        target_root = updated
+                        can_forward_progress = (
+                            target_root.is_open
+                            and target_root.stop_requested_at is None
+                            and not target_root.request_paused
+                            and target_root.requester_target == "agent"
+                            and bool(target_root.requester_id)
+                            and bool(target_root.delivery_ref)
+                        )
+                    else:
+                        target_root = None
+                        can_forward_progress = False
+                    if can_forward_progress and target_root is not None:
+                        progress_specs = tuple(build_decision_ahead_progress_outbox(updated, target_root))
+                        for spec in progress_specs:
+                            extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
+                if updated is not None and steering_seen and sender_agent_id:
+                    root_for_seen = (
+                        updated
+                        if updated.task_id == updated.root_task_id
+                        else self._select_one(conn, team_id, updated.root_task_id)
+                    )
+
+                    def _build_seen_fact(steer_id_val: str, holder_id_val: str) -> Optional[NewDurableOutboxEntry]:
+                        if build_steering_seen_fact is None or root_for_seen is None:
+                            return None
+                        return build_steering_seen_fact(updated, root_for_seen, steer_id_val, holder_id_val)
+
+                    seen_entries = record_steering_seen_in_tx(
+                        conn,
+                        self.dialect,
+                        team_id=team_id,
+                        task_id=updated.task_id,
+                        root_task_id=updated.root_task_id,
+                        steering_seen=steering_seen,
+                        sender_agent_id=sender_agent_id,
+                        now=now,
+                        build_steering_seen_fact=_build_seen_fact,
+                    )
+                    extra_outbox_entries.extend(seen_entries)
+                # C18: Record task.account into the steering session inside the same transaction as
+                # the custody paused update + replay ledger (follows C14 lock order: custody -> session -> targets).
+                if (
+                    updated is not None
+                    and account_steer_id
+                    and account_stage_type
+                    and account_body is not None
+                    and build_lead_steer_outbox is not None
+                ):
+                    def _is_task_open(tx_conn: Any, tid: str) -> bool:
+                        rec = self._select_one(tx_conn, team_id, tid)
+                        return rec is not None and rec.is_open and not rec.stop_requested
+
+                    steering_account_result = record_steering_account_in_tx(
+                        conn,
+                        self.dialect,
+                        team_id=team_id,
+                        task_id=updated.task_id,
+                        steer_id=account_steer_id,
+                        stage_type=account_stage_type,
+                        account_body=account_body,
+                        now=now,
+                        is_task_open=_is_task_open,
+                        build_lead_steer_outbox=build_lead_steer_outbox,
+                        record_person_steer_message=self._update_person_steer_message_on_conn,
+                    )
+                    if (
+                        steering_account_result.lead_triggered
+                        and steering_account_result.lead_outbox_entry is not None
+                    ):
+                        extra_outbox_entries.append(steering_account_result.lead_outbox_entry)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
             return CustodyTransitionResult(
                 True,
                 updated,
                 None,
                 status,
                 extra_outbox_entries=tuple(extra_outbox_entries),
+                steering_account_result=steering_account_result,
             )
 
     def mark_delivery_receipt(
@@ -3944,65 +3987,6 @@ class TeamCustodyRepository:
         )
 
     # -- Person guidance (tasks.steer, Step 8 A3 / C03) -----------------------------
-
-    def accept_person_steer(
-        self,
-        *,
-        team_id: str,
-        task_id: str,
-        steer_id: str,
-        expected_holder_agent_id: str,
-        person_ref: Optional[str],
-        text_excerpt: str,
-        command_outcome: CommandOutcome,
-        now: datetime,
-        build_steer_outbox: Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry],
-    ) -> tuple[dict[str, Any], DurableOutboxEntry]:
-        """Store the guidance's outcome, its record and its signed ``task.steer`` in one transaction.
-
-        The guidance is accepted only while ``expected_holder_agent_id`` still holds the open
-        task, the holder the caller checked (its agent type's ``mid_turn_steering`` setting):
-        a repeat answers from the stored outcome (``OutcomeAlreadyStored``), a closed task
-        raises ``PersonSteerRefused("request_finished")`` and a task with no holder, or a new
-        one, raises ``PersonSteerRefused("not_started")`` so the sender retries and the new
-        holder is checked. Either refusal stores and sends nothing.
-        """
-
-        with self._connect() as conn:
-            conn.begin_write()
-            try:
-                # Lock the custody row FIRST so concurrent PostgreSQL retries on the same
-                # task serialize before checking stored outcomes (CON-6).
-                row = self._select_one(conn, team_id, task_id, for_update=True)
-                command_outcome.raise_if_stored(conn, self.dialect)
-                if row is None:
-                    raise PersonSteerRefused("not_started", None)
-                if row.is_terminal or row.stop_requested:
-                    raise PersonSteerRefused("request_finished", row)
-                if (
-                    row.state != STATE_CLAIMED
-                    or not row.holder_agent_id
-                    or row.holder_agent_id != expected_holder_agent_id
-                ):
-                    raise PersonSteerRefused("not_started", row)
-                entry = insert_outbox_entry_in_tx(conn, self.dialect, build_steer_outbox(row))
-                self._record_person_steer_row_on_conn(
-                    conn,
-                    team_id=team_id,
-                    steer_id=steer_id,
-                    task_id=task_id,
-                    message_id=entry.message_id,
-                    person_ref=person_ref,
-                    holder_agent_id=row.holder_agent_id,
-                    text_excerpt=text_excerpt,
-                    now=now,
-                )
-                reply = command_outcome.save(conn, self.dialect, row)
-            except BaseException:
-                conn.rollback()
-                raise
-            conn.commit()
-            return reply, entry
 
     def person_steer_for_message(self, team_id: str, message_id: str) -> Optional[PersonSteerRecord]:
         """The accepted guidance whose ``task.steer`` frame had ``message_id``, if any."""
@@ -5105,14 +5089,6 @@ class TeamCustodyRepository:
                     plan=plan,
                     now=now,
                 )
-                # C15: Purge terminal steering sessions/targets and terminal intents past retention.
-                purge_expired_steering_state_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=team_id,
-                    older_than=now - PERSON_STEER_RETENTION,
-                    custody_table=TEAM_CUSTODY_TABLE,
-                )
                 # Track the root holder's steer delivery for notify_refused (C02: root holder only).
                 # When lead delivery is deferred until accounts arrive, message_id starts as a placeholder
                 # and is updated once lead_outbox commits.
@@ -5230,13 +5206,6 @@ class TeamCustodyRepository:
                     build_timeout_release_outbox=build_timeout_release_outbox,
                     build_hold_timed_out_fact=build_hold_timed_out_fact,
                 )
-                purge_expired_steering_state_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=team_id,
-                    older_than=now - PERSON_STEER_RETENTION,
-                    custody_table=TEAM_CUSTODY_TABLE,
-                )
             except BaseException:
                 conn.rollback()
                 raise
@@ -5244,7 +5213,7 @@ class TeamCustodyRepository:
             return batch
 
     def purge_expired_steering_state(self, *, team_id: str, now: datetime) -> tuple[int, int]:
-        """Purge terminal steering sessions/targets and terminal request intents older than retention (C15)."""
+        """Purge terminal steering sessions/targets and terminal request intents older than retention (C15, C17, C19)."""
 
         with self._connect() as conn:
             conn.begin_write()
@@ -5255,6 +5224,7 @@ class TeamCustodyRepository:
                     team_id=team_id,
                     older_than=now - PERSON_STEER_RETENTION,
                     custody_table=TEAM_CUSTODY_TABLE,
+                    open_custody_states=tuple(sorted(OPEN_CUSTODY_STATES)),
                 )
             except BaseException:
                 conn.rollback()
@@ -5320,10 +5290,12 @@ class TeamCustodyRepository:
         validate_and_build_dispatch: Callable[
             [TeamTaskCustodyRecord, SteeringSessionRecord, Mapping[str, Any]], SteeringDecisionDispatch
         ],
+        collected_stops: Optional[list[CustodyStopResult]] = None,
     ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
         """Atomically validate coverage and dispatch ``steering.decide(decided)`` actions."""
 
         now_text = _iso_utc(now)
+        local_stops: list[CustodyStopResult] = []
 
         def _is_open_direct(conn: Any, tid: str) -> bool:
             rec = self._select_one(conn, team_id, tid)
@@ -5372,6 +5344,7 @@ class TeamCustodyRepository:
                 replay_status=ReplayStatus.NEW,
                 build_forward_stop_outbox=stop_builder,
             )
+            local_stops.append(stop_res)
             return stop_res.outbox_entry
 
         with self._connect() as conn:
@@ -5396,6 +5369,8 @@ class TeamCustodyRepository:
                 conn.rollback()
                 raise
             conn.commit()
+            if collected_stops is not None:
+                collected_stops.extend(local_stops)
             return reply, entries, custody_req_id
 
     def set_request_intent(
@@ -5452,6 +5427,14 @@ class TeamCustodyRepository:
                 raise
             conn.commit()
             return reply, entries, custody_req_id
+
+    def next_steering_deadlines(
+        self, team_id: str
+    ) -> tuple[Optional[datetime], Optional[datetime]]:
+        """Read-only lookup of earliest pending ``(account_wait_until, hold_until)`` (C17)."""
+
+        with self._connect() as conn:
+            return select_next_steering_deadlines(conn, self.dialect, team_id)
 
     def get_steering_session(self, team_id: str, person_steering_id: str) -> Optional[SteeringSessionRecord]:
         with self._connect() as conn:

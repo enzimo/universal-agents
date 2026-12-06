@@ -149,6 +149,11 @@ class GatewayTaskProgressService:
             lines.append(f"Latest update: {reply['last_activity']}")
         if reply.get("blocker"):
             lines.append(f"Waiting on: {reply['blocker']}")
+        steering = reply.get("steering")
+        if isinstance(steering, Mapping):
+            steering_line = _steering_status_line(steering)
+            if steering_line:
+                lines.append(steering_line)
         return "\n".join(lines)
 
     async def request(self, request: GatewayTaskProgressRequest) -> GatewayResponse:
@@ -287,3 +292,47 @@ def _delegated_work_summary(children: Sequence[Mapping[str, Any]]) -> str:
         if counts.get(key)
     ]
     return f"{len(children)} tasks: " + ", ".join(rendered)
+
+
+def _steering_status_line(steering: Mapping[str, Any]) -> str:
+    """Render ``tasks.progress.reply.steering`` in plain language (Phase 4 Step 5, 11A.4)."""
+
+    state = str(steering.get("state") or "")
+    held = max(0, int(steering.get("held") or 0))
+    reached = max(0, int(steering.get("reached") or 0))
+    total = max(0, int(steering.get("total") or 0))
+    if state == "with_lead":
+        if held > 0:
+            if total > 0:
+                worker_word = "worker" if total == 1 else "workers"
+                return (
+                    f"Latest message: being reviewed by the team lead "
+                    f"({held} of {total} {worker_word} paused)."
+                )
+            worker_word = "worker" if held == 1 else "workers"
+            return (
+                f"Latest message: being reviewed by the team lead "
+                f"({held} {worker_word} paused)."
+            )
+        return "Latest message: with the team lead."
+    if state == "passed_on":
+        if total > 0:
+            worker_word = "worker" if total == 1 else "workers"
+            return (
+                f"Latest message: passed on to workers "
+                f"({reached} of {total} {worker_word} confirmed)."
+            )
+        return "Latest message: received by the team lead."
+    if state == "timed_out":
+        if total > 0:
+            worker_word = "worker" if total == 1 else "workers"
+            return (
+                "Latest message warning: the team lead did not respond before the hold timed out, "
+                f"so your message was sent directly to workers as written "
+                f"({reached} of {total} {worker_word} confirmed)."
+            )
+        return (
+            "Latest message warning: the team lead did not respond before the hold timed out, "
+            "so your message was sent directly to workers as written."
+        )
+    return ""

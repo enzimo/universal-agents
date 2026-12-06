@@ -72,7 +72,6 @@ from custom_messages.contracts.access_v2 import AccessRequestStatus
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
-from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
 from storage.access_repository import AccessRepository, AccessStoreConflict
@@ -94,6 +93,14 @@ from storage.team_custody_repository import (
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
+from storage.team_steering_sql import (
+    STEERING_STATE_COLLECTING,
+    STEERING_STATE_DECIDED,
+    STEERING_STATE_PASSED_ON,
+    STEERING_STATE_TIMED_OUT,
+    STEERING_STATE_WITH_LEAD,
+    TARGET_MODE_HELD,
+)
 from team_services.access_decisions import (
     format_lead_withdraw_note,
     lead_withdraw_note_tag,
@@ -103,6 +110,10 @@ from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, command_person
 from team_services.person_steering import PersonSteeringService
 from team_services.service import OperationFamily
+from team_services.steering_decisions import (
+    SteeringDecisionService,
+    verify_lead_root_authority,
+)
 from team_services.task_activity import (
     RootActivity,
     RootTree,
@@ -128,6 +139,8 @@ TASK_KINDS = (
     "tasks.progress",
     "tasks.probe",
     "tasks.steer",
+    "steering.decide",
+    "intent.set",
     "requests.pause",
     "requests.resume",
     "access.withdraw",
@@ -815,6 +828,7 @@ class TaskOperations:
         plan_repository: Optional[PlanRepository] = None,
         activity: Optional[TaskActivityReader] = None,
         steering: Optional[PersonSteeringService] = None,
+        steering_decisions: Optional[SteeringDecisionService] = None,
         mid_turn_steering_for: Optional[MidTurnSteeringFor] = None,
         attachment_owned_by: Optional[Callable[..., Any]] = None,
         lead_agent_type: str = "TeamArchitect",
@@ -833,6 +847,20 @@ class TaskOperations:
         self._plan_repository = plan_repository
         self._activity = activity or TaskActivityReader(team_id=team_id, clock=clock, logger=logger)
         self._steering = steering
+        self._steering_decisions = steering_decisions or (
+            SteeringDecisionService(
+                team_id=team_id,
+                repository=custody_repository,
+                custody_service=custody_service,
+                person_steering=steering,
+                team_view=team_view,
+                attachment_owned_by=attachment_owned_by,
+                clock=clock,
+                logger=logger,
+            )
+            if steering is not None
+            else None
+        )
         self._mid_turn_steering_for = mid_turn_steering_for
         self._attachment_owned_by = attachment_owned_by
         self._lead_agent_type = lead_agent_type
@@ -864,6 +892,10 @@ class TaskOperations:
             return await self._handle_probe(verified)
         if kind == "tasks.steer":
             return await self._handle_steer(verified)
+        if kind == "steering.decide":
+            return await self._handle_steering_decide(verified)
+        if kind == "intent.set":
+            return await self._handle_intent_set(verified)
         if kind == "requests.pause":
             return await self._handle_requests_pause(verified)
         if kind == "requests.resume":
@@ -1228,6 +1260,7 @@ class TaskOperations:
         if activity.blocker:
             reply["blocker"] = _short_text(activity.blocker, max_len=2000)
         self._add_plan_progress(reply, tree.root_task_id)
+        self._add_steering_progress(reply, tree)
         return reply
 
     @staticmethod
@@ -1278,6 +1311,63 @@ class TaskOperations:
             reply["plan_phase"] = _short_text(str(phase), max_len=_PLAN_TEXT_MAX)
         if status and str(status).strip():
             reply["plan_status"] = _short_text(str(status), max_len=_PLAN_TEXT_MAX)
+
+    def _add_steering_progress(self, reply: dict[str, Any], tree: RootTree) -> None:
+        """Attach ``tasks.progress.reply.steering`` from the latest session on ``tree`` (C07)."""
+
+        session = self._custody_repository.latest_steering_session_for_root(
+            self._team_id, tree.root_task_id
+        )
+        if session is None:
+            return
+        targets = self._custody_repository.list_steering_targets(
+            self._team_id, session.person_steering_id
+        )
+        rows_by_task = {row.task_id: row for row in tree.rows}
+
+        if session.state in (STEERING_STATE_COLLECTING, STEERING_STATE_WITH_LEAD):
+            wire_state = "with_lead"
+        elif session.state in (STEERING_STATE_DECIDED, STEERING_STATE_PASSED_ON):
+            wire_state = "passed_on"
+        elif session.state == STEERING_STATE_TIMED_OUT:
+            wire_state = "timed_out"
+        else:
+            wire_state = "with_lead"
+
+        total = len(targets)
+        if wire_state == "with_lead":
+            held = sum(
+                1
+                for target in targets
+                if target.delivery_mode == TARGET_MODE_HELD
+                and target.decision_action is None
+                and (
+                    target.task_id not in rows_by_task
+                    or rows_by_task[target.task_id].is_open
+                )
+            )
+            reached = sum(1 for target in targets if target.steering_seen_at is not None)
+        else:
+            held = 0
+            reached = sum(
+                1
+                for target in targets
+                if target.steering_seen_at is not None
+                or (
+                    target.decision_action == "stop"
+                    and (
+                        target.task_id not in rows_by_task
+                        or rows_by_task[target.task_id].is_terminal
+                    )
+                )
+            )
+
+        reply["steering"] = {
+            "state": wire_state,
+            "held": held,
+            "reached": reached,
+            "total": total,
+        }
 
     # -- tasks.probe ------------------------------------------------------------------
 
@@ -1471,6 +1561,20 @@ class TaskOperations:
         )
         return _message_reply("not_started", STEER_NOT_RECORDED)
 
+    # -- steering.decide and intent.set (Phase 4 Step 5 A2, CG-1) ---------------------
+
+    async def _handle_steering_decide(self, verified: VerifiedFrame) -> dict[str, Any]:
+        if self._steering_decisions is None:
+            verify_lead_root_authority(verified)
+            return _message_reply("not_found", "Steering decision service is not configured.")
+        return await self._steering_decisions.handle_steering_decide(verified)
+
+    async def _handle_intent_set(self, verified: VerifiedFrame) -> dict[str, Any]:
+        if self._steering_decisions is None:
+            verify_lead_root_authority(verified)
+            return _message_reply("not_found", "Request intent service is not configured.")
+        return await self._steering_decisions.handle_intent_set(verified)
+
     # -- requests.pause, requests.resume, access.withdraw (Phase 4 Step 3 A4) ---------
 
     def _verify_lead_root_authority(self, verified: VerifiedFrame) -> tuple[str, str, str]:
@@ -1479,32 +1583,7 @@ class TaskOperations:
         Returns ``(lead_agent_id, token_root_task_id, actor_scope_key)``.
         """
 
-        cert = verified.certificate
-        session = verified.session
-        issuer_agent = str(getattr(verified.frame.issuer, "agent", "") or "").strip()
-        if (
-            cert is None
-            or LEAD_HOST_ROLE not in cert.roles
-            or session is None
-            or session.agent_role != "lead"
-            or not issuer_agent
-        ):
-            raise FrameRefused(
-                "wrong_sender",
-                f"{verified.frame.kind} requires a lead_host sender with a lead session.",
-            )
-        authority = verified.authority
-        token = getattr(authority, "token", None) if authority is not None else None
-        bound_to = getattr(token, "bound_to", None) if token is not None else None
-        token_root_id = str(getattr(bound_to, "id", "") or "").strip()
-        if authority is None or getattr(bound_to, "type", None) != "root_task" or not token_root_id:
-            raise FrameRefused(
-                "bad_authority",
-                f"{verified.frame.kind} requires a root_task authority token.",
-            )
-        token_person = str(getattr(token, "person", "") or "").strip()
-        actor_key = f"lead:{issuer_agent}:{token_person or token_root_id}"
-        return issuer_agent, token_root_id, actor_key
+        return verify_lead_root_authority(verified)
 
     async def _sync_request_view_if_configured(self, custody_request_id: Optional[str]) -> None:
         if self._team_view is None or not custody_request_id:

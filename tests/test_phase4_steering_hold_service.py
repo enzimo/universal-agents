@@ -131,7 +131,7 @@ def _build_service_stack(
 
     activity_stub = SimpleNamespace(
         read_root=lambda _tree, **_kw: SimpleNamespace(
-            state="waiting" if waits_on_requester else "working",
+            state="waiting" if waits_on_requester else "in_progress",
             latest_activity_at=clock.now,
             latest_activity="Working",
             blocker="Waiting for person" if waits_on_requester else None,
@@ -520,3 +520,211 @@ async def test_account_wait_timeout_hold_expiry_restart_recovery_and_steering_se
         targets = reopened_repo.list_steering_targets(TEAM, "ps_b4")
         assert targets[0].steering_seen_at is not None
         reopened_repo.close()
+
+
+@pytest.mark.asyncio
+async def test_c17_idle_scanner_opens_zero_write_transactions_and_purge_only_in_maintain(
+    tmp_path: Path,
+) -> None:
+    """C17: idle/future scan_due_sessions opens 0 write tx; due wait opens 1; purge runs only in maintain()."""
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(
+            repo,
+            task_id="root_c17",
+            root_task_id="root_c17",
+            parent_task_id=None,
+            person_ref=env["alice_ref"],
+            now=now,
+            target_id="lead_1",
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="sub_c17",
+            root_task_id="root_c17",
+            parent_task_id="root_c17",
+            person_ref=env["alice_ref"],
+            now=now,
+            target_id="worker_1",
+            claim_by=("worker_1", "Worker", "worker"),
+        )
+        stack = _build_service_stack(env, account_wait_seconds=15, hold_seconds=300)
+
+        write_tx_count = 0
+        orig_connect = repo._connect
+
+        class _CountingConn:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __enter__(self) -> "_CountingConn":
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *exc: Any) -> Any:
+                return self._inner.__exit__(*exc)
+
+            def begin_write(self) -> Any:
+                nonlocal write_tx_count
+                write_tx_count += 1
+                return self._inner.begin_write()
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        repo._connect = lambda: _CountingConn(orig_connect())  # type: ignore[method-assign]
+
+        # 1. Idle scanner pass (no sessions): zero write transactions!
+        assert await stack["steering"].scan_due_sessions() == (0, 0)
+        assert write_tx_count == 0
+
+        # Create one active steering hold session (1 write tx inside accept_person_steering_session).
+        await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_c17", "task_id": "root_c17", "text": "Wait before editing"},
+                person_ref=env["alice_ref"],
+                command_id="ps_c17",
+            )
+        )
+        write_tx_count = 0
+
+        # 2. Active session with both deadlines in the future: zero write transactions!
+        env["clock"].now = now + timedelta(seconds=5)
+        assert await stack["steering"].scan_due_sessions() == (0, 0)
+        assert write_tx_count == 0
+        # Next sleep interval is tightly clamped to remaining account_wait (capped at poll_interval).
+        sleep_s = await stack["steering"]._next_sleep_seconds()
+        assert 0.05 <= sleep_s <= 5.0
+
+        # 3. Only account_wait_until is due (15s < 300s): opens exactly 1 write tx (not 2)!
+        env["clock"].now = now + timedelta(seconds=15)
+        assert await stack["steering"].scan_due_sessions() == (1, 0)
+        assert write_tx_count == 1
+
+        # 4. Between account_wait and hold_until: zero write transactions again!
+        write_tx_count = 0
+        env["clock"].now = now + timedelta(seconds=60)
+        assert await stack["steering"].scan_due_sessions() == (0, 0)
+        assert write_tx_count == 0
+
+        # 5. Hold expires at 300s: opens exactly 1 write tx (expiry only, no account-wait tx).
+        env["clock"].now = now + timedelta(seconds=300)
+        assert await stack["steering"].scan_due_sessions() == (0, 1)
+        assert write_tx_count == 1
+
+        # 6. Terminal session stays until maintain() runs past retention (8 days).
+        env["clock"].now = now + timedelta(days=9)
+        write_tx_count = 0
+        assert await stack["steering"].scan_due_sessions() == (0, 0)
+        assert write_tx_count == 0
+        assert repo.get_steering_session(TEAM, "ps_c17") is not None
+
+        await stack["steering"].maintain()
+        assert repo.get_steering_session(TEAM, "ps_c17") is None
+
+
+@pytest.mark.asyncio
+async def test_c18_task_account_copy_is_atomic_with_steering_and_recovers_on_redelivery(
+    tmp_path: Path,
+) -> None:
+    """C18: failure inside steering account recording rolls back replay+custody so redelivery succeeds."""
+
+    from storage.protocol1_replay_ledger import ReplayStatus
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(
+            repo,
+            task_id="root_c18",
+            root_task_id="root_c18",
+            parent_task_id=None,
+            person_ref=env["alice_ref"],
+            now=now,
+            target_id="lead_1",
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="sub_c18",
+            root_task_id="root_c18",
+            parent_task_id="root_c18",
+            person_ref=env["alice_ref"],
+            now=now,
+            target_id="worker_1",
+            claim_by=("worker_1", "Worker", "worker"),
+        )
+        stack = _build_service_stack(env)
+        reply = await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_c18", "task_id": "root_c18", "text": "Pause and report"},
+                person_ref=env["alice_ref"],
+                command_id="ps_c18",
+            )
+        )
+        assert reply["holds_sent"] == 1
+        hold_sid = stack["js"].published[0][1]["body"]["steer_id"]
+        stack["js"].published.clear()
+
+        real_builder = stack["steering"].build_lead_guidance_for_session
+        calls = 0
+
+        def _flaky_builder(session: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("injected transient failure during steering account tx")
+            return real_builder(session)
+
+        stack["steering"].build_lead_guidance_for_session = _flaky_builder
+
+        delivery = _signed_worker_delivery(
+            env,
+            kind="task.account",
+            body={
+                "task_id": "sub_c18",
+                "steer_id": hold_sid,
+                "sequence": 1,
+                "stage": {"type": "safe_point", "note": "Paused safely before editing"},
+            },
+            worker_agent_id="worker_1",
+            replay_key="acct_c18_sp",
+        )
+
+        # First attempt fails inside the steering step -> entire transaction must roll back!
+        with pytest.raises(RuntimeError, match="injected transient failure"):
+            await stack["custody"].handle_task_account_copy(delivery)
+
+        sub_after_fail = repo.get(TEAM, "sub_c18")
+        assert sub_after_fail is not None and sub_after_fail.progress_state != "paused"
+        targets_after_fail = repo.list_steering_targets(TEAM, "ps_c18")
+        assert targets_after_fail[0].safe_point_account_at is None
+        sess_after_fail = repo.get_steering_session(TEAM, "ps_c18")
+        assert sess_after_fail is not None and sess_after_fail.lead_notified_at is None
+        assert len(stack["js"].published) == 0
+
+        # Redelivery of the exact same frame must NOT be dropped as duplicate — it commits atomically!
+        status = await stack["custody"].handle_task_account_copy(delivery)
+        assert status is ReplayStatus.NEW
+        sub_after_retry = repo.get(TEAM, "sub_c18")
+        assert sub_after_retry is not None and sub_after_retry.progress_state == "paused"
+        targets_after_retry = repo.list_steering_targets(TEAM, "ps_c18")
+        assert targets_after_retry[0].safe_point_account_at is not None
+        sess_after_retry = repo.get_steering_session(TEAM, "ps_c18")
+        assert sess_after_retry is not None and sess_after_retry.state == STEERING_STATE_WITH_LEAD
+        assert len(stack["js"].published) == 1
+        assert stack["js"].published[0][1]["body"]["task_id"] == "root_c18"
+
+        # A third delivery is now cleanly deduplicated.
+        dup_status = await stack["custody"].handle_task_account_copy(delivery)
+        assert dup_status is ReplayStatus.DUPLICATE
+        assert len(stack["js"].published) == 1

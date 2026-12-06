@@ -1145,7 +1145,7 @@ def test_f14_accept_person_steer_rejects_stopping_task_and_concurrent_duplicate_
         stopping_row = repo.get(TEAM, "root_f14")
         assert stopping_row is not None and stopping_row.stop_requested
 
-        # Even if _check_steer passed before stop_requested was set, accept_person_steer rejects under lock!
+        # Even if _check_steer passed before stop_requested was set, accept_person_steering_session rejects under lock!
         once = CommandOnce.for_frame(
             repo,
             _verify(env, "tasks.steer", _steer_body("steer_stopping", "root_f14"), person_ref=env["alice_ref"], command_id="steer_stopping"),

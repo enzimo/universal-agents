@@ -78,8 +78,9 @@ PERSON_GUIDANCE_SOURCE = "person_as_is"
 TIMEOUT_GUIDANCE_SOURCE = "person_after_timeout"
 GUIDANCE_ACTION = "guidance"
 HOLD_ACTION = "hold"
+RELEASE_ACTION = "release"
 EXCERPT_MAX_CHARS = 300
-DEFAULT_SCAN_INTERVAL_SECONDS = 0.5
+DEFAULT_SCAN_INTERVAL_SECONDS = 5.0
 
 _REFUSAL_TEXT = {
     "task_closed": (
@@ -212,6 +213,11 @@ class PersonSteeringService:
         if self._wake_event is not None:
             self._wake_event.set()
 
+    def outbox_and_installation(self) -> tuple[Protocol1DurableOutbox, str]:
+        """Return the ready ``(outbox, installation)`` pair or raise if ``team_services`` is not serving."""
+
+        return self._outbox_and_installation()
+
     def _outbox_and_installation(self) -> tuple[Protocol1DurableOutbox, str]:
         outbox = self._outbox_fn()
         installation = self._installation_fn()
@@ -289,6 +295,7 @@ class PersonSteeringService:
                 "id": holder_agent_id,
             },
             lifetime_seconds=_hold_lifetime_seconds(now, hold_until),
+            issued_at=now,
             correlation={
                 "task_id": task_id,
                 "steer_id": steer_id,
@@ -296,6 +303,97 @@ class PersonSteeringService:
                 "holder": holder_agent_id,
             },
         )
+
+    def build_hold_entry(
+        self,
+        *,
+        task_id: str,
+        holder_agent_id: str,
+        steer_id: str,
+        person_steering_id: str,
+        now: datetime,
+        hold_until: datetime,
+    ) -> NewDurableOutboxEntry:
+        """Build a signed ``task.steer(hold)`` outbox entry using the exact ``now`` and ``hold_until`` (C03, C13)."""
+
+        outbox, installation = self._outbox_and_installation()
+        return self._build_hold_entry(
+            outbox=outbox,
+            installation=installation,
+            task_id=task_id,
+            holder_agent_id=holder_agent_id,
+            steer_id=steer_id,
+            person_steering_id=person_steering_id,
+            now=now,
+            hold_until=hold_until,
+        )
+
+    def build_guidance_entry(
+        self,
+        *,
+        task_id: str,
+        holder_agent_id: str,
+        steer_id: str,
+        person_steering_id: str,
+        source: str,
+        text: str,
+        attachments: Sequence[Mapping[str, Any]] = (),
+        replied_message: Optional[Mapping[str, Any]] = None,
+    ) -> NewDurableOutboxEntry:
+        """Build a signed ``task.steer(guidance)`` outbox entry."""
+
+        outbox, installation = self._outbox_and_installation()
+        return self._build_guidance_entry(
+            outbox=outbox,
+            installation=installation,
+            task_id=task_id,
+            holder_agent_id=holder_agent_id,
+            steer_id=steer_id,
+            person_steering_id=person_steering_id,
+            source=source,
+            text=text,
+            attachments=attachments,
+            replied_message=replied_message,
+        )
+
+    def build_release_entry(
+        self,
+        *,
+        task_id: str,
+        holder_agent_id: str,
+        steer_id: str,
+        person_steering_id: str,
+    ) -> NewDurableOutboxEntry:
+        """Build a signed ``task.steer(release)`` outbox entry."""
+
+        outbox, installation = self._outbox_and_installation()
+        return outbox.prepare_entry(
+            kind=STEER_KIND,
+            team=self._team_id,
+            body={
+                "task_id": task_id,
+                "steer_id": steer_id,
+                "person_steering_id": person_steering_id,
+                "action": {"type": RELEASE_ACTION},
+            },
+            audience={
+                "installation": installation,
+                "team": self._team_id,
+                "target": "agent",
+                "id": holder_agent_id,
+            },
+            correlation={
+                "task_id": task_id,
+                "steer_id": steer_id,
+                "person_steering_id": person_steering_id,
+                "holder": holder_agent_id,
+            },
+        )
+
+    def build_lead_guidance_for_session(self, session: SteeringSessionRecord) -> NewDurableOutboxEntry:
+        """Build the lead-wake ``task.steer(guidance, source='person_as_is')`` frame for ``session``."""
+
+        return self._build_lead_guidance_for_session(session)
 
     def _build_lead_guidance_for_session(self, session: SteeringSessionRecord) -> NewDurableOutboxEntry:
         outbox, installation = self._outbox_and_installation()
@@ -601,78 +699,108 @@ class PersonSteeringService:
     # -- durable timer scanner (account wait + hold expiry) -----------------------------
 
     async def scan_due_sessions(self) -> tuple[int, int]:
-        """Run one durable pass: trigger due account waits and expire due steering holds."""
+        """Run one durable pass: check deadlines read-only first, and open write tx only when due (C17)."""
 
         outbox = self._outbox_fn()
         installation = self._installation_fn()
         if outbox is None or not installation:
             return 0, 0
         now = self._clock()
-
-        woken_entries = await asyncio.to_thread(
-            self._repository.trigger_due_steering_account_waits,
-            team_id=self._team_id,
-            now=now,
-            build_lead_steer_outbox=self._build_lead_guidance_for_session,
+        next_account_wait, next_hold_until = await asyncio.to_thread(
+            self._repository.next_steering_deadlines,
+            self._team_id,
         )
-        if woken_entries:
-            await self.publish_all(woken_entries)
-            self._logger.info(
-                "Steering account-wait elapsed; triggered lead steering turns. "
-                "event=team_steering_account_wait_elapsed team=%s count=%d",
+        account_wait_due = next_account_wait is not None and next_account_wait <= now
+        hold_expiry_due = next_hold_until is not None and next_hold_until <= now
+        if not account_wait_due and not hold_expiry_due:
+            return 0, 0
+
+        woken_entries: list[DurableOutboxEntry] = []
+        if account_wait_due:
+            woken_entries = await asyncio.to_thread(
+                self._repository.trigger_due_steering_account_waits,
+                team_id=self._team_id,
+                now=now,
+                build_lead_steer_outbox=self._build_lead_guidance_for_session,
+            )
+            if woken_entries:
+                await self.publish_all(woken_entries)
+                self._logger.info(
+                    "Steering account-wait elapsed; triggered lead steering turns. "
+                    "event=team_steering_account_wait_elapsed team=%s count=%d",
+                    self._team_id,
+                    len(woken_entries),
+                )
+
+        expired_count = 0
+        if hold_expiry_due:
+            def _build_timeout_release(
+                session: SteeringSessionRecord,
+                target: SteeringTargetRecord,
+                current_holder: str,
+            ) -> tuple[str, NewDurableOutboxEntry]:
+                t_steer_id = timeout_release_steer_id(session.person_steering_id, target.task_id)
+                entry = self._build_guidance_entry(
+                    outbox=outbox,
+                    installation=installation,
+                    task_id=target.task_id,
+                    holder_agent_id=current_holder,
+                    steer_id=t_steer_id,
+                    person_steering_id=session.person_steering_id,
+                    source=TIMEOUT_GUIDANCE_SOURCE,
+                    text=session.text,
+                    attachments=session.attachments,
+                    replied_message=session.replied_message,
+                )
+                return t_steer_id, entry
+
+            def _build_timed_out_fact(session: SteeringSessionRecord) -> Optional[NewDurableOutboxEntry]:
+                return self._ledger_facts.prepare_entry(
+                    outbox,
+                    installation=installation,
+                    recipient_agent_id=session.lead_agent_id,
+                    fact_id=normalize_fact_id("hold_timed_out", session.root_task_id, session.person_steering_id),
+                    task_id=session.root_task_id,
+                    fact=hold_timed_out_fact(person_steering_id=session.person_steering_id),
+                )
+
+            batch = await asyncio.to_thread(
+                self._repository.expire_due_steering_holds,
+                team_id=self._team_id,
+                now=now,
+                build_timeout_release_outbox=_build_timeout_release,
+                build_hold_timed_out_fact=_build_timed_out_fact,
+            )
+            if batch.outbox_entries:
+                await self.publish_all(batch.outbox_entries)
+            for expired in batch.expired_sessions:
+                self._logger.warning(
+                    "Steering hold expired before lead decided; released held workers with person_after_timeout. "
+                    "event=team_steering_hold_timed_out team=%s person_steering_id=%s root_task_id=%s",
+                    self._team_id,
+                    expired.person_steering_id,
+                    expired.root_task_id,
+                )
+                await self._sync_request_view_best_effort(expired.request_id)
+            expired_count = len(batch.expired_sessions)
+        return len(woken_entries), expired_count
+
+    async def _next_sleep_seconds(self) -> float:
+        """Compute sleep interval until the earliest pending steering deadline, capped at poll_interval (C17)."""
+
+        try:
+            next_wait, next_hold = await asyncio.to_thread(
+                self._repository.next_steering_deadlines,
                 self._team_id,
-                len(woken_entries),
             )
-
-        def _build_timeout_release(
-            session: SteeringSessionRecord,
-            target: SteeringTargetRecord,
-            current_holder: str,
-        ) -> tuple[str, NewDurableOutboxEntry]:
-            t_steer_id = timeout_release_steer_id(session.person_steering_id, target.task_id)
-            entry = self._build_guidance_entry(
-                outbox=outbox,
-                installation=installation,
-                task_id=target.task_id,
-                holder_agent_id=current_holder,
-                steer_id=t_steer_id,
-                person_steering_id=session.person_steering_id,
-                source=TIMEOUT_GUIDANCE_SOURCE,
-                text=session.text,
-                attachments=session.attachments,
-                replied_message=session.replied_message,
-            )
-            return t_steer_id, entry
-
-        def _build_timed_out_fact(session: SteeringSessionRecord) -> Optional[NewDurableOutboxEntry]:
-            return self._ledger_facts.prepare_entry(
-                outbox,
-                installation=installation,
-                recipient_agent_id=session.lead_agent_id,
-                fact_id=normalize_fact_id("hold_timed_out", session.root_task_id, session.person_steering_id),
-                task_id=session.root_task_id,
-                fact=hold_timed_out_fact(person_steering_id=session.person_steering_id),
-            )
-
-        batch = await asyncio.to_thread(
-            self._repository.expire_due_steering_holds,
-            team_id=self._team_id,
-            now=now,
-            build_timeout_release_outbox=_build_timeout_release,
-            build_hold_timed_out_fact=_build_timed_out_fact,
-        )
-        if batch.outbox_entries:
-            await self.publish_all(batch.outbox_entries)
-        for expired in batch.expired_sessions:
-            self._logger.warning(
-                "Steering hold expired before lead decided; released held workers with person_after_timeout. "
-                "event=team_steering_hold_timed_out team=%s person_steering_id=%s root_task_id=%s",
-                self._team_id,
-                expired.person_steering_id,
-                expired.root_task_id,
-            )
-            await self._sync_request_view_best_effort(expired.request_id)
-        return len(woken_entries), len(batch.expired_sessions)
+        except Exception:
+            return self._poll_interval_seconds
+        deadlines = [moment for moment in (next_wait, next_hold) if moment is not None]
+        if not deadlines:
+            return self._poll_interval_seconds
+        earliest = min(deadlines)
+        remaining = (earliest - self._clock()).total_seconds()
+        return min(self._poll_interval_seconds, max(0.05, remaining))
 
     async def prepare(self) -> None:
         """Recover any due steering account waits or expired holds immediately on startup (B4)."""
@@ -688,7 +816,7 @@ class PersonSteeringService:
             )
 
     async def maintain(self) -> None:
-        """Periodic upkeep: sweep due timers and purge expired terminal steering sessions/intents (C15)."""
+        """Periodic upkeep: sweep due timers and purge expired terminal steering sessions/intents (C15, C17)."""
 
         await self.scan_due_sessions()
         await asyncio.to_thread(
@@ -698,12 +826,13 @@ class PersonSteeringService:
         )
 
     async def run(self, stop: asyncio.Event) -> None:
-        """Background durable timer scanner until ``stop`` is set."""
+        """Background durable timer scanner until ``stop`` is set; sleeps to next deadline without idle writes (C17)."""
 
         wake = asyncio.Event()
         self._wake_event = wake
         try:
             while not stop.is_set():
+                wake.clear()
                 try:
                     await self.scan_due_sessions()
                 except asyncio.CancelledError:
@@ -715,13 +844,15 @@ class PersonSteeringService:
                         self._team_id,
                         exc_info=True,
                     )
-                wake.clear()
+                if wake.is_set() or stop.is_set():
+                    continue
+                timeout_seconds = await self._next_sleep_seconds()
                 stop_wait = asyncio.create_task(stop.wait())
                 wake_wait = asyncio.create_task(wake.wait())
                 try:
                     done, pending = await asyncio.wait(
                         (stop_wait, wake_wait),
-                        timeout=self._poll_interval_seconds,
+                        timeout=timeout_seconds,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for task in pending:

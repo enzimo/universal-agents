@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from custom_messages.wire.encoding import format_timestamp
 from storage.operation_outcomes import CommandOutcome
 from storage.protocol1_durable_repository import (
     DurableOutboxEntry,
@@ -509,8 +510,9 @@ def purge_expired_steering_state_in_tx(
     team_id: str,
     older_than: datetime,
     custody_table: str = "team_services_task_custody",
+    open_custody_states: Sequence[str] = ("queued", "claimed", "handed_back"),
 ) -> tuple[int, int]:
-    """Purge terminal steering sessions/targets and terminal request intents past retention (C15).
+    """Purge terminal steering sessions/targets and terminal request intents past retention (C15, C19).
 
     Open steering sessions (``collecting`` / ``with_lead``) and intents for open root tasks
     are never purged. Uses ``FOR UPDATE SKIP LOCKED`` on PostgreSQL so pruning never blocks
@@ -541,6 +543,10 @@ def purge_expired_steering_state_in_tx(
         )
         purged_sessions += 1
 
+    open_states = tuple(str(state) for state in open_custody_states if str(state))
+    if not open_states:
+        open_states = ("queued", "claimed", "handed_back")
+    open_placeholders = ", ".join(p for _ in open_states)
     stale_intents = conn.execute(
         f"""SELECT i.root_task_id FROM {TEAM_REQUEST_INTENTS_TABLE} i
             WHERE i.team_id = {p}
@@ -549,10 +555,10 @@ def purge_expired_steering_state_in_tx(
                   SELECT 1 FROM {custody_table} c
                   WHERE c.team_id = i.team_id
                     AND c.task_id = i.root_task_id
-                    AND c.state IN ('queued', 'claimed', 'handed_back')
+                    AND c.state IN ({open_placeholders})
               )
             ORDER BY i.root_task_id ASC{skip_lock}""",
-        (team_id, cutoff),
+        (team_id, cutoff, *open_states),
     ).fetchall()
     purged_intents = 0
     for row in stale_intents:
@@ -636,6 +642,34 @@ def select_open_steering_sessions_for_root(
         (team_id, root_task_id, STEERING_STATE_COLLECTING, STEERING_STATE_WITH_LEAD),
     ).fetchall()
     return [_row_to_session(row) for row in rows]
+
+
+def select_next_steering_deadlines(
+    conn: Any,
+    dialect: SqlDialect,
+    team_id: str,
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    """Read-only lookup of earliest pending ``(account_wait_until, hold_until)`` via ``idx_..._timers`` (C17)."""
+
+    p = dialect.bind
+    wait_row = conn.execute(
+        f"""SELECT MIN(account_wait_until) FROM {TEAM_STEERING_SESSIONS_TABLE}
+            WHERE team_id = {p}
+              AND state = {p}
+              AND lead_notified_at IS NULL
+              AND account_wait_until IS NOT NULL""",
+        (team_id, STEERING_STATE_COLLECTING),
+    ).fetchone()
+    hold_row = conn.execute(
+        f"""SELECT MIN(hold_until) FROM {TEAM_STEERING_SESSIONS_TABLE}
+            WHERE team_id = {p}
+              AND state IN ({p}, {p})
+              AND hold_until IS NOT NULL""",
+        (team_id, STEERING_STATE_COLLECTING, STEERING_STATE_WITH_LEAD),
+    ).fetchone()
+    next_wait = _opt_parse_utc(wait_row[0]) if wait_row is not None else None
+    next_hold = _opt_parse_utc(hold_row[0]) if hold_row is not None else None
+    return next_wait, next_hold
 
 
 def select_active_hold_roots(
@@ -1238,7 +1272,7 @@ def extend_steering_hold_in_tx(
     reply: dict[str, Any] = {
         "outcome": "ok",
         "state": "hold_extended",
-        "hold_until": _iso_utc(effective_until),
+        "hold_until": format_timestamp(effective_until),
         "sent": sent,
         "unreachable": sorted(dict.fromkeys(unreachable)),
     }
@@ -1429,7 +1463,7 @@ def set_request_intent_in_tx(
     command_outcome.raise_if_stored(conn, dialect)
     if root_row is None:
         raise IntentSetRefused("not_found", f"Request root task {root_task_id!r} was not found.")
-    if root_row.is_terminal:
+    if root_row.is_terminal or root_row.stop_requested:
         raise IntentSetRefused("request_closed", f"Request {root_task_id!r} is already closed.")
 
     current = select_request_intent(conn, dialect, team_id, root_task_id, for_update=True)
@@ -1534,6 +1568,7 @@ __all__ = [
     "select_active_hold_roots",
     "select_all_request_intent_versions",
     "select_latest_steering_session_for_root",
+    "select_next_steering_deadlines",
     "select_open_steering_sessions_for_root",
     "select_request_intent",
     "select_steering_session",

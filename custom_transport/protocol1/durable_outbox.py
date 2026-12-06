@@ -583,6 +583,7 @@ class Protocol1DurableOutbox:
         authority: Optional[Mapping[str, Any]] = None,
         copy_authority: Optional[Mapping[str, Any]] = None,
         lifetime_seconds: Optional[int] = None,
+        issued_at: Optional[datetime] = None,
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
@@ -598,6 +599,7 @@ class Protocol1DurableOutbox:
             authority=authority,
             copy_authority=copy_authority,
             lifetime_seconds=lifetime_seconds,
+            issued_at=issued_at,
             correlation=correlation,
             traceparent=traceparent,
             tracestate=tracestate,
@@ -614,13 +616,14 @@ class Protocol1DurableOutbox:
         authority: Optional[Mapping[str, Any]] = None,
         copy_authority: Optional[Mapping[str, Any]] = None,
         lifetime_seconds: Optional[int] = None,
+        issued_at: Optional[datetime] = None,
         correlation: Optional[Mapping[str, Any]] = None,
         traceparent: Optional[str] = None,
         tracestate: Optional[str] = None,
         next_attempt_at_utc: Optional[datetime] = None,
     ) -> NewDurableOutboxEntry:
         identity = self._require_identity()
-        now = self._clock()
+        now = issued_at if issued_at is not None else self._clock()
         primary = sign_durable_frame(
             identity=identity,
             kind=kind,
