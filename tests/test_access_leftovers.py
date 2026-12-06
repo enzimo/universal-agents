@@ -40,7 +40,7 @@ from access_control.requests import (
     is_custody_move_withdrawal,
     is_setup_aborted_withdrawal,
 )
-from custom_agents import access_request_runtime, access_runtime
+from custom_agents import access_request_runtime, access_runtime, tool_setup_run_runtime
 from custom_agents.access_workflows import (
     OUTCOME_TASK_MOVED,
     OUTCOME_WITHDRAWN,
@@ -81,7 +81,7 @@ from custom_messages.contracts.access_workflow_v2 import (
     WorkflowProposalV2,
     WorkflowStepState,
 )
-from custom_messages.contracts.credentials_v1 import TOOL_SETUP_SIGN_IN
+from custom_messages.contracts.credentials_v1 import TOOL_SETUP_SIGN_IN, ToolSetupResultV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -98,7 +98,7 @@ from storage.team_custody_repository import (
     STATE_QUEUED,
     TeamCustodyRepository,
 )
-from storage.tool_setup_run_repository import ToolSetupRunRepository
+from storage.tool_setup_run_repository import ToolSetupRunRepository, run_repository_for_agent
 from tests.access_workflow_support import BINARY, TEAM, ToolCall, needs_cedar, run_tool, use_signed_contexts
 from tests.custody_access_support import make_custody_agent, seed_custody_row
 from tests.task_work_support import bind_task
@@ -1870,6 +1870,141 @@ async def test_f8_periodic_sweep_isolates_earlier_errors_and_deduplicates_no_cus
     )
     assert warn_count_pass2 == 0
     assert _store(worker2).get_request(req_norow.request_id).status is AccessRequestStatus.WAITING
+
+
+@pytest.mark.asyncio
+async def test_c16_auth_off_recovery_stops_waiting_setup_runs_on_startup_and_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C16: with authorization off, both periodic sweep and startup recovery stop missed waiting setup runs."""
+
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+
+    # 1. Periodic sweep with authorization off (including when a stale access-wait blocker raises AuthorizationOff).
+    lead = lead_agent(tmp_path / "c16_sweep")
+    lead.authorization_config = {"enabled": False}
+    assert access_runtime.runtime_access(lead).service is None
+    with pytest.raises(InterruptException) as raised:
+        _call_set_up_tools(lead, [GITHUB], ToolCall("tu-c16-sweep", "set_up_tools"), purpose="check GitHub")
+    await pause_turn(lead, raised.value.interrupt)
+    run_sweep = the_run(lead)
+    assert run_sweep.status == RUN_WAITING
+
+    # Add an unfinished task with an access-request blocker so resume_decided_access_waits hits AuthorizationOff first.
+    _add_sibling_task(lead, task_id="task-stale-access-wait")
+    record_human_interaction_blocker(
+        lead.task_manager,
+        "task-stale-access-wait",
+        {"kind": ACCESS_REQUEST_BLOCKER, "access_request_ids": ["req-auth-off"]},
+    )
+
+    # Drop archive callbacks so cancel leaves the setup run waiting.
+    lead.task_manager._task_archive_callbacks[:] = []
+    assert lead.task_manager.cancel_task("task-lead", "Stopped by person.", GAP2_NOW.isoformat()) is True
+    assert run_repository(lead).get(run_sweep.run_id).status == RUN_WAITING
+    await access_request_runtime.resume_decided_access_waits(lead, now=3_000.0)
+    after_sweep = run_repository(lead).get(run_sweep.run_id)
+    assert after_sweep is not None
+    assert after_sweep.status == RUN_STOPPED
+    assert after_sweep.stop_reason == TASK_ENDED_STOP_REASON
+
+    # 2. Startup recovery (register_task_access_cleanup) with authorization off also stops missed waiting setup runs.
+    lead2 = lead_agent(tmp_path / "c16_startup")
+    lead2.authorization_config = {"enabled": False}
+    assert access_runtime.runtime_access(lead2).service is None
+    with pytest.raises(InterruptException) as raised2:
+        _call_set_up_tools(lead2, [GITHUB], ToolCall("tu-c16-startup", "set_up_tools"), purpose="check GitHub")
+    await pause_turn(lead2, raised2.value.interrupt)
+    run_startup = the_run(lead2)
+    lead2.task_manager._task_archive_callbacks[:] = []
+    assert lead2.task_manager.cancel_task("task-lead", "Stopped by person.", GAP2_NOW.isoformat()) is True
+    assert run_repository(lead2).get(run_startup.run_id).status == RUN_WAITING
+
+    lead2._finished_task_grants_checked = False
+    access_runtime.register_task_access_cleanup(lead2)
+    after_startup = run_repository(lead2).get(run_startup.run_id)
+    assert after_startup is not None
+    assert after_startup.status == RUN_STOPPED
+    assert after_startup.stop_reason == TASK_ENDED_STOP_REASON
+
+
+@pytest.mark.asyncio
+async def test_c17_concurrent_archive_stop_during_advance_handles_conflict_and_shares_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C17: archive stop_waiting racing with in-flight advance() or page-result saves handles ToolSetupRunConflict cleanly."""
+
+    lead = lead_agent(tmp_path / "c17_race")
+    access_runtime.register_task_access_cleanup(lead)
+    # Single shared repository getter caches one instance on the agent.
+    repo = run_repository(lead)
+    assert run_repository_for_agent(lead, optional=True) is repo
+
+    lead.authorization_config = {"enabled": False}
+    broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
+    with pytest.raises(InterruptException):
+        _call_set_up_tools(lead, [GITHUB], ToolCall("tu-c17-race", "set_up_tools"), purpose="check GitHub")
+    run_before = the_run(lead)
+    assert run_before.status == RUN_WAITING
+
+    # While advance() awaits send_setup_request under _lock, archive cancels the task and stops the run
+    # (bumping version outside _lock), then send_setup_request fails so _open_page's _save hits ToolSetupRunConflict.
+    async def _archive_mid_send(*_args: Any, **_kwargs: Any) -> None:
+        assert lead.task_manager.cancel_task("task-lead", "Stopped mid-send.", GAP2_NOW.isoformat()) is True
+        raise RuntimeError("chat route closed after cancel")
+
+    monkeypatch.setattr(tool_setup_run_runtime, "send_setup_request", _archive_mid_send)
+    with caplog.at_level(logging.INFO, logger="custom_agents.tool_setup_run_runtime"):
+        resumed = await tool_setup_run_runtime.advance(lead, run_before.run_id)
+    assert resumed is False
+    assert any("event=tool_setup_run_advance_superseded" in rec.getMessage() for rec in caplog.records)
+    after_advance = repo.get(run_before.run_id)
+    assert after_advance is not None
+    assert after_advance.status == RUN_STOPPED
+    assert after_advance.stop_reason == TASK_ENDED_STOP_REASON
+    page_req_id = after_advance.pieces[0].setup_request_id
+    assert page_req_id is not None
+
+    # A concurrent version bump during apply_page_result / mark_page_result_handled retries cleanly and keeps RUN_STOPPED.
+    orig_save = repo.save
+    conflict_injected = {"apply": False, "handled": False}
+
+    def _bump_once_on_save(run_arg: ToolSetupRunV1) -> ToolSetupRunV1:
+        if not conflict_injected["apply"] and page_req_id in run_arg.results_applied and page_req_id not in run_arg.results_handled:
+            conflict_injected["apply"] = True
+            current = repo.get(run_arg.run_id)
+            assert current is not None
+            orig_save(current)
+        elif not conflict_injected["handled"] and page_req_id in run_arg.results_handled:
+            conflict_injected["handled"] = True
+            current = repo.get(run_arg.run_id)
+            assert current is not None
+            orig_save(current)
+        return orig_save(run_arg)
+
+    monkeypatch.setattr(repo, "save", _bump_once_on_save)
+    applied = await tool_setup_run_runtime.apply_page_result(
+        lead,
+        ToolSetupResultV1(
+            setup_request_id=page_req_id,
+            status="completed",
+            parent_task_id="task-lead",
+            tool_id=GITHUB,
+            kind=TOOL_SETUP_SIGN_IN,
+            owner="person",
+        ),
+    )
+    assert applied.outcome is tool_setup_run_runtime.PageResultOutcome.APPLIED
+    assert applied.run is not None
+    assert applied.run.status == RUN_STOPPED
+    assert applied.run.stop_reason == TASK_ENDED_STOP_REASON
+    await tool_setup_run_runtime.mark_page_result_handled(lead, run_before.run_id, page_req_id)
+    assert conflict_injected == {"apply": True, "handled": True}
+    final_run = repo.get(run_before.run_id)
+    assert final_run is not None
+    assert final_run.status == RUN_STOPPED
+    assert final_run.stop_reason == TASK_ENDED_STOP_REASON
+    assert page_req_id in final_run.results_handled
 
 
 # -- PostgreSQL store & upgrade tests (Gap 1 partial unique index) -------------------------

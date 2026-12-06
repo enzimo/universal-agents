@@ -149,4 +149,26 @@ class ToolSetupRunRepository:
         return False
 
 
-__all__ = ["RUN_TABLE", "ToolSetupRunConflict", "ToolSetupRunRepository"]
+def run_repository_for_agent(agent: Any, *, optional: bool = False) -> ToolSetupRunRepository | None:
+    """Return the cached ``ToolSetupRunRepository`` for ``agent``.
+
+    When ``optional`` is True, returns ``None`` if ``agent.task_manager`` has no
+    configured SQLite or PostgreSQL ``StorageSettings``; otherwise constructs
+    the repository directly from ``agent.task_manager.storage_settings``.
+    """
+
+    existing = getattr(agent, "_tool_setup_run_repository", None)
+    if isinstance(existing, ToolSetupRunRepository):
+        return existing
+    if optional:
+        settings = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
+        if not isinstance(settings, StorageSettings) or (not settings.postgres_dsn and not settings.sqlite_path):
+            return None
+    else:
+        settings = agent.task_manager.storage_settings
+    repository = ToolSetupRunRepository(settings)
+    agent._tool_setup_run_repository = repository
+    return repository
+
+
+__all__ = ["RUN_TABLE", "ToolSetupRunConflict", "ToolSetupRunRepository", "run_repository_for_agent"]

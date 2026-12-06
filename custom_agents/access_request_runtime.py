@@ -629,22 +629,28 @@ async def _sweep_finished_task_requests_for_lead(agent: Any) -> None:
         return
     from custom_agents.access_runtime import (
         AuthorizationOff,
-        _setup_run_repository_for_agent,
         _warned_no_custody_request_ids,
         runtime_requests,
         withdraw_requests_of_finished_tasks,
     )
+    from storage.tool_setup_run_repository import run_repository_for_agent
 
     def _run_sweep() -> list[str]:
+        reqs = None
         try:
             reqs = runtime_requests(agent)
         except AuthorizationOff:
+            reqs = None
+        setup_repo = run_repository_for_agent(agent, optional=True)
+        team_id = str(getattr(agent, "team_id", "") or "")
+        if reqs is None and (setup_repo is None or not team_id):
             return []
         return withdraw_requests_of_finished_tasks(
             reqs,
             archive,
+            team_id=team_id,
             runtime_state_store=runtime_state_store,
-            setup_run_repository=_setup_run_repository_for_agent(agent),
+            setup_run_repository=setup_repo,
             warned_no_custody_request_ids=_warned_no_custody_request_ids(agent),
         )
 
@@ -656,6 +662,33 @@ async def _sweep_finished_task_requests_for_lead(agent: Any) -> None:
             "event=finished_task_requests_sweep_failed agent_id=%s",
             getattr(agent, "id", None),
         )
+
+
+async def _cleanup_predecessor_requests_for_confirmed_tasks(agent: Any) -> None:
+    """Withdraw stale predecessor waiting requests on confirmed unfinished tasks, isolating errors."""
+
+    from custom_agents.access_runtime import withdraw_predecessor_waiting_requests_for_task
+
+    run = agent.task_manager.operations_runtime.run
+    try:
+        confirmed_task_ids = await run(partial(_unfinished_confirmed_task_ids, agent))
+    except Exception:  # noqa: BLE001 - continue to finished-task sweep
+        logger.exception(
+            "Could not list confirmed tasks for predecessor request cleanup. "
+            "event=predecessor_request_task_list_failed agent_id=%s",
+            getattr(agent, "id", None),
+        )
+        return
+    for task_id in confirmed_task_ids:
+        try:
+            await run(partial(withdraw_predecessor_waiting_requests_for_task, agent, task_id, trigger="recovery"))
+        except Exception:  # noqa: BLE001 - isolate task failure so finished-task sweep still runs
+            logger.exception(
+                "Could not clean up predecessor waiting requests for a task. "
+                "event=predecessor_request_cleanup_failed agent_id=%s task_id=%s",
+                getattr(agent, "id", None),
+                task_id,
+            )
 
 
 async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -> int:
@@ -671,10 +704,7 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
 
     import time
 
-    from custom_agents.access_runtime import (
-        AuthorizationOff,
-        withdraw_predecessor_waiting_requests_for_task,
-    )
+    from custom_agents.access_runtime import AuthorizationOff
 
     moment = time.monotonic() if now is None else now
     if moment < getattr(agent, "_decided_access_check_after", 0.0):
@@ -691,13 +721,15 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
             getattr(agent, "id", None),
         )
         waits = []
+    auth_off = False
     for task_id, request_ids in waits:
         if not request_ids:
             continue
         try:
             resumed += await _resume_if_decided(agent, task_id, request_ids)
         except AuthorizationOff:
-            return resumed
+            auth_off = True
+            break
         except Exception:  # noqa: BLE001 - isolate task failure so remaining tasks and sweep still run
             logger.exception(
                 "Could not check decided access requests for a waiting task. "
@@ -705,25 +737,8 @@ async def resume_decided_access_waits(agent: Any, *, now: float | None = None) -
                 getattr(agent, "id", None),
                 task_id,
             )
-    try:
-        confirmed_task_ids = await run(partial(_unfinished_confirmed_task_ids, agent))
-    except Exception:  # noqa: BLE001 - continue to finished-task sweep
-        logger.exception(
-            "Could not list confirmed tasks for predecessor request cleanup. "
-            "event=predecessor_request_task_list_failed agent_id=%s",
-            getattr(agent, "id", None),
-        )
-        confirmed_task_ids = []
-    for task_id in confirmed_task_ids:
-        try:
-            await run(partial(withdraw_predecessor_waiting_requests_for_task, agent, task_id, trigger="recovery"))
-        except Exception:  # noqa: BLE001 - isolate task failure so finished-task sweep still runs
-            logger.exception(
-                "Could not clean up predecessor waiting requests for a task. "
-                "event=predecessor_request_cleanup_failed agent_id=%s task_id=%s",
-                getattr(agent, "id", None),
-                task_id,
-            )
+    if not auth_off:
+        await _cleanup_predecessor_requests_for_confirmed_tasks(agent)
     await _sweep_finished_task_requests_for_lead(agent)
     return resumed
 

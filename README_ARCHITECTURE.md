@@ -9219,7 +9219,12 @@ apply on `release/0.10`:
   task-ended cleanup for unarchived tasks in `TERMINAL_CUSTODY_STATES` (logging
   `event=task_request_outlived_task` / `event=tool_setup_run_outlived_task` on
   recovery and logging `event=finished_task_request_no_custody_row` once per
-  un-cleanable request id across periodic passes).
+  un-cleanable request id across periodic passes). Both startup and periodic
+  recovery still stop outlived waiting setup runs when authorization is off
+  (`withdraw_requests_of_finished_tasks(None, archive, team_id=...)`), and
+  `custom_agents.tool_setup_run_runtime` shares `storage.tool_setup_run_repository.run_repository_for_agent`
+  and handles `ToolSetupRunConflict` from concurrent archive/recovery `stop_waiting`
+  writes cleanly without raising spurious errors.
 In `custom_agents.access_workflows`, an owned custody-move withdrawal reads as
 `OUTCOME_TASK_MOVED` and does not block its step: the new holder's replacement
 request links onto the same open step and is the only live request, approving
