@@ -1425,7 +1425,7 @@ async def test_f12_handle_task_handback_defers_when_pre_adoption_takeover_pendin
         ),
         raw={"body": hb_body},
         certificate=SimpleNamespace(roles=("worker_host",)),
-        session=SimpleNamespace(agent_id="worker_1", agent_type="Researcher", role="worker"),
+        session=SimpleNamespace(agent_id="worker_1", agent_type="Researcher", agent_role="worker", role="worker"),
     )
     delivery = SimpleNamespace(verified=verified, admission=SimpleNamespace())
     with pytest.raises(DeferDelivery):
@@ -2811,7 +2811,7 @@ async def test_c57_f12_handle_task_handback_defers_when_parent_takeover_pending(
         ),
         raw={"body": hb_body},
         certificate=SimpleNamespace(roles=("worker_host",)),
-        session=SimpleNamespace(agent_id="worker_1", agent_type="Researcher", role="worker"),
+        session=SimpleNamespace(agent_id="worker_1", agent_type="Researcher", agent_role="worker", role="worker"),
     )
     delivery = SimpleNamespace(verified=verified, admission=SimpleNamespace())
     with pytest.raises(DeferDelivery) as exc_info:

@@ -532,7 +532,7 @@ async def test_live_person_task_decision_and_token_refusals_under_operator_mode(
                     with pytest.raises(IdentityRejected) as forged_exc:
                         verifier.verify_root_task(forged, team_id=TEAM, now=now)
                     assert forged_exc.value.code == REFUSAL_BAD_SIGNATURE
-                    forged_decision = decide_call(_agent_for_token(cluster.storage, forged, task_id="task-forged"), "send_message", {})
+                    forged_decision = decide_call(_agent_for_token(cluster.storage, forged, task_id="task-forged"), "notify_user", {})
                     assert forged_decision is not None and forged_decision.allowed is False
                     assert "Nobody verifiably asked" in forged_decision.reason
 
@@ -550,7 +550,7 @@ async def test_live_person_task_decision_and_token_refusals_under_operator_mode(
                     with pytest.raises(IdentityRejected) as team_exc:
                         verifier.verify_root_task(other_token, team_id=TEAM, now=now)
                     assert team_exc.value.code == REFUSAL_WRONG_TEAM
-                    other_decision = decide_call(_agent_for_token(cluster.storage, other_token, task_id="task-other"), "send_message", {})
+                    other_decision = decide_call(_agent_for_token(cluster.storage, other_token, task_id="task-other"), "notify_user", {})
                     assert other_decision is not None and other_decision.allowed is False
 
                     # 4. Expired token is refused (issued while cert is valid, verified past expires_at + clock skew).
@@ -575,7 +575,7 @@ async def test_live_person_task_decision_and_token_refusals_under_operator_mode(
                         clock=lambda: past_expiry,
                     )
                     with use_process_verifier(exp_verifier):
-                        exp_decision = decide_call(_agent_for_token(cluster.storage, expired, task_id="task-exp"), "send_message", {})
+                        exp_decision = decide_call(_agent_for_token(cluster.storage, expired, task_id="task-exp"), "notify_user", {})
                     assert exp_decision is not None and exp_decision.allowed is False
 
                     # 5. Revoked-issuer token: revoke gateway's certificate in live UA1_CERTS and refresh worker trust.

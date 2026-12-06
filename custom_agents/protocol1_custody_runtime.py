@@ -442,6 +442,23 @@ class Protocol1CustodyCoordinator:
         while len(self._timed_out_meta) > self._max_watermark_entries:
             self._timed_out_meta.popitem(last=False)
 
+    def verified_requester_for_task(self, task_id: str) -> Optional[tuple[str, str]]:
+        """Return verified ``(reply_target, reply_id)`` recorded for an awaiting, timed-out, or dropped task (C37)."""
+
+        cleaned = str(task_id or "").strip()
+        if not cleaned:
+            return None
+        meta = self._awaiting_meta.get(cleaned)
+        if meta is not None and meta.reply_target and meta.reply_id:
+            return (meta.reply_target, meta.reply_id)
+        timed_out = self._timed_out_meta.get(cleaned)
+        if timed_out is not None and timed_out[0] and timed_out[1]:
+            return (timed_out[0], timed_out[1])
+        dropped = self._dropped_terminal_reply_meta.get(cleaned)
+        if dropped is not None and dropped.reply_target and dropped.reply_id:
+            return (dropped.reply_target, dropped.reply_id)
+        return None
+
     def record_terminal_awaiting_custody_archived(
         self,
         task_id: str,

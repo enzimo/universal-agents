@@ -82,6 +82,7 @@ from custom_agents.conversation_attachments import (
 )
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.prompt_context_sanitization import render_replied_message_lines
+from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.requester_waits import (
     ANSWER_TAKEN_EVENTS,
     INTERRUPT_REQUEST_EVENT,
@@ -1668,7 +1669,12 @@ async def _guidance_block(
         if task_id:
             if not await _record_guidance_history(agent, task_id, item, applied=True):
                 raise RuntimeCustodyLost(agent.id, CustodyStore.TASK_RUNTIME)
-        lines.append(f"- {item.guidance_text}")
+        lines.append(
+            render_fenced_message_content(
+                str(item.guidance_text or ""),
+                label="STEERING GUIDANCE",
+            )
+        )
         lines.extend(f"  {line}" for line in _guidance_file_lines(item, openable))
         if item.replied_message is not None:
             lines.extend(

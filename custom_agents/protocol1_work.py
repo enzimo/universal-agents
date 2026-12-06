@@ -30,7 +30,7 @@ import json
 import logging
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, get_args
 
@@ -268,6 +268,7 @@ class DecodedProtocol1TaskRequest:
     objective_id: Optional[str] = None
     from_pool: bool = False
     reassignment_notice: Optional[TaskRedispatchNoticeV1] = None
+    thread_record: Optional[Any] = None
 
     @property
     def reply_edge(self) -> Optional[str]:
@@ -492,8 +493,18 @@ def decode_task_request_envelope(
         canonical_user_id=canonical_user_id,
         scheduled_job_id=scheduled_job_id,
     )
-    issuer_agent = verified.frame.issuer.agent
-    sender_id = issuer_agent if isinstance(issuer_agent, str) and issuer_agent else verified.frame.issuer.runtime
+    from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+
+    sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    if is_top_level_scheduled_or_system_work(origin, parent_task_id):
+        verified_issuer_kind = "scheduler"
+    elif sender_is_gateway:
+        verified_issuer_kind = "gateway"
+    elif issuer_agent is not None:
+        verified_issuer_kind = "agent"
+    else:
+        verified_issuer_kind = None
     response_routing = f"{_EDGE_ROUTE_PREFIX}{reply_id}" if reply_target == "edge" else reply_id
     envelope = MessageEnvelope(
         msg_content=task,
@@ -505,6 +516,7 @@ def decode_task_request_envelope(
             response_routing_key=response_routing,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -914,6 +926,9 @@ def decode_task_answer_envelope(
     )
     sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    verified_issuer_kind = (
+        "gateway" if sender_is_gateway else ("agent" if issuer_agent is not None else None)
+    )
     requester_type = (
         RequesterType.USER_REQUESTER
         if sender_is_gateway and verified.authority is not None
@@ -928,6 +943,7 @@ def decode_task_answer_envelope(
             to_routing_path=receiver_agent_id,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -1427,8 +1443,11 @@ def decode_credential_form_result_envelope(
         message=str(body.get("message") or ""),
         error=_optional_str(body, "error"),
     )
-    _, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    verified_issuer_kind = (
+        "gateway" if sender_is_gateway else ("agent" if issuer_agent is not None else None)
+    )
     envelope = MessageEnvelope(
         msg_content=result_content,
         msg_header=MessageHeader(
@@ -1438,6 +1457,7 @@ def decode_credential_form_result_envelope(
             to_routing_path=receiver_agent_id,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -1499,8 +1519,11 @@ def decode_tool_setup_result_envelope(
         broker_session_id=None,
         step_id=step_id,
     )
-    _, issuer_agent = _verified_sender_gateway_info(verified)
+    sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
+    verified_issuer_kind = (
+        "gateway" if sender_is_gateway else ("agent" if issuer_agent is not None else None)
+    )
     envelope = MessageEnvelope(
         msg_content=result_content,
         msg_header=MessageHeader(
@@ -1510,6 +1533,7 @@ def decode_tool_setup_result_envelope(
             to_routing_path=receiver_agent_id,
             agent_signature="",
             stored_at=stored_at,
+            verified_issuer_kind=verified_issuer_kind,
         ),
         msg_meta=MessageMeta(
             from_agent_name=sender_id,
@@ -1672,6 +1696,13 @@ class AgentProtocol1WorkBridge:
         drain_poll_interval: float = 0.25,
         drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
         drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
+        allowed_topologies: Sequence[str] = ("hub_and_spoke",),
+        allowed_topologies_provider: Optional[Callable[[], Sequence[str]]] = None,
+        runtime_state_store: Optional[Any] = None,
+        team_view_reader: Optional[Any] = None,
+        team_view_reader_provider: Optional[Callable[[], Any]] = None,
+        team_lead_id_provider: Optional[Callable[[], Optional[str]]] = None,
+        task_info_lookup: Optional[Callable[[str], Any]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -1739,8 +1770,376 @@ class AgentProtocol1WorkBridge:
         self._drain_poll_interval = max(0.01, float(drain_poll_interval))
         self._drain_quiescence_seconds = max(0.0, float(drain_quiescence_seconds))
         self._drain_retry_backoff = tuple(drain_retry_backoff_seconds) or (1.0,)
+        self._allowed_topologies = tuple(
+            dict.fromkeys(str(t).strip() for t in allowed_topologies if str(t).strip())
+        ) or ("hub_and_spoke",)
+        self._allowed_topologies_provider = allowed_topologies_provider
+        self._logged_topology_provider_errors: set[str] = set()
+        self._runtime_state_store = runtime_state_store
+        self._team_view_reader = team_view_reader
+        self._team_view_reader_provider = team_view_reader_provider
+        self._team_lead_id_provider = team_lead_id_provider
+        self._task_info_lookup = task_info_lookup
+        self._admitted_task_requesters: dict[str, tuple[str, str]] = {}
         self._clock = clock
         self._logger = logger
+
+    def _record_admitted_task_requester(
+        self,
+        task_id: str,
+        reply_target: str,
+        reply_id: str,
+    ) -> None:
+        """Remember the cryptographically verified requester of an admitted task.request (C37)."""
+
+        cleaned_task = str(task_id or "").strip()
+        cleaned_target = str(reply_target or "").strip()
+        cleaned_id = str(reply_id or "").strip()
+        if not cleaned_task or not cleaned_target or not cleaned_id:
+            return
+        self._admitted_task_requesters.pop(cleaned_task, None)
+        self._admitted_task_requesters[cleaned_task] = (cleaned_target, cleaned_id)
+        while len(self._admitted_task_requesters) > 4096:
+            oldest_key = next(iter(self._admitted_task_requesters))
+            self._admitted_task_requesters.pop(oldest_key, None)
+
+    def _outbound_custody_requester_matches(
+        self,
+        *,
+        task_id: Optional[str],
+        audience: Mapping[str, Any],
+    ) -> bool:
+        """Return True when ``audience`` targets the verified agent requester of an admitted/custody task (C37)."""
+
+        if not task_id or str(audience.get("target") or "").strip() != "agent":
+            return False
+        target_id = str(audience.get("id") or "").strip()
+        if not target_id:
+            return False
+        admitted = self._admitted_task_requesters.get(task_id)
+        if admitted is not None and admitted == ("agent", target_id):
+            return True
+        if self._custody_coordinator is not None:
+            lookup_fn = getattr(self._custody_coordinator, "verified_requester_for_task", None)
+            if callable(lookup_fn):
+                custody_req = lookup_fn(task_id)
+                if custody_req == ("agent", target_id):
+                    return True
+        return False
+
+    def _current_team_view_reader(self) -> Any:
+        if self._team_view_reader is not None:
+            return self._team_view_reader
+        if self._team_view_reader_provider is not None:
+            try:
+                return self._team_view_reader_provider()
+            except Exception as exc:
+                self._logger.warning(
+                    "[%s] Failed to obtain team view reader from provider. "
+                    "event=protocol1_team_view_reader_provider_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+                return None
+        return None
+
+    def _thread_record_store(self) -> Any:
+        if self._runtime_state_store is None or not hasattr(
+            self._runtime_state_store, "get_task_thread_record"
+        ):
+            return None
+        from custom_agents.thread_records import ThreadRecordStore
+
+        return ThreadRecordStore(
+            self._runtime_state_store,
+            team_id=self.team_id,
+            owner_agent_id=self.agent_id,
+        )
+
+    def _self_topology_role(self) -> str:
+        """Resolve this bridge's own verified topology role ('lead' or 'worker', fail-closed to 'worker')."""
+
+        explicit = str(self._agent_role or "").strip().lower()
+        if explicit in {"lead", "team_lead"}:
+            return "lead"
+        if explicit == "worker":
+            return "worker"
+        reader = self._current_team_view_reader()
+        if reader is not None and hasattr(reader, "roster_agent"):
+            try:
+                entry = reader.roster_agent(self.agent_id)
+                role = str(getattr(entry, "role", "") or "").strip().lower()
+                if role in {"lead", "team_lead"}:
+                    return "lead"
+                if role == "worker":
+                    return "worker"
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[%s] Failed to read roster role from team view while resolving topology role; "
+                    "failing closed to worker. event=protocol1_topology_role_lookup_failed source=team_view error=%s",
+                    self.agent_id,
+                    exc,
+                )
+        # Never infer 'lead' from a lead_host certificate role because a lead host may also
+        # host specialist workers; fail closed to 'worker' (F8).
+        return "worker"
+
+    def _current_team_lead_id(self) -> Optional[str]:
+        """Resolve the current verified team lead id from TeamViewReader or provider (C20, C24)."""
+
+        reader = self._current_team_view_reader()
+        if reader is not None:
+            snapshot_fn = getattr(reader, "snapshot", None)
+            if callable(snapshot_fn):
+                try:
+                    snap = snapshot_fn()
+                    roster = getattr(snap, "roster", None)
+                    if isinstance(roster, Mapping):
+                        for aid, entry in roster.items():
+                            if str(getattr(entry, "role", "") or "").strip().lower() == "lead":
+                                cleaned = str(aid).strip()
+                                if cleaned:
+                                    return cleaned
+                except Exception as exc:
+                    _LOGGER.warning(
+                        "[%s] Failed to resolve team lead id from team view snapshot; falling back to provider. "
+                        "event=protocol1_team_lead_id_lookup_failed source=team_view error=%s",
+                        self.agent_id,
+                        exc,
+                    )
+        if self._team_lead_id_provider is not None:
+            try:
+                resolved = self._team_lead_id_provider()
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[%s] Failed to resolve team lead id from fallback provider. "
+                    "event=protocol1_team_lead_id_lookup_failed source=provider error=%s",
+                    self.agent_id,
+                    exc,
+                )
+                return None
+        return None
+
+    def _enforce_outbound_before_publish(
+        self,
+        *,
+        kind: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        routing_context: Optional[Any] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+    ) -> None:
+        """Single Layer 2 send-side topology gate covering every bridge publish site (C03, C20, C30)."""
+
+        if not agent:
+            return
+        from custom_agents.protocol1_routing import (
+            classify_outbound_publish,
+            enforce_outbound_topology,
+            resolve_local_execution_task_id,
+        )
+
+        sender_role = self._self_topology_role()
+        raw_task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+        if raw_task_id is None and isinstance(correlation, Mapping):
+            raw_corr_task = correlation.get("task_id")
+            if isinstance(raw_corr_task, str) and raw_corr_task.strip():
+                raw_task_id = raw_corr_task.strip()
+        resolved_task_id = resolve_local_execution_task_id(
+            raw_task_id,
+            task_info_lookup=self._task_info_lookup,
+        )
+        custody_requester_matches = self._outbound_custody_requester_matches(
+            task_id=resolved_task_id,
+            audience=audience,
+        )
+        decision = classify_outbound_publish(
+            kind=kind,
+            sender_role=sender_role,
+            sender_agent_id=agent,
+            audience=audience,
+            body=body,
+            correlation=correlation,
+            thread_store=self._thread_record_store(),
+            routing_context=routing_context,
+            team_view_reader=self._current_team_view_reader(),
+            resolved_team_lead_id=self._current_team_lead_id(),
+            task_info_lookup=self._task_info_lookup,
+            custody_requester_matches=custody_requester_matches,
+            team_id=self.team_id,
+            authority=authority,
+            schedule_run=schedule_run,
+        )
+        task_id = resolved_task_id or raw_task_id
+        enforce_outbound_topology(
+            decision,
+            sender_id=agent,
+            task_id=task_id,
+            logger=self._logger,
+        )
+
+    async def _enforce_outbound_before_publish_async(
+        self,
+        *,
+        kind: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        routing_context: Optional[Any] = None,
+    ) -> Optional[Any]:
+        """Async Layer 2 send-side gate that loads thread routing context off the event loop (C22, C30, F8)."""
+
+        if not agent:
+            return None
+        from custom_agents.protocol1_routing import (
+            load_routing_context_async,
+            resolve_local_execution_task_id,
+        )
+
+        routing_ctx = routing_context
+        if routing_ctx is None:
+            raw_task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+            if raw_task_id is None and isinstance(correlation, Mapping):
+                raw_corr_task = correlation.get("task_id")
+                if isinstance(raw_corr_task, str) and raw_corr_task.strip():
+                    raw_task_id = raw_corr_task.strip()
+            task_id = resolve_local_execution_task_id(raw_task_id, task_info_lookup=self._task_info_lookup)
+            question_id = str(body.get("question_id") or "").strip() or None
+            if question_id is None and isinstance(correlation, Mapping):
+                raw_corr_q = correlation.get("question_id")
+                if isinstance(raw_corr_q, str) and raw_corr_q.strip():
+                    question_id = raw_corr_q.strip()
+
+            routing_ctx = await load_routing_context_async(
+                self._thread_record_store(),
+                task_id=task_id,
+                question_id=question_id,
+            )
+        self._enforce_outbound_before_publish(
+            kind=kind,
+            body=body,
+            audience=audience,
+            agent=agent,
+            correlation=correlation,
+            routing_context=routing_ctx,
+            authority=authority,
+            schedule_run=schedule_run,
+        )
+        return routing_ctx
+
+    async def _enqueue_and_publish_checked(
+        self,
+        *,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        routing_context: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> PublishAttemptResult:
+        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03, C22, C30, F8)."""
+
+        authority_arg = kwargs.get("authority")
+        await self._enforce_outbound_before_publish_async(
+            kind=kind,
+            body=body,
+            audience=audience,
+            agent=agent,
+            correlation=correlation,
+            authority=authority_arg if isinstance(authority_arg, Mapping) else None,
+            schedule_run=schedule_run,
+            routing_context=routing_context,
+        )
+        return await self._outbox.enqueue_and_publish(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            correlation=correlation,
+            **kwargs,
+        )
+
+    async def _publish_or_enqueue_idempotent_checked(
+        self,
+        *,
+        kind: str,
+        idempotency_key: str,
+        build_entry: Callable[[], Awaitable[Any]],
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
+        **kwargs: Any,
+    ) -> PublishAttemptResult:
+        """Checked wrapper around ``self._outbox.publish_or_enqueue_idempotent`` enforcing Layer 2 (C03, C22, C30)."""
+
+        async def _checked_build_entry() -> Any:
+            built = await build_entry()
+            await self._enforce_outbound_before_publish_async(
+                kind=kind,
+                body=built.body,
+                audience=built.audience,
+                agent=built.agent,
+                correlation=built.correlation,
+                authority=authority,
+                schedule_run=schedule_run,
+            )
+            return built
+
+        return await self._outbox.publish_or_enqueue_idempotent(
+            kind=kind,
+            idempotency_key=idempotency_key,
+            build_entry=_checked_build_entry,
+            **kwargs,
+        )
+
+    async def _enforce_inbound_topology(self, delivery: DurableDelivery) -> None:
+        """Layer 3 receive-side topology guard across inbox, pool, and control deliveries (11A.2, C02, F8)."""
+
+        from custom_agents.protocol1_routing import enforce_inbound_topology_on_agent
+
+        receiver_role = self._self_topology_role()
+        await enforce_inbound_topology_on_agent(
+            verified=delivery.verified,
+            kind=delivery.verified.frame.kind,
+            receiver_agent_id=self.agent_id,
+            receiver_role=receiver_role,
+            thread_store=self._thread_record_store(),
+            team_view_reader=self._current_team_view_reader(),
+            team_custody_repo=self.team_custody_repo,
+            team_id=self.team_id,
+            logger=self._logger,
+        )
+
+    def _current_allowed_topologies(self) -> tuple[str, ...]:
+        if self._allowed_topologies_provider is not None:
+            try:
+                provided = self._allowed_topologies_provider()
+                cleaned = tuple(dict.fromkeys(str(t).strip() for t in provided if str(t).strip()))
+                if cleaned:
+                    return cleaned
+            except Exception as exc:
+                err_key = f"{type(exc).__name__}:{exc}"
+                if err_key not in self._logged_topology_provider_errors:
+                    self._logged_topology_provider_errors.add(err_key)
+                    self._logger.warning(
+                        "Failed to read dynamic allowed_topologies from team view; falling back to configured allowed_topologies (C19). "
+                        "event=protocol1_allowed_topologies_fallback agent_id=%s fallback=%s error=%s",
+                        self.agent_id,
+                        list(self._allowed_topologies),
+                        exc,
+                    )
+        return self._allowed_topologies
 
     @property
     def identity_provider(self) -> Callable[[], HostIdentity]:
@@ -1841,6 +2240,7 @@ class AgentProtocol1WorkBridge:
                 delivery.verified.frame.message_id,
             )
             raise DeliveryRefused("task_unknown")
+        await self._enforce_inbound_topology(delivery)
         return await self._handle_task_request(delivery, from_pool=True)
 
     async def handle_inbox_delivery(
@@ -1852,6 +2252,7 @@ class AgentProtocol1WorkBridge:
         """Admit one verified protocol 1 frame from ``agent~<agent>`` (or a taken-over gone lead)."""
 
         kind = delivery.verified.frame.kind
+        await self._enforce_inbound_topology(delivery)
         if kind == "task.request":
             return await self._handle_task_request(
                 delivery,
@@ -1899,6 +2300,7 @@ class AgentProtocol1WorkBridge:
     ) -> ReplayStatus:
         """Admit one verified protocol 1 frame from ``control~<agent>`` (always-ready queue)."""
 
+        await self._enforce_inbound_topology(delivery)
         if self._on_control_delivery is not None:
             control_handler = self._on_control_delivery
             return await self._invoke_on_agent_loop(lambda: control_handler(delivery))
@@ -1935,6 +2337,8 @@ class AgentProtocol1WorkBridge:
             if self._custody_coordinator is not None:
                 coordinator = self._custody_coordinator
                 await self._invoke_on_agent_loop(lambda: coordinator.handle_custody_moved(decoded_moved))
+            # C16: custody.moved goes to the former holder, whose snapshot drop removes its own
+            # thread record; the delegator updates holder_agent_id from the winner's task.claimed.
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.claimed":
             decoded_claimed = decode_task_claimed(delivery.verified)
@@ -2146,9 +2550,53 @@ class AgentProtocol1WorkBridge:
                 exc,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        from custom_agents.thread_records import (
+            DisallowedTopologyError,
+            InvalidThreadRecordError,
+            build_thread_record_from_protocol1_request,
+        )
+
+        try:
+            thread_record = build_thread_record_from_protocol1_request(
+                delivery.verified,
+                decoded,
+                owner_agent_id=self.agent_id,
+                team_id=self.team_id,
+                allowed_topologies=self._current_allowed_topologies(),
+                now=self._clock().isoformat(),
+            )
+        except DisallowedTopologyError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 task.request because its requested topology is not allowed (C11). "
+                "event=protocol1_task_request_topology_refused agent_id=%s task_id=%s sender=%s "
+                "requested_topology=%s allowed_topologies=%s message_id=%s",
+                self.agent_id,
+                exc.task_id,
+                exc.sender,
+                exc.requested_topology,
+                list(exc.allowed_topologies),
+                delivery.verified.frame.message_id,
+            )
+            raise DeliveryRefused("edge_not_allowed", task_id=decoded.task_id) from exc
+        except InvalidThreadRecordError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 task.request because required verified thread-record fields were missing (C14). "
+                "event=protocol1_task_request_thread_record_refused agent_id=%s task_id=%s message_id=%s error=%s",
+                self.agent_id,
+                decoded.task_id,
+                delivery.verified.frame.message_id,
+                exc,
+            )
+            raise DeliveryRefused("task_unknown", task_id=decoded.task_id) from exc
+        decoded = replace(decoded, thread_record=thread_record)
         admission_started_at = self._clock()
         status = await self._invoke_on_agent_loop(
             lambda: self._on_task_request(decoded, delivery.admission)
+        )
+        self._record_admitted_task_requester(
+            decoded.task_id,
+            decoded.reply_target,
+            decoded.reply_id,
         )
         dropped_by_early_stop = bool(
             self._control_coordinator is not None
@@ -2622,19 +3070,23 @@ class AgentProtocol1WorkBridge:
 
         if state != ProgressState.PAUSED:
             idem_key = idempotency_key("task.result", task.task_id, self.agent_id, custody_token, seq)
-            return await self._outbox.publish_or_enqueue_idempotent(
+            return await self._publish_or_enqueue_idempotent_checked(
                 kind="task.result",
                 idempotency_key=idem_key,
                 build_entry=_build_entry,
+                authority=authority,
+                schedule_run=schedule_run,
             )
         built = await _build_entry()
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.result",
             team=built.team,
             body=built.body,
             audience=built.audience,
             agent=built.agent,
             correlation=built.correlation,
+            authority=authority,
+            schedule_run=schedule_run,
         )
 
     async def send_task_question(
@@ -2667,7 +3119,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.question",
             team=self.team_id,
             body=body,
@@ -2748,39 +3200,78 @@ class AgentProtocol1WorkBridge:
         if not reply_edge or not reply_edge.strip():
             raise ValueError("send_person_notify requires a non-empty reply_edge")
         identity = self._identity_provider()
-        wire_attachments: Sequence[Mapping[str, Any]] = attachments
-        if not wire_attachments and notification.attachments:
-            wire_attachments = await self._upload_notify_attachments(
-                notification.attachments,
-                authority=authority,
-                schedule_run=schedule_run,
-                blob_owner=blob_owner,
-                person_id=person_id,
-            )
-        body = build_person_notify_body(
-            notification=notification,
-            delivery_ref=delivery_ref,
-            for_administrators=for_administrators,
-            conversation_id=conversation_id,
-            attachments=wire_attachments,
-            notice_id=notice_id,
-        )
         audience = {
             "installation": identity.installation,
             "team": self.team_id,
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        # F3: Map local plan-step / isolated-recovery task IDs to their owning task ID before
+        # building the wire person.notify body so Gateway Layer 3 sees the real scheduled root task
+        # matching UA1_TEAM_VIEW_<team> and authority.bound_to.id.
+        from custom_agents.protocol1_routing import resolve_local_execution_task_id
+
+        wire_task_id = resolve_local_execution_task_id(
+            notification.source_task_id,
+            task_info_lookup=self._task_info_lookup,
+        )
+        wire_notification = (
+            notification.model_copy(update={"source_task_id": wire_task_id})
+            if wire_task_id and wire_task_id != notification.source_task_id
+            else notification
+        )
+
+        # Enforce Layer 2 topology before uploading attachments or validating delivery_ref:
+        # delegated worker tasks carry no delivery_ref, so checking topology first guarantees
+        # notify_user receives TopologyEdgeNotAllowedError instead of a wire delivery_ref ValueError
+        # and avoids uploading unused attachment blobs on refused sends.
+        precheck_body: dict[str, Any] = {}
+        if wire_task_id:
+            precheck_body["task_id"] = wire_task_id
+        if for_administrators:
+            precheck_body["recipient"] = {"type": "administrators"}
+        routing_ctx = await self._enforce_outbound_before_publish_async(
+            kind="person.notify",
+            body=precheck_body,
+            audience=audience,
+            agent=self.agent_id,
+            correlation={
+                "task_id": wire_task_id,
+                "agent_id": self.agent_id,
+                "reply_edge": reply_edge.strip(),
+            },
+            authority=authority,
+            schedule_run=schedule_run,
+        )
+        wire_attachments: Sequence[Mapping[str, Any]] = attachments
+        if not wire_attachments and wire_notification.attachments:
+            wire_attachments = await self._upload_notify_attachments(
+                wire_notification.attachments,
+                authority=authority,
+                schedule_run=schedule_run,
+                blob_owner=blob_owner,
+                person_id=person_id,
+            )
+        body = build_person_notify_body(
+            notification=wire_notification,
+            delivery_ref=delivery_ref,
+            for_administrators=for_administrators,
+            conversation_id=conversation_id,
+            attachments=wire_attachments,
+            notice_id=notice_id,
+        )
+        return await self._enqueue_and_publish_checked(
             kind="person.notify",
             team=self.team_id,
             body=body,
             audience=audience,
             agent=self.agent_id,
             authority=authority,
+            schedule_run=schedule_run,
+            routing_context=routing_ctx,
             correlation={
                 "notice_id": body["notice_id"],
-                "task_id": notification.source_task_id,
+                "task_id": wire_task_id,
                 "agent_id": self.agent_id,
                 "reply_edge": reply_edge.strip(),
             },
@@ -2872,7 +3363,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="credential.form.request",
             team=self.team_id,
             body=body,
@@ -2921,7 +3412,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="tool.setup.request",
             team=self.team_id,
             body=body,
@@ -3039,7 +3530,7 @@ class AgentProtocol1WorkBridge:
         # Decision 43: pool primary frames carry NO authority token; copy_authority puts it on work.team only.
         primary_authority = None if target_kind == "pool" else authority
         copy_authority = authority if target_kind == "pool" else None
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.request",
             team=self.team_id,
             body=body,
@@ -3159,19 +3650,23 @@ class AgentProtocol1WorkBridge:
 
         if state != ProgressState.PAUSED:
             idem_key = idempotency_key("task.result", task.task_id, self.agent_id, custody_token, seq)
-            return await self._outbox.publish_or_enqueue_idempotent(
+            return await self._publish_or_enqueue_idempotent_checked(
                 kind="task.result",
                 idempotency_key=idem_key,
                 build_entry=_build_entry,
+                authority=authority,
+                schedule_run=schedule_run,
             )
         built = await _build_entry()
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.result",
             team=built.team,
             body=built.body,
             audience=built.audience,
             agent=built.agent,
             correlation=built.correlation,
+            authority=authority,
+            schedule_run=schedule_run,
         )
 
     async def send_task_claimed(
@@ -3209,7 +3704,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.claimed",
             team=self.team_id,
             body=body,
@@ -3281,7 +3776,7 @@ class AgentProtocol1WorkBridge:
                     kind="task.claimed",
                     task_id=task_id,
                 )
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.handback",
             team=self.team_id,
             body=body,
@@ -3338,7 +3833,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.report",
             team=self.team_id,
             body=body,
@@ -3409,7 +3904,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.question",
             team=self.team_id,
             body=body,
@@ -3474,7 +3969,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.answer",
             team=self.team_id,
             body=body,
@@ -3524,7 +4019,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.progress",
             team=self.team_id,
             body=body,
@@ -3574,7 +4069,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.stop",
             team=self.team_id,
             body=body,
@@ -3636,7 +4131,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_holder,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.steer",
             team=self.team_id,
             body=body,
@@ -4713,6 +5208,7 @@ async def _fail_expired_credential_form_request(
             from_agent_id="gateway",
             to_routing_path=target_agent_id,
             idempotency_key=synthetic_id,
+            verified_issuer_kind="gateway",
         ),
         msg_meta=MessageMeta(
             from_agent_name="gateway",
@@ -5142,6 +5638,13 @@ def create_agent_protocol1_work_bridge(
     drain_poll_interval: float = 0.25,
     drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
     drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
+    allowed_topologies: Sequence[str] = ("hub_and_spoke",),
+    allowed_topologies_provider: Optional[Callable[[], Sequence[str]]] = None,
+    runtime_state_store: Optional[Any] = None,
+    team_view_reader: Optional[Any] = None,
+    team_view_reader_provider: Optional[Callable[[], Any]] = None,
+    team_lead_id_provider: Optional[Callable[[], Optional[str]]] = None,
+    task_info_lookup: Optional[Callable[[str], Any]] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
 ) -> AgentProtocol1WorkBridge:
@@ -5222,6 +5725,13 @@ def create_agent_protocol1_work_bridge(
         drain_poll_interval=drain_poll_interval,
         drain_quiescence_seconds=drain_quiescence_seconds,
         drain_retry_backoff_seconds=drain_retry_backoff_seconds,
+        allowed_topologies=allowed_topologies,
+        allowed_topologies_provider=allowed_topologies_provider,
+        runtime_state_store=runtime_state_store,
+        team_view_reader=team_view_reader,
+        team_view_reader_provider=team_view_reader_provider,
+        team_lead_id_provider=team_lead_id_provider,
+        task_info_lookup=task_info_lookup,
         clock=clock,
         logger=logger,
     )
@@ -5491,6 +6001,10 @@ async def dispatch_gateway_protocol1_outbound(
     token = getattr(gw_ctx, "task_context", None)
     authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
     schedule_run = getattr(gw_ctx, "schedule_run", None)
+    if schedule_run is None and gw_ctx is not None and token is None:
+        raw_sched_job = str(getattr(gw_ctx, "scheduled_job_id", "") or "").strip()
+        if raw_sched_job:
+            schedule_run = {"schedule_id": raw_sched_job}
     await bridge.send_person_notify(
         notification=content,
         reply_edge=reply_edge,
@@ -6662,6 +7176,8 @@ def build_agent_protocol1_work_bridge(
                         "from_pool": decoded.from_pool,
                     }
                 )
+            if (accepts_var_kw or "thread_record" in param_names) and decoded.thread_record is not None:
+                req_kwargs["thread_record"] = decoded.thread_record
             status = await handle_req(**req_kwargs)
             refresh = getattr(agent, "_refresh_self_agent_state", None)
             if callable(refresh):
@@ -7118,6 +7634,35 @@ def build_agent_protocol1_work_bridge(
                 decoded.claimant_agent_id,
                 outcome.handed_over,
             )
+        # C16: Update delegation holder ONLY when team_services custody confirmed this claimant
+        # as the active holder (non-None outcome with open record), taking the holder from outcome.record.
+        authoritative_holder = (
+            outcome.record.holder_agent_id
+            if outcome is not None and outcome.record is not None and not outcome.already_closed
+            else None
+        )
+        runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+        if (
+            authoritative_holder
+            and runtime_store is not None
+            and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes")
+        ):
+            from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
+
+            return await asyncio.to_thread(
+                runtime_store.commit_protocol1_replay_with_thread_changes,
+                team_id=team_id,
+                owner_agent_id=agent_id,
+                replay_admission=replay_admission,
+                thread_changes=ThreadRecordChanges(
+                    holder_updates=(
+                        ThreadDelegationHolderUpdate(
+                            child_task_id=decoded.task_id,
+                            holder_agent_id=authoritative_holder,
+                        ),
+                    )
+                ),
+            )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _handle_task_handback(
@@ -7201,6 +7746,31 @@ def build_agent_protocol1_work_bridge(
                     custody_row=decision.custody_row,
                     delegated_already_requeued=decision.delegated_requeued,
                 )
+        # C16: Clear delegation holder ONLY when the handback is authoritative (should_process or
+        # delegated_requeued) AND only if the current holder matches the handback's sender.
+        runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+        if (
+            (decision.should_process or decision.delegated_requeued)
+            and runtime_store is not None
+            and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes")
+        ):
+            from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
+
+            return await asyncio.to_thread(
+                runtime_store.commit_protocol1_replay_with_thread_changes,
+                team_id=team_id,
+                owner_agent_id=agent_id,
+                replay_admission=replay_admission,
+                thread_changes=ThreadRecordChanges(
+                    holder_updates=(
+                        ThreadDelegationHolderUpdate(
+                            child_task_id=decoded.task_id,
+                            holder_agent_id=None,
+                            expected_holder_agent_id=decoded.sender_agent_id,
+                        ),
+                    )
+                ),
+            )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _handle_task_report(
@@ -7306,6 +7876,7 @@ def build_agent_protocol1_work_bridge(
                 to_routing_path=agent_id,
                 response_routing_key=decoded.sender_agent_id,
                 agent_signature="",
+                verified_issuer_kind="agent",
             ),
             msg_meta=enriched_meta,
         )
@@ -7475,6 +8046,7 @@ def build_agent_protocol1_work_bridge(
                 to_routing_path=agent_id,
                 response_routing_key=decoded.sender_agent_id,
                 agent_signature="",
+                verified_issuer_kind="agent",
             ),
             msg_meta=enriched_meta,
         )
@@ -7697,6 +8269,69 @@ def build_agent_protocol1_work_bridge(
             allow_while_draining=allow_while_draining,
         )
 
+    # C19: Load configured allowed_topologies once at bridge build time and log clearly on failure.
+    configured_allowed_topologies: tuple[str, ...] = ("hub_and_spoke",)
+    config_path = getattr(agent, "instance_config_path", None)
+    if config_path:
+        try:
+            cfg = GatewayInstanceConfig.load_for_process(config_path)
+            raw_topos = getattr(getattr(cfg, "agent", None), "allowed_topologies", None)
+            if raw_topos:
+                configured_allowed_topologies = tuple(
+                    dict.fromkeys(str(t).strip() for t in raw_topos if str(t).strip())
+                ) or ("hub_and_spoke",)
+        except Exception as exc:
+            agent_logger.warning(
+                "Could not load agent.allowed_topologies from instance config; falling back to ['hub_and_spoke'] (C19). "
+                "event=protocol1_allowed_topologies_config_fallback agent_id=%s config_path=%s error=%s",
+                agent_id,
+                config_path,
+                exc,
+            )
+
+    def _resolve_allowed_topologies() -> Sequence[str]:
+        from custom_agents.agent_requests import team_view
+
+        reader = team_view()
+        if reader is not None:
+            snap = reader.snapshot()
+            topo_entry = getattr(snap, "topologies", None)
+            if topo_entry is not None and getattr(topo_entry, "allowed", None):
+                return tuple(topo_entry.allowed)
+        return configured_allowed_topologies
+
+    def _resolve_team_view_reader() -> Any:
+        from custom_agents.agent_requests import team_view
+
+        return team_view()
+
+    def _resolve_team_lead_id() -> Optional[str]:
+        from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+
+        known = getattr(getattr(agent, "known_agents", None), "agent_map", None)
+        if isinstance(known, Mapping):
+            for candidate_id, entry in sorted(known.items()):
+                if getattr(entry, "is_team_lead", False) or getattr(entry, "named_agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
+                    cleaned = str(candidate_id).strip()
+                    if cleaned:
+                        return cleaned
+        team_agents = getattr(host, "team_agents", None)
+        if team_agents is not None and hasattr(team_agents, "live"):
+            try:
+                for item_id, item in sorted(team_agents.live().items()):
+                    if getattr(item, "is_lead", False) or getattr(item, "agent_type", None) == TEAM_ARCHITECT_AGENT_TYPE:
+                        cleaned = str(item_id).strip()
+                        if cleaned:
+                            return cleaned
+            except Exception as exc:
+                _LOGGER.warning(
+                    "[%s] Failed to read live team agents while resolving team lead id. "
+                    "event=protocol1_team_lead_id_lookup_failed source=team_agents error=%s",
+                    agent_id,
+                    exc,
+                )
+        return None
+
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -7743,6 +8378,12 @@ def build_agent_protocol1_work_bridge(
         on_started=on_started,
         is_closing=is_closing,
         owns_outbox_drainer=owns_drainer,
+        allowed_topologies=configured_allowed_topologies,
+        allowed_topologies_provider=_resolve_allowed_topologies,
+        runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
+        team_view_reader_provider=_resolve_team_view_reader,
+        team_lead_id_provider=_resolve_team_lead_id,
+        task_info_lookup=getattr(agent.task_manager, "get_task_info", None),
         clock=clock,
         logger=agent_logger,
     )

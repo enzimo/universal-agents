@@ -1024,4 +1024,7 @@ OPERATOR_ONLY_RUNTIME_SETTINGS: dict[str, str] = {
         "Blob retention controls when team services delete expired files and long text from OBJ_UA1_BLOBS; "
         "only the operator changes it."
     ),
+    "agent.allowed_topologies": (
+        "Team communication topologies govern which agents may talk to whom; only the operator changes them."
+    ),
 }

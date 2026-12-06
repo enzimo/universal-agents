@@ -1002,7 +1002,7 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
                 arrived_on=worker_frame.subject,
             )
         )
-    assert exc_info.value.reason == "not_holder"
+    assert exc_info.value.reason == "edge_not_allowed"
 
 
 def test_credential_form_result_normalizes_broker_internal_sources_kinds_and_fallback_flows(

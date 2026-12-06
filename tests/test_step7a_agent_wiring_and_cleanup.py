@@ -635,7 +635,8 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
                 now=clock.now,
             )
         )
-    assert spoof_exc.value.reason == "not_holder"
+    # Phase 4 Step 2 (11A.2): worker_2 -> worker_1 task.answer is a sideways edge refused by hub_and_spoke Layer 3.
+    assert spoof_exc.value.reason == "edge_not_allowed"
 
     # Real lead task.answer is accepted and synthesized as Task(RESPONSE, task_id="esc_sub_1") in deferred_inbox!
     lead_ans = sign_durable_frame(
@@ -1786,7 +1787,8 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
                 now=clock.now,
             )
         )
-    assert spoof_exc.value.reason == "not_holder"
+    # Phase 4 Step 2 (11A.2): worker_2 -> worker_1 task.answer is a sideways edge refused by hub_and_spoke Layer 3.
+    assert spoof_exc.value.reason == "edge_not_allowed"
 
     # Lead's real refusal task.answer is accepted and translated into SecureCredentialCollectionResult.
     assert await worker_bridge.handle_inbox_delivery(
@@ -2341,11 +2343,13 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
     real_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="worker_1",
+        agent_role="worker",
         outbox=worker_outbox,
         replay_ledger=Protocol1ReplayLedger(storage, receiver_scope="agent~worker_1"),
         identity_provider=lambda: w1_id,
         on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
         custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: closed_tasks.append(tid)),
+        team_lead_id_provider=lambda: "lead_1",
         owns_outbox_drainer=False,
         clock=clock,
     )

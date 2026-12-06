@@ -12,7 +12,7 @@ from runtime_settings.openshell_naming import sandbox_name as openshell_sandbox_
 from aiohttp.test_utils import TestClient, TestServer
 
 from custom_agents.message_routing import is_response_content
-from custom_agents.structured_llm_messages import StructuredLLMResponse
+from custom_agents.structured_llm_messages import SecureCredentialCollectionAction
 from custom_messages.contracts.access_v2 import (
     AccountLinkV1,
     CredentialInjectionV1,
@@ -2935,11 +2935,10 @@ def test_secure_credential_messages_round_trip_and_route_as_responses() -> None:
     restored = MessageEnvelope.model_validate_json(envelope.model_dump_json())
     assert isinstance(restored.msg_content, SecureCredentialCollectionRequest)
     assert restored.msg_content.fields[0].value == "user@example.com"
-    structured = StructuredLLMResponse(
-        selected_message_type="SecureCredentialCollectionRequest",
+    structured = SecureCredentialCollectionAction(
         secure_credential_collection_request=request,
     )
-    assert structured.to_comms_message().msg_content.credential_key == "example_login"
+    assert structured.secure_credential_collection_request.credential_key == "example_login"
 
     result = SecureCredentialCollectionResult(
         credential_request_id=request.credential_request_id,

@@ -414,6 +414,7 @@ def test_protocol1_task_stop_to_holder_and_unclaimed_pool_withdrawal(tmp_path: P
         lead_bridge = create_agent_protocol1_work_bridge(
             team_id=TEAM,
             agent_id="lead_1",
+            agent_role="lead",
             outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
             replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"lead:{TEAM}"),
             js=env["js"],
@@ -547,6 +548,7 @@ def test_c16_holder_duplicate_task_stop_idempotent_single_result_and_custody_tok
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
+        worker_bridge._team_lead_id_provider = lambda: "lead_1"
         worker._protocol1_work_bridge = worker_bridge
 
         # Admit confirmed task with custody_token=2 (e.g. post-reassignment).
@@ -863,6 +865,7 @@ def test_orphaned_stop_and_team_directory_still_waiting_use_protocol1(tmp_path: 
         lead_bridge = create_agent_protocol1_work_bridge(
             team_id=TEAM,
             agent_id="lead_1",
+            agent_role="lead",
             outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
             replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"lead:{TEAM}"),
             js=env["js"],
@@ -963,6 +966,7 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
         lead_bridge = create_agent_protocol1_work_bridge(
             team_id=TEAM,
             agent_id="lead_1",
+            agent_role="lead",
             outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
             replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"lead:{TEAM}"),
             js=env["js"],
@@ -1188,6 +1192,7 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
         lead_bridge = create_agent_protocol1_work_bridge(
             team_id=TEAM,
             agent_id="lead_1",
+            agent_role="lead",
             outbox_repository=Protocol1DurableOutboxRepository(storage_settings),
             replay_ledger=Protocol1ReplayLedger(storage_settings, receiver_scope=f"lead:{TEAM}"),
             js=env["js"],
@@ -1716,6 +1721,7 @@ def test_c17_stop_while_awaiting_custody_then_confirmation_and_forwarded_stop_cl
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
+        bridge._team_lead_id_provider = lambda: "lead_1"
         worker._protocol1_work_bridge = bridge
 
         auth = root_task_token(
@@ -1889,6 +1895,7 @@ def test_c17_redelivered_stop_after_archive_and_early_stop_after_reassignment(tm
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
+        bridge._team_lead_id_provider = lambda: "lead_1"
         worker._protocol1_work_bridge = bridge
 
         async def _claim_in_ts(tid: str) -> None:

@@ -85,7 +85,9 @@ async def _preserve_inbound_routing(
                     "response_routing_key": msg_header.response_routing_key,
                 },
             )
-        schedule_msg.payload_header = msg_header.model_copy(deep=True)
+        schedule_msg.payload_header = msg_header.model_copy(
+            deep=True, update={"verified_issuer_kind": None}
+        )
     if schedule_msg.payload_meta is None and msg_meta is not None:
         agent._logger.warning(
             f"[{agent.id}] ScheduledMessage {schedule_msg.schedule_id} omitted payload_meta; "

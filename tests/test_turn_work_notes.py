@@ -195,7 +195,7 @@ def test_resumed_turn_after_an_answered_escalation_sees_the_work_already_done(tm
     manager = _worker_task_manager(tmp_path)
     first_prompt = _prompt(manager)
     assert EARLIER_TURN_WORK_HEADING not in first_prompt
-    assert "Current Request:\n" + AUDIT in first_prompt
+    assert f"Current Request:\n<<<BEGIN MESSAGE CONTENT>>>\n> {AUDIT}\n<<<END MESSAGE CONTENT>>>" in first_prompt
 
     # Turn 1 edited pages, escalated its findings and waited.
     decision = StructuredAgentTurnDecision(actions=[_escalation()])
@@ -231,7 +231,10 @@ def test_resumed_turn_after_an_answered_escalation_sees_the_work_already_done(tm
     assert "called `knowledge_write` (success)" in resumed
     assert "called `knowledge_write` (error)" in resumed
     assert "manager escalation (needs_user_input) to TeamArchitect: " + FINDINGS in resumed
-    assert CONTINUING_REQUEST_LABEL + "\n" + AUDIT in resumed
+    assert (
+        f"{CONTINUING_REQUEST_LABEL}\n<<<BEGIN MESSAGE CONTENT>>>\n> {AUDIT}\n<<<END MESSAGE CONTENT>>>"
+        in resumed
+    )
     assert "Current Request:\n" not in resumed
     # The note survives a reload of the saved task.
     reloaded = TaskManager(db_path=str(tmp_path / "worker.db"))

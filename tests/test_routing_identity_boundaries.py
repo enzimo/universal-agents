@@ -21,43 +21,13 @@ from custom_messages.enums import (
 from custom_tools.providers import communication
 
 
-@pytest.mark.asyncio
-async def test_send_message_uses_actual_sender(monkeypatch, caplog):
-    agent = SimpleNamespace(
-        id="worker-id",
-        name="Worker",
-        _construct_header=AsyncMock(
-            return_value=MessageHeader(
-                from_agent_id="worker-id", to_routing_path="lead"
-            )
-        ),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-    )
-    monkeypatch.setattr(communication, "get_agent_ref", lambda: agent)
-    result = await communication.send_message(
-        '{"msg_content":{"message_class":"TaskQuery","query_type":"request","parent_task_id":"parent","message":"Which account?"},"msg_meta":{"from_agent_name":"Manager","to_agent_name":"Lead"}}'
-    )
-    assert "successfully" in result
-    sent = agent.team_comms.send_message.await_args.kwargs["message"]
-    assert sent.msg_meta.from_agent_name == "Worker"
-    assert sent.msg_header.from_agent_id == "worker-id"
-    assert "event=message_sender_name_overridden" in caplog.text
+def test_raw_send_message_tool_and_action_are_deleted():
+    import custom_agents.structured_llm_messages as slm
 
-
-@pytest.mark.asyncio
-async def test_send_message_refuses_task_requests(monkeypatch):
-    agent = SimpleNamespace(
-        id="worker-id",
-        name="Worker",
-        _construct_header=AsyncMock(return_value=MessageHeader(to_routing_path="lead")),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-    )
-    monkeypatch.setattr(communication, "get_agent_ref", lambda: agent)
-    result = await communication.send_message(
-        '{"msg_content":{"message_class":"Task","task_type":"request","problem_statement":"Do work"},"msg_meta":{"to_agent_name":"Lead"}}'
-    )
-    assert "delegate_task" in result
-    agent.team_comms.send_message.assert_not_awaited()
+    assert not hasattr(communication, "send_message")
+    assert [getattr(t, "__name__", "") for t in communication.PROVIDER.tools] == ["notify_user"]
+    assert not hasattr(slm, "SendMessageAction")
+    assert not hasattr(slm, "StructuredLLMResponse")
 
 
 @pytest.mark.asyncio

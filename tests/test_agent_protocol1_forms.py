@@ -132,6 +132,7 @@ def _build_agent_bridge(
     bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
         agent_id="lead",
+        agent_role="lead",
         outbox=outbox,
         replay_ledger=replay_ledger,
         identity_provider=lambda: lead_id,

@@ -649,6 +649,10 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
         "Days to keep protocol 1 blobs (files and long text in OBJ_UA1_BLOBS) per owner before team services "
         "delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650). Agents cannot change it."
     ),
+    "agent.allowed_topologies": (
+        "Team communication topologies allowed for new requests (default ['hub_and_spoke'], mirrored to "
+        "UA1_TEAM_VIEW_<team>). Only the operator changes it."
+    ),
     "agent.max_tool_calls_per_task": "Cumulative tool calls across one ordinary local task-processing invocation, not per model turn. Accepted Objective work profiles use their own session total. Set null or <=0 to disable.",
     "agent.max_wait_minutes_without_approval": "Minutes one task may pause itself in total with the wait tool, without anyone's approval (all its waits together). Only the operator changes it.",
     "agent.max_wait_minutes_with_approval": "Minutes one task may pause itself in total once a person approved the long_wait tool for it (or for its scheduled job); at least the value above, at most 1440 (24 hours). Only the operator changes it.",

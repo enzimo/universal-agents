@@ -166,10 +166,6 @@ def _action_content(action: Any) -> Any:
     action_type = getattr(action, "action_type", None)
     if action_type == "task_query":
         return getattr(action, "task_query", None)
-    if action_type == "send_message":
-        message = getattr(action, "message", None)
-        to_comms = getattr(message, "to_comms_message", None)
-        return to_comms().msg_content if callable(to_comms) else None
     if action_type == "secure_credential_collection_request":
         return getattr(action, "secure_credential_collection_request", None)
     if action_type == "signup_automation_request":

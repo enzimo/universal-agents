@@ -1379,9 +1379,14 @@ class UniversalAgent(BaseModel):
             logger=self._logger,
         )
 
-        # Build system prompt from role/goal/backstory if not provided directly
+        # Build system prompt from role/goal/backstory if not provided directly;
+        # always attach verified self-identity and generated topology contact_text (11A.2, 11A.6).
+        from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
+
         if not self.system_prompt and (self.role or self.goal or self.backstory):
             self.system_prompt = self._build_system_prompt()
+        else:
+            self.system_prompt = ensure_agent_identity_and_topology_prompt(self, self.system_prompt)
 
         # Inject self into tools that need agent context
         for tool in self.tools:
@@ -1457,9 +1462,15 @@ class UniversalAgent(BaseModel):
         self.task_manager.set_owner_identity(
             self.id, self.name, self.team_id, self.named_agent_type
         )
+        from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
+
+        if hasattr(self, "system_prompt"):
+            self.system_prompt = ensure_agent_identity_and_topology_prompt(self, self.system_prompt)
         if self._context_engine is not None:
             if hasattr(self._context_engine, "agent_id"):
                 self._context_engine.agent_id = self.id
+            if hasattr(self._context_engine, "system_prompt"):
+                self._context_engine.system_prompt = self.system_prompt
             mpm = getattr(self._context_engine, "memory_plugin_manager", None)
             if mpm is not None:
                 mpm.agent_id = self.id
@@ -1570,6 +1581,7 @@ class UniversalAgent(BaseModel):
                 build_tool_setup_context=lambda meta: tool_setup_runtime.tool_setup_context(self, meta),
                 build_person_role_context=lambda meta: person_role_context(self, meta),
                 build_team_view_context=lambda meta: team_view_digest_for_agent(self, meta),
+                build_verified_sender_line=self._build_verified_sender_line,
             ),
         )
 
@@ -1581,12 +1593,23 @@ class UniversalAgent(BaseModel):
             error, max_chars=max_chars
         )
 
+    def _build_verified_sender_line(
+        self, content: Any, header: Any, meta: Any, task_id: Optional[str]
+    ) -> str:
+        from custom_agents.verified_sender import build_verified_sender_line_for_agent
+
+        return build_verified_sender_line_for_agent(
+            self, content=content, header=header, meta=meta, task_id=task_id
+        )
+
     def _build_system_prompt(self) -> str:
         """Builds the system prompt from role, goal, and backstory components.
 
         Performs template substitution for placeholders like:
         - {{team_id_undefined}} -> team_id
         """
+        from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
+
         prompt_parts = []
         if self.role:
             prompt_parts.append(f"Your Role: {self.role}")
@@ -1598,7 +1621,7 @@ class UniversalAgent(BaseModel):
                 MESSAGE_FILL_NAME.TEAM_ID, self.team_id
             )
             prompt_parts.append(f"Team Backstory: {filled_backstory}")
-        return "\n\n".join(prompt_parts)
+        return ensure_agent_identity_and_topology_prompt(self, "\n\n".join(prompt_parts))
 
     def _format_uptime(self) -> str:
         """Return human-readable uptime since this agent instance started."""
@@ -2646,31 +2669,24 @@ class UniversalAgent(BaseModel):
             incoming_meta=msg_meta,
             content=error_task,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         header = await construct_header(
             comms_message=CommsMessage(msg_content=error_task, msg_meta=error_meta),
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=error_task,
             header=header,
             incoming_header=msg_header,
             incoming_meta=msg_meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         # Admission failures have no saved task custody. Announce the worker
         # reporting the rejection before its result; a failed send leaves the
@@ -2878,31 +2894,24 @@ class UniversalAgent(BaseModel):
             incoming_meta=task_info.meta,
             content=query,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         header = await construct_header(
             comms_message=CommsMessage(msg_content=query, msg_meta=outgoing_meta),
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=query,
             header=header,
             incoming_header=task_info.header,
             incoming_meta=task_info.meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         out_envelope = MessageEnvelope(
             msg_content=query, msg_meta=outgoing_meta, msg_header=header
@@ -2960,31 +2969,24 @@ class UniversalAgent(BaseModel):
             incoming_meta=msg_meta,
             content=paused_task,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         header = await construct_header(
             comms_message=CommsMessage(msg_content=paused_task, msg_meta=outgoing_meta),
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=paused_task,
             header=header,
             incoming_header=msg_header,
             incoming_meta=msg_meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         from custom_agents.protocol1_work import send_agent_outbound
 
@@ -3047,31 +3049,24 @@ class UniversalAgent(BaseModel):
             explicit_to_path=None,
             route_response_to_self=False,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         meta = await build_outgoing_meta(
             llm_meta=report_comms.msg_meta,
             incoming_meta=incoming_meta,
             content=report,
             from_agent_name=self.name,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         routing_key = await resolve_outgoing_routing(
             content=report,
             header=header,
             incoming_header=incoming_header,
             incoming_meta=incoming_meta,
-            agent_id_by_name=self._agent_id_by_name,
-            named_agent_type_queue_map=self.named_agent_type_queue_map,
-            team_id=self.team_id,
             logger=self._logger,
             agent_id=self.id,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
         if not routing_key or routing_key == RoutingType.NULL_ROUTE.value:
             self._logger.warning(
@@ -3219,6 +3214,7 @@ class UniversalAgent(BaseModel):
                 from_agent_id=self.id,
                 to_routing_path=RoutingType.SELF_ROUTE.value,
                 agent_signature="",
+                verified_issuer_kind="scheduler",
             ),
             payload_meta=MessageMeta(
                 from_agent_name=self.name,
@@ -3629,12 +3625,10 @@ class UniversalAgent(BaseModel):
             explicit_to_path=explicit_to_path,
             route_response_to_self=route_response_to_self,
             agent_id=self.id,
-            agent_name=self.name,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
             logger=self._logger,
-            repair_recorder=self._record_runtime_repair_anomaly,
         )
 
     def _build_conversation_prompt_context(
