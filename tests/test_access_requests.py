@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from access_catalog.catalog import load_catalog
+from access_catalog.catalog import change_operation, load_catalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver, schedule_subject
@@ -32,11 +32,15 @@ from custom_messages.contracts.access_v2 import (
     GrantLifetime,
     GrantStatus,
     GrantV1,
+    OperationDefinitionV1,
     OperationResolutionV1,
+    OwnerScope,
     SubjectKind,
     SubjectRefV1,
     TargetKind,
     TargetRefV1,
+    ToolDefinitionV1,
+    ToolKind,
 )
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -411,13 +415,73 @@ def test_worker_after_lead_concurrent_one_time_approvals_each_keep_a_person_use(
     assert not uses(requests, WORKER, MEMBER, "cli:x#auth.status", task_id="task-1")
 
 
-def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(requests) -> None:
-    """C01: submit_change counts only reusable person grants for held_access."""
+def test_asking_again_before_using_one_time_approval_returns_already_held_and_spends_once(requests) -> None:
+    """C06: Asking again before using an unspent one-time approval returns already_held instead of a duplicate review."""
 
     lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-1")
-    target, level = requests.change_target("runtime_settings")
-    tool_target = TargetRefV1(kind=TargetKind.TOOL, id=target.id.partition("#")[0])
-    # Lead holds a reusable task grant; MEMBER holds only a one-time grant on the change's tool.
+    first = requests.submit(
+        requester=lead,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        lifetime=GrantLifetime.ONE_TIME,
+        reason="Read posts once",
+        task_id="task-1",
+        tool_use_id="call-lead-1",
+    )
+    assert first.waiting and first.request is not None and first.request.person_lacks_access
+    requests.decide(first.request.request_id, OWNER, AccessReviewChoice.APPROVE)
+    assert len(requests.inbox.reviews) == 1
+
+    # Before using the one-time grants, asking again with a fresh tool_use_id returns already_held.
+    again = requests.submit(
+        requester=lead,
+        person=MEMBER,
+        target=X_POSTS,
+        level=AccessLevel.READ,
+        lifetime=GrantLifetime.ONE_TIME,
+        reason="Read posts once",
+        task_id="task-1",
+        tool_use_id="call-lead-2",
+    )
+    assert again.already_held and not again.waiting and again.request is None
+    assert len(requests.inbox.reviews) == 1
+
+    # Using the approved access spends both sides once; a second call is refused.
+    assert uses(requests, lead, MEMBER, "cli:x#auth.status", task_id="task-1")
+    assert not uses(requests, lead, MEMBER, "cli:x#auth.status", task_id="task-1")
+
+
+def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(requests) -> None:
+    """C01/C07: submit_change counts only reusable person grants for held_access."""
+
+    # Register a non-platform, non-standard team change target so agent_holds is
+    # True once granted and the outcome depends solely on what MEMBER holds.
+    change_kind = "team_widget_update"
+    change_tool_id = "fn:team_widget"
+    requests.service.catalog.add_tool(
+        ToolDefinitionV1(
+            tool_id=change_tool_id,
+            kind=ToolKind.FN,
+            display_name="Team widget",
+            owner_scope=OwnerScope.TEAM,
+            operations=(OperationDefinitionV1(name=change_operation(change_kind), level=AccessLevel.WRITE),),
+        )
+    )
+    requests.service.catalog.changes[change_kind] = (change_tool_id, AccessLevel.WRITE)
+
+    lead = AgentPrincipal("agent-lead", LEAD, "team_lead", TEAM, work_id="task-1")
+    tool_target = TargetRefV1(kind=TargetKind.TOOL, id=change_tool_id)
+    proposal = ChangeProposalV1(
+        kind=change_kind,
+        change_id="widget_change_1",
+        plan_digest="a" * 64,
+        title="Update team widget",
+        summary="Test staged change.",
+        effect=("Widget changes.",),
+    )
+
+    # Lead holds a reusable task grant for MEMBER's work on task-1.
     requests.service.grant_by_person(
         OWNER,
         GrantV1(
@@ -425,7 +489,7 @@ def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(req
             team_id=TEAM,
             subject=lead.type_subject(),
             target=tool_target,
-            level=level,
+            level=AccessLevel.WRITE,
             lifetime=GrantLifetime.TASK,
             task_id="task-1",
             for_person_id=MEMBER.person_id,
@@ -433,14 +497,45 @@ def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(req
             created_at_utc=requests.service.clock(),
         ),
     )
-    requests.service.grant_by_person(
+
+    # Control: when MEMBER holds a reusable TASK grant, submit_change returns already_held.
+    member_task_grant = requests.service.grant_by_person(
         OWNER,
         GrantV1(
             grant_id="new",
             team_id=TEAM,
             subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
             target=tool_target,
-            level=level,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.TASK,
+            task_id="task-1",
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+            created_at_utc=requests.service.clock(),
+        ),
+    )
+    reusable_outcome = requests.submit_change(
+        requester=lead,
+        person=MEMBER,
+        proposal=proposal,
+        reason="Needed for task",
+        task_id="task-1",
+    )
+    assert reusable_outcome.already_held and not reusable_outcome.waiting and reusable_outcome.request is None
+
+    # Subject: replace MEMBER's reusable grant with a ONE_TIME grant -> waits in Inbox and stays unspent.
+    requests.service.store.revoke(
+        member_task_grant.grant_id,
+        actor=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+        at=requests.service.clock(),
+    )
+    member_one_time = requests.service.grant_by_person(
+        OWNER,
+        GrantV1(
+            grant_id="new",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.USER, id=MEMBER.person_id),
+            target=tool_target,
+            level=AccessLevel.WRITE,
             lifetime=GrantLifetime.ONE_TIME,
             task_id="task-1",
             uses_remaining=1,
@@ -448,19 +543,13 @@ def test_submit_change_routes_to_inbox_when_person_holds_only_one_time_grant(req
             created_at_utc=requests.service.clock(),
         ),
     )
-
-    outcome = requests.submit_change(
+    one_time_outcome = requests.submit_change(
         requester=lead,
         person=MEMBER,
-        proposal=ChangeProposalV1(
-            kind="runtime_settings",
-            change_id="settings_change_once",
-            plan_digest="a" * 64,
-            title="Change runtime settings",
-            summary="Test staged change.",
-            effect=("Setting changes.",),
-        ),
+        proposal=proposal,
         reason="Needed for task",
         task_id="task-1",
     )
-    assert outcome.waiting and not outcome.already_held and outcome.request is not None
+    assert one_time_outcome.waiting and not one_time_outcome.already_held and one_time_outcome.request is not None
+    stored_member_grant = requests.service.store.get(member_one_time.grant_id)
+    assert stored_member_grant is not None and stored_member_grant.uses_remaining == 1

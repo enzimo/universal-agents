@@ -577,13 +577,14 @@ class AccessRequests:
         agent_holds = self.service.holds(requester, target, level, task_id=work_id, person_id=person_id) and (
             not hand_on or self.service.may_give(requester, target, level, task_id=work_id, person_id=person_id)
         )
-        person_lacks = person is not None and not self.service.holds(
-            person, target, level, task_id=work_id, include_one_time=False
-        )
-        if agent_holds and not person_lacks:
+        person_holds_now = person is None or self.service.holds(person, target, level, task_id=work_id)
+        if agent_holds and person_holds_now:
             return RequestOutcome(
                 f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
             )
+        person_lacks = person is not None and not self.service.holds(
+            person, target, level, task_id=work_id, include_one_time=False
+        )
         request = AccessRequestV1(
             request_id=new_id("access_req"),
             team_id=self.service.team_id,
