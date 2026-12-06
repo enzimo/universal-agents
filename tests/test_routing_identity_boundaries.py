@@ -11,18 +11,12 @@ from custom_agents.delegated_work_runtime import delegated_tasks, record_publica
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.structured_llm_messages import ModelTaskQueryPayload
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.task_steering_runtime import _find_target_task_info
-from custom_agents.task_steering_runtime import handle_task_steering_message
 from custom_agents.task_message_runtime import _handle_task_response
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
-    TaskSteeringType,
-    TaskSteeringStatus,
-    TaskSteeringStatusCode,
 )
 from custom_tools.providers import communication
 
@@ -350,58 +344,6 @@ async def test_admitted_error_needs_no_claim_to_reach_requester(tmp_path, finish
     await UniversalAgent._send_task_error_response(worker, task, header, meta, "The model failed.")
     assert len(published) == 1
     assert published[0].msg_content.errors[-1] == "The model failed."
-
-
-@pytest.mark.asyncio
-async def test_explicit_steering_target_does_not_select_sibling_by_correlation():
-    sibling = SimpleNamespace(task=SimpleNamespace(task_id="sibling"))
-    manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        get_task_info=lambda _id: None,
-        find_task_info_by_correlation_id=lambda _id: sibling,
-    )
-    agent = SimpleNamespace(
-        task_manager=manager, id="worker", name="Worker", named_agent_type="Worker",
-        _logger=logging.getLogger(__name__),
-    )
-    steering = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        target_task_id="other",
-        target_correlation_id="shared",
-        target_named_agent_type="Worker",
-        guidance_text="Change direction",
-    )
-    assert await _find_target_task_info(agent, steering) is None
-
-
-@pytest.mark.asyncio
-async def test_addressed_manager_returns_stale_for_missing_steering_task():
-    sent = AsyncMock()
-    sibling = SimpleNamespace(task=SimpleNamespace(task_id="sibling"))
-    agent = SimpleNamespace(
-        id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect",
-        is_team_lead=True,
-        task_manager=SimpleNamespace(
-            operations_runtime=TaskOperationRuntime(),
-            get_task_info=lambda _: None,
-            find_task_info_by_correlation_id=lambda _: sibling,
-        ),
-        mid_turn_steering={"enabled": True},
-        _agent_id_by_name={}, named_agent_type_queue_map={},
-        team_comms=SimpleNamespace(send_message=sent), _logger=logging.getLogger(__name__),
-    )
-    msg_content = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        target_task_id="finished", target_correlation_id="shared",
-        target_agent_id="lead", guidance_text="Use the revised budget.",
-    )
-    msg_header = MessageHeader(from_agent_id="gateway", to_routing_path="lead", response_routing_key="gateway")
-    msg_meta = MessageMeta(is_response_requested=True)
-    await handle_task_steering_message(agent, msg_content, msg_header, msg_meta)
-    sent.assert_awaited_once()
-    response = sent.await_args.kwargs["message"].msg_content
-    assert response.status == TaskSteeringStatus.STALE
-    assert response.status_code == TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND
 
 
 @pytest.mark.asyncio

@@ -40,8 +40,8 @@ from custom_agents.protocol1_work import (
 from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
 from custom_agents.task_queue_safety import next_ready_task
 from custom_agents.task_steering_runtime import (
+    apply_person_task_steer,
     consume_pending_proactive_guidance_message,
-    handle_task_steering_message,
     register_protocol1_steering_hooks,
     send_task_steer,
 )
@@ -50,12 +50,10 @@ from custom_agents.team_directory import _still_waiting
 from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
-    TaskSteeringStatus,
-    TaskSteeringType,
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
@@ -1227,31 +1225,24 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
             claimed_at=NOW,
         )
 
-        incoming_steering = TaskSteering(
-            steering_id="steer_gw_1",
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-            target_task_id="root_1",
-            guidance_text="Switch to metric units",
-            idempotency_key="gw_key_1",
-        )
+        async def _no_files(*_args: Any, **_kwargs: Any) -> list[Any]:
+            return []
+
         env["js"].published.clear()
-        await handle_task_steering_message(
+        outcome = await apply_person_task_steer(
             lead,
-            incoming_steering,
-            MessageHeader(
-                from_agent_id="gateway",
-                to_routing_path="lead_1",
-                response_routing_key=f"{TEAM}_user_queue",
-                agent_signature="",
+            task_info=lead.task_manager.get_task_info("root_1"),
+            decoded=SimpleNamespace(
+                steer_id="gw_key_1",
+                guidance_text="Switch to metric units",
+                attachments=(),
+                replied_message=None,
             ),
-            MessageMeta(conversation_id="conv_1", is_response_requested=True),
+            keep_files=_no_files,
         )
-        # (1) Gateway->lead STATUS reply went over Step 8 team_comms response queue (NOT to worker_1!).
-        assert lead.team_comms.send_message.await_count == 1
-        gw_reply_kwargs = lead.team_comms.send_message.await_args.kwargs
-        assert gw_reply_kwargs["routing_key"] == f"{TEAM}_user_queue"
-        assert gw_reply_kwargs["message"].msg_content.steering_type == TaskSteeringType.STATUS
-        assert gw_reply_kwargs["message"].msg_content.status == TaskSteeringStatus.ACCEPTED
+        assert outcome == "guidance_applied"
+        # (1) Zero legacy team_comms sends (status replies no longer go over legacy team_comms).
+        assert lead.team_comms.send_message.await_count == 0
 
         # (2) Lead->worker forwarding went EXCLUSIVELY as signed protocol 1 task.steer on work.control.worker_1!
         assert len(env["js"].published) == 1
@@ -1266,7 +1257,7 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
             "source": "person_as_is",
             "text": "Switch to metric units",
         }
-        assert frame["body"]["person_steering_id"] == "steer_gw_1"
+        assert frame["body"]["person_steering_id"] == "gw_key_1"
 
     asyncio.run(_run())
 

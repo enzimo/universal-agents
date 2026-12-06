@@ -95,14 +95,9 @@ def _verify_keys(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(autouse=True)
 def _quiet_runtime(monkeypatch: pytest.MonkeyPatch):
-    # Each test plays the turns itself: no queue drain, and steering statuses are not published.
+    # Each test plays the turns itself: no queue drain.
     monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
     monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
-
-    async def no_status(*_args, **_kwargs):
-        return None
-
-    monkeypatch.setattr(task_steering_runtime, "_send_steering_status_response", no_status)
 
 
 @pytest.fixture
@@ -625,13 +620,14 @@ async def test_an_id_from_a_turn_saved_before_files_were_recorded_says_so(earlie
 async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversation_store(
     tmp_path: Path, layout: InstanceLayout
 ) -> None:
-    from tests.test_turn_files_recording import TASK
+    from tests.test_turn_files_recording import TASK, _mark_waiting_for_requester
 
     blobs = _MemoryBlobStore()
     lead = _lead(tmp_path, layout)
     lead._blob_store = blobs
     await _admit(lead, task_id=TASK, text="Which pan should I use?", attachments=[])
     lead._conversation_store = None  # the task's history is the only record of the answer's files
+    _mark_waiting_for_requester(lead)
     pan = _stored(layout, "pan.png", PHOTO_BYTES, "image/png", blobs=blobs)
     await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, [pan], "answer_pan", "This pan."))
 

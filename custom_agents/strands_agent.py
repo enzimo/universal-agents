@@ -252,7 +252,6 @@ from custom_agents.turn_failure_runtime import fail_task_after_turn_error
 from custom_agents.task_wait_limit import MAX_WAITS_PER_TASK
 from custom_agents.task_steering_runtime import (
     StrandsInterruptedTurnSession,
-    handle_task_steering_message,
     resume_interrupted_task_turn,
 )
 from custom_agents.provider_limits import handle_delegated_provider_limit
@@ -3997,14 +3996,6 @@ class UniversalAgent(BaseModel):
             )
         elif isinstance(msg_content, AgentStatus):
             self._ignore_agent_status(msg_content, msg_header, msg_meta)
-        elif isinstance(msg_content, TaskSteering):
-            await handle_task_steering_message(
-                self,
-                steering=msg_content,
-                msg_header=msg_header,
-                msg_meta=msg_meta,
-                message_stored_at=message_stored_at,
-            )
         elif isinstance(msg_content, AfterActionReport):
             await self._handle_after_action_report(
                 report=msg_content, msg_header=msg_header, msg_meta=msg_meta

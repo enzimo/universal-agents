@@ -22,18 +22,12 @@ from nats.errors import TimeoutError as NatsTimeoutError
 
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_steering_runtime import handle_task_steering_message
-from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_agents.task_steering_runtime import apply_person_task_steer
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import (
-    MessageMetaType,
-    RequesterType,
-    RoutingType,
-    TaskSteeringStatus,
-    TaskSteeringType,
-)
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType
+from custom_transport.protocol1.durable_receiver import DeferDelivery
 from tests.knowledge_support import BACKENDS, knowledge_storage
 
 TEAM = "team_guidance"
@@ -41,12 +35,6 @@ GATEWAY = "team_guidance_gateway_response"
 LEAD = "lead_now"
 PARENT, CHILD = "task_parent", "task_child"
 WORKER_TYPE = "WebResearchAgent"
-
-
-@dataclass
-class Sent:
-    routing_key: str
-    envelope: MessageEnvelope
 
 
 @dataclass
@@ -62,18 +50,11 @@ class SentSteer:
 
 
 class RecordingComms:
-    """The lead's transport: records Step 8 gateway replies and protocol 1 ``task.steer`` sends."""
+    """The lead's transport: records protocol 1 ``task.steer`` sends."""
 
     def __init__(self) -> None:
-        self.sent: list[Sent] = []
         self.steers: list[SentSteer] = []
         self.failing: dict[str, int] = {}
-
-    async def send_message(self, *, message: MessageEnvelope, routing_key: str) -> None:
-        if self.failing.get(routing_key, 0) > 0:
-            self.failing[routing_key] -= 1
-            raise NatsTimeoutError()
-        self.sent.append(Sent(routing_key, message))
 
     async def send_task_steer(
         self,
@@ -109,9 +90,6 @@ class RecordingComms:
     def forwarded(self) -> list[SentSteer]:
         return list(self.steers)
 
-    def answers(self) -> list[TaskSteering]:
-        return [item.envelope.msg_content for item in self.sent if item.routing_key == GATEWAY]
-
 
 @pytest.fixture(params=BACKENDS)
 def storage(request, tmp_path: Path):
@@ -135,7 +113,7 @@ def _lead(storage, *, directory: Optional[dict[str, str]] = None, asked_by_name:
     )
     comms = RecordingComms()
     return SimpleNamespace(
-        id=LEAD, name="Lead", named_agent_type="TeamArchitect", team_id=TEAM,
+        id=LEAD, name="Lead", named_agent_type="TeamArchitect", team_id=TEAM, paused=True,
         mid_turn_steering={"enabled": True}, task_manager=manager,
         _pending_proactive_task_steering={}, _processed_task_steering_ids=set(),
         _agent_id_by_name=dict(directory or {}), named_agent_type_queue_map={WORKER_TYPE: f"{TEAM}_{WORKER_TYPE}"},
@@ -218,17 +196,23 @@ def _held_by(storage, lead: Any, worker_id: str) -> None:
     _admitted_by(storage, worker_id)
 
 
-def _guidance(key: str = "corr_guidance") -> tuple[TaskSteering, MessageHeader, MessageMeta]:
-    steering = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id=PARENT, target_agent_id=LEAD,
-        guidance_text="Only vegetarian soups.", idempotency_key=key,
+async def _no_files(*_args: Any, **_kwargs: Any) -> list[Any]:
+    return []
+
+
+async def _deliver_guidance(lead: Any, key: str = "corr_guidance") -> str:
+    decoded = SimpleNamespace(
+        steer_id=key,
+        guidance_text="Only vegetarian soups.",
+        attachments=(),
         replied_message=RepliedMessage(author="assistant", text="Soup recipes found: 3."),
     )
-    header = MessageHeader(from_agent_id=GATEWAY, to_routing_path=RoutingType.ALL_AGENTS_ROUTE,
-                           response_routing_key=GATEWAY)
-    meta = MessageMeta(msg_correlation_id=key, conversation_id="conversation_1",
-                       requester_type=RequesterType.USER_REQUESTER, is_response_requested=True)
-    return steering, header, meta
+    return await apply_person_task_steer(
+        lead,
+        task_info=lead.task_manager.get_task_info(PARENT),
+        decoded=decoded,
+        keep_files=_no_files,
+    )
 
 
 def _forwarded_to(lead: Any, holder: str) -> SentSteer:
@@ -250,12 +234,10 @@ async def test_a_lead_restarted_with_a_new_id_finds_the_worker_holding_its_subta
     _claim_recorded(_published_by(lead, "lead_before_restart"), "worker_1")
     _admitted_by(storage, "worker_1")
 
-    await handle_task_steering_message(lead, *_guidance())
+    outcome = await _deliver_guidance(lead)
 
     _forwarded_to(lead, "worker_1")
-    [answer] = lead.team_comms.answers()
-    assert answer.status == TaskSteeringStatus.ACCEPTED
-    assert answer.status_reason == "Proactive steering accepted and forwarded to 1 active delegated subtask(s)."
+    assert outcome == "guidance_applied"
 
 
 @pytest.mark.asyncio
@@ -265,7 +247,7 @@ async def test_records_written_under_an_earlier_lead_id_name_the_holder_without_
     lead = _lead(storage)
     _claim_recorded(_published_by(lead, "lead_before_restart"), "worker_1")
 
-    await handle_task_steering_message(lead, *_guidance())
+    await _deliver_guidance(lead)
 
     _forwarded_to(lead, "worker_1")
 
@@ -276,7 +258,7 @@ async def test_a_worker_that_admitted_the_subtask_gets_it_before_its_claim_is_re
     _published_by(lead, LEAD)
     _admitted_by(storage, "worker_1")
 
-    await handle_task_steering_message(lead, *_guidance())
+    await _deliver_guidance(lead)
 
     _forwarded_to(lead, "worker_1")
 
@@ -289,7 +271,7 @@ async def test_after_a_takeover_the_worker_holding_the_subtask_gets_it_not_the_o
     _claim_recorded(_published_by(lead, LEAD), "worker_gone")
     _admitted_by(storage, "worker_took_over")
 
-    await handle_task_steering_message(lead, *_guidance())
+    await _deliver_guidance(lead)
 
     _forwarded_to(lead, "worker_took_over")
 
@@ -299,7 +281,7 @@ async def test_a_subtask_asked_of_an_agent_by_name_goes_to_that_agent(storage) -
     lead = _lead(storage, directory={"Soup Researcher": "worker_named"}, asked_by_name="Soup Researcher")
     _published_by(lead, LEAD, asked_by_name="Soup Researcher")
 
-    await handle_task_steering_message(lead, *_guidance())
+    await _deliver_guidance(lead)
 
     _forwarded_to(lead, "worker_named")
 
@@ -312,13 +294,11 @@ async def test_a_subtask_no_worker_has_taken_gets_nothing_and_that_is_logged(sto
     _published_by(lead, LEAD)
 
     with caplog.at_level(logging.INFO):
-        await handle_task_steering_message(lead, *_guidance())
+        outcome = await _deliver_guidance(lead)
 
     assert lead.team_comms.forwarded() == []
     assert f"event=task_steering_forward_no_holder task_id={PARENT} subtask_id={CHILD}" in caplog.text
-    [answer] = lead.team_comms.answers()
-    assert answer.status == TaskSteeringStatus.ACCEPTED
-    assert answer.status_reason == "Proactive steering accepted and will apply at the next safe checkpoint."
+    assert outcome == "guidance_applied"
     assert [item.guidance_text for item in lead._pending_proactive_task_steering[PARENT]] == ["Only vegetarian soups."]
 
 
@@ -326,12 +306,12 @@ async def test_a_subtask_no_worker_has_taken_gets_nothing_and_that_is_logged(sto
 
 
 @pytest.mark.asyncio
-async def test_a_forward_that_failed_reaches_the_worker_when_the_gateway_sends_the_guidance_again(
+async def test_a_forward_that_failed_reaches_the_worker_when_redelivered(
     storage, caplog
 ) -> None:
-    """The gateway keeps guidance it got no accepted answer for and sends it again with the same key.
+    """Failed forwards raise DeferDelivery so JetStream redelivers with the same steer_id.
 
-    It used to be answered as a duplicate and never passed on again, so the worker never got it.
+    The redelivery finds the guidance saved and passes it on again so the worker receives it.
     """
 
     lead = _lead(storage)
@@ -339,22 +319,20 @@ async def test_a_forward_that_failed_reaches_the_worker_when_the_gateway_sends_t
     lead.team_comms.failing["worker_1"] = 1
 
     with caplog.at_level(logging.INFO):
-        await handle_task_steering_message(lead, *_guidance())
+        with pytest.raises(DeferDelivery) as exc_info:
+            await _deliver_guidance(lead)
+    assert exc_info.value.reason == "guidance_pass_on_failed"
 
     assert lead.team_comms.forwarded() == []
-    [pending] = lead.team_comms.answers()
-    assert pending.status == TaskSteeringStatus.PENDING
     assert (f"event=task_steering_forward_failed task_id={PARENT} subtask_id={CHILD} holder_id=worker_1 "
             "error_type=TimeoutError") in caplog.text
     # The lead keeps the guidance for its own task whatever happened to the copies.
     assert [item.guidance_text for item in lead._pending_proactive_task_steering[PARENT]] == ["Only vegetarian soups."]
 
-    await handle_task_steering_message(lead, *_guidance())
+    outcome = await _deliver_guidance(lead)
 
     _forwarded_to(lead, "worker_1")
-    accepted = lead.team_comms.answers()[-1]
-    assert accepted.status == TaskSteeringStatus.ACCEPTED
-    assert accepted.status_reason == "Duplicate steering event; passed on again to 1 active delegated subtask(s)."
+    assert outcome == "duplicate_guidance"
     assert len(lead._pending_proactive_task_steering[PARENT]) == 1, "saved once, not again"
     assert lead._guidance_pass_on_failures == {}, "the failed attempt is no longer counted"
 
@@ -374,19 +352,19 @@ async def test_one_holder_that_cannot_be_reached_does_not_stop_the_others(storag
     lead.team_comms.failing["worker_1"] = 1
 
     with caplog.at_level(logging.INFO):
-        await handle_task_steering_message(lead, *_guidance())
+        with pytest.raises(DeferDelivery) as exc_info:
+            await _deliver_guidance(lead)
+    assert exc_info.value.reason == "guidance_pass_on_failed"
 
     assert [(sent.holder_agent_id, sent.task_id) for sent in lead.team_comms.forwarded()] == [
         ("worker_2", second)
     ]
     assert f"subtask_id={CHILD} holder_id=worker_1 error_type=TimeoutError" in caplog.text
-    [answer] = lead.team_comms.answers()
-    assert answer.status == TaskSteeringStatus.PENDING
 
 
 @pytest.mark.asyncio
-async def test_holders_that_cannot_be_read_are_a_warning_and_a_pending_answer(storage, caplog, monkeypatch) -> None:
-    """Not "no worker holds it": the gateway's next send tries again."""
+async def test_holders_that_cannot_be_read_are_a_warning_and_defer_delivery(storage, caplog, monkeypatch) -> None:
+    """Not "no worker holds it": the next redelivery tries again."""
 
     lead = _lead(storage)
     _held_by(storage, lead, "worker_1")
@@ -396,19 +374,19 @@ async def test_holders_that_cannot_be_read_are_a_warning_and_a_pending_answer(st
 
     monkeypatch.setattr(lead.task_manager.runtime_state_store, "get_task_custody", unreadable)
     with caplog.at_level(logging.INFO):
-        await handle_task_steering_message(lead, *_guidance())
+        with pytest.raises(DeferDelivery) as exc_info:
+            await _deliver_guidance(lead)
+    assert exc_info.value.reason == "guidance_pass_on_failed"
 
     assert lead.team_comms.forwarded() == []
     assert (f"event=delegated_task_holders_unreadable task_id={PARENT} subtask_ids=['{CHILD}'] "
             "error_type=OSError") in caplog.text
     assert "task_steering_forward_no_holder" not in caplog.text
-    [answer] = lead.team_comms.answers()
-    assert answer.status == TaskSteeringStatus.PENDING
 
 
 @pytest.mark.asyncio
 async def test_a_forward_that_keeps_failing_is_given_up_so_later_guidance_is_not_held_back(storage, caplog) -> None:
-    """The gateway holds a thread's later messages behind a held one, so pending answers are limited."""
+    """Deferrals are capped at GUIDANCE_PASS_ON_ATTEMPTS so later guidance is not held back."""
 
     from custom_agents.task_steering_runtime import GUIDANCE_PASS_ON_ATTEMPTS
 
@@ -416,24 +394,23 @@ async def test_a_forward_that_keeps_failing_is_given_up_so_later_guidance_is_not
     _held_by(storage, lead, "worker_1")
     lead.team_comms.failing["worker_1"] = 100
 
+    outcomes: list[str] = []
     with caplog.at_level(logging.INFO):
         for _attempt in range(GUIDANCE_PASS_ON_ATTEMPTS):
-            await handle_task_steering_message(lead, *_guidance())
+            try:
+                outcomes.append(await _deliver_guidance(lead))
+            except DeferDelivery:
+                outcomes.append("deferred")
 
-    statuses = [answer.status for answer in lead.team_comms.answers()]
-    assert statuses == [TaskSteeringStatus.PENDING] * (GUIDANCE_PASS_ON_ATTEMPTS - 1) + [TaskSteeringStatus.ACCEPTED]
-    assert lead.team_comms.answers()[-1].status_reason == (
-        f"Proactive steering accepted, but after {GUIDANCE_PASS_ON_ATTEMPTS} attempts it could not be passed on to "
-        f"delegated subtask(s) {CHILD}; the task applies it at its next safe checkpoint."
-    )
+    assert outcomes == ["deferred"] * (GUIDANCE_PASS_ON_ATTEMPTS - 1) + ["duplicate_guidance"]
     assert (f"event=task_steering_forward_abandoned task_id={PARENT} steering_key=corr_guidance "
             f"attempts={GUIDANCE_PASS_ON_ATTEMPTS} subtask_ids=['{CHILD}'] holder_ids=['worker_1']") in caplog.text
     assert lead._guidance_pass_on_failures == {}
 
-    # The next message for the request is the gateway's to send now; the lead takes it as new guidance.
+    # The next message for the request is taken as new guidance.
     lead.team_comms.failing.clear()
-    await handle_task_steering_message(lead, *_guidance("corr_guidance_next"))
-    assert lead.team_comms.answers()[-1].status == TaskSteeringStatus.ACCEPTED
+    next_outcome = await _deliver_guidance(lead, "corr_guidance_next")
+    assert next_outcome == "guidance_applied"
     assert [sent.steer_id for sent in lead.team_comms.forwarded()] == [
         f"corr_guidance_next:{CHILD}"
     ]
@@ -445,17 +422,14 @@ async def test_a_repeat_after_a_restart_is_passed_on_again_under_the_same_ids(st
 
     lead = _lead(storage)
     _held_by(storage, lead, "worker_1")
-    await handle_task_steering_message(lead, *_guidance())
+    first_outcome = await _deliver_guidance(lead)
     lead._processed_task_steering_ids.clear()  # what a restarted lead remembers in memory
 
-    await handle_task_steering_message(lead, *_guidance())
+    second_outcome = await _deliver_guidance(lead)
 
     first, again = lead.team_comms.forwarded()
     assert first.steer_id == again.steer_id == (
         f"corr_guidance:{CHILD}"
     )
-    assert [answer.status_reason for answer in lead.team_comms.answers()] == [
-        "Proactive steering accepted and forwarded to 1 active delegated subtask(s).",
-        "Duplicate steering event; passed on again to 1 active delegated subtask(s).",
-    ]
+    assert (first_outcome, second_outcome) == ("guidance_applied", "duplicate_guidance")
     assert len(lead._pending_proactive_task_steering[PARENT]) == 1
