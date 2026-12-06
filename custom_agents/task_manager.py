@@ -1704,12 +1704,14 @@ class TaskManager(
         deferred_admission_task_id: Optional[str] = None,
         replay_admission: Any = None,
         task_id: Optional[str] = None,
+        thread_changes: Any = None,
     ) -> Any:
         return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
             deferred_admission_task_id=deferred_admission_task_id,
             replay_admission=replay_admission,
             task_id=task_id,
+            thread_changes=thread_changes,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -2963,6 +2965,7 @@ class TaskManager(
         custody_token: Optional[int] = None,
         custody_sequence: int = 0,
         custody_window: Optional[Mapping[str, Any]] = None,
+        thread_record: Any = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -3025,11 +3028,19 @@ class TaskManager(
         try:
             # Establish durable snapshot before history/Plan/Objective side effects.
             # A failed initial admission must not become an in-memory duplicate.
+            from storage.thread_record_sql import ThreadRecordChanges
+
+            admission_thread_changes = (
+                ThreadRecordChanges(upsert_records=(thread_record,))
+                if thread_record is not None
+                else None
+            )
             replay_status = self._persist_runtime_state(
                 schedule_admission=schedule_admission,
                 deferred_admission_task_id=task.task_id,
                 replay_admission=replay_admission,
                 task_id=task.task_id,
+                thread_changes=admission_thread_changes,
             )
             if _replay_status_out is not None:
                 _replay_status_out.append(replay_status)
@@ -3279,7 +3290,17 @@ class TaskManager(
                 detail=task_query.message,
                 details={"task_query_id": task_query.task_query_id},
             )
-        self._persist_runtime_state(task_id=parent_task_id)
+        from custom_agents.thread_records import build_task_query_thread_changes
+
+        query_thread_changes = build_task_query_thread_changes(
+            team_id=self.identity.team_id,
+            owner_agent_id=self.identity.owner_agent_id,
+            parent_task_id=parent_task_id,
+            task_query=task_query,
+            parent_task_info=self.task_state.tasks.get(parent_task_id),
+            now=timestamp,
+        )
+        self._persist_runtime_state(task_id=parent_task_id, thread_changes=query_thread_changes)
 
     def get_task_queries(self, parent_task_id: str) -> list:
         """Returns the list of TaskQuery objects for a given parent task."""
@@ -3377,7 +3398,17 @@ class TaskManager(
         try:
             # Subtasks have their own admission boundary before history or
             # Plan/Objective side effects can describe them as accepted work.
-            self._persist_runtime_state(task_id=parent_task_id)
+            from custom_agents.thread_records import build_subtask_thread_changes
+
+            subtask_thread_changes = build_subtask_thread_changes(
+                team_id=self.identity.team_id,
+                owner_agent_id=self.identity.owner_agent_id,
+                parent_task_id=parent_task_id,
+                subtask_id=subtask.task_id,
+                header=header,
+                meta=meta,
+            )
+            self._persist_runtime_state(task_id=parent_task_id, thread_changes=subtask_thread_changes)
         except Exception as error:
             if _task_row_taken_over(error):
                 # The snapshot coordinator already dropped every task, the parent too.
@@ -4230,7 +4261,13 @@ def confirm_protocol1_custody(
             if update:
                 info.meta.gateway_context = gw.model_copy(update=update)
     try:
-        task_manager._persist_runtime_state(task_id=task_id)
+        from custom_agents.thread_records import build_custody_confirmed_authority_changes
+
+        authority_thread_changes = build_custody_confirmed_authority_changes(
+            task_id=task_id,
+            task_context=task_context,
+        )
+        task_manager._persist_runtime_state(task_id=task_id, thread_changes=authority_thread_changes)
     except Exception:
         (
             info.protocol1_custody,
@@ -4513,6 +4550,7 @@ def admit_task_with_replay(
     custody_token: Optional[int] = None,
     custody_sequence: int = 0,
     custody_window: Optional[Mapping[str, Any]] = None,
+    thread_record: Any = None,
 ) -> tuple[bool, Any]:
     """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
 
@@ -4535,5 +4573,6 @@ def admit_task_with_replay(
         custody_token=custody_token,
         custody_sequence=custody_sequence,
         custody_window=custody_window,
+        thread_record=thread_record,
     )
     return admitted, (box[-1] if box else None)

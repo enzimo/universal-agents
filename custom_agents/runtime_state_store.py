@@ -27,6 +27,7 @@ from storage.thread_record_sql import (
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
+    ThreadRecordChanges,
 )
 
 
@@ -70,10 +71,7 @@ class RuntimeStateStore:
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
-        thread_record: Optional[TaskThreadRecordRow] = None,
-        thread_delegation: Optional[TaskThreadDelegationRow] = None,
-        thread_question: Optional[TaskThreadQuestionRow] = None,
-        delete_thread_task_id: Optional[str] = None,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> None:
         self._repository.save_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -85,10 +83,7 @@ class RuntimeStateStore:
             schedule_admission=schedule_admission,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
-            thread_record=thread_record,
-            thread_delegation=thread_delegation,
-            thread_question=thread_question,
-            delete_thread_task_id=delete_thread_task_id,
+            thread_changes=thread_changes,
         )
 
     def admit_protocol1_task_runtime(
@@ -104,9 +99,9 @@ class RuntimeStateStore:
         schedule_admission: ScheduleOccurrenceV1 | None = None,
         deferred_message_id: Optional[str] = None,
         consume_deferred_message: bool = False,
-        thread_record: Optional[TaskThreadRecordRow] = None,
+        thread_changes: Optional[ThreadRecordChanges] = None,
     ) -> ReplayStatus:
-        """Atomically record a protocol 1 replay entry, runtime snapshot, and optional thread record."""
+        """Atomically record a protocol 1 replay entry, runtime snapshot, and thread-record changes."""
 
         return self._repository.admit_protocol1_task_runtime(
             owner_agent_id=owner_agent_id,
@@ -119,7 +114,24 @@ class RuntimeStateStore:
             schedule_admission=schedule_admission,
             deferred_message_id=deferred_message_id,
             consume_deferred_message=consume_deferred_message,
-            thread_record=thread_record,
+            thread_changes=thread_changes,
+        )
+
+    def commit_protocol1_replay_with_thread_changes(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        replay_admission: ReplayAdmission,
+        thread_changes: ThreadRecordChanges,
+    ) -> ReplayStatus:
+        """Atomically commit a protocol 1 control replay entry and thread-record changes."""
+
+        return self._repository.commit_protocol1_replay_with_thread_changes(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            replay_admission=replay_admission,
+            thread_changes=thread_changes,
         )
 
     def get_task_custody(self, team_id: str, task_ids: Sequence[str]) -> dict[str, TaskCustodyRow]:
@@ -412,9 +424,6 @@ class RuntimeStateStore:
             now=now,
         )
 
-    def upsert_task_thread_record(self, row: TaskThreadRecordRow) -> None:
-        self._repository.upsert_task_thread_record(row)
-
     def get_task_thread_record(
         self,
         *,
@@ -440,37 +449,6 @@ class RuntimeStateStore:
             owner_agent_id=owner_agent_id,
             status=status,
         )
-
-    def close_task_thread_record(
-        self,
-        *,
-        team_id: str,
-        owner_agent_id: str,
-        task_id: str,
-        now: Optional[str] = None,
-    ) -> bool:
-        return self._repository.close_task_thread_record(
-            team_id=team_id,
-            owner_agent_id=owner_agent_id,
-            task_id=task_id,
-            now=now,
-        )
-
-    def delete_task_thread_record(
-        self,
-        *,
-        team_id: str,
-        owner_agent_id: str,
-        task_id: str,
-    ) -> None:
-        self._repository.delete_task_thread_record(
-            team_id=team_id,
-            owner_agent_id=owner_agent_id,
-            task_id=task_id,
-        )
-
-    def upsert_task_thread_delegation(self, row: TaskThreadDelegationRow) -> None:
-        self._repository.upsert_task_thread_delegation(row)
 
     def get_task_thread_delegation_by_child(
         self,
@@ -500,41 +478,6 @@ class RuntimeStateStore:
             status=status,
         )
 
-    def update_task_thread_delegation_holder(
-        self,
-        *,
-        team_id: str,
-        owner_agent_id: str,
-        child_task_id: str,
-        holder_agent_id: Optional[str],
-        now: Optional[str] = None,
-    ) -> bool:
-        return self._repository.update_task_thread_delegation_holder(
-            team_id=team_id,
-            owner_agent_id=owner_agent_id,
-            child_task_id=child_task_id,
-            holder_agent_id=holder_agent_id,
-            now=now,
-        )
-
-    def close_task_thread_delegation(
-        self,
-        *,
-        team_id: str,
-        owner_agent_id: str,
-        child_task_id: str,
-        now: Optional[str] = None,
-    ) -> bool:
-        return self._repository.close_task_thread_delegation(
-            team_id=team_id,
-            owner_agent_id=owner_agent_id,
-            child_task_id=child_task_id,
-            now=now,
-        )
-
-    def upsert_task_thread_question(self, row: TaskThreadQuestionRow) -> None:
-        self._repository.upsert_task_thread_question(row)
-
     def get_task_thread_question(
         self,
         *,
@@ -561,19 +504,4 @@ class RuntimeStateStore:
             owner_agent_id=owner_agent_id,
             task_id=task_id,
             status=status,
-        )
-
-    def close_task_thread_question(
-        self,
-        *,
-        team_id: str,
-        owner_agent_id: str,
-        question_id: str,
-        now: Optional[str] = None,
-    ) -> bool:
-        return self._repository.close_task_thread_question(
-            team_id=team_id,
-            owner_agent_id=owner_agent_id,
-            question_id=question_id,
-            now=now,
         )

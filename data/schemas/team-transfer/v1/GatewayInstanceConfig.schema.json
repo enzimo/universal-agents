@@ -326,6 +326,13 @@
           "title": "Agent Definition Paths",
           "type": "array"
         },
+        "allowed_topologies": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Allowed Topologies",
+          "type": "array"
+        },
         "blob_retention_days": {
           "default": 7,
           "title": "Blob Retention Days",

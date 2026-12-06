@@ -1623,6 +1623,7 @@ async def _handle_task_request(
     protocol1_root_task_id: Optional[str] = None,
     protocol1_origin: Optional[str] = None,
     from_pool: bool = False,
+    thread_record: Any = None,
 ) -> Any:
     """
     Handles a new incoming task request using the TaskManager.
@@ -1758,6 +1759,7 @@ async def _handle_task_request(
                 awaiting_custody_since=awaiting_since,
                 protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
                 protocol1_origin=protocol1_origin if protocol1_custody else None,
+                thread_record=thread_record,
             )
             replay_status_box.append(status)
             return bool(added)
@@ -1774,6 +1776,7 @@ async def _handle_task_request(
             awaiting_custody_since=awaiting_since,
             protocol1_root_task_id=protocol1_root_task_id if protocol1_custody else None,
             protocol1_origin=protocol1_origin if protocol1_custody else None,
+            thread_record=thread_record,
         )
 
     admitted = await _admit_with_custody(

@@ -30,7 +30,7 @@ import json
 import logging
 import re
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Coroutine, Mapping, Optional, Sequence, TypeVar, get_args
 
@@ -261,6 +261,7 @@ class DecodedProtocol1TaskRequest:
     objective_id: Optional[str] = None
     from_pool: bool = False
     reassignment_notice: Optional[TaskRedispatchNoticeV1] = None
+    thread_record: Optional[Any] = None
 
     @property
     def reply_edge(self) -> Optional[str]:
@@ -1658,6 +1659,9 @@ class AgentProtocol1WorkBridge:
         drain_poll_interval: float = 0.25,
         drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
         drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
+        allowed_topologies: Sequence[str] = ("hub_and_spoke",),
+        allowed_topologies_provider: Optional[Callable[[], Sequence[str]]] = None,
+        runtime_state_store: Optional[Any] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -1725,8 +1729,24 @@ class AgentProtocol1WorkBridge:
         self._drain_poll_interval = max(0.01, float(drain_poll_interval))
         self._drain_quiescence_seconds = max(0.0, float(drain_quiescence_seconds))
         self._drain_retry_backoff = tuple(drain_retry_backoff_seconds) or (1.0,)
+        self._allowed_topologies = tuple(
+            dict.fromkeys(str(t).strip() for t in allowed_topologies if str(t).strip())
+        ) or ("hub_and_spoke",)
+        self._allowed_topologies_provider = allowed_topologies_provider
+        self._runtime_state_store = runtime_state_store
         self._clock = clock
         self._logger = logger
+
+    def _current_allowed_topologies(self) -> tuple[str, ...]:
+        if self._allowed_topologies_provider is not None:
+            try:
+                provided = self._allowed_topologies_provider()
+                cleaned = tuple(dict.fromkeys(str(t).strip() for t in provided if str(t).strip()))
+                if cleaned:
+                    return cleaned
+            except Exception:
+                self._logger.debug("Falling back to configured allowed_topologies.", exc_info=True)
+        return self._allowed_topologies
 
     @property
     def identity_provider(self) -> Callable[[], HostIdentity]:
@@ -1921,6 +1941,25 @@ class AgentProtocol1WorkBridge:
             if self._custody_coordinator is not None:
                 coordinator = self._custody_coordinator
                 await self._invoke_on_agent_loop(lambda: coordinator.handle_custody_moved(decoded_moved))
+            if self._runtime_state_store is not None and hasattr(
+                self._runtime_state_store, "commit_protocol1_replay_with_thread_changes"
+            ):
+                from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
+
+                return await asyncio.to_thread(
+                    self._runtime_state_store.commit_protocol1_replay_with_thread_changes,
+                    team_id=self.team_id,
+                    owner_agent_id=self.agent_id,
+                    replay_admission=delivery.admission,
+                    thread_changes=ThreadRecordChanges(
+                        holder_updates=(
+                            ThreadDelegationHolderUpdate(
+                                child_task_id=decoded_moved.task_id,
+                                holder_agent_id=None,
+                            ),
+                        )
+                    ),
+                )
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "task.claimed":
             decoded_claimed = decode_task_claimed(delivery.verified)
@@ -2122,6 +2161,45 @@ class AgentProtocol1WorkBridge:
                 exc,
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        from custom_agents.thread_records import (
+            DisallowedTopologyError,
+            InvalidThreadRecordError,
+            build_thread_record_from_protocol1_request,
+        )
+
+        try:
+            thread_record = build_thread_record_from_protocol1_request(
+                delivery.verified,
+                decoded,
+                owner_agent_id=self.agent_id,
+                team_id=self.team_id,
+                allowed_topologies=self._current_allowed_topologies(),
+                now=self._clock().isoformat(),
+            )
+        except DisallowedTopologyError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 task.request because its requested topology is not allowed (C11). "
+                "event=protocol1_task_request_topology_refused agent_id=%s task_id=%s sender=%s "
+                "requested_topology=%s allowed_topologies=%s message_id=%s",
+                self.agent_id,
+                exc.task_id,
+                exc.sender,
+                exc.requested_topology,
+                list(exc.allowed_topologies),
+                delivery.verified.frame.message_id,
+            )
+            raise DeliveryRefused("edge_not_allowed", task_id=decoded.task_id) from exc
+        except InvalidThreadRecordError as exc:
+            self._logger.warning(
+                "Agent refused protocol 1 task.request because required verified thread-record fields were missing (C14). "
+                "event=protocol1_task_request_thread_record_refused agent_id=%s task_id=%s message_id=%s error=%s",
+                self.agent_id,
+                decoded.task_id,
+                delivery.verified.frame.message_id,
+                exc,
+            )
+            raise DeliveryRefused("task_unknown", task_id=decoded.task_id) from exc
+        decoded = replace(decoded, thread_record=thread_record)
         admission_started_at = self._clock()
         status = await self._invoke_on_agent_loop(
             lambda: self._on_task_request(decoded, delivery.admission)
@@ -5118,6 +5196,9 @@ def create_agent_protocol1_work_bridge(
     drain_poll_interval: float = 0.25,
     drain_quiescence_seconds: float = DEFAULT_GONE_DRAIN_QUIESCENCE_SECONDS,
     drain_retry_backoff_seconds: Sequence[float] = OUTBOX_BACKOFF_SECONDS,
+    allowed_topologies: Sequence[str] = ("hub_and_spoke",),
+    allowed_topologies_provider: Optional[Callable[[], Sequence[str]]] = None,
+    runtime_state_store: Optional[Any] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
 ) -> AgentProtocol1WorkBridge:
@@ -5198,6 +5279,9 @@ def create_agent_protocol1_work_bridge(
         drain_poll_interval=drain_poll_interval,
         drain_quiescence_seconds=drain_quiescence_seconds,
         drain_retry_backoff_seconds=drain_retry_backoff_seconds,
+        allowed_topologies=allowed_topologies,
+        allowed_topologies_provider=allowed_topologies_provider,
+        runtime_state_store=runtime_state_store,
         clock=clock,
         logger=logger,
     )
@@ -6638,6 +6722,8 @@ def build_agent_protocol1_work_bridge(
                         "from_pool": decoded.from_pool,
                     }
                 )
+            if (accepts_var_kw or "thread_record" in param_names) and decoded.thread_record is not None:
+                req_kwargs["thread_record"] = decoded.thread_record
             status = await handle_req(**req_kwargs)
             refresh = getattr(agent, "_refresh_self_agent_state", None)
             if callable(refresh):
@@ -7094,6 +7180,24 @@ def build_agent_protocol1_work_bridge(
                 decoded.claimant_agent_id,
                 outcome.handed_over,
             )
+        runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+        if runtime_store is not None and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes"):
+            from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
+
+            return await asyncio.to_thread(
+                runtime_store.commit_protocol1_replay_with_thread_changes,
+                team_id=team_id,
+                owner_agent_id=agent_id,
+                replay_admission=replay_admission,
+                thread_changes=ThreadRecordChanges(
+                    holder_updates=(
+                        ThreadDelegationHolderUpdate(
+                            child_task_id=decoded.task_id,
+                            holder_agent_id=decoded.claimant_agent_id,
+                        ),
+                    )
+                ),
+            )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _handle_task_handback(
@@ -7177,6 +7281,24 @@ def build_agent_protocol1_work_bridge(
                     custody_row=decision.custody_row,
                     delegated_already_requeued=decision.delegated_requeued,
                 )
+        runtime_store = getattr(agent.task_manager, "runtime_state_store", None)
+        if runtime_store is not None and hasattr(runtime_store, "commit_protocol1_replay_with_thread_changes"):
+            from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
+
+            return await asyncio.to_thread(
+                runtime_store.commit_protocol1_replay_with_thread_changes,
+                team_id=team_id,
+                owner_agent_id=agent_id,
+                replay_admission=replay_admission,
+                thread_changes=ThreadRecordChanges(
+                    holder_updates=(
+                        ThreadDelegationHolderUpdate(
+                            child_task_id=decoded.task_id,
+                            holder_agent_id=None,
+                        ),
+                    )
+                ),
+            )
         return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
     async def _handle_task_report(
@@ -7673,6 +7795,25 @@ def build_agent_protocol1_work_bridge(
             allow_while_draining=allow_while_draining,
         )
 
+    def _resolve_allowed_topologies() -> Sequence[str]:
+        from custom_agents.agent_requests import team_view
+
+        reader = team_view()
+        if reader is not None:
+            snap = reader.snapshot()
+            topo_entry = getattr(snap, "topologies", None)
+            if topo_entry is not None and getattr(topo_entry, "allowed", None):
+                return tuple(topo_entry.allowed)
+        config_path = getattr(agent, "instance_config_path", None)
+        if config_path:
+            try:
+                cfg = GatewayInstanceConfig.load_for_process(config_path)
+                if getattr(getattr(cfg, "agent", None), "allowed_topologies", None):
+                    return tuple(cfg.agent.allowed_topologies)
+            except Exception:
+                pass
+        return ("hub_and_spoke",)
+
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -7719,6 +7860,8 @@ def build_agent_protocol1_work_bridge(
         on_started=on_started,
         is_closing=is_closing,
         owns_outbox_drainer=owns_drainer,
+        allowed_topologies_provider=_resolve_allowed_topologies,
+        runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
         clock=clock,
         logger=agent_logger,
     )

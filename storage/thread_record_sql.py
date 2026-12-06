@@ -1,4 +1,4 @@
-"""SQLite (synchronous=FULL) and PostgreSQL persistence helpers for per-task thread records (11A.1).
+"""SQLite and PostgreSQL persistence helpers for per-task thread records (11A.1).
 
 Three normalized tables keep thread routing metadata and open delegations/questions
 consistent with ``active_task_runtime`` snapshots without JSON scanning:
@@ -6,6 +6,17 @@ consistent with ``active_task_runtime`` snapshots without JSON scanning:
 - ``agent_task_thread_records``: PK ``(team_id, owner_agent_id, task_id)``
 - ``agent_task_thread_delegations``: PK ``(team_id, owner_agent_id, child_task_id)``
 - ``agent_task_thread_questions``: PK ``(team_id, owner_agent_id, question_id)``
+
+Durability (Decision 82 / C13):
+Thread-record writes run inside the same SQLite/PostgreSQL transaction as the
+task runtime snapshot or replay-ledger commit via ``RuntimeStateRepository._connect()``.
+When an agent process defers per-commit flushes (``storage.sqlite_connection.defer_flushes_until_sent``),
+the transport send barrier (``custom_transport.send_barrier`` -> ``flush_unflushed_commits``)
+and local-pause barrier (``flush_local_pause_commits``) flush the WAL to disk before any
+NATS publish, delivery acknowledgement, message end, or local pause; processes without
+deferred flushes commit with ``PRAGMA synchronous = FULL`` directly. Every thread record
+and delegation/question link is therefore durable on disk before anything leaves the process
+without re-introducing fsync-per-commit overhead on hot snapshot saves.
 """
 
 from __future__ import annotations
@@ -753,3 +764,230 @@ def transfer_thread_records_on_conn(
         """,
         (replacement_agent_id, ts, team_id, *clean_sources, *clean_tasks),
     )
+
+
+@dataclass(frozen=True)
+class ThreadDelegationHolderUpdate:
+    """Transactional holder update for a delegated child task (C01 / C12)."""
+
+    child_task_id: str
+    holder_agent_id: Optional[str]
+    updated_at: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ThreadAuthorityUpdate:
+    """Transactional authority-binding enrichment after ``custody.confirmed`` (Decision 43)."""
+
+    task_id: str
+    authority_token_id: Optional[str]
+    authority_bound_type: Optional[str]
+    authority_bound_id: Optional[str]
+    authority_schedule_id: Optional[str]
+    person_ref: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ThreadRecordChanges:
+    """Batched thread-record mutations applied atomically inside a snapshot or replay transaction (C12)."""
+
+    upsert_records: tuple[TaskThreadRecordRow, ...] = ()
+    authority_updates: tuple[ThreadAuthorityUpdate, ...] = ()
+    upsert_delegations: tuple[TaskThreadDelegationRow, ...] = ()
+    holder_updates: tuple[ThreadDelegationHolderUpdate, ...] = ()
+    close_delegations: tuple[tuple[str, Optional[str]], ...] = ()
+    upsert_questions: tuple[TaskThreadQuestionRow, ...] = ()
+    close_questions: tuple[tuple[str, Optional[str]], ...] = ()
+    close_records: tuple[tuple[str, Optional[str]], ...] = ()
+    delete_task_ids: tuple[str, ...] = ()
+
+    def is_empty(self) -> bool:
+        return not (
+            self.upsert_records
+            or self.authority_updates
+            or self.upsert_delegations
+            or self.holder_updates
+            or self.close_delegations
+            or self.upsert_questions
+            or self.close_questions
+            or self.close_records
+            or self.delete_task_ids
+        )
+
+
+def update_thread_record_authority_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    update: ThreadAuthorityUpdate,
+) -> bool:
+    """Enrich a pool task's thread record with verified authority metadata once ``custody.confirmed`` arrives."""
+
+    b = dialect.bind
+    ts = _utc_now_iso(update.updated_at)
+    cursor = conn.execute(
+        f"""
+        UPDATE agent_task_thread_records
+        SET authority_token_id = COALESCE({b}, authority_token_id),
+            authority_bound_type = COALESCE({b}, authority_bound_type),
+            authority_bound_id = COALESCE({b}, authority_bound_id),
+            authority_schedule_id = COALESCE({b}, authority_schedule_id),
+            person_ref = COALESCE({b}, person_ref),
+            updated_at = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+        """,
+        (
+            update.authority_token_id,
+            update.authority_bound_type,
+            update.authority_bound_id,
+            update.authority_schedule_id,
+            update.person_ref,
+            ts,
+            team_id,
+            owner_agent_id,
+            update.task_id,
+        ),
+    )
+    return bool(getattr(cursor, "rowcount", 0))
+
+
+def delete_thread_records_for_tasks_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    task_ids: Sequence[str],
+) -> None:
+    """Delete thread records and child delegation/question rows for tasks removed from a snapshot (C12)."""
+
+    clean_ids = sorted({str(tid) for tid in task_ids if tid})
+    if not clean_ids or not team_id or not owner_agent_id:
+        return
+    b = dialect.bind
+    placeholders = ",".join(b for _ in clean_ids)
+    conn.execute(
+        f"""
+        DELETE FROM agent_task_thread_questions
+        WHERE team_id = {b} AND owner_agent_id = {b}
+          AND (task_id IN ({placeholders}) OR question_id IN ({placeholders}))
+        """,
+        (team_id, owner_agent_id, *clean_ids, *clean_ids),
+    )
+    conn.execute(
+        f"""
+        DELETE FROM agent_task_thread_delegations
+        WHERE team_id = {b} AND owner_agent_id = {b}
+          AND (parent_task_id IN ({placeholders}) OR child_task_id IN ({placeholders}))
+        """,
+        (team_id, owner_agent_id, *clean_ids, *clean_ids),
+    )
+    conn.execute(
+        f"""
+        DELETE FROM agent_task_thread_records
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id IN ({placeholders})
+        """,
+        (team_id, owner_agent_id, *clean_ids),
+    )
+
+
+def delete_thread_records_for_owners_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    owner_agent_ids: Sequence[str],
+) -> None:
+    """Delete every thread record and child row owned by ``owner_agent_ids`` (clear / owner retirement, C12)."""
+
+    clean_owners = [owner_id for owner_id in dict.fromkeys(owner_agent_ids) if owner_id]
+    if not clean_owners:
+        return
+    b = dialect.bind
+    placeholders = ",".join(b for _ in clean_owners)
+    for table in (
+        "agent_task_thread_questions",
+        "agent_task_thread_delegations",
+        "agent_task_thread_records",
+    ):
+        conn.execute(
+            f"DELETE FROM {table} WHERE owner_agent_id IN ({placeholders})",
+            clean_owners,
+        )
+
+
+def apply_thread_record_changes_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: Optional[str],
+    owner_agent_id: str,
+    changes: Optional[ThreadRecordChanges],
+) -> None:
+    """Apply a batch of thread-record mutations inside the caller's active transaction (C12)."""
+
+    if changes is None or changes.is_empty():
+        return
+    for record in changes.upsert_records:
+        upsert_thread_record_on_conn(conn, dialect, record)
+    if team_id:
+        for auth_update in changes.authority_updates:
+            update_thread_record_authority_on_conn(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                update=auth_update,
+            )
+    for delegation in changes.upsert_delegations:
+        upsert_thread_delegation_on_conn(conn, dialect, delegation)
+    if team_id:
+        for holder_update in changes.holder_updates:
+            update_thread_delegation_holder_on_conn(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                child_task_id=holder_update.child_task_id,
+                holder_agent_id=holder_update.holder_agent_id,
+                now=holder_update.updated_at,
+            )
+        for child_task_id, ts in changes.close_delegations:
+            close_thread_delegation_on_conn(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                child_task_id=child_task_id,
+                now=ts,
+            )
+    for question in changes.upsert_questions:
+        upsert_thread_question_on_conn(conn, dialect, question)
+    if team_id:
+        for question_id, ts in changes.close_questions:
+            close_thread_question_on_conn(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                question_id=question_id,
+                now=ts,
+            )
+        for task_id, ts in changes.close_records:
+            close_thread_record_on_conn(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                now=ts,
+            )
+        if changes.delete_task_ids:
+            delete_thread_records_for_tasks_on_conn(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_ids=changes.delete_task_ids,
+            )

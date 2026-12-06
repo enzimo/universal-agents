@@ -1,20 +1,23 @@
 """Durable per-task thread records written at task admission (11A.1).
 
-Every admitted task receives a durable ``TaskThreadRecord`` persisted in the host's
-``RuntimeStateStore`` (SQLite ``synchronous=FULL`` / PostgreSQL) together with indexed
-child delegation and question rows. Non-named routing rules (``requester``, ``holder``,
-``person``, ``team``) resolve deterministically from this record across restarts with
-no name lookups, broadcasts, or heuristics.
+Every admitted task receives a durable ``TaskThreadRecord`` persisted inside the host's
+``RuntimeStateStore`` transaction (Decision 82 deferred-flush WAL barrier on agent hosts,
+PostgreSQL compatible) together with indexed child delegation and question rows.
+Non-named routing rules (``requester``, ``holder``, ``person``, ``team``) resolve
+deterministically from this record across restarts with no name lookups, broadcasts,
+or guessing fallbacks.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional
+import logging
+from typing import Any, Mapping, Optional, Sequence
 
-from custom_messages.wire.kinds import TOPOLOGIES
+from custom_messages.enums import MessageMetaType
 from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.kinds import TOPOLOGIES
 from storage.thread_record_sql import (
     LINK_STATUS_CLOSED,
     LINK_STATUS_OPEN,
@@ -23,9 +26,64 @@ from storage.thread_record_sql import (
     TaskThreadDelegationRow,
     TaskThreadQuestionRow,
     TaskThreadRecordRow,
+    ThreadAuthorityUpdate,
+    ThreadDelegationHolderUpdate,
+    ThreadRecordChanges,
 )
 
 DEFAULT_THREAD_TOPOLOGY = "hub_and_spoke"
+_TOPOLOGY_AUTHOR_ROLES = frozenset({"lead", "gateway", "edge_adapter", "scheduler", "team_services"})
+_SERVICE_CERT_ROLES = ("gateway", "scheduler", "team_services", "edge_adapter")
+_AGENT_HOST_CERT_ROLES = frozenset({"lead_host", "worker_host"})
+_LOGGER = logging.getLogger(__name__)
+
+
+class InvalidThreadRecordError(ValueError):
+    """Raised when an incoming Protocol 1 request lacks required verified thread-record fields (C14)."""
+
+
+class DisallowedTopologyError(InvalidThreadRecordError):
+    """Raised when a request specifies an unknown, disallowed, or unauthorized topology (C11)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        task_id: str,
+        sender: str,
+        requested_topology: str,
+        allowed_topologies: tuple[str, ...],
+    ) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.sender = sender
+        self.requested_topology = requested_topology
+        self.allowed_topologies = allowed_topologies
+
+
+def effective_step2_topology(
+    topology: str,
+    *,
+    logger: Optional[logging.Logger] = None,
+    task_id: Optional[str] = None,
+) -> str:
+    """Return the active Step 2 topology enforced by Layer 1-3 guards (C11).
+
+    Non-goal 2 validates Phase 7 topology names in configuration while keeping
+    ``hub_and_spoke`` as the only active enforcement topology until Phase 7.
+    """
+
+    if topology == DEFAULT_THREAD_TOPOLOGY:
+        return DEFAULT_THREAD_TOPOLOGY
+    (logger or _LOGGER).warning(
+        "Thread record requested Phase 7 topology %r; enforcing %r until Phase 7 peer routing is active. "
+        "event=step2_topology_clamped_to_hub_and_spoke task_id=%s requested_topology=%s",
+        topology,
+        DEFAULT_THREAD_TOPOLOGY,
+        task_id or "-",
+        topology,
+    )
+    return DEFAULT_THREAD_TOPOLOGY
 
 
 @dataclass(frozen=True)
@@ -127,7 +185,7 @@ class TaskThreadRecord:
         """Resolve the ``requester`` routing rule deterministically from this record."""
 
         if not self.row.requester_target or not self.row.requester_id:
-            raise ValueError(
+            raise InvalidThreadRecordError(
                 f"Thread record for task {self.row.task_id!r} has no verified requester route."
             )
         delivery_ref = self.row.delivery_ref if self.row.requester_target == "edge" else None
@@ -137,14 +195,14 @@ class TaskThreadRecord:
             delivery_ref=delivery_ref,
         )
 
-    def person_route(self, *, fallback_edge: Optional[str] = None) -> ResolvedTarget:
-        """Resolve the ``person`` routing rule deterministically from this record."""
+    def person_route(self) -> ResolvedTarget:
+        """Resolve the ``person`` routing rule deterministically from this record (no fallback guess, C14)."""
 
         edge = self.row.delivery_edge or (
             self.row.requester_id if self.row.requester_target == "edge" else None
-        ) or (fallback_edge.strip() if isinstance(fallback_edge, str) and fallback_edge.strip() else None)
+        )
         if not edge:
-            raise ValueError(
+            raise InvalidThreadRecordError(
                 f"Thread record for task {self.row.task_id!r} has no verified gateway delivery edge."
             )
         return ResolvedTarget(
@@ -165,10 +223,11 @@ class TaskThreadRecord:
 
 
 def verified_sender_role_from_frame(verified: VerifiedFrame) -> str:
-    """Derive verified sender role strictly from signed session or host certificate roles.
+    """Derive verified sender role strictly from signed session or non-agent service certificates.
 
-    Never relies on host certificate roles alone for agent-signed frames because the lead
-    host process holds both ``lead_host`` and ``worker_host`` roles and runs threaded workers.
+    Never guesses ``lead`` or ``worker`` from host certificate roles (``lead_host`` / ``worker_host``)
+    because the lead host holds both roles and runs threaded workers (C02, C14). Any agent-host frame
+    without a verified signed session returns ``"unknown"`` so Layer 3 defers and logs instead of guessing.
     """
 
     session = getattr(verified, "session", None)
@@ -178,14 +237,71 @@ def verified_sender_role_from_frame(verified: VerifiedFrame) -> str:
             return role
     cert = getattr(verified, "certificate", None)
     cert_roles = frozenset(getattr(cert, "roles", ()) or ())
-    for role in ("gateway", "scheduler", "team_services", "edge_adapter"):
+    if cert_roles & _AGENT_HOST_CERT_ROLES:
+        # Agent-host frame without a verified session: never infer lead vs worker from host cert roles.
+        return "unknown"
+    for role in _SERVICE_CERT_ROLES:
         if role in cert_roles:
             return role
-    if "lead_host" in cert_roles and "worker_host" not in cert_roles:
-        return "lead"
-    if "worker_host" in cert_roles:
-        return "worker"
     return "unknown"
+
+
+def _resolve_request_topology(
+    work: Mapping[str, Any],
+    *,
+    task_id: str,
+    sender: str,
+    requester_role: str,
+    allowed_topologies: Sequence[str],
+) -> str:
+    allowed = tuple(dict.fromkeys(str(t).strip() for t in allowed_topologies if str(t).strip()))
+    if not allowed:
+        allowed = (DEFAULT_THREAD_TOPOLOGY,)
+    raw_value = work.get("topology")
+    if raw_value is None:
+        if DEFAULT_THREAD_TOPOLOGY not in allowed:
+            raise DisallowedTopologyError(
+                f"Default topology {DEFAULT_THREAD_TOPOLOGY!r} is not in allowed_topologies {allowed!r}.",
+                task_id=task_id,
+                sender=sender,
+                requested_topology=DEFAULT_THREAD_TOPOLOGY,
+                allowed_topologies=allowed,
+            )
+        return DEFAULT_THREAD_TOPOLOGY
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        raise DisallowedTopologyError(
+            f"Request {task_id!r} carried an invalid work.topology value {raw_value!r}.",
+            task_id=task_id,
+            sender=sender,
+            requested_topology=str(raw_value),
+            allowed_topologies=allowed,
+        )
+    requested = raw_value.strip()
+    if requested not in TOPOLOGIES:
+        raise DisallowedTopologyError(
+            f"Request {task_id!r} carried unknown work.topology {requested!r}.",
+            task_id=task_id,
+            sender=sender,
+            requested_topology=requested,
+            allowed_topologies=allowed,
+        )
+    if requested not in allowed:
+        raise DisallowedTopologyError(
+            f"Request {task_id!r} requested topology {requested!r}, which is not allowed for this team ({allowed!r}).",
+            task_id=task_id,
+            sender=sender,
+            requested_topology=requested,
+            allowed_topologies=allowed,
+        )
+    if requested != DEFAULT_THREAD_TOPOLOGY and requester_role not in _TOPOLOGY_AUTHOR_ROLES:
+        raise DisallowedTopologyError(
+            f"Request {task_id!r} from unauthorized sender role {requester_role!r} cannot select topology {requested!r}.",
+            task_id=task_id,
+            sender=sender,
+            requested_topology=requested,
+            allowed_topologies=allowed,
+        )
+    return requested
 
 
 def build_thread_record_from_protocol1_request(
@@ -194,19 +310,50 @@ def build_thread_record_from_protocol1_request(
     *,
     owner_agent_id: str,
     team_id: str,
-    default_topology: str = DEFAULT_THREAD_TOPOLOGY,
+    allowed_topologies: Sequence[str] = (DEFAULT_THREAD_TOPOLOGY,),
     now: Optional[str] = None,
 ) -> TaskThreadRecordRow:
-    """Construct a durable ``TaskThreadRecordRow`` from a verified Protocol 1 ``task.request``."""
+    """Construct a durable ``TaskThreadRecordRow`` strictly from a verified Protocol 1 ``task.request``.
+
+    Raises ``InvalidThreadRecordError`` if ``task_id``, ``reply_target``, ``reply_id``, or ``origin``
+    is missing (zero guessing fallbacks, C14), and ``DisallowedTopologyError`` if ``work.topology``
+    is unknown, outside ``allowed_topologies``, or set to a non-default topology by an unauthorized
+    sender (C11).
+    """
 
     ts = now or datetime.now(timezone.utc).isoformat()
-    body = verified.raw.get("body")
-    work = body.get("work") if isinstance(body, Mapping) else {}
-    if not isinstance(work, Mapping):
-        work = {}
+    task_id = str(getattr(decoded, "task_id", "") or "").strip()
+    if not task_id:
+        raise InvalidThreadRecordError("Decoded protocol 1 task.request is missing task_id.")
 
-    raw_topology = str(work.get("topology") or default_topology or DEFAULT_THREAD_TOPOLOGY).strip()
-    topology = raw_topology if raw_topology in TOPOLOGIES else DEFAULT_THREAD_TOPOLOGY
+    requester_target = str(getattr(decoded, "reply_target", "") or "").strip()
+    requester_id = str(getattr(decoded, "reply_id", "") or "").strip()
+    if not requester_target or not requester_id:
+        raise InvalidThreadRecordError(
+            f"Decoded protocol 1 task.request {task_id!r} is missing verified reply_target/reply_id."
+        )
+
+    origin = str(getattr(decoded, "origin", "") or "").strip()
+    if not origin:
+        raise InvalidThreadRecordError(
+            f"Decoded protocol 1 task.request {task_id!r} is missing verified work.origin."
+        )
+
+    body = verified.raw.get("body")
+    raw_work = body.get("work") if isinstance(body, Mapping) else None
+    work: Mapping[str, Any] = raw_work if isinstance(raw_work, Mapping) else {}
+
+    requester_role = verified_sender_role_from_frame(verified)
+    sender_id = str(
+        getattr(verified.frame.issuer, "agent", None) or verified.frame.issuer.runtime or "-"
+    )
+    topology = _resolve_request_topology(
+        work,
+        task_id=task_id,
+        sender=sender_id,
+        requester_role=requester_role,
+        allowed_topologies=allowed_topologies,
+    )
 
     raw_intent = work.get("intent")
     intent_version = 0
@@ -216,55 +363,50 @@ def build_thread_record_from_protocol1_request(
         except (TypeError, ValueError):
             intent_version = 0
 
-    requester_target = str(getattr(decoded, "reply_target", "") or "").strip()
-    requester_id = str(getattr(decoded, "reply_id", "") or "").strip()
-    if not requester_target or not requester_id:
-        raw_reply_to = work.get("reply_to")
-        reply_to: Mapping[str, Any] = raw_reply_to if isinstance(raw_reply_to, Mapping) else {}
-        requester_target = str(reply_to.get("target") or "agent").strip()
-        requester_id = str(
-            reply_to.get("id")
-            or getattr(verified.frame.issuer, "agent", None)
-            or verified.frame.issuer.runtime
-        ).strip()
-
-    requester_role = verified_sender_role_from_frame(verified)
-    if requester_target == "edge" and requester_role not in {"gateway", "edge_adapter"}:
-        # Scheduled runs dispatched by scheduler/team_services with reply_to.target='edge'
-        # still preserve their verified issuer role (scheduler/team_services/lead).
-        pass
-
     delivery_edge = requester_id if requester_target == "edge" else None
 
     authority = getattr(verified, "authority", None)
     token = getattr(authority, "token", None) if authority is not None else None
     bound_to = getattr(token, "bound_to", None) if token is not None else None
-    authority_token_id = str(token.token_id) if token is not None and getattr(token, "token_id", None) else None
-    authority_bound_type = str(bound_to.type) if bound_to is not None and getattr(bound_to, "type", None) else None
-    authority_bound_id = str(bound_to.id) if bound_to is not None and getattr(bound_to, "id", None) else None
+    authority_token_id = (
+        str(token.token_id) if token is not None and getattr(token, "token_id", None) else None
+    )
+    authority_bound_type = (
+        str(bound_to.type) if bound_to is not None and getattr(bound_to, "type", None) else None
+    )
+    authority_bound_id = (
+        str(bound_to.id) if bound_to is not None and getattr(bound_to, "id", None) else None
+    )
     authority_schedule_id = (
         str(token.schedule_id)
-        if token is not None and isinstance(getattr(token, "schedule_id", None), str) and token.schedule_id
+        if token is not None
+        and isinstance(getattr(token, "schedule_id", None), str)
+        and token.schedule_id
         else None
     )
 
     person_ref = getattr(decoded, "person_ref", None)
-    if not person_ref and token is not None and isinstance(getattr(token, "person", None), str) and token.person:
+    if (
+        not person_ref
+        and token is not None
+        and isinstance(getattr(token, "person", None), str)
+        and token.person
+    ):
         person_ref = str(token.person)
 
     return TaskThreadRecordRow(
         team_id=team_id,
         owner_agent_id=owner_agent_id,
-        task_id=str(decoded.task_id),
+        task_id=task_id,
         requester_target=requester_target,
         requester_id=requester_id,
         requester_role=requester_role,
         person_ref=str(person_ref) if person_ref else None,
         delivery_ref=str(decoded.delivery_ref) if getattr(decoded, "delivery_ref", None) else None,
         delivery_edge=delivery_edge,
-        root_task_id=str(decoded.root_task_id or decoded.task_id),
+        root_task_id=str(getattr(decoded, "root_task_id", None) or task_id),
         parent_task_id=str(decoded.parent_task_id) if getattr(decoded, "parent_task_id", None) else None,
-        origin=str(decoded.origin or "person_request"),
+        origin=origin,
         authority_token_id=authority_token_id,
         authority_bound_type=authority_bound_type,
         authority_bound_id=authority_bound_id,
@@ -278,8 +420,197 @@ def build_thread_record_from_protocol1_request(
     )
 
 
+def build_subtask_thread_changes(
+    *,
+    team_id: Optional[str],
+    owner_agent_id: Optional[str],
+    parent_task_id: str,
+    subtask_id: str,
+    header: Any,
+    meta: Any,
+    now: Optional[str] = None,
+) -> Optional[ThreadRecordChanges]:
+    """Build transactional thread-record changes when ``TaskManager.add_subtask`` records a delegation or escalation."""
+
+    if not team_id or not owner_agent_id:
+        return None
+    ts = now or datetime.now(timezone.utc).isoformat()
+    to_agent_id = str(getattr(header, "to_agent_id", "") or "").strip()
+    to_named_agent_type = str(getattr(meta, "to_named_agent_type", "") or "").strip()
+    if getattr(meta, "manager_escalation", None) is not None:
+        peer_id = to_agent_id or to_named_agent_type
+        if not peer_id:
+            return None
+        return ThreadRecordChanges(
+            upsert_questions=(
+                TaskThreadQuestionRow(
+                    team_id=team_id,
+                    owner_agent_id=owner_agent_id,
+                    question_id=subtask_id,
+                    task_id=parent_task_id,
+                    direction="outbound",
+                    peer_target="agent",
+                    peer_id=peer_id,
+                    status=LINK_STATUS_OPEN,
+                    opened_at=ts,
+                    updated_at=ts,
+                ),
+            )
+        )
+    if to_named_agent_type:
+        target_kind = "pool"
+        target_id = to_named_agent_type
+        holder_agent_id: Optional[str] = to_agent_id or None
+    elif to_agent_id:
+        target_kind = "agent"
+        target_id = to_agent_id
+        holder_agent_id = to_agent_id
+    else:
+        return None
+    return ThreadRecordChanges(
+        upsert_delegations=(
+            TaskThreadDelegationRow(
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                child_task_id=subtask_id,
+                parent_task_id=parent_task_id,
+                target_kind=target_kind,
+                target_id=target_id,
+                holder_agent_id=holder_agent_id,
+                status=LINK_STATUS_OPEN,
+                opened_at=ts,
+                updated_at=ts,
+            ),
+        )
+    )
+
+
+def build_task_query_thread_changes(
+    *,
+    team_id: Optional[str],
+    owner_agent_id: Optional[str],
+    parent_task_id: str,
+    task_query: Any,
+    parent_task_info: Any,
+    now: Optional[str] = None,
+) -> Optional[ThreadRecordChanges]:
+    """Build transactional thread-record changes for ``TaskManager.add_task_query`` (open question / close on answer)."""
+
+    if not team_id or not owner_agent_id:
+        return None
+    question_id = str(getattr(task_query, "task_query_id", "") or "").strip()
+    if not question_id:
+        return None
+    ts = now or datetime.now(timezone.utc).isoformat()
+    query_type = getattr(task_query, "query_type", None)
+    if query_type == MessageMetaType.RESPONSE:
+        return ThreadRecordChanges(close_questions=((question_id, ts),))
+    if query_type != MessageMetaType.REQUEST:
+        return None
+
+    parent_header = getattr(parent_task_info, "header", None)
+    parent_meta = getattr(parent_task_info, "meta", None)
+    gw_ctx = getattr(parent_meta, "gateway_context", None)
+    response_route = str(getattr(parent_header, "response_routing_key", "") or "").strip()
+    from_agent_id = str(getattr(parent_header, "from_agent_id", "") or "").strip()
+    if getattr(gw_ctx, "delivery_ref", None):
+        peer_target = "edge"
+        peer_id = response_route or from_agent_id or "gateway"
+    else:
+        peer_target = "agent"
+        peer_id = from_agent_id or response_route
+    if not peer_id:
+        return None
+    return ThreadRecordChanges(
+        upsert_questions=(
+            TaskThreadQuestionRow(
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                question_id=question_id,
+                task_id=parent_task_id,
+                direction="outbound",
+                peer_target=peer_target,
+                peer_id=peer_id,
+                status=LINK_STATUS_OPEN,
+                opened_at=ts,
+                updated_at=ts,
+            ),
+        )
+    )
+
+
+def build_custody_confirmed_authority_changes(
+    *,
+    task_id: str,
+    task_context: Any,
+    person_ref: Optional[str] = None,
+    now: Optional[str] = None,
+) -> Optional[ThreadRecordChanges]:
+    """Build transactional authority-binding update when ``custody.confirmed`` attaches a pool token (Decision 43)."""
+
+    if task_context is None and not person_ref:
+        return None
+    bound_to = getattr(task_context, "bound_to", None) if task_context is not None else None
+    authority_token_id = (
+        str(task_context.token_id)
+        if task_context is not None and getattr(task_context, "token_id", None)
+        else None
+    )
+    authority_bound_type = (
+        str(bound_to.type) if bound_to is not None and getattr(bound_to, "type", None) else None
+    )
+    authority_bound_id = (
+        str(bound_to.id) if bound_to is not None and getattr(bound_to, "id", None) else None
+    )
+    raw_schedule_id = getattr(task_context, "schedule_id", None) if task_context is not None else None
+    authority_schedule_id = (
+        str(raw_schedule_id).strip()
+        if isinstance(raw_schedule_id, str) and raw_schedule_id.strip()
+        else None
+    )
+    resolved_person_ref = (
+        str(person_ref).strip()
+        if isinstance(person_ref, str) and person_ref.strip()
+        else (
+            str(task_context.person).strip()
+            if task_context is not None
+            and isinstance(getattr(task_context, "person", None), str)
+            and task_context.person.strip()
+            else None
+        )
+    )
+    if not any(
+        (
+            authority_token_id,
+            authority_bound_type,
+            authority_bound_id,
+            authority_schedule_id,
+            resolved_person_ref,
+        )
+    ):
+        return None
+    return ThreadRecordChanges(
+        authority_updates=(
+            ThreadAuthorityUpdate(
+                task_id=task_id,
+                authority_token_id=authority_token_id,
+                authority_bound_type=authority_bound_type,
+                authority_bound_id=authority_bound_id,
+                authority_schedule_id=authority_schedule_id,
+                person_ref=resolved_person_ref,
+                updated_at=now,
+            ),
+        )
+    )
+
+
 class ThreadRecordStore:
-    """High-level durable facade for one agent's per-task thread records."""
+    """Read-only + row-builder facade for one agent's per-task thread records (C12).
+
+    All production mutations go through ``RuntimeStateStore.admit_protocol1_task_runtime``,
+    ``RuntimeStateStore.save_task_runtime``, or ``RuntimeStateStore.commit_protocol1_replay_with_thread_changes``
+    using ``ThreadRecordChanges`` so thread rows never commit out of transaction with the runtime snapshot.
+    """
 
     def __init__(self, runtime_state_store: Any, *, team_id: str, owner_agent_id: str) -> None:
         self._store = runtime_state_store
@@ -296,10 +627,6 @@ class ThreadRecordStore:
 
     def set_owner_agent_id(self, owner_agent_id: str) -> None:
         self._owner_agent_id = str(owner_agent_id)
-
-    def record_admission(self, row: TaskThreadRecordRow) -> TaskThreadRecord:
-        self._store.upsert_task_thread_record(row)
-        return self.require(row.task_id)
 
     def get(self, task_id: str) -> Optional[TaskThreadRecord]:
         row = self._store.get_task_thread_record(
@@ -361,6 +688,22 @@ class ThreadRecordStore:
             for row in rows
         ]
 
+    def get_delegation_by_child(self, child_task_id: str) -> Optional[TaskThreadDelegationRow]:
+        row = self._store.get_task_thread_delegation_by_child(
+            team_id=self._team_id,
+            owner_agent_id=self._owner_agent_id,
+            child_task_id=child_task_id,
+        )
+        return row if isinstance(row, TaskThreadDelegationRow) else None
+
+    def get_question(self, question_id: str) -> Optional[TaskThreadQuestionRow]:
+        row = self._store.get_task_thread_question(
+            team_id=self._team_id,
+            owner_agent_id=self._owner_agent_id,
+            question_id=question_id,
+        )
+        return row if isinstance(row, TaskThreadQuestionRow) else None
+
     def build_delegation_row(
         self,
         *,
@@ -384,62 +727,6 @@ class ThreadRecordStore:
             status=LINK_STATUS_OPEN,
             opened_at=ts,
             updated_at=ts,
-        )
-
-    def record_open_delegation(
-        self,
-        *,
-        parent_task_id: str,
-        child_task_id: str,
-        target_kind: str,
-        target_id: str,
-        holder_agent_id: Optional[str] = None,
-        now: Optional[str] = None,
-    ) -> TaskThreadDelegationRow:
-        row = self.build_delegation_row(
-            parent_task_id=parent_task_id,
-            child_task_id=child_task_id,
-            target_kind=target_kind,
-            target_id=target_id,
-            holder_agent_id=holder_agent_id,
-            now=now,
-        )
-        self._store.upsert_task_thread_delegation(row)
-        return row
-
-    def get_delegation_by_child(self, child_task_id: str) -> Optional[TaskThreadDelegationRow]:
-        row = self._store.get_task_thread_delegation_by_child(
-            team_id=self._team_id,
-            owner_agent_id=self._owner_agent_id,
-            child_task_id=child_task_id,
-        )
-        return row if isinstance(row, TaskThreadDelegationRow) else None
-
-    def update_delegation_holder(
-        self,
-        child_task_id: str,
-        holder_agent_id: Optional[str],
-        *,
-        now: Optional[str] = None,
-    ) -> bool:
-        return bool(
-            self._store.update_task_thread_delegation_holder(
-                team_id=self._team_id,
-                owner_agent_id=self._owner_agent_id,
-                child_task_id=child_task_id,
-                holder_agent_id=holder_agent_id,
-                now=now,
-            )
-        )
-
-    def close_delegation(self, child_task_id: str, *, now: Optional[str] = None) -> bool:
-        return bool(
-            self._store.close_task_thread_delegation(
-                team_id=self._team_id,
-                owner_agent_id=self._owner_agent_id,
-                child_task_id=child_task_id,
-                now=now,
-            )
         )
 
     def build_question_row(
@@ -466,65 +753,11 @@ class ThreadRecordStore:
             updated_at=ts,
         )
 
-    def record_open_question(
-        self,
-        *,
-        task_id: str,
-        question_id: str,
-        direction: str,
-        peer_target: str,
-        peer_id: str,
-        now: Optional[str] = None,
-    ) -> TaskThreadQuestionRow:
-        row = self.build_question_row(
-            task_id=task_id,
-            question_id=question_id,
-            direction=direction,
-            peer_target=peer_target,
-            peer_id=peer_id,
-            now=now,
-        )
-        self._store.upsert_task_thread_question(row)
-        return row
-
-    def get_question(self, question_id: str) -> Optional[TaskThreadQuestionRow]:
-        row = self._store.get_task_thread_question(
-            team_id=self._team_id,
-            owner_agent_id=self._owner_agent_id,
-            question_id=question_id,
-        )
-        return row if isinstance(row, TaskThreadQuestionRow) else None
-
-    def close_question(self, question_id: str, *, now: Optional[str] = None) -> bool:
-        return bool(
-            self._store.close_task_thread_question(
-                team_id=self._team_id,
-                owner_agent_id=self._owner_agent_id,
-                question_id=question_id,
-                now=now,
-            )
-        )
-
-    def close_record(self, task_id: str, *, now: Optional[str] = None) -> bool:
-        return bool(
-            self._store.close_task_thread_record(
-                team_id=self._team_id,
-                owner_agent_id=self._owner_agent_id,
-                task_id=task_id,
-                now=now,
-            )
-        )
-
-    def delete_record(self, task_id: str) -> None:
-        self._store.delete_task_thread_record(
-            team_id=self._team_id,
-            owner_agent_id=self._owner_agent_id,
-            task_id=task_id,
-        )
-
 
 __all__ = [
     "DEFAULT_THREAD_TOPOLOGY",
+    "DisallowedTopologyError",
+    "InvalidThreadRecordError",
     "LINK_STATUS_CLOSED",
     "LINK_STATUS_OPEN",
     "ResolvedTarget",
@@ -534,7 +767,14 @@ __all__ = [
     "TaskThreadQuestionRow",
     "TaskThreadRecord",
     "TaskThreadRecordRow",
+    "ThreadAuthorityUpdate",
+    "ThreadDelegationHolderUpdate",
+    "ThreadRecordChanges",
     "ThreadRecordStore",
+    "build_custody_confirmed_authority_changes",
+    "build_subtask_thread_changes",
+    "build_task_query_thread_changes",
     "build_thread_record_from_protocol1_request",
+    "effective_step2_topology",
     "verified_sender_role_from_frame",
 ]
