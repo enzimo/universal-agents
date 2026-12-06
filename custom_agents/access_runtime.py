@@ -1017,6 +1017,7 @@ def _withdraw_predecessor_waiting_requests(
     *,
     keep_request_ids: frozenset[str],
     trigger: str = "confirm",
+    why: str = CUSTODY_MOVE_WITHDRAWAL_REASON,
 ) -> int:
     """Withdraw waiting requests still owned by a previous holder while ``agent`` holds custody.
 
@@ -1067,7 +1068,7 @@ def _withdraw_predecessor_waiting_requests(
         try:
             requests.withdraw(
                 request.request_id,
-                why=CUSTODY_MOVE_WITHDRAWAL_REASON,
+                why=why,
                 expected_requester_agent_id=request.requester_agent_id,
             )
             withdrawn_count += 1
@@ -1101,7 +1102,8 @@ def _withdraw_predecessor_waiting_requests(
             agent.id,
             withdrawn_count,
         )
-        _retry_setup_access_steps(agent, task_id, work_ids=withdrawn_work_ids)
+        if why == CUSTODY_MOVE_WITHDRAWAL_REASON:
+            _retry_setup_access_steps(agent, task_id, work_ids=withdrawn_work_ids)
     return withdrawn_count
 
 
@@ -1133,12 +1135,32 @@ def _on_custody_confirmed_task_requests(agent: Any, task_id: str) -> None:
 
     Registered with ``TaskManager.add_task_custody_confirmed_callback`` and
     invoked once when ``awaiting_custody`` transitions from True to False.
-    Adopted ``ACCESS_REQUEST_BLOCKER`` and ``SETUP_RUN_BLOCKER`` requests are
-    rebound to this agent; any other waiting requests still bound to a previous
-    holder on ``task_id`` are withdrawn as ``CUSTODY_MOVE_WITHDRAWAL_REASON``
-    once ``team_services_task_custody`` names this agent as holder.
+    When ``task_id`` is already terminal, skips rebind and withdraws remaining
+    waiting requests with the task-ended wording so workflow steps keep
+    blocking as withdrawn. Otherwise, adopted ``ACCESS_REQUEST_BLOCKER`` and
+    ``SETUP_RUN_BLOCKER`` requests are rebound to this agent, and any other
+    waiting requests still bound to a previous holder on ``task_id`` are
+    withdrawn as ``CUSTODY_MOVE_WITHDRAWAL_REASON`` once
+    ``team_services_task_custody`` names this agent as holder.
     """
 
+    info = agent.task_manager.get_task_info(task_id)
+    if info is not None and agent.task_manager.is_terminal_state(info.state):
+        why = f"The task ended ({info.state.value}) first."
+        _withdraw_waiting_requests(
+            agent,
+            task_id,
+            why=why,
+            expected_requester_agent_id=agent.id,
+        )
+        _withdraw_predecessor_waiting_requests(
+            agent,
+            task_id,
+            keep_request_ids=frozenset(),
+            trigger="confirm_terminal",
+            why=why,
+        )
+        return
     adopted_ids, blocker_ok = _adopted_task_request_ids(agent, task_id)
     if adopted_ids:
         try:

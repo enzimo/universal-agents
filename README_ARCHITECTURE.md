@@ -9044,7 +9044,11 @@ apply on `release/0.10`:
   `CUSTODY_MOVE_WITHDRAWAL_REASON` (guarded per target on
   `expected_requester_agent_id`), so a dead or unresponsive old holder (even
   one that submits a request mid-turn after confirmation before dying) cannot
-  strand an Inbox card.
+  strand an Inbox card. If the adopted task is already in a terminal state when
+  `awaiting_custody` clears on confirmation, `_on_custody_confirmed_task_requests`
+  skips rebinding and withdraws any remaining waiting requests with the
+  task-ended wording (`The task ended (<state>) first.`) so workflow steps keep
+  blocking as withdrawn instead of leaving a waiting card on an archived task.
 - **Explicit reassignment (`custody.moved` with reason `reassigned`, emitted by
   `team_services.custody_operations.CustodyOperations` on a gateway
   `custody.decide` `reassign` command; no gateway caller sends `reassign` yet
