@@ -675,7 +675,7 @@ async def test_a_sibling_question_answer_keeps_the_original_request_and_its_stee
         correlation_id="corr_shared", session_key=chat.session.session_key,
         request_kind="interactive", request_text="Original request",
         conversation_id=chat.session.conversation_id, followup_to_task_id=None,
-        active_task_id="task_original", run_state="running", status="waiting_for_steering",
+        active_task_id="task_original", run_state="running", status="waiting_for_credential",
     )
     question = _question("task_scheduled", REPORT_QUESTION)
     await chat.lead_sends("corr_shared", question)

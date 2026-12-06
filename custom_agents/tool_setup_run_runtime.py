@@ -149,8 +149,7 @@ from custom_messages.enums import (
 from id_generation import new_id
 from storage.tool_setup_run_repository import (
     ToolSetupRunConflict,
-    ToolSetupRunRepository,
-    run_repository_for_agent,
+    run_repository,
 )
 
 logger = logging.getLogger(__name__)
@@ -163,14 +162,8 @@ _SETUP_WAIT_LOG = WaitLogSpec(
 
 
 # -- storage and locking ------------------------------------------------------------------
-
-
-def run_repository(agent: Any) -> ToolSetupRunRepository:
-    """The agent's run store over its task storage (cached on the agent)."""
-
-    repository = run_repository_for_agent(agent, optional=False)
-    assert repository is not None
-    return repository
+# ``run_repository`` lives in ``storage.tool_setup_run_repository`` and is re-exported here
+# so the setup runtime, pre-tool access planner, and finished-task cleanup share one cached store.
 
 
 def _lock(agent: Any, run_id: str) -> asyncio.Lock:

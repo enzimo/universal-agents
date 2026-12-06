@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from typing import Any, Dict
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -77,6 +78,28 @@ def trusted_broker_context(*, allow_system_work: bool = False) -> dict[str, Any]
     trusted: dict[str, Any] = {key: value for key, value in context.items() if value}
     trusted.update(active_task_identity(agent))
     return trusted
+
+
+def attach_active_call_operation_id(context: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``context`` carrying the verified active tool call's ``call_operation_id`` when present.
+
+    Used by broker-backed function tools whose pre-tool hook bundles the broker
+    operation check into ``AccessService.decide_all`` (``fn:execution_control``,
+    ``fn:web_research``, ``fn:tool_setup``), never by ``secure_cli`` or
+    ``model_keys`` (so ``trusted_broker_context`` stays unchanged). The id comes
+    solely from trusted runtime state (``active_call_operation_id``), never from
+    model arguments.
+    """
+
+    from custom_agents.access_runtime import active_call_operation_id
+    from custom_tools.runtime_context import get_agent_ref
+
+    result = dict(context)
+    agent = get_agent_ref()
+    operation_id = active_call_operation_id(agent) if agent is not None else None
+    if operation_id is not None:
+        result["call_operation_id"] = operation_id
+    return result
 
 
 def _installed_cli(provider: str) -> Any:

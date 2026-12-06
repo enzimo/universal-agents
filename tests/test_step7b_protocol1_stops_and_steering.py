@@ -40,8 +40,8 @@ from custom_agents.protocol1_work import (
 from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
 from custom_agents.task_queue_safety import next_ready_task
 from custom_agents.task_steering_runtime import (
+    apply_person_task_steer,
     consume_pending_proactive_guidance_message,
-    handle_task_steering_message,
     register_protocol1_steering_hooks,
     send_task_steer,
 )
@@ -50,12 +50,10 @@ from custom_agents.team_directory import _still_waiting
 from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteering
+from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
-    TaskSteeringStatus,
-    TaskSteeringType,
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
@@ -1232,31 +1230,24 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
             claimed_at=NOW,
         )
 
-        incoming_steering = TaskSteering(
-            steering_id="steer_gw_1",
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-            target_task_id="root_1",
-            guidance_text="Switch to metric units",
-            idempotency_key="gw_key_1",
-        )
+        async def _no_files(*_args: Any, **_kwargs: Any) -> list[Any]:
+            return []
+
         env["js"].published.clear()
-        await handle_task_steering_message(
+        outcome = await apply_person_task_steer(
             lead,
-            incoming_steering,
-            MessageHeader(
-                from_agent_id="gateway",
-                to_routing_path="lead_1",
-                response_routing_key=f"{TEAM}_user_queue",
-                agent_signature="",
+            task_info=lead.task_manager.get_task_info("root_1"),
+            decoded=SimpleNamespace(
+                steer_id="gw_key_1",
+                guidance_text="Switch to metric units",
+                attachments=(),
+                replied_message=None,
             ),
-            MessageMeta(conversation_id="conv_1", is_response_requested=True),
+            keep_files=_no_files,
         )
-        # (1) Gateway->lead STATUS reply went over Step 8 team_comms response queue (NOT to worker_1!).
-        assert lead.team_comms.send_message.await_count == 1
-        gw_reply_kwargs = lead.team_comms.send_message.await_args.kwargs
-        assert gw_reply_kwargs["routing_key"] == f"{TEAM}_user_queue"
-        assert gw_reply_kwargs["message"].msg_content.steering_type == TaskSteeringType.STATUS
-        assert gw_reply_kwargs["message"].msg_content.status == TaskSteeringStatus.ACCEPTED
+        assert outcome == "guidance_applied"
+        # (1) Zero legacy team_comms sends (status replies no longer go over legacy team_comms).
+        assert lead.team_comms.send_message.await_count == 0
 
         # (2) Lead->worker forwarding went EXCLUSIVELY as signed protocol 1 task.steer on work.control.worker_1!
         assert len(env["js"].published) == 1
@@ -1271,7 +1262,7 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
             "source": "person_as_is",
             "text": "Switch to metric units",
         }
-        assert frame["body"]["person_steering_id"] == "steer_gw_1"
+        assert frame["body"]["person_steering_id"] == "gw_key_1"
 
     asyncio.run(_run())
 
@@ -2125,3 +2116,169 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
         assert exc_info.value.reason == "task_closed"
 
     asyncio.run(_run())
+
+
+def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) -> None:
+    """Feature 3 / C05 / F4: pin literal wire/decoded output across all codec edge cases."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    asyncio.run(
+        env["place_and_open_session"](
+            "lead_1",
+            host_identity=env["lead_id"],
+            agent_type="TeamArchitect",
+            agent_role="lead",
+            sess_id="s-lead",
+        )
+    )
+
+    # Pin literal expected wire dicts for every valid and edge input (never compare against the codec under test).
+    encode_cases: list[tuple[RepliedMessage | dict[str, Any], dict[str, Any]]] = [
+        (
+            RepliedMessage(
+                author="other",
+                author_name="Alice   Smith",
+                text="  keep leading and trailing spaces  ",
+                quoted_text="  leading and trailing  ",
+                sent_at="2026-10-12T15:03:00.456789+02:00",
+                shortened=False,
+            ),
+            {
+                "author": "other",
+                "author_name": "Alice Smith",
+                "text": "  keep leading and trailing spaces  ",
+                "quoted_text": "  leading and trailing  ",
+                "sent_at": "2026-10-12T13:03:00.456Z",
+                "shortened": False,
+            },
+        ),
+        (
+            RepliedMessage(author="assistant", text="   "),
+            {"author": "assistant", "text": "   ", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="naive ts", sent_at="2026-10-12T13:03:00"),
+            {
+                "author": "assistant",
+                "text": "naive ts",
+                "sent_at": "2026-10-12T13:03:00.000Z",
+                "shortened": False,
+            },
+        ),
+        (
+            RepliedMessage(author="assistant", text="date only", sent_at="2026-10-12"),
+            {
+                "author": "assistant",
+                "text": "date only",
+                "sent_at": "2026-10-12T00:00:00.000Z",
+                "shortened": False,
+            },
+        ),
+        # Protocol 1 timestamps are 1970-9999 UTC (common.schema.json#/$defs/timestamp); pre-1970 and garbage drop sent_at.
+        (
+            RepliedMessage(author="assistant", text="pre-epoch", sent_at="1960-01-01T00:00:00Z"),
+            {"author": "assistant", "text": "pre-epoch", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="bad ts", sent_at="garbage"),
+            {"author": "assistant", "text": "bad ts", "shortened": False},
+        ),
+    ]
+    for idx, (replied_in, expected_wire) in enumerate(encode_cases):
+        body = build_task_steer_body(
+            task_id="sub_codec",
+            steer_id=f"steer_codec_{idx}",
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text="Follow up on this",
+            replied_message=replied_in,
+        )
+        assert body["action"]["replied_message"] == expected_wire, idx
+
+    # Verify round-trip through a signed protocol 1 task.steer frame to a literal RepliedMessage.
+    full_body = build_task_steer_body(
+        task_id="sub_codec",
+        steer_id="steer_codec_full",
+        action_type="guidance",
+        guidance_source="lead",
+        guidance_text="Follow up on this",
+        replied_message=encode_cases[0][0],
+    )
+    delivery = _make_delivery(
+        env=env,
+        sender_id=env["lead_id"],
+        sender_agent="lead_1",
+        sender_session="s-lead",
+        receiver_agent="worker_1",
+        receiver_runtime=env["w1_id"].runtime,
+        kind="task.steer",
+        body=full_body,
+        clock=clock,
+    )
+    decoded = decode_task_steer(delivery.verified)
+    assert decoded.replied_message == RepliedMessage(
+        author="other",
+        author_name="Alice Smith",
+        text="  keep leading and trailing spaces  ",
+        quoted_text="  leading and trailing  ",
+        sent_at="2026-10-12T13:03:00.456Z",
+        shortened=False,
+    )
+
+    # None, empty text, and invalid/mis-cased authors are omitted rather than coerced or raising.
+    for omitted_input in (
+        None,
+        {"author": "assistant", "text": ""},
+        {"author": "ASSISTANT", "text": "mis-cased"},
+        {"author": "unknown", "text": "bad author"},
+    ):
+        omitted_body = build_task_steer_body(
+            task_id="sub_codec",
+            steer_id="steer_codec_omit",
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text="No replied message",
+            replied_message=omitted_input,
+        )
+        assert "replied_message" not in omitted_body["action"]
+
+    # Decode normalizes offset sent_at to UTC, drops unparseable sent_at, and drops invalid/mis-cased authors cleanly.
+    decode_cases: list[tuple[dict[str, Any], Optional[RepliedMessage]]] = [
+        (
+            {"author": "assistant", "text": "t", "sent_at": "2026-10-12T15:03:00+02:00"},
+            RepliedMessage(author="assistant", text="t", sent_at="2026-10-12T13:03:00.000Z"),
+        ),
+        (
+            {"author": "assistant", "text": "t", "sent_at": "bad"},
+            RepliedMessage(author="assistant", text="t", sent_at=None),
+        ),
+        (
+            {"author": "ASSISTANT", "text": "t"},
+            None,
+        ),
+        (
+            {"author": "unknown", "text": "invalid author"},
+            None,
+        ),
+    ]
+    for raw_replied, expected_decoded in decode_cases:
+        raw_frame = SimpleNamespace(
+            raw={
+                "body": {
+                    "task_id": "sub_codec",
+                    "steer_id": "steer_codec_dec",
+                    "action": {
+                        "type": "guidance",
+                        "source": "lead",
+                        "text": "Still delivered",
+                        "replied_message": raw_replied,
+                    },
+                }
+            },
+            certificate=delivery.verified.certificate,
+            session=delivery.verified.session,
+            frame=delivery.verified.frame,
+        )
+        decoded_case = decode_task_steer(raw_frame)  # type: ignore[arg-type]
+        assert decoded_case.replied_message == expected_decoded, raw_replied

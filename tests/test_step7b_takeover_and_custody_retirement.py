@@ -2729,9 +2729,11 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
     frames are buffered and applied automatically after adoption (plus post-adoption hooks run)."""
 
     from custom_agents.task_message_runtime import _handle_task_query_message, _handle_task_response
-    from custom_agents.task_steering_runtime import handle_task_steering_message
-    from custom_messages.contracts.task_v1 import TaskAnswer, TaskQuery, TaskSteering
-    from custom_messages.enums import ProgressState, RequesterType, TaskSteeringType
+    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+    from custom_messages.contracts.task_v1 import TaskAnswer, TaskQuery
+    from custom_messages.enums import ProgressState, RequesterType
+
+    register_protocol1_steering_hooks()
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c35_probe_h", clock)
@@ -2783,10 +2785,10 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
             defer_envelope_if_blocked=lambda **_kw: False,
             replay_event_id=None,
         )
+        worker_2.paused = True
         worker_2.mid_turn_steering = {"enabled": True}
         worker_2._pending_proactive_task_steering = {}
         worker_2._processed_task_steering_ids = set()
-        worker_2._send_steering_status_response = AsyncMock()
         worker_2.team_comms = SimpleNamespace(send_message=AsyncMock())
         worker_2._find_original_task_query = lambda parent_id, qid: next(
             (q for q in worker_2.task_manager.get_task_queries(parent_id) if q.task_query_id == qid),
@@ -2836,8 +2838,7 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         assert decide_calls == []
 
         # C43: Protocol 1 deliveries (task.result, gateway task.answer, task.steer) raise DeferDelivery
-        # in the bridge so they remain durable in JetStream while takeover is pending, while non-durable
-        # gateway .operational steering is buffered in memory and replayed after adoption.
+        # in the bridge so they remain durable in JetStream while takeover is pending.
         from custom_transport.protocol1.durable_receiver import DeferDelivery
         from tests.test_step7b_protocol1_stops_and_steering import _make_delivery
 
@@ -2900,22 +2901,33 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         with pytest.raises(DeferDelivery):
             await bridge.handle_inbox_delivery(result_delivery)
 
-        # Non-durable gateway .operational steering still buffers in memory and replays after adoption.
+        # Protocol 1 task.steer also raises DeferDelivery while q_parent has pending takeover!
+        steer_delivery = _make_delivery(
+            env=env,
+            sender_id=env["ts_id"],
+            sender_agent=None,
+            sender_session=None,
+            receiver_agent="worker_2",
+            receiver_runtime=env["w1_id"].runtime,
+            kind="task.steer",
+            body={
+                "task_id": q_parent,
+                "steer_id": "steer_c35_early",
+                "action": {
+                    "type": "guidance",
+                    "source": "person_as_is",
+                    "text": "Keep it concise.",
+                },
+            },
+            clock=clock,
+            subject_kind="control",
+        )
         with caplog.at_level(logging.ERROR):
-            await handle_task_steering_message(
-                worker_2,
-                TaskSteering(
-                    steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-                    target_task_id=q_parent,
-                    guidance_text="Keep it concise.",
-                    idempotency_key="steer_c35_early",
-                ),
-                MessageHeader(from_agent_id="gateway", to_routing_path="worker_1", agent_signature=""),
-                MessageMeta(requester_type=RequesterType.USER_REQUESTER, is_response_requested=False),
-            )
+            with pytest.raises(DeferDelivery):
+                await bridge.handle_control_delivery(steer_delivery)
         assert not [r for r in caplog.records if "not found" in r.getMessage()]
 
-        # Now run the takeovers; buffered operational guidance replays and owner settlement triggers drains + deferred takeover.
+        # Now run the takeovers; owner settlement triggers drains + deferred takeover.
         await bridge.rearm_awaiting_tasks_if_ready()
         coord = bridge.custody_coordinator
         for tid in (parent, q_parent):
@@ -2923,9 +2935,10 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
             if tk is not None:
                 await tk
 
-        # Once adopted, redelivered protocol 1 task.answer and task.result succeed and apply cleanly!
+        # Once adopted, redelivered protocol 1 task.answer, task.result, and task.steer succeed and apply cleanly!
         await bridge.handle_inbox_delivery(answer_delivery)
         await bridge.handle_inbox_delivery(result_delivery)
+        await bridge.handle_control_delivery(steer_delivery)
         assert len(admitted_c35) == 2
         await _handle_task_response(
             worker_2,
@@ -3545,8 +3558,6 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
         )
         with pytest.raises(DeferDelivery):
             await bridge_2.handle_inbox_delivery(delivery_2)
-        # Nothing acked into memory buffer or replay ledger on worker_2!
-        assert coord_2._pending_takeover_messages == {}
 
         # Protocol 1 task.steer also raises DeferDelivery while takeover is pending!
         await env["place_and_open_session"](

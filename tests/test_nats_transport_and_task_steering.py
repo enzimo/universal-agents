@@ -15,13 +15,12 @@ import pytest
 from custom_agents import control_runtime, task_message_runtime
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_steering_runtime import (
-    handle_task_steering_message,
     StrandsInterruptedTurnSession,
     _build_interrupt_response_blocks,
-    _send_steering_status_response,
     ensure_fresh_strands_agent_for_new_turn,
     send_interrupt_request_for_result,
 )
+from custom_agents.turn_failure_runtime import UnroutableTaskInterruptError
 from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
@@ -34,61 +33,16 @@ from custom_messages.contracts.task_v1 import (
 from custom_messages.enums import (
     MessageMetaType,
     ProgressState,
-    RequesterType,
     TaskSteeringStatus,
-    TaskSteeringStatusCode,
     TaskSteeringType,
 )
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 
 
 @pytest.mark.asyncio
-async def test_steering_status_retries_keep_effect_identity_and_publish_changed_outcomes() -> None:
-    agent = SimpleNamespace(
-        id="manager_1",
-        name="Manager",
-        team_id="team_1",
-        _agent_id_by_name={},
-        named_agent_type_queue_map={},
-        _logger=MagicMock(),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-    )
-    guidance = TaskSteering(
-        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-        target_task_id="task_report",
-        target_correlation_id="corr_report",
-        guidance_text="Use the June report",
-        idempotency_key="guidance_1",
-    )
-    for status, code in [
-        (TaskSteeringStatus.STALE, TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND),
-        (TaskSteeringStatus.STALE, TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND),
-        (TaskSteeringStatus.ACCEPTED, None),
-        (TaskSteeringStatus.ACCEPTED, None),
-        (TaskSteeringStatus.STALE, TaskSteeringStatusCode.TARGET_TASK_TERMINAL),
-    ]:
-        await _send_steering_status_response(
-            agent,
-            guidance,
-            MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
-            MessageMeta(msg_correlation_id="guidance_1", is_response_requested=True),
-            status=status,
-            status_code=code,
-            reason="Synthetic status",
-        )
-    messages = [call.kwargs["message"] for call in agent.team_comms.send_message.await_args_list]
-    keys = [message.msg_header.idempotency_key for message in messages]
-    assert keys[0] == keys[1]
-    assert keys[2] == keys[3]
-    assert len({keys[0], keys[2], keys[4]}) == 3
-    assert {message.msg_content.idempotency_key for message in messages} == {"guidance_1"}
-    assert {message.msg_meta.msg_correlation_id for message in messages} == {"guidance_1"}
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("reply_route", ["gateway", "agent_requester", None])
-async def test_input_interrupt_needs_an_external_requester_route(reply_route) -> None:
-    """A turn paused for input (not an access request) asks its requester, if it has one."""
+async def test_upstream_input_interrupt_is_refused_without_mutating_state(reply_route) -> None:
+    """Any upstream (non-local-wait) Strands interrupt is refused before mutating task state."""
 
     task = Task(
         task_id="task_input_interrupt",
@@ -123,39 +77,28 @@ async def test_input_interrupt_needs_an_external_requester_route(reply_route) ->
     )
 
     bind_turn(task.task_id)
-    invocation = send_interrupt_request_for_result(
-        agent,
-        result=result,
-        task=task,
-        msg_header=MessageHeader(
-            from_agent_id=reply_route,
-            response_routing_key=reply_route,
-        ),
-        msg_meta=MessageMeta(
-            msg_correlation_id="corr_input",
-            conversation_id="conversation_input",
-        ),
-        invoke_kwargs={},
-        callback_handler=lambda **_: None,
-        full_prompt="prompt",
-    )
-
-    if reply_route != "gateway":
-        with pytest.raises(RuntimeError, match="No input request was delivered"):
-            await invocation
-        assert not agent._interrupted_turn_sessions
-        assert not task_manager.task_state.human_interaction_blockers
-        task_manager.update_main_task_state.assert_not_called()
-        agent.team_comms.send_message.assert_not_awaited()
-        return
-    steering = await invocation
-
-    # Only an access request records a blocker; this one waits on the requester.
+    with pytest.raises(UnroutableTaskInterruptError, match="Upstream Strands interrupt requests are not supported"):
+        await send_interrupt_request_for_result(
+            agent,
+            result=result,
+            task=task,
+            msg_header=MessageHeader(
+                from_agent_id=reply_route,
+                response_routing_key=reply_route,
+            ),
+            msg_meta=MessageMeta(
+                msg_correlation_id="corr_input",
+                conversation_id="conversation_input",
+            ),
+            invoke_kwargs={},
+            callback_handler=lambda **_: None,
+            full_prompt="prompt",
+        )
+    assert not agent._interrupted_turn_sessions
     assert not task_manager.task_state.human_interaction_blockers
-    sent = agent.team_comms.send_message.await_args.kwargs
-    assert sent["routing_key"] == "gateway"
-    assert sent["message"].msg_content.steering_id == steering.steering_id
-    assert task.task_id in agent._interrupted_turn_sessions
+    task_manager.append_history_entry.assert_not_called()
+    task_manager.update_main_task_state.assert_not_called()
+    agent.team_comms.send_message.assert_not_awaited()
 
 
 def test_new_turn_rotates_away_from_live_interrupted_strands_agent() -> None:
@@ -354,53 +297,6 @@ async def test_nats_transport_error_callback_suppresses_connection_loss_during_s
     assert not [
         record for record in caplog.records if record.levelno >= logging.WARNING
     ]
-
-
-@pytest.mark.asyncio
-async def test_missing_task_steering_returns_structured_stale_status() -> None:
-    send_message = AsyncMock()
-
-    agent = SimpleNamespace(
-        id="manager",
-        name="manager-name",
-        team_id="team_303",
-        mid_turn_steering={"enabled": True},
-        task_manager=SimpleNamespace(
-            operations_runtime=TaskOperationRuntime(),
-            get_task_info=lambda _task_id: None,
-            find_task_info_by_correlation_id=lambda _correlation_id: None,
-        ),
-        _agent_id_by_name={},
-        named_agent_type_queue_map={},
-        team_comms=SimpleNamespace(send_message=send_message),
-        _logger=logging.getLogger("tests.task_steering.missing"),
-    )
-
-    await handle_task_steering_message(
-        agent,
-        TaskSteering(
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-            target_task_id="task_already_archived",
-            target_correlation_id="corr_already_closed",
-            guidance_text="restart yourself",
-        ),
-        MessageHeader(
-            from_agent_id="gateway",
-            response_routing_key="gateway_response",
-        ),
-        MessageMeta(
-            msg_correlation_id="corr_stale_steering",
-            requester_type=RequesterType.USER_REQUESTER,
-            is_response_requested=True,
-        ),
-    )
-
-    send_message.assert_awaited_once()
-    status = send_message.await_args.kwargs["message"].msg_content
-    assert isinstance(status, TaskSteering)
-    assert status.status == TaskSteeringStatus.STALE
-    assert status.status_code == TaskSteeringStatusCode.TARGET_TASK_NOT_FOUND
-    assert status.status_reason == "Target task was not found."
 
 
 def test_interrupt_response_blocks_fill_missing_interrupt_ids_from_live_session() -> (

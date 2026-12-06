@@ -1989,15 +1989,14 @@ run while the timer ticks.
 Once the charge, the record and `WAITING` have committed, the pause is flushed
 to disk once. An agent process defers its SQLite flushes until it sends
 something (decision 82, `storage/sqlite_connection.py` "Flushing before
-sending"), and a pause whose every interrupt waits locally (an access request,
-a setup run or a timed wait) sends nothing to a requester, so
-`task_steering_runtime.send_interrupt_request_for_result` flushes once itself,
-through the send barrier (`custom_agents.commit_flushes.flush_local_pause_commits`),
-right after `WAITING` is saved and before the setup run's pages open or the
-scheduler is woken. A pause that also asks a requester needs no separate flush:
-the send barrier flushes before its requester message is published, so a power
-loss leaves the state the agent had at its last send, as for any other work.
-Without the flush, a power cut could roll back the pause and bring the task
+sending"). Every pause waits locally (an access request, a setup run or a timed
+wait) and sends nothing to a requester, while upstream Strands interrupts are
+refused before anything is saved (`UnroutableTaskInterruptError`).
+`task_steering_runtime.send_interrupt_request_for_result` therefore flushes
+once unconditionally through the send barrier
+(`custom_agents.commit_flushes.flush_local_pause_commits`), right after
+`WAITING` is saved and before the setup run's pages open or the scheduler is
+woken. Without the flush, a power cut could roll back the pause and bring the task
 back as an interrupted running turn, re-run from the start or failed as stale
 after `restart_executing_task_grace_seconds`, although it was only waiting
 (a person may decide an access request hours later). The records of all three
@@ -2848,21 +2847,35 @@ conflict.
 
 When one tool call needs more than one access decision — `shell` or `python_env`
 running with `code:unconfined`, `resolve_after_action_report_review` saving a
-lesson to `fn:knowledge`, execution job activation or SSH session tools calling
-`ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose guard call
-depends on in-broker tracked command state), or a file-using tool (including
-`upload_execution_ssh_bundle`) checking folders — the hook bundles every
-required check into one `AccessService.decide_all` call through
-`custom_agents/call_access_checks.py` (using shared `custom_tools/call_arg_rules.py`,
-`assistant_gateway/attachments.py`, and `custom_tools/path_rules.py` helpers so
-`code:unconfined` and `fn:knowledge` are added only after the same cheap input
-and state checks the tool runs first, running the real `ExecutionAccessGuard`
-and local invalid-path refusal via `before_consume` projected past pending
-spends whenever one-time grants would be consumed and exact inputs can be built,
-and evaluating folder checks lazily via `extra_checks_if_consuming` whenever
-primary/extra checks would spend a one-time grant or an active one-time
-folder/file grant exists for the task). A refused secondary decision or invalid
-planned path therefore leaves every one-time grant unspent. For allowed calls, the hook pushes the
+lesson to `fn:knowledge`, `fn:web_research` tools (`exa_search`,
+`exa_get_contents`, `brave_web_search_artifact`, `brave_llm_context_artifact`,
+`capture_web_screenshot`) calling backing broker web services (`http:exa`,
+`http:brave-search`, `http:crawl4ai`), `set_up_tools` calling
+`procedure:tool_setup#status` when the call reaches the broker (a resumed
+`set_up_tools` call that finds its stored run makes no broker call, so it is
+decided on `fn:tool_setup` alone, spends no `procedure:tool_setup` use, and is
+not stopped by a `procedure:tool_setup` block), execution job activation or SSH session tools
+calling `ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose
+guard call depends on in-broker tracked command state), or a file-using tool
+(including `upload_execution_ssh_bundle`) checking folders — the hook bundles
+every required check into one `AccessService.decide_all` call through
+`custom_agents/call_access_checks.py` (using Strands'
+`selected_tool._metadata.validate_input` — logging
+`event=backing_check_input_unvalidated` when a non-`None` tool lacks it — and
+shared `custom_tools/call_arg_rules.py`, `assistant_gateway/attachments.py`, and
+`custom_tools/path_rules.py` helpers so `code:unconfined`, `fn:knowledge`, and
+`broker_claimable=True` backing broker checks are added only after the same
+cheap input and state checks the tool runs first, running the real
+`ExecutionAccessGuard` and local invalid-path refusal via `before_consume`
+projected past pending spends whenever one-time grants would be consumed and
+exact inputs can be built, and evaluating folder checks lazily via
+`extra_checks_if_consuming` whenever primary/extra checks would spend a one-time
+grant or an active one-time folder/file grant exists for the task). A refused
+secondary or backing-tool decision or invalid planned path therefore leaves
+every one-time grant unspent; when one grant (such as a tool-set grant) covers
+both the primary function check and a `broker_claimable` backing check,
+`decide_all` records the backing `(tool_id, operation)` on `access_grant_uses`
+so the broker can claim that exact row once. For allowed calls, the hook pushes the
 call's `operation_id` onto `ActiveToolCall` (`custom_tools/runtime_context.py`,
 pushing `operation_id=None` for undecided calls so nested `run_tool_script` calls
 never inherit an outer id), and `custom_agents/code_access.py`,
@@ -2887,15 +2900,23 @@ restart all find the grant used: a paused call lives only in its process, so a
 restart never resumes it, and its use stays spent. The use is still taken at
 the decision, before the call runs, because that guarded update is what stops
 two sibling calls from both passing on one use. Once a call passes its access
-checks, a later non-access failure (such as a command error or task stop) still
-uses up those one-time grants. For broker-backed `fn:execution_control` SSH
-tools (`custom_tools/broker_execution_ssh.py`), trusted runtime code carries
-the active hook call's `operation_id` (`call_operation_id`, never model-chosen)
-in the broker request context. `secure_tool_broker/access_gate.py` still
-evaluates Cedar fresh (blocks, revocations, levels, and person side) and
-claims a matching hook-held `access_grant_uses` row (bound to team, agent,
-task, person, tool, and allowed operation) at most once (`broker_claimed_at`),
-so one-time `fn:execution_control` grants spend once across hook and broker
+checks, a later non-access failure (such as a command error, missing or expired
+linked account, unlisted host, or task stop) still uses up those one-time
+grants. For broker-backed `fn:execution_control` SSH tools
+(`custom_tools/broker_execution_ssh.py`), `fn:web_research` HTTP tools
+(`custom_tools/broker_web_requests.py`), and `set_up_tools`
+(`custom_tools/tool_setup_check.py`), trusted runtime code attaches the active
+hook call's `operation_id` via
+`custom_tools/secure_cli_tool.py::attach_active_call_operation_id`
+(`call_operation_id`, never model-chosen, never attached by
+`trusted_broker_context` for `secure_cli` or `model_keys`) in the broker request
+context. `secure_tool_broker/access_gate.py` still evaluates Cedar fresh
+(blocks, revocations, levels, and person side) and, for its explicit 5-tool
+allowlist (`fn:execution_control`, `http:exa`, `http:brave-search`,
+`http:crawl4ai`, `procedure:tool_setup`), claims a matching hook-held
+`access_grant_uses` row via `storage.access_repository.HeldUseMatch` (bound to
+team, agent, task, person, tool, and allowed operation) at most once
+(`broker_claimed_at`), so one-time grants spend once across hook and broker
 while mismatched, forged, or replayed ids cannot reuse a held use (and direct
 broker callers without a hook continue to be decided normally). Other broker
 actions are decided once at the broker gate without a hook call id. It skips calls the
@@ -5216,7 +5237,27 @@ remains an explicit action by the person.
 Held guidance is sent oldest first for each request. An earlier copy that is
 in flight or unconfirmed blocks newer copies, both for direct sends and the
 retry loop. The saved copies determine this order across gateway processes;
-an acceptance removes its copy and lets the next one proceed. Person removal
+an acceptance removes its copy and lets the next one proceed. Signed
+`team_services` refusals (`feature_off`, `not_allowed`) settle the held copy as
+refused immediately, whereas unsigned `UA-Refused` transport headers
+(`TeamCommandRefused`) are never treated as final decisions. Codes in
+`TRANSIENT_REFUSAL_CODES` (`{"handler_failed", "revocations_not_current"}`,
+defined in `assistant_gateway.application.team_commands`) stay on the plain
+retry cadence (`retry_seconds=15 s`), logging `ERROR`
+(`event=gateway_held_guidance_repeated_transient_refusal`) every
+`transient_refusal_alert_after` (10) consecutive refusals and `WARNING`
+(`event=gateway_held_guidance_send_failed`) on all other attempts.
+Every other unsigned `UA-Refused` code stays unconfirmed, logs `WARNING` below
+internal constant `refusal_alert_after` (3), and at or above 3 logs `ERROR`
+(`event=gateway_held_guidance_repeated_refusal`), enters per-message monotonic
+exponential backoff capped at internal constant `max_refusal_backoff_seconds`
+(300 s), and sends the person one plain-language notice explaining that the
+message has not reached the running request yet and later messages in the thread
+will wait until it goes through or the request finishes (followed by a one-line
+confirmation notice if that stuck message is later accepted; backoff and alert
+state clear on any signed reply or when the request finishes; these retry timing
+and threshold fields on `GatewayThreadGuidanceSettings` are internal constants
+rather than operator configuration knobs). Person removal
 deletes held guidance in the same transaction as that person's sessions and
 requests, so no private delivery copy waits for background cleanup.
 
@@ -5928,11 +5969,17 @@ question on `TaskQuery.attachments`. Web Chat and chat apps send an answer's
 files with the answer.
 
 Which files and requests are admitted. The agent side cannot read the gateway's
-upload records, so the team lead keeps a message's files only when the message's
-own signed context vouches for them: it names the person the task works for, the
-task, its conversation, and an id derived from that message and its exact file
-records (`access_control.ownership.sent_files_access`, `request_context_id`,
-`steering_context_id`, `answer_context_id`). For a new top-level request,
+upload records, so the team lead keeps a request's or question answer's files
+only when the message's own signed context vouches for them: it names the person
+the task works for, the task, its conversation, and an id derived from that
+message and its exact file records (`access_control.ownership.sent_files_access`,
+`request_context_id`, `answer_context_id`); protocol 1 `task.steer` attachments
+have their per-person ownership checked by team services
+(`team_services.tasks.TaskOperations._attachments_owned` /
+`team_services.blobs.BlobService.attachment_owned_by`) before signing
+`task.steer`, and the receiving agent then verifies `UA1_BLOBS` blob integrity
+(SHA-256 digest and byte size) in
+`custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments`. For a new top-level request,
 `request_context_id` digests the task id, text (`problem_statement`), canonical
 `replied_message` (`custom_messages/contracts/replied_message_v1.py`, shared across
 inline frames, `work.root_request` blobs, and digesting), `conversation_id`, and
@@ -8472,7 +8519,25 @@ records `root_task_id -> request_id` on `task.request` copies and starts retenti
 when the lead's terminal root `task.result` copy arrives; departure deletion in
 `team.delete_person_data` also passes the departing person's `delivery_refs` so dead-letter
 raw copies—including set-aside `credential.form.request` and `tool.setup.request` frames
-naming them only by `delivery_ref`—are deleted).
+naming them only by `delivery_ref`—are deleted). When `team.delete_person_data` receives an
+unsigned `UA-Refused` header, `GatewayTeamData` and `GatewayPersonLifecycle` keep the pending
+`delivery_refs` for retry rather than treating it as a decision. `GatewayTeamData` owns the
+consecutive refusal counters and `ERROR` alerts: codes in `TRANSIENT_REFUSAL_CODES`
+(`{"handler_failed", "revocations_not_current"}`) stay on the plain retry cadence (`RETRY`,
+60 s), logging `ERROR` (`event=person_team_data_delete_repeated_transient_refusal`) every
+`transient_refusal_alert_after` (10) consecutive refusals and `WARNING`
+(`event=person_team_data_delete_unavailable`) otherwise; all other unsigned refusal codes
+return `UNCONFIRMED_BACKOFF`, logging `WARNING` (`event=person_team_data_delete_unconfirmed`)
+below internal constant `refusal_alert_after` (3) and `ERROR`
+(`event=person_team_data_delete_repeated_refusal`) at or above 3. `GatewayPersonLifecycle`
+records the exponential backoff (`300 s` doubling to `3600 s`) at `WARNING`
+(`event=person_delivery_refs_retry_unconfirmed`) and clears `GatewayTeamData` counters through
+`GatewayPersonTeamData.clear_refusal_state` on success, when pending rows are empty or pruned,
+or on person restoration (any signed reply also clears them in `GatewayTeamData`). A signed
+`not_allowed` reply from `team_services`
+logs `ERROR` (`event=person_team_data_delete_refused`,
+`event=person_delivery_refs_retry_refused`) and enters `REFUSED_BACKOFF` while retaining the
+pending `delivery_refs` for retry once an administrator resolves the block.
 First-start upgrades from 0.9 (and incremental stage-1 through stage-6 upgrades from earlier
 0.10 builds) run `instance_upgrades.gateway_work` (`state/upgrades/gateway-work.json`,
 `stage: 7`) to convert stored chat fields to delivery references, backfill gateway `edges`,

@@ -391,7 +391,7 @@ def test_a_sibling_task_cannot_change_a_running_request_or_its_conversation(sett
             followup_to_task_id="task_scheduled", status="waiting_for_credential_result",
         )
     elif action == "coordination":
-        requests.update_coordination("corr_root", status="waiting_for_steering", active_task_id="task_scheduled")
+        requests.update_coordination("corr_root", status="waiting_for_credential", active_task_id="task_scheduled")
     else:
         requests.update_task_status("corr_root", "waiting_for_credential", task_id="task_scheduled" if action == "task_status" else None)
     assert repo.get_request("corr_root") == before

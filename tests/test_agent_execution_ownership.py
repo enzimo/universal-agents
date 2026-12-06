@@ -313,20 +313,28 @@ async def test_a_turn_reports_busy_when_it_starts_and_idle_when_it_ends(host, dr
 
 
 @pytest.mark.asyncio
-async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host):
-    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message, handle_task_steering_message
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
+async def test_a_fresh_turn_reloads_guidance_after_the_prior_turn_fails(host, monkeypatch):
+    from custom_agents import task_steering_runtime
+    from custom_agents.task_steering_runtime import apply_person_task_steer, consume_pending_proactive_guidance_message
 
+    monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
     task = add_task(host, "guided")
     host.mid_turn_steering = {"enabled": True}
     host._pending_proactive_task_steering = {}
     host._processed_task_steering_ids = set()
     host._consumed_task_steering_ids = {}
-    await handle_task_steering_message(
+    async def _no_files(*_args, **_kwargs):
+        return []
+    await apply_person_task_steer(
         host,
-        TaskSteering(steering_type=TaskSteeringType.PROACTIVE_GUIDANCE, target_task_id=task.task_id, guidance_text="Use the revised budget."),
-        MessageHeader(), MessageMeta(is_response_requested=False),
+        task_info=host.task_manager.get_task_info(task.task_id),
+        decoded=SimpleNamespace(
+            steer_id="steer_budget_1",
+            guidance_text="Use the revised budget.",
+            attachments=(),
+            replied_message=None,
+        ),
+        keep_files=_no_files,
     )
     read = []
     async def invoke(content, _header, _meta):

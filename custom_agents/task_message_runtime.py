@@ -2477,8 +2477,9 @@ async def _apply_task_processing_result(
         self._logger.info(
             "Task %s generated TaskSteering: %s", task_id, task_result.steering_id
         )
-        # send_interrupt_request_for_result persisted WAITING before publication.
-        # A fast delegated decision may already have resumed this task.
+        # send_interrupt_request_for_result already persisted WAITING for the local
+        # wait; nothing is published. A fast local decision may already have resumed
+        # this task.
         return
 
 

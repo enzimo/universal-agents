@@ -691,31 +691,38 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
     assert "format limits" in local_err_reply.text.lower()
     assert gateway._request_service.get_held_guidance("corr_steer_local_err") is None
 
-    # 3b) C34: Permanent TeamCommandRefused (invalid_body) settles as REFUSED and releases the held record.
-    held_invalid_body = gateway._thread_guidance.held_record(
-        correlation_id="corr_steer_invalid_body",
-        running=running,
-        text="Rejected by contract schema",
-        attachments=(),
-        replied_message=None,
-    )
-    gateway._request_service.record_guidance(
-        correlation_id="corr_steer_invalid_body",
-        session_key=session.session_key,
-        request_text="Rejected by contract schema",
-        conversation_id=session.conversation_id,
-        target=running,
-        held=held_invalid_body,
-    )
-    w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
-    try:
-        invalid_body_reply = await gateway._thread_guidance.deliver("corr_steer_invalid_body")
-    finally:
-        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
-    assert "invalid_body" in invalid_body_reply.text
-    assert gateway._request_service.get_held_guidance("corr_steer_invalid_body") is None
+    # 3b) Unsigned TeamCommandRefused (invalid_body, not_allowed, wrong_sender) is NEVER treated as a
+    #     final decision: the record stays held for retry, and settles once team_services answers.
+    for code in ("invalid_body", "not_allowed", "wrong_sender"):
+        corr_id = f"corr_steer_unsigned_{code}"
+        held_unsigned = gateway._thread_guidance.held_record(
+            correlation_id=corr_id,
+            running=running,
+            text=f"Unsigned header {code}",
+            attachments=(),
+            replied_message=None,
+        )
+        gateway._request_service.record_guidance(
+            correlation_id=corr_id,
+            session_key=session.session_key,
+            request_text=f"Unsigned header {code}",
+            conversation_id=session.conversation_id,
+            target=running,
+            held=held_unsigned,
+        )
+        w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", code))  # type: ignore[method-assign]
+        try:
+            unsigned_reply = await gateway._thread_guidance.deliver(corr_id)
+        finally:
+            w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+        assert "will be passed" in unsigned_reply.text.lower()
+        assert gateway._request_service.get_held_guidance(corr_id) is not None
+        # Once the unsigned refusal clears, retrying delivers and settles the held guidance.
+        retried_reply = await gateway._thread_guidance.deliver(corr_id)
+        assert retried_reply.text == "👍"
+        assert gateway._request_service.get_held_guidance(corr_id) is None
 
-    # 3c) C34: Transient TeamCommandRefused (handler_failed) keeps the record held for retry.
+    # 3c) Transient TeamCommandRefused (handler_failed) also keeps the record held for retry.
     held_handler_failed = gateway._thread_guidance.held_record(
         correlation_id="corr_steer_handler_failed",
         running=running,
@@ -1113,3 +1120,645 @@ async def test_f23_and_f24_departure_command_order_and_locked_restore_rollback(
     assert hold_after_failed_restore is not None and hold_after_failed_restore.restored_at is None
     held_dir = gateway.config.layout.held_people_dir / person_folder_name(ALICE_ID)
     assert (held_dir / "note.txt").read_text(encoding="utf-8") == "alice secret"
+
+
+@pytest.mark.asyncio
+async def test_unsigned_ua_refused_backs_off_alerts_and_signed_refusal_settles(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A1 + C04/LEAD-2: unsigned UA-Refused keeps guidance held with monotonic exponential backoff and
+    ERROR alert, while a signed team_services refusal still settles it."""
+
+    import logging
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    tg = gateway._thread_guidance
+    session = gateway.application.start_new_session()
+    _seed_task(
+        w["custody_repo"],
+        task_id="task_unsigned_backoff",
+        person_ref=w["alice_ref"],
+        now=NOW,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_run_unsigned",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Run task",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_unsigned_backoff",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_run_unsigned")
+    assert running is not None
+
+    mono = {"now": 100.0}
+    tg._monotonic = lambda: mono["now"]
+
+    held = tg.held_record(
+        correlation_id="corr_steer_backoff",
+        running=running,
+        text="Check the logs first",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_backoff",
+        session_key=session.session_key,
+        request_text="Check the logs first",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held,
+    )
+
+    emitted: list[Any] = []
+    tg._event_output = AsyncMock(emit=AsyncMock(side_effect=emitted.append))
+    mock_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))
+    orig_cmd = w["adapter"].command
+    w["adapter"].command = mock_cmd  # type: ignore[method-assign]
+    try:
+        with caplog.at_level(logging.WARNING):
+            # Attempts 1 & 2: WARNING, held, no backoff yet.
+            r1 = await tg.deliver("corr_steer_backoff")
+            assert "will be passed" in r1.text.lower()
+            assert gateway._request_service.get_held_guidance("corr_steer_backoff") is not None
+            await tg.retry_held()
+            assert mock_cmd.await_count == 2
+            assert not any(
+                "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
+                for rec in caplog.records
+            )
+
+            # Attempt 3 (refusal_alert_after=3): ERROR alert + 30s backoff (15 * 2**1) + one-time stuck notice (F3).
+            await tg.retry_held()
+            assert mock_cmd.await_count == 3
+            error_recs = [
+                rec
+                for rec in caplog.records
+                if "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
+            ]
+            assert len(error_recs) == 1
+            assert error_recs[0].levelno == logging.ERROR
+            assert "backoff_seconds=30.0" in error_recs[0].getMessage()
+            assert gateway._request_service.get_held_guidance("corr_steer_backoff") is not None
+            assert len(emitted) == 1
+            stuck_lower = emitted[0].text.lower()
+            assert "hasn't reached your running request yet" in stuck_lower
+            assert "will wait until it goes through or the request finishes" in stuck_lower
+            assert "team services" not in stuck_lower
+            assert "gateway" not in stuck_lower
+
+            # Within 30s backoff window: retry_held() skips sending (no hammering).
+            mono["now"] = 129.0
+            await tg.retry_held()
+            assert mock_cmd.await_count == 3
+
+            # Past 30s backoff window: Attempt 4 runs -> 60s backoff (15 * 2**2), no duplicate stuck notice.
+            mono["now"] = 130.5
+            await tg.retry_held()
+            assert mock_cmd.await_count == 4
+            error_recs = [
+                rec
+                for rec in caplog.records
+                if "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
+            ]
+            assert len(error_recs) == 2
+            assert "backoff_seconds=60.0" in error_recs[1].getMessage()
+            assert len(emitted) == 1
+
+            # Within 60s window: skipped.
+            mono["now"] = 190.0
+            await tg.retry_held()
+            assert mock_cmd.await_count == 4
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+
+    # Once backoff expires, a real SIGNED refusal from team_services settles the held copy and clears backoff.
+    mono["now"] = 191.0
+    w["adapter"].command = AsyncMock(  # type: ignore[method-assign]
+        return_value={"outcome": "not_allowed", "message": "Signed refusal from team services."}
+    )
+    try:
+        await tg.retry_held()
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    assert gateway._request_service.get_held_guidance("corr_steer_backoff") is None
+    assert "corr_steer_backoff" not in tg._refusal_state
+    assert len(emitted) == 2
+    assert "Signed refusal from team services." in emitted[1].text
+
+    # Also verify real signed feature_off from TaskOperations settles held guidance immediately.
+    w_off = _build_cutover_world(tmp_path / "feature_off", mid_turn_steering_enabled=False)
+    gw_off: UserGateway = w_off["gateway"]
+    sess_off = gw_off.application.start_new_session()
+    _seed_task(
+        w_off["custody_repo"],
+        task_id="task_feature_off",
+        person_ref=w_off["alice_ref"],
+        now=NOW,
+        conversation_id=sess_off.conversation_id,
+        delivery_ref=w_off["p1_gw"].delivery_refs.ref(sess_off.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gw_off.state_store.record_request(
+        correlation_id="corr_run_off",
+        session_key=sess_off.session_key,
+        request_kind="interactive",
+        request_text="Run task",
+        conversation_id=sess_off.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_feature_off",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running_off = gw_off.state_store.get_request("corr_run_off")
+    assert running_off is not None
+    held_off = gw_off._thread_guidance.held_record(
+        correlation_id="corr_steer_off",
+        running=running_off,
+        text="Steering when feature is off",
+        attachments=(),
+        replied_message=None,
+    )
+    gw_off._request_service.record_guidance(
+        correlation_id="corr_steer_off",
+        session_key=sess_off.session_key,
+        request_text="Steering when feature is off",
+        conversation_id=sess_off.conversation_id,
+        target=running_off,
+        held=held_off,
+    )
+    off_reply = await gw_off._thread_guidance.deliver("corr_steer_off")
+    assert "will be passed" not in off_reply.text.lower()
+    assert gw_off._request_service.get_held_guidance("corr_steer_off") is None
+
+    # C07 + C08: TRANSIENT_REFUSAL_CODES matches the contract's temporary refusal codes plus
+    # handler_failed; transient codes stay on the plain retry path (no refusal count, no mismatch
+    # backoff, no repeated_refusal ERROR alert), while every non-transient code (including codes
+    # outside the old four, e.g. unknown_key) enters backoff and emits repeated_refusal ERROR.
+    from assistant_gateway.application.team_commands import TRANSIENT_REFUSAL_CODES
+    from custom_messages.wire.kinds import TEMPORARY_REFUSALS
+    from custom_messages.wire.refusals import HANDLER_FAILED
+
+    assert TRANSIENT_REFUSAL_CODES == frozenset({HANDLER_FAILED, *TEMPORARY_REFUSALS})
+
+    held_transient = tg.held_record(
+        correlation_id="corr_steer_handler_failed",
+        running=running,
+        text="Transient handler fault test",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_handler_failed",
+        session_key=session.session_key,
+        request_text="Transient handler fault test",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_transient,
+    )
+    transient_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "handler_failed"))
+    w["adapter"].command = transient_cmd  # type: ignore[method-assign]
+    caplog.clear()
+    try:
+        with caplog.at_level(logging.WARNING):
+            r_transient = await tg.deliver("corr_steer_handler_failed")
+            assert "will be passed" in r_transient.text.lower()
+            for _ in range(4):
+                await tg.retry_held()
+            assert transient_cmd.await_count == 5
+            assert tg._in_refusal_backoff("corr_steer_handler_failed") is False
+            assert "corr_steer_handler_failed" not in tg._refusal_state
+            assert not any(
+                "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
+                for rec in caplog.records
+            )
+            assert not any(
+                "event=gateway_held_guidance_repeated_transient_refusal" in rec.getMessage()
+                for rec in caplog.records
+            )
+            # F2 + C15: Persistent transient refusals stay on plain retry cadence and log ERROR
+            # once at transient_refusal_alert_after (10), then WARNING for attempts 11..15 (and
+            # ERROR again every 10 attempts, e.g. at 20).
+            for _ in range(10):
+                await tg.retry_held()
+            assert transient_cmd.await_count == 15
+            assert tg._in_refusal_backoff("corr_steer_handler_failed") is False
+            assert "corr_steer_handler_failed" not in tg._refusal_state
+            transient_err_recs = [
+                rec
+                for rec in caplog.records
+                if rec.levelno == logging.ERROR
+                and "event=gateway_held_guidance_repeated_transient_refusal" in rec.getMessage()
+            ]
+            assert len(transient_err_recs) == 1
+            assert "consecutive_refusals=10" in transient_err_recs[0].getMessage()
+            for _ in range(5):
+                await tg.retry_held()
+            assert transient_cmd.await_count == 20
+            transient_err_recs = [
+                rec
+                for rec in caplog.records
+                if rec.levelno == logging.ERROR
+                and "event=gateway_held_guidance_repeated_transient_refusal" in rec.getMessage()
+            ]
+            assert len(transient_err_recs) == 2
+            assert "consecutive_refusals=20" in transient_err_recs[1].getMessage()
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_steer_handler_failed") is None
+    assert "corr_steer_handler_failed" not in tg._transient_refusal_counts
+
+    held_unknown_key = tg.held_record(
+        correlation_id="corr_steer_unknown_key",
+        running=running,
+        text="Key rotation mismatch test",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_unknown_key",
+        session_key=session.session_key,
+        request_text="Key rotation mismatch test",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held_unknown_key,
+    )
+    unknown_key_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "unknown_key"))
+    w["adapter"].command = unknown_key_cmd  # type: ignore[method-assign]
+    caplog.clear()
+    try:
+        with caplog.at_level(logging.WARNING):
+            await tg.deliver("corr_steer_unknown_key")
+            await tg.retry_held()
+            await tg.retry_held()
+            assert unknown_key_cmd.await_count == 3
+            assert tg._in_refusal_backoff("corr_steer_unknown_key") is True
+            # Still inside backoff window -> skipped.
+            await tg.retry_held()
+            assert unknown_key_cmd.await_count == 3
+            assert any(
+                rec.levelno == logging.ERROR
+                and "event=gateway_held_guidance_repeated_refusal" in rec.getMessage()
+                and "code=unknown_key" in rec.getMessage()
+                for rec in caplog.records
+            )
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    mono["now"] += 600.0
+    before_accept_count = len(emitted)
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_steer_unknown_key") is None
+    assert len(emitted) == before_accept_count + 1
+    assert "has now reached your request." in emitted[-1].text.lower()
+
+
+@pytest.mark.asyncio
+async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_recovers(
+    tmp_path: Path,
+) -> None:
+    """C04 + LEAD-2: two held messages wait in order during unsigned refusal backoff and both settle
+    immediately once the request finishes (even during backoff) or both flow once the first recovers."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    tg = gateway._thread_guidance
+    session = gateway.application.start_new_session()
+    _seed_task(
+        w["custody_repo"],
+        task_id="task_two_held",
+        person_ref=w["alice_ref"],
+        now=NOW,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_run_two_held",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Run task",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_two_held",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_run_two_held")
+    assert running is not None
+
+    mono = {"now": 500.0}
+    tg._monotonic = lambda: mono["now"]
+    emitted: list[Any] = []
+    tg._event_output = AsyncMock(emit=AsyncMock(side_effect=emitted.append))
+
+    for cid, text in (("corr_held_1", "First message"), ("corr_held_2", "Second message")):
+        held = tg.held_record(
+            correlation_id=cid,
+            running=running,
+            text=text,
+            attachments=(),
+            replied_message=None,
+        )
+        gateway._request_service.record_guidance(
+            correlation_id=cid,
+            session_key=session.session_key,
+            request_text=text,
+            conversation_id=session.conversation_id,
+            target=running,
+            held=held,
+        )
+
+    mock_cmd = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))
+    orig_cmd = w["adapter"].command
+    w["adapter"].command = mock_cmd  # type: ignore[method-assign]
+    try:
+        # Drive corr_held_1 into backoff (3 unsigned refusals) -> emits one-time stuck notice (F3).
+        await tg.deliver("corr_held_1")
+        await tg.retry_held()
+        await tg.retry_held()
+        assert mock_cmd.await_count == 3
+        assert tg._in_refusal_backoff("corr_held_1") is True
+        assert len(emitted) == 1
+        assert "hasn't reached your running request yet" in emitted[0].text.lower()
+        assert "will wait until it goes through or the request finishes" in emitted[0].text.lower()
+
+        # Delivering corr_held_2 while corr_held_1 is in backoff does not hammer team_services,
+        # does not duplicate the stuck notice, and keeps both held in order.
+        r2 = await tg.deliver("corr_held_2")
+        assert "will be passed" in r2.text.lower()
+        assert mock_cmd.await_count == 3
+        assert len(emitted) == 1
+        assert gateway._request_service.get_held_guidance("corr_held_1") is not None
+        assert gateway._request_service.get_held_guidance("corr_held_2") is not None
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+
+    # Case 1: Request finishes while corr_held_1 is STILL inside its backoff window ->
+    # both messages settle immediately as REQUEST_FINISHED and notify the person.
+    assert gateway._request_service.finish("corr_run_two_held") is True
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_held_1") is None
+    assert gateway._request_service.get_held_guidance("corr_held_2") is None
+    assert tg._refusal_state == {}
+    assert tg._stuck_notified == set()
+    assert len(emitted) == 3
+    assert all("finished before" in event.text.lower() for event in emitted[1:])
+
+    # Case 2: New running request where first held message recovers after backoff expires ->
+    # both messages flow through in order on the same retry_held() pass.
+    _seed_task(
+        w["custody_repo"],
+        task_id="task_two_held_recover",
+        person_ref=w["alice_ref"],
+        now=NOW,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_run_two_recover",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Second run task",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_two_held_recover",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running2 = gateway.state_store.get_request("corr_run_two_recover")
+    assert running2 is not None
+    for cid, text in (("corr_rec_1", "First recovered"), ("corr_rec_2", "Second recovered")):
+        held = tg.held_record(
+            correlation_id=cid,
+            running=running2,
+            text=text,
+            attachments=(),
+            replied_message=None,
+        )
+        gateway._request_service.record_guidance(
+            correlation_id=cid,
+            session_key=session.session_key,
+            request_text=text,
+            conversation_id=session.conversation_id,
+            target=running2,
+            held=held,
+        )
+    w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
+    try:
+        await tg.deliver("corr_rec_1")
+        await tg.retry_held()
+        await tg.retry_held()
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+    assert tg._in_refusal_backoff("corr_rec_1") is True
+    # Advance past 30s backoff -> real adapter accepts corr_rec_1 and immediately flows corr_rec_2.
+    # corr_rec_1 was stuck-notified, so it emits one "has now reached your request." notice;
+    # corr_rec_2 was never stuck-notified, so it emits none.
+    mono["now"] = 535.0
+    w["adapter"].calls.clear()
+    before_recover_emitted = len(emitted)
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_rec_1") is None
+    assert gateway._request_service.get_held_guidance("corr_rec_2") is None
+    assert tg._refusal_state == {}
+    assert tg._stuck_notified == set()
+    steer_texts = [call[1]["text"] for call in w["adapter"].calls if call[0] == "tasks.steer"]
+    assert steer_texts == ["First recovered", "Second recovered"]
+    assert len(emitted) == before_recover_emitted + 1
+    assert "first recovered" in emitted[-1].text.lower()
+    assert "has now reached your request." in emitted[-1].text.lower()
+
+
+@pytest.mark.asyncio
+async def test_stuck_notice_survives_non_final_signed_reply_and_prunes_when_stale(
+    tmp_path: Path,
+) -> None:
+    """C19: a non-final signed reply (not_started) resets unsigned refusal backoff without
+    forgetting that the person already got a stuck notice, so a resumed refusal streak does not
+    duplicate the stuck notice and later acceptance still emits the one-line confirmation."""
+
+    w = _build_cutover_world(tmp_path)
+    gateway: UserGateway = w["gateway"]
+    tg = gateway._thread_guidance
+    session = gateway.application.start_new_session()
+    _seed_task(
+        w["custody_repo"],
+        task_id="task_c19",
+        person_ref=w["alice_ref"],
+        now=NOW,
+        conversation_id=session.conversation_id,
+        delivery_ref=w["p1_gw"].delivery_refs.ref(session.session_key),
+        claim_by=("lead_1", LEAD_TYPE, "lead"),
+    )
+    gateway.state_store.record_request(
+        correlation_id="corr_run_c19",
+        session_key=session.session_key,
+        request_kind="interactive",
+        request_text="Run C19",
+        conversation_id=session.conversation_id,
+        followup_to_task_id=None,
+        active_task_id="task_c19",
+        run_state=RUN_STATE_RUNNING,
+    )
+    running = gateway.state_store.get_request("corr_run_c19")
+    assert running is not None
+    held = tg.held_record(
+        correlation_id="corr_steer_c19",
+        running=running,
+        text="Check the billing logs",
+        attachments=(),
+        replied_message=None,
+    )
+    gateway._request_service.record_guidance(
+        correlation_id="corr_steer_c19",
+        session_key=session.session_key,
+        request_text="Check the billing logs",
+        conversation_id=session.conversation_id,
+        target=running,
+        held=held,
+    )
+
+    mono = {"now": 100.0}
+    tg._monotonic = lambda: mono["now"]
+    emitted: list[Any] = []
+    tg._event_output = AsyncMock(emit=AsyncMock(side_effect=emitted.append))
+
+    orig_cmd = w["adapter"].command
+    w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
+    try:
+        # 3 unsigned refusals -> backoff + one stuck notice.
+        await tg.deliver("corr_steer_c19")
+        await tg.retry_held()
+        await tg.retry_held()
+        assert tg._in_refusal_backoff("corr_steer_c19") is True
+        assert len(emitted) == 1
+        assert "hasn't reached your running request yet" in emitted[0].text.lower()
+
+        # Advance past backoff, receive a non-final signed reply (not_started).
+        mono["now"] += 600.0
+        w["adapter"].command = AsyncMock(return_value={"outcome": "not_started"})  # type: ignore[method-assign]
+        await tg.retry_held()
+        assert gateway._request_service.get_held_guidance("corr_steer_c19") is not None
+        assert "corr_steer_c19" not in tg._refusal_state
+        assert "corr_steer_c19" in tg._stuck_notified
+        assert len(emitted) == 1
+
+        # Unsigned refusals resume for 3 more attempts -> backoff re-engages, no duplicate stuck notice.
+        w["adapter"].command = AsyncMock(side_effect=TeamCommandRefused("tasks.steer", "invalid_body"))  # type: ignore[method-assign]
+        await tg.retry_held()
+        await tg.retry_held()
+        await tg.retry_held()
+        assert tg._in_refusal_backoff("corr_steer_c19") is True
+        assert len(emitted) == 1
+    finally:
+        w["adapter"].command = orig_cmd  # type: ignore[method-assign]
+
+    # Advance past backoff -> real adapter accepts -> emits exactly one confirmation and clears state.
+    mono["now"] += 600.0
+    await tg.retry_held()
+    assert gateway._request_service.get_held_guidance("corr_steer_c19") is None
+    assert tg._refusal_state == {}
+    assert tg._stuck_notified == set()
+    assert len(emitted) == 2
+    assert "has now reached your request." in emitted[-1].text.lower()
+
+    # Stale id pruning: if a stuck-notified row is released out-of-band, retry_held() prunes it.
+    tg._stuck_notified.add("corr_stale_gone")
+    await tg.retry_held()
+    assert "corr_stale_gone" not in tg._stuck_notified
+
+
+def test_gateway_delivery_presentation_rejects_legacy_task_steering() -> None:
+    """Feature 2: legacy TaskSteering envelopes are no longer supported by GatewayDeliveryPresentation."""
+
+    from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="task_legacy",
+        guidance_text="Legacy guidance",
+    )
+    assert GatewayDeliveryPresentation.supports_user_delivery(steering) is False
+    envelope = MessageEnvelope(
+        msg_content=steering,
+        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw", agent_signature=""),
+        msg_meta=MessageMeta(),
+    )
+    with pytest.raises(ValueError, match="Unsupported gateway delivery content type: TaskSteering"):
+        GatewayDeliveryPresentation.render_envelope(envelope)
+
+
+def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_codec() -> None:
+    """Feature 3 / C05 / F4: pin literal wire output and refusal rules for gateway tasks.steer validation."""
+
+    from assistant_gateway.application.thread_guidance import _validate_steer_payload
+    from custom_messages.contracts.replied_message_v1 import RepliedMessage
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+
+    replied = RepliedMessage(
+        author="other",
+        author_name="Bob   Jones",
+        text="  Quoted report line  ",
+        quoted_text="  report line  ",
+        sent_at="2026-10-12T15:03:00.456789+02:00",
+    )
+    steering = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="task_codec",
+        guidance_text="Check this",
+        replied_message=replied,
+    )
+    refusal, encoded = _validate_steer_payload(steering)
+    assert refusal is None
+    assert encoded == {
+        "author": "other",
+        "author_name": "Bob Jones",
+        "text": "  Quoted report line  ",
+        "quoted_text": "  report line  ",
+        "sent_at": "2026-10-12T13:03:00.456Z",
+        "shortened": False,
+    }
+
+    # Whitespace-only text and naive/date-only timestamps are accepted and normalized to literal wire values.
+    for edge_replied, expected_wire in (
+        (
+            RepliedMessage(author="assistant", text="   "),
+            {"author": "assistant", "text": "   ", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="t", sent_at="2026-10-12T13:03:00"),
+            {"author": "assistant", "text": "t", "sent_at": "2026-10-12T13:03:00.000Z", "shortened": False},
+        ),
+        (
+            RepliedMessage(author="assistant", text="t", sent_at="2026-10-12"),
+            {"author": "assistant", "text": "t", "sent_at": "2026-10-12T00:00:00.000Z", "shortened": False},
+        ),
+    ):
+        err, out = _validate_steer_payload(steering.model_copy(update={"replied_message": edge_replied}))
+        assert err is None
+        assert out == expected_wire
+
+    # Unparseable, whitespace-only, or pre-1970 sent_at (outside protocol 1 common.schema.json#/$defs/timestamp
+    # 1970-9999 UTC range) refuses locally instead of silently dropping sent_at or failing wire validation.
+    for bad_ts in ("not-a-timestamp", "   ", "1960-01-01T00:00:00Z"):
+        bad_replied = replied.model_copy(update={"sent_at": bad_ts})
+        bad_steering = steering.model_copy(update={"replied_message": bad_replied})
+        err, out = _validate_steer_payload(bad_steering)
+        assert err == "The replied message timestamp could not be read, so this guidance was not sent."
+        assert out is None
+
+    # Unsupported author still refuses locally.
+    bad_author = RepliedMessage.model_construct(author="invalid", text="hi")
+    err, out = _validate_steer_payload(steering.model_copy(update={"replied_message": bad_author}))
+    assert err == "The replied message author is not supported, so this guidance was not sent."
+    assert out is None

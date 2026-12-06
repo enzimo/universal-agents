@@ -46,7 +46,6 @@ export const THREAD_PLACEMENT_ACTION = Object.freeze({ CLEAR_WOKE: "clear_woke" 
 // agent trail; the full sentence is the line's title (plan review C24).
 export const NEEDS_YOU_LABELS = Object.freeze({
   question: "Waiting for your answer",
-  reply: "Waiting for your reply",
   // Fits beside six agent-trail triangles at the usual sidebar width (review C21).
   setup: "Finish the setup page",
   credential: "Needs a sign-in or key",
@@ -54,7 +53,6 @@ export const NEEDS_YOU_LABELS = Object.freeze({
 
 export const NEEDS_YOU_DESCRIPTIONS = Object.freeze({
   question: "The team asked you a question and is waiting for your answer.",
-  reply: "The team paused this request and is waiting for your reply.",
   setup: "A setup page in this chat is waiting for you to finish it.",
   credential: "A form in this chat is waiting for a sign-in or key you enter.",
 });

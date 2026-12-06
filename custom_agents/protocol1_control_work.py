@@ -73,7 +73,11 @@ from custom_agents.conversation_attachments import task_files_details
 from custom_agents.requester_waits import ANSWER_TAKEN_EVENTS
 from custom_agents.task_human_interaction_blockers import clear_stale_access_blocker
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.replied_message_v1 import RepliedMessage
+from custom_messages.contracts.replied_message_v1 import (
+    RepliedMessage,
+    decode_replied_message,
+    encode_replied_message,
+)
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import (
     MessageMetaType,
@@ -117,7 +121,6 @@ DEFAULT_MAX_STOPPED_TASK_ENTRIES = 4096
 
 VALID_STEER_ACTIONS = frozenset({"hold", "guidance", "release"})
 VALID_GUIDANCE_SOURCES = frozenset({"lead", "person_as_is", "person_after_timeout"})
-VALID_REPLIED_AUTHORS = frozenset({"assistant", "requester", "other"})
 def _access_decision_states_from_contract() -> frozenset[str]:
     """Derive valid ``access.decision`` ``status.state`` literals from generated ``AccessDecisionBody`` (ARC-7)."""
 
@@ -186,70 +189,6 @@ def deterministic_steer_id(steering_key: str, *, task_id: str) -> str:
 
     raw = f"{str(steering_key or '').strip()}:{task_id}"
     return normalize_control_id(raw, prefix="steer")
-
-
-def _encode_replied_message(replied: RepliedMessage | Mapping[str, Any]) -> dict[str, Any]:
-    """Encode ``RepliedMessage`` into ``common.schema.json#/$defs/replied_message``."""
-
-    raw_author: str
-    if isinstance(replied, RepliedMessage):
-        raw_author = str(replied.author)
-        author_name = replied.author_name
-        text = replied.text
-        quoted_text = replied.quoted_text
-        sent_at = replied.sent_at
-        shortened = bool(replied.shortened)
-    else:
-        raw_author = str(replied.get("author") or "other")
-        author_name = replied.get("author_name")
-        text = str(replied.get("text") or "")
-        quoted_text = replied.get("quoted_text")
-        sent_at = replied.get("sent_at")
-        shortened = bool(replied.get("shortened", False))
-
-    author = str(raw_author or "other").strip().lower()
-    if author not in VALID_REPLIED_AUTHORS:
-        author = "other"
-    cleaned_text = str(text or "").strip()
-    if not cleaned_text:
-        raise ValueError("replied_message requires non-empty text")
-    encoded: dict[str, Any] = {
-        "author": author,
-        "text": cleaned_text[:16000],
-        "shortened": shortened or len(cleaned_text) > 16000,
-    }
-    if isinstance(author_name, str) and author_name.strip():
-        encoded["author_name"] = author_name.strip()[:128]
-    if isinstance(quoted_text, str) and quoted_text.strip():
-        encoded["quoted_text"] = quoted_text.strip()[:16000]
-    if isinstance(sent_at, str) and sent_at.strip():
-        try:
-            parsed = parse_timestamp(sent_at.strip())
-            encoded["sent_at"] = format_timestamp(parsed)
-        except ValueError:
-            try:
-                parsed_iso = datetime.fromisoformat(sent_at.strip().replace("Z", "+00:00"))
-                encoded["sent_at"] = format_timestamp(_utc(parsed_iso))
-            except ValueError:
-                pass
-    return encoded
-
-
-def _decode_replied_message(raw: Any) -> Optional[RepliedMessage]:
-    if not isinstance(raw, Mapping):
-        return None
-    author = str(raw.get("author") or "").strip()
-    text = str(raw.get("text") or "")
-    if not author or not text:
-        return None
-    return RepliedMessage(
-        author=author,
-        author_name=str(raw["author_name"]) if raw.get("author_name") else None,
-        text=text,
-        quoted_text=str(raw["quoted_text"]) if raw.get("quoted_text") else None,
-        sent_at=str(raw["sent_at"]) if raw.get("sent_at") else None,
-        shortened=bool(raw.get("shortened", False)),
-    )
 
 
 def _verified_sender_flags(verified: VerifiedFrame) -> tuple[Optional[str], str, bool, bool]:
@@ -429,8 +368,9 @@ def build_task_steer_body(
             encoded_atts = [dict(item) for item in attachments[:_MAX_STEER_ATTACHMENTS]]
             if encoded_atts:
                 action_obj["attachments"] = encoded_atts
-        if replied_message is not None:
-            action_obj["replied_message"] = _encode_replied_message(replied_message)
+        encoded_replied = encode_replied_message(replied_message)
+        if encoded_replied is not None:
+            action_obj["replied_message"] = encoded_replied
 
     body: dict[str, Any] = {
         "task_id": cleaned_task_id,
@@ -474,7 +414,7 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
         raw_atts = action.get("attachments")
         if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes)):
             attachments = tuple(dict(item) for item in raw_atts if isinstance(item, Mapping))
-        replied_message = _decode_replied_message(action.get("replied_message"))
+        replied_message = decode_replied_message(action.get("replied_message"))
 
     sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     expires_at = parse_timestamp(str(verified.frame.expires_at))
@@ -973,12 +913,12 @@ async def verify_and_keep_protocol1_steer_attachments(
     blob_store: Optional[BlobStore],
     logger: logging.Logger = _LOGGER,
 ) -> list[UserTaskAttachment]:
-    """Verify ``UA1_BLOBS`` attachments on a verified ``task.steer`` and record them on the worker task (C06).
+    """Verify ``UA1_BLOBS`` integrity on a verified ``task.steer`` and record attachments on the task (C06).
 
-    Unlike gateway->lead ``TaskSteering`` attachments (which run ``steering_files_check`` and
-    refuse ``parent_task_id is not None``), protocol 1 ``task.steer`` frames are cryptographically
-    signed by the verified requester/lead and carry ``UA1_BLOBS`` blob references whose SHA-256
-    digest and byte size are verified directly against ``BlobStore``.
+    For person-originated ``tasks.steer``, ``team_services`` checks each attachment's ownership
+    against the person (``TaskOperations._attachments_owned`` / ``BlobService.attachment_owned_by``)
+    before signing ``task.steer``; this helper then verifies each ``UA1_BLOBS`` reference's
+    SHA-256 digest and byte size directly against ``BlobStore``.
     """
 
     if not raw_attachments:

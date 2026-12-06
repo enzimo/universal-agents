@@ -26,10 +26,15 @@ from custom_agents.access_request_runtime import _resume_without_live_turn
 from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, record_human_interaction_blocker
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes
-from custom_agents.task_steering_runtime import handle_task_steering_message
+from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
+from custom_agents.task_steering_runtime import (
+    ANSWER_TAKEN_RECOVERY,
+    apply_person_task_steer,
+    consume_pending_proactive_guidance_message,
+)
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
 from storage.config import resolve_storage_settings
 from custom_messages.contracts.access_v2 import AccessRequestStatus
 
@@ -248,50 +253,83 @@ async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_
     """Accept both replies before running, including a shorter correction."""
 
     _interrupted_task(tmp_path, "TeamArchitect")
+    # Mark the pre-restart task as waiting on a requester's answer so the first reply takes
+    # the recovery-answer path and a later shorter correction arrives as proactive guidance.
+    pre_restart = _manager(tmp_path, "TeamArchitect")
+    pre_restart.restore_runtime_state()
+    pre_restart.append_history_entry(
+        TASK_ID,
+        "Waiting for requester confirmation.",
+        entry_type=TaskHistoryType.QUERY_EVENT,
+        importance=TaskHistoryImportance.HIGH,
+        details={
+            "event": INTERRUPT_REQUEST_EVENT,
+            INTERRUPT_WAITS_ON_REQUESTER_KEY: True,
+            "steering_id": "ask_before_restart",
+        },
+    )
+    pre_restart.update_main_task_state(TASK_ID, ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
+
     agent = _restarted_agent(tmp_path)
     agent.paused = True
+    agent.mid_turn_steering = {"enabled": True}
     agent._interrupted_turn_sessions = {}
+    agent._pending_proactive_task_steering = {}
     agent._processed_task_steering_ids = set()
     agent._agent_id_by_name = {}
     agent.named_agent_type_queue_map = {}
     agent.name = "Manager"
-    agent.team_comms = SimpleNamespace(send_message=AsyncMock())
     await recover_runtime_after_restart(agent)
     second_response = "Only send it to Alice"
 
+    async def _no_files(*_args, **_kwargs):
+        return []
+
     replies = [
         ("steer_first", first_response),
+        ("steer_first", first_response),  # Redelivery of the taken answer must not add another note.
         ("steer_second", second_response),
-        ("steer_second", second_response),  # Redelivery must not add another note.
+        ("steer_second", second_response),  # Redelivery of follow-up guidance must not duplicate.
     ]
+    outcomes = []
     for steering_id, response in replies:
-        await handle_task_steering_message(
-            agent,
-            TaskSteering(
-                steering_id=steering_id,
-                steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
-                target_task_id=TASK_ID,
-                guidance_text=response,
-            ),
-            MessageHeader(from_agent_id="gateway", response_routing_key="gateway_response"),
-            MessageMeta(is_response_requested=True),
+        outcomes.append(
+            await apply_person_task_steer(
+                agent,
+                task_info=agent.task_manager.get_task_info(TASK_ID),
+                decoded=SimpleNamespace(
+                    steer_id=steering_id,
+                    guidance_text=response,
+                    attachments=(),
+                    replied_message=None,
+                ),
+                keep_files=_no_files,
+            )
         )
 
-    statuses = [call.kwargs["message"].msg_content for call in agent.team_comms.send_message.await_args_list]
-    assert [(status.steering_id, status.status) for status in statuses] == [
-        ("steer_first", TaskSteeringStatus.ACCEPTED),
-        ("steer_second", TaskSteeringStatus.ACCEPTED),
-        ("steer_second", TaskSteeringStatus.ACCEPTED),
+    assert outcomes == [
+        ANSWER_TAKEN_RECOVERY,
+        "duplicate_answer",
+        "guidance_applied",
+        "duplicate_guidance",
     ]
-    # Read the persisted notes through a new manager, as another restart would.
+    # Read the persisted notes and guidance through a new manager, as another restart would.
     restored = _manager(tmp_path, "TeamArchitect")
     restored.restore_runtime_state()
     directive = restored.read_runtime_resume_directive(TASK_ID)
     assert directive is not None
     assert "A directive saved before the restart." in directive
-    assert directive.count("Runtime mid-turn interrupt response") == 2
+    assert directive.count("Runtime mid-turn interrupt response") == 1
     assert first_response in directive
-    assert directive.endswith(second_response)
+    restored_agent = SimpleNamespace(
+        id="manager_1",
+        task_manager=restored,
+        _pending_proactive_task_steering={},
+        _processed_task_steering_ids=set(),
+        _logger=logging.getLogger("test.restart_resume"),
+    )
+    guidance = await consume_pending_proactive_guidance_message(restored_agent, TASK_ID)
+    assert second_response in guidance
     restored.release_turn_start_notes(TurnStartNotes(TASK_ID, resume_directive=directive))
     assert restored.read_runtime_resume_directive(TASK_ID) is None
 

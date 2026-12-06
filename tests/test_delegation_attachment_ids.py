@@ -98,14 +98,12 @@ from tests.test_question_answer_files import (
 from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
     TASK,
     _files_entries,
-    _gateway_meta,
     _messages,
     _no_background_work,
     _own,
     _send,
     _upload,
     _verify_keys,
-    statuses,
 )
 
 pytestmark = pytest.mark.integration
@@ -253,7 +251,7 @@ class _Files:
 
 
 @pytest_asyncio.fixture
-async def lead(tmp_path: Path, layout: InstanceLayout, statuses: Any) -> tuple[Any, _Files]:  # noqa: F811
+async def lead(tmp_path: Path, layout: InstanceLayout) -> tuple[Any, _Files]:
     """Ann's lead: turn 1 sent a photo; the request (TASK) has a page, and a guidance brought page two."""
 
     agent = _lead(tmp_path, layout)
@@ -271,8 +269,16 @@ async def lead(tmp_path: Path, layout: InstanceLayout, statuses: Any) -> tuple[A
         idempotency_key="key_page_two",
         attachments=[page_two],
     )
-    await _send(agent, guidance, _gateway_meta(guidance, task_id=TASK))
-    return agent, _Files(photo, page, page_two)
+    assert await _send(agent, guidance) == "guidance_applied"
+    from custom_agents.conversation_attachments import TaskAttachments
+
+    kept_page_two = next(
+        att
+        for att in TaskAttachments.load(agent.task_manager.get_task_info(TASK), agent._conversation_store).own
+        if att.attachment_id == page_two.attachment_id
+    )
+    assert kept_page_two.blob_ref() == page_two.blob_ref()
+    return agent, _Files(photo, page, kept_page_two)
 
 
 def _delegation(attachment_ids: Any = _UNSET, **fields: Any) -> DelegateTaskAction:

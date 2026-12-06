@@ -171,4 +171,18 @@ def run_repository_for_agent(agent: Any, *, optional: bool = False) -> ToolSetup
     return repository
 
 
-__all__ = ["RUN_TABLE", "ToolSetupRunConflict", "ToolSetupRunRepository", "run_repository_for_agent"]
+def run_repository(agent: Any) -> ToolSetupRunRepository:
+    """The agent's run store over its task storage (cached on the agent)."""
+
+    repository = run_repository_for_agent(agent, optional=False)
+    assert repository is not None
+    return repository
+
+
+__all__ = [
+    "RUN_TABLE",
+    "ToolSetupRunConflict",
+    "ToolSetupRunRepository",
+    "run_repository",
+    "run_repository_for_agent",
+]

@@ -11,7 +11,20 @@ the pre-tool hook runs:
     script/syntax checks ``python_env`` runs first;
   - ``resolve_after_action_report_review`` (``status="saved_to_knowledge"``)
     -> ``knowledge_write`` (``fn:knowledge``, ``WRITE``), only after the same
-    manager-only, input, and pending-review/person checks the tool runs first.
+    manager-only, input, and pending-review/person checks the tool runs first;
+  - ``exa_search``, ``exa_get_contents``, ``brave_web_search_artifact``,
+    ``brave_llm_context_artifact``, and ``capture_web_screenshot`` -> their
+    backing broker HTTP tool check (``http:exa``, ``http:brave-search``,
+    ``http:crawl4ai`` classified from the actual URL path including any
+    configured ``CRAWL4AI_BASE_URL`` path prefix) marked
+    ``broker_claimable=True``, only after the same input checks that decide
+    whether the broker is called;
+  - ``set_up_tools`` -> ``procedure:tool_setup#status`` (``READ``) marked
+    ``broker_claimable=True``, only when the call will reach the broker (after
+    the same team-lead, person/task, level, stored-run, and ``1..12``
+    setup-order checks that decide whether the broker is called; a resumed call
+    that finds its stored setup run makes no broker call and is decided on
+    ``fn:tool_setup`` alone).
 - Execution/SSH pre-consume guard checks (``execution_guard_check_for_call``,
   invoked via ``AccessService.decide_all(..., before_consume=...)`` whenever
   the call would spend one or more one-time grants):
@@ -81,7 +94,8 @@ try:
 except ImportError:  # pragma: no cover - psycopg is installed in runtime environments
     _PsycopgError = None  # type: ignore[assignment]
 
-from access_catalog.catalog import ToolCatalog
+from access_catalog.catalog import FUNCTION_BACKING_BROKER_TOOLS, ToolCatalog
+from access_catalog.http_routes import classify_http_request
 from access_control import safe_open
 from access_control.decisions import (
     UNCONFINED_EXECUTION_OPERATION,
@@ -92,6 +106,8 @@ from access_control.decisions import (
 from access_control.entities import AgentPrincipal, PersonPrincipal, operation_id
 from access_control.safe_open import UnsafePath
 from assistant_gateway.attachments import extract_attachment_paths
+from config_loader import get_config
+from custom_agents.tool_setup_runs import run_id_for
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessLevel,
@@ -104,26 +120,41 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
 from custom_tools.call_arg_rules import (
+    BRAVE_LLM_CONTEXT_URL,
+    BRAVE_WEB_SEARCH_URL,
+    CRAWL4AI_CRAWL_PATH,
     DEFAULT_PYTHON_CODE_PATH,
+    EXA_CONTENTS_URL,
+    EXA_SEARCH_URL,
     PYTHON_ENV_ACTIONS,
     PYTHON_ENV_UNCONFINED_ACTIONS,
+    TOOL_SETUP_BROKER_ACTION,
+    TOOL_SETUP_BROKER_PROVIDER,
+    TOOL_SETUP_MAX_TOOLS,
     KnowledgeLesson,
     aar_review_matches_person,
     blocked_credential_command,
+    brave_llm_context_reaches_broker,
+    brave_web_search_reaches_broker,
+    exa_search_input_error,
     is_report_site_kind,
     lesson_problem,
     lookup_pending_aar_review_for_lesson,
     loopback_target,
+    normalize_exa_urls,
     normalize_python_env_action,
     normalize_python_env_args,
     normalize_python_env_packages,
     normalize_shell_commands,
+    normalize_tool_setup_ids,
     parse_after_action_report_review_status,
     parse_bool_arg,
     parse_json_string_list,
     parse_python_env_command,
+    parse_tool_setup_level,
     resolve_python_env_slug,
     safe_python_env_slug,
+    screenshot_reaches_broker,
     validate_shell_command,
 )
 from custom_tools.path_rules import (
@@ -163,7 +194,9 @@ from runtime_settings.instance_layout import (
     WorkspaceScope,
     workspace_scope,
 )
+from runtime_settings.services import configured_crawl4ai_base_url
 from storage.execution_control_repository import create_execution_control_repository
+from storage.tool_setup_run_repository import run_repository
 
 logger = logging.getLogger(__name__)
 
@@ -953,6 +986,181 @@ def execution_guard_check_for_call(
     return None
 
 
+def _validate_selected_tool_args(
+    selected_tool: Any,
+    args: Mapping[str, Any],
+    *,
+    function: str,
+    agent: Any = None,
+) -> tuple[bool, Mapping[str, Any]]:
+    """Run ``args`` through Strands' ``selected_tool._metadata.validate_input`` when available.
+
+    Returns ``(False, args)`` when Strands input validation rejects the call
+    (so the tool function will not run and no backing broker check is needed),
+    or ``(True, validated_args)`` with the exact converted values the tool
+    receives. When ``selected_tool`` is ``None`` (direct ``decide_call`` or
+    unit calls), quietly falls back to ``(True, args)``. When a non-``None``
+    ``selected_tool`` lacks a callable ``_metadata.validate_input`` or returns
+    a non-mapping, logs ``event=backing_check_input_unvalidated`` before
+    falling back to ``(True, args)``.
+    """
+
+    if selected_tool is None:
+        return True, args
+    metadata = getattr(selected_tool, "_metadata", None)
+    validate = getattr(metadata, "validate_input", None)
+    if not callable(validate):
+        logger.warning(
+            "Selected tool has no Strands _metadata.validate_input; backing-check planner "
+            "falling back to raw arguments. event=backing_check_input_unvalidated "
+            "function=%s agent_id=%s tool_type=%s reason=missing_validator",
+            function,
+            getattr(agent, "id", None) or "-",
+            type(selected_tool).__name__,
+        )
+        return True, args
+    try:
+        validated = validate(dict(args))
+    except ValueError:
+        return False, args
+    if isinstance(validated, Mapping):
+        return True, validated
+    logger.warning(
+        "Selected tool validator returned non-mapping (%s); backing-check planner "
+        "falling back to raw arguments. event=backing_check_input_unvalidated "
+        "function=%s agent_id=%s tool_type=%s reason=non_mapping_result",
+        type(validated).__name__,
+        function,
+        getattr(agent, "id", None) or "-",
+        type(selected_tool).__name__,
+    )
+    return True, args
+
+
+def _broker_http_extra_op(
+    catalog: ToolCatalog,
+    tool_id: str,
+    method: str,
+    url_or_path: str,
+) -> tuple[OperationCheck, ...]:
+    tool = catalog.tools.get(tool_id)
+    if tool is None:
+        return ()
+    resolution = classify_http_request(tool, method, url_or_path)
+    return (OperationCheck(resolution=resolution, hand_on_for_task=True, broker_claimable=True),)
+
+
+def _exa_search_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+    if exa_search_input_error(args.get("query"), args.get("num_results")) is not None:
+        return ()
+    return _broker_http_extra_op(catalog, FUNCTION_BACKING_BROKER_TOOLS["exa_search"], "POST", EXA_SEARCH_URL)
+
+
+def _exa_get_contents_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+    if not normalize_exa_urls(args.get("urls")):
+        return ()
+    return _broker_http_extra_op(catalog, FUNCTION_BACKING_BROKER_TOOLS["exa_get_contents"], "POST", EXA_CONTENTS_URL)
+
+
+def _brave_web_search_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+    if not brave_web_search_reaches_broker(args.get("query"), args.get("safesearch", "moderate")):
+        return ()
+    return _broker_http_extra_op(
+        catalog, FUNCTION_BACKING_BROKER_TOOLS["brave_web_search_artifact"], "GET", BRAVE_WEB_SEARCH_URL
+    )
+
+
+def _brave_llm_context_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+    if not brave_llm_context_reaches_broker(args.get("query"), args.get("context_threshold_mode", "balanced")):
+        return ()
+    return _broker_http_extra_op(
+        catalog, FUNCTION_BACKING_BROKER_TOOLS["brave_llm_context_artifact"], "GET", BRAVE_LLM_CONTEXT_URL
+    )
+
+
+def _capture_web_screenshot_extra_ops(catalog: ToolCatalog, args: Mapping[str, Any]) -> tuple[OperationCheck, ...]:
+    if not screenshot_reaches_broker(
+        url=args.get("url"),
+        width_px=args.get("width_px", 1280),
+        height_px=args.get("height_px", 720),
+        wait_seconds=args.get("wait_seconds", 2.0),
+        wait_for_images=args.get("wait_for_images", False),
+    ):
+        return ()
+    try:
+        full_url = f"{configured_crawl4ai_base_url(get_config())}{CRAWL4AI_CRAWL_PATH}"
+    except ValueError:
+        return ()
+    return _broker_http_extra_op(
+        catalog, FUNCTION_BACKING_BROKER_TOOLS["capture_web_screenshot"], "POST", full_url
+    )
+
+
+def _has_stored_tool_setup_run(
+    agent: Any,
+    *,
+    team_id: str | None,
+    task_id: str | None,
+    tool_use_id: str | None,
+) -> bool:
+    """Whether ``set_up_tools`` already stored a run for ``(team, task, tool_use_id)`` (resume skips the broker)."""
+
+    if agent is None or not team_id or not task_id or not tool_use_id:
+        return False
+    try:
+        return run_repository(agent).get(run_id_for(team_id, task_id, tool_use_id)) is not None
+    except Exception as exc:  # noqa: BLE001 - fail closed: plan broker check if run lookup fails
+        logger.warning(
+            "Could not check for an existing tool setup run; keeping broker backing check. "
+            "event=tool_setup_run_lookup_failed agent_id=%s task_id=%s tool_use_id=%s error_type=%s",
+            getattr(agent, "id", None) or "-",
+            task_id,
+            tool_use_id,
+            type(exc).__name__,
+        )
+        return False
+
+
+def _set_up_tools_extra_ops(
+    catalog: ToolCatalog,
+    args: Mapping[str, Any],
+    *,
+    agent: Any = None,
+    person_id: str | None = None,
+    team_id: str | None = None,
+    task_id: str | None = None,
+    tool_use_id: str | None = None,
+) -> tuple[OperationCheck, ...]:
+    if agent is not None:
+        if not bool(getattr(agent, "is_team_lead", False)):
+            return ()
+        if not person_id or not task_id:
+            return ()
+    try:
+        parse_tool_setup_level(args.get("level", "read"))
+    except ValueError:
+        return ()
+    wanted = normalize_tool_setup_ids(args.get("tool_ids"))
+    if not wanted:
+        return ()
+    if _has_stored_tool_setup_run(agent, team_id=team_id, task_id=task_id, tool_use_id=tool_use_id):
+        return ()
+    ordered = catalog.setup_order(wanted)
+    if not ordered or len(ordered) > TOOL_SETUP_MAX_TOOLS:
+        return ()
+    resolution = catalog.resolve_broker_action(TOOL_SETUP_BROKER_PROVIDER, TOOL_SETUP_BROKER_ACTION, {})
+    return (OperationCheck(resolution=resolution, hand_on_for_task=True, broker_claimable=True),)
+
+
+_BROKER_HTTP_EXTRA_OPS: dict[str, Callable[[ToolCatalog, Mapping[str, Any]], tuple[OperationCheck, ...]]] = {
+    "exa_search": _exa_search_extra_ops,
+    "exa_get_contents": _exa_get_contents_extra_ops,
+    "brave_web_search_artifact": _brave_web_search_extra_ops,
+    "brave_llm_context_artifact": _brave_llm_context_extra_ops,
+    "capture_web_screenshot": _capture_web_screenshot_extra_ops,
+}
+
+
 def extra_operation_checks(
     catalog: ToolCatalog,
     function: str,
@@ -960,9 +1168,13 @@ def extra_operation_checks(
     *,
     agent: Any = None,
     person_id: str | None = None,
+    team_id: str | None = None,
     context_id: str | None = None,
+    task_id: str | None = None,
+    selected_tool: Any = None,
+    tool_use_id: str | None = None,
 ) -> tuple[OperationCheck, ...]:
-    """Secondary Cedar operation checks that ``function`` will decide inside the tool."""
+    """Secondary Cedar operation checks that ``function`` will decide inside the tool or broker."""
 
     args = arguments if isinstance(arguments, Mapping) else {}
     if function == "shell":
@@ -971,6 +1183,29 @@ def extra_operation_checks(
         return _python_env_extra_ops(args, agent=agent, person_id=person_id, context_id=context_id)
     if function == "resolve_after_action_report_review":
         return _aar_review_extra_ops(catalog, args, agent=agent, person_id=person_id)
+    if function == "set_up_tools":
+        valid, checked_args = _validate_selected_tool_args(
+            selected_tool, args, function=function, agent=agent
+        )
+        if not valid:
+            return ()
+        return _set_up_tools_extra_ops(
+            catalog,
+            checked_args,
+            agent=agent,
+            person_id=person_id,
+            team_id=team_id,
+            task_id=task_id,
+            tool_use_id=tool_use_id,
+        )
+    broker_http_planner = _BROKER_HTTP_EXTRA_OPS.get(function)
+    if broker_http_planner is not None:
+        valid, checked_args = _validate_selected_tool_args(
+            selected_tool, args, function=function, agent=agent
+        )
+        if not valid:
+            return ()
+        return broker_http_planner(catalog, checked_args)
     return ()
 
 
