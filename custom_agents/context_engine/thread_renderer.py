@@ -8,6 +8,7 @@ from default_values import AGENT_DEFAULTS
 from custom_agents.conversation_delivery_states import MODEL_VISIBLE_TIMER_DELIVERY_STATES
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.prompt_context_sanitization import extract_display_request_text
+from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.token_estimation import estimate_tokens
 from storage.conversation_repository import is_memory_review_turn
 
@@ -233,9 +234,17 @@ class BudgetedThreadContextRenderer:
             parts = [
                 header,
                 "User:",
-                self._display_user_text(turn.get("problem_text") or "(no user text stored)"),
+                render_fenced_message_content(
+                    self._display_user_text(turn.get("problem_text") or ""),
+                    label="EARLIER USER MESSAGE",
+                    empty_placeholder="(no user text stored)",
+                ),
                 "Assistant:",
-                self._clean_text(turn.get("final_answer_text") or "(no assistant answer stored)"),
+                render_fenced_message_content(
+                    self._clean_text(turn.get("final_answer_text") or ""),
+                    label="EARLIER ASSISTANT MESSAGE",
+                    empty_placeholder="(no assistant answer stored)",
+                ),
             ]
             artifacts = self._render_artifacts(turn.get("artifact_summary") or turn.get("tool_artifact_manifest") or [])
             if artifacts:
@@ -257,10 +266,16 @@ class BudgetedThreadContextRenderer:
             [
                 header,
                 "User summary:",
-                self._truncate_tokens(self._clean_text(user_summary), user_summary_budget),
+                render_fenced_message_content(
+                    self._truncate_tokens(self._clean_text(user_summary), user_summary_budget),
+                    label="EARLIER USER SUMMARY",
+                ),
                 "",
                 "Assistant summary:",
-                self._truncate_tokens(self._clean_text(assistant_summary), assistant_summary_budget),
+                render_fenced_message_content(
+                    self._truncate_tokens(self._clean_text(assistant_summary), assistant_summary_budget),
+                    label="EARLIER ASSISTANT SUMMARY",
+                ),
             ]
         )
 

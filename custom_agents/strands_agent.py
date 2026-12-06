@@ -1380,9 +1380,14 @@ class UniversalAgent(BaseModel):
             logger=self._logger,
         )
 
-        # Build system prompt from role/goal/backstory if not provided directly
+        # Build system prompt from role/goal/backstory if not provided directly;
+        # always attach verified self-identity and generated topology contact_text (11A.2, 11A.6).
+        from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
+
         if not self.system_prompt and (self.role or self.goal or self.backstory):
             self.system_prompt = self._build_system_prompt()
+        else:
+            self.system_prompt = ensure_agent_identity_and_topology_prompt(self, self.system_prompt)
 
         # Inject self into tools that need agent context
         for tool in self.tools:
@@ -1458,9 +1463,14 @@ class UniversalAgent(BaseModel):
         self.task_manager.set_owner_identity(
             self.id, self.name, self.team_id, self.named_agent_type
         )
+        from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
+
+        self.system_prompt = ensure_agent_identity_and_topology_prompt(self, self.system_prompt)
         if self._context_engine is not None:
             if hasattr(self._context_engine, "agent_id"):
                 self._context_engine.agent_id = self.id
+            if hasattr(self._context_engine, "system_prompt"):
+                self._context_engine.system_prompt = self.system_prompt
             mpm = getattr(self._context_engine, "memory_plugin_manager", None)
             if mpm is not None:
                 mpm.agent_id = self.id
@@ -1571,6 +1581,7 @@ class UniversalAgent(BaseModel):
                 build_tool_setup_context=lambda meta: tool_setup_runtime.tool_setup_context(self, meta),
                 build_person_role_context=lambda meta: person_role_context(self, meta),
                 build_team_view_context=lambda meta: team_view_digest_for_agent(self, meta),
+                build_verified_sender_line=self._build_verified_sender_line,
             ),
         )
 
@@ -1582,12 +1593,23 @@ class UniversalAgent(BaseModel):
             error, max_chars=max_chars
         )
 
+    def _build_verified_sender_line(
+        self, content: Any, header: Any, meta: Any, task_id: Optional[str]
+    ) -> str:
+        from custom_agents.verified_sender import build_verified_sender_line_for_agent
+
+        return build_verified_sender_line_for_agent(
+            self, content=content, header=header, meta=meta, task_id=task_id
+        )
+
     def _build_system_prompt(self) -> str:
         """Builds the system prompt from role, goal, and backstory components.
 
         Performs template substitution for placeholders like:
         - {{team_id_undefined}} -> team_id
         """
+        from custom_agents.verified_sender import ensure_agent_identity_and_topology_prompt
+
         prompt_parts = []
         if self.role:
             prompt_parts.append(f"Your Role: {self.role}")
@@ -1599,7 +1621,7 @@ class UniversalAgent(BaseModel):
                 MESSAGE_FILL_NAME.TEAM_ID, self.team_id
             )
             prompt_parts.append(f"Team Backstory: {filled_backstory}")
-        return "\n\n".join(prompt_parts)
+        return ensure_agent_identity_and_topology_prompt(self, "\n\n".join(prompt_parts))
 
     def _format_uptime(self) -> str:
         """Return human-readable uptime since this agent instance started."""

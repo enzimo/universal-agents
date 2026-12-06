@@ -46,6 +46,10 @@ from custom_agents.prompt_context_sanitization import (
     render_replied_message_lines,
     sanitize_history_summary_for_prompt,
 )
+from custom_agents.verified_sender import (
+    render_fenced_message_content,
+    sanitize_single_line_metadata,
+)
 from custom_agents.runtime_state_store import RuntimeStateStore, TaskRuntimeSnapshotRow
 from custom_agents.task_manager_after_action_reports import AfterActionReportCoordinator
 from custom_agents.task_manager_objectives import ObjectiveCoordinator
@@ -3342,7 +3346,10 @@ class TaskManager(
             return ""
         lines = ["", "## TaskQuery History"]
         for query in queries:
-            lines.append(f"- `{getattr(query, 'query_type', 'N/A')}`: {getattr(query, 'message', query)}")
+            q_type = sanitize_single_line_metadata(getattr(query, "query_type", "N/A"), max_chars=48)
+            q_msg = getattr(query, "message", query)
+            lines.append(f"- `{q_type}`:")
+            lines.append(render_fenced_message_content(str(q_msg or ""), label="CLARIFICATION CONTENT"))
             replied = getattr(query, "replied_message", None)
             if replied is not None:
                 lines.extend(render_replied_message_lines(replied, subject="clarification answer"))
@@ -4113,23 +4120,28 @@ class TaskManager(
             if task_header is None and task_meta is None:
                 return ""
             lines: list[str] = []
-            from_agent = _metadata_value(getattr(task_meta, "from_agent_name", None))
-            if from_agent:
-                lines.append(f"- **From Agent:** {from_agent}")
+            # Use verified header.from_agent_id only; never render unverified meta.from_agent_name (11A.6).
+            from_agent_id = _metadata_value(getattr(task_header, "from_agent_id", None))
+            if from_agent_id:
+                lines.append(
+                    f"- **Verified Sender ID:** {sanitize_single_line_metadata(from_agent_id, max_chars=120)}"
+                )
             to_agent = _metadata_value(getattr(task_meta, "to_agent_name", None))
             to_named_agent_type = _metadata_value(
                 getattr(task_meta, "to_named_agent_type", None)
             )
             if to_agent:
-                lines.append(f"- **To Agent:** {to_agent}")
+                lines.append(f"- **To Agent:** {sanitize_single_line_metadata(to_agent, max_chars=120)}")
             if to_named_agent_type:
-                lines.append(f"- **To Named Agent Type:** {to_named_agent_type}")
+                lines.append(
+                    f"- **To Named Agent Type:** {sanitize_single_line_metadata(to_named_agent_type, max_chars=120)}"
+                )
             requester_type = _metadata_value(getattr(task_meta, "requester_type", None))
             if requester_type:
-                lines.append(f"- **Requester Type:** {requester_type}")
+                lines.append(f"- **Requester Type:** {sanitize_single_line_metadata(requester_type, max_chars=80)}")
             timestamp = _metadata_value(getattr(task_header, "timestamp", None))
             if timestamp:
-                lines.append(f"- **Envelope Timestamp:** {timestamp}")
+                lines.append(f"- **Envelope Timestamp:** {sanitize_single_line_metadata(timestamp, max_chars=64)}")
             return "\n".join(lines) + ("\n" if lines else "")
 
         history_entries = self.get_task_history_entries(
@@ -4167,9 +4179,12 @@ class TaskManager(
         if getattr(task, "errors", None):
             md += "- **Errors:**\n"
             for err in task.errors:
-                md += f"  - {err}\n"
+                md += render_fenced_message_content(str(err), label="TASK ERROR") + "\n"
         if getattr(task, "answer", None):
-            md += f"- **Answer:** {task.answer}\n"
+            answer_text = getattr(task.answer, "answer", None)
+            raw_ans = answer_text if isinstance(answer_text, str) else str(task.answer)
+            md += "- **Answer:**\n"
+            md += render_fenced_message_content(raw_ans, label="TASK ANSWER") + "\n"
 
         digest_markdown = (
             self.render_execution_digest_markdown(task_id)
@@ -4196,10 +4211,16 @@ class TaskManager(
             md += "\n## Subtasks\n"
             for subtask in subtasks:
                 state = subtask.task_state[-1][0] if subtask.task_state else "unknown"
-                md += f"- **{subtask.task_id}** ({state})"
+                md += f"- **{sanitize_single_line_metadata(subtask.task_id, max_chars=120)}** ({sanitize_single_line_metadata(state, max_chars=64)})\n"
                 if getattr(subtask, "answer", None):
-                    md += f" Answer: {subtask.answer}"
-                md += "\n"
+                    sub_ans_text = getattr(subtask.answer, "answer", None)
+                    raw_sub_ans = sub_ans_text if isinstance(sub_ans_text, str) else str(subtask.answer)
+                    md += "  Answer:\n"
+                    md += render_fenced_message_content(raw_sub_ans, label="SUBTASK ANSWER") + "\n"
+                if getattr(subtask, "errors", None):
+                    md += "  Errors:\n"
+                    for sub_err in subtask.errors:
+                        md += render_fenced_message_content(str(sub_err), label="SUBTASK ERROR") + "\n"
 
         return md
 
