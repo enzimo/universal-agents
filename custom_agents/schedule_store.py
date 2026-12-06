@@ -1940,7 +1940,7 @@ class ScheduleStore:
         now: Optional[datetime] = None,
         claim_ttl_seconds: int = DEFAULT_SCHEDULE_CLAIM_TTL_SECONDS,
         exclude_schedule_ids: tuple[str, ...] = (),
-    ) -> Optional[dict]:
+    ) -> Optional[dict[str, Any]]:
         """Claim the earliest due ``fixed_message`` schedule for 0-turn delivery from team_services (A5, C07)."""
 
         now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)

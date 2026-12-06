@@ -201,26 +201,16 @@ class ScheduleRepository(Protocol):
         parallel_thread: Optional[bool] = None,
     ) -> Optional[dict]: ...
 
-    def _fixed_message_claim_eligibility_sql(self, *, filter_team: bool) -> str:
-        team_clause = (
-            f"AND (claim_team_id IS NULL OR claim_team_id = {self._dialect.bind})"
-            if filter_team
-            else ""
-        )
-        return f"""
-            enabled = 1
-            AND COALESCE(action_type, 'task') = 'fixed_message'
-            AND (remaining_count IS NULL OR remaining_count > 0)
-            AND (paused_until IS NULL OR paused_until <= {self._dialect.bind})
-            AND next_fire_at <= {self._dialect.bind}
-            AND (expires_at_utc IS NULL OR expires_at_utc > {self._dialect.bind})
-            AND (
-                claimed_by_agent_id IS NULL
-                OR claim_expires_at IS NULL
-                OR claim_expires_at <= {self._dialect.bind}
-            )
-            {team_clause}
-        """
+    def claim_next_due_fixed_message(
+        self,
+        *,
+        now_iso: str,
+        claim_expires_at: str,
+        claimer_id: str,
+        claim_token: str,
+        team_id: Optional[str] = None,
+        exclude_schedule_ids: tuple[str, ...] = (),
+    ) -> Optional[dict[str, Any]]: ...
 
     def release_claim(
         self,
@@ -619,7 +609,6 @@ class _RelationalScheduleRepository:
             1 if allow_unscoped else 0,
             claimer_team_id,
         )
-
 
     def _fixed_message_claim_eligibility_sql(self, *, filter_team: bool) -> str:
         team_clause = (

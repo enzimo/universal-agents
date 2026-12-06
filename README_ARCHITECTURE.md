@@ -9436,8 +9436,9 @@ counters persist transactionally with task state and survive restarts and handba
   atomically when a handed-back or queued task is next claimed) plus `ledger.fact(access_decided)`
   to the lead. Lead-side callers live in `custom_agents.lead_request_controls`;
   `pause_own_request` and `resume_own_request` are called from `control_task_queue`, and
-  `withdraw_request_access` is exposed via `withdraw_access_request` (`fn:access`,
-  wired end-to-end in Phase 4 Step 4).
+  `custom_agents.lead_request_controls.withdraw_request_access` is exposed to TeamLead via the
+  `custom_tools.providers.access.withdraw_access_request` tool (`fn:access`, wired end-to-end
+  in Phase 4 Step 4).
 
 ## Worker mediation, pass-by-reference content, wire access requests, and fixed-message schedules (Phase 4 Step 4)
 
@@ -9446,9 +9447,10 @@ copy/relay turns, moves agent access requests and gateway review cards onto sign
 frames, and adds zero-turn fixed-message reminders:
 
 - **Strict worker-to-lead boundary (delegated `notify_user` removal):**
-  `custom_tools.providers.notifications` removes `notify_user` from delegated-worker tool sets
-  (never advertised via `available_tools`, refused at runtime by `notify_user` itself if a
-  delegated worker invokes it). Workers communicate only with their delegating TeamLead through
+  `custom_agents.tool_presentation` and `custom_agents.tool_sync` withhold `notify_user` from
+  delegated-worker tool sets (never advertised via `available_tools`), and
+  `custom_tools.providers.communication.notify_user` refuses the call at runtime if a delegated
+  worker invokes it. Workers communicate only with their delegating TeamLead through
   typed `task.report` (`lessons`, `worker_result`, `record_changed`, `notice`), `task.progress`,
   `task.question` (with structured `purpose`: `input`, `setup`, `scope`, `budget`,
   `coordination`, `help`, `outside_help`, `runtime_pause`, `recovery_checkpoint`), and
@@ -9499,13 +9501,14 @@ frames, and adds zero-turn fixed-message reminders:
   `action_digest` bindings per C02 so a one-time grant can only authorize the matching action
   digest), pushes `access.review(state="open")` to the gateway edge so the person's Inbox
   updates without polling, and records `ledger.fact(access_requested)` for the lead. When the
-  person decides in the Inbox, `assistant_gateway` sends signed `access.resolved` to
-  `work.team`, and `team_services.access_decisions` delivers `access.decision` to the requester,
-  `access.review(state="closed")` to the gateway edge, and `ledger.fact(access_decided)` to the
-  lead. A TeamLead can cancel a pending worker request via `withdraw_access_request`
-  (`access.withdraw` on `svc.team`), which delivers `access.decision(withdrawn, by="lead")` to
-  the worker, `access.review(state="closed", reason="withdrawn")` to the gateway edge, and
-  `ledger.fact(access_decided, status="withdrawn")` to the lead in one outbox transaction.
+  person decides in the Inbox, `assistant_gateway` closes its local card and sends signed
+  `access.resolved` to `work.team`, and `team_services.access_decisions` delivers
+  `access.decision` to the requester and `ledger.fact(access_decided)` to the lead. A TeamLead
+  can cancel a pending worker request via `withdraw_access_request` (`access.withdraw` on
+  `svc.team`), which delivers `access.decision(withdrawn, by="lead")` to the worker,
+  `access.review(state="closed", reason="withdrawn")` to the gateway edge so the Inbox card
+  closes, and `ledger.fact(access_decided, status="withdrawn")` to the lead in one outbox
+  transaction.
   Refused one-time/denied actions are tracked per task under a lock on `RuntimeAccess` and
   cleared only after end-of-task cleanup.
 - **Zero-turn `fixed_message` schedules (`team_services.scheduler.FixedMessageScheduleRunner`, B13):**

@@ -144,6 +144,7 @@ class ScheduleOperations:
         install_defaults: Optional[ScheduleInstallDefaults] = None,
         custody_repository: Optional[TeamCustodyRepository] = None,
         runtime_state_repository: Optional[RuntimeStateRepository] = None,
+        edge_for_gateway_runtime: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self._store = store
         self._people = people
@@ -156,6 +157,7 @@ class ScheduleOperations:
         self._on_fixed_message_changed: Optional[Callable[[], None]] = None
         self._conversations = conversations
         self._install_defaults = install_defaults or ScheduleInstallDefaults()
+        self._edge_for_gateway_runtime = edge_for_gateway_runtime
         storage_settings = getattr(store, "_storage_settings", None)
         self._custody_repository = (
             custody_repository
@@ -825,6 +827,17 @@ class ScheduleOperations:
                 "invalid_request",
                 "Fixed-message schedules require deliver_to.delivery_ref so team_services knows where to deliver the reminder.",
             )
+        fixed_message_edge_id: Optional[str] = None
+        if actor.from_gateway and actor.gateway_runtime_id and self._edge_for_gateway_runtime is not None:
+            resolved_edge = self._edge_for_gateway_runtime(actor.gateway_runtime_id)
+            if resolved_edge and str(resolved_edge).strip():
+                fixed_message_edge_id = str(resolved_edge).strip()
+        elif actor.from_agent and actor.bound_root_task_id and self._custody_repository is not None:
+            root_row = self._custody_repository.get(person.team_id, actor.bound_root_task_id)
+            if root_row is not None and root_row.requester_target == "edge" and root_row.requester_id:
+                fixed_message_edge_id = str(root_row.requester_id).strip() or None
+        if fixed_message_edge_id is None and existing is not None and existing.fixed_message_edge_id:
+            fixed_message_edge_id = str(existing.fixed_message_edge_id).strip() or None
         schedule = ScheduledMessage(
             schedule_id=schedule_id,
             schedule_name=schedule_name,
@@ -834,6 +847,7 @@ class ScheduleOperations:
             action_type="fixed_message" if action_type == "fixed_message" else "task",
             fixed_message_text=fixed_message_text.strip() if fixed_message_text is not None else None,
             fixed_message_attachments=fixed_message_attachments,
+            fixed_message_edge_id=fixed_message_edge_id,
             payload=Task(
                 task_type=MessageMetaType.REQUEST,
                 problem_statement=instruction.strip(),
@@ -1046,7 +1060,7 @@ class ScheduleOperations:
     def _list_page(self, rows: list[ScheduledMessage], person: CommandPerson, *, offset: int, limit: int) -> dict[str, Any]:
         """Stop before the next row would exceed the signed reply's byte budget."""
 
-        shown = []
+        shown: list[dict[str, Any]] = []
         size = encoded_size({"outcome": "ok", "schedules": [], "total": len(rows), "next_offset": len(rows)})
         for schedule in rows[offset:offset + limit]:
             wire = self._wire_schedule(schedule, person)
@@ -1095,8 +1109,9 @@ class ScheduleOperations:
         if preview:
             row["instruction_preview"] = preview[:_PREVIEW_MAX]
         self._wire_times(schedule, row, worker)
-        if getattr(schedule, "repeat_count", None) is not None:
-            row["repeat_count"] = int(schedule.repeat_count)
+        repeat_count = getattr(schedule, "repeat_count", None)
+        if repeat_count is not None:
+            row["repeat_count"] = int(repeat_count)
         self._wire_notes(schedule, row)
         return row
 

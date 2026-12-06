@@ -1052,7 +1052,7 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
     )
 
     @model_validator(mode="after")
-    def validate_delegation_instructions_budget(self) -> "ModelManagerEscalationAction":
+    def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
         from custom_agents.protocol1_delegation import LONG_TEXT_MAX
 
         if len(str(self.task.problem_statement or "")) > LONG_TEXT_MAX:

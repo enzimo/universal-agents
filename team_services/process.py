@@ -464,6 +464,27 @@ def team_operations(
     )
     runtime_state_repo = create_runtime_state_repository(storage_settings=storage, logger=_LOGGER)
     system_schedule_check = SystemScheduleCheck(config, people)
+    install_team_id = config.manager.team_id
+
+    def _edge_for_gateway_runtime(runtime_id: str) -> Optional[str]:
+        try:
+            hosts = read_expected_hosts(config.layout.trust_expected_hosts_path)
+            item = hosts.get(runtime_id)
+            if item is not None:
+                edges = item.edges.get(install_team_id, ())
+                if edges:
+                    return str(edges[0])
+            return None
+        except Exception:
+            _LOGGER.warning(
+                "Could not resolve gateway edge for runtime from expected-hosts.json. "
+                "event=team_services_gateway_edge_lookup_failed team=%s runtime=%s",
+                install_team_id,
+                runtime_id,
+                exc_info=True,
+            )
+            return None
+
     schedules = ScheduleOperations(
         schedule_store,
         people,
@@ -483,6 +504,7 @@ def team_operations(
         ),
         custody_repository=custody_repo,
         runtime_state_repository=runtime_state_repo,
+        edge_for_gateway_runtime=_edge_for_gateway_runtime,
     )
     families: list[OperationFamily] = [memory.family(), knowledge.family(), topics.family(), schedules.family()]
     if blob_service is not None:

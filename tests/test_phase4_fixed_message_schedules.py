@@ -170,6 +170,7 @@ def test_schedules_install_and_list_support_fixed_message(tmp_path: Path) -> Non
         lambda: now,
         SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None),  # type: ignore[arg-type]
         install_defaults=ScheduleInstallDefaults(instance_name="inst", lead_agent_type="TeamArchitect"),
+        edge_for_gateway_runtime=lambda rt: "edge_gw_2" if rt == "gw_rt_2" else None,
     )
     person = CommandPerson(person_id="user-alice", team_id=TEAM_EX, roles=("admin",))
     actor = InstallActorCheck(
@@ -181,6 +182,7 @@ def test_schedules_install_and_list_support_fixed_message(tmp_path: Path) -> Non
         session_agent_role=None,
         owner_vouched=True,
         reason="",
+        gateway_runtime_id="gw_rt_2",
     )
 
     install_body: dict[str, Any] = {
@@ -203,8 +205,28 @@ def test_schedules_install_and_list_support_fixed_message(tmp_path: Path) -> Non
     sched, dref = ops._build_schedule_from_install(actor, install_body, resolved_instruction=None)
     assert sched.action_type == "fixed_message"
     assert sched.fixed_message_text == "Daily standup starts in 5 minutes."
+    assert sched.fixed_message_edge_id == "edge_gw_2"
     assert dref == DELIVERY_REF_EX
     assert sched.claim_named_agent_type is None
+
+    # F11: Replacing without a gateway runtime lookup still preserves fixed_message_edge_id
+    actor_no_rt = InstallActorCheck(
+        person=person,
+        person_id="user-alice",
+        from_gateway=True,
+        from_agent=False,
+        is_lead_host=False,
+        session_agent_role=None,
+        owner_vouched=True,
+        reason="",
+    )
+    replaced, _ = ops._build_schedule_from_install(
+        actor_no_rt,
+        dict(install_body, mode="replace"),
+        resolved_instruction=None,
+        existing=sched,
+    )
+    assert replaced.fixed_message_edge_id == "edge_gw_2"
 
     # Round-trip via schedule_install_body preserves action.type='fixed_message'
     rt_body = schedule_install_body(
