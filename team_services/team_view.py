@@ -765,17 +765,27 @@ class TeamViewWriter(TeamViewTaskWriter):
         lead = self._team_agents.lead()
         return lead.agent if lead is not None else None
 
+    def _person_ref_is_active(self, person_ref: str, person: Any) -> bool:
+        """Single decision rule for whether ``person_ref`` is active across live sync and bulk sweeps (C35)."""
+
+        if not person_ref or not _PERSON_REF_RE.fullmatch(person_ref):
+            return False
+        if person is not None:
+            if person.active:
+                self._departed_person_refs.discard(person_ref)
+                return True
+            return False
+        return person_ref not in self._departed_person_refs
+
     async def _is_person_active_ref(self, person_ref: str) -> bool:
         if not person_ref or not _PERSON_REF_RE.fullmatch(person_ref):
             return False
-        if self._people is not None:
-            person = await asyncio.to_thread(self._people.person_by_ref, person_ref)
-            if person is not None:
-                if person.active:
-                    self._departed_person_refs.discard(person_ref)
-                    return True
-                return False
-        return person_ref not in self._departed_person_refs
+        person = (
+            await asyncio.to_thread(self._people.person_by_ref, person_ref)
+            if self._people is not None
+            else None
+        )
+        return self._person_ref_is_active(person_ref, person)
 
     async def _resolve_active_objective_owner_ref(self, objective: ObjectiveRecord) -> Optional[str]:
         """Map ``owner_canonical_user_id`` to an active person's opaque ``person_ref`` (C03)."""
@@ -1190,16 +1200,17 @@ class TeamViewWriter(TeamViewTaskWriter):
                     continue
                 by_request.setdefault(row.request_id, []).append(row)
 
-            # Bulk-load active person refs once per sweep when PeopleDirectory.people() is available (C32).
-            active_refs: Optional[set[str]] = None
+            # Bulk-load people keyed by person_ref once per sweep when PeopleDirectory.people()
+            # is available, then apply the exact same _person_ref_is_active rule as sync_request (C32, C35).
+            people_by_ref: Optional[dict[str, Any]] = None
             if self._people is not None and by_request:
                 bulk_fn = getattr(self._people, "people", None)
                 if callable(bulk_fn):
                     people_map = await asyncio.to_thread(bulk_fn)
-                    active_refs = {
-                        str(person.person_ref).strip()
+                    people_by_ref = {
+                        str(person.person_ref).strip(): person
                         for person in people_map.values()
-                        if person.active and person.person_ref
+                        if person.person_ref
                     }
 
             expected_bodies: dict[str, dict[str, Any]] = {}
@@ -1210,8 +1221,8 @@ class TeamViewWriter(TeamViewTaskWriter):
                 person_ref = _derive_request_person_ref(rows)
                 if person_ref is None:
                     continue
-                if active_refs is not None:
-                    if person_ref in self._departed_person_refs or person_ref not in active_refs:
+                if people_by_ref is not None:
+                    if not self._person_ref_is_active(person_ref, people_by_ref.get(person_ref)):
                         continue
                 elif not await self._is_person_active_ref(person_ref):
                     continue

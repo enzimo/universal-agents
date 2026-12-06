@@ -2841,6 +2841,122 @@ async def test_f12_empty_cache_without_team_services_confirmation_returns_no_off
         await watch_task
 
 
+@pytest.mark.asyncio
+async def test_c35_reconcile_requests_matches_sync_request_for_unknown_and_restored_person_refs(
+    tmp_path: Path,
+) -> None:
+    """C35: reconcile_requests uses the exact same _person_ref_is_active rule as sync_request,
+    so both an unknown person_ref (not yet in the people copy) and a restored person whose ref
+    was previously marked departed survive reconcile_requests without flapping."""
+
+    env = _setup_writer_env(tmp_path)
+    writer: TeamViewWriter = env["writer"]
+    custody_repo: TeamCustodyRepository = env["custody_repo"]
+    access_repo: AccessRepository = env["access_repo"]
+    team_agents: _FakeTeamAgents = env["team_agents"]
+    team_agents.set_live(_make_agent("lead_c35", is_lead=True, state="idle"), notify=False)
+
+    unknown_ref = "p-unknownPersonRef000001"
+
+    # 1. Request for an unknown person_ref (not present in access_repo people copy).
+    _st1, rec_unknown, _ch1 = custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c35_unknown",
+            root_task_id="task_c35_unknown",
+            parent_task_id=None,
+            request_id="req_c35_unknown",
+            task_number=1,
+            origin="person_request",
+            requester_id="gateway-1",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_c35",
+            dispatch_message_id="01950000-0000-7000-8000-00000000c351",
+            authority_token=None,
+            person_ref=unknown_ref,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+        )
+    )
+    assert rec_unknown is not None
+    await writer.sync_record(rec_unknown, now=NOW)
+
+    # 2. Request for Alice, who departs (marking _PERSON_ALICE_REF in _departed_person_refs)
+    # and is then restored to ACTIVE before reconcile_requests runs (no sync_request after restore!).
+    _st2, rec_alice, _ch2 = custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="task_c35_alice",
+            root_task_id="task_c35_alice",
+            parent_task_id=None,
+            request_id="req_c35_alice",
+            task_number=1,
+            origin="person_request",
+            requester_id="gateway-1",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_c35",
+            dispatch_message_id="01950000-0000-7000-8000-00000000c352",
+            authority_token=None,
+            person_ref=_PERSON_ALICE_REF,
+            schedule_id=None,
+            objective_id=None,
+            copy_expires_at=NOW + timedelta(hours=1),
+            now=NOW,
+        )
+    )
+    assert rec_alice is not None
+    await writer.sync_record(rec_alice, now=NOW)
+
+    # Disable Alice and run depart_person_entries -> adds _PERSON_ALICE_REF to _departed_person_refs.
+    access_repo.replace_people(
+        TEAM,
+        [
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=_PERSON_ALICE_ID,
+                standing=PersonStanding.DISABLED,
+                roles=[],
+                display_name="Alice",
+                person_ref=_PERSON_ALICE_REF,
+                changed_at_utc=NOW + timedelta(seconds=1),
+            ),
+        ],
+        at=NOW + timedelta(seconds=1),
+    )
+    await writer.depart_person_entries(_PERSON_ALICE_REF, now=NOW + timedelta(seconds=1))
+    assert _PERSON_ALICE_REF in writer._departed_person_refs
+
+    # Restore Alice to ACTIVE without calling sync_request first.
+    access_repo.replace_people(
+        TEAM,
+        [
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=_PERSON_ALICE_ID,
+                standing=PersonStanding.ACTIVE,
+                roles=["member"],
+                display_name="Alice",
+                person_ref=_PERSON_ALICE_REF,
+                changed_at_utc=NOW + timedelta(seconds=2),
+            ),
+        ],
+        at=NOW + timedelta(seconds=2),
+    )
+
+    # Run reconcile_requests directly: BOTH req_c35_unknown AND req_c35_alice must be present
+    # (and _PERSON_ALICE_REF must be cleared from _departed_person_refs)!
+    await writer.reconcile_requests(now=NOW + timedelta(seconds=3), force=True)
+    bodies = _verify_all_bucket_entries(env, now=NOW + timedelta(seconds=3))
+    assert team_view_request_key(TEAM, "req_c35_unknown") in bodies
+    assert team_view_request_key(TEAM, "req_c35_alice") in bodies
+    assert _PERSON_ALICE_REF not in writer._departed_person_refs
+
+
+
 
 
 
