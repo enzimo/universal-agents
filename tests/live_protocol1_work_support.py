@@ -1263,8 +1263,6 @@ async def publish_live_protocol1_task_request(
     sender_identity: Optional[HostIdentity] = None,
     sender_agent: Optional[str] = None,
     schedule_id: Optional[str] = None,
-    replied_message: Optional[Any] = None,
-    request_id: Optional[str] = None,
 ) -> None:
     """Publish a real signed protocol 1 ``task.request`` onto live JetStream (with optional ``work.team`` copy)."""
 
@@ -1282,15 +1280,12 @@ async def publish_live_protocol1_task_request(
     broker_people_store().register(team_id, person_id, roles=("member",))
     person_ref = broker_person_ref(person_id)
     resolved_root = root_task_id or task_id
-    if request_id is not None:
-        resolved_request_id = request_id
-    elif schedule_id is None and parent_task_id is None:
+    if schedule_id is None and parent_task_id is None:
         resolved_request_id = request_context_id(
             Task(
                 task_id=task_id,
                 task_type=MessageMetaType.REQUEST,
                 problem_statement=instructions,
-                replied_message=replied_message,
             ),
             conversation_id=conversation_id,
         )
@@ -1337,7 +1332,6 @@ async def publish_live_protocol1_task_request(
             origin=origin,
             time_zone=time_zone,
             parallel_thread=parallel_thread,
-            replied_message=replied_message,
         )
         body["target"] = {"kind": "agent", "id": manager_id}
         if reply_target and reply_target != "edge":
