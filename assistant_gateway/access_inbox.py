@@ -647,6 +647,11 @@ class GatewayAccessInbox:
         """
 
         more_than_read = request.level.value != "read"
+        # F11: An action-digest-bound one-time request asks to run one exact action at request.level;
+        # downgrading it to read-only via approve_read cannot authorize that action.
+        can_downgrade_read = more_than_read and not (
+            request.lifetime is GrantLifetime.ONE_TIME and bool(request.action_digest)
+        )
         if before_work_ids(request):
             return [AccessReviewChoice.DENY]
         if request.change is not None:
@@ -656,11 +661,11 @@ class GatewayAccessInbox:
             return [
                 choice
                 for choice in (AccessReviewChoice.APPROVE, AccessReviewChoice.APPROVE_READ, AccessReviewChoice.DENY)
-                if more_than_read or choice is not AccessReviewChoice.APPROVE_READ
+                if can_downgrade_read or choice is not AccessReviewChoice.APPROVE_READ
             ]
         choices = [AccessReviewChoice.APPROVE_TASK] if request.work_id else []
         choices.append(AccessReviewChoice.APPROVE)
-        if more_than_read:
+        if can_downgrade_read:
             choices.append(AccessReviewChoice.APPROVE_READ)
         return [*choices, AccessReviewChoice.DENY]
 

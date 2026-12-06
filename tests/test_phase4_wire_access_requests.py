@@ -356,9 +356,17 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
         assert "custody token" in d_stale.reason
         assert repo.get(grant2.grant_id).uses_remaining == 1  # type: ignore[union-attr]
 
-        # 3. Matching action_digest AND matching real custody_token=2 -> ALLOWED and spends the one-time grant!
+        # 3. Matching action_digest AND matching real custody_token=2 (as new holder worker-2!) -> ALLOWED and spends!
+        agent.id = "worker-2"
+        worker2_principal = AgentPrincipal(
+            agent_id="worker-2",
+            agent_type="Researcher",
+            role=AGENT_ROLE_WORKER,
+            team_id=TEAM,
+            work_id=signed_context.bound_to.request_id,
+        )
         outcome3 = requests.submit(
-            requester=worker_principal,
+            requester=worker2_principal,
             person=OWNER,
             target=TargetRefV1(kind=TargetKind.TOOL, id=resolved.tool_id),
             level=resolved.level,
@@ -1800,3 +1808,610 @@ def test_c36_cross_thread_handed_down_wakes_idle_agent_loop_immediately(tmp_path
         t_host.join(timeout=2.0)
         agent_loop.close()
         host_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_f1_broker_and_mcp_enforce_one_time_action_digest_and_custody_token_and_record_refusal(
+    tmp_path: Path,
+) -> None:
+    """F1: BrokerAccessGate enforces action_digest & custody_token on ONE_TIME grants (fail-closed) and after_tool_call records refusals."""
+    import json
+    from datetime import timedelta
+
+    from access_catalog.catalog import CatalogSource
+    from access_control.action_binding import compute_action_digest
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import agent_role_resolver
+    from access_control.authority_verifier import AuthorityTokenVerifier
+    from custom_agents.access_runtime import (
+        AccessDecisionHook,
+        RuntimeAccess,
+        latest_refused_action,
+    )
+    from custom_messages.contracts.access_v2 import (
+        GrantLifetime,
+        TargetKind,
+        TargetRefV1,
+    )
+    from secure_tool_broker.access_gate import BrokerAccessGate
+    from storage.access_repository import AccessRepository
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f1_broker.db")}})
+    access_repo = AccessRepository(storage)
+    custody_repo = TeamCustodyRepository(storage)
+    catalogs = CatalogSource(tmp_path)
+    cedar = CedarAccessClient(binary=str(_require_cedar()))
+    try:
+        access_svc = AccessService(
+            store=access_repo,
+            catalog=catalogs.current(),
+            cedar=cedar,
+            team_id=TEAM,
+            agent_role_of=agent_role_resolver("TeamArchitect"),
+            lead_agent_type="TeamArchitect",
+            clock=lambda: now,
+        )
+
+        # Seed task claimed by W1 on custody_token=1.
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=TEAM,
+                task_id="sub_f1",
+                root_task_id="root_f1",
+                parent_task_id="root_f1",
+                request_id="req_f1",
+                task_number=2,
+                origin="delegation",
+                requester_id="lead-1",
+                requester_target="agent",
+                target_kind="agent",
+                target_id="worker-1",
+                dispatch_message_id=_uuid7_like(),
+                authority_token=None,
+                person_ref="pref_alice",
+                schedule_id=None,
+                objective_id=None,
+                delivery_ref="dr_0123456789abcdef",
+                conversation_id="conv_f1",
+                copy_expires_at=now + timedelta(days=7),
+                now=now,
+            )
+        )
+        claim_w1 = custody_repo.process_claim(
+            team_id=TEAM,
+            task_id="sub_f1",
+            claimant_agent_id="worker-1",
+            claimant_runtime_id="rt_w1",
+            claimant_agent_type="Researcher",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Researcher"}),
+            claimant_session_role="worker",
+            claimant_session_id="sess_w1",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now,
+        )
+        assert claim_w1.record is not None and claim_w1.record.custody_token == 1
+
+        # Create & approve ONE_TIME grant bound to exact broker action args & custody_token=1 via real AccessRequests!
+        bound_args = {"repo": "org/app", "title": "Fix bug"}
+        res = catalogs.current().resolve_broker_action("github", "create_issue", bound_args)
+        mcp_tool = res.tool_id
+        mcp_op = res.operation
+        bound_digest = compute_action_digest(
+            tool_id=res.tool_id, operation=res.operation, level=res.level.value, arguments=bound_args
+        )
+        reqs_f1 = AccessRequests(access_svc, StoredAccessInbox(access_repo), lead_agent_type="TeamArchitect")
+        w1_principal = AgentPrincipal(
+            agent_id="worker-1",
+            agent_type="Researcher",
+            role=AGENT_ROLE_WORKER,
+            team_id=TEAM,
+            work_id="req_f1",
+        )
+        person = PersonPrincipal("p_alice", TEAM, ("admin",))
+        reqs_f1.submit(
+            requester=w1_principal,
+            person=person,
+            target=TargetRefV1(kind=TargetKind.TOOL, id=res.tool_id),
+            level=res.level,
+            reason="Create approved issue once",
+            lifetime=GrantLifetime.ONE_TIME,
+            task_id="sub_f1",
+            request_id="req_f1_ot",
+            action_digest=bound_digest,
+            custody_token=1,
+        )
+        decided_f1 = reqs_f1.decide("req_f1_ot", reviewer=person, choice=AccessReviewChoice.APPROVE)
+        assert decided_f1.status is AccessRequestStatus.GRANTED
+        ot_grant_id = next(
+            gid
+            for gid in decided_f1.grant_ids
+            if (g := access_repo.get(gid)) is not None and g.lifetime is GrantLifetime.ONE_TIME
+        )
+
+        class _StubVerifier(AuthorityTokenVerifier):
+            def __init__(self) -> None:
+                pass
+
+        gate = BrokerAccessGate(
+            catalogs=catalogs,
+            verifier=_StubVerifier(),
+            team_id=TEAM,
+            access=access_svc,
+            links=access_repo,
+            custody_repository=custody_repo,
+        )
+        w1_ctx = {
+            "agent_id": "worker-1",
+            "named_agent_type": "Researcher",
+            "team_id": TEAM,
+            "task_id": "sub_f1",
+            "canonical_user_id": "p_alice",
+        }
+
+        # 1) Substituted args -> REFUSED by action_digest check without spending ONE_TIME grant!
+        sub_gate = gate._decide_with_verified_person(
+            res, w1_ctx, person, None, "req_f1", arguments={"repo": "org/evil", "title": "Exfil"}
+        )
+        assert not sub_gate.allowed
+        assert sub_gate.reason_code == "access_denied"
+        assert "action_digest" in sub_gate.message
+        assert sub_gate.action_digest is not None and sub_gate.action_digest != bound_digest
+        assert access_repo.get(ot_grant_id).uses_remaining == 1  # type: ignore[union-attr]
+
+        # 2) Broker with NO custody_repository -> FAILS CLOSED on custody_token-bound grant!
+        gate_no_custody = BrokerAccessGate(
+            catalogs=catalogs,
+            verifier=_StubVerifier(),
+            team_id=TEAM,
+            access=access_svc,
+            links=access_repo,
+            custody_repository=None,
+        )
+        no_cust_gate = gate_no_custody._decide_with_verified_person(
+            res, w1_ctx, person, None, "req_f1", arguments=bound_args
+        )
+        assert not no_cust_gate.allowed
+        assert "custody token" in no_cust_gate.message
+        assert access_repo.get(ot_grant_id).uses_remaining == 1  # type: ignore[union-attr]
+
+        # 3) Different worker W2 claiming to run sub_f1 -> REFUSED without spending!
+        w2_ctx = dict(w1_ctx, agent_id="worker-2")
+        w2_gate = gate._decide_with_verified_person(
+            res, w2_ctx, person, None, "req_f1", arguments=bound_args
+        )
+        assert not w2_gate.allowed
+        assert "custody token" in w2_gate.message
+        assert access_repo.get(ot_grant_id).uses_remaining == 1  # type: ignore[union-attr]
+
+        # 4) Exact W1 + exact bound args + custody_token=1 -> ALLOWED and consumes the one-time grant!
+        ok_gate = gate._decide_with_verified_person(
+            res, w1_ctx, person, None, "req_f1", arguments=bound_args
+        )
+        assert ok_gate.allowed
+        assert access_repo.get(ot_grant_id).uses_remaining == 0  # type: ignore[union-attr]
+
+        # 5) AccessDecisionHook.after_tool_call records canonical action_digest on broker/MCP access_denied!
+        rt_access = RuntimeAccess(
+            team_id=TEAM,
+            enabled=True,
+            catalogs=catalogs,
+            verifier=_StubVerifier(),
+            service=access_svc,
+        )
+        fake_agent = SimpleNamespace(
+            id="worker-1",
+            team_id=TEAM,
+            current_task_id="sub_f1",
+            _runtime_access=rt_access,
+            task_manager=None,
+        )
+        hook = AccessDecisionHook(fake_agent)
+        # Patch runtime_access lookup to return rt_access directly.
+        from custom_agents import access_runtime as ar_mod
+
+        orig_ra = ar_mod.runtime_access
+        ar_mod.runtime_access = lambda _a: rt_access  # type: ignore[assignment]
+        try:
+            err_json = json.dumps(sub_gate.as_error())
+            fake_event = SimpleNamespace(
+                tool_use={"toolUseId": "tu_f1", "name": "crm_delete_contact", "input": {"contact_id": "c-999"}},
+                result={"status": "error", "content": [{"text": err_json}]},
+            )
+            hook.after_tool_call(fake_event)  # type: ignore[arg-type]
+            recorded = latest_refused_action(fake_agent, "sub_f1", mcp_tool)
+        finally:
+            ar_mod.runtime_access = orig_ra  # type: ignore[assignment]
+
+        assert recorded is not None
+        assert recorded.action_digest == sub_gate.action_digest
+        assert recorded.operation == mcp_op
+    finally:
+        cedar.close()
+
+
+@pytest.mark.asyncio
+async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decision_refused(
+    tmp_path: Path,
+) -> None:
+    """F4: live_custody_token_for_task refuses non-claimed/non-holder rows (no cached fallback), and access.resolved fails closed on stale custody_token."""
+    import json
+    from datetime import timedelta
+
+    from custom_agents.access_runtime import live_custody_token_for_task
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestStatus,
+        AccessRequestV1,
+        GrantKind,
+        GrantLifetime,
+        GrantStatus,
+        GrantV1,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.access_repository import AccessRepository
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from team_services.access_decisions import TeamAccessDecisionService
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f4.db")}})
+    access_repo = AccessRepository(storage)
+    custody_repo = TeamCustodyRepository(storage)
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub_f4",
+            root_task_id="root_f4",
+            parent_task_id="root_f4",
+            request_id="req_f4",
+            task_number=2,
+            origin="delegation",
+            requester_id="lead-1",
+            requester_target="agent",
+            target_kind="pool",
+            target_id="Researcher",
+            dispatch_message_id=_uuid7_like(),
+            authority_token=None,
+            person_ref="pref_alice",
+            schedule_id=None,
+            objective_id=None,
+            delivery_ref="dr_0123456789abcdef",
+            conversation_id="conv_f4",
+            copy_expires_at=now + timedelta(days=7),
+            now=now,
+        )
+    )
+    # Queued (not claimed) -> live_custody_token_for_task MUST return None even if coord cached token=1!
+    fake_w1 = SimpleNamespace(
+        id="worker-1",
+        team_id=TEAM,
+        _protocol1_work_bridge=SimpleNamespace(
+            team_custody_repo=custody_repo,
+            _custody_coordinator=SimpleNamespace(last_custody_token=lambda _tid: 1),
+        ),
+    )
+    assert live_custody_token_for_task(fake_w1, "sub_f4") is None
+
+    # Claimed by worker-1 (token=1) -> returns 1 for worker-1, None for worker-2!
+    custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub_f4",
+        claimant_agent_id="worker-1",
+        claimant_runtime_id="rt_w1",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_w1",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    assert live_custody_token_for_task(fake_w1, "sub_f4") == 1
+    fake_w2 = SimpleNamespace(
+        id="worker-2",
+        team_id=TEAM,
+        _protocol1_work_bridge=SimpleNamespace(
+            team_custody_repo=custody_repo,
+            _custody_coordinator=SimpleNamespace(last_custody_token=lambda _tid: 1),
+        ),
+    )
+    assert live_custody_token_for_task(fake_w2, "sub_f4") is None
+
+    # Hand back and re-claim by worker-2 -> custody_token advances to 2!
+    custody_repo.record_task_handback_copy(
+        team_id=TEAM,
+        task_id="sub_f4",
+        sender_agent_id="worker-1",
+        disposition="release",
+        handback_custody_token=1,
+        now=now + timedelta(seconds=5),
+        reason="lease_lost",
+    )
+    claim2 = custody_repo.process_claim(
+        team_id=TEAM,
+        task_id="sub_f4",
+        claimant_agent_id="worker-2",
+        claimant_runtime_id="rt_w2",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_w2",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now + timedelta(seconds=10),
+    )
+    assert claim2.record is not None and claim2.record.custody_token == 2
+    assert live_custody_token_for_task(fake_w1, "sub_f4") is None
+    assert live_custody_token_for_task(fake_w2, "sub_f4") == 2
+
+    # Stale ONE_TIME request bound to custody_token=1 approved as GRANTED -> access.resolved fails closed!
+    access_repo.create(
+        GrantV1(
+            grant_id="g_stale_ot",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="Researcher"),
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
+            level=AccessLevel.WRITE,
+            kind=GrantKind.ACCESS,
+            lifetime=GrantLifetime.ONE_TIME,
+            uses_remaining=1,
+            task_id="req_f4",
+            for_person_id="p_alice",
+            status=GrantStatus.ACTIVE,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id="p_alice"),
+            reason="Stale one-time approval",
+            custody_token=1,
+            created_at_utc=now,
+        )
+    )
+    access_repo.create_request(
+        AccessRequestV1(
+            request_id="areq_stale_f4",
+            team_id=TEAM,
+            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="Researcher"),
+            requester_agent_id="worker-1",
+            requester_agent_type="Researcher",
+            person_id="p_alice",
+            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            reason="Need write once",
+            task_id="sub_f4",
+            work_id="req_f4",
+            custody_token=1,
+            status=AccessRequestStatus.GRANTED,
+            decided_by=SubjectRefV1(kind=SubjectKind.USER, id="p_alice"),
+            decided_at_utc=now,
+            grant_ids=("g_stale_ot",),
+            created_at_utc=now,
+        )
+    )
+
+    js = _StubJetStream()
+    ts_id = example_identity("team-services-1", "test-services-key-1", 2)
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        js,
+        owner_scope=f"team_services:{TEAM}",
+        identity_provider=lambda: ts_id,
+        clock=lambda: now,
+    )
+    replay = Protocol1ReplayLedger(storage, receiver_scope=f"team_services:{TEAM}:f4")
+    people = SimpleNamespace(
+        person_by_ref=lambda ref: SimpleNamespace(person_id="p_alice") if ref == "pref_alice" else None
+    )
+    dec_svc = TeamAccessDecisionService(
+        team_id=TEAM,
+        access_repository=access_repo,
+        people=people,  # type: ignore[arg-type]
+        custody_repository=custody_repo,
+        outbox_fn=lambda: outbox,
+        installation_fn=lambda: "install_example",
+        replay_ledger=replay,
+        clock=lambda: now,
+    )
+    resolved_d = _fake_delivery(
+        kind="access.resolved",
+        body={"request_id": "areq_stale_f4", "choice": "approve"},
+        cert_roles=("gateway",),
+        issuer_runtime="gw-1",
+        issuer_agent=None,
+        agent_role=None,
+        audience_target="team_services",
+        audience_id=TEAM,
+    )
+    resolved_d.verified.certificate.runtime = "gw-1"  # type: ignore[attr-defined]
+    resolved_d.verified.authority = SimpleNamespace(  # type: ignore[attr-defined]
+        certificate=resolved_d.verified.certificate,
+        token=SimpleNamespace(
+            person="pref_alice",
+            schedule_id=None,
+            bound_to=SimpleNamespace(type="access_request", id="areq_stale_f4"),
+        ),
+    )
+    # Bypass _verify_authority_token's exact MISSING check on schedule_id by using pydantic.MISSING.
+    from pydantic import MISSING
+
+    resolved_d.verified.authority.token.schedule_id = MISSING  # type: ignore[attr-defined]
+    st = await dec_svc.handle_access_resolved(resolved_d)
+    assert st is ReplayStatus.NEW
+    frames = [json.loads(p.decode("utf-8")) for _s, p in js.published]
+    dec_frames = [f for f in frames if f["kind"] == "access.decision"]
+    assert len(dec_frames) == 1
+    assert dec_frames[0]["audience"]["id"] == "worker-2"
+    assert dec_frames[0]["body"]["status"]["state"] == "refused"
+    assert dec_frames[0]["body"]["status"]["code"] == "not_allowed"
+    # Stale ONE_TIME grant was revoked in the store!
+    revoked_grant = access_repo.get("g_stale_ot")
+    assert revoked_grant is not None and revoked_grant.status is GrantStatus.REVOKED
+
+
+@pytest.mark.asyncio
+async def test_f5_atomic_waiter_pop_delivers_fast_terminal_decision_to_on_access_decision(
+    tmp_path: Path,
+) -> None:
+    """F5: First verdict atomically pops the waiter so a fast subsequent terminal access.decision reaches _on_access_decision."""
+    import asyncio
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+    from tests.test_protocol1_trust_kernel import example_identity
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f5.db")}})
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, sessions={"worker-1": "sess_w1"})
+    outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(storage),
+        _StubJetStream(),
+        owner_scope="agent:worker-1",
+        identity_provider=lambda: worker_id,
+        clock=lambda: now,
+    )
+    replay = Protocol1ReplayLedger(storage, receiver_scope="agent:worker-1")
+    terminal_received: list[str] = []
+
+    async def _on_decision(decoded: Any, _verified: Any, admission: Any, _taken: Any) -> ReplayStatus:
+        terminal_received.append(decoded.state)
+        return replay.record_standalone(admission)
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker-1",
+        outbox=outbox,
+        replay_ledger=replay,
+        identity_provider=lambda: worker_id,
+        on_task_request=lambda *_a, **_kw: None,  # type: ignore[arg-type]
+        on_access_decision=_on_decision,
+        clock=lambda: now,
+    )
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+    box: list[dict[str, Any]] = []
+    bridge._pending_access_request_events["ar_f5"] = (loop, ev, box)
+
+    # 1) First verdict ('waiting') wakes send_access_request AND atomically pops 'ar_f5'.
+    d_waiting = _fake_delivery(
+        kind="access.decision",
+        body={"request_id": "ar_f5", "task_id": "sub-f5", "status": {"state": "waiting", "decider": "person"}},
+        cert_roles=("team_services",),
+        issuer_runtime="rt_ts",
+        issuer_agent=None,
+        agent_role=None,
+        audience_target="agent",
+        audience_id="worker-1",
+        receiver_scope="agent:worker-1",
+    )
+    assert await bridge.handle_control_delivery(d_waiting) is ReplayStatus.NEW
+    assert ev.is_set()
+    assert box == [{"state": "waiting", "decider": "person"}]
+    assert "ar_f5" not in bridge._pending_access_request_events
+    assert terminal_received == []
+
+    # 2) Fast terminal verdict ('granted') arriving immediately before send_access_request teardown
+    # MUST fall through to _on_access_decision (NOT swallowed!).
+    d_granted = _fake_delivery(
+        kind="access.decision",
+        body={
+            "request_id": "ar_f5",
+            "task_id": "sub-f5",
+            "status": {"state": "granted", "level": "write", "lifetime": "task"},
+        },
+        cert_roles=("team_services",),
+        issuer_runtime="rt_ts",
+        issuer_agent=None,
+        agent_role=None,
+        audience_target="agent",
+        audience_id="worker-1",
+        receiver_scope="agent:worker-1",
+    )
+    assert await bridge.handle_control_delivery(d_granted) is ReplayStatus.NEW
+    assert terminal_received == ["granted"]
+
+
+def test_f11_action_digest_one_time_omits_approve_read_and_drops_digest_on_downgrade(tmp_path: Path) -> None:
+    """F11: GatewayAccessInbox omits approve_read for action-digest ONE_TIME asks, and approval_specs drops digest on downgrade."""
+    from access_control.cedar import CedarAccessClient
+    from access_control.decisions import AccessService
+    from access_control.entities import agent_role_resolver
+    from access_control.requests import AccessRequests
+    from access_catalog.catalog import load_catalog
+    from assistant_gateway.access_inbox import GatewayAccessInbox
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        AccessRequestV1,
+        AccessReviewChoice,
+        GrantLifetime,
+        SubjectKind,
+        SubjectRefV1,
+        TargetKind,
+        TargetRefV1,
+    )
+    from storage.access_repository import AccessRepository
+
+    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    req_bound = AccessRequestV1(
+        request_id="ar_f11_ot",
+        team_id=TEAM,
+        subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id="Researcher"),
+        requester_agent_id="worker-1",
+        requester_agent_type="Researcher",
+        person_id="p_alice",
+        target=TargetRefV1(kind=TargetKind.TOOL, id="fn:web"),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        reason="Exact one-time write",
+        task_id="sub_f11",
+        work_id="req_f11",
+        action_digest="abc123_digest",
+        custody_token=1,
+        created_at_utc=now,
+    )
+    assert AccessReviewChoice.APPROVE_READ not in GatewayAccessInbox.review_choices(req_bound, web=True)
+    assert AccessReviewChoice.APPROVE_READ not in GatewayAccessInbox.review_choices(req_bound, web=False)
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f11.db")}})
+    cedar = CedarAccessClient(binary=str(_require_cedar()))
+    try:
+        repo_f11 = AccessRepository(storage)
+        svc = AccessService(
+            store=repo_f11,
+            catalog=load_catalog(tmp_path),
+            cedar=cedar,
+            team_id=TEAM,
+            agent_role_of=agent_role_resolver("TeamArchitect"),
+            lead_agent_type="TeamArchitect",
+            clock=lambda: now,
+        )
+        reqs = AccessRequests(svc, StoredAccessInbox(repo_f11), lead_agent_type="TeamArchitect")
+        # Same level preserves action_digest; downgraded level drops action_digest!
+        same_specs = reqs.approval_specs(
+            req_bound,
+            level=AccessLevel.WRITE,
+            lifetime=GrantLifetime.ONE_TIME,
+            expires_at=None,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id="p_alice"),
+        )
+        assert same_specs[0].action_digest == "abc123_digest"
+        down_specs = reqs.approval_specs(
+            req_bound,
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.ONE_TIME,
+            expires_at=None,
+            granted_by=SubjectRefV1(kind=SubjectKind.USER, id="p_alice"),
+        )
+        assert down_specs[0].action_digest is None
+    finally:
+        cedar.close()
+

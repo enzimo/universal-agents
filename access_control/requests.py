@@ -489,7 +489,9 @@ class AccessRequests:
                 for_person_id=request.person_id,
                 for_agent_type=for_agent_type,
                 delegation_depth=depth,
-                action_digest=request.action_digest if when is GrantLifetime.ONE_TIME else None,
+                # F11: Drop action_digest if the reviewer downgraded the level (e.g. approve_read on a write ask)
+                # so the approved read-only grant is not locked to a write-level digest.
+                action_digest=request.action_digest if (when is GrantLifetime.ONE_TIME and level == request.level) else None,
                 custody_token=request.custody_token if when is GrantLifetime.ONE_TIME else None,
             )
 

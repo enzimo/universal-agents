@@ -53,6 +53,7 @@ from access_catalog.catalog import (
     mcp_tool_id,
 )
 from access_control.account_sharing import TeamAccountSharing, fixed_sharing, fixed_sharing_text
+from access_control.action_binding import compute_action_digest, verify_one_time_grant_binding
 from access_control.caller_tokens import BrokerCaller
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
@@ -79,6 +80,7 @@ from custom_messages.contracts.access_v2 import (
     AccountLinkV1,
     AccountMode,
     AccountSharing,
+    GrantLifetime,
     LinkOwnerKind,
     LinkPurpose,
     OperationResolutionV1,
@@ -93,6 +95,7 @@ from secure_tools.auth_methods import tool_sign_in
 from secure_tools.chat_commands import link_command
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
+from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +130,7 @@ class GateResult:
     schedule_id: str | None = None
     account_link: AccountLinkV1 | None = None
     gate_link: AccountLinkV1 | None = None
+    action_digest: str | None = None
 
     def as_error(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"error": self.message, "reason_code": self.reason_code}
@@ -138,6 +142,8 @@ class GateResult:
                 operation=self.resolution.operation,
                 level=self.resolution.level.value,
             )
+        if self.action_digest:
+            payload["action_digest"] = self.action_digest
         return payload
 
 
@@ -180,6 +186,8 @@ class BrokerAccessGate:
     # Live checks of scheduled runs that carry a schedule permit; without
     # them such runs are refused (task_identity).
     schedule_runs: ScheduleRunLookup | None = None
+    # Live custody lookup for verifying C02/F1 custody_token-bound ONE_TIME grants.
+    custody_repository: TeamCustodyRepository | None = None
 
     @property
     def catalog(self) -> ToolCatalog:
@@ -287,22 +295,67 @@ class BrokerAccessGate:
     def check_broker_action(
         self, caller: BrokerCaller, provider: str, action: str, params: Mapping[str, Any], context: Mapping[str, Any]
     ) -> GateResult:
-        return self.check(caller, self.catalog.resolve_broker_action(provider, action, params), context)
+        return self.check(
+            caller,
+            self.catalog.resolve_broker_action(provider, action, params),
+            context,
+            arguments=params,
+        )
 
     async def check_broker_action_async(
         self, caller: BrokerCaller, provider: str, action: str, params: Mapping[str, Any], context: Mapping[str, Any]
     ) -> GateResult:
-        return await self.check_async(caller, self.catalog.resolve_broker_action(provider, action, params), context)
+        return await self.check_async(
+            caller,
+            self.catalog.resolve_broker_action(provider, action, params),
+            context,
+            arguments=params,
+        )
 
     def check_mcp(
-        self, caller: BrokerCaller, connection_name: str, operation: str, context: Mapping[str, Any]
+        self,
+        caller: BrokerCaller,
+        connection_name: str,
+        operation: str,
+        context: Mapping[str, Any],
+        *,
+        arguments: Mapping[str, Any] | None = None,
     ) -> GateResult:
-        return self.check(caller, self.catalog.resolve_mcp(mcp_tool_id(connection_name), operation), context)
+        return self.check(
+            caller,
+            self.catalog.resolve_mcp(mcp_tool_id(connection_name), operation),
+            context,
+            arguments=arguments,
+        )
 
     async def check_mcp_async(
-        self, caller: BrokerCaller, connection_name: str, operation: str, context: Mapping[str, Any]
+        self,
+        caller: BrokerCaller,
+        connection_name: str,
+        operation: str,
+        context: Mapping[str, Any],
+        *,
+        arguments: Mapping[str, Any] | None = None,
     ) -> GateResult:
-        return await self.check_async(caller, self.catalog.resolve_mcp(mcp_tool_id(connection_name), operation), context)
+        return await self.check_async(
+            caller,
+            self.catalog.resolve_mcp(mcp_tool_id(connection_name), operation),
+            context,
+            arguments=arguments,
+        )
+
+    def _live_custody_token(self, *, agent_id: str, task_id: str | None) -> int | None:
+        """Return the live custody_token only when custody_repository confirms STATE_CLAIMED by agent_id (F1, F4)."""
+
+        if not task_id or self.custody_repository is None:
+            return None
+        row = self.custody_repository.get(self.team_id, task_id)
+        if row is None or row.state != STATE_CLAIMED or row.holder_agent_id != agent_id:
+            return None
+        token = getattr(row, "custody_token", None)
+        if isinstance(token, int) and not isinstance(token, bool) and token >= 1:
+            return token
+        return None
 
     def _decide_with_verified_person(
         self,
@@ -311,6 +364,8 @@ class BrokerAccessGate:
         person: PersonPrincipal | None,
         schedule_id: str | None,
         work_id: str,
+        *,
+        arguments: Mapping[str, Any] | None = None,
     ) -> GateResult:
         if resolution.tool_id == UNLISTED_WEB_TOOL:
             return self._refuse(
@@ -332,9 +387,11 @@ class BrokerAccessGate:
             )
         person_id = person.person_id if person else None
         if self.access is not None:
+            agent_id = str(_text(context, "agent_id"))
             agent_type = str(_text(context, "named_agent_type"))
+            task_id = _text(context, "task_id")
             agent = AgentPrincipal(
-                str(_text(context, "agent_id")),
+                agent_id,
                 agent_type,
                 self.access.agent_role_of(agent_type),
                 self.team_id,
@@ -343,6 +400,64 @@ class BrokerAccessGate:
             )
             call_op_id = _broker_call_operation_id(resolution, context)
             allowed_hook_ops = _allowed_hook_operations(resolution) if call_op_id is not None else None
+            resolved_args = (
+                arguments
+                if isinstance(arguments, Mapping)
+                else (context.get("action_arguments") if isinstance(context.get("action_arguments"), Mapping) else None)
+            )
+            canonical_digest = (
+                compute_action_digest(
+                    tool_id=resolution.tool_id,
+                    operation=resolution.operation,
+                    level=resolution.level.value,
+                    arguments=resolved_args,
+                )
+                if resolved_args is not None
+                else None
+            )
+
+            def _before_consume_broker(pending: frozenset[str]) -> AccessDecisionV1 | None:
+                if not pending or self.access is None:
+                    return None
+                live_token: int | None = None
+                token_checked = False
+                for grant_id in sorted(pending):
+                    grant = self.access.store.get(grant_id)
+                    if grant is None or grant.lifetime is not GrantLifetime.ONE_TIME:
+                        continue
+                    if grant.custody_token is not None and not token_checked:
+                        token_checked = True
+                        live_token = self._live_custody_token(agent_id=agent_id, task_id=task_id)
+                    binding_refusal = verify_one_time_grant_binding(
+                        grant,
+                        expected_action_digest=canonical_digest,
+                        live_custody_token=live_token,
+                    )
+                    if binding_refusal is not None:
+                        logger.warning(
+                            "Broker refused one-time grant use due to action_digest/custody_token mismatch (F1). "
+                            "event=broker_one_time_binding_refused agent_id=%s task_id=%s grant_id=%s "
+                            "tool_id=%s operation=%s",
+                            agent_id,
+                            task_id or "-",
+                            grant_id,
+                            resolution.tool_id,
+                            resolution.operation,
+                        )
+                        return AccessDecisionV1(
+                            allowed=False,
+                            tool_id=resolution.tool_id,
+                            operation=resolution.operation,
+                            level=resolution.level,
+                            reason=binding_refusal,
+                            next_step=(
+                                f"Call request_access(tool_id={resolution.tool_id!r}, "
+                                f"level={resolution.level.value!r}, reason=...) for this exact action."
+                            ),
+                            blocking_policy_ids=(grant_id,),
+                        )
+                return None
+
             decision = self.access.decide(
                 agent=agent,
                 person=person,
@@ -353,9 +468,17 @@ class BrokerAccessGate:
                 operation_id=call_op_id,
                 claim_broker_use=call_op_id is not None,
                 allowed_source_operations=allowed_hook_ops,
+                before_consume=_before_consume_broker,
             )
             if not decision.allowed:
-                return GateResult(False, REASON_ACCESS_DENIED, decision.reason, decision.next_step, resolution)
+                return GateResult(
+                    False,
+                    REASON_ACCESS_DENIED,
+                    decision.reason,
+                    decision.next_step,
+                    resolution,
+                    action_digest=canonical_digest,
+                )
         return self._with_account(
             resolution,
             person_id,
@@ -420,7 +543,12 @@ class BrokerAccessGate:
         )
 
     def check(
-        self, caller: BrokerCaller, resolution: OperationResolutionV1, context: Mapping[str, Any]
+        self,
+        caller: BrokerCaller,
+        resolution: OperationResolutionV1,
+        context: Mapping[str, Any],
+        *,
+        arguments: Mapping[str, Any] | None = None,
     ) -> GateResult:
         """Check one resolved operation; resolve it from ``self.catalog`` so the
         access service decides against the same catalog."""
@@ -432,10 +560,17 @@ class BrokerAccessGate:
             person, schedule_id, work_id = self._person(context)
         except (IdentityRejected, ValueError) as exc:
             return self._refuse(REASON_IDENTITY_REJECTED, str(exc), context, resolution=resolution)
-        return self._decide_with_verified_person(resolution, context, person, schedule_id, work_id)
+        return self._decide_with_verified_person(
+            resolution, context, person, schedule_id, work_id, arguments=arguments
+        )
 
     async def check_async(
-        self, caller: BrokerCaller, resolution: OperationResolutionV1, context: Mapping[str, Any]
+        self,
+        caller: BrokerCaller,
+        resolution: OperationResolutionV1,
+        context: Mapping[str, Any],
+        *,
+        arguments: Mapping[str, Any] | None = None,
     ) -> GateResult:
         """Async variant of ``check`` that fetches missing issuer trust records once before verifying (C12)."""
 
@@ -446,7 +581,9 @@ class BrokerAccessGate:
             person, schedule_id, work_id = await self._person_async(context)
         except (IdentityRejected, ValueError) as exc:
             return self._refuse(REASON_IDENTITY_REJECTED, str(exc), context, resolution=resolution)
-        return self._decide_with_verified_person(resolution, context, person, schedule_id, work_id)
+        return self._decide_with_verified_person(
+            resolution, context, person, schedule_id, work_id, arguments=arguments
+        )
 
     def account_sharing(self) -> TeamAccountSharing | None:
         """The team's sharing choices, from the access store the links are in (both authorization modes).
@@ -841,6 +978,7 @@ def build_broker_access_gate(
         access=access,
         links=store,
         schedule_runs=ScheduleRunLookup.from_storage(storage_settings) if storage_settings is not None else None,
+        custody_repository=TeamCustodyRepository(storage_settings) if storage_settings is not None else None,
     )
 
 

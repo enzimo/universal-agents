@@ -2579,10 +2579,11 @@ class AgentProtocol1WorkBridge:
             raw_body = delivery.verified.raw.get("body")
             raw_status = raw_body.get("status") if isinstance(raw_body, Mapping) else None
             status_payload = dict(raw_status) if isinstance(raw_status, Mapping) else {"state": decoded_decision.state}
-            # C29: If request_access is actively awaiting the initial verdict for this request_id,
-            # verify sender/audience, wake the waiter directly, record replay, and skip the paused-turn
-            # resume handler (otherwise handed_down hits DeferDelivery('access_wait_not_staged') while
-            # the tool is still executing).
+            # C29 / F5: If request_access is actively awaiting the initial verdict for this request_id,
+            # verify sender/audience, atomically pop & wake the waiter once, record replay, and skip
+            # the paused-turn resume handler. Because _notify_pending_access_request pops the waiter
+            # atomically on the first verdict (waiting/handed_down), any fast subsequent terminal
+            # access.decision (granted/denied/withdrawn) falls directly through to self._on_access_decision.
             if decoded_decision.request_id in self._pending_access_request_events:
                 expected_agent_id = taken_over_from_agent_id or self.agent_id
                 verify_access_decision_sender_and_audience(
@@ -2592,8 +2593,8 @@ class AgentProtocol1WorkBridge:
                     team_id=self.team_id,
                     logger=self._logger,
                 )
-                self._notify_pending_access_request(decoded_decision.request_id, status_payload)
-                return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+                if self._notify_pending_access_request(decoded_decision.request_id, status_payload):
+                    return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
             if self._on_access_decision is not None:
                 decision_handler = self._on_access_decision
                 return await self._invoke_on_agent_loop(
@@ -5019,10 +5020,10 @@ class AgentProtocol1WorkBridge:
         self,
         request_id: str,
         status_payload: dict[str, Any],
-    ) -> None:
-        waiter = self._pending_access_request_events.get(request_id)
+    ) -> bool:
+        waiter = self._pending_access_request_events.pop(request_id, None)
         if waiter is None:
-            return
+            return False
         loop, event, result_box = waiter
         if not result_box:
             result_box.append(dict(status_payload))
@@ -5035,6 +5036,7 @@ class AgentProtocol1WorkBridge:
         elif not loop.is_closed():
             # C36: Wake the agent loop's selector from the host loop thread immediately.
             loop.call_soon_threadsafe(event.set)
+        return True
 
     async def send_access_request(
         self,

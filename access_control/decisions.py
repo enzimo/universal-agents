@@ -1077,6 +1077,7 @@ class AccessService:
         operation_id: str | None = None,
         claim_broker_use: bool = False,
         allowed_source_operations: Iterable[str] | None = None,
+        before_consume: Callable[[frozenset[str]], AccessDecisionV1 | None] | None = None,
     ) -> AccessDecisionV1:
         """Decide one operation for an agent working for a person (or a person alone).
 
@@ -1138,6 +1139,7 @@ class AccessService:
             consume=consume,
             operation_id=operation_id,
             held_ids_loader=held_ids_loader,
+            before_consume=before_consume,
             held_match=held_match,
         )[0]
 
