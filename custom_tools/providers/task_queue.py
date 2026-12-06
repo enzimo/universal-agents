@@ -214,9 +214,27 @@ async def control_task_queue(task_id: str, action: str, reason: str) -> str:
         )
     # The request this turn works on, from its verified signed context.
     request_id = verified_context_id(agent)
+    from custom_agents.label_intent import LABEL_KIND_TASK, LabelIntentError, resolve_target_reference
+
+    try:
+        resolved_task_id = resolve_target_reference(
+            agent,
+            task_id,
+            expected_kind=LABEL_KIND_TASK,
+            require_open=True,
+        )
+    except LabelIntentError as exc:
+        return json.dumps(
+            {
+                "error": str(exc),
+                "code": exc.code,
+                "task_id": task_id,
+                "valid_labels": list(exc.valid_labels),
+            }
+        )
     try:
         info = await agent.task_manager.operations_runtime.run(
-            partial(_prepare_control, agent), task_id, owner, request_id, action, reason
+            partial(_prepare_control, agent), resolved_task_id, owner, request_id, action, reason
         )
         if action == "stop":
             result = await stop_task_execution(
@@ -229,9 +247,9 @@ async def control_task_queue(task_id: str, action: str, reason: str) -> str:
                 send_response=False,
             )
             return json.dumps(result, default=str)
-        return json.dumps({"task_id": task_id, "state": info.state.value})
+        return json.dumps({"task_id": resolved_task_id, "state": info.state.value})
     except (ValueError, PermissionError) as exc:
-        return json.dumps({"error": str(exc), "task_id": task_id})
+        return json.dumps({"error": str(exc), "task_id": resolved_task_id})
 
 
 PROVIDER = ToolProvider(name="task_queue", tools=(list_task_queue, control_task_queue))

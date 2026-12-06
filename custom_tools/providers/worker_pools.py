@@ -346,11 +346,28 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
     """
 
     from custom_agents.delegated_work_runtime import stop_delegated_task
+    from custom_agents.label_intent import LabelIntentError, resolve_target_reference
+    from custom_agents.work_ledger import LABEL_KIND_SUBTASK
     from custom_messages.enums import ProgressState
 
     agent = _agent()
     if not reason.strip():
         return _error("Give a reason.")
+    try:
+        task_id = resolve_target_reference(
+            agent,
+            task_id,
+            expected_kind=LABEL_KIND_SUBTASK,
+            require_open=True,
+        )
+    except LabelIntentError as exc:
+        return json.dumps(
+            {
+                "error": str(exc),
+                "code": exc.code,
+                "valid_labels": list(exc.valid_labels),
+            }
+        )
     root, error = await _current_request(agent)
     if error:
         return _error(error)

@@ -214,6 +214,9 @@ from custom_agents.context_engine import (
 )
 from custom_agents.access_runtime import authorization_enabled, verified_meta_person_id
 from custom_agents.team_view_reader import team_view_digest_for_agent
+from custom_agents.work_ledger_digest import (
+    build_work_ledger_digest_for_agent as _build_work_ledger_digest_for_agent,
+)
 from custom_agents.context_engine.config import merge_context_engine_config
 from custom_agents.context_engine.default import context_engine_kwargs_from_config
 from custom_agents.context_debug_dump import (
@@ -1582,6 +1585,7 @@ class UniversalAgent(BaseModel):
                 build_tool_setup_context=lambda meta: tool_setup_runtime.tool_setup_context(self, meta),
                 build_person_role_context=lambda meta: person_role_context(self, meta),
                 build_team_view_context=lambda meta: team_view_digest_for_agent(self, meta),
+                build_work_ledger_digest=lambda req: _build_work_ledger_digest_for_agent(self, req),
                 build_verified_sender_line=self._build_verified_sender_line,
             ),
         )

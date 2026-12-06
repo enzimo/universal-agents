@@ -1574,6 +1574,27 @@ async def _execute_turn_action_record(
                     "target_route": header.to_routing_path,
                 },
             )
+            if content.parent_task_id:
+                # C09: Commit-before-show idempotent S<n> label allocation keyed by outbox action_id.
+                from custom_agents.label_intent import allocate_action_label_idempotent
+                from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        allocate_action_label_idempotent,
+                        self,
+                        task_id=content.parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=content.task_id,
+                        idempotency_key=f"outbox:{record_id}",
+                        summary=str(content.problem_statement or "")[:200],
+                        metadata={
+                            "target": delegated_target_type,
+                            "outbox_action_id": record_id,
+                        },
+                        durable=True,
+                    )
+                )
         elif (
             isinstance(incoming_content, Task)
             and content.task_type == MessageMetaType.RESPONSE
@@ -1774,6 +1795,26 @@ async def _execute_turn_action_record(
                     content,
                     agent_name=self.name,
                     agent_id=self.id,
+                )
+                # C09: Commit-before-show idempotent Q<n> label allocation keyed by outbox action_id.
+                from custom_agents.label_intent import allocate_action_label_idempotent
+                from custom_agents.work_ledger import LABEL_KIND_QUESTION
+
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        allocate_action_label_idempotent,
+                        self,
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_QUESTION,
+                        record_id=content.task_query_id,
+                        idempotency_key=f"outbox:{record_id}",
+                        summary=str(content.message or "")[:200],
+                        metadata={
+                            "query_reason": getattr(content.query_reason, "value", None),
+                            "outbox_action_id": record_id,
+                        },
+                        durable=True,
+                    )
                 )
                 if self._conversation_store:
                     await self.task_manager.operations_runtime.run(

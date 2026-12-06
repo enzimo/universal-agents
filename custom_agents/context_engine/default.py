@@ -65,6 +65,10 @@ def _no_team_view_context(_meta: MessageMeta) -> Any:
     return ""
 
 
+def _no_work_ledger_digest(_request: ContextAssemblyRequest) -> Any:
+    return ""
+
+
 def _default_verified_sender_line(
     _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
 ) -> str:
@@ -91,6 +95,9 @@ class ContextEngineAdapters:
     # Person-scoped, change-only UA1_TEAM_VIEW_<team> digest
     # (custom_agents.team_view_reader.team_view_digest_for_agent); returns text or TeamViewDigestResult.
     build_team_view_context: Callable[[MessageMeta], Any] = _no_team_view_context
+    # Every-turn bounded, person-scoped Your Work digest from WorkLedger (11A.4, A3, C01).
+    # Returns text or WorkLedgerDigestResult whose commit callback runs only on post_invocation(error=None).
+    build_work_ledger_digest: Callable[[ContextAssemblyRequest], Any] = _no_work_ledger_digest
     # Code-built verified sender line derived strictly from verified frame/thread/roster/people
     # facts (custom_agents.verified_sender.build_verified_sender_line_for_agent), never meta.from_agent_name.
     build_verified_sender_line: Callable[[Any, Any, Any, Optional[str]], str] = _default_verified_sender_line
@@ -162,6 +169,10 @@ class DefaultContextEngine:
         self._team_view_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
             OrderedDict()
         )
+        # C01: Retry-safe per-assembly WorkLedger digest cursor commits (invoked only in
+        # post_invocation when error is None).
+        self._ledger_commit_lock = threading.Lock()
+        self._pending_ledger_commits: OrderedDict[int, Callable[[], None]] = OrderedDict()
 
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
@@ -348,6 +359,28 @@ class DefaultContextEngine:
                     priority=32,
                     pinned=False,
                     source="team_view_reader.team_view_digest_for_agent",
+                )
+
+        work_ledger_commit: Optional[Callable[[], None]] = None
+        if "work_ledger_digest" not in degraded_sections:
+            raw_work_digest = self.adapters.build_work_ledger_digest(request)
+            work_digest_text = ""
+            if isinstance(raw_work_digest, str):
+                work_digest_text = raw_work_digest
+            elif raw_work_digest is not None:
+                work_digest_text = str(getattr(raw_work_digest, "text", "") or "")
+                maybe_ledger_commit = getattr(raw_work_digest, "commit", None)
+                if callable(maybe_ledger_commit):
+                    work_ledger_commit = maybe_ledger_commit
+            if work_digest_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="work_ledger_digest",
+                    text=work_digest_text,
+                    priority=31,
+                    pinned=True,
+                    source="work_ledger_digest.build_work_ledger_digest_for_agent",
                 )
 
         if isinstance(request.incoming_content, Task) and request.incoming_content.task_type == MessageMetaType.REQUEST:
@@ -638,6 +671,12 @@ class DefaultContextEngine:
                 self._team_view_retry_cache.move_to_end(team_view_turn_key)
                 while len(self._team_view_retry_cache) > 64:
                     self._team_view_retry_cache.popitem(last=False)
+        if work_ledger_commit is not None:
+            with self._ledger_commit_lock:
+                self._pending_ledger_commits[id(assembly)] = work_ledger_commit
+                self._pending_ledger_commits.move_to_end(id(assembly))
+                while len(self._pending_ledger_commits) > 64:
+                    self._pending_ledger_commits.popitem(last=False)
         return assembly
 
     def compact(
@@ -680,6 +719,18 @@ class DefaultContextEngine:
         assembly: AssembledContext,
         **kwargs: Any,
     ) -> None:
+        with self._ledger_commit_lock:
+            pending_commit = self._pending_ledger_commits.pop(id(assembly), None)
+        if pending_commit is not None and kwargs.get("error") is None:
+            try:
+                pending_commit()
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to advance WorkLedger digest cursor after turn completion. "
+                    "event=work_ledger_digest_cursor_commit_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
         self._notify_plugins("post_invocation", request, assembly, **kwargs)
 
     def build_inner_loop_conversation_manager(

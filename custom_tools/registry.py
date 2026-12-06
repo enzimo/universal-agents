@@ -49,6 +49,7 @@ from custom_tools.providers.schedules import PROVIDER as SCHEDULES_PROVIDER
 from custom_tools.providers.schedules import SCHEDULE_RUNS_PROVIDER
 from custom_tools.providers.solution_variations import PROVIDER as SOLUTION_VARIATIONS_PROVIDER
 from custom_tools.providers.task_queue import PROVIDER as TASK_QUEUE_PROVIDER
+from custom_tools.providers.work_ledger import PROVIDER as WORK_LEDGER_PROVIDER
 from custom_tools.providers.timed_waits import LONG_WAIT_PROVIDER, WAIT_PROVIDER
 from custom_tools.providers.tool_loading import PROVIDER as TOOL_LOADING_PROVIDER
 from custom_tools.providers.tool_setup import PROVIDER as TOOL_SETUP_PROVIDER
@@ -95,6 +96,7 @@ WEB_RESEARCH_PROVIDER = ToolProvider(
 
 TOOL_PROVIDERS = (
     TASK_QUEUE_PROVIDER,
+    WORK_LEDGER_PROVIDER,
     MEMORY_REVIEW_INSPECTION_PROVIDER,
     MEMORY_REVIEW_MAINTENANCE_PROVIDER,
     ACCESS_WORKFLOWS_PROVIDER,

@@ -1,0 +1,488 @@
+"""Every-turn compact bounded ``Your Work:`` digest from ``WorkLedger`` (11A.4, A3, C01, C02).
+
+Renders a bounded, strictly person-scoped summary of the agent's current task, open
+``T/S/Q/A/R`` labels, open waits (with deadline and overdue markers), owed answers,
+requester/lead availability from ``TeamViewReader.roster_agent``, pending outbox count
+from ``Protocol1DurableOutboxRepository.count_pending``, and changes since the executing
+task's ``digest_cursor_seq``.
+
+Retry safety (C01): ``build_work_ledger_digest`` returns a ``commit`` callback that
+advances ONLY the executing task's ``digest_cursor_seq``. ``DefaultContextEngine`` invokes
+``commit`` exclusively in ``post_invocation`` when ``error is None``, so failed turns
+(provider overflow, failover requeue, validation error, tool limit, crash) keep the cursor
+unchanged and retries see the exact same changes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import logging
+from typing import Any, Callable, Optional, Sequence
+
+from custom_agents.work_ledger import (
+    LABEL_KIND_ATTACHMENT,
+    LABEL_KIND_QUESTION,
+    LABEL_KIND_REPORT,
+    LABEL_KIND_SUBTASK,
+    LedgerVisibilityScope,
+    WorkLedger,
+    WorkLedgerEventRow,
+    WorkLedgerLabelRow,
+    WorkLedgerTaskRow,
+    WorkLedgerWaitRow,
+    is_task_visible,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+MAX_DIGEST_CHARS = 3600
+MAX_OPEN_TASKS = 8
+MAX_OPEN_LABELS = 24
+MAX_OPEN_WAITS = 12
+MAX_RECENT_EVENTS = 10
+MAX_CURSOR_EVENT_SCAN = 100
+
+_OFFLINE_AVAILABILITIES = frozenset({"offline", "disconnected", "away", "unavailable", "gone"})
+
+
+@dataclass(frozen=True)
+class WorkLedgerDigestResult:
+    """Rendered ``Your Work:`` digest plus retry-safe per-task cursor commit callback (C01)."""
+
+    text: str
+    commit: Optional[Callable[[], None]] = None
+    max_event_seq: int = 0
+    task_id: Optional[str] = None
+
+
+def _utc_now(now: Optional[datetime] = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=timezone.utc)
+    return now.astimezone(timezone.utc)
+
+
+def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _sanitize_inline(text: Optional[str], *, max_len: int = 120) -> str:
+    if not text:
+        return ""
+    one_line = " ".join(str(text).split())
+    if len(one_line) > max_len:
+        return one_line[: max_len - 1].rstrip() + "…"
+    return one_line
+
+
+def _format_task_line(task: WorkLedgerTaskRow, *, is_current: bool, now_dt: datetime) -> str:
+    parts = [f"{task.label} [{task.state}]"]
+    if task.intent_version > 0:
+        parts.append(f"intent v{task.intent_version}")
+    if task.deadline_at:
+        dl = _parse_iso_utc(task.deadline_at)
+        overdue = " OVERDUE" if dl is not None and dl <= now_dt else ""
+        parts.append(f"deadline {task.deadline_at}{overdue}")
+    if task.intent_text:
+        parts.append(f'"{_sanitize_inline(task.intent_text, max_len=90)}"')
+    prefix = "Current task: " if is_current else "- "
+    return prefix + " | ".join(parts)
+
+
+def _format_label_line(
+    label_row: WorkLedgerLabelRow,
+    *,
+    task_label_map: dict[str, str],
+    current_task_id: Optional[str],
+) -> str:
+    prefix = ""
+    if current_task_id and label_row.task_id != current_task_id:
+        t_lbl = task_label_map.get(label_row.task_id)
+        if t_lbl:
+            prefix = f"{t_lbl}."
+    meta_bits: list[str] = [label_row.state]
+    holder = label_row.metadata.get("holder")
+    if isinstance(holder, str) and holder.strip():
+        meta_bits.append(f"holder={holder.strip()}")
+    target = label_row.metadata.get("target") or label_row.metadata.get("target_agent_type")
+    if isinstance(target, str) and target.strip():
+        meta_bits.append(f"target={target.strip()}")
+    summary = _sanitize_inline(label_row.summary, max_len=100)
+    desc = f": {summary}" if summary else ""
+    return f"- {prefix}{label_row.label} [{', '.join(meta_bits)}]{desc}"
+
+
+def _format_wait_line(wait: WorkLedgerWaitRow, *, now_dt: datetime) -> str:
+    parts = [f"{wait.wait_kind}"]
+    if wait.deadline_at:
+        dl = _parse_iso_utc(wait.deadline_at)
+        overdue = " OVERDUE" if dl is not None and dl <= now_dt else ""
+        parts.append(f"due {wait.deadline_at}{overdue}")
+    summary = _sanitize_inline(wait.summary, max_len=110)
+    desc = f": {summary}" if summary else ""
+    return f"- [{', '.join(parts)}]{desc}"
+
+
+def _format_event_line(ev: WorkLedgerEventRow, *, task_label_map: dict[str, str]) -> str:
+    t_prefix = ""
+    if ev.task_id and ev.task_id in task_label_map:
+        t_prefix = f"({task_label_map[ev.task_id]}) "
+    return f"- #{ev.event_seq} {t_prefix}{_sanitize_inline(ev.summary, max_len=120)}"
+
+
+def _roster_availability_lines(
+    team_view_reader: Any,
+    *,
+    requester_agent_id: Optional[str],
+    team_lead_id: Optional[str],
+) -> list[str]:
+    if team_view_reader is None or not hasattr(team_view_reader, "roster_agent"):
+        return []
+    lines: list[str] = []
+    seen_ids: set[str] = set()
+    targets: list[tuple[str, Optional[str]]] = [
+        ("Requester", requester_agent_id),
+        ("Team lead", team_lead_id),
+    ]
+    for role_label, agent_id in targets:
+        cleaned = str(agent_id or "").strip()
+        if not cleaned or cleaned in seen_ids:
+            continue
+        seen_ids.add(cleaned)
+        try:
+            entry = team_view_reader.roster_agent(cleaned)
+        except Exception as exc:
+            _LOGGER.warning(
+                "TeamViewReader.roster_agent failed while building Your Work digest. "
+                "event=work_ledger_digest_roster_failed agent_id=%s error=%s",
+                cleaned,
+                exc,
+            )
+            continue
+        if entry is None:
+            continue
+        avail = str(getattr(entry, "availability", "") or "").strip()
+        if not avail:
+            continue
+        display = str(getattr(entry, "display_name", "") or cleaned).strip()
+        note = ""
+        if avail.lower() in _OFFLINE_AVAILABILITIES:
+            note = " (offline — do not retry immediately; wait or escalate to team lead)"
+        lines.append(f"- {role_label} ({display}): {avail}{note}")
+    return lines
+
+
+def _pending_outbox_count(outbox_repository: Any, owner_scope: Optional[str]) -> Optional[int]:
+    if outbox_repository is None or not owner_scope or not hasattr(outbox_repository, "count_pending"):
+        return None
+    try:
+        count = int(outbox_repository.count_pending(owner_scope))
+        return count if count > 0 else 0
+    except Exception as exc:
+        _LOGGER.warning(
+            "Outbox count_pending failed while building Your Work digest. "
+            "event=work_ledger_digest_outbox_count_failed owner_scope=%s error=%s",
+            owner_scope,
+            exc,
+        )
+        return None
+
+
+def _truncate_digest(text: str, max_chars: int = MAX_DIGEST_CHARS) -> str:
+    if len(text) <= max_chars:
+        return text
+    suffix = "\n…(truncated; call inspect_work_ledger for full details)"
+    budget = max(80, max_chars - len(suffix))
+    cut = text[:budget].rsplit("\n", 1)[0].rstrip()
+    if not cut:
+        cut = text[:budget].rstrip()
+    return cut + suffix
+
+
+def build_work_ledger_digest(
+    ledger: WorkLedger,
+    *,
+    scope: LedgerVisibilityScope,
+    execution_task_id: Optional[str] = None,
+    team_view_reader: Optional[Any] = None,
+    outbox_repository: Optional[Any] = None,
+    outbox_owner_scope: Optional[str] = None,
+    requester_agent_id: Optional[str] = None,
+    team_lead_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+    max_chars: int = MAX_DIGEST_CHARS,
+) -> WorkLedgerDigestResult:
+    """Build the compact bounded ``Your Work:`` digest and retry-safe cursor commit callback."""
+
+    now_dt = _utc_now(now)
+    open_tasks = ledger.list_tasks(scope=scope, open_only=True)
+    current_task: Optional[WorkLedgerTaskRow] = None
+    effective_tid = execution_task_id or scope.current_task_id
+    if effective_tid:
+        candidate = ledger.get_task(effective_tid)
+        if candidate is not None and is_task_visible(candidate, scope):
+            current_task = candidate
+
+    visible_task_ids = {t.task_id for t in open_tasks}
+    if current_task is not None:
+        visible_task_ids.add(current_task.task_id)
+    task_label_map: dict[str, str] = {t.task_id: t.label for t in open_tasks}
+    if current_task is not None:
+        task_label_map[current_task.task_id] = current_task.label
+
+    after_seq = current_task.digest_cursor_seq if current_task is not None else 0
+    scoped_events = ledger.list_events_since(
+        after_seq=after_seq,
+        scope=scope,
+        limit=MAX_CURSOR_EVENT_SCAN,
+    )
+    max_event_seq = max((e.event_seq for e in scoped_events), default=after_seq)
+
+    open_labels = [
+        lbl
+        for lbl in ledger.list_labels(open_only=True)
+        if lbl.task_id in visible_task_ids
+    ][:MAX_OPEN_LABELS]
+    open_waits = [
+        w
+        for w in ledger.list_waits(open_only=True)
+        if w.task_id in visible_task_ids
+    ][:MAX_OPEN_WAITS]
+    availability_lines = _roster_availability_lines(
+        team_view_reader,
+        requester_agent_id=requester_agent_id,
+        team_lead_id=team_lead_id,
+    )
+    pending_outbox = _pending_outbox_count(outbox_repository, outbox_owner_scope)
+
+    if (
+        current_task is None
+        and not open_tasks
+        and not open_labels
+        and not open_waits
+        and not scoped_events
+        and not availability_lines
+        and not pending_outbox
+    ):
+        return WorkLedgerDigestResult(text="", commit=None, max_event_seq=after_seq, task_id=effective_tid)
+
+    lines: list[str] = ["Your Work:"]
+
+    if current_task is not None:
+        lines.append(_format_task_line(current_task, is_current=True, now_dt=now_dt))
+
+    other_tasks = [
+        t for t in open_tasks if current_task is None or t.task_id != current_task.task_id
+    ]
+    if other_tasks:
+        shown_other = other_tasks[:MAX_OPEN_TASKS]
+        extra_other = len(other_tasks) - len(shown_other)
+        lines.append("Other open tasks in scope:")
+        for t in shown_other:
+            lines.append(_format_task_line(t, is_current=False, now_dt=now_dt))
+        if extra_other > 0:
+            lines.append(f"- (+{extra_other} more open tasks; use inspect_work_ledger)")
+
+    if open_labels:
+        order = {
+            LABEL_KIND_SUBTASK: 0,
+            LABEL_KIND_QUESTION: 1,
+            LABEL_KIND_ATTACHMENT: 2,
+            LABEL_KIND_REPORT: 3,
+        }
+        sorted_labels = sorted(
+            open_labels,
+            key=lambda row: (order.get(row.label_kind, 9), row.label_number),
+        )
+        lines.append("Open items (short labels):")
+        for lbl in sorted_labels:
+            lines.append(
+                _format_label_line(
+                    lbl,
+                    task_label_map=task_label_map,
+                    current_task_id=current_task.task_id if current_task else effective_tid,
+                )
+            )
+
+    waiting_on = [w for w in open_waits if w.wait_kind != "owed_question"]
+    owed_answers = [w for w in open_waits if w.wait_kind == "owed_question"]
+    if waiting_on:
+        lines.append("Waiting on:")
+        for w in waiting_on:
+            lines.append(_format_wait_line(w, now_dt=now_dt))
+    if owed_answers:
+        lines.append("Answers you owe:")
+        for w in owed_answers:
+            lines.append(_format_wait_line(w, now_dt=now_dt))
+
+    if availability_lines:
+        lines.append("Availability:")
+        lines.extend(availability_lines)
+
+    if pending_outbox:
+        lines.append(f"Pending outbound messages in outbox: {pending_outbox}")
+
+    if scoped_events:
+        omitted = max(0, len(scoped_events) - MAX_RECENT_EVENTS)
+        recent_slice: Sequence[WorkLedgerEventRow] = scoped_events[-MAX_RECENT_EVENTS:]
+        header = "Changes since last turn:"
+        if omitted:
+            header = f"Changes since last turn (showing latest {len(recent_slice)} of {len(scoped_events)}):"
+        lines.append(header)
+        for ev in recent_slice:
+            lines.append(_format_event_line(ev, task_label_map=task_label_map))
+
+    lines.append(
+        "Refer to work items by short labels (T/S/Q/A/R) with inspect_work_ledger or control tools; "
+        "never use raw NATS subjects or chat IDs."
+    )
+
+    rendered = _truncate_digest("\n".join(lines), max_chars=max_chars)
+
+    commit_fn: Optional[Callable[[], None]] = None
+    if current_task is not None and max_event_seq > current_task.digest_cursor_seq:
+        target_tid = current_task.task_id
+        target_seq = max_event_seq
+
+        def _commit_cursor() -> None:
+            ledger.advance_digest_cursor(task_id=target_tid, cursor_seq=target_seq)
+
+        commit_fn = _commit_cursor
+
+    return WorkLedgerDigestResult(
+        text=rendered,
+        commit=commit_fn,
+        max_event_seq=max_event_seq,
+        task_id=current_task.task_id if current_task is not None else effective_tid,
+    )
+
+
+def _resolve_scope_for_agent_request(agent: Any, request: Any) -> Optional[LedgerVisibilityScope]:
+    """Derive a fail-closed ``LedgerVisibilityScope`` from verified turn identity."""
+
+    from custom_agents.access_runtime import verified_meta_person_id
+
+    person_id = verified_meta_person_id(agent, getattr(request, "identity_meta", None))
+    execution_task_id = getattr(request, "execution_task_id", None)
+    cleaned_tid = (
+        str(execution_task_id).strip()
+        if isinstance(execution_task_id, str) and execution_task_id.strip()
+        else None
+    )
+    if not person_id and not cleaned_tid:
+        return None
+
+    root_tid = cleaned_tid
+    tm = getattr(agent, "task_manager", None)
+    resolve_root = getattr(tm, "resolve_root_task_id", None)
+    if cleaned_tid and callable(resolve_root):
+        try:
+            resolved = resolve_root(cleaned_tid)
+            if isinstance(resolved, str) and resolved.strip():
+                root_tid = resolved.strip()
+        except Exception:
+            pass
+    return LedgerVisibilityScope(
+        verified_person_ref=person_id,
+        is_team_lead=bool(getattr(agent, "is_team_lead", False)),
+        current_task_id=cleaned_tid,
+        current_root_task_id=root_tid,
+    )
+
+
+def build_work_ledger_digest_for_agent(agent: Any, request: Any) -> WorkLedgerDigestResult:
+    """Adapter for ``ContextEngineAdapters.build_work_ledger_digest``."""
+
+    tm = getattr(agent, "task_manager", None)
+    store = getattr(tm, "runtime_state_store", None)
+    team_id = getattr(agent, "team_id", None)
+    agent_id = getattr(agent, "id", None)
+    if (
+        store is None
+        or not hasattr(store, "list_work_ledger_tasks")
+        or not isinstance(team_id, str)
+        or not team_id.strip()
+        or not isinstance(agent_id, str)
+        or not agent_id.strip()
+    ):
+        return WorkLedgerDigestResult(text="", commit=None)
+
+    scope = _resolve_scope_for_agent_request(agent, request)
+    if scope is None:
+        return WorkLedgerDigestResult(text="", commit=None)
+
+    execution_task_id = getattr(request, "execution_task_id", None)
+    cleaned_tid = (
+        str(execution_task_id).strip()
+        if isinstance(execution_task_id, str) and execution_task_id.strip()
+        else None
+    )
+
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    team_view_reader = getattr(bridge, "_team_view_reader", None)
+    if team_view_reader is None:
+        provider = getattr(bridge, "_team_view_reader_provider", None)
+        if callable(provider):
+            try:
+                team_view_reader = provider()
+            except Exception:
+                team_view_reader = None
+
+    outbox_obj = getattr(bridge, "_outbox", None)
+    outbox_repo = getattr(outbox_obj, "_repository", None) if outbox_obj is not None else None
+    outbox_scope = getattr(outbox_obj, "_owner_scope", None) if outbox_obj is not None else None
+
+    team_lead_id: Optional[str] = None
+    lead_fn = getattr(bridge, "_current_team_lead_id", None)
+    if callable(lead_fn):
+        try:
+            team_lead_id = lead_fn()
+        except Exception:
+            team_lead_id = None
+
+    header = getattr(request, "incoming_header", None)
+    requester_agent_id: Optional[str] = None
+    if header is not None and getattr(header, "verified_issuer_kind", None) == "agent":
+        raw_from = getattr(header, "from_agent_id", None)
+        if isinstance(raw_from, str) and raw_from.strip() and raw_from.strip() != agent_id:
+            requester_agent_id = raw_from.strip()
+
+    ledger = WorkLedger(
+        repository=store,
+        team_id=team_id.strip(),
+        owner_agent_id=agent_id.strip(),
+        logger=getattr(agent, "_logger", _LOGGER),
+    )
+    return build_work_ledger_digest(
+        ledger,
+        scope=scope,
+        execution_task_id=cleaned_tid,
+        team_view_reader=team_view_reader,
+        outbox_repository=outbox_repo,
+        outbox_owner_scope=outbox_scope,
+        requester_agent_id=requester_agent_id,
+        team_lead_id=team_lead_id,
+    )
+
+
+__all__ = [
+    "MAX_DIGEST_CHARS",
+    "WorkLedgerDigestResult",
+    "build_work_ledger_digest",
+    "build_work_ledger_digest_for_agent",
+]

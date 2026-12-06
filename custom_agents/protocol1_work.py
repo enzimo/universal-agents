@@ -1721,6 +1721,7 @@ class AgentProtocol1WorkBridge:
         team_view_reader_provider: Optional[Callable[[], Any]] = None,
         team_lead_id_provider: Optional[Callable[[], Optional[str]]] = None,
         task_info_lookup: Optional[Callable[[str], Any]] = None,
+        handlers_apply_ledger_effects: bool = False,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -1801,6 +1802,7 @@ class AgentProtocol1WorkBridge:
         self._team_view_reader_provider = team_view_reader_provider
         self._team_lead_id_provider = team_lead_id_provider
         self._task_info_lookup = task_info_lookup
+        self._handlers_apply_ledger_effects = bool(handlers_apply_ledger_effects)
         self._admitted_task_requesters: dict[str, tuple[str, str]] = {}
         self._clock = clock
         self._logger = logger
@@ -1878,17 +1880,16 @@ class AgentProtocol1WorkBridge:
         )
 
     def _work_ledger(self) -> Any:
-        if self._runtime_state_store is None or not hasattr(
-            self._runtime_state_store, "apply_work_ledger_changes"
-        ):
+        store = getattr(self, "_runtime_state_store", None)
+        if store is None or not hasattr(store, "apply_work_ledger_changes"):
             return None
         from custom_agents.work_ledger import WorkLedger
 
         return WorkLedger(
-            repository=self._runtime_state_store,
+            repository=store,
             team_id=self.team_id,
             owner_agent_id=self.agent_id,
-            logger=self._logger,
+            logger=getattr(self, "_logger", _LOGGER),
         )
 
     def _self_topology_role(self) -> str:
@@ -2403,18 +2404,17 @@ class AgentProtocol1WorkBridge:
             )
             if self._on_task_report is None:
                 raise DeliveryRefused("task_unknown", task_id=decoded_report.task_id)
-            report_handler = self._on_task_report
-            status = await self._invoke_on_agent_loop(
-                lambda: report_handler(decoded_report, delivery.verified, delivery.admission)
-            )
-            if status is ReplayStatus.NEW:
+            if not getattr(self, "_handlers_apply_ledger_effects", False):
                 await self._apply_registry_ledger_effect(
                     "task.report",
                     delivery.verified,
                     event_id=f"task.report:{decoded_report.report_id}",
                     task_id=decoded_report.task_id,
                 )
-            return status
+            report_handler = self._on_task_report
+            return await self._invoke_on_agent_loop(
+                lambda: report_handler(decoded_report, delivery.verified, delivery.admission)
+            )
         if kind == "task.progress":
             decoded_progress = decode_task_progress(delivery.verified)
             if self._on_task_progress is not None:
@@ -2693,6 +2693,32 @@ class AgentProtocol1WorkBridge:
                 )
         return status
 
+    @staticmethod
+    def _resolve_ledger_owner_task_id(work_ledger: Any, task_id: Optional[str]) -> Optional[str]:
+        """Map a delegated child ``task_id`` back to the owning parent task in ``work_ledger`` (C26).
+
+        When a worker sends ``task.question`` or ``task.report`` referencing its own task (child C),
+        the receiving lead holds C as an ``S<n>`` label on parent task P, not as a top-level task row.
+        Resolving C -> P attaches ``owed_question`` waits and ``R<n>`` reports to P so they surface
+        in the lead's ``Your Work`` digest and ``inspect_work_ledger``.
+        """
+
+        cleaned = str(task_id or "").strip()
+        if not cleaned:
+            return None
+        from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+
+        if work_ledger.get_task(cleaned) is not None:
+            return cleaned
+        sub_label = work_ledger.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id=cleaned,
+            task_id=None,
+        )
+        if sub_label is not None and sub_label.task_id:
+            return str(sub_label.task_id)
+        return cleaned
+
     async def _apply_registry_ledger_effect(
         self,
         kind: str,
@@ -2701,7 +2727,11 @@ class AgentProtocol1WorkBridge:
         event_id: str,
         task_id: Optional[str] = None,
     ) -> None:
-        """Apply a Step 3 registry-driven WorkLedger effect from ``work_ledger_effects`` (C24)."""
+        """Apply an inbound Step 3 registry-driven WorkLedger effect BEFORE replay commit (C24, C27).
+
+        Fails closed (propagating storage errors) so a crash or DB failure prevents replay
+        acknowledgement and redelivery idempotently retries the ledger update.
+        """
 
         from custom_agents.work_ledger_effects import build_ledger_effect_changes
 
@@ -2710,19 +2740,55 @@ class AgentProtocol1WorkBridge:
             return
         raw_body = verified.raw.get("body")
         body_map = raw_body if isinstance(raw_body, Mapping) else {}
+        resolved_tid = await asyncio.to_thread(
+            self._resolve_ledger_owner_task_id,
+            work_ledger,
+            task_id,
+        )
+        changes = build_ledger_effect_changes(
+            kind,
+            body_map,
+            event_id=event_id,
+            task_id=resolved_tid,
+            direction="inbound",
+        )
+        if not changes.is_empty:
+            await asyncio.to_thread(work_ledger.apply_changes, changes)
+
+    async def _apply_outbound_registry_ledger_effect(
+        self,
+        kind: str,
+        body: Mapping[str, Any],
+        *,
+        event_id: str,
+        task_id: Optional[str] = None,
+    ) -> None:
+        """Apply an outbound Step 3 registry-driven WorkLedger effect after durable outbox enqueue (C26)."""
+
+        from custom_agents.work_ledger_effects import build_ledger_effect_changes
+
+        work_ledger = self._work_ledger()
+        if work_ledger is None:
+            return
         try:
+            resolved_tid = await asyncio.to_thread(
+                self._resolve_ledger_owner_task_id,
+                work_ledger,
+                task_id,
+            )
             changes = build_ledger_effect_changes(
                 kind,
-                body_map,
+                body,
                 event_id=event_id,
-                task_id=task_id,
+                task_id=resolved_tid,
+                direction="outbound",
             )
             if not changes.is_empty:
                 await asyncio.to_thread(work_ledger.apply_changes, changes)
         except Exception as exc:
             self._logger.warning(
-                "WorkLedger registry effect update failed. "
-                "event=agent_work_ledger_effect_failed agent_id=%s kind=%s task_id=%s event_id=%s error=%s",
+                "WorkLedger outbound registry effect update failed after outbox enqueue. "
+                "event=agent_work_ledger_outbound_effect_failed agent_id=%s kind=%s task_id=%s event_id=%s error=%s",
                 self.agent_id,
                 kind,
                 task_id or "-",
@@ -2777,18 +2843,17 @@ class AgentProtocol1WorkBridge:
             receiver_agent_id=self.agent_id,
             answer_text_override=answer_text_override,
         )
-        result_handler = self._on_task_result
-        status = await self._invoke_on_agent_loop(
-            lambda: result_handler(decoded, delivery.verified, delivery.admission)
-        )
-        if status is ReplayStatus.NEW:
+        if not getattr(self, "_handlers_apply_ledger_effects", False):
             await self._apply_registry_ledger_effect(
                 "task.result",
                 delivery.verified,
                 event_id=f"task.result:{decoded.task_id}:{delivery.verified.frame.message_id}",
                 task_id=None,
             )
-        return status
+        result_handler = self._on_task_result
+        return await self._invoke_on_agent_loop(
+            lambda: result_handler(decoded, delivery.verified, delivery.admission)
+        )
 
     async def _handle_agent_task_question(
         self,
@@ -2805,18 +2870,17 @@ class AgentProtocol1WorkBridge:
             delivery.verified,
             receiver_agent_id=self.agent_id,
         )
-        question_handler = self._on_task_question
-        status = await self._invoke_on_agent_loop(
-            lambda: question_handler(decoded, delivery.verified, delivery.admission)
-        )
-        if status is ReplayStatus.NEW:
+        if not getattr(self, "_handlers_apply_ledger_effects", False):
             await self._apply_registry_ledger_effect(
                 "task.question",
                 delivery.verified,
                 event_id=f"task.question:{decoded.question_id}",
                 task_id=decoded.task_id,
             )
-        return status
+        question_handler = self._on_task_question
+        return await self._invoke_on_agent_loop(
+            lambda: question_handler(decoded, delivery.verified, delivery.admission)
+        )
 
     async def _handle_task_answer(
         self,
@@ -2911,18 +2975,17 @@ class AgentProtocol1WorkBridge:
                     await res
 
             await self._invoke_on_agent_loop(_run_validate)
+        # C27: Apply idempotent ledger effect AFTER validation and BEFORE handler/replay commit.
+        await self._apply_registry_ledger_effect(
+            "task.answer",
+            delivery.verified,
+            event_id=f"task.answer:{decoded.question_id}",
+            task_id=decoded.task_id,
+        )
         answer_handler = self._on_task_answer
-        status = await self._invoke_on_agent_loop(
+        return await self._invoke_on_agent_loop(
             lambda: answer_handler(decoded, delivery.admission)
         )
-        if status is ReplayStatus.NEW:
-            await self._apply_registry_ledger_effect(
-                "task.answer",
-                delivery.verified,
-                event_id=f"task.answer:{decoded.question_id}",
-                task_id=decoded.task_id,
-            )
-        return status
 
     async def _handle_question_closed(
         self,
@@ -3361,7 +3424,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._enqueue_and_publish_checked(
+        result = await self._enqueue_and_publish_checked(
             kind="task.question",
             team=self.team_id,
             body=body,
@@ -3374,6 +3437,13 @@ class AgentProtocol1WorkBridge:
                 "reply_edge": reply_edge.strip(),
             },
         )
+        await self._apply_outbound_registry_ledger_effect(
+            "task.question",
+            body,
+            event_id=f"task.question:out:{query.task_query_id}",
+            task_id=body["task_id"],
+        )
+        return result
 
     async def _upload_notify_attachments(
         self,
@@ -4118,7 +4188,7 @@ class AgentProtocol1WorkBridge:
             "target": target,
             "id": cleaned_recipient,
         }
-        return await self._enqueue_and_publish_checked(
+        result = await self._enqueue_and_publish_checked(
             kind="question.closed",
             team=self.team_id,
             body=body,
@@ -4133,6 +4203,13 @@ class AgentProtocol1WorkBridge:
             },
             deduplicate_unsent=deduplicate_unsent,
         )
+        await self._apply_outbound_registry_ledger_effect(
+            "question.closed",
+            body,
+            event_id=f"question.closed:out:{body['question_id']}",
+            task_id=body["task_id"],
+        )
+        return result
 
     async def send_task_report(
         self,
@@ -4248,7 +4325,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._enqueue_and_publish_checked(
+        result = await self._enqueue_and_publish_checked(
             kind="task.question",
             team=self.team_id,
             body=body,
@@ -4261,6 +4338,13 @@ class AgentProtocol1WorkBridge:
                 "recipient_agent_id": cleaned_recipient,
             },
         )
+        await self._apply_outbound_registry_ledger_effect(
+            "task.question",
+            body,
+            event_id=f"task.question:out:{body['question_id']}",
+            task_id=body["task_id"],
+        )
+        return result
 
     async def send_task_answer(
         self,
@@ -4313,7 +4397,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._enqueue_and_publish_checked(
+        result = await self._enqueue_and_publish_checked(
             kind="task.answer",
             team=self.team_id,
             body=body,
@@ -4327,6 +4411,13 @@ class AgentProtocol1WorkBridge:
                 "recipient_agent_id": cleaned_recipient,
             },
         )
+        await self._apply_outbound_registry_ledger_effect(
+            "task.answer",
+            body,
+            event_id=f"task.answer:out:{question_id}",
+            task_id=task_id,
+        )
+        return result
 
     async def send_task_progress(
         self,
@@ -5992,6 +6083,7 @@ def create_agent_protocol1_work_bridge(
     team_view_reader_provider: Optional[Callable[[], Any]] = None,
     team_lead_id_provider: Optional[Callable[[], Optional[str]]] = None,
     task_info_lookup: Optional[Callable[[str], Any]] = None,
+    handlers_apply_ledger_effects: bool = False,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
 ) -> AgentProtocol1WorkBridge:
@@ -6082,6 +6174,7 @@ def create_agent_protocol1_work_bridge(
         team_view_reader_provider=team_view_reader_provider,
         team_lead_id_provider=team_lead_id_provider,
         task_info_lookup=task_info_lookup,
+        handlers_apply_ledger_effects=handlers_apply_ledger_effects,
         clock=clock,
         logger=logger,
     )
@@ -7832,14 +7925,15 @@ def build_agent_protocol1_work_bridge(
         queries = list(agent.task_manager.get_task_queries(decoded.task_id))
         open_request = _find_open_question_request(queries, decoded.question_id)
 
-        # C22: Never allow question.closed to forge a resume of a RECOVERABLE_RUNTIME_PAUSE.
+        # C22 / C29: Never allow question.closed to forge a resume of a RECOVERABLE_RUNTIME_PAUSE
+        # when the incoming question_id targets that pause wait itself (while still allowing a
+        # legitimate close of a separate open question on the same task).
         is_pause_target = (
             (open_request is not None and open_request.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE)
             or (
                 pending_pause is not None
                 and getattr(pending_pause, "query_id", None) == decoded.question_id
             )
-            or (decoded.sender_kind == "lead_host" and pending_pause is not None)
         )
         if is_pause_target:
             agent_logger.warning(
@@ -7916,10 +8010,22 @@ def build_agent_protocol1_work_bridge(
             )
             raise DeliveryRefused("not_holder", task_id=decoded.task_id)
 
-        # Delegated agent task: question was addressed to the requesting agent / lead.
+        # C29: Delegated agent task: allow team_services, the asking agent
+        # (parent_task_info.header.from_agent_id), or the verified team lead (which sends
+        # question.closed(request_ended) when a root request stops across delegated subtasks).
         if decoded.sender_kind == "team_services":
             return True
-        if decoded.sender_kind == "lead_host" and decoded.sender_agent_id and decoded.sender_agent_id != agent_id:
+        asked_agent = str(getattr(parent_task_info.header, "from_agent_id", "") or "").strip()
+        resolved_lead = _resolve_team_lead_id()
+        if (
+            decoded.sender_kind == "lead_host"
+            and decoded.sender_agent_id
+            and decoded.sender_agent_id != agent_id
+            and (
+                (asked_agent and decoded.sender_agent_id == asked_agent)
+                or (resolved_lead and decoded.sender_agent_id == resolved_lead)
+            )
+        ):
             return True
         agent_logger.warning(
             "Agent refused question.closed from unauthorized sender for delegated agent question. "
@@ -8077,6 +8183,13 @@ def build_agent_protocol1_work_bridge(
             from custom_transport.protocol1.durable_receiver import DeferDelivery
 
             raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
+        if bridge_holder:
+            await bridge_holder[0]._apply_registry_ledger_effect(
+                "task.result",
+                verified,
+                event_id=f"task.result:{decoded.task_id}:{verified.frame.message_id}",
+                task_id=parent_task_id,
+            )
         if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
             if parent_task_id:
                 envelope = envelope.model_copy(
@@ -8334,6 +8447,13 @@ def build_agent_protocol1_work_bridge(
                 )
                 if inspect.isawaitable(res):
                     await res
+            if bridge_holder:
+                await bridge_holder[0]._apply_registry_ledger_effect(
+                    "task.report",
+                    verified,
+                    event_id=f"task.report:{decoded.report_id}",
+                    task_id=decoded.task_id,
+                )
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
         # worker_result escalation: admit a no-reply lead review turn carrying verified provenance.
@@ -8382,6 +8502,13 @@ def build_agent_protocol1_work_bridge(
             ),
             msg_meta=enriched_meta,
         )
+        if bridge_holder:
+            await bridge_holder[0]._apply_registry_ledger_effect(
+                "task.report",
+                verified,
+                event_id=f"task.report:{decoded.report_id}",
+                task_id=decoded.task_id,
+            )
         status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
             report_envelope,
             replay_admission=replay_admission,
@@ -8476,6 +8603,13 @@ def build_agent_protocol1_work_bridge(
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
 
         if is_direct_task_query and decoded.task_query_envelope is not None:
+            if bridge_holder:
+                await bridge_holder[0]._apply_registry_ledger_effect(
+                    "task.question",
+                    verified,
+                    event_id=f"task.question:{decoded.question_id}",
+                    task_id=decoded.task_id,
+                )
             status: ReplayStatus = await agent.deferred_inbox.admit_with_replay(
                 decoded.task_query_envelope,
                 replay_admission=replay_admission,
@@ -8552,6 +8686,13 @@ def build_agent_protocol1_work_bridge(
             ),
             msg_meta=enriched_meta,
         )
+        if bridge_holder:
+            await bridge_holder[0]._apply_registry_ledger_effect(
+                "task.question",
+                verified,
+                event_id=f"task.question:{decoded.question_id}",
+                task_id=decoded.task_id,
+            )
         status = await agent.deferred_inbox.admit_with_replay(
             question_envelope,
             replay_admission=replay_admission,
@@ -8670,12 +8811,32 @@ def build_agent_protocol1_work_bridge(
                     exc,
                 )
                 continue
+            local_queries = list(
+                await _run_task_manager_op(agent.task_manager, agent.task_manager.get_task_queries, tid)
+            )
+            local_pause = await _run_task_manager_op(
+                agent.task_manager, agent.task_manager.get_pending_recoverable_pause, tid
+            )
+            local_info = await _run_task_manager_op(
+                agent.task_manager, agent.task_manager.get_task_info, tid
+            )
             for q_row in open_questions or ():
                 if q_row.direction != "inbound":
                     continue
                 if q_row.peer_target not in ("agent", "edge") or not q_row.peer_id:
                     continue
                 if q_row.question_id in seen_qids:
+                    continue
+                # C29: Skip RECOVERABLE_RUNTIME_PAUSE and setup waits (task.stop ends those directly).
+                local_open = _find_open_question_request(local_queries, str(q_row.question_id))
+                if (
+                    (local_open is not None and local_open.query_reason == TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE)
+                    or (local_pause is not None and getattr(local_pause, "query_id", None) == q_row.question_id)
+                    or (
+                        local_info is not None
+                        and _is_waiting_worker_setup_answer(local_info, tid, str(q_row.question_id))
+                    )
+                ):
                     continue
                 seen_qids.add(q_row.question_id)
                 matched.append(q_row)
@@ -8983,6 +9144,7 @@ def build_agent_protocol1_work_bridge(
         on_access_decision=_handle_access_decision,
         on_ledger_fact=_handle_ledger_fact,
         validate_question_closed=_validate_question_closed,
+        handlers_apply_ledger_effects=True,
         on_terminal_result_task_closed=_on_terminal_result_task_closed,
         custody_decide_sender=_send_custody_decide_body,
         custody_row_lookup=_lookup_custody_row,

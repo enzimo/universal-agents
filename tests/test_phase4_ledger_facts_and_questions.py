@@ -81,6 +81,7 @@ from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
 )
+from storage.thread_record_sql import TaskThreadDelegationRow, ThreadRecordChanges
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.custody import TeamCustodyService
@@ -819,12 +820,14 @@ async def test_send_question_closed_publishes_valid_wire_frame() -> None:
 async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_question(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """C21 + C28 + C29: Stopping root_task_id finds inbound worker questions stored under
+    delegated child_task_id via TaskThreadDelegationRow, skips RECOVERABLE_RUNTIME_PAUSE waits,
+    emits question.closed(task_id=child_task_id), and wakes the waiting worker bridge."""
+
     db_path = str(tmp_path / "c21.db")
     settings = _sqlite_settings(tmp_path, "c21.db")
     store = RuntimeStateStore(db_path=db_path)
 
-    # Persist a REAL inbound worker question using thread_records.build_thread_question_changes
-    # (which writes direction='inbound', peer_target='agent', peer_id='worker-asker').
     parent_info = SimpleNamespace(
         task=Task(task_id="root-c21", task_type=MessageMetaType.REQUEST, problem_statement="Root"),
         header=MessageHeader(
@@ -836,30 +839,86 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
         meta=MessageMeta(),
         state=ProgressState.IN_PROGRESS,
     )
+    child_info = SimpleNamespace(
+        task=Task(
+            task_id="child-c21",
+            parent_task_id="root-c21",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Child work",
+        ),
+        header=MessageHeader(
+            from_agent_id="lead-1",
+            to_routing_path="worker-asker",
+            response_routing_key="lead-1",
+            agent_signature="",
+        ),
+        meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        state=ProgressState.WAITING,
+    )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    # C28: Seed REAL delegation link root-c21 -> child-c21 AND inbound worker question under child-c21
+    # (matching production decode_agent_task_question + add_task_query).
     q_changes = build_task_query_thread_changes(
         team_id=TEAM_EX,
         owner_agent_id="lead-1",
-        parent_task_id="root-c21",
+        parent_task_id="child-c21",
         task_query=TaskQuery(
             task_query_id="q-worker-c21",
             query_type=MessageMetaType.REQUEST,
             message="Need lead decision",
+            parent_task_id="child-c21",
+        ),
+        parent_task_info=child_info,
+        agent_id="worker-asker",
+        direction="inbound",
+    )
+    assert q_changes is not None
+    assert q_changes.upsert_questions[0].task_id == "child-c21"
+    assert q_changes.upsert_questions[0].direction == "inbound"
+    assert q_changes.upsert_questions[0].peer_target == "agent"
+    assert q_changes.upsert_questions[0].peer_id == "worker-asker"
+
+    # C29: Also seed a RECOVERABLE_RUNTIME_PAUSE inbound question on root-c21 and confirm stop skips it.
+    pause_changes = build_task_query_thread_changes(
+        team_id=TEAM_EX,
+        owner_agent_id="lead-1",
+        parent_task_id="root-c21",
+        task_query=TaskQuery(
+            task_query_id="q-pause-c21",
+            query_type=MessageMetaType.REQUEST,
+            message="Pause wait",
             parent_task_id="root-c21",
+            query_reason=TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
         ),
         parent_task_info=parent_info,
         agent_id="worker-asker",
         direction="inbound",
     )
-    assert q_changes is not None
-    assert q_changes.upsert_questions[0].direction == "inbound"
-    assert q_changes.upsert_questions[0].peer_target == "agent"
-    assert q_changes.upsert_questions[0].peer_id == "worker-asker"
+    assert pause_changes is not None
 
+    combined_thread_changes = ThreadRecordChanges(
+        upsert_delegations=(
+            TaskThreadDelegationRow(
+                team_id=TEAM_EX,
+                owner_agent_id="lead-1",
+                child_task_id="child-c21",
+                parent_task_id="root-c21",
+                target_kind="pool",
+                target_id="ResearchAgent",
+                holder_agent_id="worker-asker",
+                status="open",
+                opened_at=now_iso,
+                updated_at=now_iso,
+            ),
+        ),
+        upsert_questions=q_changes.upsert_questions + pause_changes.upsert_questions,
+    )
     store.commit_protocol1_replay_with_thread_changes(
         team_id=TEAM_EX,
         owner_agent_id="lead-1",
         replay_admission=_admission("agent:lead-1", "seed-q-c21", kind="task.question", installation=INSTALL_EX),
-        thread_changes=q_changes,
+        thread_changes=combined_thread_changes,
     )
 
     class _SyncOps:
@@ -870,10 +929,24 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
         runtime_state_store=store,
         operations_runtime=_SyncOps(),
         storage_settings=settings,
-        get_task_info=lambda tid: parent_info if tid == "root-c21" else None,
+        get_task_info=lambda tid: parent_info if tid == "root-c21" else (child_info if tid == "child-c21" else None),
         is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
-        get_pending_recoverable_pause=lambda _tid: None,
-        get_task_queries=lambda _tid: [],
+        get_pending_recoverable_pause=lambda tid: SimpleNamespace(query_id="q-pause-c21")
+        if tid == "root-c21"
+        else None,
+        get_task_queries=lambda tid: (
+            [
+                TaskQuery(
+                    task_query_id="q-pause-c21",
+                    query_type=MessageMetaType.REQUEST,
+                    message="Pause wait",
+                    parent_task_id="root-c21",
+                    query_reason=TaskQueryReason.RECOVERABLE_RUNTIME_PAUSE,
+                )
+            ]
+            if tid == "root-c21"
+            else []
+        ),
     )
     lead_identity = example_identity("lead-host-1", "test-lead-key-1", 3, sessions={"lead-1": "s-lead-1"})
     fake_agent = SimpleNamespace(
@@ -939,8 +1012,7 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
     status = await bridge.handle_control_delivery(delivery)
     assert status is ReplayStatus.NEW
 
-    # C21: Even though handle_task_stop cleared thread rows, question.closed(request_ended)
-    # was captured BEFORE stop and sent to the asking worker!
+    # C21 + C28 + C29: Only q-worker-c21 (under child-c21) gets question.closed; pause wait is skipped!
     q_closed_frames = [f for f in sent_frames if f["kind"] == "question.closed"]
     assert len(q_closed_frames) == 1
     assert q_closed_frames[0]["audience"] == {
@@ -951,10 +1023,94 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
     }
     assert q_closed_frames[0]["body"] == {
         "question_id": "q-worker-c21",
-        "task_id": "root-c21",
+        "task_id": "child-c21",
         "reason": "request_ended",
     }
     body_model("question.closed")[0].validate_python(q_closed_frames[0]["body"])
+
+    # C28 end-to-end: Feed the emitted question.closed frame into worker-asker's bridge holding
+    # child-c21 with open REQUEST q-worker-c21 and assert it wakes the worker!
+    worker_store = RuntimeStateStore(db_path=str(tmp_path / "c21_worker.db"))
+    worker_settings = _sqlite_settings(tmp_path, "c21_worker.db")
+    worker_woken: list[Any] = []
+
+    class _WorkerDeferredInbox:
+        async def admit_with_replay(self, envelope: Any, *, replay_admission: ReplayAdmission) -> ReplayStatus:
+            st = worker_bridge._replay_ledger.record_standalone(replay_admission)
+            if st is ReplayStatus.NEW:
+                worker_woken.append(envelope)
+            return st
+
+    worker_tm = SimpleNamespace(
+        runtime_state_store=worker_store,
+        operations_runtime=_SyncOps(),
+        storage_settings=worker_settings,
+        get_task_info=lambda tid: child_info if tid == "child-c21" else None,
+        is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
+        get_pending_recoverable_pause=lambda _tid: None,
+        get_task_queries=lambda tid: (
+            [
+                TaskQuery(
+                    task_query_id="q-worker-c21",
+                    query_type=MessageMetaType.REQUEST,
+                    message="Need lead decision",
+                    parent_task_id="child-c21",
+                )
+            ]
+            if tid == "child-c21"
+            else []
+        ),
+        get_subtasks=lambda _tid: [],
+    )
+    worker_agent = SimpleNamespace(
+        id="worker-asker",
+        name="Worker",
+        team_id=TEAM_EX,
+        is_team_lead=False,
+        named_agent_type="ResearchAgent",
+        task_manager=worker_tm,
+        deferred_inbox=_WorkerDeferredInbox(),
+        _storage_settings=worker_settings,
+        _logger=logging.getLogger("test.c21.worker"),
+    )
+    worker_host = SimpleNamespace(
+        team=TEAM_EX,
+        profile=SimpleNamespace(runtime="worker-host-1"),
+        host=None,
+    )
+    worker_bridge = build_agent_protocol1_work_bridge(
+        worker_agent,
+        worker_host,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+        emit_claim_on_admit=False,
+    )
+    emitted_verified = _fake_verified_frame(
+        kind="question.closed",
+        body=q_closed_frames[0]["body"],
+        roles=("lead_host",),
+        issuer_installation=INSTALL_EX,
+        issuer_team=TEAM_EX,
+        issuer_agent="lead-1",
+        session_role="lead",
+        audience_installation=INSTALL_EX,
+        audience_team=TEAM_EX,
+        audience_id="worker-asker",
+        idempotency_key="q-worker-c21",
+    )
+    w_status = await worker_bridge.handle_inbox_delivery(
+        DurableDelivery(
+            verified=emitted_verified,
+            admission=_admission("agent:worker-asker", "q-worker-c21", kind="question.closed", installation=INSTALL_EX),
+            message=None,
+            stored_at=now,
+            arrived_on="work.agent.worker-asker",
+        )
+    )
+    assert w_status is ReplayStatus.NEW
+    assert len(worker_woken) == 1
+    assert worker_woken[0].msg_content.task_query_id == "q-worker-c21"
+    assert "<<<BEGIN QUESTION CLOSED>>>" in worker_woken[0].msg_content.message
 
 
 @pytest.mark.asyncio
@@ -1003,6 +1159,12 @@ async def test_c22_inbound_question_closed_validation_blocks_forged_pause_and_st
                 task_query_id="q-open",
                 query_type=MessageMetaType.REQUEST,
                 message="Need info?",
+                parent_task_id="sub-c22",
+            ),
+            TaskQuery(
+                task_query_id="q-open-alongside-pause",
+                query_type=MessageMetaType.REQUEST,
+                message="Separate question?",
                 parent_task_id="sub-c22",
             ),
             TaskQuery(
@@ -1143,13 +1305,28 @@ async def test_c22_inbound_question_closed_validation_blocks_forged_pause_and_st
         await bridge.handle_inbox_delivery(_qc_delivery("q-pause", "sub-c22"))
     assert pause_exc.value.reason == "not_holder"
     assert len(woken) == 1
+
+    # 4b. C29: While a pause exists, closing a DIFFERENT open non-pause question is ALLOWED!
+    assert (
+        await bridge.handle_inbox_delivery(_qc_delivery("q-open-alongside-pause", "sub-c22"))
+        is ReplayStatus.NEW
+    )
+    assert len(woken) == 2
     pause_active["sub-c22"] = False
+
+    # 4c. C29: Non-asking, non-lead agent on a lead_host cannot close a delegated question!
+    with pytest.raises(DeliveryRefused) as rogue_agent_exc:
+        await bridge.handle_inbox_delivery(
+            _qc_delivery("q-open", "sub-c22", issuer_agent="other-non-asking-lead")
+        )
+    assert rogue_agent_exc.value.reason == "not_holder"
+    assert len(woken) == 2
 
     # 5. Lead close aimed at a top-level person task -> REFUSED with not_holder!
     with pytest.raises(DeliveryRefused) as person_exc:
         await bridge.handle_inbox_delivery(_qc_delivery("q-person-open", "person-root-c22"))
     assert person_exc.value.reason == "not_holder"
-    assert len(woken) == 1
+    assert len(woken) == 2
 
     # 6. Gateway close aimed at the open top-level person question -> ACCEPTED and wakes!
     assert (
@@ -1165,7 +1342,7 @@ async def test_c22_inbound_question_closed_validation_blocks_forged_pause_and_st
         )
         is ReplayStatus.NEW
     )
-    assert len(woken) == 2
+    assert len(woken) == 3
 
 
 def test_c23_late_custody_fact_and_question_closed_never_reopen_or_regress_closed_labels(
@@ -1270,44 +1447,175 @@ def test_c23_late_custody_fact_and_question_closed_never_reopen_or_regress_close
 async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_paths(
     tmp_path: Path,
 ) -> None:
-    db_path = str(tmp_path / "c24.db")
-    store = RuntimeStateStore(db_path=db_path)
-    replay_ledger = Protocol1ReplayLedger(_sqlite_settings(tmp_path, "c24.db"), receiver_scope="agent:lead-1")
-    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
-    ledger.register_task(task_id="root-c24", root_task_id="root-c24", person_ref="person-a")
-    ledger.allocate_label(task_id="root-c24", label_kind=LABEL_KIND_SUBTASK, record_id="sub-c24")
-    ledger.allocate_label(task_id="root-c24", label_kind=LABEL_KIND_QUESTION, record_id="q-c24")
+    """C24 + C26: Two-agent (worker-1 asker + lead-1 answerer) verification across all
+    Step 3 wired send/receive paths: outbound task.question opens asker's 'question' wait,
+    inbound task.question opens receiver's distinct 'owed_question' wait, outbound task.answer /
+    question.closed closes receiver's 'owed_question' wait, inbound task.answer closes asker's
+    Q1 and 'question' wait, task.result closes S1, and task.report allocates R1."""
+
+    lead_store = RuntimeStateStore(db_path=str(tmp_path / "c24_lead.db"))
+    lead_replay = Protocol1ReplayLedger(_sqlite_settings(tmp_path, "c24_lead.db"), receiver_scope="agent:lead-1")
+    lead_ledger = WorkLedger(repository=lead_store, team_id="team-1", owner_agent_id="lead-1")
+    lead_ledger.register_task(task_id="root-c24", root_task_id="root-c24", person_ref="person-a")
+    lead_ledger.allocate_label(task_id="root-c24", label_kind=LABEL_KIND_SUBTASK, record_id="sub-c24")
+
+    worker_store = RuntimeStateStore(db_path=str(tmp_path / "c24_worker.db"))
+    worker_replay = Protocol1ReplayLedger(_sqlite_settings(tmp_path, "c24_worker.db"), receiver_scope="agent:worker-1")
+    worker_ledger = WorkLedger(repository=worker_store, team_id="team-1", owner_agent_id="worker-1")
+    worker_ledger.register_task(task_id="sub-c24", root_task_id="root-c24", person_ref="person-a")
+    worker_ledger.allocate_label(task_id="sub-c24", label_kind=LABEL_KIND_QUESTION, record_id="q-c24")
 
     async def _accept_new(*_args: Any) -> ReplayStatus:
         return ReplayStatus.NEW
 
-    bridge = object.__new__(AgentProtocol1WorkBridge)
-    bridge.team_id = "team-1"
-    bridge.agent_id = "lead-1"
-    bridge._agent_role = "lead"
-    bridge.team_custody_repo = None
-    bridge._team_view_reader = None
-    bridge._team_view_reader_provider = None
-    bridge._team_lead_id_provider = None
-    bridge._task_info_lookup = None
-    bridge._logger = logging.getLogger("test.c24")
-    bridge._replay_ledger = replay_ledger
-    bridge._runtime_state_store = store
-    bridge._blob_store = None
-    bridge._person_resolver = None
-    bridge._run_on_agent_loop = None
-    bridge._on_control_delivery = None
-    bridge._allowed_topologies = ("hub_and_spoke",)
-    bridge._allowed_topologies_provider = None
-    bridge._on_task_result = _accept_new
-    bridge._on_task_question = _accept_new
-    bridge._on_task_answer = _accept_new
-    bridge._validate_task_answer = lambda _v, _d: None
-    bridge._on_task_report = _accept_new
+    def _make_bridge(agent_id: str, role: str, store: RuntimeStateStore, replay: Protocol1ReplayLedger) -> AgentProtocol1WorkBridge:
+        br = object.__new__(AgentProtocol1WorkBridge)
+        br.team_id = "team-1"
+        br.agent_id = agent_id
+        br._agent_role = role
+        br.team_custody_repo = None
+        br._team_view_reader = None
+        br._team_view_reader_provider = None
+        br._team_lead_id_provider = None
+        br._task_info_lookup = None
+        br._logger = logging.getLogger(f"test.c24.{agent_id}")
+        br._replay_ledger = replay
+        br._runtime_state_store = store
+        br._blob_store = None
+        br._person_resolver = None
+        br._run_on_agent_loop = None
+        br._on_control_delivery = None
+        br._allowed_topologies = ("hub_and_spoke",)
+        br._allowed_topologies_provider = None
+        br._on_task_result = _accept_new
+        br._on_task_question = _accept_new
+        br._on_task_answer = _accept_new
+        br._validate_task_answer = lambda _v, _d: None
+        br._on_task_report = _accept_new
+        br._handlers_apply_ledger_effects = False
+        br._identity_provider = lambda: SimpleNamespace(installation="inst-1", runtime=f"rt-{agent_id}")  # type: ignore[assignment,return-value]
 
+        async def _fake_enqueue(**kwargs: Any) -> PublishAttemptResult:
+            return PublishAttemptResult(
+                entry=SimpleNamespace(message_id=f"m-{kwargs['kind']}"),  # type: ignore[arg-type]
+                status="published",
+                published=True,
+            )
+
+        br._enqueue_and_publish_checked = _fake_enqueue  # type: ignore[method-assign]
+        return br
+
+    lead_bridge = _make_bridge("lead-1", "lead", lead_store, lead_replay)
+    worker_bridge = _make_bridge("worker-1", "worker", worker_store, worker_replay)
     now = datetime.now(timezone.utc)
 
-    # 1. task.result -> delegated_resolved closes S1 as 'resolved'
+    # 1. C26: worker-1 sends task.question -> opens 'question:q-c24' wait in worker-1's ledger.
+    await worker_bridge.send_agent_task_question(
+        recipient_agent_id="lead-1",
+        query=TaskQuery(
+            task_query_id="q-c24",
+            query_type=MessageMetaType.REQUEST,
+            message="Need input?",
+            parent_task_id="sub-c24",
+        ),
+        task_id="sub-c24",
+    )
+    w_waits = worker_ledger.list_waits(task_id="sub-c24", open_only=True)
+    assert [(w.wait_id, w.wait_kind) for w in w_waits] == [("question:q-c24", "question")]
+
+    # 2. C26: lead-1 receives task.question referencing worker's child task 'sub-c24' (real wire
+    # shape!) -> resolves S1's parent 'root-c24' and opens distinct 'owed_question:q-c24' wait on root-c24!
+    q_verified = _fake_verified_frame(
+        kind="task.question",
+        body={
+            "question_id": "q-c24",
+            "task_id": "sub-c24",
+            "sequence": 1,
+            "can_answer": "lead_or_person",
+            "purpose": {"type": "input"},
+            "text": "Need input?",
+        },
+        roles=("worker_host",),
+        issuer_agent="worker-1",
+        session_role="worker",
+        audience_id="lead-1",
+    )
+    assert (
+        await lead_bridge._handle_agent_task_question(
+            DurableDelivery(
+                verified=q_verified,
+                admission=_admission("agent:lead-1", "q-c24", kind="task.question"),
+                message=None,
+                stored_at=now,
+                arrived_on="work.agent.lead-1",
+            )
+        )
+        is ReplayStatus.NEW
+    )
+    l_waits = lead_ledger.list_waits(task_id="root-c24", open_only=True)
+    assert [(w.wait_id, w.wait_kind) for w in l_waits] == [("owed_question:q-c24", "owed_question")]
+
+    # 3. C26: lead-1 sends task.answer -> closes its 'owed_question:q-c24' wait.
+    await lead_bridge.send_task_answer(
+        recipient_agent_id="worker-1",
+        question_id="q-c24",
+        task_id="sub-c24",
+        text="Yes, proceed",
+    )
+    assert lead_ledger.list_waits(task_id="root-c24", open_only=True) == []
+    lead_all_waits = {w.wait_id: w for w in lead_ledger.list_waits(task_id="root-c24", open_only=False)}
+    assert lead_all_waits["owed_question:q-c24"].state == "answered"
+
+    # 4. C26: worker-1 receives task.answer -> marks Q1 answered & closes its 'question:q-c24' wait.
+    ans_verified = _fake_verified_frame(
+        kind="task.answer",
+        body={"question_id": "q-c24", "task_id": "sub-c24", "text": "Yes, proceed"},
+        roles=("lead_host",),
+        issuer_agent="lead-1",
+        session_role="lead",
+        audience_id="worker-1",
+    )
+    assert (
+        await worker_bridge._handle_task_answer(
+            DurableDelivery(
+                verified=ans_verified,
+                admission=_admission("agent:worker-1", "ans-c24", kind="task.answer"),
+                message=None,
+                stored_at=now,
+                arrived_on="work.agent.worker-1",
+            )
+        )
+        is ReplayStatus.NEW
+    )
+    q1 = worker_ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="q-c24", task_id="sub-c24")
+    assert q1 is not None and q1.state == "answered"
+    assert worker_ledger.list_waits(task_id="sub-c24", open_only=True) == []
+
+    # 4b. C26: Outbound send_question_closed closes receiver's owed_question wait too.
+    lead_ledger.apply_changes(
+        WorkLedgerChanges(
+            wait_upserts=(
+                WorkLedgerWaitUpsert(
+                    wait_id="owed_question:q-c24-close",
+                    task_id="root-c24",
+                    wait_kind="owed_question",
+                    target_id="q-c24-close",
+                    summary="Answer owed",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    await lead_bridge.send_question_closed(
+        question_id="q-c24-close",
+        task_id="sub-c24",
+        reason="request_ended",
+        recipient_target="agent",
+        recipient_id="worker-1",
+    )
+    assert lead_ledger.list_waits(task_id="root-c24", open_only=True) == []
+
+    # 5. task.result -> delegated_resolved closes S1 as 'resolved' on lead-1.
     res_verified = _fake_verified_frame(
         kind="task.result",
         body={
@@ -1321,7 +1629,7 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
         audience_id="lead-1",
     )
     assert (
-        await bridge._handle_delegated_task_result(
+        await lead_bridge._handle_delegated_task_result(
             DurableDelivery(
                 verified=res_verified,
                 admission=_admission("agent:lead-1", "res-c24", kind="task.result"),
@@ -1332,65 +1640,10 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
         )
         is ReplayStatus.NEW
     )
-    s1 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-c24", task_id="root-c24")
+    s1 = lead_ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-c24", task_id="root-c24")
     assert s1 is not None and s1.state == "resolved"
 
-    # 2. task.question -> question_open opens wait 'question:q-c24'
-    q_verified = _fake_verified_frame(
-        kind="task.question",
-        body={
-            "question_id": "q-c24",
-            "task_id": "root-c24",
-            "sequence": 1,
-            "can_answer": "lead_or_person",
-            "purpose": {"type": "input"},
-            "text": "Need input?",
-        },
-        roles=("worker_host",),
-        issuer_agent="worker-1",
-        session_role="worker",
-        audience_id="lead-1",
-    )
-    assert (
-        await bridge._handle_agent_task_question(
-            DurableDelivery(
-                verified=q_verified,
-                admission=_admission("agent:lead-1", "q-c24", kind="task.question"),
-                message=None,
-                stored_at=now,
-                arrived_on="work.agent.lead-1",
-            )
-        )
-        is ReplayStatus.NEW
-    )
-    assert [w.wait_id for w in ledger.list_waits(task_id="root-c24", open_only=True)] == ["question:q-c24"]
-
-    # 3. task.answer -> question_answered marks Q1 answered & closes wait
-    ans_verified = _fake_verified_frame(
-        kind="task.answer",
-        body={"question_id": "q-c24", "task_id": "root-c24", "text": "Yes"},
-        roles=("worker_host",),
-        issuer_agent="worker-1",
-        session_role="worker",
-        audience_id="lead-1",
-    )
-    assert (
-        await bridge._handle_task_answer(
-            DurableDelivery(
-                verified=ans_verified,
-                admission=_admission("agent:lead-1", "ans-c24", kind="task.answer"),
-                message=None,
-                stored_at=now,
-                arrived_on="work.agent.lead-1",
-            )
-        )
-        is ReplayStatus.NEW
-    )
-    q1 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_QUESTION, record_id="q-c24", task_id="root-c24")
-    assert q1 is not None and q1.state == "answered"
-    assert ledger.list_waits(task_id="root-c24", open_only=True) == []
-
-    # 4. task.report -> report_received allocates R1
+    # 6. task.report -> report_received allocates R1 on lead-1.
     rep_verified = _fake_verified_frame(
         kind="task.report",
         body={
@@ -1407,7 +1660,7 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
         audience_id="lead-1",
     )
     assert (
-        await bridge.handle_control_delivery(
+        await lead_bridge.handle_control_delivery(
             DurableDelivery(
                 verified=rep_verified,
                 admission=_admission("agent:lead-1", "rep-c24", kind="task.report"),
@@ -1418,8 +1671,90 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
         )
         is ReplayStatus.NEW
     )
-    r1 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_REPORT, record_id="rep-c24", task_id="root-c24")
+    r1 = lead_ledger.get_label_by_record_id(label_kind=LABEL_KIND_REPORT, record_id="rep-c24", task_id="root-c24")
     assert r1 is not None and r1.label == "R1"
+
+
+@pytest.mark.asyncio
+async def test_c27_inbound_ledger_effect_failure_prevents_replay_commit_and_retries_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C27: If WorkLedger.apply_changes raises on an inbound delivery, the error propagates
+    before replay is committed so redelivery retries cleanly and updates the ledger."""
+
+    db_path = str(tmp_path / "c27.db")
+    store = RuntimeStateStore(db_path=db_path)
+    replay_ledger = Protocol1ReplayLedger(_sqlite_settings(tmp_path, "c27.db"), receiver_scope="agent:lead-1")
+    ledger = WorkLedger(repository=store, team_id="team-1", owner_agent_id="lead-1")
+    ledger.register_task(task_id="root-c27", root_task_id="root-c27", person_ref="person-a")
+    ledger.allocate_label(task_id="root-c27", label_kind=LABEL_KIND_SUBTASK, record_id="sub-c27")
+
+    handler_calls: list[str] = []
+
+    async def _commit_replay(_decoded: Any, _verified: Any, admission: ReplayAdmission) -> ReplayStatus:
+        handler_calls.append("called")
+        return replay_ledger.record_standalone(admission)
+
+    bridge = object.__new__(AgentProtocol1WorkBridge)
+    bridge.team_id = "team-1"
+    bridge.agent_id = "lead-1"
+    bridge._agent_role = "lead"
+    bridge._logger = logging.getLogger("test.c27")
+    bridge._replay_ledger = replay_ledger
+    bridge._runtime_state_store = store
+    bridge._blob_store = None
+    bridge._run_on_agent_loop = None
+    bridge._on_task_result = _commit_replay
+    bridge._handlers_apply_ledger_effects = False
+
+    orig_apply = store.apply_work_ledger_changes
+    attempts = {"n": 0}
+
+    def _flaky_apply(*args: Any, **kwargs: Any) -> Any:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("transient_sqlite_busy")
+        return orig_apply(*args, **kwargs)
+
+    monkeypatch.setattr(store, "apply_work_ledger_changes", _flaky_apply)
+
+    now = datetime.now(timezone.utc)
+    res_verified = _fake_verified_frame(
+        kind="task.result",
+        body={
+            "task_id": "sub-c27",
+            "custody_token": 1,
+            "outcome": {"state": "completed", "answer": {"form": "inline", "text": "Done"}},
+        },
+        roles=("worker_host",),
+        issuer_agent="worker-1",
+        session_role="worker",
+        audience_id="lead-1",
+    )
+    adm = _admission("agent:lead-1", "res-c27", kind="task.result")
+    delivery = DurableDelivery(
+        verified=res_verified,
+        admission=adm,
+        message=None,
+        stored_at=now,
+        arrived_on="work.agent.lead-1",
+    )
+
+    # First delivery: DB error propagates, handler NOT invoked, replay NOT committed, S1 still open!
+    with pytest.raises(RuntimeError, match="transient_sqlite_busy"):
+        await bridge._handle_delegated_task_result(delivery)
+    assert handler_calls == []
+    assert replay_ledger.lookup(adm.replay_key) is None
+    s1_before = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-c27", task_id="root-c27")
+    assert s1_before is not None and s1_before.is_open
+
+    # Redelivery: succeeds, S1 transitions to 'resolved', replay commits!
+    status = await bridge._handle_delegated_task_result(delivery)
+    assert status is ReplayStatus.NEW
+    assert handler_calls == ["called"]
+    assert replay_ledger.lookup(adm.replay_key) == adm.frame_digest
+    s1_after = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-c27", task_id="root-c27")
+    assert s1_after is not None and s1_after.state == "resolved"
 
 
 @pytest.mark.asyncio

@@ -78,6 +78,7 @@ class LedgerEffectContext:
     root_task_id: Optional[str] = None
     person_ref: Optional[str] = None
     now: Optional[str] = None
+    direction: str = "inbound"
 
 
 EffectHandler = Callable[[LedgerEffectContext], WorkLedgerChanges]
@@ -319,6 +320,29 @@ def _handle_question_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     reason = _str_opt(ctx.body.get("reason")) or "closed"
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
+    if ctx.direction == "outbound":
+        # C26: Answerer / lead sending question.closed clears its own owed_question wait.
+        if question_id:
+            wait_closes = (
+                WorkLedgerWaitClose(
+                    wait_id=f"owed_question:{question_id}",
+                    state=reason,
+                    summary=f"Closed owed question ({reason})",
+                    metadata_patch={"reason": reason},
+                    now=ctx.now,
+                ),
+            )
+        return WorkLedgerChanges(
+            wait_closes=wait_closes,
+            events=(
+                _event(
+                    ctx,
+                    task_id=task_id,
+                    summary=f"Closed owed question ({reason})",
+                    details={"question_id": question_id, "reason": reason, "direction": "outbound"},
+                ),
+            ),
+        )
     if question_id:
         label_updates = (
             WorkLedgerLabelStateUpdate(
@@ -347,7 +371,7 @@ def _handle_question_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 ctx,
                 task_id=task_id,
                 summary=f"Question closed without an answer ({reason})",
-                details={"question_id": question_id, "reason": reason},
+                details={"question_id": question_id, "reason": reason, "direction": "inbound"},
             ),
         ),
     )
@@ -363,15 +387,43 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         else _str_opt(raw_purpose)
     ) or "input"
     wait_upserts: tuple[WorkLedgerWaitUpsert, ...] = ()
+    if ctx.direction == "outbound":
+        # C26: Asker sending task.question opens a 'question' wait in its own WorkLedger.
+        if task_id and question_id:
+            wait_upserts = (
+                WorkLedgerWaitUpsert(
+                    wait_id=f"question:{question_id}",
+                    task_id=task_id,
+                    wait_kind="question",
+                    target_id=question_id,
+                    state="open",
+                    summary=f"Waiting on question ({purpose})",
+                    metadata={"purpose": purpose},
+                    now=ctx.now,
+                ),
+            )
+        return WorkLedgerChanges(
+            wait_upserts=wait_upserts,
+            events=(
+                _event(
+                    ctx,
+                    task_id=task_id,
+                    summary=f"Asked question ({purpose})",
+                    details={"question_id": question_id, "purpose": purpose, "direction": "outbound"},
+                ),
+            ),
+        )
+    # C26: Receiver getting an inbound task.question records an 'owed_question' wait
+    # (distinct from the asker's outbound 'question' wait).
     if task_id and question_id:
         wait_upserts = (
             WorkLedgerWaitUpsert(
-                wait_id=f"question:{question_id}",
+                wait_id=f"owed_question:{question_id}",
                 task_id=task_id,
-                wait_kind="question",
+                wait_kind="owed_question",
                 target_id=question_id,
                 state="open",
-                summary=f"Waiting on question ({purpose})",
+                summary=f"Answer owed for question ({purpose})",
                 metadata={"purpose": purpose},
                 now=ctx.now,
             ),
@@ -382,8 +434,8 @@ def _handle_question_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             _event(
                 ctx,
                 task_id=task_id,
-                summary=f"Question opened ({purpose})",
-                details={"question_id": question_id, "purpose": purpose},
+                summary=f"Question received ({purpose})",
+                details={"question_id": question_id, "purpose": purpose, "direction": "inbound"},
             ),
         ),
     )
@@ -394,6 +446,28 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     task_id = _resolve_task_id(ctx)
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
+    if ctx.direction == "outbound":
+        # C26: Answerer sending task.answer closes its own 'owed_question' wait.
+        if question_id:
+            wait_closes = (
+                WorkLedgerWaitClose(
+                    wait_id=f"owed_question:{question_id}",
+                    state="answered",
+                    summary="Sent answer to question",
+                    now=ctx.now,
+                ),
+            )
+        return WorkLedgerChanges(
+            wait_closes=wait_closes,
+            events=(
+                _event(
+                    ctx,
+                    task_id=task_id,
+                    summary="Sent answer to question",
+                    details={"question_id": question_id, "direction": "outbound"},
+                ),
+            ),
+        )
     if question_id:
         label_updates = (
             WorkLedgerLabelStateUpdate(
@@ -420,7 +494,7 @@ def _handle_question_answered(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 ctx,
                 task_id=task_id,
                 summary="Question answered",
-                details={"question_id": question_id},
+                details={"question_id": question_id, "direction": "inbound"},
             ),
         ),
     )
@@ -576,6 +650,7 @@ def build_ledger_effect_changes(
     root_task_id: Optional[str] = None,
     person_ref: Optional[str] = None,
     now: Optional[str] = None,
+    direction: str = "inbound",
 ) -> WorkLedgerChanges:
     """Build ``WorkLedgerChanges`` for any Protocol 1 kind via ``KINDS[kind].ledger``."""
 
@@ -596,6 +671,7 @@ def build_ledger_effect_changes(
         root_task_id=root_task_id,
         person_ref=person_ref,
         now=now,
+        direction=direction,
     )
     return handler(ctx)
 
