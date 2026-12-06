@@ -1073,6 +1073,15 @@ def build_admission_work_ledger_changes(
             requester_role = getattr(rec, "requester_role", None)
             intent_version = int(getattr(rec, "intent_version", 0) or 0)
             break
+    if not requester_target or not requester_id:
+        # C41: Persist verified agent requester identity in the durable ledger row at admission
+        # because MessageHeader.verified_issuer_kind is exclude=True and lost across restarts.
+        admission_hdr = getattr(task_info, "header", None)
+        if admission_hdr is not None and getattr(admission_hdr, "verified_issuer_kind", None) == "agent":
+            raw_from = getattr(admission_hdr, "from_agent_id", None)
+            if isinstance(raw_from, str) and raw_from.strip():
+                requester_target = "agent"
+                requester_id = raw_from.strip()
     if not root_task_id:
         p1_root = getattr(task_info, "protocol1_root_task_id", None)
         if isinstance(p1_root, str) and p1_root.strip():

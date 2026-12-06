@@ -1893,6 +1893,21 @@ async def test_f1_delegated_child_ledger_facts_surface_in_lead_digest_and_inspec
     assert "Access requested" in digest_before.text
     assert "Waiting on:" in digest_before.text
 
+    # C42: inspect_work_ledger(label='S1') also surfaces the delegated child's open access wait!
+    set_agent_ref(fake_agent)  # type: ignore[arg-type]
+    try:
+        with task_work("root-1"):
+            inspected_s1 = json.loads(inspect_work_ledger(label="S1", limit=10))
+    finally:
+        set_agent_ref(None)
+    assert any(
+        w.get("wait_kind") == "access"
+        and w.get("is_open") is True
+        and w.get("metadata", {}).get("child_task_id") == "child-1"
+        and w.get("metadata", {}).get("by") == "worker-9"
+        for w in inspected_s1.get("waits", [])
+    )
+
     # 3. access_decided for child-1 closes the wait and appears in both digest and inspect_work_ledger!
     b_acc_dec = build_ledger_fact_body(
         fact_id="f-f1-acc-dec",

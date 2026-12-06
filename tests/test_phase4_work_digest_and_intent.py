@@ -1555,24 +1555,63 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
     )
     assert ledger.query_events_since(after_seq=0, task_id="root-other", scope=scope_a).events == ()
 
-    # F9(e): Resumed worker turn falls back to stored task_info.header for requester availability
-    worker_store = RuntimeStateStore(db_path=str(tmp_path / "f9_worker.db"))
+    # F9(e) + C41: Resumed worker turn AFTER a process restart (header round-tripped through
+    # model_dump/model_validate so transient verified_issuer_kind=None) still shows requester
+    # availability from the durable WorkLedgerTaskRow persisted at verified admission.
+    from custom_agents.work_ledger import build_admission_work_ledger_changes
+
+    worker_db = tmp_path / "f9_worker.db"
+    worker_store = RuntimeStateStore(db_path=str(worker_db))
     worker_ledger = WorkLedger(repository=worker_store, team_id="team-1", owner_agent_id="worker-1")
-    worker_ledger.register_task(task_id="w-task-1", root_task_id="root-1", person_ref="person-a")
-    stored_hdr = MessageHeader(
+    admission_hdr = MessageHeader(
         from_agent_id="lead-9",
         to_routing_path="worker-1",
         agent_signature="",
         verified_issuer_kind="agent",
     )
+    admission_task_info = SimpleNamespace(
+        task=SimpleNamespace(task_id="w-task-1", parent_task_id="root-1", attachments=[]),
+        header=admission_hdr,
+        meta=SimpleNamespace(redispatch_notice=None),
+        owner_person_id="person-a",
+        protocol1_root_task_id="root-1",
+    )
+    admission_changes = build_admission_work_ledger_changes(admission_task_info)
+    assert admission_changes is not None
+    worker_ledger.apply_changes(admission_changes, durable=True)
+
+    # Unverified header at admission must NOT persist requester_target='agent'
+    unverified_hdr = MessageHeader(
+        from_agent_id="spoofed-lead",
+        to_routing_path="worker-1",
+        agent_signature="",
+        verified_issuer_kind=None,
+    )
+    unverified_changes = build_admission_work_ledger_changes(
+        SimpleNamespace(
+            task=SimpleNamespace(task_id="w-task-unverified", parent_task_id="root-1", attachments=[]),
+            header=unverified_hdr,
+            meta=SimpleNamespace(redispatch_notice=None),
+            owner_person_id="person-a",
+            protocol1_root_task_id="root-1",
+        )
+    )
+    assert unverified_changes is not None
+    worker_ledger.apply_changes(unverified_changes, durable=True)
+
+    # Simulate process restart: reload MessageHeader via model_dump/model_validate (clears verified_issuer_kind)
+    # and open a brand-new RuntimeStateStore against the same SQLite DB.
+    reloaded_hdr = MessageHeader.model_validate(admission_hdr.model_dump())
+    assert reloaded_hdr.verified_issuer_kind is None
+    restarted_store = RuntimeStateStore(db_path=str(worker_db))
     worker_agent = SimpleNamespace(
         id="worker-1",
         team_id="team-1",
         is_team_lead=False,
         task_manager=SimpleNamespace(
-            runtime_state_store=worker_store,
+            runtime_state_store=restarted_store,
             resolve_root_task_id=lambda _tid: "root-1",
-            get_task_info=lambda tid: SimpleNamespace(header=stored_hdr) if tid == "w-task-1" else None,
+            get_task_info=lambda tid: SimpleNamespace(header=reloaded_hdr) if tid == "w-task-1" else None,
         ),
         _protocol1_work_bridge=SimpleNamespace(
             digest_sources=lambda: {
@@ -1592,3 +1631,9 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
     resumed_req = SimpleNamespace(identity_meta=MessageMeta(), execution_task_id="w-task-1", incoming_header=None)
     resumed_digest = build_work_ledger_digest_for_agent(worker_agent, resumed_req)
     assert "Requester (Lead Nine): available" in resumed_digest.text
+
+    unverified_req = SimpleNamespace(
+        identity_meta=MessageMeta(), execution_task_id="w-task-unverified", incoming_header=None
+    )
+    unverified_digest = build_work_ledger_digest_for_agent(worker_agent, unverified_req)
+    assert "Requester (" not in unverified_digest.text

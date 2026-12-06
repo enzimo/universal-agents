@@ -520,8 +520,24 @@ def build_work_ledger_digest_for_agent(agent: Any, request: Any) -> WorkLedgerDi
         raw_from = getattr(header, "from_agent_id", None)
         if isinstance(raw_from, str) and raw_from.strip() and raw_from.strip() != agent_id:
             requester_agent_id = raw_from.strip()
-    # F9: On resumed worker turns, incoming_header may not carry verified_issuer_kind='agent';
-    # fall back to the stored task header in TaskManager when available.
+    # F9 + C41: On resumed worker turns (including after a process restart where transient
+    # MessageHeader.verified_issuer_kind is cleared), prefer the durable requester identity
+    # recorded in WorkLedgerTaskRow at verified admission, falling back to an in-memory
+    # verified stored header only if the task row predates persistence.
+    if requester_agent_id is None:
+        for candidate_tid in (cleaned_tid, raw_tid):
+            if not candidate_tid:
+                continue
+            task_row = ledger.get_task(candidate_tid)
+            if (
+                task_row is not None
+                and task_row.requester_target == "agent"
+                and isinstance(task_row.requester_id, str)
+                and task_row.requester_id.strip()
+                and task_row.requester_id.strip() != agent_id
+            ):
+                requester_agent_id = task_row.requester_id.strip()
+                break
     if requester_agent_id is None and raw_tid:
         tm = getattr(agent, "task_manager", None)
         get_info = getattr(tm, "get_task_info", None)

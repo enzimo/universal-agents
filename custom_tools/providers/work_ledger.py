@@ -20,6 +20,7 @@ from custom_agents.label_intent import (
     work_ledger_for_agent,
 )
 from custom_agents.work_ledger import (
+    LABEL_KIND_SUBTASK,
     LabelResolutionError,
     WorkLedgerEventRow,
     WorkLedgerLabelRow,
@@ -192,6 +193,10 @@ def inspect_work_ledger(
             _serialize_wait(w, task_label=owner_label)
             for w in ledger.list_waits(task_id=label_row.task_id, open_only=open_only)
             if w.target_id == label_row.record_id
+            or (
+                label_row.label_kind == LABEL_KIND_SUBTASK
+                and str(w.metadata.get("child_task_id") or "").strip() == label_row.record_id
+            )
         ][:clamped_limit]
         if related_waits:
             payload["waits"] = related_waits
