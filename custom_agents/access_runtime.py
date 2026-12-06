@@ -712,6 +712,7 @@ def _decide_call_outcome(
     active = None if (from_hook or operation_id is not None) else active_call_for(task_id, identity_key)
     effective_op_id = active.operation_id if active is not None else operation_id
     person_id = person.person_id if person is not None else None
+    team_id = person.team_id if person is not None else access.team_id
     primary = OperationCheck(resolution=resolution, hand_on_for_task=True)
     extra_ops = extra_operation_checks(
         catalog,
@@ -719,6 +720,7 @@ def _decide_call_outcome(
         arguments,
         agent=agent,
         person_id=person_id,
+        team_id=team_id,
         context_id=principal.work_id,
         task_id=task_id,
         selected_tool=selected_tool,

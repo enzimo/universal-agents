@@ -269,7 +269,8 @@ words. On an access request:
   single tool call needs more than one access decision (such as `code:unconfined`,
   saving a review lesson to `fn:knowledge`, a web research call and its backing
   web service `http:exa`, `http:brave-search`, or `http:crawl4ai`, a
-  `set_up_tools` call and its `procedure:tool_setup` check, execution or SSH
+  `set_up_tools` call and its `procedure:tool_setup` check (when the call
+  reaches the broker), execution or SSH
   access checks, or opening folders), all required checks are decided together
   so one-time grants are used in one all-or-nothing step. A refused call (including
   when a backing web service or `procedure:tool_setup` is blocked or denied), or
@@ -284,13 +285,16 @@ words. On an access request:
   `fn:web_research`, `http:exa`, `http:brave-search`, `http:crawl4ai`, or
   `internet` grant covers one allowed web research call across both the agent
   check and the broker check, a one-time `fn:tool_setup` or
-  `procedure:tool_setup` grant covers one allowed `set_up_tools` call (including
-  resuming after setup pages finish), a one-time `fn:execution_control` grant
+  `procedure:tool_setup` grant covers one allowed `set_up_tools` call (when a
+  paused `set_up_tools` call resumes and finds its stored setup run, it makes no
+  broker request, so it is decided on `fn:tool_setup` alone, uses no
+  `procedure:tool_setup` grant, and is not affected by a `procedure:tool_setup`
+  block), a one-time `fn:execution_control` grant
   covers one allowed broker-backed SSH tool call across both the agent check and
   the broker check, and a one-time folder grant covers one tool call that may
   check or open several files in the folder, after which the next tool call is
-  refused. A block or a removal still takes effect at once, even inside that
-  call. Execution jobs and SSH sessions that rely on held access (including
+  refused. A block or a removal still takes effect at once on every check that
+  the call actually runs. Execution jobs and SSH sessions that rely on held access (including
   polling a running command with `get_execution_ssh_command`) require lasting access
   rather than one-time approvals, so give lasting access (`Until I remove it`
   or a time limit) for those tools instead.

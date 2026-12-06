@@ -20,9 +20,11 @@ the pre-tool hook runs:
     ``broker_claimable=True``, only after the same input checks that decide
     whether the broker is called;
   - ``set_up_tools`` -> ``procedure:tool_setup#status`` (``READ``) marked
-    ``broker_claimable=True``, only after the same team-lead, person/task,
-    level, and ``1..12`` setup-order checks that decide whether the broker is
-    called.
+    ``broker_claimable=True``, only when the call will reach the broker (after
+    the same team-lead, person/task, level, stored-run, and ``1..12``
+    setup-order checks that decide whether the broker is called; a resumed call
+    that finds its stored setup run makes no broker call and is decided on
+    ``fn:tool_setup`` alone).
 - Execution/SSH pre-consume guard checks (``execution_guard_check_for_call``,
   invoked via ``AccessService.decide_all(..., before_consume=...)`` whenever
   the call would spend one or more one-time grants):
@@ -194,7 +196,7 @@ from runtime_settings.instance_layout import (
 )
 from runtime_settings.services import configured_crawl4ai_base_url
 from storage.execution_control_repository import create_execution_control_repository
-from storage.tool_setup_run_repository import ToolSetupRunRepository
+from storage.tool_setup_run_repository import run_repository
 
 logger = logging.getLogger(__name__)
 
@@ -1097,30 +1099,16 @@ def _capture_web_screenshot_extra_ops(catalog: ToolCatalog, args: Mapping[str, A
 def _has_stored_tool_setup_run(
     agent: Any,
     *,
+    team_id: str | None,
     task_id: str | None,
     tool_use_id: str | None,
 ) -> bool:
     """Whether ``set_up_tools`` already stored a run for ``(team, task, tool_use_id)`` (resume skips the broker)."""
 
-    if agent is None or not task_id or not tool_use_id:
-        return False
-    team_id = str(getattr(agent, "team_id", "") or "")
-    if not team_id:
+    if agent is None or not team_id or not task_id or not tool_use_id:
         return False
     try:
-        storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
-        repo = getattr(agent, "_tool_setup_run_repository", None)
-        if not isinstance(repo, ToolSetupRunRepository) or (
-            storage is not None and repo.settings is not storage and repo.settings != storage
-        ):
-            if storage is None:
-                return False
-            repo = ToolSetupRunRepository(storage)
-            try:
-                agent._tool_setup_run_repository = repo
-            except (AttributeError, TypeError):
-                pass
-        return repo.get(run_id_for(team_id, task_id, tool_use_id)) is not None
+        return run_repository(agent).get(run_id_for(team_id, task_id, tool_use_id)) is not None
     except Exception as exc:  # noqa: BLE001 - fail closed: plan broker check if run lookup fails
         logger.warning(
             "Could not check for an existing tool setup run; keeping broker backing check. "
@@ -1139,6 +1127,7 @@ def _set_up_tools_extra_ops(
     *,
     agent: Any = None,
     person_id: str | None = None,
+    team_id: str | None = None,
     task_id: str | None = None,
     tool_use_id: str | None = None,
 ) -> tuple[OperationCheck, ...]:
@@ -1154,7 +1143,7 @@ def _set_up_tools_extra_ops(
     wanted = normalize_tool_setup_ids(args.get("tool_ids"))
     if not wanted:
         return ()
-    if _has_stored_tool_setup_run(agent, task_id=task_id, tool_use_id=tool_use_id):
+    if _has_stored_tool_setup_run(agent, team_id=team_id, task_id=task_id, tool_use_id=tool_use_id):
         return ()
     ordered = catalog.setup_order(wanted)
     if not ordered or len(ordered) > TOOL_SETUP_MAX_TOOLS:
@@ -1179,6 +1168,7 @@ def extra_operation_checks(
     *,
     agent: Any = None,
     person_id: str | None = None,
+    team_id: str | None = None,
     context_id: str | None = None,
     task_id: str | None = None,
     selected_tool: Any = None,
@@ -1204,6 +1194,7 @@ def extra_operation_checks(
             checked_args,
             agent=agent,
             person_id=person_id,
+            team_id=team_id,
             task_id=task_id,
             tool_use_id=tool_use_id,
         )

@@ -2852,7 +2852,10 @@ lesson to `fn:knowledge`, `fn:web_research` tools (`exa_search`,
 `exa_get_contents`, `brave_web_search_artifact`, `brave_llm_context_artifact`,
 `capture_web_screenshot`) calling backing broker web services (`http:exa`,
 `http:brave-search`, `http:crawl4ai`), `set_up_tools` calling
-`procedure:tool_setup#status`, execution job activation or SSH session tools
+`procedure:tool_setup#status` when the call reaches the broker (a resumed
+`set_up_tools` call that finds its stored run makes no broker call, so it is
+decided on `fn:tool_setup` alone, spends no `procedure:tool_setup` use, and is
+not stopped by a `procedure:tool_setup` block), execution job activation or SSH session tools
 calling `ExecutionAccessGuard` (excluding `get_execution_ssh_command`, whose
 guard call depends on in-broker tracked command state), or a file-using tool
 (including `upload_execution_ssh_bundle`) checking folders — the hook bundles

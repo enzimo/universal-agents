@@ -3848,13 +3848,13 @@ def test_web_research_and_tool_setup_strands_coercion_and_recorded_url_parity(
 
     import base64
 
-    from access_catalog.catalog import CRAWL4AI_URL_SETTING, UNLISTED_WEB_TOOL
-    from config_loader import Config, get_config
+    from access_catalog.catalog import UNLISTED_WEB_TOOL
+    from config_loader import Config
     from custom_tools import exa_tools, tool_setup_check, web_research_artifact_tools, web_service_tools
     from custom_tools.broker_web_requests import BrokerWebResponse
     from custom_tools.providers.tool_setup import set_up_tools
     from custom_tools.runtime_context import task_work
-    from runtime_settings.services import configured_crawl4ai_base_url
+    from runtime_settings.services import WebServicesSettings, web_service_urls
 
     catalog = env.service.catalog
     open_worker = env.make_agent(agent_type=WORKER_TYPE, lead=False, task_id="task-url-worker")
@@ -3894,11 +3894,12 @@ def test_web_research_and_tool_setup_strands_coercion_and_recorded_url_parity(
     monkeypatch.setattr(web_research_artifact_tools, "send_web_request", _recording_send_web_request)
     monkeypatch.setattr(web_service_tools, "send_web_request", _recording_send_web_request)
     monkeypatch.setattr(tool_setup_check, "urlopen", _recording_urlopen)
-    monkeypatch.setattr("config_loader._config", Config({}))
+    web_services_cfg: dict[str, Any] = {}
+    monkeypatch.setattr("config_loader._config", Config({"web_services": web_services_cfg}))
     monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", "http://127.0.0.1:9999")
     monkeypatch.delenv("CRAWL4AI_BASE_URL", raising=False)
     broker_catalog = load_catalog(
-        None, service_urls={CRAWL4AI_URL_SETTING: configured_crawl4ai_base_url(get_config())}
+        None, service_urls=web_service_urls(WebServicesSettings.model_validate(web_services_cfg))
     )
 
     # 1. Valid calls (including C08 string-coerced numbers/booleans): recorded broker request matches planner resolution.
@@ -3937,10 +3938,39 @@ def test_web_research_and_tool_setup_strands_coercion_and_recorded_url_parity(
                 assert checks[0].resolution.operation == recorded_res.operation
                 assert checks[0].resolution == recorded_res, (tool_obj.tool_name, raw_args, method, url)
 
-            # Path-prefixed CRAWL4AI_BASE_URL recorded URL matches planner resolution (post / WRITE) via resolve_http.
+            # Config-provided Crawl4AI URL (with trailing slash): broker's WebServicesSettings/web_service_urls
+            # and the agent/planner's configured_crawl4ai_base_url normalize to the same http:crawl4ai resolution.
+            configured_web_services = {"crawl4ai": {"base_url": "http://crawl4ai.internal:11235/v1/"}}
+            monkeypatch.setattr("config_loader._config", Config({"web_services": configured_web_services}))
+            configured_broker_catalog = load_catalog(
+                None,
+                service_urls=web_service_urls(WebServicesSettings.model_validate(configured_web_services)),
+            )
+            recorded_web.clear()
+            configured_args = {"url": "https://example.com", "width_px": "800", "height_px": "600"}
+            configured_checks = extra_operation_checks(
+                catalog,
+                "capture_web_screenshot",
+                configured_args,
+                agent=open_worker,
+                person_id=OWNER.person_id,
+                context_id=open_worker.work_id,
+                task_id=open_worker.task_manager.current_task_id,
+                selected_tool=web_service_tools.capture_web_screenshot,
+            )
+            _stream_tool_sync(web_service_tools.capture_web_screenshot, "tu-crawl-cfg", configured_args)
+            assert len(configured_checks) == 1 and len(recorded_web) == 1
+            assert recorded_web[0] == ("POST", "http://crawl4ai.internal:11235/v1/crawl")
+            configured_res = configured_broker_catalog.resolve_http(*recorded_web[0])
+            assert configured_res.tool_id == "http:crawl4ai" and configured_res.operation == "post"
+            assert configured_checks[0].resolution == configured_res
+
+            # Path-prefixed CRAWL4AI_BASE_URL env override: broker's web_service_urls matches planner resolution.
+            monkeypatch.setattr("config_loader._config", Config({"web_services": web_services_cfg}))
             monkeypatch.setenv("CRAWL4AI_BASE_URL", "http://crawl4ai:11235/api")
             prefixed_broker_catalog = load_catalog(
-                None, service_urls={CRAWL4AI_URL_SETTING: configured_crawl4ai_base_url(get_config())}
+                None,
+                service_urls=web_service_urls(WebServicesSettings.model_validate(web_services_cfg)),
             )
             recorded_web.clear()
             prefixed_args = {"url": "https://example.com", "width_px": "800", "height_px": "600"}
@@ -3963,7 +3993,11 @@ def test_web_research_and_tool_setup_strands_coercion_and_recorded_url_parity(
 
             # F6: When the agent and broker disagree on Crawl4AI's address, resolve_http detects the mismatch.
             mismatched_broker_catalog = load_catalog(
-                None, service_urls={CRAWL4AI_URL_SETTING: "http://other-crawl4ai:11235"}
+                None,
+                service_urls=web_service_urls(
+                    WebServicesSettings.model_validate({"crawl4ai": {"base_url": "http://other-crawl4ai:11235"}}),
+                    env={},
+                ),
             )
             mismatched_res = mismatched_broker_catalog.resolve_http(*recorded_web[0])
             assert mismatched_res.tool_id == UNLISTED_WEB_TOOL
@@ -4937,6 +4971,7 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
         args,
         agent=lead,
         person_id=OWNER.person_id,
+        team_id=TEAM,
         context_id=lead.work_id,
         task_id="task-f1-unit",
         selected_tool=set_up_tools,
@@ -4947,6 +4982,7 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
     # Store a run for (TEAM, task-f1-unit, tu-stored-1) -> matching tool_use_id skips broker check;
     # a different tool_use_id still plans it.
     run_repo = ToolSetupRunRepository(lead.task_manager.storage_settings)
+    lead._tool_setup_run_repository = run_repo
     run_repo.create(
         ToolSetupRunV1(
             run_id=run_id_for(TEAM, "task-f1-unit", "tu-stored-1"),
@@ -4964,12 +5000,35 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
         args,
         agent=lead,
         person_id=OWNER.person_id,
+        team_id=TEAM,
         context_id=lead.work_id,
         task_id="task-f1-unit",
         selected_tool=set_up_tools,
         tool_use_id="tu-stored-1",
     )
     assert resumed == ()
+    # C14: planner reuses the agent's cached run_repository without replacing it.
+    assert lead._tool_setup_run_repository is run_repo
+
+    # C14: planner keys on the verified team_id rather than agent.team_id.
+    original_team_id = lead.team_id
+    lead.team_id = "other-team"
+    try:
+        resumed_verified_team = extra_operation_checks(
+            catalog,
+            "set_up_tools",
+            args,
+            agent=lead,
+            person_id=OWNER.person_id,
+            team_id=TEAM,
+            context_id=lead.work_id,
+            task_id="task-f1-unit",
+            selected_tool=set_up_tools,
+            tool_use_id="tu-stored-1",
+        )
+    finally:
+        lead.team_id = original_team_id
+    assert resumed_verified_team == ()
 
     other_call = extra_operation_checks(
         catalog,
@@ -4977,6 +5036,7 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
         args,
         agent=lead,
         person_id=OWNER.person_id,
+        team_id=TEAM,
         context_id=lead.work_id,
         task_id="task-f1-unit",
         selected_tool=set_up_tools,
@@ -4999,6 +5059,7 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
             args,
             agent=broken_lead,
             person_id=OWNER.person_id,
+            team_id=TEAM,
             context_id="ctx-broken",
             task_id="task-f1-unit",
             selected_tool=set_up_tools,
