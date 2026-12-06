@@ -540,7 +540,7 @@ class AccessRequests:
             raise ValueError(f"Access for a limited time needs hours between 1 and {MAX_REQUEST_HOURS}.")
         return self.service.clock() + timedelta(hours=hours) if lifetime is GrantLifetime.UNTIL and hours else None
 
-    def submit(
+    def _prepare_submit(
         self,
         *,
         requester: AgentPrincipal,
@@ -554,13 +554,8 @@ class AccessRequests:
         conversation_id: str | None = None,
         tool_use_id: str | None = None,
         hand_on: bool = False,
-    ) -> RequestOutcome:
-        """Ask for access for the requester's agent type (see module docstring).
-
-        ``task_id`` is the asking agent's own task (it pauses and resumes);
-        access for one task is bound to the request it works on
-        (``requester.work_id``).
-        """
+    ) -> tuple[AccessRequestV1 | None, RequestOutcome | None, bool, bool]:
+        """Validate and draft an access request without storing it or notifying anyone."""
 
         work_id = requester.work_id
         expires_at = self._check_request(target, lifetime, work_id, hours)
@@ -579,8 +574,11 @@ class AccessRequests:
         )
         person_lacks = person is not None and not self.service.holds(person, target, level, task_id=work_id)
         if agent_holds and not person_lacks:
-            return RequestOutcome(
-                f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True
+            return (
+                None,
+                RequestOutcome(f"You already have {LEVEL_WORDS[level]} access to {name}; use it.", already_held=True),
+                False,
+                can_read_parent,
             )
         request = AccessRequestV1(
             request_id=new_id("access_req"),
@@ -604,6 +602,77 @@ class AccessRequests:
             created_at_utc=self.service.clock(),
         )
         self._check(request)
+        return request, None, person_lacks, can_read_parent
+
+    def check_submit(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        reason: str,
+        lifetime: GrantLifetime = GrantLifetime.UNTIL_REVOKED,
+        hours: int | None = None,
+        task_id: str | None = None,
+        conversation_id: str | None = None,
+        tool_use_id: str | None = None,
+        hand_on: bool = False,
+    ) -> None:
+        """Run every pre-submission check (including workflow step denial checks) without side effects."""
+
+        self._prepare_submit(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            reason=reason,
+            lifetime=lifetime,
+            hours=hours,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+            hand_on=hand_on,
+        )
+
+    def submit(
+        self,
+        *,
+        requester: AgentPrincipal,
+        person: PersonPrincipal | None,
+        target: TargetRefV1,
+        level: AccessLevel,
+        reason: str,
+        lifetime: GrantLifetime = GrantLifetime.UNTIL_REVOKED,
+        hours: int | None = None,
+        task_id: str | None = None,
+        conversation_id: str | None = None,
+        tool_use_id: str | None = None,
+        hand_on: bool = False,
+    ) -> RequestOutcome:
+        """Ask for access for the requester's agent type (see module docstring).
+
+        ``task_id`` is the asking agent's own task (it pauses and resumes);
+        access for one task is bound to the request it works on
+        (``requester.work_id``).
+        """
+
+        request, already_held, person_lacks, can_read_parent = self._prepare_submit(
+            requester=requester,
+            person=person,
+            target=target,
+            level=level,
+            reason=reason,
+            lifetime=lifetime,
+            hours=hours,
+            task_id=task_id,
+            conversation_id=conversation_id,
+            tool_use_id=tool_use_id,
+            hand_on=hand_on,
+        )
+        if already_held is not None:
+            return already_held
+        assert request is not None
         if requester.role == AGENT_ROLE_WORKER and not person_lacks:
             # A worker that cannot read the folder holding a folder or file
             # target gets only a hand-down that waits for approval (checked
