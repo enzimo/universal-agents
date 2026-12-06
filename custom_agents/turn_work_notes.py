@@ -173,17 +173,35 @@ def _action_content(action: Any) -> Any:
     return None
 
 
+def is_mediation_turn_action(action: Any) -> bool:
+    """Whether ``action`` is a 1-turn lead mediation action (relay, coordination answer, or wait-link, C14)."""
+
+    content = _action_content(action)
+    if not isinstance(content, TaskQuery):
+        return False
+    return bool(
+        (content.relay_question_label and content.relay_question_label.strip())
+        or (content.answer_from_subtask and content.answer_from_subtask.strip())
+        or (content.wait_for_subtask and content.wait_for_subtask.strip())
+    )
+
+
 def action_starts_wait(action: Any) -> bool:
     """Whether the action sends something the task then waits for.
 
     A delegation (and a manager escalation, which is a delegation to the team
     lead), a question to the requester, a credential form or signup request.
     A worker's report (``worker_result``) gets no reply, so it does not wait
-    (``custom_agents.worker_result_reports``).
+    (``custom_agents.worker_result_reports``). Lead mediation actions (relay,
+    ``answer_from_subtask``, ``wait_for_subtask``) finish the escalation task in
+    code and own their durable wait in ``WorkLedger``, so they do not hold the
+    escalation task open (C14).
     """
 
     if getattr(action, "action_type", None) == "delegate_task":
         return not is_worker_result_escalation(action)
+    if is_mediation_turn_action(action):
+        return False
     content = _action_content(action)
     if isinstance(content, TaskQuery):
         return content.query_type == MessageMetaType.REQUEST
@@ -200,10 +218,13 @@ def decision_starts_wait(decision: Any) -> bool:
 
 
 def decision_finishes_task(decision: Any) -> bool:
-    """Whether the decision ends with the task's own final answer."""
+    """Whether the decision ends with the task's own final answer (or a terminal mediation action, C14)."""
 
     actions = list(getattr(decision, "actions", None) or [])
-    return bool(actions) and getattr(actions[-1], "action_type", None) == "task_response"
+    if not actions:
+        return False
+    last = actions[-1]
+    return getattr(last, "action_type", None) == "task_response" or is_mediation_turn_action(last)
 
 
 def leaves_task_open(decision: Any) -> bool:

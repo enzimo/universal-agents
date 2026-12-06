@@ -1887,6 +1887,12 @@ class AgentProtocol1WorkBridge:
             owner_agent_id=self.agent_id,
         )
 
+    @property
+    def thread_store(self) -> Any:
+        """Read-only ThreadRecordStore facade for mediation and tool presentation callers (C15)."""
+
+        return self._thread_record_store()
+
     def digest_sources(self) -> dict[str, Any]:
         """Return public read-only sources for the ``Your Work`` digest (C33)."""
 
@@ -4588,7 +4594,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._enqueue_and_publish_checked(
+        result = await self._enqueue_and_publish_checked(
             kind="task.stop",
             team=self.team_id,
             body=body,
@@ -4602,6 +4608,17 @@ class AgentProtocol1WorkBridge:
                 "agent_id": self.agent_id,
             },
         )
+        # C16: Stopping or withdrawing a delegated subtask closes any open person-bound relays
+        # and linked coordination waits referencing this subtask (idempotent).
+        from custom_agents.worker_mediation import cleanup_mediation_for_terminal_subtask
+
+        await cleanup_mediation_for_terminal_subtask(
+            bridge=self,
+            subtask_id=task_id,
+            reason="request_ended",
+            custody_repo=getattr(self, "team_custody_repo", None),
+        )
+        return result
 
     async def send_task_steer(
         self,
@@ -7009,16 +7026,15 @@ async def dispatch_agent_protocol1_outbound(
             if not answer_text.strip() and not answer_attachments:
                 answer_state = _latest_progress_state(content)
                 answer_text = f"Escalation ended ({answer_state.value})."
-            from custom_agents.worker_mediation import resolve_current_subtask_holder
+            from custom_agents.worker_mediation import _bridge_thread_store, resolve_current_subtask_holder
 
             resolved_holder = await asyncio.to_thread(
                 resolve_current_subtask_holder,
                 team_id=str(getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""),
                 subtask_id=str(reply_worker_task),
                 root_task_id=getattr(esc_meta, "root_task_id", None) or getattr(meta, "root_task_id", None),
-                fallback_agent_id=str(reply_worker_id),
                 custody_repo=getattr(bridge, "team_custody_repo", None),
-                thread_store=getattr(bridge, "thread_store", None),
+                thread_store=_bridge_thread_store(bridge),
             )
             target_holder_id = resolved_holder.holder_agent_id or str(reply_worker_id)
             await bridge.send_task_answer(
@@ -8377,7 +8393,7 @@ def build_agent_protocol1_work_bridge(
         ):
             from storage.thread_record_sql import ThreadDelegationHolderUpdate, ThreadRecordChanges
 
-            return await asyncio.to_thread(
+            claim_status = await asyncio.to_thread(
                 runtime_store.commit_protocol1_replay_with_thread_changes,
                 team_id=team_id,
                 owner_agent_id=agent_id,
@@ -8391,7 +8407,25 @@ def build_agent_protocol1_work_bridge(
                     )
                 ),
             )
-        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+            if bridge_holder:
+                from custom_agents.worker_mediation import deliver_pending_mediation_answers_for_subtask
+
+                await deliver_pending_mediation_answers_for_subtask(
+                    bridge=bridge_holder[0],
+                    subtask_id=decoded.task_id,
+                    holder_agent_id=authoritative_holder,
+                )
+            return claim_status
+        claim_status = await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+        if authoritative_holder and bridge_holder:
+            from custom_agents.worker_mediation import deliver_pending_mediation_answers_for_subtask
+
+            await deliver_pending_mediation_answers_for_subtask(
+                bridge=bridge_holder[0],
+                subtask_id=decoded.task_id,
+                holder_agent_id=authoritative_holder,
+            )
+        return claim_status
 
     async def _handle_task_handback(
         decoded: DecodedTaskHandback,

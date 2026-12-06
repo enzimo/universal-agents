@@ -1187,8 +1187,20 @@ async def _publish_redispatch(
         dispatched_actions=handed_back.dispatched_actions,
         ledger_snapshot=handed_back.ledger_snapshot,
     )
+    from custom_agents.worker_mediation import consume_pending_mediation_answers_for_redispatch
+
+    pending_lines = consume_pending_mediation_answers_for_redispatch(
+        agent, subtask_id=handed_back.task_id
+    )
+    redispatched_task = handed_back.task
+    if pending_lines:
+        extra = "\n".join(pending_lines)
+        base_stmt = str(redispatched_task.problem_statement or "").rstrip()
+        redispatched_task = redispatched_task.model_copy(
+            update={"problem_statement": f"{base_stmt}\n\n{extra}" if base_stmt else extra}
+        )
     envelope = MessageEnvelope(
-        msg_content=handed_back.task,
+        msg_content=redispatched_task,
         # Keep the original sender and reply route so the result reaches the
         # original requester; a direct-id route becomes the shared type queue.
         msg_header=handed_back.header.model_copy(
@@ -1722,8 +1734,18 @@ async def handle_protocol1_confirmation_timeout_handback(
         interrupted_at_utc=datetime.now(timezone.utc),
         dispatched_actions=[],
     )
+    from custom_agents.worker_mediation import consume_pending_mediation_answers_for_redispatch
+
+    pending_lines = consume_pending_mediation_answers_for_redispatch(agent, subtask_id=task_id)
+    redispatched_task = info.task.model_copy(deep=True)
+    if pending_lines:
+        extra = "\n".join(pending_lines)
+        base_stmt = str(redispatched_task.problem_statement or "").rstrip()
+        redispatched_task = redispatched_task.model_copy(
+            update={"problem_statement": f"{base_stmt}\n\n{extra}" if base_stmt else extra}
+        )
     envelope = MessageEnvelope(
-        msg_content=info.task.model_copy(deep=True),
+        msg_content=redispatched_task,
         msg_header=info.header.model_copy(
             update={
                 "message_id": new_id("msg_id"),

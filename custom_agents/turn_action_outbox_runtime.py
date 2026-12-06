@@ -1833,6 +1833,14 @@ async def _execute_turn_action_record(
                 note=str(content.message or "").strip() or None,
                 lead_question_id=content.task_query_id,
             )
+            # C14: Finish the lead's synthetic worker-escalation task cleanly through the
+            # terminalization engine without sending a duplicate escalation task.answer.
+            if esc_meta is not None and isinstance(incoming_content, Task):
+                await self.task_manager.operations_runtime.run(
+                    self.task_manager.complete_task,
+                    incoming_content.task_id,
+                    datetime.now(timezone.utc).isoformat(),
+                )
             await self.task_manager.operations_runtime.run(
                 self.task_manager.mark_turn_action_record,
                 record_id,
@@ -1877,6 +1885,14 @@ async def _execute_turn_action_record(
                     dependency_subtask_label=str(content.wait_for_subtask or "").strip(),
                     current_task_id=current_tid,
                     note=note,
+                )
+            # C14: Finish the lead's synthetic worker-escalation task cleanly through the
+            # terminalization engine without sending a duplicate escalation task.answer.
+            if esc_meta is not None and isinstance(incoming_content, Task):
+                await self.task_manager.operations_runtime.run(
+                    self.task_manager.complete_task,
+                    incoming_content.task_id,
+                    datetime.now(timezone.utc).isoformat(),
                 )
             await self.task_manager.operations_runtime.run(
                 self.task_manager.mark_turn_action_record,

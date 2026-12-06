@@ -103,9 +103,67 @@ NOTIFY_USER_NAME = "notify_user"
 # and withheld in full_definitions where every shown tool already carries its full schema.
 INDEX_MECHANISM_TOOLS = frozenset({CALL_TOOL_NAME, DESCRIBE_TOOLS_NAME})
 
-_SCHEDULED_DELIVERY_MODES = frozenset(
-    {"cron", "heartbeat", "memory_review", "internal_improvement", "knowledge_curation"}
-)
+def _lookup_thread_record(agent: Any, effective_tid: str) -> Any:
+    """Resolve the active task's ``TaskThreadRecord`` via bridge ``_thread_record_store()`` or runtime store."""
+
+    agent_id = getattr(agent, "id", None)
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    thread_store = None
+    if bridge is not None:
+        getter = getattr(bridge, "_thread_record_store", None)
+        if callable(getter):
+            try:
+                thread_store = getter()
+            except Exception as exc:
+                logger.warning(
+                    "Bridge _thread_record_store() failed during notify_user topology check. "
+                    "event=tool_presentation_thread_store_failed agent_id=%s task_id=%s error=%s",
+                    agent_id,
+                    effective_tid,
+                    exc,
+                )
+        if thread_store is None:
+            thread_store = getattr(bridge, "thread_store", None)
+    if thread_store is not None and callable(getattr(thread_store, "get", None)):
+        try:
+            record = thread_store.get(effective_tid)
+            if record is not None:
+                return record
+        except Exception as exc:
+            logger.warning(
+                "ThreadRecordStore.get failed during notify_user topology check. "
+                "event=tool_presentation_thread_record_failed agent_id=%s task_id=%s error=%s",
+                agent_id,
+                effective_tid,
+                exc,
+            )
+
+    tm = getattr(agent, "task_manager", None)
+    runtime_store = getattr(tm, "runtime_state_store", None) if tm is not None else None
+    team_id = getattr(agent, "team_id", None)
+    if (
+        runtime_store is not None
+        and callable(getattr(runtime_store, "get_task_thread_record", None))
+        and isinstance(team_id, str)
+        and team_id.strip()
+        and isinstance(agent_id, str)
+        and agent_id.strip()
+    ):
+        try:
+            return runtime_store.get_task_thread_record(
+                team_id=team_id.strip(),
+                owner_agent_id=agent_id.strip(),
+                task_id=effective_tid,
+            )
+        except Exception as exc:
+            logger.warning(
+                "RuntimeStateStore.get_task_thread_record failed during notify_user topology check. "
+                "event=tool_presentation_runtime_record_failed agent_id=%s task_id=%s error=%s",
+                agent_id,
+                effective_tid,
+                exc,
+            )
+    return None
 
 
 def _resolve_active_task_topology(
@@ -116,7 +174,7 @@ def _resolve_active_task_topology(
     topology: str | None = None,
     parent_task_id: str | None = None,
 ) -> tuple[str | None, str | None, str]:
-    """Resolve ``(origin, parent_task_id, topology)`` for ``agent``'s active task (11A.3, C11)."""
+    """Resolve ``(origin, parent_task_id, topology)`` for ``agent``'s active task from its thread record (C11, C17)."""
 
     from custom_agents.protocol1_routing import resolve_local_execution_task_id
     from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, effective_step2_topology
@@ -132,43 +190,21 @@ def _resolve_active_task_topology(
             effective_step2_topology(resolved_topology or DEFAULT_THREAD_TOPOLOGY),
         )
 
-    active_tid, active_meta = active_task_context(agent)
+    active_tid, _active_meta = active_task_context(agent)
     effective_tid = str(task_id or active_tid or "").strip() or None
     tm = getattr(agent, "task_manager", None)
     task_info_lookup = getattr(tm, "get_task_info", None) if tm is not None else None
     if effective_tid and callable(task_info_lookup):
         effective_tid = resolve_local_execution_task_id(effective_tid, task_info_lookup=task_info_lookup)
 
-    thread_record = None
-    if effective_tid:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
-        thread_store = getattr(bridge, "thread_store", None) if bridge is not None else None
-        if thread_store is not None and callable(getattr(thread_store, "get", None)):
-            try:
-                thread_record = thread_store.get(effective_tid)
-            except Exception:
-                thread_record = None
-        if thread_record is None and tm is not None:
-            runtime_store = getattr(tm, "runtime_state_store", None)
-            team_id = getattr(agent, "team_id", None)
-            agent_id = getattr(agent, "id", None)
-            if (
-                runtime_store is not None
-                and callable(getattr(runtime_store, "get_task_thread_record", None))
-                and isinstance(team_id, str)
-                and team_id.strip()
-                and isinstance(agent_id, str)
-                and agent_id.strip()
-            ):
-                try:
-                    thread_record = runtime_store.get_task_thread_record(
-                        team_id=team_id.strip(),
-                        owner_agent_id=agent_id.strip(),
-                        task_id=effective_tid,
-                    )
-                except Exception:
-                    thread_record = None
+    if not effective_tid:
+        return (
+            None,
+            resolved_parent,
+            effective_step2_topology(resolved_topology or DEFAULT_THREAD_TOPOLOGY),
+        )
 
+    thread_record = _lookup_thread_record(agent, effective_tid)
     if thread_record is not None:
         resolved_origin = str(getattr(thread_record, "origin", "") or "").strip().lower() or None
         if resolved_parent is None:
@@ -177,28 +213,38 @@ def _resolve_active_task_topology(
         if resolved_topology is None:
             raw_topo = getattr(thread_record, "topology", None)
             resolved_topology = str(raw_topo).strip() if isinstance(raw_topo, str) and raw_topo.strip() else None
-    elif effective_tid and callable(task_info_lookup):
+        return (
+            resolved_origin,
+            resolved_parent,
+            effective_step2_topology(resolved_topology or DEFAULT_THREAD_TOPOLOGY),
+        )
+
+    # No thread record found for an active non-lead task: log clearly and inspect only parent_task_id
+    # (never re-classifying schedule_run/system_work from chat/delivery_mode heuristics, C17).
+    if callable(task_info_lookup):
         try:
             task_info = task_info_lookup(effective_tid)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "task_manager.get_task_info failed during notify_user topology check. "
+                "event=tool_presentation_task_info_failed agent_id=%s task_id=%s error=%s",
+                getattr(agent, "id", None),
+                effective_tid,
+                exc,
+            )
             task_info = None
-        if task_info is not None:
-            task_obj = getattr(task_info, "task", None)
-            if resolved_parent is None:
-                raw_parent = getattr(task_obj, "parent_task_id", None)
-                resolved_parent = (
-                    str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
-                )
-            meta = getattr(task_info, "msg_meta", None) or active_meta
-            gw_ctx = getattr(meta, "gateway_context", None) if meta is not None else None
-            delivery_mode = str(getattr(gw_ctx, "delivery_mode", "") or "").strip().lower()
-            scheduled_job_id = getattr(gw_ctx, "scheduled_job_id", None)
-            req_type = getattr(getattr(meta, "requester_type", None), "value", getattr(meta, "requester_type", None))
-            if resolved_parent is not None:
-                resolved_origin = "delegation"
-            elif delivery_mode in _SCHEDULED_DELIVERY_MODES or scheduled_job_id or str(req_type or "").lower() == "timer_requester":
-                resolved_origin = "schedule_run"
-
+        if task_info is not None and resolved_parent is None:
+            raw_parent = getattr(getattr(task_info, "task", None), "parent_task_id", None)
+            resolved_parent = str(raw_parent).strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+    if resolved_parent is not None:
+        resolved_origin = "delegation"
+    else:
+        logger.warning(
+            "No TaskThreadRecord found while checking notify_user withholding for non-lead task. "
+            "event=tool_presentation_thread_record_missing agent_id=%s task_id=%s",
+            getattr(agent, "id", None),
+            effective_tid,
+        )
     return (
         resolved_origin,
         resolved_parent,
