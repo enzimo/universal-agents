@@ -1429,6 +1429,7 @@ def test_gap1_postgres_upgrade_concurrent_matches_fresh_and_enforces_one_open_pe
                     t.start()
                 for t in threads:
                     t.join(timeout=60)
+            assert not any(t.is_alive() for t in threads)
             assert errors == []
             upgrade_logs = [
                 rec.getMessage()
