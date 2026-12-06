@@ -283,6 +283,77 @@ each. They run in parallel on as many workers as the team allows:
   (`RuntimeRecoveryStartFailed`) rather than silently overwriting saved state.
   Every delegation gets a generated task id, never one the model chose, so a
   new task can never look like a copy of an earlier one.
+- **Guaranteed task archival and exactly-once terminal effects.** All three
+  terminal transitions (`fail_task`, `cancel_task`, `complete_task`) share one
+  engine (`custom_agents/task_manager_terminalization.py`) backed by a
+  task-scoped `TaskTerminalizationRecord` persisted atomically alongside the
+  terminal state in `RuntimeSnapshotV3.terminalization_records`. Each
+  post-transition effect (errors, history, activity, recovery merge, plan-step
+  merge, objective finish, objective review, and archive) runs in isolation with
+  store-level idempotency (`entry_written_by_this_task`, keyed plan-step and
+  recovery merges and `RESUME_TASK` actions that never revert a completed plan
+  step, Objective review `event_log` dedup plus durable `OBJECTIVE_REVIEW`
+  completion persistence before archival, lineage-scoped deterministic terminal
+  activity ids, recomputed `COMPLETED` AAR batches, and lineage-scoped
+  `archive_id` dedup on `completed_tasks`) so partial failures or restarts never
+  duplicate retries, resumes, history, activity, objective reviews, or archive
+  rows, and `completed_tasks` remains the final seal; archiving a parent first
+  finishes or detaches any delegated subtask holding its own pending record so
+  child archive rows are never lost silently. Async callers handle post-save
+  errors through `custom_agents/task_terminalization_runtime.py` (with
+  synchronous manager-side helpers in `custom_agents/task_manager_terminalization.py`
+  reporting the real archive state), keep `FAILED` tasks whose requester expects
+  a reply unarchived until `requester_notified` is saved (bounded by the spaced
+  retry policy: 30s minimum spacing, at least 5 spaced attempts and 300s
+  elapsed, with a reference-counted in-flight reply guard and `Task.failure`
+  saved before `run_fail_task` so retried replies preserve provider-limit
+  reasons), record `turn_finalized` so retried failure replies do not re-run
+  conversation finalization or context `after_turn` hooks, and finish archival
+  once the reply is recorded. On Protocol 1, failure replies forward valid
+  `custody_token` values and adopted unnotified `FAILED` tasks stay
+  `awaiting_custody` until `team_services` confirms or resolves custody
+  (bounded strictly from `awaiting_custody_since` with its own attempt counter
+  and recording a drop watermark + reply metadata so a late `custody.confirmed`
+  emits a closing result instead of buffering forever): takeover preparation
+  (`runtime_recovery.py`), startup rearm and confirmation timeouts
+  (`protocol1_custody_runtime.py`, reusing `can_drop_protocol1_task`'s sequence,
+  token, and confirmation guards so stale `custody.moved` frames or late
+  refusals never drop a held terminal task), custody recovery guards
+  (`storage/runtime_state_repository.py::allows_unarchived_terminal_recovery`),
+  and terminalization sweeps check `team_services_task_custody` and
+  `runtime_task_cancellations` so a row closed in any terminal state for this
+  lineage or bearing a cancellation tombstone is kept across restore and
+  archived without sending a reply, while a `STATE_CLAIMED` row held by this
+  agent (including `stop_requested`) confirms locally via
+  `confirm_protocol1_custody_from_row`/`derive_protocol1_custody_confirmation_from_row`
+  and delivers one failure reply to close the row. Startup recovery (before
+  re-queuing waiting roots) and periodic scheduler passes send any pending
+  failure replies and finish remaining records without touching terminal
+  delegated subtasks held by a live parent. Workers holding pending records count
+  as holding work for idle/drain exits (`contract_drain.holds_work` and
+  `lease_loss_wind_down` remaining-id tracking without re-arm loops) and
+  orphaned-work takeover, and lease-loss wind-down runs a final finishing pass
+  before exit. Upgrade note: because `RuntimeSnapshotV3.terminalization_records`
+  is the sole sweep trigger, terminal tasks (`failed`, `completed`, `cancelled`)
+  left unarchived by an earlier version without a `TaskTerminalizationRecord`
+  are not swept or migrated automatically on restart, but recovery preserves
+  them (including when `team_services_task_custody` is already closed for this
+  lineage or a cancellation tombstone exists) instead of dropping them without
+  archiving. To find them, inspect `active_task_runtime_records` for rows with
+  `section = 'tasks'` in a terminal state that have no matching
+  `section = 'terminalization_records'` row (and are not delegated subtasks
+  listed in `section = 'subtask_to_parent_map'`); to finish and archive one while
+  its owning agent is stopped, run
+  `python strands_main.py --fail-runtime-task <task_id> --owner-agent-id <owner_agent_id>`.
+  Downgrade note: an older binary's `assemble_snapshot`
+  (`storage/runtime_snapshot_layout.py`) reads only the `MAP_SECTIONS` it knows,
+  so it silently ignores `terminalization_records` rather than rejecting the
+  snapshot, and its next full save deletes those rows; moreover, older binaries
+  exclude and drop unarchived terminal tasks whose team custody row is already
+  closed (`ALREADY_FINISHED`) without archiving them, so drain or finish
+  pending `terminalization_records` before rolling back to an older binary (any
+  remaining tasks whose custody row is still open can be finished with
+  `--fail-runtime-task` after upgrading again).
 - **Worker pool controller** (`custom_agents/worker_pool_controller.py`, trusted
   code in the team host loop). For each worker type it reads waiting tasks, idle
   workers asking and the oldest wait from NATS, plus running, starting and
@@ -9025,7 +9096,11 @@ apply on `release/0.10`:
   `CUSTODY_MOVE_WITHDRAWAL_REASON` (guarded per target on
   `expected_requester_agent_id`), so a dead or unresponsive old holder (even
   one that submits a request mid-turn after confirmation before dying) cannot
-  strand an Inbox card.
+  strand an Inbox card. If the adopted task is already in a terminal state when
+  `awaiting_custody` clears on confirmation, `_on_custody_confirmed_task_requests`
+  skips rebinding and withdraws any remaining waiting requests with the
+  task-ended wording (`The task ended (<state>) first.`) so workflow steps keep
+  blocking as withdrawn instead of leaving a waiting card on an archived task.
 - **Explicit reassignment (`custody.moved` with reason `reassigned`, emitted by
   `team_services.custody_operations.CustodyOperations` on a gateway
   `custody.decide` `reassign` command; no gateway caller sends `reassign` yet

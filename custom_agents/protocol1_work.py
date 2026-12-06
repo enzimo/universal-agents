@@ -81,7 +81,7 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame
+from custom_messages.wire.frame import Receiver, VerifiedFrame, idempotency_key
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.models import (
     CredentialFieldKind,
@@ -151,6 +151,7 @@ from custom_transport.protocol1.contract_files import transport as contract_tran
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.durable_outbox import (
     ExpiredCallback,
+    IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     PublishAttemptResult,
@@ -1650,6 +1651,7 @@ class AgentProtocol1WorkBridge:
         on_task_steer: Optional[TaskSteerHandler] = None,
         on_access_decision: Optional[AccessDecisionHandler] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
+        on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
         custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
         custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
         adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
@@ -1710,6 +1712,7 @@ class AgentProtocol1WorkBridge:
         self._on_task_steer = on_task_steer
         self._on_access_decision = on_access_decision
         self._on_control_delivery = on_control_delivery
+        self._on_terminal_result_task_closed = on_terminal_result_task_closed
         self._custody_decide_sender = custody_decide_sender
         self._custody_row_lookup = custody_row_lookup
         self._adopt_approved_takeover = adopt_approved_takeover
@@ -2006,19 +2009,10 @@ class AgentProtocol1WorkBridge:
                 )
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "delivery.refused":
-            body = delivery.verified.raw.get("body")
-            self._logger.warning(
-                "Agent received delivery.refused on control queue. "
-                "event=agent_delivery_refused_received agent_id=%s taken_over_from=%s "
-                "refused_message_id=%s refused_kind=%s reason=%s task_id=%s",
-                self.agent_id,
-                taken_over_from_agent_id or "-",
-                body.get("refused_message_id") if isinstance(body, Mapping) else "-",
-                body.get("refused_kind") if isinstance(body, Mapping) else "-",
-                body.get("reason") if isinstance(body, Mapping) else "-",
-                body.get("task_id") if isinstance(body, Mapping) else "-",
+            return await self._handle_delivery_refused(
+                delivery,
+                taken_over_from_agent_id=taken_over_from_agent_id,
             )
-            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         self._logger.warning(
             "Agent control receiver refused unsupported protocol 1 kind on this step. "
             "event=agent_control_unsupported_kind agent_id=%s kind=%s message_id=%s",
@@ -2027,6 +2021,48 @@ class AgentProtocol1WorkBridge:
             delivery.verified.frame.message_id,
         )
         raise DeliveryRefused("task_unknown")
+
+    async def _handle_delivery_refused(
+        self,
+        delivery: DurableDelivery,
+        *,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        body = delivery.verified.raw.get("body")
+        refused_message_id = (
+            str(body.get("refused_message_id") or "") if isinstance(body, Mapping) else ""
+        )
+        refused_kind = str(body.get("refused_kind") or "") if isinstance(body, Mapping) else ""
+        refused_reason = str(body.get("reason") or "") if isinstance(body, Mapping) else ""
+        refused_task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        self._logger.warning(
+            "Agent received delivery.refused on control queue. "
+            "event=agent_delivery_refused_received agent_id=%s taken_over_from=%s "
+            "refused_message_id=%s refused_kind=%s reason=%s task_id=%s",
+            self.agent_id,
+            taken_over_from_agent_id or "-",
+            refused_message_id or "-",
+            refused_kind or "-",
+            refused_reason or "-",
+            refused_task_id or "-",
+        )
+        if (
+            refused_kind == "task.result"
+            and refused_reason == "task_closed"
+            and refused_task_id
+            and self._on_terminal_result_task_closed is not None
+        ):
+            entry = (
+                await asyncio.to_thread(self._outbox.get_entry, refused_message_id)
+                if refused_message_id and hasattr(self._outbox, "get_entry")
+                else None
+            )
+            if entry is None or not entry.task_id or entry.task_id == refused_task_id:
+                task_closed_handler = self._on_terminal_result_task_closed
+                await self._invoke_on_agent_loop(
+                    lambda: task_closed_handler(refused_task_id, refused_message_id or None)
+                )
+        return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
 
     async def _handle_task_request(
         self,
@@ -2515,70 +2551,90 @@ class AgentProtocol1WorkBridge:
 
         if not reply_edge or not reply_edge.strip():
             raise ValueError("send_task_result requires a non-empty reply_edge")
-        identity = self._identity_provider()
-        resolved_answer_blob = answer_text_blob
-        resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
+        custody_token = max(1, int(custody_version))
+        seq = max(1, int(sequence))
         state = _latest_progress_state(task)
-        if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
-            if (
-                not resolved_artifacts
-                and isinstance(task.answer, TaskAnswer)
-                and task.answer.attachments
-            ):
-                resolved_artifacts = await self._upload_result_artifacts(
-                    task.answer.attachments,
-                    authority=authority,
-                    schedule_run=schedule_run,
-                    blob_owner=blob_owner,
-                    person_id=person_id,
-                )
-            if resolved_answer_blob is None:
-                raw_answer = _answer_text_from_task(task).strip()
-                if needs_answer_text_blob(raw_answer, attachments=resolved_artifacts):
-                    owner = blob_owner or blob_owner_from_authority(
-                        authority,
+
+        async def _build_entry() -> IdempotentOutboxEntry:
+            identity = self._identity_provider()
+            resolved_answer_blob = answer_text_blob
+            resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
+            if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
+                if (
+                    not resolved_artifacts
+                    and isinstance(task.answer, TaskAnswer)
+                    and task.answer.attachments
+                ):
+                    resolved_artifacts = await self._upload_result_artifacts(
+                        task.answer.attachments,
+                        authority=authority,
                         schedule_run=schedule_run,
-                        fallback_agent_id=self.agent_id,
+                        blob_owner=blob_owner,
+                        person_id=person_id,
                     )
-                    resolved_answer_blob = await encode_long_text_blob(
-                        self._blob_store,
-                        raw_answer,
-                        owner=owner,
-                        name="answer.txt",
-                    )
-        body = build_task_result_body(
-            task=task,
-            delivery_ref=delivery_ref,
-            conversation_id=conversation_id,
-            custody_version=custody_version,
-            sequence=sequence,
-            summary=summary,
-            answer_text_blob=resolved_answer_blob,
-            artifacts=resolved_artifacts,
-            missing=missing,
-            cancel_reason=cancel_reason,
-            pause_trigger=pause_trigger,
-            pause_detail=pause_detail,
-            failure_category=failure_category,
-            require_delivery_ref=True,
-        )
-        audience = {
-            "installation": identity.installation,
-            "team": self.team_id,
-            "target": "edge",
-            "id": reply_edge.strip(),
-        }
+                if resolved_answer_blob is None:
+                    raw_answer = _answer_text_from_task(task).strip()
+                    if needs_answer_text_blob(raw_answer, attachments=resolved_artifacts):
+                        owner = blob_owner or blob_owner_from_authority(
+                            authority,
+                            schedule_run=schedule_run,
+                            fallback_agent_id=self.agent_id,
+                        )
+                        resolved_answer_blob = await encode_long_text_blob(
+                            self._blob_store,
+                            raw_answer,
+                            owner=owner,
+                            name="answer.txt",
+                        )
+            body = build_task_result_body(
+                task=task,
+                delivery_ref=delivery_ref,
+                conversation_id=conversation_id,
+                custody_version=custody_token,
+                sequence=seq,
+                summary=summary,
+                answer_text_blob=resolved_answer_blob,
+                artifacts=resolved_artifacts,
+                missing=missing,
+                cancel_reason=cancel_reason,
+                pause_trigger=pause_trigger,
+                pause_detail=pause_detail,
+                failure_category=failure_category,
+                require_delivery_ref=True,
+            )
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "edge",
+                "id": reply_edge.strip(),
+            }
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=body,
+                audience=audience,
+                agent=self.agent_id,
+                correlation={
+                    "task_id": task.task_id,
+                    "agent_id": self.agent_id,
+                    "reply_edge": reply_edge.strip(),
+                },
+            )
+
+        if state != ProgressState.PAUSED:
+            idem_key = idempotency_key("task.result", task.task_id, self.agent_id, custody_token, seq)
+            return await self._outbox.publish_or_enqueue_idempotent(
+                kind="task.result",
+                idempotency_key=idem_key,
+                build_entry=_build_entry,
+            )
+        built = await _build_entry()
         return await self._outbox.enqueue_and_publish(
             kind="task.result",
-            team=self.team_id,
-            body=body,
-            audience=audience,
-            agent=self.agent_id,
-            correlation={
-                "task_id": task.task_id,
-                "agent_id": self.agent_id,
-                "reply_edge": reply_edge.strip(),
-            },
+            team=built.team,
+            body=built.body,
+            audience=built.audience,
+            agent=built.agent,
+            correlation=built.correlation,
         )
 
     async def send_task_question(
@@ -3029,73 +3085,93 @@ class AgentProtocol1WorkBridge:
         cleaned_requester = str(requester_agent_id or "").strip()
         if not cleaned_requester:
             raise ValueError("send_delegated_task_result requires a non-empty requester_agent_id")
-        identity = self._identity_provider()
-        resolved_answer_blob = answer_text_blob
-        resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
+        custody_token = max(1, int(custody_version))
+        seq = max(1, int(sequence))
         state = _latest_progress_state(task)
-        if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
-            if not resolved_artifacts:
-                encoded_artifacts: list[dict[str, Any]] = []
-                if task.attachments:
-                    encoded_artifacts.extend(self._encode_task_attachments(task.attachments))
-                if isinstance(task.answer, TaskAnswer) and task.answer.attachments:
-                    encoded_artifacts.extend(
-                        await self._upload_result_artifacts(
-                            task.answer.attachments,
-                            authority=authority,
-                            schedule_run=schedule_run,
-                            blob_owner=blob_owner,
-                            person_id=person_id,
+
+        async def _build_entry() -> IdempotentOutboxEntry:
+            identity = self._identity_provider()
+            resolved_answer_blob = answer_text_blob
+            resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
+            if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
+                if not resolved_artifacts:
+                    encoded_artifacts: list[dict[str, Any]] = []
+                    if task.attachments:
+                        encoded_artifacts.extend(self._encode_task_attachments(task.attachments))
+                    if isinstance(task.answer, TaskAnswer) and task.answer.attachments:
+                        encoded_artifacts.extend(
+                            await self._upload_result_artifacts(
+                                task.answer.attachments,
+                                authority=authority,
+                                schedule_run=schedule_run,
+                                blob_owner=blob_owner,
+                                person_id=person_id,
+                            )
                         )
-                    )
-                resolved_artifacts = encoded_artifacts
-            if resolved_answer_blob is None:
-                raw_answer = _answer_text_from_task(task).strip()
-                if needs_answer_text_blob(raw_answer, attachments=resolved_artifacts):
-                    owner = blob_owner or blob_owner_from_authority(
-                        authority,
-                        schedule_run=schedule_run,
-                        fallback_agent_id=self.agent_id,
-                    )
-                    resolved_answer_blob = await encode_long_text_blob(
-                        self._blob_store,
-                        raw_answer,
-                        owner=owner,
-                        name="answer.txt",
-                    )
-        body = build_task_result_body(
-            task=task,
-            delivery_ref=None,
-            conversation_id=conversation_id,
-            custody_version=custody_version,
-            sequence=sequence,
-            summary=summary,
-            answer_text_blob=resolved_answer_blob,
-            artifacts=resolved_artifacts,
-            missing=missing,
-            cancel_reason=cancel_reason,
-            pause_trigger=pause_trigger,
-            pause_detail=pause_detail,
-            failure_category=failure_category,
-            require_delivery_ref=False,
-        )
-        audience = {
-            "installation": identity.installation,
-            "team": self.team_id,
-            "target": "agent",
-            "id": cleaned_requester,
-        }
+                    resolved_artifacts = encoded_artifacts
+                if resolved_answer_blob is None:
+                    raw_answer = _answer_text_from_task(task).strip()
+                    if needs_answer_text_blob(raw_answer, attachments=resolved_artifacts):
+                        owner = blob_owner or blob_owner_from_authority(
+                            authority,
+                            schedule_run=schedule_run,
+                            fallback_agent_id=self.agent_id,
+                        )
+                        resolved_answer_blob = await encode_long_text_blob(
+                            self._blob_store,
+                            raw_answer,
+                            owner=owner,
+                            name="answer.txt",
+                        )
+            body = build_task_result_body(
+                task=task,
+                delivery_ref=None,
+                conversation_id=conversation_id,
+                custody_version=custody_token,
+                sequence=seq,
+                summary=summary,
+                answer_text_blob=resolved_answer_blob,
+                artifacts=resolved_artifacts,
+                missing=missing,
+                cancel_reason=cancel_reason,
+                pause_trigger=pause_trigger,
+                pause_detail=pause_detail,
+                failure_category=failure_category,
+                require_delivery_ref=False,
+            )
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": "agent",
+                "id": cleaned_requester,
+            }
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=body,
+                audience=audience,
+                agent=self.agent_id,
+                correlation={
+                    "task_id": task.task_id,
+                    "agent_id": self.agent_id,
+                    "requester_agent_id": cleaned_requester,
+                },
+            )
+
+        if state != ProgressState.PAUSED:
+            idem_key = idempotency_key("task.result", task.task_id, self.agent_id, custody_token, seq)
+            return await self._outbox.publish_or_enqueue_idempotent(
+                kind="task.result",
+                idempotency_key=idem_key,
+                build_entry=_build_entry,
+            )
+        built = await _build_entry()
         return await self._outbox.enqueue_and_publish(
             kind="task.result",
-            team=self.team_id,
-            body=body,
-            audience=audience,
-            agent=self.agent_id,
-            correlation={
-                "task_id": task.task_id,
-                "agent_id": self.agent_id,
-                "requester_agent_id": cleaned_requester,
-            },
+            team=built.team,
+            body=built.body,
+            audience=built.audience,
+            agent=built.agent,
+            correlation=built.correlation,
         )
 
     async def send_task_claimed(
@@ -5042,6 +5118,7 @@ def create_agent_protocol1_work_bridge(
     on_task_steer: Optional[TaskSteerHandler] = None,
     on_access_decision: Optional[AccessDecisionHandler] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
+    on_terminal_result_task_closed: Optional[Callable[[str, Optional[str]], Awaitable[Any]]] = None,
     custody_decide_sender: Optional[Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]] = None,
     custody_row_lookup: Optional[Callable[[str], Optional[Any]]] = None,
     adopt_approved_takeover: Optional[Callable[..., Awaitable[str]]] = None,
@@ -5126,6 +5203,7 @@ def create_agent_protocol1_work_bridge(
         on_task_steer=on_task_steer,
         on_access_decision=on_access_decision,
         on_control_delivery=on_control_delivery,
+        on_terminal_result_task_closed=on_terminal_result_task_closed,
         custody_decide_sender=custody_decide_sender,
         custody_row_lookup=custody_row_lookup,
         adopt_approved_takeover=adopt_approved_takeover,
@@ -6352,6 +6430,7 @@ def build_agent_protocol1_work_bridge(
             info = await _run_task_manager_op(agent.task_manager, agent.task_manager.get_task_info, tid)
             if (
                 info is not None
+                and not agent.task_manager.is_terminal_state(info.state)
                 and info.task.parent_task_id is None
                 and info.protocol1_origin != "system_work"
                 and getattr(agent, "_conversation_store", None) is not None
@@ -6376,15 +6455,58 @@ def build_agent_protocol1_work_bridge(
         return True
 
     async def _on_custody_confirmed(tid: str) -> None:
+        from custom_agents.task_terminalization_runtime import (
+            finish_terminal_task_after_custody_confirmed,
+        )
+
         deferred_pool_root_tasks.discard(tid)
+        finished_terminal = await finish_terminal_task_after_custody_confirmed(agent, tid)
         fail_stale = _resolve_fail_stale_after_confirm_handler()
-        failed_stale = await fail_stale(agent, tid)
+        failed_stale = False if finished_terminal else await fail_stale(agent, tid)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
-        if not failed_stale:
+        if not finished_terminal and not failed_stale:
             on_admitted()
+
+    async def _on_terminal_custody_lost(tid: str, outcome: str) -> bool:
+        from custom_agents.task_terminalization_runtime import finish_terminal_task_without_reply
+
+        return await finish_terminal_task_without_reply(agent, tid, outcome=outcome)
+
+    async def _on_late_terminal_custody_confirmed(
+        task: Any,
+        header: Any,
+        meta: Any,
+        reason: str,
+        terminal_state: Any,
+        custody_token: int,
+    ) -> None:
+        from custom_messages.enums import ProgressState
+
+        if terminal_state == ProgressState.FAILED and callable(
+            getattr(agent, "_send_task_error_response", None)
+        ):
+            await agent._send_task_error_response(
+                task, header, meta, reason, custody_token=custody_token
+            )
+            return
+        from types import SimpleNamespace
+        from custom_agents.protocol1_custody_runtime import _reply_target_from_task_info
+
+        reply_target, reply_id = _reply_target_from_task_info(
+            SimpleNamespace(task=task, header=header, meta=meta)
+        )
+        if reply_target:
+            await _send_compensating_handback(task.task_id, reply_target, reply_id, custody_token)
+
+    async def _on_terminal_result_task_closed(tid: str, refused_message_id: Optional[str]) -> bool:
+        from custom_agents.task_terminalization_runtime import handle_terminal_reply_task_closed
+
+        return await handle_terminal_reply_task_closed(
+            agent, tid, refused_message_id=refused_message_id
+        )
 
     async def _on_confirmed_custody_released(tid: str, reason: str) -> None:
         from custom_agents.protocol1_custody_runtime import CUSTODY_MOVED_RELEASE_REASONS
@@ -6425,6 +6547,9 @@ def build_agent_protocol1_work_bridge(
         clock=clock,
         logger=agent_logger,
     )
+    def _lookup_custody_row(tid: str) -> Optional[Any]:
+        return team_custody_repo.get(team_id, tid)
+
     custody_coordinator = Protocol1CustodyCoordinator(
         agent_id=agent_id,
         task_manager=agent.task_manager,
@@ -6440,6 +6565,9 @@ def build_agent_protocol1_work_bridge(
         on_takeover_settled=_on_takeover_settled_cb,
         on_adopted_task_gone=_on_adopted_task_gone_cb,
         on_adopted_task_draining=_on_adopted_task_draining_cb,
+        on_terminal_custody_lost=_on_terminal_custody_lost,
+        on_late_terminal_custody_confirmed=_on_late_terminal_custody_confirmed,
+        custody_row_lookup=_lookup_custody_row,
         ack_wait_seconds=ack_wait,
         clock=clock,
         logger=agent_logger,
@@ -7549,9 +7677,6 @@ def build_agent_protocol1_work_bridge(
 
         return await ask_team(agent, "custody.decide", body, timeout=timeout)
 
-    def _lookup_custody_row(tid: str) -> Optional[Any]:
-        return team_custody_repo.get(team_id, tid)
-
     async def _adopt_approved_takeover(
         takeover: Any,
         new_custody_token: int,
@@ -7602,6 +7727,7 @@ def build_agent_protocol1_work_bridge(
         on_task_stop=_handle_task_stop,
         on_task_steer=_handle_task_steer,
         on_access_decision=_handle_access_decision,
+        on_terminal_result_task_closed=_on_terminal_result_task_closed,
         custody_decide_sender=_send_custody_decide_body,
         custody_row_lookup=_lookup_custody_row,
         adopt_approved_takeover=_adopt_approved_takeover,

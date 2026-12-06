@@ -451,6 +451,33 @@ def _verified_deferred_task_owner(
         return None
 
 
+def _mark_operator_requester_notified_best_effort(
+    task_manager,
+    task_id: str,
+    owner_agent_id: str,
+    operator_logger: logging.Logger,
+    *,
+    event: str,
+) -> None:
+    """Suppress startup error replies for an unarchived operator-failed task.
+
+    Operator fail paths never send a requester reply when archival succeeds;
+    marking ``requester_notified`` best-effort keeps startup recovery consistent
+    when archival fails and leaves the FAILED record in the runtime snapshot.
+    """
+    try:
+        task_manager.mark_terminal_requester_notified(task_id)
+    except Exception as exc:  # noqa: BLE001 - best-effort; operator path does not reply to requester
+        operator_logger.warning(
+            "Operator failed task remains unarchived and marking requester_notified failed. "
+            "event=%s task_id=%s owner_agent_id=%s error_type=%s",
+            event,
+            task_id,
+            owner_agent_id,
+            type(exc).__name__,
+        )
+
+
 def _archive_failed_envelope_task(
     *,
     context: OperatorContext,
@@ -462,11 +489,13 @@ def _archive_failed_envelope_task(
     reason: str,
 ) -> str:
     from custom_agents.task_manager import TaskManager
+    from custom_agents.task_manager_terminalization import run_fail_task_sync
 
+    operator_logger = logging.getLogger("TaskRuntimeOperator")
     verifier = _operator_authority_verifier(context)
     task_manager = TaskManager(
         db_path=context.db_path,
-        logger=logging.getLogger("TaskRuntimeOperator"),
+        logger=operator_logger,
         storage_settings=context.storage_settings,
         authority_verifier=verifier,
     )
@@ -490,7 +519,26 @@ def _archive_failed_envelope_task(
     if not added:
         raise RuntimeError(f"Failed to admit operator-selected task {task_request.task_id} into the archive path.")
     now_ts = datetime.now(timezone.utc).isoformat()
-    task_manager.fail_task(task_request.task_id, reason, now_ts)
+    outcome = run_fail_task_sync(
+        task_manager,
+        task_request.task_id,
+        reason,
+        now_ts,
+        post_write_event="operator_deferred_fail_post_write_error",
+    )
+    if not outcome.archived:
+        if outcome.terminalized:
+            _mark_operator_requester_notified_best_effort(
+                task_manager,
+                task_request.task_id,
+                owner_agent_id,
+                operator_logger,
+                event="operator_deferred_fail_mark_notified_failed",
+            )
+        raise RuntimeError(
+            f"Failed to archive operator-selected task {task_request.task_id}; "
+            "keeping the deferred message envelope for inspection."
+        )
     return task_request.task_id
 
 
@@ -561,6 +609,7 @@ def _fail_latest_deferred_task(
         "task_id": failed_task_id,
         "queue_name": None,
         "reason": reason,
+        "archived": True,
     }
 
 
@@ -612,10 +661,16 @@ def _fail_persisted_runtime_task(
     reason: str,
 ) -> dict[str, object]:
     from custom_agents.task_manager import TaskManager
+    from custom_agents.task_manager_terminalization import (
+        TerminalizationOutcome,
+        run_fail_task_sync,
+    )
+    from custom_messages.contracts.runtime_snapshot_v3 import TERMINALIZED_TASK_STATES
 
+    operator_logger = logging.getLogger("TaskRuntimeOperator")
     task_manager = TaskManager(
         db_path=db_path,
-        logger=logging.getLogger("TaskRuntimeOperator"),
+        logger=operator_logger,
         storage_settings=storage_settings,
     )
     rows = task_manager.runtime_state_store.load_task_runtime_by_owner(owner_agent_id)
@@ -664,11 +719,72 @@ def _fail_persisted_runtime_task(
     descendant_reason = (
         f"Operator failed ancestor task {resolved_task_id}. Descendant task removed from active runtime state. Root reason: {reason}"
     )
+    unarchived_task_ids: list[str] = []
+
+    def _inspect_operator_outcome(tid: str, outcome) -> None:
+        if outcome.terminalized and not outcome.archived:
+            unarchived_task_ids.append(tid)
+            _mark_operator_requester_notified_best_effort(
+                task_manager,
+                tid,
+                owner_agent_id,
+                operator_logger,
+                event="operator_fail_mark_notified_failed",
+            )
+            operator_logger.warning(
+                "Operator failed task was saved as FAILED but could not be archived yet; "
+                "it remains in the runtime snapshot for the agent's next start. "
+                "event=operator_fail_left_unarchived task_id=%s owner_agent_id=%s",
+                tid,
+                owner_agent_id,
+            )
+        elif not outcome.terminalized:
+            operator_logger.warning(
+                "Operator failed task could not transition to FAILED (it may already be terminal). "
+                "event=operator_fail_not_terminalized task_id=%s owner_agent_id=%s",
+                tid,
+                owner_agent_id,
+            )
+
     for descendant_id in descendant_ids:
         if task_manager.get_task_info(descendant_id) is not None:
-            task_manager.fail_task(descendant_id, descendant_reason, now_ts)
+            # Keep descendants on run_fail_task_sync so terminal delegated-subtask
+            # tracking copies stay a logged no-op and are forgotten when the root
+            # archives rather than synthesized into this agent's archive.
+            desc_outcome = run_fail_task_sync(
+                task_manager,
+                descendant_id,
+                descendant_reason,
+                now_ts,
+                post_write_event="operator_descendant_fail_post_write_error",
+            )
+            _inspect_operator_outcome(descendant_id, desc_outcome)
 
-    task_manager.fail_task(resolved_task_id, reason, now_ts)
+    target_info = task_manager.get_task_info(resolved_task_id)
+    if target_info is not None and target_info.state in TERMINALIZED_TASK_STATES:
+        # Operator explicitly targeted an already-terminal unarchived task
+        # (e.g. left behind by an earlier version without a record): finish
+        # its terminalization and archive it without an automatic sweep.
+        result = task_manager.finish_task_terminalization(
+            resolved_task_id,
+            reason=reason,
+            timestamp=now_ts,
+            review_objective=True,
+            spaced_pass=False,
+        )
+        target_outcome = TerminalizationOutcome(
+            terminalized=result is not None,
+            archived=bool(result and result.archived),
+        )
+    else:
+        target_outcome = run_fail_task_sync(
+            task_manager,
+            resolved_task_id,
+            reason,
+            now_ts,
+            post_write_event="operator_runtime_fail_post_write_error",
+        )
+    _inspect_operator_outcome(resolved_task_id, target_outcome)
 
     return {
         "owner_agent_id": owner_agent_id,
@@ -677,6 +793,8 @@ def _fail_persisted_runtime_task(
         "owner_named_agent_type": row_owner_named_agent_type,
         "task_id": resolved_task_id,
         "failed_descendant_task_ids": descendant_ids,
+        "archived": bool(target_outcome.archived and not unarchived_task_ids),
+        "unarchived_task_ids": unarchived_task_ids,
         "reason": reason,
         "requested_task_id": task_id,
     }
@@ -908,6 +1026,9 @@ def run_with_args(args: argparse.Namespace) -> None:
         print(f"task_id={result['task_id']}")
         print(f"task_id_inferred={result['requested_task_id'] is None}")
         print(f"failed_descendants={len(result['failed_descendant_task_ids'])}")
+        print(f"archived={result['archived']}")
+        if result.get("unarchived_task_ids"):
+            print(f"unarchived_task_ids={','.join(result['unarchived_task_ids'])}")
         print(f"reason={result['reason']}")
         return
 
@@ -929,6 +1050,10 @@ def run_with_args(args: argparse.Namespace) -> None:
         print(f"source={result['source']}")
         if result.get("queue_name"):
             print(f"queue_name={result['queue_name']}")
+        if "archived" in result:
+            print(f"archived={result['archived']}")
+        if result.get("unarchived_task_ids"):
+            print(f"unarchived_task_ids={','.join(result['unarchived_task_ids'])}")
         print(f"reason={result['reason']}")
         return
 

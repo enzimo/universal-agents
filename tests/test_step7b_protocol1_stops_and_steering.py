@@ -254,7 +254,7 @@ class _MiniTaskManager:
         for tid in kwargs.get("task_ids") or ():
             self._cancelled.add(str(tid))
 
-    def is_execution_cancelled(self, task_id: str) -> bool:
+    def is_execution_cancelled(self, task_id: str, *, fail_closed: bool = True) -> bool:
         return task_id in self._cancelled
 
     def append_history_entry(self, task_id: str, summary: str, **kwargs: Any) -> Any:

@@ -508,6 +508,7 @@ class _TeamObjectiveManager:
                 append_history_entry=self._noop_none,
                 durable_manager_scope_id=self.durable_manager_scope_id,
                 fail_task=self._noop_none,
+                finish_task_terminalization=self._noop_none,
                 get_plan=self.get_plan,
                 get_task_from_db=self._noop_none,
                 get_task_info=self._noop_none,

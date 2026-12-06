@@ -69,6 +69,7 @@ class EmitActivityOperation(Protocol):
         user_visible: bool = True,
         details: Optional[Dict[str, Any]] = None,
         created_at: Optional[str] = None,
+        activity_event_id: Optional[str] = None,
     ) -> None: ...
 
 
@@ -223,6 +224,18 @@ class EnqueueTaskOperation(Protocol):
 
 class FailTaskOperation(Protocol):
     def __call__(self, task_id: str, error_msg: str, timestamp: str) -> bool: ...
+
+
+class FinishTaskTerminalizationOperation(Protocol):
+    def __call__(
+        self,
+        task_id: str,
+        *,
+        reason: Optional[str] = None,
+        timestamp: Optional[str] = None,
+        review_objective: bool = True,
+        spaced_pass: bool = False,
+    ) -> Optional[Any]: ...
 
 
 class GetExecutionDigestOperation(Protocol):
@@ -398,6 +411,7 @@ class ObjectiveCoordinatorOperations:
     append_history_entry: AppendHistoryEntryOperation
     durable_manager_scope_id: DurableManagerScopeIdOperation
     fail_task: FailTaskOperation
+    finish_task_terminalization: FinishTaskTerminalizationOperation
     get_plan: GetPlanOperation
     get_task_from_db: GetTaskFromDbOperation
     get_task_info: GetTaskInfoOperation

@@ -31,6 +31,11 @@ from runtime_hosting.agent_execution import MAIN_LANE
 from custom_agents.control_runtime import handle_interrupted_turn
 from custom_agents.lease_loss_wind_down import may_start_next_task
 from custom_agents.pending_work_runtime import schedule_pending_work
+from custom_agents.task_terminalization_runtime import (
+    mark_requester_notified_best_effort,
+    mark_turn_finalized_best_effort,
+    run_fail_task,
+)
 from custom_agents.delegated_work_runtime import send_task_claim
 from custom_agents.task_custody import (
     CUSTODY_FINISHED_MEANWHILE,
@@ -937,9 +942,24 @@ async def _handle_secure_credential_collection_result(
             failure_summary = (
                 credential_result.error or credential_result.message or terminal_answer
             )
-            await self.task_manager.operations_runtime.run(
-                self.task_manager.fail_task, parent_task_id, failure_summary, now_ts
+            outcome = await run_fail_task(
+                self,
+                parent_task_id,
+                failure_summary,
+                now_ts,
+                post_write_event="credential_result_fail_post_write_error",
+                custody_moved_event="credential_result_fail_custody_moved",
+                defer_archive_until_notified=False,
+                requester_notified=True,
             )
+            if outcome.terminalized and not outcome.custody_lost:
+                # Response was already sent above; record notification if task stays unarchived.
+                await mark_requester_notified_best_effort(
+                    self,
+                    self.task_manager,
+                    parent_task_id,
+                    finish_archive=False,
+                )
             await finalize_conversation_turn(
                 conversation_store=self._conversation_store,
                 conversation_compactor=self._conversation_compactor,
@@ -958,6 +978,13 @@ async def _handle_secure_credential_collection_result(
                 task_info=parent_task_info,
                 task_status=ProgressState.FAILED.value,
             )
+            if outcome.terminalized and not outcome.custody_lost:
+                await mark_turn_finalized_best_effort(
+                    self,
+                    self.task_manager,
+                    parent_task_id,
+                    custody_moved_event="credential_result_fail_custody_moved",
+                )
         await _record_credential_result_handled(
             self,
             parent_task_id=parent_task_id,

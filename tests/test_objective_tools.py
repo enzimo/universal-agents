@@ -687,6 +687,8 @@ def test_a_schedule_or_heartbeat_item_its_objective_could_not_record_stays_with_
 def test_a_task_ends_normally_when_its_objective_review_is_not_saved(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
+    from custom_agents.task_manager_objectives import ObjectiveSaveFailed
+
     manager = _task_manager(tmp_path)
     task = _add_current_task(manager)
     set_agent_ref(_FakeAgent(manager))
@@ -694,7 +696,8 @@ def test_a_task_ends_normally_when_its_objective_review_is_not_saved(
     _break_objective_saves(monkeypatch, manager)
 
     with caplog.at_level("WARNING", logger="test_objective_tools"):
-        manager.fail_task(task.task_id, "The attempt failed.", "2026-10-16T10:00:00+00:00")
+        with pytest.raises(ObjectiveSaveFailed):
+            manager.fail_task(task.task_id, "The attempt failed.", "2026-10-16T10:00:00+00:00")
 
     assert manager.get_task_info(task.task_id) is None or manager.is_terminal_state(
         manager.get_task_info(task.task_id).state

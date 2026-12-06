@@ -79,6 +79,11 @@ class TaskArchiveRepository(Protocol):
         owner_canonical_user_id: Optional[str] = None,
     ) -> Optional[ArchivedTaskRecord]: ...
 
+    def get_archived_task_by_archive_id(
+        self,
+        archive_id: str,
+    ) -> Optional[ArchivedTaskRecord]: ...
+
     def get_subtask_task_jsons(self, parent_task_id: str) -> List[str]: ...
 
     def list_archived_tasks(
@@ -205,6 +210,42 @@ class _RelationalTaskArchiveRepository:
                 params.append(owner_canonical_user_id)
             select_sql += " ORDER BY timestamp DESC LIMIT 1"
             row = conn.execute(select_sql, params).fetchone()
+        if not row:
+            return None
+        return ArchivedTaskRecord(
+            task_json=row[0],
+            status=row[1],
+            timestamp=row[2],
+            owner_agent_id=row[3],
+            owner_agent_name=row[4],
+            team_id=row[5],
+            owner_canonical_user_id=row[6],
+        )
+
+    def get_archived_task_by_archive_id(
+        self,
+        archive_id: str,
+    ) -> Optional[ArchivedTaskRecord]:
+        """Look up one exact ``completed_tasks`` row by its primary key ``archive_id``.
+
+        Used by task terminalization to check whether this runtime lineage's own
+        archive row already exists (including after takeover under a new owner)
+        without matching another agent's copy of the same ``task_id``.
+        """
+        if not archive_id:
+            return None
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT task_data, status, timestamp, owner_agent_id, owner_agent_name, team_id,
+                       owner_canonical_user_id
+                FROM completed_tasks
+                WHERE archive_id = {bind}
+                LIMIT 1
+                """,
+                (archive_id,),
+            ).fetchone()
         if not row:
             return None
         return ArchivedTaskRecord(

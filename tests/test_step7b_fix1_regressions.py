@@ -2593,6 +2593,7 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
 
     wd_agent = SimpleNamespace(
         id="w1",
+        task_manager=tm,
         _logger=logging.getLogger("test.c57.f1.wd"),
         _send_task_error_response=_cap_wd,
     )

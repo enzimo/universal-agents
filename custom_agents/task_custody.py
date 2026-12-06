@@ -140,8 +140,11 @@ def authoritatively_holds_custody(agent: Any, task_id: str) -> bool:
     row = states.get(task_id)
     if row is None:
         return False
-    state, holder_agent_id, stop_requested = row
-    return state == STATE_CLAIMED and holder_agent_id == agent.id and not stop_requested
+    return (
+        row.state == STATE_CLAIMED
+        and row.holder_agent_id == agent.id
+        and not row.stop_requested
+    )
 
 
 def holds_task_custody(agent: Any, task_id: str) -> bool:
@@ -175,8 +178,11 @@ def holds_task_custody(agent: Any, task_id: str) -> bool:
     row = states.get(task_id)
     if row is None:
         return True
-    state, holder_agent_id, stop_requested = row
-    return state == STATE_CLAIMED and holder_agent_id == agent.id and not stop_requested
+    return (
+        row.state == STATE_CLAIMED
+        and row.holder_agent_id == agent.id
+        and not row.stop_requested
+    )
 
 
 def log_dropped_copy(agent: Any, task_id: str, reason: str, holder_agent_id: Optional[str]) -> None:

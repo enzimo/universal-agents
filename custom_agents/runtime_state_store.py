@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import logging
 from typing import Any, List, Optional, Sequence
-from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    TaskSnapshotRecord,
+    TaskTerminalizationRecord,
+)
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
 from default_values import STORAGE_DEFAULTS
@@ -15,6 +18,7 @@ from storage.runtime_state_repository import (
     DeferredMessageSnapshotRow,
     RuntimeTaskCancellationRow,
     TaskRuntimeSnapshotRow,
+    TeamCustodyGuardState,
     create_runtime_state_repository,
 )
 from storage.task_custody_repository import TaskCustodyRow
@@ -107,7 +111,7 @@ class RuntimeStateStore:
 
     def get_team_custody_states(
         self, team_id: str, task_ids: Sequence[str]
-    ) -> dict[str, tuple[str, Optional[str], bool]]:
+    ) -> dict[str, TeamCustodyGuardState]:
         return self._repository.get_team_custody_states(team_id, task_ids)
 
     def holds_local_scheduled_run(
@@ -130,11 +134,13 @@ class RuntimeStateStore:
         task_plan_links: dict[str, str], task_objective_links: dict[str, str],
         plan_objective_links: dict[str, str],
         deferred_message_id: Optional[str] = None,
+        terminalization_record: Optional[TaskTerminalizationRecord] = None,
     ) -> None:
         self._repository.save_task_runtime_task(
             owner_agent_id=owner_agent_id, task=task, task_plan_links=task_plan_links,
             task_objective_links=task_objective_links, plan_objective_links=plan_objective_links,
             deferred_message_id=deferred_message_id,
+            terminalization_record=terminalization_record,
         )
 
     def clear_task_runtime(self, owner_agent_id: str) -> None:
