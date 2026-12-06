@@ -3190,7 +3190,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     alice_ref = delivery_refs.ref("web:alice:main")
     sched_ref = delivery_refs.ref("web:alice:sched")
 
-    # F1a: worker_host forged task.question for an unrecorded task is refused with not_holder.
+    # F1a: worker_host forged task.question for an unrecorded task is refused with edge_not_allowed (Step 2 Layer 3).
     forged_q = sign_durable_frame(
         identity=worker_id,
         kind="task.question",
@@ -3210,9 +3210,9 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_q1:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(forged_q)))
-    assert exc_q1.value.reason == "not_holder"
+    assert exc_q1.value.reason == "edge_not_allowed"
 
-    # F1b: worker_host forged task.question for a lead-owned recorded request is refused with not_holder.
+    # F1b: worker_host forged task.question for a lead-owned recorded request is refused with edge_not_allowed.
     forged_q_lead = sign_durable_frame(
         identity=worker_id,
         kind="task.question",
@@ -3232,7 +3232,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_q2:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(forged_q_lead)))
-    assert exc_q2.value.reason == "not_holder"
+    assert exc_q2.value.reason == "edge_not_allowed"
 
     # F1c: defense-in-depth in send_task_answer refuses minting root_task token to live non-lead worker.
     with pytest.raises(PermissionError, match="root_task authority token"):
@@ -3254,7 +3254,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
             )
         )
 
-    # F1d: worker_host spoofed task.result for lead-owned interactive request is refused with not_holder.
+    # F1d: worker_host spoofed task.result for lead-owned interactive request is refused with edge_not_allowed.
     spoof_res_lead = sign_durable_frame(
         identity=worker_id,
         kind="task.result",
@@ -3271,9 +3271,9 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_r1:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_res_lead)))
-    assert exc_r1.value.reason == "not_holder"
+    assert exc_r1.value.reason == "edge_not_allowed"
 
-    # F1e: worker_host spoofed task.result for unknown task targeting interactive chat is refused with not_holder.
+    # F1e: worker_host spoofed task.result for unknown task targeting interactive chat is refused with edge_not_allowed.
     spoof_res_fake = sign_durable_frame(
         identity=worker_id,
         kind="task.result",
@@ -3290,7 +3290,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_r2:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_res_fake)))
-    assert exc_r2.value.reason == "not_holder"
+    assert exc_r2.value.reason == "edge_not_allowed"
 
     # F1f: legitimate worker_host scheduled-job task.result targeting gateway_scheduled_targets succeeds.
     legit_sched_res = sign_durable_frame(
@@ -3367,7 +3367,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(lead_admin))) is ReplayStatus.NEW
 
-    # F12a: worker_host authority-less person.notify targeting interactive chat is refused with not_holder.
+    # F12a: worker_host authority-less person.notify targeting interactive chat is refused with edge_not_allowed.
     worker_no_auth_notify = sign_durable_frame(
         identity=worker_id,
         kind="person.notify",
@@ -3385,9 +3385,9 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_n1:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_no_auth_notify)))
-    assert exc_n1.value.reason == "not_holder"
+    assert exc_n1.value.reason == "edge_not_allowed"
 
-    # F12b: worker_host authority-less person.notify referencing a lead-owned request is refused with not_holder.
+    # F12b: worker_host authority-less person.notify referencing a lead-owned request is refused with edge_not_allowed.
     worker_no_auth_req = sign_durable_frame(
         identity=worker_id,
         kind="person.notify",
@@ -3406,7 +3406,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_n2:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_no_auth_req)))
-    assert exc_n2.value.reason == "not_holder"
+    assert exc_n2.value.reason == "edge_not_allowed"
 
     # F12c: worker_host authority-less person.notify targeting a registered scheduled target succeeds.
     worker_sched_notify = sign_durable_frame(
@@ -3455,10 +3455,11 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_n3:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(cross_task_notify)))
-    assert exc_n3.value.reason == "task_unknown"
+    assert exc_n3.value.reason == "edge_not_allowed"
 
-    # F12e: worker_host person.notify WITH Alice's authority token targeting Alice's chat succeeds.
-    valid_worker_auth_notify = sign_durable_frame(
+    # F12e (updated in Phase 4 Step 2): under hub_and_spoke, a delegated worker cannot send person.notify
+    # directly to a person's interactive chat even with the root authority token; refused with edge_not_allowed.
+    delegated_worker_notify = sign_durable_frame(
         identity=worker_id,
         kind="person.notify",
         team=TEAM,
@@ -3466,7 +3467,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
             "notice_id": "n_worker_valid_auth",
             "task_id": "subtask_of_alice_1",
             "recipient": {"type": "person", "delivery_ref": alice_ref},
-            "text": "Legitimate delegated update for Alice",
+            "text": "Delegated worker update for Alice",
             "urgency": "normal",
             "reason": {"source": "agent", "note": "update"},
         },
@@ -3475,7 +3476,9 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
         issued_at=clock.now,
         agent="researcher-2",
     )
-    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(valid_worker_auth_notify))) is ReplayStatus.NEW
+    with pytest.raises(DeliveryRefused) as exc_n4:
+        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(delegated_worker_notify)))
+    assert exc_n4.value.reason == "edge_not_allowed"
 
     # C71: worker_host presenting a personless scheduler system-work AuthorityToken (person_ref=None)
     #      is still restricted to gateway_scheduled_targets and refused on interactive chats or gateway requests.
@@ -3529,7 +3532,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     )
     with pytest.raises(DeliveryRefused) as exc_c71_req:
         asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_req_spoof)))
-    assert exc_c71_req.value.reason in {"not_holder", "task_unknown"}
+    assert exc_c71_req.value.reason in {"edge_not_allowed", "not_holder", "task_unknown"}
     assert len(received) == delivered_before_c71
 
     worker_sys_token_sched = sign_durable_frame(

@@ -241,27 +241,55 @@ async def task_probe(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 
 
 def _may_probe_task(agent: Any, verified: VerifiedFrame, task_id: str, task_info: Any) -> bool:
-    """Use current parent custody, never the original requester's now-stale agent id.
+    """Use thread-record requester / current parent custody + ``edge_allowed('task.probe')`` (fixed rule 1).
 
     The delegated record also links an unknown worker's probe to its parent, so a
     requester may ask every worker of a type without learning unrelated tasks.
     Store errors propagate; an unreadable ownership record never grants access.
     """
 
-    if _from_lead(verified):
-        return True
+    from custom_agents.protocol1_routing import check_task_probe_topology
+    from custom_agents.thread_records import DEFAULT_THREAD_TOPOLOGY, ThreadRecordStore
+
     if verified.session is None:
         return verified.certificate is not None and _TEAM_SERVICES_ROLE in verified.certificate.roles
-    from custom_agents.delegated_work_runtime import delegated_tasks
 
-    record = delegated_tasks(agent).get(str(agent.team_id), task_id)
-    parent = record.parent_task_id if record is not None else (
-        task_info.task.parent_task_id if task_info is not None else None
+    sender_agent_id = str(verified.session.agent)
+    topology = DEFAULT_THREAD_TOPOLOGY
+    is_requester = _from_lead(verified)
+
+    runtime_store = getattr(getattr(agent, "task_manager", None), "runtime_state_store", None)
+    if runtime_store is not None and hasattr(runtime_store, "get_task_thread_record"):
+        thread_rec = ThreadRecordStore(
+            runtime_store,
+            team_id=str(agent.team_id),
+            owner_agent_id=str(agent.id),
+        ).get(task_id)
+        if thread_rec is not None:
+            topology = thread_rec.topology
+            if thread_rec.requester_target == "agent" and thread_rec.requester_id == sender_agent_id:
+                is_requester = True
+
+    if not is_requester:
+        from custom_agents.delegated_work_runtime import delegated_tasks
+
+        record = delegated_tasks(agent).get(str(agent.team_id), task_id)
+        parent = record.parent_task_id if record is not None else (
+            task_info.task.parent_task_id if task_info is not None else None
+        )
+        if parent:
+            custody = agent.task_manager.runtime_state_store.get_task_custody(
+                str(agent.team_id), [parent]
+            ).get(parent)
+            is_requester = custody is not None and custody.holder_agent_id == sender_agent_id
+
+    return check_task_probe_topology(
+        verified=verified,
+        is_requester=is_requester,
+        topology=topology,
+        task_id=task_id,
+        logger=getattr(agent, "_logger", None),
     )
-    if not parent:
-        return False
-    custody = agent.task_manager.runtime_state_store.get_task_custody(str(agent.team_id), [parent]).get(parent)
-    return custody is not None and custody.holder_agent_id == str(verified.session.agent)
 
 
 async def skills_changed(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:

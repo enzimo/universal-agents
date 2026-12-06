@@ -2301,7 +2301,28 @@ class GatewayProtocol1WorkBridge:
     async def handle_edge_delivery(self, delivery: DurableDelivery) -> ReplayStatus:
         """Admit one verified protocol 1 frame from ``UA1_EDGE_WORK_<team>``."""
 
+        from custom_agents.protocol1_routing import enforce_inbound_topology_on_gateway
+
         kind = delivery.verified.frame.kind
+        body = delivery.verified.raw.get("body")
+        body_task_id = str(body.get("task_id") or "").strip() if isinstance(body, Mapping) else ""
+        if kind in {"task.result", "task.question", "person.notify", "credential.form.request", "tool.setup.request"}:
+            await enforce_inbound_topology_on_gateway(
+                verified=delivery.verified,
+                kind=kind,
+                task_id=body_task_id or None,
+                team_view_tasks=self._team_view_tasks,
+                is_gateway_request=lambda tid: self._requests.get_by_task_id(tid) is not None,
+                is_registered_scheduled_target=lambda ref, conv: (
+                    self._projection.is_registered_scheduled_target(
+                        delivery_ref=ref,
+                        conversation_id=conv,
+                    )
+                    if hasattr(self._projection, "is_registered_scheduled_target")
+                    else False
+                ),
+                logger=self._logger,
+            )
         if kind == "task.result":
             return await self._handle_task_result(delivery)
         if kind == "task.question":
@@ -2313,8 +2334,7 @@ class GatewayProtocol1WorkBridge:
         if kind == "tool.setup.request":
             return await self._handle_tool_setup_request(delivery)
         if kind == "task.report":
-            body = delivery.verified.raw.get("body")
-            report_task_id = str(body.get("task_id") or "").strip() if isinstance(body, Mapping) else ""
+            report_task_id = body_task_id
             if report_task_id:
                 await self._enforce_team_view_holder(
                     verified=delivery.verified,

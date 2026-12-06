@@ -1,0 +1,911 @@
+"""Single table-driven Protocol 1 router and 3-layer topology guard (11A.1, 11A.2, A2).
+
+Driven strictly by ``custom_messages.wire.kinds.KINDS``, ``TOPOLOGIES``,
+``REQUESTER_KINDS``, ``custom_messages.wire.topology.edge_allowed``, and
+``contracts/messages/v1/team-topologies.yaml`` (for ``contact_text``).
+
+Three enforcement layers:
+1. Model prompt / action exposure: ``render_topology_contact_paragraph(role, topology)``
+   sourced from ``team-topologies.yaml``.
+2. Sending-host publish gate: ``classify_outbound_publish`` + ``enforce_outbound_topology``
+   called from the single checked publish gate on ``AgentProtocol1WorkBridge`` (C03).
+3. Receiving-host admission check: ``enforce_inbound_topology_on_agent`` (inbox/pool/control),
+   ``enforce_inbound_topology_on_gateway`` (edge queue), and ``check_task_probe_topology``
+   (live_controls). Cold team-view caches refresh once and defer (``DeferDelivery``) rather
+   than emitting terminal ``edge_not_allowed`` when facts are unavailable (C02, C14).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import lru_cache
+import inspect
+import logging
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional, Sequence
+import yaml
+
+from custom_agents.thread_records import (
+    DEFAULT_THREAD_TOPOLOGY,
+    ResolvedTarget,
+    TaskThreadRecord,
+    ThreadRecordStore,
+    effective_step2_topology,
+    verified_sender_role_from_frame,
+)
+from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.kinds import KINDS, REQUESTER_KINDS, TOPOLOGIES
+from custom_messages.wire.topology import DOWN, NOT_CHECKED, PERSON, edge_allowed
+from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+
+_LOGGER = logging.getLogger(__name__)
+_TEAM_TOPOLOGIES_YAML = (
+    Path(__file__).resolve().parent.parent
+    / "contracts"
+    / "messages"
+    / "v1"
+    / "team-topologies.yaml"
+)
+_SERVICE_SENDER_ROLES = frozenset({"gateway", "scheduler", "team_services", "edge_adapter"})
+_DIRECT_PERSON_OUTPUT_KINDS = frozenset({"task.result", "person.notify"})
+
+
+def _is_upward_requester_kind(kind: str) -> bool:
+    """Registry-driven check: kinds routed to the requester on edge ``up`` (excludes ``task.question``)."""
+
+    spec = KINDS[kind]
+    return spec.routing == "requester" and "up" in spec.topology_edges and kind != "task.question"
+
+
+def _is_downward_control_kind(kind: str) -> bool:
+    """Registry-driven check: holder-routed or down-only control kinds (``task.steer``, ``task.stop``, ``task.probe``, ``agent.*``)."""
+
+    spec = KINDS[kind]
+    return spec.routing == "holder" or spec.topology_edges == (DOWN,) or kind == "question.closed"
+
+
+class TopologyEdgeNotAllowedError(PermissionError):
+    """Raised by Layer 2 send-side enforcement before publishing a disallowed edge."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        topology: str,
+        sender_role: str,
+        edge: str,
+        task_id: Optional[str] = None,
+        sender_id: Optional[str] = None,
+        target: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.topology = topology
+        self.sender_role = sender_role
+        self.edge = edge
+        self.task_id = task_id
+        self.sender_id = sender_id
+        self.target = target
+
+
+@dataclass(frozen=True)
+class RoutingDecision:
+    """Result of classifying an outbound or inbound Protocol 1 frame against the contract registry."""
+
+    kind: str
+    routing_rule: str
+    edge: str
+    topology: str
+    sender_role: str
+    given_by_person: bool = False
+    target: Optional[ResolvedTarget] = None
+
+
+@lru_cache(maxsize=1)
+def load_topology_contact_texts() -> dict[str, dict[str, str]]:
+    """Load ``contact_text`` paragraphs for every topology and role from ``team-topologies.yaml``."""
+
+    raw = yaml.safe_load(_TEAM_TOPOLOGIES_YAML.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Invalid team-topologies.yaml at {_TEAM_TOPOLOGIES_YAML}")
+    raw_topologies = raw.get("topologies")
+    if not isinstance(raw_topologies, Mapping):
+        raise ValueError(f"team-topologies.yaml missing 'topologies' mapping at {_TEAM_TOPOLOGIES_YAML}")
+    result: dict[str, dict[str, str]] = {}
+    for topo_name, topo_cfg in raw_topologies.items():
+        if not isinstance(topo_cfg, Mapping):
+            continue
+        contact_text = topo_cfg.get("contact_text")
+        if not isinstance(contact_text, Mapping):
+            continue
+        result[str(topo_name)] = {
+            str(role): str(text).strip()
+            for role, text in contact_text.items()
+            if isinstance(text, str) and text.strip()
+        }
+    return result
+
+
+def render_topology_contact_paragraph(
+    agent_role: str,
+    *,
+    topology: str = DEFAULT_THREAD_TOPOLOGY,
+    allowed_topologies: Sequence[str] = (DEFAULT_THREAD_TOPOLOGY,),
+    logger: Optional[logging.Logger] = None,
+) -> str:
+    """Render the Layer 1 generated contact-rules paragraph for an agent system prompt (11A.2)."""
+
+    role = "lead" if str(agent_role or "").strip().lower() == "lead" else "worker"
+    active_topology = effective_step2_topology(topology, logger=logger)
+    texts = load_topology_contact_texts()
+    role_map = texts.get(active_topology) or texts.get(DEFAULT_THREAD_TOPOLOGY) or {}
+    paragraph = role_map.get(role)
+    if not paragraph:
+        raise KeyError(
+            f"Missing contact_text for topology={active_topology!r} role={role!r} in {_TEAM_TOPOLOGIES_YAML}"
+        )
+    allowed_clean = tuple(dict.fromkeys(str(t).strip() for t in allowed_topologies if str(t).strip()))
+    if role == "lead" and len(allowed_clean) > 1:
+        allowed_list = ", ".join(allowed_clean)
+        return (
+            f"Team communication topology ({active_topology}; configured allowed: {allowed_list}): "
+            f"{paragraph}"
+        )
+    return f"Team communication topology ({active_topology}): {paragraph}"
+
+
+def resolve_rule_target(
+    kind: str,
+    *,
+    thread_record: Optional[TaskThreadRecord] = None,
+    child_task_id: Optional[str] = None,
+    question_id: Optional[str] = None,
+    explicit_target: Optional[str] = None,
+    explicit_target_id: Optional[str] = None,
+) -> ResolvedTarget:
+    """Resolve destination strictly from ``KINDS[kind].routing_rule`` and durable thread record (11A.1)."""
+
+    spec = KINDS[kind]
+    rule = spec.routing
+    if rule == "team":
+        return ResolvedTarget(target="team_services", target_id="team_services")
+    if rule == "person":
+        if thread_record is None:
+            raise ValueError(f"Routing rule 'person' for {kind!r} requires a durable TaskThreadRecord.")
+        return thread_record.person_route()
+    if rule == "requester":
+        if thread_record is None:
+            raise ValueError(f"Routing rule 'requester' for {kind!r} requires a durable TaskThreadRecord.")
+        return thread_record.requester_route()
+    if rule == "holder":
+        if thread_record is not None and child_task_id:
+            holder = thread_record.delegation_holder(child_task_id)
+            if holder:
+                return ResolvedTarget(target="agent", target_id=holder)
+        if explicit_target and explicit_target_id:
+            return ResolvedTarget(target=explicit_target, target_id=explicit_target_id)
+        raise ValueError(
+            f"Routing rule 'holder' for {kind!r} has no verified holder for child_task_id={child_task_id!r}."
+        )
+    if rule == "named":
+        if explicit_target and explicit_target_id:
+            return ResolvedTarget(target=explicit_target, target_id=explicit_target_id)
+        if question_id and thread_record is not None:
+            for q in thread_record.questions:
+                if q.question_id == question_id:
+                    return ResolvedTarget(target=q.peer_target, target_id=q.peer_id)
+        raise ValueError(f"Routing rule 'named' for {kind!r} requires an explicit target and target_id.")
+    if explicit_target and explicit_target_id:
+        return ResolvedTarget(target=explicit_target, target_id=explicit_target_id)
+    raise ValueError(f"Unsupported routing_rule {rule!r} for kind {kind!r}.")
+
+
+def _extract_task_id_from_body(body: Mapping[str, Any], correlation: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+    for key in ("task_id", "source_task_id"):
+        raw = body.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if isinstance(correlation, Mapping):
+        raw_corr = correlation.get("task_id")
+        if isinstance(raw_corr, str) and raw_corr.strip():
+            return raw_corr.strip()
+    return None
+
+
+def _extract_question_id_from_body(
+    body: Mapping[str, Any], correlation: Optional[Mapping[str, Any]] = None
+) -> Optional[str]:
+    raw = body.get("question_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    if isinstance(correlation, Mapping):
+        raw_corr = correlation.get("question_id")
+        if isinstance(raw_corr, str) and raw_corr.strip():
+            return raw_corr.strip()
+    return None
+
+
+def _is_direct_person_given_record(
+    record: Optional[TaskThreadRecord],
+    *,
+    kind: str,
+    task_info: Any = None,
+) -> bool:
+    """Whether ``kind`` qualifies as direct person-given work output (fixed rule 3 / C04)."""
+
+    if kind not in _DIRECT_PERSON_OUTPUT_KINDS:
+        return False
+    if record is not None:
+        return record.is_direct_person_given_work
+    if task_info is not None:
+        origin = str(getattr(task_info, "protocol1_origin", "") or "").strip()
+        parent_id = getattr(getattr(task_info, "task", None), "parent_task_id", None)
+        if parent_id is None and origin in {"schedule_run", "system_work"}:
+            return True
+    return False
+
+
+def classify_outbound_publish(
+    *,
+    kind: str,
+    sender_role: str,
+    audience: Mapping[str, Any],
+    body: Mapping[str, Any],
+    correlation: Optional[Mapping[str, Any]] = None,
+    thread_store: Optional[ThreadRecordStore] = None,
+    team_view_reader: Any = None,
+    task_info_lookup: Any = None,
+    team_id: Optional[str] = None,
+) -> RoutingDecision:
+    """Classify the topology edge for one outbound Protocol 1 frame at the Layer 2 publish gate (C03)."""
+
+    if kind not in KINDS:
+        raise KeyError(f"Unknown protocol 1 kind {kind!r} in registry KINDS.")
+    spec = KINDS[kind]
+    if spec.topology_edges == (NOT_CHECKED,):
+        return RoutingDecision(
+            kind=kind,
+            routing_rule=spec.routing,
+            edge=NOT_CHECKED,
+            topology=DEFAULT_THREAD_TOPOLOGY,
+            sender_role=sender_role,
+        )
+
+    target = str(audience.get("target") or "").strip()
+    target_id = str(audience.get("id") or "").strip()
+    target_team = str(audience.get("team") or "").strip()
+    task_id = _extract_task_id_from_body(body, correlation)
+    question_id = _extract_question_id_from_body(body, correlation)
+
+    record = thread_store.get(task_id) if (thread_store is not None and task_id) else None
+    delegation = (
+        thread_store.get_delegation_by_child(task_id)
+        if (thread_store is not None and task_id)
+        else None
+    )
+    question_row = (
+        thread_store.get_question(question_id)
+        if (thread_store is not None and question_id)
+        else None
+    )
+    task_info = task_info_lookup(task_id) if (callable(task_info_lookup) and task_id) else None
+
+    topology = record.topology if record is not None else DEFAULT_THREAD_TOPOLOGY
+    if record is None and delegation is not None and thread_store is not None:
+        parent_rec = thread_store.get(delegation.parent_task_id)
+        if parent_rec is not None:
+            topology = parent_rec.topology
+
+    given_by_person = _is_direct_person_given_record(record, kind=kind, task_info=task_info)
+
+    # Outside-team or outside-installation edge adapter destination -> 'out'.
+    if target == "team_services":
+        edge = NOT_CHECKED
+    elif team_id and target_team and target_team != team_id:
+        edge = "out"
+    elif target == "edge":
+        edge = PERSON if PERSON in spec.topology_edges else "out"
+    elif target == "pool":
+        edge = DOWN
+    elif target == "agent":
+        target_roster = _read_roster_entry(team_view_reader, target_id) if (team_view_reader is not None and target_id) else None
+        target_roster_role = str(getattr(target_roster, "role", "") or "").strip().lower() if target_roster is not None else ""
+        if kind == "task.request":
+            edge = DOWN if sender_role == "lead" else "sideways"
+        elif _is_upward_requester_kind(kind):
+            if record is not None:
+                edge = (
+                    "up"
+                    if (record.requester_target == "agent" and record.requester_id == target_id)
+                    else "sideways"
+                )
+            elif target_roster_role == "worker":
+                edge = "sideways"
+            else:
+                # Without a local thread record (e.g. direct unit-test bridge send), treat agent-bound
+                # requester kinds as 'up' unless roster proves target is a worker; Layer 3 still verifies on receive.
+                edge = "up"
+        elif kind == "task.question":
+            if record is not None:
+                edge = (
+                    "up"
+                    if (record.requester_target == "agent" and record.requester_id == target_id)
+                    else "sideways"
+                )
+            elif target_roster_role == "worker":
+                edge = "sideways"
+            else:
+                edge = "up"
+        elif kind == "task.answer":
+            if question_row is not None and question_row.direction == "inbound" and question_row.peer_id == target_id:
+                edge = DOWN
+            elif delegation is not None and (
+                delegation.holder_agent_id == target_id or delegation.target_id == target_id
+            ):
+                edge = DOWN
+            elif record is not None and record.requester_target == "agent" and record.requester_id == target_id:
+                edge = "up"
+            elif sender_role == "lead":
+                edge = DOWN
+            else:
+                edge = "sideways"
+        elif _is_downward_control_kind(kind):
+            if delegation is not None or sender_role == "lead":
+                edge = DOWN
+            else:
+                edge = "sideways"
+        else:
+            edge = "sideways"
+    else:
+        edge = "sideways"
+
+    return RoutingDecision(
+        kind=kind,
+        routing_rule=spec.routing,
+        edge=edge,
+        topology=topology,
+        sender_role=sender_role,
+        given_by_person=given_by_person,
+        target=ResolvedTarget(target=target, target_id=target_id),
+    )
+
+
+def enforce_outbound_topology(
+    decision: RoutingDecision,
+    *,
+    sender_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    logger: Optional[logging.Logger] = None,
+) -> None:
+    """Layer 2 send-side guard: refuse disallowed edges before touching the durable outbox (C03)."""
+
+    if decision.edge == NOT_CHECKED or KINDS[decision.kind].topology_edges == (NOT_CHECKED,):
+        return
+    if decision.sender_role in _SERVICE_SENDER_ROLES:
+        return
+    active_topology = effective_step2_topology(decision.topology, logger=logger, task_id=task_id)
+    allowed = edge_allowed(
+        decision.kind,
+        active_topology,
+        decision.sender_role,
+        decision.edge,
+        given_by_person=decision.given_by_person,
+    )
+    if not allowed:
+        target_desc = (
+            f"{decision.target.target}:{decision.target.target_id}"
+            if decision.target is not None
+            else "-"
+        )
+        (logger or _LOGGER).warning(
+            "Outbound protocol 1 frame refused by Layer 2 topology guard. "
+            "event=protocol1_outbound_topology_refused kind=%s topology=%s sender_role=%s "
+            "sender_id=%s edge=%s given_by_person=%s task_id=%s target=%s",
+            decision.kind,
+            active_topology,
+            decision.sender_role,
+            sender_id or "-",
+            decision.edge,
+            decision.given_by_person,
+            task_id or "-",
+            target_desc,
+        )
+        raise TopologyEdgeNotAllowedError(
+            f"Topology {active_topology!r} does not allow {decision.sender_role!r} to send "
+            f"{decision.kind!r} on edge {decision.edge!r} (target={target_desc}).",
+            kind=decision.kind,
+            topology=active_topology,
+            sender_role=decision.sender_role,
+            edge=decision.edge,
+            task_id=task_id,
+            sender_id=sender_id,
+            target=target_desc,
+        )
+
+
+async def _resolve_verified_sender_role_with_refresh(
+    verified: VerifiedFrame,
+    *,
+    team_view_reader: Any = None,
+    logger: Optional[logging.Logger] = None,
+) -> str:
+    """Resolve verified agent role from signed session + TeamViewReader with cold-cache refresh (C02)."""
+
+    role = verified_sender_role_from_frame(verified)
+    if role in _SERVICE_SENDER_ROLES:
+        return role
+    sender_agent = getattr(verified.frame.issuer, "agent", None)
+    sender_agent_id = str(sender_agent).strip() if isinstance(sender_agent, str) and sender_agent.strip() else ""
+    roster_role: Optional[str] = None
+    if sender_agent_id and team_view_reader is not None:
+        entry = _read_roster_entry(team_view_reader, sender_agent_id)
+        if entry is None:
+            entry = await _refresh_roster_entry(team_view_reader, sender_agent_id, logger=logger)
+        if entry is not None:
+            raw_role = str(getattr(entry, "role", "") or "").strip()
+            if raw_role in {"lead", "worker"}:
+                roster_role = raw_role
+    if role in {"lead", "worker"}:
+        if roster_role is not None and roster_role != role:
+            (logger or _LOGGER).warning(
+                "Signed session role disagreed with verified team-view roster; using roster role. "
+                "event=protocol1_sender_role_mismatch sender_agent_id=%s session_role=%s roster_role=%s",
+                sender_agent_id,
+                role,
+                roster_role,
+            )
+            return roster_role
+        return role
+    if roster_role is not None:
+        return roster_role
+    return "unknown"
+
+
+def _read_roster_entry(team_view_reader: Any, agent_id: str) -> Any:
+    getter = getattr(team_view_reader, "roster_agent", None)
+    if callable(getter):
+        return getter(agent_id)
+    snapshot_fn = getattr(team_view_reader, "snapshot", None)
+    if callable(snapshot_fn):
+        snap = snapshot_fn()
+        roster = getattr(snap, "roster", None)
+        if isinstance(roster, Mapping):
+            return roster.get(agent_id)
+    return None
+
+
+async def _refresh_roster_entry(
+    team_view_reader: Any, agent_id: str, *, logger: Optional[logging.Logger] = None
+) -> Any:
+    lookup = getattr(team_view_reader, "lookup_roster_agent", None)
+    if callable(lookup):
+        try:
+            result = lookup(agent_id, refresh=True)
+            return await result if inspect.isawaitable(result) else result
+        except Exception as exc:
+            (logger or _LOGGER).warning(
+                "Team view direct roster refresh failed; deferring topology check. "
+                "event=protocol1_roster_refresh_failed agent_id=%s error=%s",
+                agent_id,
+                exc,
+            )
+            return None
+    refresh = getattr(team_view_reader, "refresh", None)
+    if callable(refresh):
+        try:
+            res = refresh()
+            if inspect.isawaitable(res):
+                await res
+            return _read_roster_entry(team_view_reader, agent_id)
+        except Exception as exc:
+            (logger or _LOGGER).warning(
+                "Team view refresh failed; deferring topology check. "
+                "event=protocol1_team_view_refresh_failed agent_id=%s error=%s",
+                agent_id,
+                exc,
+            )
+            return None
+    return None
+
+
+async def enforce_inbound_topology_on_agent(
+    *,
+    verified: VerifiedFrame,
+    kind: str,
+    receiver_agent_id: str,
+    receiver_role: str,
+    thread_store: Optional[ThreadRecordStore] = None,
+    team_view_reader: Any = None,
+    team_custody_repo: Any = None,
+    team_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    question_id: Optional[str] = None,
+    logger: Optional[logging.Logger] = None,
+) -> Optional[RoutingDecision]:
+    """Layer 3 receive-side topology guard on an agent's inbox/pool/control queue (11A.2, C02).
+
+    Raises:
+        DeferDelivery: when verified sender role cannot be determined yet (cold cache / missing session).
+        DeliveryRefused('edge_not_allowed'): when verified facts show the edge is disallowed.
+    """
+
+    if kind not in KINDS or KINDS[kind].topology_edges == (NOT_CHECKED,):
+        return None
+    sender_role = await _resolve_verified_sender_role_with_refresh(
+        verified,
+        team_view_reader=team_view_reader,
+        logger=logger,
+    )
+    if sender_role in _SERVICE_SENDER_ROLES:
+        return None
+    sender_agent = getattr(verified.frame.issuer, "agent", None)
+    sender_agent_id = str(sender_agent).strip() if isinstance(sender_agent, str) and sender_agent.strip() else ""
+    if sender_role == "unknown":
+        (logger or _LOGGER).warning(
+            "Deferring inbound protocol 1 frame because verified sender role is unavailable (C02/C14). "
+            "event=protocol1_inbound_topology_deferred receiver_agent_id=%s sender_agent_id=%s "
+            "kind=%s task_id=%s message_id=%s",
+            receiver_agent_id,
+            sender_agent_id or "-",
+            kind,
+            task_id or "-",
+            verified.frame.message_id,
+        )
+        raise DeferDelivery(
+            delay_seconds=0.5,
+            reason=f"topology_sender_role_unavailable:{kind}:{sender_agent_id or 'unknown'}",
+        )
+
+    body = verified.raw.get("body")
+    body_map: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    resolved_task_id = task_id or _extract_task_id_from_body(body_map)
+    resolved_question_id = question_id or _extract_question_id_from_body(body_map)
+
+    record = (
+        thread_store.get(resolved_task_id)
+        if (thread_store is not None and resolved_task_id)
+        else None
+    )
+    delegation = (
+        thread_store.get_delegation_by_child(resolved_task_id)
+        if (thread_store is not None and resolved_task_id)
+        else None
+    )
+    question_row = (
+        thread_store.get_question(resolved_question_id)
+        if (thread_store is not None and resolved_question_id)
+        else None
+    )
+
+    topology = record.topology if record is not None else DEFAULT_THREAD_TOPOLOGY
+    if record is None and delegation is not None and thread_store is not None:
+        parent_rec = thread_store.get(delegation.parent_task_id)
+        if parent_rec is not None:
+            topology = parent_rec.topology
+
+    norm_receiver_role = "lead" if str(receiver_role or "").strip().lower() == "lead" else "worker"
+    edge = _classify_inbound_agent_edge(
+        kind=kind,
+        sender_role=sender_role,
+        sender_agent_id=sender_agent_id,
+        receiver_agent_id=receiver_agent_id,
+        receiver_role=norm_receiver_role,
+        record=record,
+        delegation=delegation,
+        question_row=question_row,
+        team_custody_repo=team_custody_repo,
+        team_id=team_id,
+        task_id=resolved_task_id,
+    )
+
+    active_topology = effective_step2_topology(topology, logger=logger, task_id=resolved_task_id)
+    if not edge_allowed(kind, active_topology, sender_role, edge, given_by_person=False):
+        (logger or _LOGGER).warning(
+            "Agent refused inbound protocol 1 frame because topology does not allow this edge (Layer 3). "
+            "event=protocol1_inbound_topology_refused receiver_agent_id=%s receiver_role=%s "
+            "sender_agent_id=%s sender_role=%s kind=%s edge=%s topology=%s task_id=%s message_id=%s",
+            receiver_agent_id,
+            norm_receiver_role,
+            sender_agent_id or "-",
+            sender_role,
+            kind,
+            edge,
+            active_topology,
+            resolved_task_id or "-",
+            verified.frame.message_id,
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=resolved_task_id)
+
+    return RoutingDecision(
+        kind=kind,
+        routing_rule=KINDS[kind].routing,
+        edge=edge,
+        topology=active_topology,
+        sender_role=sender_role,
+    )
+
+
+def _classify_inbound_agent_edge(
+    *,
+    kind: str,
+    sender_role: str,
+    sender_agent_id: str,
+    receiver_agent_id: str,
+    receiver_role: str,
+    record: Optional[TaskThreadRecord],
+    delegation: Any,
+    question_row: Any,
+    team_custody_repo: Any,
+    team_id: Optional[str],
+    task_id: Optional[str],
+) -> str:
+    if kind == "task.request":
+        return DOWN if sender_role == "lead" else "sideways"
+
+    if _is_upward_requester_kind(kind) or kind == "task.question":
+        if delegation is not None:
+            return "up"
+        if receiver_role == "lead":
+            # Lead receiving a worker result/report/question for a task delegated by this lead
+            # (or an earlier lead it replaced); holder/delegation authorization still runs next.
+            return "up"
+        if team_custody_repo is not None and team_id and task_id:
+            custody_row = team_custody_repo.get(team_id, task_id)
+            if (
+                custody_row is not None
+                and custody_row.requester_target == "agent"
+                and custody_row.requester_id == receiver_agent_id
+            ):
+                return "up"
+        return "sideways"
+
+    if kind == "task.answer":
+        if (
+            question_row is not None
+            and question_row.direction == "outbound"
+            and question_row.peer_target == "agent"
+            and question_row.peer_id == sender_agent_id
+        ):
+            return DOWN if sender_role == "lead" else "up"
+        if (
+            record is not None
+            and record.requester_target == "agent"
+            and record.requester_id == sender_agent_id
+        ):
+            return DOWN
+        if sender_role == "lead":
+            return DOWN
+        return "sideways"
+
+    if _is_downward_control_kind(kind):
+        if (
+            record is not None
+            and record.requester_target == "agent"
+            and record.requester_id == sender_agent_id
+        ):
+            return DOWN
+        if team_custody_repo is not None and team_id and task_id:
+            custody_row = team_custody_repo.get(team_id, task_id)
+            if (
+                custody_row is not None
+                and custody_row.requester_target == "agent"
+                and custody_row.requester_id == sender_agent_id
+            ):
+                return DOWN
+        if sender_role == "lead":
+            return DOWN
+        return "sideways"
+
+    return "sideways"
+
+
+async def enforce_inbound_topology_on_gateway(
+    *,
+    verified: VerifiedFrame,
+    kind: str,
+    task_id: Optional[str] = None,
+    team_view_tasks: Any = None,
+    is_gateway_request: Optional[Callable[[str], bool]] = None,
+    is_registered_scheduled_target: Optional[Callable[[Optional[str], Optional[str]], bool]] = None,
+    logger: Optional[logging.Logger] = None,
+) -> Optional[RoutingDecision]:
+    """Layer 3 receive-side topology guard at the gateway edge queue (11A.2, C02, C04).
+
+    - Lead frames on edge ``person`` are validated against ``KINDS[kind].topology_edges``.
+    - Worker frames on edge ``person`` are allowed ONLY for direct person-given work output
+      (``task.result``, ``person.notify``) where verified team-view task metadata confirms a
+      root task held directly by the sender (with direct KV refresh on cache miss, and
+      ``DeferDelivery`` if a scheduled run's task entry has not arrived yet).
+    - Disallowed worker -> person frames (e.g. delegated worker ``task.result``, ``person.notify``,
+      ``task.question``, ``credential.form.request``, ``tool.setup.request``) are refused with
+      ``DeliveryRefused('edge_not_allowed')``.
+    """
+
+    if kind not in KINDS or KINDS[kind].topology_edges == (NOT_CHECKED,):
+        return None
+    sender_role = await _resolve_verified_sender_role_with_refresh(
+        verified,
+        team_view_reader=team_view_tasks,
+        logger=logger,
+    )
+    if sender_role in _SERVICE_SENDER_ROLES:
+        return None
+    sender_agent = getattr(verified.frame.issuer, "agent", None)
+    sender_agent_id = str(sender_agent).strip() if isinstance(sender_agent, str) and sender_agent.strip() else ""
+    if sender_role == "unknown":
+        (logger or _LOGGER).warning(
+            "Gateway deferred inbound protocol 1 frame because verified sender role is unavailable (C02/C14). "
+            "event=gateway_inbound_topology_deferred sender_agent_id=%s kind=%s task_id=%s message_id=%s",
+            sender_agent_id or "-",
+            kind,
+            task_id or "-",
+            verified.frame.message_id,
+        )
+        raise DeferDelivery(
+            delay_seconds=0.5,
+            reason=f"gateway_topology_sender_role_unavailable:{kind}:{sender_agent_id or 'unknown'}",
+        )
+
+    body = verified.raw.get("body")
+    body_map: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    resolved_task_id = task_id or _extract_task_id_from_body(body_map)
+
+    given_by_person = False
+    if sender_role == "worker" and kind in _DIRECT_PERSON_OUTPUT_KINDS:
+        given_by_person = await _gateway_worker_given_by_person(
+            verified=verified,
+            body=body_map,
+            sender_agent_id=sender_agent_id,
+            task_id=resolved_task_id,
+            team_view_tasks=team_view_tasks,
+            is_gateway_request=is_gateway_request,
+            is_registered_scheduled_target=is_registered_scheduled_target,
+            logger=logger,
+        )
+
+    active_topology = DEFAULT_THREAD_TOPOLOGY
+    if not edge_allowed(kind, active_topology, sender_role, PERSON, given_by_person=given_by_person):
+        (logger or _LOGGER).warning(
+            "Gateway refused inbound protocol 1 frame because topology does not allow this edge (Layer 3). "
+            "event=gateway_inbound_topology_refused sender_agent_id=%s sender_role=%s kind=%s "
+            "edge=person given_by_person=%s topology=%s task_id=%s message_id=%s",
+            sender_agent_id or "-",
+            sender_role,
+            kind,
+            given_by_person,
+            active_topology,
+            resolved_task_id or "-",
+            verified.frame.message_id,
+        )
+        raise DeliveryRefused("edge_not_allowed", task_id=resolved_task_id)
+
+    return RoutingDecision(
+        kind=kind,
+        routing_rule=KINDS[kind].routing,
+        edge=PERSON,
+        topology=active_topology,
+        sender_role=sender_role,
+        given_by_person=given_by_person,
+    )
+
+
+async def _gateway_worker_given_by_person(
+    *,
+    verified: VerifiedFrame,
+    body: Mapping[str, Any],
+    sender_agent_id: str,
+    task_id: Optional[str],
+    team_view_tasks: Any,
+    is_gateway_request: Optional[Callable[[str], bool]] = None,
+    is_registered_scheduled_target: Optional[Callable[[Optional[str], Optional[str]], bool]] = None,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """Verify whether a worker's output to the gateway is direct person-given work (C02, C04)."""
+
+    # Workers may never broadcast administrator notices, even during a scheduled run.
+    recipient = body.get("recipient")
+    if isinstance(recipient, Mapping) and str(recipient.get("type") or "").strip() == "administrators":
+        return False
+    # A task registered as a gateway-originated interactive request is never a worker's direct scheduled run.
+    if task_id and callable(is_gateway_request) and is_gateway_request(task_id):
+        return False
+
+    authority = getattr(verified, "authority", None)
+    token = getattr(authority, "token", None) if authority is not None else None
+    raw_sched = getattr(token, "schedule_id", None) if token is not None else None
+    has_schedule_id = isinstance(raw_sched, str) and bool(raw_sched.strip())
+    bound_to = getattr(token, "bound_to", None) if token is not None else None
+    bound_id = str(getattr(bound_to, "id", "") or "").strip() if bound_to is not None else ""
+    delivery_ref = (
+        str(recipient.get("delivery_ref") or "").strip()
+        if isinstance(recipient, Mapping)
+        else str(body.get("delivery_ref") or "").strip()
+    ) or None
+    raw_conv = body.get("conversation_id")
+    conv_id = str(raw_conv).strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
+    targets_registered_schedule = bool(
+        delivery_ref
+        and callable(is_registered_scheduled_target)
+        and is_registered_scheduled_target(delivery_ref, conv_id)
+    )
+
+    if team_view_tasks is not None and task_id:
+        lookup = getattr(team_view_tasks, "lookup_task", None)
+        tv_task = None
+        if callable(lookup):
+            res = lookup(task_id, refresh=True)
+            tv_task = await res if inspect.isawaitable(res) else res
+        if tv_task is not None:
+            is_root = str(getattr(tv_task, "task_id", "")) == str(getattr(tv_task, "request_id", ""))
+            is_holder = str(getattr(tv_task, "holder", "") or "") == sender_agent_id
+            requester = str(getattr(tv_task, "requester", "") or "").strip()
+            requester_is_agent = _read_roster_entry(team_view_tasks, requester) is not None
+            return bool(is_root and is_holder and not requester_is_agent)
+        if has_schedule_id or targets_registered_schedule:
+            # C02: fast schedule run finished before UA1_TEAM_VIEW task entry caught up — defer cleanly!
+            # (Note: task.result to edge carries no authority token on the wire, so a registered
+            # scheduled delivery_ref is the cold-cache signal for task.result.)
+            (logger or _LOGGER).info(
+                "Gateway deferred worker output for scheduled run while team-view task entry is cold (C02). "
+                "event=gateway_topology_task_view_cold sender_agent_id=%s task_id=%s schedule_id=%s "
+                "registered_scheduled_target=%s",
+                sender_agent_id,
+                task_id,
+                raw_sched or "-",
+                targets_registered_schedule,
+            )
+            raise DeferDelivery(
+                delay_seconds=0.5,
+                reason=f"gateway_topology_task_view_cold:{task_id}",
+            )
+        return False
+
+    # No team_view_tasks attached (or task_id omitted on person.notify): rely strictly on signed
+    # schedule authority bound to this root task, or a registered gateway_scheduled_targets ref
+    # when team_view_tasks is inactive.
+    if has_schedule_id and task_id and (not bound_id or bound_id == task_id):
+        return True
+    if has_schedule_id and not task_id:
+        return True
+    if team_view_tasks is None and targets_registered_schedule:
+        return True
+    return False
+
+
+def check_task_probe_topology(
+    *,
+    verified: VerifiedFrame,
+    is_requester: bool,
+    topology: str = DEFAULT_THREAD_TOPOLOGY,
+    task_id: Optional[str] = None,
+    logger: Optional[logging.Logger] = None,
+) -> bool:
+    """Layer 3 check for ``task.probe`` preserving ``REQUESTER_KINDS`` fixed rule 1 (11A.2)."""
+
+    sender_role = verified_sender_role_from_frame(verified)
+    if sender_role in _SERVICE_SENDER_ROLES:
+        return True
+    if sender_role == "unknown":
+        return False
+    active_topology = effective_step2_topology(topology, logger=logger, task_id=task_id)
+    edge = DOWN if is_requester else "sideways"
+    return edge_allowed("task.probe", active_topology, sender_role, edge, given_by_person=False)
+
+
+__all__ = [
+    "DEFAULT_THREAD_TOPOLOGY",
+    "KINDS",
+    "REQUESTER_KINDS",
+    "RoutingDecision",
+    "TOPOLOGIES",
+    "TopologyEdgeNotAllowedError",
+    "check_task_probe_topology",
+    "classify_outbound_publish",
+    "enforce_inbound_topology_on_agent",
+    "enforce_inbound_topology_on_gateway",
+    "enforce_outbound_topology",
+    "load_topology_contact_texts",
+    "render_topology_contact_paragraph",
+    "resolve_rule_target",
+]

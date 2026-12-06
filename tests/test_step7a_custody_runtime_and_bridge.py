@@ -3204,7 +3204,27 @@ async def test_f19_delegated_blob_offloading_respects_utf8_byte_budget_on_reques
     restored_instr, _ = await decode_root_request_blob(blob_store, req_blob_ref)  # type: ignore[arg-type]
     assert restored_instr == heavy_utf8_text
 
-    # 2. Delegated task.result offloads to outcome.answer.text_file blob and round-trips!
+    # 2. Delegated task.result (from worker back up to lead) offloads to outcome.answer.text_file blob and round-trips!
+    worker_id = env["worker"]
+    worker_outbox = Protocol1DurableOutbox(
+        repository=outbox_repo,
+        js=_CaptureJS(),
+        identity_provider=lambda: worker_id,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        clock=clock,
+    )
+    worker_bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="worker_1",
+        agent_role="worker",
+        outbox=worker_outbox,
+        replay_ledger=Protocol1ReplayLedger(storage, receiver_scope=f"worker:{TEAM}:worker_1"),
+        identity_provider=lambda: worker_id,
+        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
+        blob_store=blob_store,  # type: ignore[arg-type]
+        owns_outbox_drainer=False,
+        clock=clock,
+    )
     published.clear()
     res_task = Task(
         task_id="task_f19_res",
@@ -3214,9 +3234,9 @@ async def test_f19_delegated_blob_offloading_respects_utf8_byte_budget_on_reques
         task_state=[(ProgressState.COMPLETED, format_timestamp(clock.now))],
         answer=TaskAnswer(answer=heavy_utf8_text),
     )
-    await bridge.send_delegated_task_result(
+    await worker_bridge.send_delegated_task_result(
         task=res_task,
-        requester_agent_id="worker_1",
+        requester_agent_id=lead_agent,
         custody_version=1,
         authority=auth,
     )

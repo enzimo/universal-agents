@@ -1662,6 +1662,9 @@ class AgentProtocol1WorkBridge:
         allowed_topologies: Sequence[str] = ("hub_and_spoke",),
         allowed_topologies_provider: Optional[Callable[[], Sequence[str]]] = None,
         runtime_state_store: Optional[Any] = None,
+        team_view_reader: Optional[Any] = None,
+        team_view_reader_provider: Optional[Callable[[], Any]] = None,
+        task_info_lookup: Optional[Callable[[str], Any]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -1735,8 +1738,179 @@ class AgentProtocol1WorkBridge:
         self._allowed_topologies_provider = allowed_topologies_provider
         self._logged_topology_provider_errors: set[str] = set()
         self._runtime_state_store = runtime_state_store
+        self._team_view_reader = team_view_reader
+        self._team_view_reader_provider = team_view_reader_provider
+        self._task_info_lookup = task_info_lookup
         self._clock = clock
         self._logger = logger
+
+    def _current_team_view_reader(self) -> Any:
+        if self._team_view_reader is not None:
+            return self._team_view_reader
+        if self._team_view_reader_provider is not None:
+            try:
+                return self._team_view_reader_provider()
+            except Exception:
+                return None
+        return None
+
+    def _thread_record_store(self) -> Any:
+        if self._runtime_state_store is None or not hasattr(
+            self._runtime_state_store, "get_task_thread_record"
+        ):
+            return None
+        from custom_agents.thread_records import ThreadRecordStore
+
+        return ThreadRecordStore(
+            self._runtime_state_store,
+            team_id=self.team_id,
+            owner_agent_id=self.agent_id,
+        )
+
+    def _self_topology_role(self) -> str:
+        """Resolve this bridge's own verified topology role ('lead' or 'worker', fail-closed to 'worker')."""
+
+        explicit = str(self._agent_role or "").strip().lower()
+        if explicit in {"lead", "worker"}:
+            return explicit
+        try:
+            identity = self._identity_provider()
+        except Exception:
+            identity = None
+        cert = getattr(identity, "certificate", None) if identity is not None else None
+        cert_roles = frozenset(getattr(cert, "roles", ()) or ()) if cert is not None else frozenset()
+        if "lead_host" in cert_roles:
+            return "lead"
+        if "worker_host" in cert_roles:
+            return "worker"
+        reader = self._current_team_view_reader()
+        if reader is not None and hasattr(reader, "roster_agent"):
+            try:
+                entry = reader.roster_agent(self.agent_id)
+                role = str(getattr(entry, "role", "") or "").strip().lower()
+                if role in {"lead", "worker"}:
+                    return role
+            except Exception:
+                pass
+        return "worker"
+
+    def _enforce_outbound_before_publish(
+        self,
+        *,
+        kind: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Single Layer 2 send-side topology gate covering every bridge publish site (C03)."""
+
+        if not agent:
+            return
+        from custom_agents.protocol1_routing import (
+            classify_outbound_publish,
+            enforce_outbound_topology,
+        )
+
+        sender_role = self._self_topology_role()
+        decision = classify_outbound_publish(
+            kind=kind,
+            sender_role=sender_role,
+            audience=audience,
+            body=body,
+            correlation=correlation,
+            thread_store=self._thread_record_store(),
+            team_view_reader=self._current_team_view_reader(),
+            task_info_lookup=self._task_info_lookup,
+            team_id=self.team_id,
+        )
+        task_id = str(body.get("task_id") or body.get("source_task_id") or "").strip() or None
+        enforce_outbound_topology(
+            decision,
+            sender_id=agent,
+            task_id=task_id,
+            logger=self._logger,
+        )
+
+    async def _enqueue_and_publish_checked(
+        self,
+        *,
+        kind: str,
+        team: str,
+        body: Mapping[str, Any],
+        audience: Mapping[str, Any],
+        agent: Optional[str] = None,
+        correlation: Optional[Mapping[str, Any]] = None,
+        **kwargs: Any,
+    ) -> PublishAttemptResult:
+        """Checked wrapper around ``self._outbox.enqueue_and_publish`` enforcing Layer 2 (C03)."""
+
+        self._enforce_outbound_before_publish(
+            kind=kind,
+            body=body,
+            audience=audience,
+            agent=agent,
+            correlation=correlation,
+        )
+        return await self._outbox.enqueue_and_publish(
+            kind=kind,
+            team=team,
+            body=body,
+            audience=audience,
+            agent=agent,
+            correlation=correlation,
+            **kwargs,
+        )
+
+    async def _publish_or_enqueue_idempotent_checked(
+        self,
+        *,
+        kind: str,
+        idempotency_key: str,
+        build_entry: Callable[[], Awaitable[Any]],
+        **kwargs: Any,
+    ) -> PublishAttemptResult:
+        """Checked wrapper around ``self._outbox.publish_or_enqueue_idempotent`` enforcing Layer 2 (C03)."""
+
+        async def _checked_build_entry() -> Any:
+            built = await build_entry()
+            self._enforce_outbound_before_publish(
+                kind=kind,
+                body=built.body,
+                audience=built.audience,
+                agent=built.agent,
+                correlation=built.correlation,
+            )
+            return built
+
+        return await self._outbox.publish_or_enqueue_idempotent(
+            kind=kind,
+            idempotency_key=idempotency_key,
+            build_entry=_checked_build_entry,
+            **kwargs,
+        )
+
+    async def _enforce_inbound_topology(self, delivery: DurableDelivery) -> None:
+        """Layer 3 receive-side topology guard across inbox, pool, and control deliveries (11A.2, C02)."""
+
+        from custom_agents.protocol1_routing import enforce_inbound_topology_on_agent
+
+        receiver_role = (
+            "lead"
+            if str(self._agent_role or "").strip().lower() == "lead"
+            else "worker"
+        )
+        await enforce_inbound_topology_on_agent(
+            verified=delivery.verified,
+            kind=delivery.verified.frame.kind,
+            receiver_agent_id=self.agent_id,
+            receiver_role=receiver_role,
+            thread_store=self._thread_record_store(),
+            team_view_reader=self._current_team_view_reader(),
+            team_custody_repo=self.team_custody_repo,
+            team_id=self.team_id,
+            logger=self._logger,
+        )
 
     def _current_allowed_topologies(self) -> tuple[str, ...]:
         if self._allowed_topologies_provider is not None:
@@ -1857,6 +2031,7 @@ class AgentProtocol1WorkBridge:
                 delivery.verified.frame.message_id,
             )
             raise DeliveryRefused("task_unknown")
+        await self._enforce_inbound_topology(delivery)
         return await self._handle_task_request(delivery, from_pool=True)
 
     async def handle_inbox_delivery(
@@ -1868,6 +2043,7 @@ class AgentProtocol1WorkBridge:
         """Admit one verified protocol 1 frame from ``agent~<agent>`` (or a taken-over gone lead)."""
 
         kind = delivery.verified.frame.kind
+        await self._enforce_inbound_topology(delivery)
         if kind == "task.request":
             return await self._handle_task_request(
                 delivery,
@@ -1919,6 +2095,7 @@ class AgentProtocol1WorkBridge:
             control_handler = self._on_control_delivery
             return await self._invoke_on_agent_loop(lambda: control_handler(delivery))
         kind = delivery.verified.frame.kind
+        await self._enforce_inbound_topology(delivery)
         if kind == "custody.confirmed":
             connection_class = self._host_connection_class()
             decoded_confirmed = decode_custody_confirmed(
@@ -2669,13 +2846,13 @@ class AgentProtocol1WorkBridge:
 
         if state != ProgressState.PAUSED:
             idem_key = idempotency_key("task.result", task.task_id, self.agent_id, custody_token, seq)
-            return await self._outbox.publish_or_enqueue_idempotent(
+            return await self._publish_or_enqueue_idempotent_checked(
                 kind="task.result",
                 idempotency_key=idem_key,
                 build_entry=_build_entry,
             )
         built = await _build_entry()
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.result",
             team=built.team,
             body=built.body,
@@ -2714,7 +2891,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.question",
             team=self.team_id,
             body=body,
@@ -2818,7 +2995,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="person.notify",
             team=self.team_id,
             body=body,
@@ -2919,7 +3096,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="credential.form.request",
             team=self.team_id,
             body=body,
@@ -2968,7 +3145,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="tool.setup.request",
             team=self.team_id,
             body=body,
@@ -3086,7 +3263,7 @@ class AgentProtocol1WorkBridge:
         # Decision 43: pool primary frames carry NO authority token; copy_authority puts it on work.team only.
         primary_authority = None if target_kind == "pool" else authority
         copy_authority = authority if target_kind == "pool" else None
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.request",
             team=self.team_id,
             body=body,
@@ -3206,13 +3383,13 @@ class AgentProtocol1WorkBridge:
 
         if state != ProgressState.PAUSED:
             idem_key = idempotency_key("task.result", task.task_id, self.agent_id, custody_token, seq)
-            return await self._outbox.publish_or_enqueue_idempotent(
+            return await self._publish_or_enqueue_idempotent_checked(
                 kind="task.result",
                 idempotency_key=idem_key,
                 build_entry=_build_entry,
             )
         built = await _build_entry()
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.result",
             team=built.team,
             body=built.body,
@@ -3256,7 +3433,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.claimed",
             team=self.team_id,
             body=body,
@@ -3328,7 +3505,7 @@ class AgentProtocol1WorkBridge:
                     kind="task.claimed",
                     task_id=task_id,
                 )
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.handback",
             team=self.team_id,
             body=body,
@@ -3385,7 +3562,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.report",
             team=self.team_id,
             body=body,
@@ -3456,7 +3633,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.question",
             team=self.team_id,
             body=body,
@@ -3521,7 +3698,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_recipient,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.answer",
             team=self.team_id,
             body=body,
@@ -3571,7 +3748,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.progress",
             team=self.team_id,
             body=body,
@@ -3621,7 +3798,7 @@ class AgentProtocol1WorkBridge:
                 "target": "team_services",
                 "id": self.team_id,
             }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.stop",
             team=self.team_id,
             body=body,
@@ -3683,7 +3860,7 @@ class AgentProtocol1WorkBridge:
             "target": "agent",
             "id": cleaned_holder,
         }
-        return await self._outbox.enqueue_and_publish(
+        return await self._enqueue_and_publish_checked(
             kind="task.steer",
             team=self.team_id,
             body=body,
@@ -5192,6 +5369,9 @@ def create_agent_protocol1_work_bridge(
     allowed_topologies: Sequence[str] = ("hub_and_spoke",),
     allowed_topologies_provider: Optional[Callable[[], Sequence[str]]] = None,
     runtime_state_store: Optional[Any] = None,
+    team_view_reader: Optional[Any] = None,
+    team_view_reader_provider: Optional[Callable[[], Any]] = None,
+    task_info_lookup: Optional[Callable[[str], Any]] = None,
     clock: Callable[[], datetime] = utc_now,
     logger: logging.Logger = _LOGGER,
 ) -> AgentProtocol1WorkBridge:
@@ -5275,6 +5455,9 @@ def create_agent_protocol1_work_bridge(
         allowed_topologies=allowed_topologies,
         allowed_topologies_provider=allowed_topologies_provider,
         runtime_state_store=runtime_state_store,
+        team_view_reader=team_view_reader,
+        team_view_reader_provider=team_view_reader_provider,
+        task_info_lookup=task_info_lookup,
         clock=clock,
         logger=logger,
     )
@@ -7837,6 +8020,11 @@ def build_agent_protocol1_work_bridge(
                 return tuple(topo_entry.allowed)
         return configured_allowed_topologies
 
+    def _resolve_team_view_reader() -> Any:
+        from custom_agents.agent_requests import team_view
+
+        return team_view()
+
     bridge = create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
@@ -7886,6 +8074,8 @@ def build_agent_protocol1_work_bridge(
         allowed_topologies=configured_allowed_topologies,
         allowed_topologies_provider=_resolve_allowed_topologies,
         runtime_state_store=getattr(agent.task_manager, "runtime_state_store", None),
+        team_view_reader_provider=_resolve_team_view_reader,
+        task_info_lookup=getattr(agent.task_manager, "get_task_info", None),
         clock=clock,
         logger=agent_logger,
     )

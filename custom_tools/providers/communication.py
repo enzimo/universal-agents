@@ -522,12 +522,30 @@ def notify_user(
     )
 
     try:
+        from custom_agents.protocol1_routing import TopologyEdgeNotAllowedError
         from custom_agents.protocol1_work import send_agent_outbound
 
         _run_agent_coroutine(
             agent,
             send_agent_outbound(agent, message=envelope, routing_key=routing_key),
         )
+    except TopologyEdgeNotAllowedError as exc:
+        logger.warning(
+            "Refused notify_user in delegated work under %s topology (C05). "
+            "event=notify_user_topology_refused agent_id=%s task_id=%s edge=%s topology=%s",
+            exc.topology,
+            getattr(agent, "id", "-"),
+            source_task_id or "-",
+            exc.edge,
+            exc.topology,
+        )
+        return {
+            "status": "error",
+            "error": (
+                "You cannot contact the person directly in delegated work; "
+                "include this update in your task result or report it to your lead."
+            ),
+        }
     except Exception as exc:
         return {
             "status": "error",
