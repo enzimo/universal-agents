@@ -9382,6 +9382,89 @@ counters persist transactionally with task state and survive restarts and handba
   holder (or persists a pending withdrawal in `team_services_pending_access_withdrawals` to commit
   atomically when a handed-back or queued task is next claimed) plus `ledger.fact(access_decided)`
   to the lead. Lead-side callers live in `custom_agents.lead_request_controls`;
-  `pause_own_request` and `resume_own_request` are called from `control_task_queue`, while
-  `withdraw_request_access` has no production caller yet until Step 4/5 wires Protocol 1
-  `access.request` (and its `ledger.fact(access_requested)` updates).
+  `pause_own_request` and `resume_own_request` are called from `control_task_queue`, and
+  `withdraw_request_access` is exposed via `withdraw_access_request` (`fn:access_requests`,
+  wired end-to-end in Phase 4 Step 4).
+
+## Worker mediation, pass-by-reference content, wire access requests, and fixed-message schedules (Phase 4 Step 4)
+
+Phase 4 Step 4 completes the strict lead-mediated worker boundary, eliminates unnecessary model
+copy/relay turns, moves agent access requests and gateway review cards onto signed protocol 1
+frames, and adds zero-turn fixed-message reminders:
+
+- **Strict worker-to-lead boundary (delegated `notify_user` removal):**
+  `custom_tools.providers.notifications` removes `notify_user` from delegated-worker tool sets
+  (never advertised via `available_tools`, refused at runtime by `notify_user` itself if a
+  delegated worker invokes it). Workers communicate only with their delegating TeamLead through
+  typed `task.report` (`progress`, `finding`, `anomaly`, `intermediate`), `task.progress`,
+  `task.question` (with structured `purpose`: `input`, `scope`, `budget`, `coordination`,
+  `blocker`, `approval`), and `task.result` (carrying `UA1_BLOBS`-backed `artifacts`).
+- **Lead worker mediation, 1-turn question relay, and coordination waits (`custom_agents.worker_mediation`):**
+  Every worker need reaches the TeamLead with untrusted worker text isolated inside
+  `<<<BEGIN ...>>>` content fences plus trusted `WorkLedger` enrichment (active intent,
+  sibling subtask state, and task deadline). When a worker asks a question only the person can
+  answer, the lead relays it by short label (`relay_question_label` / `relays_question_id` on
+  `TaskQuery`) strictly to the root task's verified gateway person route (never back to a
+  worker), recording a durable relay wait keyed by `worker_task_id`. When the person's
+  `task.answer` (or `question.closed`) arrives at the lead, `AgentProtocol1WorkBridge`
+  intercepts it pre-turn (`try_forward_relayed_task_answer` /
+  `try_propagate_relayed_question_closed`), resolves the worker's live custody holder from
+  `team_services_task_custody`, and delivers the answer directly to the worker with zero extra
+  lead model turns. For `coordination` needs waiting on a sibling subtask, the lead can open a
+  durable `wait_for_subtask` coordination wait (`answer_on_subtask_ready`) that automatically
+  answers the waiting worker when the target subtask completes or fails.
+- **Pass-by-reference content & `work.root_request` (CG-4):**
+  Delegated `task.request` frames carry only a bounded delegation brief (`work.root_request`
+  with original request text/blob ref and explicit `forwarded_attachments` blob refs, capped at
+  20) — never full conversation transcripts or raw base64 payloads. Workers produce binary
+  outputs by uploading once to `UA1_BLOBS` and referencing them in `task.result.outcome.artifacts`.
+  The TeamLead can forward a completed subtask's answer and blob artifacts straight to the person
+  by short label (`forward_subtask` on `TaskResponseAction`, writing `forwarded_from_task_id`)
+  without rewriting text or re-uploading bytes; the gateway downloads and verifies SHA-256 once
+  before staging for channel delivery.
+- **Bounded `decisions_ahead` standing delegation rules (`team_services.custody`):**
+  On delegation, the TeamLead may attach at most 3 bounded standing rules
+  (`forward_result_to_person`, `forward_progress_to_person`, `on_blocker_pause_and_ask`)
+  persisted on `team_services_task_custody.decisions_ahead_json`. When the worker's matching
+  frame arrives at `team_services`, trusted code evaluates the rule without waking the lead:
+  `forward_result_to_person` / `forward_progress_to_person` forwards directly to the root
+  request's gateway edge and emits `ledger.fact(decision_ahead_used)` to the lead (never
+  duplicating edge-replying `schedule_run` frames, and clearing `decisions_ahead` on worker job
+  runs); `on_blocker_pause_and_ask` holds the blocker for lead review and notifies the lead.
+- **Wire `access.request`, `access.review`, `access.resolved`, `access.decision`, and `access.withdraw`:**
+  Agents submit access requests over signed protocol 1 `access.request` frames to `work.team`
+  (`AgentProtocol1WorkBridge.send_access_request` / `custom_tools.providers.access`, with
+  thread-safe cross-loop wakeup on `access.decision`). `team_services.access_requests`
+  (`TeamAccessRequestService`) evaluates Cedar via `AccessService`: if the lead's automatic
+  delegable grant covers the request, `team_services` hands it down immediately and replies with
+  `access.decision(handed_down)`; otherwise it persists the pending request (storing one-time
+  `action_digest` bindings per C02 so a one-time grant can only authorize the matching action
+  digest), pushes `access.review(state="open")` to the gateway edge so the person's Inbox
+  updates without polling, and records `ledger.fact(access_requested)` for the lead. When the
+  person decides in the Inbox, `assistant_gateway` sends signed `access.resolved` to
+  `work.team`, and `team_services.access_decisions` delivers `access.decision` to the requester,
+  `access.review(state="closed")` to the gateway edge, and `ledger.fact(access_decided)` to the
+  lead. A TeamLead can cancel a pending worker request via `withdraw_access_request`
+  (`access.withdraw` on `svc.team`), which delivers both `access.decision(withdrawn, by="lead")`
+  to the worker and `access.review(state="closed", reason="withdrawn")` to the gateway edge in
+  one outbox transaction. Refused one-time/denied actions are tracked per task under a lock on
+  `RuntimeAccess` and cleared only after end-of-task cleanup.
+- **Zero-turn `fixed_message` schedules (`team_services.fixed_message_runner`, B13):**
+  Plain scheduled reminders (`action_type="fixed_message"`, selectable in `schedule_message`
+  via `fixed_message_text`, `create_scheduled_job`, and the Settings → Tasks UI toggle) store
+  their fixed text and validated `person.notify` attachment specs on the schedule record.
+  `FixedMessageScheduleRunner` runs its own dedicated polling loop on `SchedulerOperations`
+  (woken immediately on `fixed_message` install/resume, independent of 30-minute permit
+  maintenance), claims due rows in SQLite/PostgreSQL (`exclude_schedule_ids` so a broken row
+  never starves healthy schedules), enqueues signed `person.notify` frames directly to the
+  gateway edge with `deduplicate_unsent=True` and deterministic `notice_id`s (deduplicated at
+  `assistant_gateway.protocol1_work._handle_person_notify` via `Protocol1ReplayLedger` if a
+  crash occurs between enqueue and `update_after_fire`), and advances the schedule with zero
+  agent turns. Toggling `fixed_message` <-> `agent_task` in Settings → Tasks preserves the
+  original `delivery_ref`.
+- **Verification:** Unit and integration suites cover every invariant (`tests/test_phase4_worker_mediation.py`,
+  `tests/test_phase4_pass_by_ref_content.py`, `tests/test_phase4_decisions_ahead.py`,
+  `tests/test_phase4_wire_access_requests.py`, `tests/test_phase4_fixed_message_schedules.py`),
+  and `tests/test_live_phase4_step4_mediation_and_access.py` exercises all four end-to-end
+  flows against a live operator-mode `nats-server v2.15.3` with `OBJ_UA1_BLOBS` and real
+  `ua-cedar-authorizer`.
