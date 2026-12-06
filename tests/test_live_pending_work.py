@@ -224,7 +224,7 @@ async def test_live_worker_dispatches_result_saved_during_empty_check(tmp_path, 
             release.set()
             if p1_handle is not None:
                 with contextlib.suppress(Exception):
-                    await p1_handle.close()
+                    await p1_handle.stop()
             agent.set_exit_flag()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(run, timeout=15)

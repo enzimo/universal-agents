@@ -81,6 +81,41 @@ from tests.protocol1_work_support import InMemoryProtocol1BlobStore
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 
 LOGGER = logging.getLogger(__name__)
+_LIVE_P1_VERIFIER: Any = None
+_LIVE_P1_VERIFIER_HANDLES: set[int] = set()
+
+
+def _acquire_live_authority_verifier(handle: Any) -> bool:
+    """Install the shared test authority verifier when none is active, refcounted across live handles."""
+
+    global _LIVE_P1_VERIFIER
+    from access_control.authority_verifier import get_process_verifier, set_process_verifier
+    from tests.broker_access_support import broker_authority_verifier
+
+    current = get_process_verifier()
+    if current is None:
+        verifier = broker_authority_verifier()
+        set_process_verifier(verifier)
+        _LIVE_P1_VERIFIER = verifier
+        _LIVE_P1_VERIFIER_HANDLES.add(id(handle))
+        return True
+    if _LIVE_P1_VERIFIER is not None and current is _LIVE_P1_VERIFIER:
+        _LIVE_P1_VERIFIER_HANDLES.add(id(handle))
+        return True
+    return False
+
+
+def _release_live_authority_verifier(handle: Any) -> None:
+    """Clear the process verifier installed by ``start_live_agent_protocol1_work`` when its last user stops."""
+
+    global _LIVE_P1_VERIFIER
+    from access_control.authority_verifier import get_process_verifier, set_process_verifier
+
+    _LIVE_P1_VERIFIER_HANDLES.discard(id(handle))
+    if not _LIVE_P1_VERIFIER_HANDLES and _LIVE_P1_VERIFIER is not None:
+        if get_process_verifier() is _LIVE_P1_VERIFIER:
+            set_process_verifier(None)
+        _LIVE_P1_VERIFIER = None
 
 
 def live_agent_identity(
@@ -354,6 +389,7 @@ class LiveAgentBridgeHandle:
     _sub: Any = None
     _extra_tasks: list[asyncio.Task[Any]] = field(default_factory=list)
     _extra_subs: list[Any] = field(default_factory=list)
+    _owns_verifier: bool = False
 
     async def stop(self) -> None:
         self._stop.set()
@@ -376,6 +412,9 @@ class LiveAgentBridgeHandle:
                 await sub.unsubscribe()
         self._sub = None
         self._extra_subs.clear()
+        if self._owns_verifier:
+            self._owns_verifier = False
+            _release_live_authority_verifier(self)
 
 
 @dataclass
@@ -1069,6 +1108,7 @@ async def start_live_agent_protocol1_work(
         identity=identity,
         blob_store=resolved_blobs,
     )
+    handle._owns_verifier = _acquire_live_authority_verifier(handle)
     if not (subscribe_inbox or subscribe_control or subscribe_pool):
         return handle
 
@@ -1223,11 +1263,15 @@ async def publish_live_protocol1_task_request(
     sender_identity: Optional[HostIdentity] = None,
     sender_agent: Optional[str] = None,
     schedule_id: Optional[str] = None,
+    replied_message: Optional[Any] = None,
+    request_id: Optional[str] = None,
 ) -> None:
     """Publish a real signed protocol 1 ``task.request`` onto live JetStream (with optional ``work.team`` copy)."""
 
+    from access_control.ownership import request_context_id
     from assistant_gateway.protocol1_work import build_task_request_body
     from custom_agents.protocol1_delegation import build_delegated_task_request_body
+    from custom_messages.enums import MessageMetaType
     from custom_transport.protocol1.authority_tokens import root_task_token
     from custom_transport.protocol1.durable_outbox import sign_durable_frame
     from tests.broker_access_support import broker_person_ref
@@ -1238,12 +1282,25 @@ async def publish_live_protocol1_task_request(
     broker_people_store().register(team_id, person_id, roles=("member",))
     person_ref = broker_person_ref(person_id)
     resolved_root = root_task_id or task_id
-    request_id = f"req_{resolved_root}"
+    if request_id is not None:
+        resolved_request_id = request_id
+    elif schedule_id is None and parent_task_id is None:
+        resolved_request_id = request_context_id(
+            Task(
+                task_id=task_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=instructions,
+                replied_message=replied_message,
+            ),
+            conversation_id=conversation_id,
+        )
+    else:
+        resolved_request_id = f"req_{resolved_root}"
     authority = root_task_token(
         token_issuer,
         team=team_id,
         root_task_id=resolved_root,
-        request_id=request_id,
+        request_id=resolved_request_id,
         person_ref=person_ref,
         schedule_id=schedule_id,
         issued=utc_now(),
@@ -1280,6 +1337,7 @@ async def publish_live_protocol1_task_request(
             origin=origin,
             time_zone=time_zone,
             parallel_thread=parallel_thread,
+            replied_message=replied_message,
         )
         body["target"] = {"kind": "agent", "id": manager_id}
         if reply_target and reply_target != "edge":
@@ -1288,18 +1346,6 @@ async def publish_live_protocol1_task_request(
             if body["work"].get("origin") == "person_request":
                 body["work"]["origin"] = "delegation"
     now = utc_now()
-    if copy_to_team:
-        copy_signed = sign_durable_frame(
-            identity=signer,
-            kind="task.request",
-            body=body,
-            audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "team_services", "id": team_id},
-            team=team_id,
-            agent=sender_agent,
-            authority=authority,
-            issued_at=now,
-        )
-        await js.publish(copy_signed.subject, copy_signed.frame_bytes, headers=copy_signed.headers)
     # Decision 43: pool task.request carries NO authority token; agent-targeted carries authority.
     primary_authority = None if target_kind == "pool" else authority
     primary_audience = {"installation": TEST_INSTALLATION, "team": team_id, "target": target_kind, "id": manager_id}
@@ -1313,6 +1359,19 @@ async def publish_live_protocol1_task_request(
         authority=primary_authority,
         issued_at=now,
     )
+    if copy_to_team:
+        copy_signed = sign_durable_frame(
+            identity=signer,
+            kind="task.request",
+            body=body,
+            audience={"installation": TEST_INSTALLATION, "team": team_id, "target": "team_services", "id": team_id},
+            team=team_id,
+            agent=sender_agent,
+            authority=authority,
+            causation_id=signed.message_id,
+            issued_at=now,
+        )
+        await js.publish(copy_signed.subject, copy_signed.frame_bytes, headers=copy_signed.headers)
     await js.publish(signed.subject, signed.frame_bytes, headers=signed.headers)
 
 
@@ -1330,7 +1389,10 @@ async def publish_live_protocol1_task_answer(
 ) -> None:
     """Publish a real signed protocol 1 ``task.answer`` from the test gateway onto live JetStream."""
 
+    from access_control.ownership import answer_context_id
     from assistant_gateway.protocol1_work import build_task_answer_body
+    from custom_messages.contracts.task_v1 import TaskQuery
+    from custom_messages.enums import MessageMetaType
     from custom_transport.protocol1.authority_tokens import root_task_token
     from custom_transport.protocol1.durable_outbox import sign_durable_frame
     from tests.broker_access_support import broker_person_ref
@@ -1338,11 +1400,19 @@ async def publish_live_protocol1_task_answer(
     identity = broker_gateway_identity(team_id)
     broker_people_store().register(team_id, person_id, roles=("member",))
     person_ref = broker_person_ref(person_id)
+    answer_req_id = answer_context_id(
+        TaskQuery(
+            task_query_id=question_id,
+            parent_task_id=task_id,
+            query_type=MessageMetaType.RESPONSE,
+            message=text,
+        )
+    )
     authority = root_task_token(
         identity,
         team=team_id,
         root_task_id=root_task_id,
-        request_id=f"req_{root_task_id}",
+        request_id=answer_req_id,
         person_ref=person_ref,
         issued=utc_now(),
     )
