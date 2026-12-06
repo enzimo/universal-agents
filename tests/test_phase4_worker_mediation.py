@@ -2528,11 +2528,15 @@ async def test_c48_handback_before_relay_link_and_immediate_coordination_answer_
 
 
 def test_c49_model_escalation_action_validates_question_purpose_and_blocks_setup() -> None:
-    """C49: ModelManagerEscalationAction validates question_purpose_type/details at parse time
-    and blocks model-supplied 'setup' or invalid detail keys before outbox dispatch."""
+    """C49 / C51: ModelManagerEscalationAction and ModelDelegateTaskAction validate
+    question_purpose_type/details at parse time and block model-supplied 'setup',
+    'recovery_checkpoint', 'type' overrides inside details, or invalid detail keys."""
     from pydantic import ValidationError
 
-    from custom_agents.structured_llm_messages import ModelManagerEscalationAction
+    from custom_agents.structured_llm_messages import (
+        ModelDelegateTaskAction,
+        ModelManagerEscalationAction,
+    )
 
     # Valid budget purpose passes Pydantic validation.
     ok = ModelManagerEscalationAction.model_validate(
@@ -2563,6 +2567,39 @@ def test_c49_model_escalation_action_validates_question_purpose_and_blocks_setup
                 },
             }
         )
+
+    # C51: A 'type' key inside question_purpose_details must NOT override question_purpose_type
+    # (neither 'setup' nor 'recovery_checkpoint'), for both ModelManagerEscalationAction and ModelDelegateTaskAction.
+    for bad_details in (
+        {"type": "setup", "service": "github", "need": "credentials"},
+        {"type": "recovery_checkpoint"},
+    ):
+        with pytest.raises(ValidationError, match="must not contain a 'type' key"):
+            ModelManagerEscalationAction.model_validate(
+                {
+                    "action_type": "manager_escalation",
+                    "task": {"problem_statement": "Sneaky override."},
+                    "escalation": {
+                        "escalation_type": "needs_user_input",
+                        "source_task_id": "sub-c51",
+                        "question_purpose_type": "scope",
+                        "question_purpose_details": bad_details,
+                    },
+                }
+            )
+        with pytest.raises(ValidationError, match="must not contain a 'type' key"):
+            ModelDelegateTaskAction.model_validate(
+                {
+                    "action_type": "delegate_task",
+                    "task": {"problem_statement": "Sneaky delegate override."},
+                    "manager_escalation": {
+                        "escalation_type": "needs_user_input",
+                        "source_task_id": "sub-c51",
+                        "question_purpose_type": "scope",
+                        "question_purpose_details": bad_details,
+                    },
+                }
+            )
 
     # Extra/unknown purpose detail key (e.g. 'deadline') fails at action validation time.
     with pytest.raises(ValidationError):

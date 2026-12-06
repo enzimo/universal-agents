@@ -1089,12 +1089,16 @@ def build_escalation_task_question_body(
         else True
     )
     if explicit_purpose_type:
+        if "type" in purpose_details:
+            raise ValueError(
+                "question_purpose_details must not contain a 'type' key; set question_purpose_type instead."
+            )
         if explicit_purpose_type not in MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES:
             raise ValueError(
                 f"Unsupported escalation question_purpose_type {explicit_purpose_type!r}; "
                 f"allowed worker need types: {sorted(MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES)}."
             )
-        purpose = {"type": explicit_purpose_type, **purpose_details}
+        purpose = {**purpose_details, "type": explicit_purpose_type}
         if explicit_purpose_type == "input":
             purpose.setdefault("allow_free_text", allow_free_text)
             encoded_choices = _encode_escalation_choices(escalation.choices)
@@ -1141,6 +1145,13 @@ def build_escalation_task_question_body(
         resolved_can_answer = "person"
     else:
         resolved_can_answer = "lead"
+
+    final_purpose_type = str(purpose.get("type") or "").strip()
+    if final_purpose_type not in MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES:
+        raise ValueError(
+            f"Unsupported escalation purpose type {final_purpose_type!r}; "
+            f"allowed worker need types: {sorted(MODEL_ALLOWED_ESCALATION_PURPOSE_TYPES)}."
+        )
 
     return build_worker_need_question_body(
         question_id=question_id.strip(),
