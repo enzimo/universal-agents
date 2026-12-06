@@ -1971,6 +1971,7 @@ class TeamCustodyRepository:
                             WHERE team_id = {p} AND task_id = {p}""",
                         (STATE_EXPIRED_UNSENT, new_seq, now_text, now_text, now_text, team_id, task_id),
                     )
+                    self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
                 else:
                     conn.execute(
                         f"""UPDATE {TEAM_CUSTODY_TABLE}
@@ -2668,6 +2669,7 @@ class TeamCustodyRepository:
                         WHERE team_id = {p} AND task_id = {p}""",
                     (STATE_REJECTED, _iso_utc(delete_after), now_text, now_text, team_id, task_id),
                 )
+            self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
             updated = self._select_one(conn, team_id, task_id)
             assert updated is not None
             outbox_entry = (
@@ -2988,6 +2990,7 @@ class TeamCustodyRepository:
                         task_id,
                     ),
                 )
+                self._delete_pending_access_withdrawals_on_conn(conn, team_id, task_id)
                 updated = self._select_one(conn, team_id, task_id)
                 conn.commit()
                 return CustodyTransitionResult(True, updated, None, status)

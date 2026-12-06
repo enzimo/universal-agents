@@ -1191,3 +1191,55 @@ async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and
     assert pruned == 1
     assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c39-sweep") == []
     assert "team_pending_access_withdrawals_pruned" in caplog.text
+
+    # 4. C40: Lazy copy_expired branch inside process_claim deletes pending withdrawal atomically!
+    custody_repo.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM_EX,
+            task_id="child-c40-exp",
+            root_task_id="root-c39-a",
+            parent_task_id="root-c39-a",
+            request_id="cust-c39-a",
+            task_number=3,
+            origin="agent",
+            requester_target="agent",
+            requester_id="lead-1",
+            target_kind="pool",
+            target_id="ResearchAgent",
+            dispatch_message_id=_uuid7_like(),
+            person_ref="pref-a",
+            schedule_id=None,
+            objective_id=None,
+            delivery_ref=None,
+            conversation_id="conv-1",
+            copy_expires_at=now - timedelta(minutes=5),
+            authority_token=None,
+            now=now - timedelta(minutes=10),
+        )
+    )
+    assert (
+        custody_repo.record_pending_access_withdrawal(
+            team_id=TEAM_EX,
+            access_request_id="areq-c40-exp",
+            task_id="child-c40-exp",
+            lead_agent_id="lead-1",
+            now=now,
+        )
+        is None
+    )
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c40-exp") == ["areq-c40-exp"]
+    exp_outcome = custody_repo.process_claim(
+        team_id=TEAM_EX,
+        task_id="child-c40-exp",
+        claimant_agent_id="worker-late",
+        claimant_runtime_id="rt-worker-late",
+        claimant_agent_type="ResearchAgent",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"ResearchAgent"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    assert exp_outcome.decision == "withdrawn"
+    assert exp_outcome.reason == "copy_expired_unsent"
+    assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c40-exp") == []
