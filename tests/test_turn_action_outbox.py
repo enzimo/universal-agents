@@ -236,13 +236,17 @@ async def test_setup_pages_for_delegated_work_route_to_the_configured_gateway(tm
 def test_raw_messages_cannot_carry_tool_setup_requests() -> None:
     from pydantic import ValidationError
 
-    from custom_agents.structured_llm_messages import StructuredLLMResponse
+    import custom_agents.structured_llm_messages as slm
+    from custom_agents.structured_llm_messages import StructuredAgentTurnDecision
 
     # Setup requests and results are runtime-owned: only set_up_tools (trusted
-    # code) sends a request, and only the gateway sends results.
+    # code) sends a request, only the gateway sends results, and raw send_message
+    # / StructuredLLMResponse are deleted (A4).
+    assert not hasattr(slm, "StructuredLLMResponse")
+    assert not hasattr(slm, "SendMessageAction")
     with pytest.raises(ValidationError):
-        StructuredLLMResponse.model_validate(
-            {"selected_message_type": "ToolSetupRequestV1", "tool_setup_request": {}}
+        StructuredAgentTurnDecision.model_validate(
+            {"actions": [{"action_type": "send_message", "message": {"selected_message_type": "ToolSetupRequestV1"}}]}
         )
 
 
@@ -446,13 +450,10 @@ def test_task_manager_marks_live_stale_dispatching_action_due_for_retry(
         "task_parent",
         [
             {
-                "action_type": "send_message",
+                "action_type": "noop",
                 "action": {
-                    "action_type": "send_message",
-                    "message": {
-                        "selected_message_type": "NoOpMessage",
-                        "no_op_message": {"info_message": "noop"},
-                    },
+                    "action_type": "noop",
+                    "reason": "noop",
                 },
                 "recoverability": "automatic_retry",
             }

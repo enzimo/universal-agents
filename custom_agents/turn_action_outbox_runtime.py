@@ -44,9 +44,7 @@ from custom_agents.structured_llm_messages import (
     NoOpAction,
     ScheduleMessageAction,
     SecureCredentialCollectionAction,
-    SendMessageAction,
     SignupAutomationAction,
-    StructuredLLMResponse,
     StructuredAgentTurnDecision,
     StructuredScheduledMessagePayload,
     StructuredTaskPayload,
@@ -214,8 +212,6 @@ def _comms_message_from_turn_action(self, action: TurnAction) -> Optional[CommsM
         return CommsMessage(msg_content=action.secure_credential_collection_request)
     if isinstance(action, SignupAutomationAction):
         return CommsMessage(msg_content=action.signup_automation_request)
-    if isinstance(action, SendMessageAction):
-        return action.message.to_comms_message()
     return None
 
 
@@ -859,37 +855,30 @@ def _turn_decision_from_comms_message(
                 )
             ]
         )
-    if payload.__class__.__name__ == "AgentCreationRequest":
-        raise RuntimeError("Unsupported final LLM message type AgentCreationRequest")
-    payload_field_by_name = {
-        "AgentStatus": "agent_status",
-        "ControlInstruction": "control_instruction",
-        "NoOpMessage": "no_op_message",
-        "SecureCredentialCollectionRequest": "secure_credential_collection_request",
-        "SecureCredentialCollectionResult": "secure_credential_collection_result",
-        "SignupAutomationRequest": "signup_automation_request",
-        "SignupAutomationResult": "signup_automation_result",
-        "SystemStatusMessage": "system_status_message",
-    }
-    payload_name = payload.__class__.__name__
-    payload_field = payload_field_by_name.get(payload_name)
-    if payload_field is None:
+    if isinstance(payload, SecureCredentialCollectionRequest):
         return StructuredAgentTurnDecision(
             actions=[
-                NoOpAction(
-                    reason=(
-                        f"Unsupported runtime payload {payload_name} could not be converted "
-                        "into a turn action."
-                    )
+                SecureCredentialCollectionAction(
+                    secure_credential_collection_request=payload
                 )
             ]
         )
+    if isinstance(payload, SignupAutomationRequest):
+        return StructuredAgentTurnDecision(
+            actions=[SignupAutomationAction(signup_automation_request=payload)]
+        )
+    if payload.__class__.__name__ == "NoOpMessage":
+        reason = str(getattr(payload, "info_message", "") or "").strip() or "No runtime action requested."
+        return StructuredAgentTurnDecision(actions=[NoOpAction(reason=reason)])
+    if payload.__class__.__name__ == "AgentCreationRequest":
+        raise RuntimeError("Unsupported final LLM message type AgentCreationRequest")
+    payload_name = payload.__class__.__name__
     return StructuredAgentTurnDecision(
         actions=[
-            SendMessageAction(
-                message=StructuredLLMResponse(
-                    selected_message_type=payload_name,
-                    **{payload_field: payload},
+            NoOpAction(
+                reason=(
+                    f"Unsupported runtime payload {payload_name} could not be converted "
+                    "into a turn action."
                 )
             )
         ]

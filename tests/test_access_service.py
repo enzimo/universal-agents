@@ -524,7 +524,7 @@ def test_standard_grants_cover_each_roles_own_tools(world):
     service, _clock = world
     service.agent_role_of = agent_role_resolver("TeamArchitect")
     memory = AgentPrincipal("agent_mem", "MemReviewAgent", "system", TEAM)
-    send = service.catalog.resolve_function("send_message")
+    send = service.catalog.resolve_function("notify_user")
     instantiate = service.catalog.resolve_function("instantiate_agent")
     review = service.catalog.resolve_function("list_pending_memory_review_jobs")
 
