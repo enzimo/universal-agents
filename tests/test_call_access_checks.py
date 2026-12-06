@@ -4644,7 +4644,7 @@ def test_validate_selected_tool_args_logs_unvalidated_fallback_and_pins_strands_
         )
 
     catalog = env.service.catalog
-    agent = SimpleNamespace(agent_id="worker-c11")
+    agent = env.make_agent(task_id="task-c12")
 
     # 2. selected_tool=None (direct/unit callers) falls back quietly without warning.
     with caplog.at_level(logging.WARNING, logger="custom_agents.call_access_checks"):
@@ -4672,7 +4672,7 @@ def test_validate_selected_tool_args_logs_unvalidated_fallback_and_pins_strands_
     missing_warnings = [r.getMessage() for r in caplog.records if "backing_check_input_unvalidated" in r.getMessage()]
     assert len(missing_warnings) == 1
     assert "function=exa_search" in missing_warnings[0]
-    assert "agent_id=worker-c11" in missing_warnings[0]
+    assert f"agent_id={agent.id}" in missing_warnings[0]
     assert "reason=missing_validator" in missing_warnings[0]
 
     # 4. Non-None selected_tool whose validator returns a non-Mapping logs a warning and falls back to raw args.
@@ -4690,5 +4690,5 @@ def test_validate_selected_tool_args_logs_unvalidated_fallback_and_pins_strands_
     non_map_warnings = [r.getMessage() for r in caplog.records if "backing_check_input_unvalidated" in r.getMessage()]
     assert len(non_map_warnings) == 1
     assert "function=exa_search" in non_map_warnings[0]
-    assert "agent_id=worker-c11" in non_map_warnings[0]
+    assert f"agent_id={agent.id}" in non_map_warnings[0]
     assert "reason=non_mapping_result" in non_map_warnings[0]

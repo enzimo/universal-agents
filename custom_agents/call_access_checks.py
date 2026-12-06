@@ -1011,7 +1011,7 @@ def _validate_selected_tool_args(
             "falling back to raw arguments. event=backing_check_input_unvalidated "
             "function=%s agent_id=%s tool_type=%s reason=missing_validator",
             function,
-            getattr(agent, "agent_id", None) or "-",
+            getattr(agent, "id", None) or "-",
             type(selected_tool).__name__,
         )
         return True, args
@@ -1027,7 +1027,7 @@ def _validate_selected_tool_args(
         "function=%s agent_id=%s tool_type=%s reason=non_mapping_result",
         type(validated).__name__,
         function,
-        getattr(agent, "agent_id", None) or "-",
+        getattr(agent, "id", None) or "-",
         type(selected_tool).__name__,
     )
     return True, args
