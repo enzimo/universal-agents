@@ -47,6 +47,22 @@ class TaskAnswer(BaseModel):
         default_factory=list,
         description="Staged file artifacts delivered alongside this answer.",
     )
+    forwarded_from_task_id: Optional[str] = Field(
+        default=None,
+        description="Subtask id whose result is passed on verbatim by code (0 rewrite turns).",
+    )
+    forward_note: Optional[str] = Field(
+        default=None,
+        description="Optional short lead note (<=1000 chars) delivered alongside a forwarded subtask answer.",
+    )
+    forwarded_text_file: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Verified blob_ref of a file-form subtask answer forwarded without downloading or rewriting.",
+    )
+    forwarded_artifacts: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="Verified wire artifact attachment dicts copied verbatim from the forwarded subtask.",
+    )
 
 
 # History entry ``details`` key set by ``TaskManager._bubble_subtask_entries``

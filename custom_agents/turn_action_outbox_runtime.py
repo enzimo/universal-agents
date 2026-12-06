@@ -1456,6 +1456,24 @@ async def _execute_turn_action_record(
         status="prepared",
         phase="validate",
     )
+    if isinstance(action, TaskResponseAction) and action.forward_subtask and action.forward_subtask.strip():
+        from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+
+        fwd_answer, fwd_state = resolve_forwarded_subtask_answer(
+            self,
+            subtask_label=action.forward_subtask.strip(),
+            current_task_id=getattr(incoming_content, "task_id", None),
+            note=action.note,
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prog_state = ProgressState.PARTIAL if fwd_state == "partial" else ProgressState.COMPLETED
+        content = content.model_copy(
+            update={
+                "answer": fwd_answer,
+                "task_state": [(prog_state, now_iso)],
+            }
+        )
+        comms_message.msg_content = content
     if isinstance(action, TaskResponseAction):
         await _repair_invalid_explicit_suppressed_task_response(
             self,

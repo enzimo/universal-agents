@@ -1791,6 +1791,70 @@ async def cleanup_mediation_for_terminal_subtask(
     return {"relays_closed": relays_closed, "coordination_closed": coord_closed}
 
 
+def resolve_forwarded_subtask_answer(
+    agent: Any,
+    *,
+    subtask_label: str,
+    current_task_id: Optional[str] = None,
+    note: Optional[str] = None,
+) -> tuple[Any, str]:
+    """Resolve ``forward_subtask='S<n>'`` into a verbatim ``TaskAnswer`` + outcome state (0 rewrite turns, A2)."""
+
+    from custom_agents.label_intent import resolve_target_reference, work_ledger_for_agent
+    from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+    from custom_messages.contracts.task_v1 import TaskAnswer
+
+    if not bool(getattr(agent, "is_team_lead", False)):
+        raise PermissionError("Only the team lead may forward a subtask result to the person by reference.")
+    ledger = work_ledger_for_agent(agent)
+    if ledger is None:
+        raise ValueError("WorkLedger is unavailable on the lead; cannot forward subtask by label.")
+    subtask_id = resolve_target_reference(
+        agent,
+        subtask_label,
+        expected_kind=LABEL_KIND_SUBTASK,
+        current_task_id=current_task_id,
+        require_open=False,
+        require_own_request=True,
+    )
+    s_row = ledger.get_label_by_record_id(
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id=subtask_id,
+        task_id=None,
+    )
+    if s_row is None:
+        raise ValueError(f"Subtask {subtask_label!r} ({subtask_id!r}) was not found in the work ledger.")
+    if s_row.is_open:
+        raise ValueError(f"Subtask {s_row.label} is still open (state={s_row.state}) and cannot be forwarded yet.")
+    s_meta = dict(s_row.metadata or {})
+    outcome_state = str(s_meta.get("outcome_state") or s_row.state or "").strip()
+    if outcome_state not in {"completed", "partial", "resolved"}:
+        raise ValueError(
+            f"Subtask {s_row.label} did not finish with a forwardable answer (outcome_state={outcome_state!r})."
+        )
+    raw_answer = s_meta.get("result_answer")
+    result_answer = raw_answer if isinstance(raw_answer, Mapping) else {}
+    form = str(result_answer.get("form") or "").strip()
+    raw_text_file = result_answer.get("text_file") if (form == "file" and isinstance(result_answer.get("text_file"), Mapping)) else None
+    answer_text = "" if raw_text_file is not None else str(result_answer.get("text") or s_row.summary or "Completed.").strip()
+    raw_artifacts = s_meta.get("result_artifacts")
+    forwarded_artifacts = (
+        [dict(item) for item in raw_artifacts if isinstance(item, Mapping)]
+        if isinstance(raw_artifacts, list)
+        else []
+    )
+    cleaned_note = str(note or "").strip()[:1000] or None
+    task_answer = TaskAnswer(
+        answer=answer_text,
+        forwarded_from_task_id=subtask_id,
+        forward_note=cleaned_note,
+        forwarded_text_file=dict(raw_text_file) if raw_text_file is not None else None,
+        forwarded_artifacts=forwarded_artifacts,
+    )
+    resolved_state = "partial" if outcome_state == "partial" else "completed"
+    return task_answer, resolved_state
+
+
 __all__ = [
     "COORDINATION_WAIT_KIND",
     "DIRECT_WORKER_SETUP_REFUSAL_PREFIXES",
@@ -1812,6 +1876,7 @@ __all__ = [
     "relay_worker_question_to_person",
     "render_worker_need_context",
     "resolve_current_subtask_holder",
+    "resolve_forwarded_subtask_answer",
     "try_forward_relayed_task_answer",
     "try_propagate_relayed_question_closed",
 ]

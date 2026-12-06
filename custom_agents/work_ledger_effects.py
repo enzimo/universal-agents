@@ -529,7 +529,8 @@ def _attachment_label_allocations(
         aid = _str_opt(item.get("attachment_id"))
         if not aid:
             continue
-        blob = item.get("blob") if isinstance(item.get("blob"), Mapping) else {}
+        raw_blob = item.get("blob")
+        blob: Mapping[str, Any] = raw_blob if isinstance(raw_blob, Mapping) else {}
         name = _str_opt(blob.get("name")) or aid
         allocs.append(
             WorkLedgerLabelAllocation(

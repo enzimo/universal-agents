@@ -431,6 +431,20 @@ def _render_failure_message(failure: Mapping[str, Any]) -> str:
     return "The task failed before producing an answer."
 
 
+def _apply_answer_note(answer: Any, text: str) -> str:
+    """Prepend ``answer.note`` when a forwarded ``task.result`` carries both a short lead note and answer body (A2)."""
+
+    if not isinstance(answer, Mapping):
+        return text
+    note = str(answer.get("note") or "").strip()
+    if not note:
+        return text
+    cleaned_text = text.strip()
+    if not cleaned_text or cleaned_text == note:
+        return note
+    return f"{note}\n\n{cleaned_text}"
+
+
 def _render_completed(
     outcome: Mapping[str, Any],
     summary: str,
@@ -442,7 +456,8 @@ def _render_completed(
         if answer_text_override is not None
         else (_extract_answer_text(answer) if isinstance(answer, Mapping) else "")
     )
-    return text or summary, ProgressState.COMPLETED, None
+    rendered = _apply_answer_note(answer, text)
+    return rendered or summary, ProgressState.COMPLETED, None
 
 
 def _render_partial(
@@ -456,10 +471,11 @@ def _render_partial(
         if answer_text_override is not None
         else (_extract_answer_text(answer) if isinstance(answer, Mapping) else "")
     )
+    rendered = _apply_answer_note(answer, text)
     missing = str(outcome.get("missing") or "").strip()
-    if text and missing:
-        return f"{text}\n\n(Incomplete: {missing})", ProgressState.PARTIAL, None
-    return text or missing or summary, ProgressState.PARTIAL, None
+    if rendered and missing:
+        return f"{rendered}\n\n(Incomplete: {missing})", ProgressState.PARTIAL, None
+    return rendered or missing or summary, ProgressState.PARTIAL, None
 
 
 def _render_failed(

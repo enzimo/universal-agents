@@ -614,18 +614,26 @@ def _build_answer_object(
     text: str,
     answer_text_blob: Optional[Mapping[str, Any]] = None,
     fallback_text: str = "Completed.",
+    forwarded_from_task_id: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> dict[str, Any]:
     if answer_text_blob is not None:
-        return {"form": "file", "text_file": dict(answer_text_blob)}
-    resolved = text.strip() if text else ""
-    if not resolved:
-        resolved = fallback_text
-    if len(resolved) > _LONG_TEXT_MAX:
-        raise ValueError(
-            f"Inline task.result answer text ({len(resolved)} chars) exceeds {_LONG_TEXT_MAX}; "
-            "store oversized answers in UA1_BLOBS and pass answer_text_blob."
-        )
-    return {"form": "text", "text": resolved}
+        answer: dict[str, Any] = {"form": "file", "text_file": dict(answer_text_blob)}
+    else:
+        resolved = text.strip() if text else ""
+        if not resolved:
+            resolved = fallback_text
+        if len(resolved) > _LONG_TEXT_MAX:
+            raise ValueError(
+                f"Inline task.result answer text ({len(resolved)} chars) exceeds {_LONG_TEXT_MAX}; "
+                "store oversized answers in UA1_BLOBS and pass answer_text_blob."
+            )
+        answer = {"form": "text", "text": resolved}
+    if forwarded_from_task_id and str(forwarded_from_task_id).strip():
+        answer["forwarded_from_task_id"] = str(forwarded_from_task_id).strip()
+    if note and str(note).strip():
+        answer["note"] = str(note).strip()[:_NOTE_TEXT_MAX]
+    return answer
 
 
 def _completed_outcome(
@@ -633,11 +641,19 @@ def _completed_outcome(
     custody_token: int,
     answer_text_blob: Optional[Mapping[str, Any]],
     artifacts: Sequence[Mapping[str, Any]],
+    *,
+    forwarded_from_task_id: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> dict[str, Any]:
     outcome: dict[str, Any] = {
         "state": "completed",
         "custody_token": custody_token,
-        "answer": _build_answer_object(text=text, answer_text_blob=answer_text_blob),
+        "answer": _build_answer_object(
+            text=text,
+            answer_text_blob=answer_text_blob,
+            forwarded_from_task_id=forwarded_from_task_id,
+            note=note,
+        ),
     }
     if artifacts:
         outcome["artifacts"] = [dict(item) for item in artifacts]
@@ -651,6 +667,9 @@ def _partial_outcome(
     answer_text_blob: Optional[Mapping[str, Any]],
     artifacts: Sequence[Mapping[str, Any]],
     missing: Optional[str],
+    *,
+    forwarded_from_task_id: Optional[str] = None,
+    note: Optional[str] = None,
 ) -> dict[str, Any]:
     missing_text = (missing or (task.errors[0] if task.errors else "") or "Task finished partially.").strip()
     outcome: dict[str, Any] = {
@@ -660,6 +679,8 @@ def _partial_outcome(
             text=text,
             answer_text_blob=answer_text_blob,
             fallback_text="Partial result.",
+            forwarded_from_task_id=forwarded_from_task_id,
+            note=note,
         ),
         "missing": missing_text[:_NOTE_TEXT_MAX],
     }
@@ -710,10 +731,39 @@ def _build_outcome(
     failure_category: str,
 ) -> dict[str, Any]:
     text = _answer_text_from_task(task)
+    task_answer = task.answer if isinstance(task.answer, TaskAnswer) else None
+    forwarded_from = getattr(task_answer, "forwarded_from_task_id", None)
+    forward_note = getattr(task_answer, "forward_note", None)
+    effective_blob = (
+        answer_text_blob
+        if answer_text_blob is not None
+        else getattr(task_answer, "forwarded_text_file", None)
+    )
+    effective_artifacts: Sequence[Mapping[str, Any]] = (
+        artifacts
+        if artifacts
+        else tuple(getattr(task_answer, "forwarded_artifacts", ()) or ())
+    )
     if state is ProgressState.COMPLETED:
-        return _completed_outcome(text, custody_token, answer_text_blob, artifacts)
+        return _completed_outcome(
+            text,
+            custody_token,
+            effective_blob,
+            effective_artifacts,
+            forwarded_from_task_id=forwarded_from,
+            note=forward_note,
+        )
     if state is ProgressState.PARTIAL:
-        return _partial_outcome(task, text, custody_token, answer_text_blob, artifacts, missing)
+        return _partial_outcome(
+            task,
+            text,
+            custody_token,
+            effective_blob,
+            effective_artifacts,
+            missing,
+            forwarded_from_task_id=forwarded_from,
+            note=forward_note,
+        )
     if state is ProgressState.CANCELLED:
         reason = cancel_reason if cancel_reason in _VALID_CANCEL_REASONS else "stopped"
         return {"state": "cancelled", "custody_token": custody_token, "reason": reason}
@@ -3426,6 +3476,11 @@ class AgentProtocol1WorkBridge:
             resolved_answer_blob = answer_text_blob
             resolved_artifacts: Sequence[Mapping[str, Any]] = artifacts
             if state in {ProgressState.COMPLETED, ProgressState.PARTIAL}:
+                if isinstance(task.answer, TaskAnswer):
+                    if resolved_answer_blob is None and isinstance(task.answer.forwarded_text_file, Mapping):
+                        resolved_answer_blob = dict(task.answer.forwarded_text_file)
+                    if not resolved_artifacts and task.answer.forwarded_artifacts:
+                        resolved_artifacts = [dict(item) for item in task.answer.forwarded_artifacts]
                 if (
                     not resolved_artifacts
                     and isinstance(task.answer, TaskAnswer)

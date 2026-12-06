@@ -425,3 +425,281 @@ def test_selective_attachment_labels_allocate_on_answer_and_result_and_filter_de
     assert [a.attachment_id for a in selected] == ["att_req_1", "att_sub_3"]
     assert all(any(r.storage_type == "blob" for r in a.storage_refs) for a in selected)
 
+
+# ---------------------------------------------------------------------------
+# Sub-unit A2.3: Pass-by-reference result delivery (forward_subtask + note)
+# and end-to-end blob artifacts / person.notify attachments through gateway
+# ---------------------------------------------------------------------------
+
+
+def test_model_task_response_action_supports_forward_subtask_and_note() -> None:
+    from pydantic import ValidationError
+
+    from custom_agents.structured_llm_messages import (
+        FireworksModelTurnAction,
+        ModelTaskResponseAction,
+    )
+
+    act = ModelTaskResponseAction(forward_subtask="S1", note="Here is the Q4 report.")
+    rt = act.to_runtime_action()
+    assert rt.forward_subtask == "S1"
+    assert rt.note == "Here is the Q4 report."
+    assert rt.task.task_type == MessageMetaType.RESPONSE
+
+    fw = FireworksModelTurnAction(action_type="task_response", forward_subtask="S2", note="Attached.")
+    assert fw.forward_subtask == "S2"
+
+    with pytest.raises(ValidationError, match="forward_subtask"):
+        ModelTaskResponseAction(task={"answer": "Hello"}, note="orphan note")  # type: ignore[arg-type]
+
+    with pytest.raises(ValidationError, match="forward_subtask"):
+        FireworksModelTurnAction(action_type="task_response", note="orphan note")
+
+
+def test_forward_subtask_passes_file_form_answer_and_artifacts_by_reference_and_gateway_renders_note(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A2.3: Lead forwards completed S1 (file-form + artifacts) by reference with note; gateway delivers note + body + files."""
+
+    import base64
+    import hashlib
+
+    from assistant_gateway.protocol1_work import (
+        ResolvedProtocol1Delivery,
+        decode_task_result_envelope,
+        render_task_result_outcome,
+    )
+    from custom_agents.label_intent import LabelIntentError
+    from custom_agents.protocol1_work import build_task_result_body
+    from custom_agents.work_ledger import (
+        LABEL_KIND_SUBTASK,
+        WorkLedger,
+        WorkLedgerChanges,
+        WorkLedgerLabelAllocation,
+        WorkLedgerTaskUpsert,
+    )
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+    from custom_agents.worker_mediation import resolve_forwarded_subtask_answer
+    from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
+    from custom_messages.enums import ProgressState
+    from custom_messages.wire.frame import body_model
+    from storage.config import SqliteStorageSettings, StorageSettings
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    def _b64sha(data: bytes) -> str:
+        return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+
+    repo = create_runtime_state_repository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "fwd_subtask.db")))
+    )
+    ledger = WorkLedger(repository=repo, team_id="team-1", owner_agent_id="lead-1")
+    now = datetime.now(timezone.utc).isoformat()
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="root-1",
+                    root_task_id="root-1",
+                    person_ref="person:alice",
+                    state="open",
+                    now=now,
+                ),
+                WorkLedgerTaskUpsert(
+                    task_id="root-2",
+                    root_task_id="root-2",
+                    person_ref="person:alice",
+                    state="open",
+                    now=now,
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root-1",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-file-1",
+                    summary="Write 50KB Q4 report",
+                    now=now,
+                ),
+                WorkLedgerLabelAllocation(
+                    task_id="root-1",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-open-2",
+                    summary="Still running",
+                    now=now,
+                ),
+                WorkLedgerLabelAllocation(
+                    task_id="root-2",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-other-req",
+                    summary="Another request's subtask",
+                    now=now,
+                ),
+            ),
+        ),
+        durable=True,
+    )
+
+    large_blob = {
+        "sha256": _b64sha(b"A" * 40000),
+        "size": 40000,
+        "media_type": "text/plain",
+        "name": "q4_report.txt",
+    }
+    artifact_wire = {
+        "attachment_id": "att_chart_1",
+        "kind": "image",
+        "blob": {
+            "sha256": _b64sha(b"\x89PNGchart"),
+            "size": 9,
+            "media_type": "image/png",
+            "name": "q4_chart.png",
+        },
+        "caption": "Q4 revenue chart",
+    }
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.result",
+            {
+                "task_id": "sub-file-1",
+                "sequence": 1,
+                "intent_version": 1,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": 1,
+                    "answer": {"form": "file", "text_file": large_blob},
+                    "artifacts": [artifact_wire],
+                },
+            },
+            event_id="task.result:sub-file-1:m1",
+            task_id="root-1",
+            root_task_id="root-1",
+            person_ref="person:alice",
+            now=now,
+            message_id="msg-sub-file-1",
+        ),
+        durable=True,
+    )
+
+    fake_lead = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(runtime_state_store=repo),
+    )
+    monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
+
+    # Refuses open subtask and cross-request subtask.
+    with pytest.raises(ValueError, match="still open"):
+        resolve_forwarded_subtask_answer(fake_lead, subtask_label="S2", current_task_id="root-1")
+    with pytest.raises(LabelIntentError):
+        resolve_forwarded_subtask_answer(fake_lead, subtask_label="T2.S1", current_task_id="root-1")
+
+    # Forward S1 by reference with a short lead note.
+    fwd_answer, fwd_state = resolve_forwarded_subtask_answer(
+        fake_lead,
+        subtask_label="S1",
+        current_task_id="root-1",
+        note="Here is the Q4 report from the analyst:",
+    )
+    assert fwd_state == "completed"
+    assert fwd_answer.forwarded_from_task_id == "sub-file-1"
+    assert fwd_answer.forward_note == "Here is the Q4 report from the analyst:"
+    assert fwd_answer.forwarded_text_file == large_blob
+    assert fwd_answer.forwarded_artifacts == [artifact_wire]
+
+    root_response_task = Task(
+        task_id="root-1",
+        task_type=MessageMetaType.RESPONSE,
+        problem_statement="",
+        task_state=[(ProgressState.COMPLETED, now)],
+        answer=fwd_answer,
+    )
+    wire_body = build_task_result_body(
+        task=root_response_task,
+        delivery_ref="dr_0123456789abcdef",
+        conversation_id="conv-1",
+        custody_version=1,
+        sequence=1,
+    )
+    # Must validate against the unmodified Protocol 1 task.result wire schema!
+    body_model("task.result")[0].validate_python(wire_body)
+    assert wire_body["outcome"]["answer"] == {
+        "form": "file",
+        "text_file": large_blob,
+        "forwarded_from_task_id": "sub-file-1",
+        "note": "Here is the Q4 report from the analyst:",
+    }
+    assert wire_body["outcome"]["artifacts"] == [artifact_wire]
+
+    # Gateway renders BOTH lead's short note AND the full file-decoded answer AND staged artifacts!
+    rendered_text, state, err = render_task_result_outcome(
+        wire_body,
+        answer_text_override="Full 40KB verbatim Q4 report body.",
+    )
+    assert state is ProgressState.COMPLETED
+    assert err is None
+    assert rendered_text == "Here is the Q4 report from the analyst:\n\nFull 40KB verbatim Q4 report body."
+
+    # Also verify gateway decode_task_result_envelope preserves staged file attachments + note.
+    staged = [
+        UserNotificationAttachment(
+            path="/tmp/q4_chart.png",
+            filename="q4_chart.png",
+            content_type="image/png",
+            kind="image",
+            caption="Q4 revenue chart",
+        )
+    ]
+    verified_result = SimpleNamespace(
+        frame=SimpleNamespace(
+            message_id="msg-root-res-1",
+            idempotency_key="idem-root-res-1",
+            issuer=SimpleNamespace(runtime="lead-rt", agent="lead-1"),
+        ),
+        raw={"body": wire_body, "issued_at": now},
+    )
+    resolved_delivery = ResolvedProtocol1Delivery(
+        delivery_ref="dr_0123456789abcdef",
+        session_key="sess-1",
+        conversation_id="conv-1",
+        correlation_id="corr-1",
+        session=None,
+        request_record=None,
+        owner_canonical_user_id="alice",
+        scheduled_job_id=None,
+        original_message_id=None,
+    )
+    gw_env = decode_task_result_envelope(
+        verified_result,
+        resolved=resolved_delivery,
+        answer_text_override="Full 40KB verbatim Q4 report body.",
+        attachments=staged,
+    )
+    assert gw_env.msg_content.answer is not None
+    assert "Here is the Q4 report from the analyst:" in gw_env.msg_content.answer.answer
+    assert "Full 40KB verbatim Q4 report body." in gw_env.msg_content.answer.answer
+    assert [a.filename for a in gw_env.msg_content.answer.attachments] == ["q4_chart.png"]
+
+    # Also verify text-form forwarded answer with note renders both note and text cleanly.
+    text_body = {
+        "task_id": "root-1",
+        "delivery_ref": "dr_0123456789abcdef",
+        "sequence": 1,
+        "outcome": {
+            "state": "completed",
+            "custody_token": 1,
+            "answer": {
+                "form": "text",
+                "text": "Q4 net margin: 24.5%.",
+                "forwarded_from_task_id": "sub-text-1",
+                "note": "Approved and forwarded:",
+            },
+        },
+    }
+    body_model("task.result")[0].validate_python(text_body)
+    rendered_short, state2, _ = render_task_result_outcome(text_body)
+    assert state2 is ProgressState.COMPLETED
+    assert rendered_short == "Approved and forwarded:\n\nQ4 net margin: 24.5%."
+
+

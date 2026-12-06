@@ -990,7 +990,19 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
     model_config = ConfigDict(extra="forbid")
 
     action_type: Literal["task_response"] = "task_response"
-    task: ModelTaskResponsePayload = Field(description="Task response payload.")
+    task: Optional[ModelTaskResponsePayload] = Field(
+        default=None,
+        description="Task response payload (optional when forward_subtask is set).",
+    )
+    forward_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) to forward verbatim by reference.",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Optional short note alongside forward_subtask.",
+    )
     suppress_outbound_dispatch: bool = Field(
         default=False,
         description=(
@@ -1028,9 +1040,24 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
             normalized["task"] = task_payload
         return normalized
 
+    @model_validator(mode="after")
+    def validate_task_or_forward(self) -> "ModelTaskResponseAction":
+        if self.note is not None and not self.forward_subtask:
+            raise ValueError("note may only be set when forward_subtask is specified.")
+        if self.task is None and not self.forward_subtask:
+            raise ValueError("task_response requires either task or forward_subtask.")
+        return self
+
     def to_runtime_action(self) -> "TaskResponseAction":
+        payload = (
+            self.task.to_structured_task_payload()
+            if self.task is not None
+            else StructuredTaskPayload(task_type=MessageMetaType.RESPONSE, answer=None)
+        )
         return TaskResponseAction(
-            task=self.task.to_structured_task_payload(),
+            task=payload,
+            forward_subtask=self.forward_subtask,
+            note=self.note,
             suppress_outbound_dispatch=self.suppress_outbound_dispatch,
             after_action_report=self.after_action_report,
         )
@@ -1349,15 +1376,28 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         default=None,
         description=DELEGATION_ATTACHMENT_IDS_DESCRIPTION + " Only for delegate_task.",
     )
+    forward_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) to forward verbatim (task_response only).",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Optional short note alongside forward_subtask (task_response only).",
+    )
 
     @model_validator(mode="after")
     def validate_action_payload(self) -> "FireworksModelTurnAction":
         if self.attachment_ids is not None and self.action_type != "delegate_task":
             raise ValueError("attachment_ids may only be set when action_type is delegate_task.")
+        if (self.forward_subtask is not None or self.note is not None) and self.action_type != "task_response":
+            raise ValueError("forward_subtask and note may only be set when action_type is task_response.")
+        if self.note is not None and not self.forward_subtask:
+            raise ValueError("note may only be set when forward_subtask is specified.")
         required_payload_fields_by_action_type = {
             "delegate_task": ("task",),
             "manager_escalation": ("task", "escalation"),
-            "task_response": ("task",),
+            "task_response": () if self.forward_subtask else ("task",),
             "task_query": ("task_query",),
             "schedule_message": ("scheduled_message",),
             "secure_credential_collection_request": ("secure_credential_collection_request",),
@@ -1529,6 +1569,15 @@ class TaskResponseAction(BaseModel):
 
     action_type: Literal["task_response"] = "task_response"
     task: StructuredTaskPayload = Field(description="Task response payload.")
+    forward_subtask: Optional[str] = Field(
+        default=None,
+        description="Completed subtask label (e.g. S1) to forward verbatim to the requester by reference.",
+    )
+    note: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Optional short note alongside forward_subtask.",
+    )
     suppress_outbound_dispatch: bool = Field(
         default=False,
         description=(
