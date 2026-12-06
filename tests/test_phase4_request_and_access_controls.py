@@ -519,7 +519,11 @@ async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_dec
     )
     by_kind = {e.kind: e for e in pending}
     assert "access.decision" in by_kind
+    assert "access.review" in by_kind
     assert LEDGER_FACT_KIND in by_kind
+    review_frame = json.loads(by_kind["access.review"].primary_frame_text)
+    assert review_frame["body"]["state"] == {"type": "closed", "reason": "withdrawn"}
+    body_model("access.review")[0].validate_python(review_frame["body"])
     dec_frame = json.loads(by_kind["access.decision"].primary_frame_text)
     assert dec_frame["audience"]["id"] == "worker-1"
     assert dec_frame["body"] == {
@@ -543,7 +547,7 @@ async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_dec
         _lead_verified_frame(kind="access.withdraw", body=w_body, token_root_task_id="root-1")
     )
     assert w_retry == {"outcome": "ok", "state": "withdrawn"}
-    assert len(outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))) == 2
+    assert len(outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))) == 3
 
     # 5. Second withdraw with NEW request_id -> ok/already_decided (decided_state='withdrawn')
     w_again = await ops.handle(
@@ -762,14 +766,14 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
     assert reply_retry == {"outcome": "ok", "state": "withdrawn"}
     entries_s1 = outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))
     kinds_s1 = sorted(e.kind for e in entries_s1)
-    assert kinds_s1 == ["access.decision", LEDGER_FACT_KIND]
+    assert kinds_s1 == ["access.decision", "access.review", LEDGER_FACT_KIND]
 
     # Third call with same request_id hits once.final -> zero duplicate entries!
     reply_cached = await ops.handle(
         _lead_verified_frame(kind="access.withdraw", body=w_body, token_root_task_id="root-1")
     )
     assert reply_cached == {"outcome": "ok", "state": "withdrawn"}
-    assert len(outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))) == 2
+    assert len(outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))) == 3
 
     # Scenario 2: Target task child-2 is HANDED_BACK -> ledger.fact commits now, access.decision
     # is persisted in team_services_pending_access_withdrawals and delivered on claim!
@@ -785,8 +789,8 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
     entries_before_claim = outbox_repo.list_due(
         owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5)
     )
-    # 2 from Scenario 1 + 1 ledger.fact for areq-handed-back (no access.decision yet because unclaimed)
-    assert len(entries_before_claim) == 3
+    # 3 from Scenario 1 + 1 ledger.fact + 1 access.review(closed) for areq-handed-back (no access.decision yet because unclaimed)
+    assert len(entries_before_claim) == 5
     hb_facts = [
         json.loads(e.primary_frame_text)
         for e in entries_before_claim
@@ -1059,10 +1063,11 @@ async def test_c38_access_withdraw_raced_claim_between_lookup_and_pending_insert
     assert race_injected["done"] is True
     # No orphaned pending row was inserted!
     assert custody_repo.list_pending_access_withdrawals(TEAM_EX, "child-c38") == []
-    # BOTH access.decision (addressed to worker-raced!) and ledger.fact were committed immediately!
+    # access.decision (addressed to worker-raced!), access.review(closed), and ledger.fact were committed immediately!
     entries = outbox_repo.list_due(owner_scope=f"team_services:{TEAM_EX}", now_utc=now + timedelta(minutes=5))
     by_kind = {e.kind: json.loads(e.primary_frame_text) for e in entries}
-    assert set(by_kind.keys()) == {"access.decision", LEDGER_FACT_KIND}
+    assert set(by_kind.keys()) == {"access.decision", "access.review", LEDGER_FACT_KIND}
+    assert by_kind["access.review"]["body"]["state"] == {"type": "closed", "reason": "withdrawn"}
     assert by_kind["access.decision"]["audience"]["id"] == "worker-raced"
     assert by_kind["access.decision"]["body"] == {
         "request_id": "areq-c38",

@@ -5080,7 +5080,7 @@ class AgentProtocol1WorkBridge:
         result_box: list[dict[str, Any]] = []
         self._pending_access_request_events[validated["request_id"]] = (loop, event, result_box)
         try:
-            await self._outbox.enqueue_and_publish(
+            await self._enqueue_and_publish_checked(
                 kind="access.request",
                 team=self.team_id,
                 body=validated,

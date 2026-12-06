@@ -371,13 +371,13 @@ class TeamAccessRequestService:
                 by_value = "lead"
             else:
                 by_value = "task_ended"
-            status_obj: dict[str, Any] = {"state": "withdrawn", "by": by_value}
+            withdrawn_status: dict[str, Any] = {"state": "withdrawn", "by": by_value}
             if note:
-                status_obj["note"] = note[:_NOTE_MAX_CHARS]
+                withdrawn_status["note"] = note[:_NOTE_MAX_CHARS]
             return {
                 "request_id": stored_req.request_id,
                 "task_id": task_id,
-                "status": status_obj,
+                "status": withdrawn_status,
             }, extra_entries
 
         # WAITING

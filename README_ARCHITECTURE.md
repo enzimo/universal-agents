@@ -9422,7 +9422,7 @@ frames, and adds zero-turn fixed-message reminders:
   by short label (`forward_subtask` on `TaskResponseAction`, writing `forwarded_from_task_id`)
   without rewriting text or re-uploading bytes; the gateway downloads and verifies SHA-256 once
   before staging for channel delivery.
-- **Bounded `decisions_ahead` standing delegation rules (`team_services.custody`):**
+- **Bounded `decisions_ahead` standing delegation rules (`team_services.decisions_ahead`, `team_services.custody`):**
   On delegation, the TeamLead may attach at most 3 bounded standing rules
   (`forward_result_to_person`, `forward_progress_to_person`, `on_blocker_pause_and_ask`)
   persisted on `team_services_task_custody.decisions_ahead_json`. When the worker's matching
@@ -9449,7 +9449,7 @@ frames, and adds zero-turn fixed-message reminders:
   to the worker and `access.review(state="closed", reason="withdrawn")` to the gateway edge in
   one outbox transaction. Refused one-time/denied actions are tracked per task under a lock on
   `RuntimeAccess` and cleared only after end-of-task cleanup.
-- **Zero-turn `fixed_message` schedules (`team_services.fixed_message_runner`, B13):**
+- **Zero-turn `fixed_message` schedules (`team_services.scheduler.FixedMessageScheduleRunner`, B13):**
   Plain scheduled reminders (`action_type="fixed_message"`, selectable in `schedule_message`
   via `fixed_message_text`, `create_scheduled_job`, and the Settings → Tasks UI toggle) store
   their fixed text and validated `person.notify` attachment specs on the schedule record.
