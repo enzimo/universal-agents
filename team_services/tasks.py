@@ -76,7 +76,6 @@ from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
 from storage.access_repository import AccessRepository, AccessStoreConflict
 from storage.coordination_repository import (
-    MAX_RESOURCES_PER_CALL,
     CoordinationRepository,
     RootCoordinationSnapshot,
     parse_utc as _parse_coord_utc,
@@ -133,6 +132,8 @@ from team_services.task_activity import (
 from team_services.wire_helpers import (
     DEFAULT_EMPTY_MESSAGE_FALLBACK,
     DEFAULT_MESSAGE_MAX_CHARS as _MAX_MESSAGE_CHARS,
+    coordination_claim_wire as _coordination_claim_wire,
+    coordination_wait_target_wire as _coordination_wait_target_wire,
     message_reply as _message_reply,
     short_text,
     utc as _utc,
@@ -1063,29 +1064,12 @@ class TaskOperations:
                 root_payload[key] = valid
         if coordination is not None:
             if coordination.claims:
-                root_payload["claims"] = [
-                    {
-                        "claim_id": claim.claim_id,
-                        "resources": list(claim.resources)[:MAX_RESOURCES_PER_CALL],
-                        "ends_at": format_timestamp(_utc(_parse_coord_utc(claim.ends_at_utc))),
-                        "extensions_left": claim.extensions_left,
-                        "reason": _short_text(claim.reason, max_len=500) or "Working on resource",
-                    }
-                    for claim in coordination.claims
-                ]
+                root_payload["claims"] = [_coordination_claim_wire(claim) for claim in coordination.claims]
                 root_payload["claims_total"] = coordination.claims_total
             if coordination.earliest_wait is not None:
                 wait = coordination.earliest_wait
-                if wait.target_type == "request":
-                    on_obj: dict[str, Any] = {
-                        "type": "request",
-                        "root_task_id": wait.target_root_task_id or wait.target_request_id,
-                        "title": _short_text(coordination.wait_target_title, max_len=200) or "Running request",
-                    }
-                else:
-                    on_obj = {"type": "resource", "resource": wait.resource_key}
                 root_payload["waiting_for"] = {
-                    "on": on_obj,
+                    "on": _coordination_wait_target_wire(wait, title=coordination.wait_target_title),
                     "ends_by": format_timestamp(_utc(_parse_coord_utc(wait.ends_by_utc))),
                 }
         return root_payload

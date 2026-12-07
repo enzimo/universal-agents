@@ -151,6 +151,7 @@ def _make_verified(
     schedule_id: Optional[str] = None,
     bound_type: str = "root_task",
     has_authority: bool = True,
+    team_id: str = TEAM,
 ) -> VerifiedFrame:
     body_digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     idem_suffix = str(body.get("request_id") or "019a0000-0000-7000-8000-000000000001")
@@ -161,8 +162,8 @@ def _make_verified(
         kind=kind,
         issued_at="2026-12-07T19:00:00.000Z",
         expires_at="2026-12-07T19:05:00.000Z",
-        issuer=SimpleNamespace(installation="inst_1", team=TEAM, runtime="rt_1", agent=agent_id, session="sess_1"),
-        audience=SimpleNamespace(installation="inst_1", team=TEAM, target="team", id=TEAM),
+        issuer=SimpleNamespace(installation="inst_1", team=team_id, runtime="rt_1", agent=agent_id, session="sess_1"),
+        audience=SimpleNamespace(installation="inst_1", team=team_id, target="team", id=team_id),
     )
     cert = SimpleNamespace(roles=cert_roles, agent_types=(agent_type,)) if cert_roles else None
     session = SimpleNamespace(agent=agent_id, agent_type=agent_type, agent_role="lead") if has_session else None
@@ -209,10 +210,11 @@ def _claim_custody_task(
     parent_task_id: Optional[str] = None,
     progress_state: Optional[str] = None,
     queued_only: bool = False,
+    team_id: str = TEAM,
 ) -> None:
     custody.record_task_request_copy(
         NewTaskCustodyRequest(
-            team_id=TEAM,
+            team_id=team_id,
             task_id=task_id,
             root_task_id=root_task_id,
             parent_task_id=parent_task_id,
@@ -234,7 +236,7 @@ def _claim_custody_task(
     )
     if not queued_only:
         custody.process_claim(
-            team_id=TEAM,
+            team_id=team_id,
             task_id=task_id,
             claimant_agent_id=holder_agent_id,
             claimant_runtime_id="rt_1",
@@ -250,7 +252,7 @@ def _claim_custody_task(
             conn.begin_write()
             conn.execute(
                 "UPDATE team_services_task_custody SET progress_state = ? WHERE team_id = ? AND task_id = ?",
-                (progress_state, TEAM, task_id),
+                (progress_state, team_id, task_id),
             )
             conn.commit()
 
@@ -3352,3 +3354,175 @@ def test_cp7_covered_team_services_record_busy_replies(tmp_path: Path) -> None:
     assert kb_details is not None
     kb_reply = {"outcome": "record_busy", "message": "Page is claimed.", **kb_details}
     body_model("knowledge.write.reply")[0].validate_python(kb_reply)
+
+
+def test_c33_postgres_first_claim_serializes_with_empty_team_id_delete() -> None:
+    """C33: SharedWorkOperations.__init__ pre-seeds the team lock row so even a team's very first claim serializes with empty-team_id deletes."""
+
+    import os
+    import threading
+    import time
+
+    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from storage.config import PostgresStorageSettings, StorageSettings
+    from storage.coordination_repository import (
+        COORDINATION_LOCKS_TABLE,
+        PENDING_WAIT_ENDS_TABLE,
+        WORK_CLAIMS_TABLE,
+        create_coordination_repository,
+        on_record_removed,
+    )
+    from storage.change_ledger import ChangeWriter, ChangeWriterKind
+    from storage.pinned_memory_repository import MemoryWriter, create_pinned_memory_repository
+    from storage.postgres_connection import connect_postgres
+    from storage.sql_dialect import POSTGRES
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is not set")
+
+    fresh_team = "team_c33_fresh"
+    settings = StorageSettings(backend=STORAGE_BACKEND_POSTGRES, postgres=PostgresStorageSettings(dsn=dsn))
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+    mem_repo = create_pinned_memory_repository(settings)
+
+    # Clear all coordination rows so fresh_team truly has zero lock rows before SharedWorkOperations starts.
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        conn.execute(
+            f"TRUNCATE TABLE {PENDING_WAIT_ENDS_TABLE}, work_waits, resource_notes, work_claim_resources, "
+            f"work_claims, {COORDINATION_LOCKS_TABLE}, change_requests, pinned_memory_facts_active CASCADE"
+        )
+        open_request(
+            conn,
+            POSTGRES,
+            team_id=fresh_team,
+            request_id="req_c33",
+            person_id=ALICE,
+            root_task_id="root_c33",
+            now=NOW,
+        )
+        conn.commit()
+
+    # Create a usermem fact for Alice.
+    created = mem_repo.create_usermem(
+        canonical_user_id=ALICE,
+        fact_text="C33 fresh team first claim race",
+        capacity=100,
+        writer=MemoryWriter(
+            team_id=fresh_team,
+            writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_c33", person_id=ALICE, checked=False),
+        ),
+    )
+    assert created.fact is not None
+    um_id = created.fact.memory_id
+    um_key = f"record:memory_fact:usermem:{um_id}"
+
+    # Verify fresh_team has no lock row yet before SharedWorkOperations.__init__.
+    with connect_postgres(dsn) as conn:
+        before = conn.execute(
+            f"SELECT team_id FROM {COORDINATION_LOCKS_TABLE} WHERE team_id = %s",
+            (fresh_team,),
+        ).fetchone()
+    assert before is None
+
+    _claim_custody_task(
+        custody,
+        task_id="task_c33",
+        root_task_id="root_c33",
+        holder_agent_id="agent_a1",
+        person_ref=ALICE_REF,
+        team_id=fresh_team,
+    )
+    people_fresh = _FakePeople(fresh_team, dict(_people()._records))
+    ops = SharedWorkOperations(
+        coord,
+        people_fresh,
+        custody,
+        clock=lambda: NOW,
+    )
+
+    # C33 invariant: the team's lock row exists immediately after SharedWorkOperations.__init__.
+    with connect_postgres(dsn) as conn:
+        after = conn.execute(
+            f"SELECT team_id FROM {COORDINATION_LOCKS_TABLE} WHERE team_id = %s",
+            (fresh_team,),
+        ).fetchone()
+    assert after is not None and str(after[0]) == fresh_team
+
+    lock_held = threading.Event()
+    commit_time: list[float] = []
+    claim_finish_time: list[float] = []
+    claim_reply: dict[str, Any] = {}
+    errors: list[Exception] = []
+
+    def _delete_with_empty_team_id() -> None:
+        try:
+            with connect_postgres(dsn) as dconn:
+                dconn.begin_write()
+                dconn.execute(
+                    "DELETE FROM pinned_memory_facts_active "
+                    "WHERE bank = 'usermem' AND canonical_user_id = %s AND memory_id = %s",
+                    (ALICE, um_id),
+                )
+                on_record_removed(
+                    dconn,
+                    POSTGRES,
+                    team_id="",
+                    resource_key=um_key,
+                    person_scope=ALICE,
+                    now=NOW,
+                )
+                lock_held.set()
+                time.sleep(0.25)
+                commit_time.append(time.monotonic())
+                dconn.commit()
+        except Exception as exc:  # noqa: BLE001
+            lock_held.set()
+            errors.append(exc)
+
+    def _first_claim() -> None:
+        try:
+            assert lock_held.wait(timeout=10)
+            reply = ops.answer(
+                _make_verified(
+                    kind="shared_work.claim",
+                    body={
+                        "request_id": "c33_first_claim",
+                        "task_id": "task_c33",
+                        "resources": [um_key],
+                        "reason": "First claim ever for fresh_team",
+                    },
+                    agent_id="agent_a1",
+                    root_task_id="root_c33",
+                    request_id="req_c33",
+                    person_ref=ALICE_REF,
+                    team_id=fresh_team,
+                )
+            )
+            claim_finish_time.append(time.monotonic())
+            claim_reply["reply"] = reply
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t_del = threading.Thread(target=_delete_with_empty_team_id)
+    t_clm = threading.Thread(target=_first_claim)
+    t_del.start()
+    t_clm.start()
+    t_del.join(timeout=15)
+    t_clm.join(timeout=15)
+
+    assert not errors, f"C33 serialization test raised: {errors}"
+    assert commit_time and claim_finish_time
+    # Claim must have waited for the open empty-team_id delete transaction to commit.
+    assert claim_finish_time[0] >= commit_time[0]
+    assert claim_reply["reply"]["outcome"] == "invalid_request"
+
+    with connect_postgres(dsn) as conn:
+        active_count = conn.execute(
+            f"SELECT COUNT(*) FROM {WORK_CLAIMS_TABLE} WHERE team_id = %s AND state = 'active'",
+            (fresh_team,),
+        ).fetchone()
+    assert active_count is not None and int(active_count[0]) == 0
+

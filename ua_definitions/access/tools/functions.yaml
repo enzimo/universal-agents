@@ -186,6 +186,25 @@ tools:
       list_task_queue: read
       control_task_queue: write
 
+  - tool_id: fn:shared_work
+    provider: shared_work
+    display_name: Shared work coordination
+    description: Check the person's other running requests, reserve files or records before editing them, leave handoff notes, and wait until a busy resource or request is free.
+    tool_sets: [agent_runtime, standard]
+    functions:
+      shared_work:
+        argument: action
+        key_inputs: [resources, resource, reason]
+        values:
+          list: read
+          check: read
+          claim: write
+          extend: write
+          release: write
+          note: write
+          wait: write
+        pauses_task_values: [wait]
+
   - tool_id: fn:work_ledger
     provider: work_ledger
     display_name: Work ledger

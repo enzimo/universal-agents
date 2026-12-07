@@ -687,6 +687,9 @@ def _row_to_claim(row: Any) -> ClaimRecord:
     )
 
 
+claim_record_from_row = _row_to_claim
+
+
 def _row_to_note(row: Any) -> ResourceNoteRecord:
     return ResourceNoteRecord(
         team_id=str(row[0]),
@@ -703,6 +706,9 @@ def _row_to_note(row: Any) -> ResourceNoteRecord:
         expires_at_utc=str(row[11] or ""),
         state=NoteState(str(row[12])),
     )
+
+
+note_record_from_row = _row_to_note
 
 
 def _row_to_wait(row: Any) -> WorkWaitRecord:
@@ -729,6 +735,9 @@ def _row_to_wait(row: Any) -> WorkWaitRecord:
         granted_claim_id=str(row[18] or ""),
         ended_at_utc=str(row[19] or ""),
     )
+
+
+wait_record_from_row = _row_to_wait
 
 
 def find_overlapping_claims(
@@ -1388,6 +1397,21 @@ class CoordinationRepository:
             purged = purge_expired(conn, self.dialect, now)
             conn.commit()
             return purged
+
+    def ensure_team_coordination_lock_row(self, team_id: str) -> None:
+        """Ensure the team's lock row exists in ``coordination_team_locks`` before any first claim/wait (C33)."""
+
+        if not team_id or repositories_are_read_only():
+            return
+        p = self.dialect.bind
+        with self.connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"INSERT INTO {COORDINATION_LOCKS_TABLE} (team_id, wait_seq) VALUES ({p}, 0) "
+                "ON CONFLICT (team_id) DO NOTHING",
+                (team_id,),
+            )
+            conn.commit()
 
     # -- Direct helpers used by storage tests & service layers -------------------------
 
@@ -2751,26 +2775,7 @@ def read_roots_coordination_for_inventory(
         (team_id, *unique_roots, ClaimState.ACTIVE.value, now_iso),
     ).fetchall()
     for row in claim_rows:
-        try:
-            res_list = tuple(str(x) for x in json.loads(str(row[8] or "[]")) if isinstance(x, str))
-        except Exception:
-            res_list = ()
-        rec = ClaimRecord(
-            team_id=str(row[0]),
-            claim_id=str(row[1]),
-            request_id=str(row[2]),
-            root_task_id=str(row[3]),
-            person_id=str(row[4] or ""),
-            agent_id=str(row[5]),
-            task_id=str(row[6]),
-            reason=str(row[7] or ""),
-            resources=res_list,
-            created_at_utc=str(row[9]),
-            ends_at_utc=str(row[10]),
-            extensions_used=int(row[11] or 0),
-            state=ClaimState(str(row[12])),
-            ended_at_utc=str(row[13] or ""),
-        )
+        rec = _row_to_claim(row)
         claims_by_root.setdefault(rec.root_task_id, []).append(rec)
 
     wait_by_root: dict[str, WorkWaitRecord] = {}
@@ -2787,33 +2792,10 @@ def read_roots_coordination_for_inventory(
     ).fetchall()
     target_req_ids: set[str] = set()
     for row in wait_rows:
-        rid = str(row[4])
-        if rid in wait_by_root:
+        wrec = _row_to_wait(row)
+        if wrec.root_task_id in wait_by_root:
             continue
-        ttype: Literal["resource", "request"] = "request" if str(row[8]) == "request" else "resource"
-        wrec = WorkWaitRecord(
-            team_id=str(row[0]),
-            wait_id=str(row[1]),
-            seq=int(row[2]),
-            request_id=str(row[3]),
-            root_task_id=rid,
-            task_id=str(row[5]),
-            person_id=str(row[6] or ""),
-            agent_id=str(row[7]),
-            target_type=ttype,
-            resource_key=str(row[9] or ""),
-            person_scope=str(row[10] or ""),
-            target_root_task_id=str(row[11] or ""),
-            target_request_id=str(row[12] or ""),
-            reason=str(row[13] or ""),
-            created_at_utc=str(row[14]),
-            ends_by_utc=str(row[15]),
-            state=WaitState(str(row[16])),
-            ended_why=str(row[17] or ""),
-            granted_claim_id=str(row[18] or ""),
-            ended_at_utc=str(row[19] or ""),
-        )
-        wait_by_root[rid] = wrec
+        wait_by_root[wrec.root_task_id] = wrec
         if wrec.target_type == "request" and wrec.target_request_id:
             target_req_ids.add(wrec.target_request_id)
 
@@ -2900,6 +2882,7 @@ __all__ = [
     "ancestor_keys",
     "cancel_task_waits_tx",
     "check_live_claim_conflict",
+    "claim_record_from_row",
     "coordination_table_statements",
     "coordination_tables_present",
     "count_person_work",
@@ -2921,6 +2904,7 @@ __all__ = [
     "list_resource_notes",
     "lock_team_coordination",
     "next_wait_seq",
+    "note_record_from_row",
     "on_record_removed",
     "parse_utc",
     "person_scope_for_key",
@@ -2935,4 +2919,5 @@ __all__ = [
     "safe_validate_resource_key",
     "update_request_registry_metadata",
     "validate_resource_key",
+    "wait_record_from_row",
 ]

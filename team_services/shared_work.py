@@ -25,7 +25,7 @@ from collections import deque
 from datetime import datetime, timezone
 import json
 import logging
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence, cast
+from typing import Any, Callable, Mapping, Optional, Sequence, cast
 
 from access_control.decisions import AccessService
 from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
@@ -83,6 +83,7 @@ from storage.coordination_repository import (
     WaitState,
     WorkWaitRecord,
     cancel_task_waits_tx,
+    claim_record_from_row as _row_to_claim,
     count_person_work,
     end_request_coordination_tx,
     find_overlapping_claims,
@@ -96,11 +97,13 @@ from storage.coordination_repository import (
     list_pending_wait_ends,
     list_resource_notes,
     lock_team_coordination,
+    note_record_from_row as _row_to_note,
     parse_utc,
     person_scope_for_key,
     record_exists_readonly,
     resources_overlap,
     safe_validate_resource_key,
+    wait_record_from_row as _row_to_wait,
 )
 from storage.operation_outcomes import OutcomeKeyTaken
 from storage.sql_dialect import POSTGRES, SqlDialect
@@ -115,7 +118,15 @@ from team_services.outcomes import AnswerUnknown, CommandOnce
 from team_services.people import RootTaskCaller, resolve_root_task_caller
 from team_services.service import OperationFamily
 from team_services.task_activity import RootTree, TaskActivityReader, custody_progress_state
-from team_services.wire_helpers import message_reply as _message_reply, short_text, utc as _utc
+from team_services.wire_helpers import (
+    DEFAULT_COORDINATION_REASON as _FALLBACK_REASON,
+    DEFAULT_COORDINATION_TITLE as _FALLBACK_TITLE,
+    coordination_claim_wire as _claim_wire,
+    coordination_wait_target_wire as _wait_target_wire,
+    message_reply as _message_reply,
+    short_text,
+    utc as _utc,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -135,8 +146,6 @@ SHARED_WORK_KINDS: tuple[str, ...] = SHARED_WORK_READ_KINDS + SHARED_WORK_WRITE_
 SIDE_BY_SIDE_KINDS: frozenset[str] = frozenset(SHARED_WORK_KINDS)
 
 _VALID_REQUEST_KINDS = frozenset(k.value for k in RequestKind)
-_FALLBACK_TITLE = "Running request"
-_FALLBACK_REASON = "Working on resource"
 _RUNTIME_ERROR_TEXT = "Shared-work coordination request failed; try again in a moment."
 _OUTCOME_NOT_STORED_TEXT = "The shared-work change could not be recorded; try again in a moment."
 _WAIT_ENDED_KIND = "wait.ended"
@@ -198,88 +207,6 @@ def _table_exists(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
         (table_name,),
     ).fetchone()
     return row is not None
-
-
-def _parse_claim_resources(raw_json: str) -> list[str]:
-    try:
-        parsed = json.loads(raw_json or "[]")
-    except (TypeError, ValueError):
-        return []
-    return [str(item) for item in parsed if isinstance(item, str)]
-
-
-def _row_to_claim(row: Any) -> ClaimRecord:
-    return ClaimRecord(
-        team_id=str(row[0]),
-        claim_id=str(row[1]),
-        request_id=str(row[2]),
-        root_task_id=str(row[3]),
-        person_id=str(row[4] or ""),
-        agent_id=str(row[5]),
-        task_id=str(row[6]),
-        reason=str(row[7] or ""),
-        resources=tuple(_parse_claim_resources(str(row[8] or "[]"))),
-        created_at_utc=str(row[9]),
-        ends_at_utc=str(row[10]),
-        extensions_used=int(row[11] or 0),
-        state=ClaimState(str(row[12])),
-        ended_at_utc=str(row[13] or ""),
-    )
-
-
-def _row_to_wait(row: Any) -> WorkWaitRecord:
-    raw_target = str(row[8])
-    target_type: Literal["resource", "request"] = "request" if raw_target == "request" else "resource"
-    return WorkWaitRecord(
-        team_id=str(row[0]),
-        wait_id=str(row[1]),
-        seq=int(row[2]),
-        request_id=str(row[3]),
-        root_task_id=str(row[4]),
-        task_id=str(row[5]),
-        person_id=str(row[6] or ""),
-        agent_id=str(row[7]),
-        target_type=target_type,
-        resource_key=str(row[9] or ""),
-        person_scope=str(row[10] or ""),
-        target_root_task_id=str(row[11] or ""),
-        target_request_id=str(row[12] or ""),
-        reason=str(row[13] or ""),
-        created_at_utc=str(row[14]),
-        ends_by_utc=str(row[15]),
-        state=WaitState(str(row[16])),
-        ended_why=str(row[17] or ""),
-        granted_claim_id=str(row[18] or ""),
-        ended_at_utc=str(row[19] or ""),
-    )
-
-
-def _row_to_note(row: Any) -> ResourceNoteRecord:
-    return ResourceNoteRecord(
-        team_id=str(row[0]),
-        note_id=str(row[1]),
-        resource_key=str(row[2]),
-        person_scope=str(row[3] or ""),
-        request_id=str(row[4]),
-        root_task_id=str(row[5]),
-        person_id=str(row[6] or ""),
-        agent_id=str(row[7]),
-        task_id=str(row[8]),
-        text=str(row[9]),
-        written_at_utc=str(row[10]),
-        expires_at_utc=str(row[11] or ""),
-        state=NoteState(str(row[12])),
-    )
-
-
-def _claim_wire(claim: ClaimRecord) -> dict[str, Any]:
-    return {
-        "claim_id": claim.claim_id,
-        "resources": list(claim.resources)[:MAX_RESOURCES_PER_CALL],
-        "ends_at": _wire_ts(claim.ends_at_utc),
-        "extensions_left": claim.extensions_left,
-        "reason": _clean_reason(claim.reason),
-    }
 
 
 def _note_wire(note: ResourceNoteRecord) -> dict[str, Any]:
@@ -427,6 +354,8 @@ class SharedWorkOperations:
         self._logger = logger
         self._wake_event: Optional[asyncio.Event] = None
         self._wake_loop: Optional[asyncio.AbstractEventLoop] = None
+        # C33: ensure this team's lock row exists before any first claim/wait can race empty-team_id deletes.
+        self._repository.ensure_team_coordination_lock_row(self._team_id)
 
     def _resolve_access_service(self) -> Optional[AccessService]:
         if self._access_service is not None:
@@ -952,14 +881,10 @@ class SharedWorkOperations:
 
             own_waits_wire: list[dict[str, Any]] = []
             for w in own_waits[:MAX_LIST_ITEMS]:
-                if w.target_type == "request":
-                    on_obj: dict[str, Any] = {
-                        "type": "request",
-                        "root_task_id": w.target_root_task_id or w.target_request_id,
-                        "title": wait_target_titles.get(w.target_request_id, _FALLBACK_TITLE),
-                    }
-                else:
-                    on_obj = {"type": "resource", "resource": w.resource_key}
+                on_obj = _wait_target_wire(
+                    w,
+                    title=wait_target_titles.get(w.target_request_id, _FALLBACK_TITLE),
+                )
                 own_waits_wire.append(
                     {
                         "wait_id": w.wait_id,
