@@ -52,10 +52,13 @@ _LOGGER = logging.getLogger(__name__)
 
 ACCESS_DECISION_KIND = "access.decision"
 ACCESS_REVIEW_KIND = "access.review"
+PERSON_NOTIFY_KIND = "person.notify"
 CHANGE_REVIEW_CHOICES: tuple[str, ...] = ("keep_current", "use_change", "stop_request")
 CHANGE_REVIEW_DECISION_CHOICES: frozenset[str] = frozenset(CHANGE_REVIEW_CHOICES)
 CHANGE_REVIEW_RESOLVED_CHOICES: frozenset[str] = CHANGE_REVIEW_DECISION_CHOICES | frozenset({"withdrawn_by_message"})
 CHANGE_REVIEW_EXPIRY = timedelta(days=2)
+STOP_RETRY_INTERVAL_SECONDS = 30.0
+MAX_STOP_RETRY_ATTEMPTS = 5
 
 _NOTE_MAX_CHARS = 2000
 _DELIVERY_REF_RE = re.compile(r"^dr_[A-Za-z0-9_-]{16,124}$")
@@ -259,6 +262,8 @@ class TeamChangeReviewService:
         expiry_for_case: Optional[Callable[[ChangeCaseRecord, Optional[str], datetime], datetime]] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
+        stop_retry_interval_seconds: float = STOP_RETRY_INTERVAL_SECONDS,
+        max_stop_retry_attempts: int = MAX_STOP_RETRY_ATTEMPTS,
     ) -> None:
         self._team_id = team_id
         self._cases = cases
@@ -273,6 +278,9 @@ class TeamChangeReviewService:
         self._expiry_for_case = expiry_for_case
         self._clock = clock
         self._logger = logger
+        self._stop_retry_interval_seconds = max(0.0, float(stop_retry_interval_seconds))
+        self._max_stop_retry_attempts = max(1, int(max_stop_retry_attempts))
+        self._stop_retry_state: dict[str, tuple[int, datetime]] = {}
 
     def _extract_authority_claims(self, verified: VerifiedFrame) -> tuple[Optional[str], Optional[str]]:
         if verified.authority is None:
@@ -608,22 +616,95 @@ class TeamChangeReviewService:
                 recipient_agent_id=sender_agent_id,
                 decision_body=build_change_review_decision_body(opened_case, request_id=request_id, task_id=task_id),
             )
+        superseded_old_request_id: Optional[str] = None
         if opened_case.state is CaseState.ASKED and opened_case.review_request_id != request_id:
-            return await self._commit_decision(
-                delivery,
-                outbox=outbox,
-                installation=installation,
-                request_id=request_id,
-                task_id=task_id,
-                recipient_agent_id=sender_agent_id,
-                decision_body=_refuse(
-                    "not_allowed",
-                    f"Change review {opened_case.review_request_id} is already open for case {case_id}.",
-                ),
-            )
+            if opened_case.task_id == task_id:
+                old_request_id = opened_case.review_request_id
+                superseded = await asyncio.to_thread(
+                    self._cases.supersede_review,
+                    team_id=self._team_id,
+                    case_id=case_id,
+                    old_review_request_id=old_request_id,
+                    new_review_request_id=request_id,
+                    task_id=task_id,
+                    question=question,
+                    expires_at=expires_at,
+                    requester_agent_id=sender_agent_id,
+                    requester_agent_type=sender_agent_type,
+                    schedule_id=schedule_id,
+                    conversation_id=conversation_id,
+                    delivery_ref=delivery_ref or "",
+                    now=now,
+                )
+                if superseded is not None:
+                    superseded_old_request_id = old_request_id
+                    opened_case = superseded
+                    self._logger.info(
+                        "Superseded open change review for the same task with a new review request. "
+                        "event=team_change_review_superseded team=%s case_id=%s old_request_id=%s "
+                        "new_request_id=%s task_id=%s",
+                        self._team_id,
+                        case_id,
+                        old_request_id,
+                        request_id,
+                        task_id,
+                    )
+                else:
+                    latest = await asyncio.to_thread(self._cases.get_case, self._team_id, case_id)
+                    if latest is not None and latest.state in _TERMINAL_CASE_STATES:
+                        return await self._commit_decision(
+                            delivery,
+                            outbox=outbox,
+                            installation=installation,
+                            request_id=request_id,
+                            task_id=task_id,
+                            recipient_agent_id=sender_agent_id,
+                            decision_body=build_change_review_decision_body(
+                                latest, request_id=request_id, task_id=task_id
+                            ),
+                        )
+                    return await self._commit_decision(
+                        delivery,
+                        outbox=outbox,
+                        installation=installation,
+                        request_id=request_id,
+                        task_id=task_id,
+                        recipient_agent_id=sender_agent_id,
+                        decision_body=_refuse(
+                            "not_allowed",
+                            f"Change review {old_request_id} is already open for case {case_id}.",
+                        ),
+                    )
+            else:
+                return await self._commit_decision(
+                    delivery,
+                    outbox=outbox,
+                    installation=installation,
+                    request_id=request_id,
+                    task_id=task_id,
+                    recipient_agent_id=sender_agent_id,
+                    decision_body=_refuse(
+                        "not_allowed",
+                        f"Change review {opened_case.review_request_id} is already open for case {case_id}.",
+                    ),
+                )
 
         extra_entries: list[NewDurableOutboxEntry] = []
         edge_id = _edge_id_from_rows(root_row, custody_row, self._edges_fn)
+        if superseded_old_request_id and edge_id:
+            extra_entries.append(
+                self._prepare_review_entry(
+                    outbox,
+                    installation=installation,
+                    edge_id=edge_id,
+                    review_body={
+                        "request_id": superseded_old_request_id,
+                        "state": {"type": "closed", "reason": "withdrawn"},
+                    },
+                    request_id=superseded_old_request_id,
+                    task_id=task_id,
+                )
+            )
         if opened_case.review_request_id == request_id and edge_id and delivery_ref:
             brief_ref = await self._store_brief_blob(opened_case, person_ref=person_ref)
             open_expires = (
@@ -882,7 +963,10 @@ class TeamChangeReviewService:
                 person=decider_person,
                 note=note,
             )
+            if not stop_succeeded:
+                self._stop_retry_state[updated_case.case_id] = (1, now)
         if stop_succeeded:
+            self._stop_retry_state.pop(updated_case.case_id, None)
             await asyncio.to_thread(self._cases.mark_review_notified, self._team_id, request_id, now=now)
         if status is ReplayStatus.NEW:
             self._logger.info(
@@ -1253,10 +1337,15 @@ class TeamChangeReviewService:
         if self._outbox_fn() is None or not self._installation_fn():
             return 0
         pending = await asyncio.to_thread(self._cases.list_unnotified_closed_reviews, self._team_id)
+        now = self._clock()
         sent = 0
         for case in pending:
             if not case.review_request_id:
                 continue
+            if case.state is CaseState.STOPPED:
+                attempts, last_at = self._stop_retry_state.get(case.case_id, (0, None))
+                if last_at is not None and (now - last_at).total_seconds() < self._stop_retry_interval_seconds:
+                    continue
             custody_row = (
                 await asyncio.to_thread(self._custody_repository.get, self._team_id, case.task_id)
                 if case.task_id
@@ -1281,6 +1370,11 @@ class TeamChangeReviewService:
                         if custody_row is not None and custody_row.root_task_id != custody_row.task_id
                         else custody_row
                     )
+                    root_task_id = (
+                        (root_row.task_id if root_row is not None else None)
+                        or (custody_row.root_task_id if custody_row is not None else None)
+                        or case.task_id
+                    )
                     stopped_ok = await self._stop_request_tree(
                         case=case,
                         custody_row=custody_row,
@@ -1289,16 +1383,107 @@ class TeamChangeReviewService:
                         note=case.decision_note,
                     )
                     if stopped_ok:
+                        self._stop_retry_state.pop(case.case_id, None)
                         await asyncio.to_thread(
                             self._cases.mark_review_notified,
                             self._team_id,
                             case.review_request_id,
-                            now=self._clock(),
+                            now=now,
                         )
                         sent += 1
+                    else:
+                        attempts = self._stop_retry_state.get(case.case_id, (0, now))[0] + 1
+                        if attempts >= self._max_stop_retry_attempts:
+                            self._stop_retry_state.pop(case.case_id, None)
+                            self._logger.error(
+                                "Giving up on stopping request tree after repeated failures for stop_request "
+                                "change review. event=team_change_review_stop_gave_up team=%s case_id=%s "
+                                "root_task_id=%s attempts=%d",
+                                self._team_id,
+                                case.case_id,
+                                root_task_id or "-",
+                                attempts,
+                            )
+                            await self._enqueue_stop_gave_up_notice(
+                                case=case,
+                                custody_row=custody_row,
+                                root_row=root_row,
+                                root_task_id=root_task_id,
+                            )
+                            await asyncio.to_thread(
+                                self._cases.mark_review_notified,
+                                self._team_id,
+                                case.review_request_id,
+                                now=now,
+                            )
+                        else:
+                            self._stop_retry_state[case.case_id] = (attempts, now)
                 else:
                     sent += 1
         return sent
+
+    async def _enqueue_stop_gave_up_notice(
+        self,
+        *,
+        case: ChangeCaseRecord,
+        custody_row: Optional[TeamTaskCustodyRecord],
+        root_row: Optional[TeamTaskCustodyRecord],
+        root_task_id: str,
+    ) -> None:
+        """Inform the person via ``person.notify`` (``work_stuck``) when ``stop_request`` retries are exhausted (C37)."""
+
+        outbox = self._outbox_fn()
+        installation = self._installation_fn()
+        edge_id = _edge_id_from_rows(root_row, custody_row, self._edges_fn)
+        delivery_ref = (case.delivery_ref or "").strip()
+        if outbox is None or not installation or not edge_id or not delivery_ref:
+            return
+        body: dict[str, Any] = {
+            "notice_id": f"cr_stop_failed_{case.review_request_id or case.case_id}",
+            "recipient": {"type": "person", "delivery_ref": delivery_ref},
+            "text": (
+                f"Could not finish stopping the task for your change-review decision on "
+                f"{case.record_label or case.record_key} after {self._max_stop_retry_attempts} attempts. "
+                "Please check your running tasks or ask an administrator to stop it."
+            ),
+            "urgency": "urgent",
+            "reason": {"source": "code", "code": "work_stuck"},
+        }
+        if root_task_id:
+            body["task_id"] = root_task_id
+        if case.conversation_id:
+            body["conversation_id"] = case.conversation_id
+        try:
+            adapter, _ = body_model(PERSON_NOTIFY_KIND)
+            validated = cast(
+                dict[str, Any], adapter.validate_python(body).model_dump(mode="json", exclude_none=True)
+            )
+            audience = {
+                "installation": installation,
+                "team": self._team_id,
+                "target": "edge",
+                "id": edge_id,
+            }
+            idem_key = expected_idempotency_key(
+                {"body": validated, "audience": audience}, KINDS[PERSON_NOTIFY_KIND], False, None
+            )
+            await outbox.publish_or_enqueue_idempotent(
+                kind=PERSON_NOTIFY_KIND,
+                idempotency_key=idem_key,
+                build_entry=lambda: IdempotentOutboxEntry(
+                    team=self._team_id,
+                    body=validated,
+                    audience=audience,
+                    correlation={"request_id": case.review_request_id or case.case_id},
+                ),
+            )
+        except Exception:  # noqa: BLE001 - error already logged with event=team_change_review_stop_gave_up
+            self._logger.exception(
+                "Could not enqueue stuck-work notice after stop_request retry exhaustion. "
+                "event=team_change_review_stop_notice_failed team=%s case_id=%s",
+                self._team_id,
+                case.case_id,
+            )
 
     async def _maintain(self) -> None:
         await self.retry_unnotified_closed_reviews()

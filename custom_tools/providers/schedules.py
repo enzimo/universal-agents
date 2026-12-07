@@ -763,6 +763,15 @@ def create_scheduled_job(
         with after_saved_change(payload, record_id=schedule_id, step="waking the scheduler", logger=logger):
             wake_scheduler(agent)
         return json.dumps(payload)
+    except ChangeRefused as refusal:
+        return failed(
+            {
+                "error": refusal.message,
+                "error_code": refusal.reason.value,
+                "reason_code": refusal.reason.value,
+                **refusal.details,
+            }
+        )
     except Exception as exc:
         return failed({"error": str(exc)})
 

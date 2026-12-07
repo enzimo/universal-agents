@@ -1443,6 +1443,39 @@ class TeamCustodyRepository:
             ).fetchone()
         return row is not None
 
+    def open_schedule_tasks(
+        self,
+        team_id: str,
+        agent_id: str,
+        schedule_id: str,
+        *,
+        person_ref: Optional[str] = None,
+        limit: int = 2,
+    ) -> list[TeamTaskCustodyRecord]:
+        """Return open claimed custody rows held by ``agent_id`` for ``schedule_id`` (C35)."""
+
+        if not agent_id or not schedule_id:
+            return []
+        p = self.dialect.bind
+        clauses = [
+            f"team_id = {p}",
+            f"state = {p}",
+            f"holder_agent_id = {p}",
+            f"schedule_id = {p}",
+        ]
+        params: list[Any] = [team_id, STATE_CLAIMED, agent_id, schedule_id]
+        if person_ref is not None:
+            clauses.append(f"person_ref = {p}")
+            params.append(person_ref)
+        where_sql = " AND ".join(clauses)
+        safe_limit = max(1, int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE} WHERE {where_sql} LIMIT {safe_limit}",
+                tuple(params),
+            ).fetchall()
+        return [_row_to_record(row) for row in rows]
+
     def has_conflicting_root_task(
         self,
         team_id: str,

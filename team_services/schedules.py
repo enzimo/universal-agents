@@ -78,7 +78,7 @@ from custom_transport.protocol1.knowledge_blobs import (
     KnowledgeBlobUnavailable,
     decode_text_content,
 )
-from storage.change_ledger import ChangeRefused, ChangeWriter, ChangeWriterKind, work_writer
+from storage.change_ledger import ChangeRefused, work_writer
 from storage.operation_outcomes import CommandOutcome
 from storage.schedule_changes import ScheduleWriter
 from storage.runtime_state_repository import RuntimeStateRepository, create_runtime_state_repository
@@ -106,6 +106,7 @@ _AGENT_PERSON_SYSTEM_KINDS = frozenset({
 })
 _INSTRUCTION_MAX_CHARS = 2_000_000
 _INSTALL_BRIEF_TEXT_KEY = "_brief_text"
+_INSTALL_REQUEST_ID_KEY = "_brief_request_id"
 _MESSAGE_MAX = 500
 _PREVIEW_MAX = 500
 # The schedule list schema's name and run-note string limit.
@@ -259,8 +260,10 @@ class ScheduleOperations:
             if verified.authority is not None and isinstance(verified.authority.token.person, str)
             else None
         )
-        request_id: Optional[str] = None
-        if verified.authority is not None:
+        request_id: Optional[str] = (
+            str(reply.get(_INSTALL_REQUEST_ID_KEY) or "").strip() or None
+        )
+        if not request_id and verified.authority is not None:
             bound = verified.authority.token.bound_to
             raw_req = getattr(bound, "request_id", None)
             if isinstance(raw_req, str) and raw_req.strip():
@@ -298,7 +301,11 @@ class ScheduleOperations:
                 exc_info=exc,
             )
             return _message("runtime_error", "Could not store the change-conflict brief; try again.")
-        fitted = {key: value for key, value in reply.items() if key != _INSTALL_BRIEF_TEXT_KEY}
+        fitted = {
+            key: value
+            for key, value in reply.items()
+            if key not in (_INSTALL_BRIEF_TEXT_KEY, _INSTALL_REQUEST_ID_KEY)
+        }
         fitted["brief"] = dict(ref)
         return fitted
 
@@ -402,6 +409,7 @@ class ScheduleOperations:
             return once.final(reply) if once is not None else reply
         assert once is not None
         captured: list[ScheduleInstallResult] = []
+        writer_request_ids: list[str] = []
         reply = once.run(
             lambda: self._install(
                 actor,
@@ -410,8 +418,14 @@ class ScheduleOperations:
                 cancelled,
                 resolved_instruction=resolved_instruction,
                 captured=captured,
+                writer_request_ids=writer_request_ids,
             ),
-            refusal_for=lambda error: self._install_refusal(person, body, error),
+            refusal_for=lambda error: self._install_refusal(
+                person,
+                body,
+                error,
+                writer_request_id=writer_request_ids[-1] if writer_request_ids else None,
+            ),
         )
         if captured:
             result = captured[-1]
@@ -954,6 +968,7 @@ class ScheduleOperations:
         *,
         resolved_instruction: Optional[str],
         captured: list[ScheduleInstallResult],
+        writer_request_ids: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         assert actor.person is not None
         person = actor.person
@@ -1043,6 +1058,8 @@ class ScheduleOperations:
                 install_writer = ScheduleWriter.person(person.team_id, person.person_id)
             elif actor.from_agent:
                 install_writer = self._agent_install_writer(actor, person)
+                if writer_request_ids is not None and install_writer.writer.request_id:
+                    writer_request_ids.append(install_writer.writer.request_id)
         result = self._store.install(
             schedule,
             mode=str(body["mode"]),
@@ -1074,13 +1091,50 @@ class ScheduleOperations:
         return replies[-1]
 
     def _agent_install_writer(self, actor: InstallActorCheck, person: CommandPerson) -> ScheduleWriter:
-        """Build the change-ledger writer for an agent-initiated ``schedules.install`` (F10)."""
+        """Build the change-ledger writer for an agent-initiated ``schedules.install`` (F10, C35)."""
 
         if actor.permit_schedule_id:
-            # Standing permit tokens carry no per-run request_id; record as scheduled without request lookup.
+            # Resolve the single open custody row for this scheduled run so permit-backed
+            # installs are checked under the run's admitted request_id (C01, C35).
+            rows = (
+                self._custody_repository.open_schedule_tasks(
+                    person.team_id,
+                    str(actor.agent_id or ""),
+                    actor.permit_schedule_id,
+                    person_ref=actor.person_ref,
+                    limit=2,
+                )
+                if self._custody_repository is not None and actor.agent_id
+                else []
+            )
+            req_ids = {
+                str(row.request_id or "").strip()
+                for row in rows
+                if str(row.request_id or "").strip()
+            }
+            if len(req_ids) != 1:
+                self._logger.warning(
+                    "Could not resolve a unique admitted scheduled run for permit-backed schedules.install; refusing. "
+                    "event=team_schedule_install_permit_run_unresolved team=%s agent=%s schedule_id=%s matches=%d",
+                    person.team_id,
+                    actor.agent_id or "-",
+                    actor.permit_schedule_id,
+                    len(req_ids),
+                )
+                raise ChangeRefused(
+                    ChangeRefusal.REQUEST_CLOSED,
+                    "The scheduled run for this schedule permit is not open or could not be uniquely identified.",
+                    details={"request_state": "closed"},
+                )
+            resolved_request_id = next(iter(req_ids))
             return ScheduleWriter(
                 person.team_id,
-                ChangeWriter(ChangeWriterKind.SCHEDULED, person_id=person.person_id, checked=False),
+                work_writer(
+                    person_id=person.person_id,
+                    request_id=resolved_request_id,
+                    checked=self._request_conflict_checks,
+                    scheduled=True,
+                ),
             )
         request_id = str(actor.bound_request_id or "").strip()
         is_scheduled = bool(actor.source_schedule_id)
@@ -1094,7 +1148,14 @@ class ScheduleOperations:
             ),
         )
 
-    def _install_refusal(self, person: CommandPerson, body: dict[str, Any], error: Exception) -> dict[str, Any]:
+    def _install_refusal(
+        self,
+        person: CommandPerson,
+        body: dict[str, Any],
+        error: Exception,
+        *,
+        writer_request_id: Optional[str] = None,
+    ) -> dict[str, Any]:
         if isinstance(error, ChangeRefused):
             if error.reason is ChangeRefusal.REQUEST_CLOSED:
                 reply = _message("request_closed", str(error))
@@ -1120,6 +1181,8 @@ class ScheduleOperations:
                     reply = _message("change_conflict", str(error))
                     reply["case_id"] = case_id
                     reply[_INSTALL_BRIEF_TEXT_KEY] = brief_text
+                    if writer_request_id:
+                        reply[_INSTALL_REQUEST_ID_KEY] = writer_request_id
                     return reply
                 return _message("runtime_error", str(error))
             if error.reason is ChangeRefusal.CHANGED_SINCE_READ:

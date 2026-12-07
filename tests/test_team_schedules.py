@@ -1594,6 +1594,13 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
 
         # 4. Administrator's internal_improvement owner permit creates user schedules UNVOUCHED and
         #    is refused for system-managed schedules (cannot bypass vouching via is_system_managed_schedule).
+        #    Create sched_ada_target beforehand so Step 5's permit run starts after it exists (C35).
+        vouched_ada = await _send(_user_body("req-ada-1", "sched_ada_target"), ada_gw_token)
+        assert store.is_owner_vouched("sched_ada_target") is True
+        ada_vouched_permit = store.run_permit("sched_ada_target")
+        assert ada_vouched_permit is not None
+        assert ada_vouched_permit.bound_to.id == f"{SCHEDULE_PERMIT_PREFIX}sched_ada_target"
+
         maint = ScheduledMessage(
             schedule_id="sched_internal_imp",
             schedule_name="internal_improvement:team",
@@ -1637,11 +1644,6 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
 
         # 5. Scheduler-signed replace on an existing vouched schedule drops vouching and replaces its vouched permit
         #    with an unvouched (no-roles) permit.
-        vouched_ada = await _send(_user_body("req-ada-1", "sched_ada_target"), ada_gw_token)
-        assert store.is_owner_vouched("sched_ada_target") is True
-        ada_vouched_permit = store.run_permit("sched_ada_target")
-        assert ada_vouched_permit is not None
-        assert ada_vouched_permit.bound_to.id == f"{SCHEDULE_PERMIT_PREFIX}sched_ada_target"
         replaced = await _send(
             _user_body(
                 "req-ada-rep",

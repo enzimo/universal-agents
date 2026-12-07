@@ -221,7 +221,6 @@ def seed_test_task_custody(
 ) -> None:
     """Seed one claimed custody row in ``team_services_task_custody`` (and open ``change_requests``) for tests."""
 
-    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
     from storage.change_ledger import ChangeRequestStore
     from storage.team_custody_repository import NewTaskCustodyRequest
 
@@ -271,7 +270,7 @@ def seed_test_task_custody(
         now=now,
     )
     storage_settings = getattr(custody_repo, "settings", None) or getattr(custody_repo, "_storage_settings", None)
-    if storage_settings is not None and resolved_request_id and not is_schedule_permit_binding(resolved_request_id):
+    if storage_settings is not None and resolved_request_id:
         resolved_person = str(person_id or "").strip()
         if not resolved_person and person_ref:
             try:
@@ -466,6 +465,13 @@ class FakeSchedulerHost:
                         team_id, sender_agent, seed_sched_id, person_ref=seed_person_ref
                     )
                 if needs_seed and seed_task_id:
+                    gc_info = getattr(getattr(task_info, "meta", None), "gateway_context", None) if task_info is not None else None
+                    sched_run_ctx = getattr(getattr(gc_info, "schedule_run", None), "context_id", None)
+                    seed_req_id = (
+                        str(authority.get("bound_to", {}).get("request_id") or "").strip()
+                        or (str(sched_run_ctx).strip() if isinstance(sched_run_ctx, str) and sched_run_ctx.strip() else "")
+                        or None
+                    )
                     seed_test_task_custody(
                         ops._custody_repository,
                         team_id=team_id,
@@ -474,7 +480,7 @@ class FakeSchedulerHost:
                         holder_agent_id=sender_agent,
                         schedule_id=seed_sched_id,
                         person_ref=seed_person_ref,
-                        request_id=str(authority.get("bound_to", {}).get("request_id") or "") or None,
+                        request_id=seed_req_id,
                     )
         verified = _verified_team_frame(
             kind, payload, sender_agent=sender_agent, authority=authority, team=team_id

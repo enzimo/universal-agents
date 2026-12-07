@@ -272,6 +272,68 @@ class ChangeCaseStore:
             conn.commit()
         return (_row_to_case(updated_row) if updated_row is not None else None), int(getattr(cursor, "rowcount", 0) or 0) > 0
 
+    def supersede_review(
+        self,
+        *,
+        team_id: str,
+        case_id: str,
+        old_review_request_id: str,
+        new_review_request_id: str,
+        task_id: str,
+        question: str,
+        expires_at: datetime,
+        requester_agent_id: str,
+        requester_agent_type: str,
+        schedule_id: str = "",
+        conversation_id: str = "",
+        delivery_ref: str = "",
+        now: datetime,
+    ) -> ChangeCaseRecord | None:
+        """Atomically supersede an open ``asked`` review for the same task with a new request id (C34)."""
+
+        if not team_id or not case_id or not old_review_request_id or not new_review_request_id or not task_id:
+            return None
+        p = self._dialect.bind
+        at = now.isoformat()
+        exp = expires_at.isoformat()
+        with self._connect() as conn:
+            self._begin_write(conn)
+            updated_row = conn.execute(
+                f"""
+                UPDATE change_cases
+                SET review_request_id={p}, question={p}, expires_at_utc={p},
+                    requester_agent_id={p}, requester_agent_type={p},
+                    schedule_id=CASE WHEN {p} <> '' THEN {p} ELSE schedule_id END,
+                    conversation_id=CASE WHEN {p} <> '' THEN {p} ELSE conversation_id END,
+                    delivery_ref=CASE WHEN {p} <> '' THEN {p} ELSE delivery_ref END,
+                    updated_at_utc={p}
+                WHERE team_id={p} AND case_id={p} AND state={p}
+                  AND review_request_id={p} AND task_id={p}
+                RETURNING {_CASE_SELECT_COLUMNS}
+                """,
+                (
+                    new_review_request_id,
+                    question,
+                    exp,
+                    requester_agent_id,
+                    requester_agent_type,
+                    schedule_id,
+                    schedule_id,
+                    conversation_id,
+                    conversation_id,
+                    delivery_ref,
+                    delivery_ref,
+                    at,
+                    team_id,
+                    case_id,
+                    CaseState.ASKED.value,
+                    old_review_request_id,
+                    task_id,
+                ),
+            ).fetchone()
+            conn.commit()
+        return _row_to_case(updated_row) if updated_row is not None else None
+
     def record_decision(
         self,
         *,

@@ -1712,12 +1712,19 @@ async def test_f4_change_review_view_renders_real_code_written_brief_fields(tmp_
 
 
 @pytest.mark.asyncio
-async def test_f5_duplicate_ask_about_change_refused_and_case_id_fallback_resumes_blocker(tmp_path: Path) -> None:
-    """F5: Duplicate access.request with a new request_id on an ASKED case is refused (not waiting), and case_id fallback resumes stale blocker."""
+async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task_is_refused(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """F5 + C34: Same-task retry supersedes cr_1 -> cr_2 (closing cr_1 card in gateway, resuming remote task with no local case store), while a sibling task is refused not_allowed."""
 
     import asyncio
 
-    from custom_agents.change_review_runtime import resume_decided_change_reviews
+    from assistant_gateway.access_inbox import GatewayAccessInbox
+    from custom_agents import change_review_runtime
+    from custom_agents.change_review_runtime import (
+        handle_change_review_decision,
+        resume_decided_change_reviews,
+    )
     from custom_agents.task_human_interaction_blockers import (
         get_human_interaction_blocker,
         record_human_interaction_blocker,
@@ -1731,16 +1738,50 @@ async def test_f5_duplicate_ask_about_change_refused_and_case_id_fallback_resume
         Task,
     )
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+    from storage.team_custody_repository import NewTaskCustodyRequest
 
     env = _build_team_services_stack(tmp_path)
     now = env["clock_box"][0]
     case = _seed_conflict_case(
         env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now,
     )
+    # Also seed a sibling delegated task under the same root request.
+    custody = env["change_reviews"]._custody_repository
+    custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM, task_id="sibling-1", root_task_id="root-1", parent_task_id="root-1",
+            request_id="work-req-1", task_number=2, origin="delegation", requester_id="lead-1",
+            requester_target="agent", target_kind="agent", target_id="worker-1",
+            dispatch_message_id="msg-sib-1", authority_token=None, person_ref="pref_alice",
+            schedule_id=None, objective_id=None, copy_expires_at=None, now=now,
+        )
+    )
+    custody.process_claim(
+        team_id=TEAM, task_id="sibling-1", claimant_agent_id="worker-1",
+        claimant_runtime_id="rt_worker", claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}), claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker", custody_window={"renewed_by": "host_record", "seconds": 300}, now=now,
+    )
     lead_session = SimpleNamespace(role="lead", agent_type="TeamLead")
     lead_auth = _make_agent_authority(root_task_id="root-1", person_ref="pref_alice")
 
-    # First request opens cr_f5_first -> waiting
+    # Gateway Inbox reads the shared change_cases store and handles wire access.review events.
+    gw_inbox = GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=TEAM, instance_name="inst-c34", lead_agent_type="TeamLead",
+            inbox_url="http://localhost:8080/webchat", instance_root=tmp_path,
+            storage_settings=env["storage"], cedar_binary=None, authorization_enabled=False,
+        ),
+        memberships=MembershipRoles(_StubIdentity()),
+        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _c: None),
+        proactive_session=lambda: None,
+        emit_delivery_event=AsyncMock(),
+        protocol1_work=None,
+        person_ref_resolver=lambda pid: f"pref_{pid}",
+    )
+
+    # 1. First ask opens cr_f5_first -> waiting + gateway card open.
     d1 = _make_delivery(
         kind="access.request",
         body={
@@ -1752,39 +1793,145 @@ async def test_f5_duplicate_ask_about_change_refused_and_case_id_fallback_resume
         session=lead_session, authority=lead_auth,
     )
     await env["access_requests"].handle_access_request(d1)
-    published_1 = [json.loads(p.decode("utf-8")) for _, p in env["js"].published]
-    assert any(
-        m["kind"] == "access.decision" and m["body"]["request_id"] == "cr_f5_first"
-        and m["body"]["status"]["state"] == "waiting"
-        for m in published_1
-    )
+    idx = len(env["js"].published)
+    for _, raw in env["js"].published:
+        msg = json.loads(raw.decode("utf-8"))
+        if msg["kind"] == "access.review":
+            await gw_inbox.handle_wire_access_review(msg["body"])
+    assert any(r["request_id"] == "cr_f5_first" for r in (await gw_inbox.inbox("user-alice"))["reviews"])
 
-    # Second request with NEW request_id cr_f5_second -> MUST be refused (not_allowed), NOT waiting!
+    # 2. Same task asks again with NEW request_id cr_f5_second (simulating send timeout / crash before wait staged):
+    #    MUST supersede cr_f5_first -> enqueue access.review(closed, withdrawn) for cr_f5_first,
+    #    access.review(open) for cr_f5_second, and access.decision(waiting) for cr_f5_second!
     d2 = _make_delivery(
         kind="access.request",
         body={
             "request_id": "cr_f5_second",
             "task_id": "root-1",
-            "what": {"type": "change_review", "case_id": case.case_id, "question": "Duplicate ask?"},
+            "what": {"type": "change_review", "case_id": case.case_id, "question": "Retried ask?"},
         },
         now=now + timedelta(seconds=1), issuer_runtime="rt_lead", issuer_agent="lead-1", cert_roles=("lead_host",),
         session=lead_session, authority=lead_auth,
     )
     await env["access_requests"].handle_access_request(d2)
-    published_2 = [json.loads(p.decode("utf-8")) for _, p in env["js"].published]
+    published_2 = [json.loads(p.decode("utf-8")) for _, p in env["js"].published[idx:]]
+    idx = len(env["js"].published)
+    for msg in published_2:
+        if msg["kind"] == "access.review":
+            await gw_inbox.handle_wire_access_review(msg["body"])
+    assert any(
+        m["kind"] == "access.review"
+        and m["body"]["request_id"] == "cr_f5_first"
+        and m["body"]["state"] == {"type": "closed", "reason": "withdrawn"}
+        for m in published_2
+    )
+    assert any(
+        m["kind"] == "access.review"
+        and m["body"]["request_id"] == "cr_f5_second"
+        and m["body"]["state"]["type"] == "open"
+        for m in published_2
+    )
     dup_dec = next(
         m["body"] for m in published_2
         if m["kind"] == "access.decision" and m["body"]["request_id"] == "cr_f5_second"
     )
-    assert dup_dec["status"]["state"] == "refused"
-    assert dup_dec["status"]["code"] == "not_allowed"
-    assert "cr_f5_first" in dup_dec["status"]["message"]
+    assert dup_dec["status"]["state"] == "waiting"
+    # Gateway Inbox shows ONLY cr_f5_second open (cr_f5_first is closed)!
+    open_ids = [r["request_id"] for r in (await gw_inbox.inbox("user-alice"))["reviews"] if r["can_decide"]]
+    assert open_ids == ["cr_f5_second"]
 
-    # Also prove resume_decided_change_reviews recovers a stale blocker keyed on cr_f5_second via case_id fallback!
-    env["case_store"].record_decision(
-        team_id=TEAM, review_request_id="cr_f5_first", choice="use_change",
-        decided_by="user-alice", note="Go ahead", now=now + timedelta(minutes=1),
+    # 3. Sibling task in the same request asking cr_f5_sibling -> MUST still be refused not_allowed!
+    d_sib = _make_delivery(
+        kind="access.request",
+        body={
+            "request_id": "cr_f5_sibling",
+            "task_id": "sibling-1",
+            "what": {"type": "change_review", "case_id": case.case_id, "question": "Sibling ask?"},
+        },
+        now=now + timedelta(seconds=2), issuer_runtime="rt_worker", issuer_agent="worker-1",
+        cert_roles=("worker_host",), session=SimpleNamespace(role="worker", agent_type="Researcher"),
+        authority=lead_auth,
     )
+    await env["access_requests"].handle_access_request(d_sib)
+    published_sib = [json.loads(p.decode("utf-8")) for _, p in env["js"].published[idx:]]
+    idx = len(env["js"].published)
+    sib_dec = next(
+        m["body"] for m in published_sib
+        if m["kind"] == "access.decision" and m["body"]["request_id"] == "cr_f5_sibling"
+    )
+    assert sib_dec["status"]["state"] == "refused"
+    assert sib_dec["status"]["code"] == "not_allowed"
+    assert "cr_f5_second" in sib_dec["status"]["message"]
+
+    # 4. Person decides cr_f5_second -> remote agent with NO local ChangeCaseStore resumes cleanly!
+    res_del = _make_delivery(
+        kind="access.resolved",
+        body={"request_id": "cr_f5_second", "decision_id": "dec_c34_2", "choice": "use_change", "note": "Proceed"},
+        now=now + timedelta(seconds=5), issuer_runtime="edge_main", issuer_agent=None, cert_roles=("gateway",),
+        authority=_make_gateway_authority(request_id="cr_f5_second", person_ref="pref_alice"),
+    )
+    await env["access_decisions"].handle_access_resolved(res_del)
+    published_res = [json.loads(p.decode("utf-8")) for _, p in env["js"].published[idx:]]
+    dec_body = next(
+        m["body"] for m in published_res
+        if m["kind"] == "access.decision" and m["body"]["request_id"] == "cr_f5_second"
+    )
+    assert dec_body["status"]["state"] == "change_decided"
+    assert dec_body["status"]["choice"] == "use_change"
+
+    remote_tm = TaskManager(db_path=str(tmp_path / "remote_worker_only.db"))
+    remote_tm.set_owner_identity("lead-1", "TeamLead", TEAM, "TeamLead")
+    remote_tm.add_task(
+        Task(task_id="root-1", task_type=MessageMetaType.REQUEST, problem_statement="Remote C34"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(
+            conversation_id="conv-alice-1", requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="user-alice"),
+        ),
+        owner_person_id="user-alice",
+    )
+    remote_tm.update_main_task_state("root-1", ProgressState.WAITING, now.isoformat())
+    record_human_interaction_blocker(
+        remote_tm, "root-1",
+        {
+            "kind": CHANGE_REVIEW_INTERRUPT_KIND,
+            CHANGE_REVIEW_REQUEST_ID_KEY: "cr_f5_second",
+            CHANGE_REVIEW_CASE_ID_KEY: case.case_id,
+            "summary": "Waiting on cr_f5_second",
+        },
+    )
+    remote_agent = SimpleNamespace(
+        id="lead-1", team_id=TEAM, named_agent_type="TeamLead", storage_settings=None,
+        task_manager=remote_tm, _interrupted_turn_sessions={}, _has_pending_work=False,
+        paused=True, _should_exit=asyncio.Event(),
+    )
+    monkeypatch.setattr(change_review_runtime, "change_case_store_for_agent", lambda _a: None)
+    await handle_change_review_decision(
+        remote_agent,
+        decision=DecodedAccessDecision(
+            request_id="cr_f5_second",
+            task_id="root-1",
+            state="change_decided",
+            level=None,
+            lifetime=None,
+            expires_at=None,
+            note="Proceed",
+            withdrawn_by=None,
+            refused_code=None,
+            refused_message=None,
+            decider=None,
+            sender_agent_id=None,
+            sender_runtime="team_services",
+            sender_is_team_services=True,
+            expires_at_frame=now + timedelta(minutes=5),
+            choice="use_change",
+        ),
+    )
+    assert get_human_interaction_blocker(remote_tm, "root-1") is None
+    assert remote_tm.get_task_info("root-1").state == ProgressState.ACCEPTED
+
+    # 5. Also verify single-machine case_id fallback resumes a stale blocker keyed on an old id!
+    monkeypatch.undo()
     tm = TaskManager(db_path=str(env["storage"].sqlite_path))
     tm.set_owner_identity("lead-1", "TeamLead", TEAM, "TeamLead")
     tm.add_task(
@@ -1801,7 +1948,7 @@ async def test_f5_duplicate_ask_about_change_refused_and_case_id_fallback_resume
         tm, "root-1",
         {
             "kind": CHANGE_REVIEW_INTERRUPT_KIND,
-            CHANGE_REVIEW_REQUEST_ID_KEY: "cr_f5_second",
+            CHANGE_REVIEW_REQUEST_ID_KEY: "cr_f5_stale_id",
             CHANGE_REVIEW_CASE_ID_KEY: case.case_id,
             "summary": "Waiting on stale id",
         },
@@ -1817,8 +1964,12 @@ async def test_f5_duplicate_ask_about_change_refused_and_case_id_fallback_resume
 
 
 @pytest.mark.asyncio
-async def test_f11_stop_request_keeps_unnotified_on_stopper_failure_and_retries_in_upkeep(tmp_path: Path) -> None:
-    """F11: If stop_root_tree fails transiently on stop_request, notified_at_utc stays empty and upkeep retries it."""
+async def test_f11_c37_stop_request_spaced_retry_and_bounded_give_up_notice(
+    tmp_path: Path, caplog: Any
+) -> None:
+    """F11 + C37: Transient stopper failure spaces retries and succeeds after interval; persistent failure gives up after N attempts, marks notified, logs event=team_change_review_stop_gave_up, and enqueues work_stuck person.notify."""
+
+    import logging
 
     env = _build_team_services_stack(tmp_path)
     now = env["clock_box"][0]
@@ -1828,7 +1979,8 @@ async def test_f11_stop_request_keeps_unnotified_on_stopper_failure_and_retries_
     env["case_store"].open_review(
         team_id=TEAM, case_id=case.case_id, review_request_id="cr_f11_1", question="Stop?",
         expires_at=now + timedelta(days=2), task_id="root-1",
-        requester_agent_id="lead-1", requester_agent_type="TeamLead", now=now,
+        requester_agent_id="lead-1", requester_agent_type="TeamLead",
+        delivery_ref="dr_alice_chat_0000000001", now=now,
     )
 
     attempts = [0]
@@ -1852,12 +2004,91 @@ async def test_f11_stop_request_keeps_unnotified_on_stopper_failure_and_retries_
     assert after_fail is not None and after_fail.state is CaseState.STOPPED
     assert after_fail.notified_at_utc == ""
 
-    # Upkeep retries stop_root_tree -> succeeds -> marks notified_at_utc!
+    # Immediate upkeep pass BEFORE retry interval is spaced (does NOT call stopper again)!
+    assert await env["change_reviews"].retry_unnotified_closed_reviews() == 0
+    assert attempts[0] == 1
+
+    # Advancing clock past retry interval retries stop_root_tree -> succeeds -> marks notified_at_utc!
+    env["clock_box"][0] = now + timedelta(seconds=35)
     assert await env["change_reviews"].retry_unnotified_closed_reviews() == 1
     assert attempts[0] == 2
     after_retry = env["case_store"].get_case(TEAM, case.case_id)
     assert after_retry is not None and after_retry.notified_at_utc != ""
     assert await env["change_reviews"].retry_unnotified_closed_reviews() == 0
+
+    # C37: Persistent stopper failure gives up after max_stop_retry_attempts, marks notified,
+    # logs event=team_change_review_stop_gave_up, and enqueues person.notify(code="work_stuck")!
+    from storage.team_custody_repository import NewTaskCustodyRequest
+
+    t2 = env["clock_box"][0]
+    custody = env["change_reviews"]._custody_repository
+    custody.record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM, task_id="root-2", root_task_id="root-2", parent_task_id=None,
+            request_id="work-req-2", task_number=1, origin="person_request", requester_id="edge_main",
+            requester_target="edge", target_kind="agent", target_id="lead-1",
+            dispatch_message_id="msg-root-2", authority_token=None, person_ref="pref_alice",
+            schedule_id=None, objective_id=None, copy_expires_at=None, now=t2,
+        )
+    )
+    custody.process_claim(
+        team_id=TEAM, task_id="root-2", claimant_agent_id="lead-1",
+        claimant_runtime_id="rt_lead", claimant_agent_type="TeamLead",
+        claimant_roles=frozenset({"lead_host"}), claimant_agent_types=frozenset({"TeamLead"}),
+        claimant_session_role="lead", custody_window={"renewed_by": "host_record", "seconds": 300}, now=t2,
+    )
+    case2 = _seed_conflict_case(
+        env["storage"], request_id="work-req-2", root_task_id="root-2", person_id="user-alice", now=t2,
+    )
+    env["case_store"].open_review(
+        team_id=TEAM, case_id=case2.case_id, review_request_id="cr_c37_perm", question="Stop perm?",
+        expires_at=env["clock_box"][0] + timedelta(days=2), task_id="root-2",
+        requester_agent_id="lead-1", requester_agent_type="TeamLead",
+        delivery_ref="dr_alice_chat_0000000001", now=env["clock_box"][0],
+    )
+    perm_attempts = [0]
+
+    async def _always_fail_stop(**kwargs: Any) -> None:
+        perm_attempts[0] += 1
+        raise RuntimeError("permanent custody mismatch")
+
+    env["change_reviews"]._stopper = SimpleNamespace(stop_root_tree=_always_fail_stop)
+    env["change_reviews"]._max_stop_retry_attempts = 3
+    res_del_2 = _make_delivery(
+        kind="access.resolved",
+        body={"request_id": "cr_c37_perm", "decision_id": "dec_c37_1", "choice": "stop_request", "note": "Abort"},
+        now=env["clock_box"][0], issuer_runtime="edge_main", issuer_agent=None, cert_roles=("gateway",),
+        authority=_make_gateway_authority(request_id="cr_c37_perm", person_ref="pref_alice"),
+    )
+    await env["access_decisions"].handle_access_resolved(res_del_2)
+    assert perm_attempts[0] == 1
+
+    # Attempt 2 (after 35s): still unnotified.
+    env["clock_box"][0] += timedelta(seconds=35)
+    assert await env["change_reviews"].retry_unnotified_closed_reviews() == 0
+    assert perm_attempts[0] == 2
+    assert env["case_store"].get_case(TEAM, case2.case_id).notified_at_utc == ""  # type: ignore[union-attr]
+
+    # Attempt 3 (after another 35s): reaches limit -> logs give-up, marks notified, sends work_stuck notice!
+    before_pub = len(env["js"].published)
+    env["clock_box"][0] += timedelta(seconds=35)
+    with caplog.at_level(logging.ERROR):
+        assert await env["change_reviews"].retry_unnotified_closed_reviews() == 0
+    assert perm_attempts[0] == 3
+    assert "event=team_change_review_stop_gave_up" in caplog.text
+    after_give_up = env["case_store"].get_case(TEAM, case2.case_id)
+    assert after_give_up is not None and after_give_up.notified_at_utc != ""
+    new_msgs = [json.loads(p.decode("utf-8")) for _, p in env["js"].published[before_pub:]]
+    assert any(
+        m["kind"] == "person.notify"
+        and m["body"]["reason"] == {"source": "code", "code": "work_stuck"}
+        and m["body"]["urgency"] == "urgent"
+        for m in new_msgs
+    )
+    # Subsequent upkeep pass does NOT retry anymore!
+    env["clock_box"][0] += timedelta(seconds=35)
+    assert await env["change_reviews"].retry_unnotified_closed_reviews() == 0
+    assert perm_attempts[0] == 3
 
 
 @pytest.mark.asyncio

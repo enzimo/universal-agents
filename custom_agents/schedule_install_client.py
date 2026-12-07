@@ -27,9 +27,10 @@ from custom_agents.schedule_store import (
     schedule_record_digest,
 )
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.enums import ScheduleManagementClass
+from custom_messages.enums import ChangeRefusal, ScheduleManagementClass
 from custom_messages.wire.encoding import format_timestamp
 from id_generation import new_id
+from storage.change_ledger import ChangeRefused
 
 logger = logging.getLogger(__name__)
 
@@ -239,18 +240,70 @@ async def _instruction_content(
     return await encode_text_content(text, blobs, owner, inline_limit=INLINE_INSTRUCTION_MAX_CHARS)
 
 
-def _check_reply(schedule_id: str, reply: dict[str, Any]) -> dict[str, Any]:
+def _check_reply(
+    schedule_id: str,
+    reply: dict[str, Any],
+    *,
+    resolved_brief: Any = None,
+) -> dict[str, Any]:
     outcome = str(reply.get("outcome") or "")
     if outcome == "ok":
         return reply
     message = str(reply.get("message") or f"schedules.install refused with {outcome or 'unknown error'}.")
     if outcome == "changed_since_read":
         raise ScheduleWriteConflict("changed_since_read", schedule_id, message)
+    if outcome == "change_conflict":
+        details: dict[str, Any] = {}
+        case_id = str(reply.get("case_id") or "").strip()
+        if case_id:
+            details["case_id"] = case_id
+        brief_value = resolved_brief if resolved_brief is not None else reply.get("brief")
+        if brief_value is not None:
+            details["brief"] = brief_value
+        if isinstance(reply.get("brief"), Mapping):
+            details["brief_ref"] = dict(reply["brief"])
+        raise ChangeRefused(ChangeRefusal.CHANGE_CONFLICT, message, details=details)
+    if outcome == "needs_person_decision":
+        case_id = str(reply.get("case_id") or "").strip()
+        details = {"case_id": case_id} if case_id else {}
+        raise ChangeRefused(ChangeRefusal.NEEDS_PERSON_DECISION, message, details=details)
+    if outcome == "request_closed":
+        request_state = str(reply.get("request_state") or "").strip()
+        details = {"request_state": request_state} if request_state else {}
+        raise ChangeRefused(ChangeRefusal.REQUEST_CLOSED, message, details=details)
     if outcome == "not_allowed":
         raise PermissionError(message)
     if outcome in ("invalid_request", "id_in_use", "not_found", "not_system_managed"):
         raise ScheduleInstallError(outcome, schedule_id, message)
     raise RuntimeError(message)
+
+
+async def _fetch_conflict_brief(
+    agent: Any,
+    brief_ref: Mapping[str, Any],
+    *,
+    timeout: float,
+) -> Any:
+    """Read and decode a ``change_conflict`` brief stored in ``UA1_BLOBS`` (C36)."""
+
+    blobs = agent_blob_store(agent, timeout=min(5.0, max(0.5, timeout)))
+    if blobs is None:
+        return None
+    try:
+        raw = await asyncio.wait_for(blobs.get(brief_ref, max_bytes=65_536), timeout=min(5.0, max(0.5, timeout)))
+        text = raw.decode("utf-8")
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            return text
+    except Exception:  # noqa: BLE001 - fall back to returning brief_ref when blob read fails
+        logger.warning(
+            "Could not read schedule change-conflict brief blob; returning blob ref. "
+            "event=schedule_install_conflict_brief_read_failed sha256=%s",
+            brief_ref.get("sha256", "-"),
+            exc_info=True,
+        )
+        return None
 
 
 def _is_retryable_no_answer(exc: Exception) -> bool:
@@ -368,7 +421,14 @@ async def _send_install_with_resend(
                 ask_team(agent, "schedules.install", body, authority=authority_token, timeout=attempt_timeout),
                 timeout=attempt_timeout,
             )
-            return _check_reply(schedule_id, reply), None
+            resolved_brief = None
+            if (
+                isinstance(reply, dict)
+                and reply.get("outcome") == "change_conflict"
+                and isinstance(reply.get("brief"), Mapping)
+            ):
+                resolved_brief = await _fetch_conflict_brief(agent, reply["brief"], timeout=attempt_timeout)
+            return _check_reply(schedule_id, reply, resolved_brief=resolved_brief), None
         except Exception as exc:
             if not _is_retryable_no_answer(exc):
                 raise

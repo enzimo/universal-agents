@@ -726,6 +726,8 @@ class _AgentLinkSwitch:
             item = self._heartbeats.set_item_enabled(
                 link.heartbeat_item_id, enabled, writer=heartbeat_writer
             )
+        except ChangeRefused:
+            raise
         except Exception as exc:
             logger.warning(
                 "Objective lifecycle change could not switch a heartbeat item. "
@@ -1459,7 +1461,7 @@ def start_isolated_recovery(
             )
             wake_scheduler(agent)
         except Exception as exc:
-            outcome = getattr(exc, "outcome", None)
+            outcome = exc.reason.value if isinstance(exc, ChangeRefused) else getattr(exc, "outcome", None)
             getattr(agent, "_logger", logger).warning(
                 "Failed to install isolated-recovery checkpoint schedule; no checkpoint was set. "
                 "event=isolated_recovery_checkpoint_install_failed schedule_id=%s objective_id=%s "
@@ -1475,6 +1477,15 @@ def start_isolated_recovery(
                 "scheduled": False,
                 "error": str(exc),
                 "outcome": outcome,
+                **(
+                    {
+                        "error_code": exc.reason.value,
+                        "reason_code": exc.reason.value,
+                        **exc.details,
+                    }
+                    if isinstance(exc, ChangeRefused)
+                    else {}
+                ),
                 "notice": (
                     "No isolated-recovery checkpoint schedule was set, so the person will not be "
                     "asked automatically whether to continue, stop, or abort. Inform the person "

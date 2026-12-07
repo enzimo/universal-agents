@@ -3020,3 +3020,351 @@ async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_l
         ]
     finally:
         forget_task_context_keys()
+
+
+@pytest.mark.asyncio
+async def test_c35_permit_backed_schedule_install_checked_and_unresolved_refused(
+    tmp_path: Path, monkeypatch: Any, caplog: Any
+) -> None:
+    """C35: Permit-backed schedules.install resolves the run's admitted request_id from custody, refuses on person concurrent edit, and refuses with log when custody is unresolved."""
+
+    import logging
+    from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
+    from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+    from custom_transport.protocol1.blobs import BlobOwner
+    from storage.schedule_changes import ScheduleWriter
+    from tests.broker_access_support import (
+        broker_gateway_identity,
+        broker_people_store,
+        broker_person_ref,
+        broker_scheduler_identity,
+        forget_task_context_keys,
+    )
+    from tests.scheduled_run_support import _verified_team_frame, bind_test_scheduler, seed_test_task_custody
+
+    forget_task_context_keys()
+    try:
+        people_store = broker_people_store()
+        people_store.register(TEAM, ALICE, roles=("member",))
+        settings = _sqlite_settings(tmp_path, "c35_permit.db")
+        sched_store = ScheduleStore(storage_settings=settings)
+        bound = bind_test_scheduler(monkeypatch, store=sched_store, team_id=TEAM, people_store=people_store)
+
+        stored_blobs: list[tuple[bytes, Any]] = []
+
+        class _FakeBlobs:
+            async def put_and_register(
+                self, data: bytes, owner: Any, *, media_type: str = "", name: str = ""
+            ) -> dict[str, Any]:
+                stored_blobs.append((data, owner))
+                return {"sha256": "c35sha", "size": len(data), "media_type": media_type, "name": name}
+
+        bound.schedule_ops._blobs = _FakeBlobs()
+        now_live = datetime.now(timezone.utc)
+        gw_id = broker_gateway_identity(TEAM)
+        sched_id = broker_scheduler_identity(TEAM)
+
+        # 1. Create source schedule and target schedule via gateway-signed root token.
+        gw_tok = root_task_token(
+            gw_id, team=TEAM, root_task_id="task_c35_gw", request_id="req_c35_gw",
+            person_ref=broker_person_ref(ALICE), issued=now_live,
+        )
+        seed_test_task_custody(
+            bound.schedule_ops._custody_repository,
+            team_id=TEAM, task_id="task_c35_gw", holder_agent_id="lead_1",
+            person_ref=broker_person_ref(ALICE), request_id="req_c35_gw",
+        )
+        base_body = {
+            "request_id": "cmd_c35_src",
+            "schedule_id": "sched_c35_src",
+            "mode": "create",
+            "management_class": "user",
+            "name": "Source",
+            "timing": {"kind": "interval", "interval_ms": 600_000},
+            "repeat_count": 0,
+            "enabled": True,
+            "action": {"type": "task", "instruction": {"type": "inline", "text": "Initial."}},
+        }
+        assert (
+            await bound.schedule_ops.handle(
+                _verified_team_frame("schedules.install", base_body, sender_agent="lead_1", authority=gw_tok, team=TEAM)
+            )
+        )["outcome"] == "ok"
+
+        # 2. Seed a single open scheduled-run custody row for sched_c35_src under admitted req_c35_run_1.
+        seed_test_task_custody(
+            bound.schedule_ops._custody_repository,
+            team_id=TEAM, task_id="task_c35_run_1", holder_agent_id="lead_1",
+            schedule_id="sched_c35_src", person_ref=broker_person_ref(ALICE), request_id="req_c35_run_1",
+        )
+        # Person edits sched_c35_src AFTER the scheduled run started!
+        cur_before_person = sched_store.get_scheduled_message("sched_c35_src")
+        assert cur_before_person is not None
+        cand_person = cur_before_person.model_copy(deep=True)
+        cand_person.payload.problem_statement = "Person updated instruction"
+        sched_store.update(
+            cand_person, base=cur_before_person, change_writer=ScheduleWriter.person(TEAM, ALICE)
+        )
+        cur_after_person = sched_store.get_scheduled_message("sched_c35_src")
+        assert cur_after_person is not None
+
+        # 3. Permit-backed run tries to replace sched_c35_src -> MUST hit change_conflict (NOT overwrite person's edit!)
+        permit = schedule_permit_token(
+            sched_id, team=TEAM, schedule_id="sched_c35_src",
+            person_ref=broker_person_ref(ALICE), issued=now_live,
+        )
+        replace_body = {
+            **base_body,
+            "request_id": "cmd_c35_permit_replace",
+            "mode": "replace",
+            "seen_version": schedule_record_digest(cur_after_person),
+            "action": {"type": "task", "instruction": {"type": "inline", "text": "Permit wants to overwrite."}},
+        }
+        conflict_reply = await bound.schedule_ops.handle(
+            _verified_team_frame("schedules.install", replace_body, sender_agent="lead_1", authority=permit, team=TEAM)
+        )
+        assert conflict_reply["outcome"] == "change_conflict"
+        assert conflict_reply["case_id"]
+        assert len(stored_blobs) == 1
+        assert isinstance(stored_blobs[0][1], BlobOwner)
+        assert stored_blobs[0][1].request_id == "req_c35_run_1"
+        # Person's edit is preserved untouched!
+        still = sched_store.get_scheduled_message("sched_c35_src")
+        assert still is not None and still.payload.problem_statement == "Person updated instruction"
+
+        # 4. Ambiguous custody (a second concurrent open run for the same schedule on the same agent):
+        #    MUST refuse with request_closed and log event=team_schedule_install_permit_run_unresolved!
+        seed_test_task_custody(
+            bound.schedule_ops._custody_repository,
+            team_id=TEAM, task_id="task_c35_run_2", holder_agent_id="lead_1",
+            schedule_id="sched_c35_src", person_ref=broker_person_ref(ALICE), request_id="req_c35_run_2",
+        )
+        ambig_body = {
+            **base_body,
+            "request_id": "cmd_c35_ambig",
+            "schedule_id": "sched_c35_ambig",
+            "mode": "create",
+        }
+        with caplog.at_level(logging.WARNING):
+            ambig_reply = await bound.schedule_ops.handle(
+                _verified_team_frame("schedules.install", ambig_body, sender_agent="lead_1", authority=permit, team=TEAM)
+            )
+        assert ambig_reply["outcome"] == "request_closed"
+        assert "event=team_schedule_install_permit_run_unresolved" in caplog.text
+    finally:
+        forget_task_context_keys()
+
+
+def test_c36_schedule_install_client_surfaces_change_conflict_brief_and_refusals(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """C36: install_schedule_via_team_services_sync maps change_conflict (fetching brief from UA1_BLOBS), needs_person_decision, and request_closed to typed ChangeRefused."""
+
+    from types import SimpleNamespace
+    from custom_agents.schedule_install_client import install_schedule_via_team_services_sync
+    from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from tests.broker_access_support import (
+        broker_gateway_identity,
+        broker_people_store,
+        broker_person_ref,
+        forget_task_context_keys,
+    )
+    from tests.scheduled_run_support import bind_test_scheduler, seed_test_task_custody
+    from tests.task_work_support import set_agent_ref
+
+    forget_task_context_keys()
+    try:
+        people_store = broker_people_store()
+        people_store.register(TEAM, ALICE, roles=("member",))
+        settings = _sqlite_settings(tmp_path, "c36_client.db")
+        sched_store = ScheduleStore(storage_settings=settings)
+        bound = bind_test_scheduler(monkeypatch, store=sched_store, team_id=TEAM, people_store=people_store)
+
+        now_live = datetime.now(timezone.utc)
+        gw_id = broker_gateway_identity(TEAM)
+        tok_a = root_task_token(
+            gw_id, team=TEAM, root_task_id="task_c36_a", request_id="req_c36_a",
+            person_ref=broker_person_ref(ALICE), issued=now_live,
+        )
+        tok_b = root_task_token(
+            gw_id, team=TEAM, root_task_id="task_c36_b", request_id="req_c36_b",
+            person_ref=broker_person_ref(ALICE), issued=now_live,
+        )
+        seed_test_task_custody(
+            bound.schedule_ops._custody_repository,
+            team_id=TEAM, task_id="task_c36_a", holder_agent_id="lead_1",
+            person_ref=broker_person_ref(ALICE), request_id="req_c36_a",
+        )
+        agent = SimpleNamespace(
+            id="lead_1", agent_id="lead_1", team_id=TEAM, is_team_lead=True, named_agent_type="TeamArchitect",
+            _schedule_store=sched_store, _process_host=bound.host,
+        )
+
+        def _sched(instruction: str) -> ScheduledMessage:
+            return ScheduledMessage(
+                schedule_id="sched_c36_1",
+                schedule_name="Client test",
+                management_class=ScheduleManagementClass.USER,
+                payload=Task(task_id="t", task_type=MessageMetaType.REQUEST, problem_statement=instruction),
+                payload_meta=MessageMeta(
+                    requester_type=RequesterType.USER_REQUESTER,
+                    gateway_context=GatewayContext(canonical_user_id=ALICE),
+                ),
+                interval_ms=600_000,
+                enabled=True,
+                claim_team_id=TEAM,
+            )
+
+        set_agent_ref(agent)
+        try:
+            # Create under req_c36_a, then start req_c36_b and update under req_c36_b, then conflict under req_c36_a!
+            install_schedule_via_team_services_sync(agent, _sched("v1"), mode="create", authority_token=tok_a)
+            seed_test_task_custody(
+                bound.schedule_ops._custody_repository,
+                team_id=TEAM, task_id="task_c36_b", holder_agent_id="lead_1",
+                person_ref=broker_person_ref(ALICE), request_id="req_c36_b",
+            )
+            s1 = sched_store.get_scheduled_message("sched_c36_1")
+            assert s1 is not None
+            install_schedule_via_team_services_sync(
+                agent, _sched("v2 from B"), mode="replace", authority_token=tok_b,
+                seen_version=schedule_record_digest(s1),
+            )
+            s2 = sched_store.get_scheduled_message("sched_c36_1")
+            assert s2 is not None
+            with pytest.raises(ChangeRefused) as err_conflict:
+                install_schedule_via_team_services_sync(
+                    agent, _sched("v3 from A"), mode="replace", authority_token=tok_a,
+                    seen_version=schedule_record_digest(s2),
+                )
+            assert err_conflict.value.reason is ChangeRefusal.CHANGE_CONFLICT
+            case_id = err_conflict.value.details["case_id"]
+            assert case_id
+            # Brief was fetched from UA1_BLOBS and decoded into a structured dict!
+            assert isinstance(err_conflict.value.details["brief"], dict)
+            assert err_conflict.value.details["brief"]["you_planned"]["instruction"] == "v3 from A"
+
+            # Retrying the same conflicting replace raises typed NEEDS_PERSON_DECISION with case_id!
+            with pytest.raises(ChangeRefused) as err_npd:
+                install_schedule_via_team_services_sync(
+                    agent, _sched("v3 from A"), mode="replace", authority_token=tok_a,
+                    seen_version=schedule_record_digest(s2),
+                )
+            assert err_npd.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+            assert err_npd.value.details["case_id"] == case_id
+
+            # Closing req_c36_a raises typed REQUEST_CLOSED!
+            ChangeRequestStore(settings).close(
+                team_id=TEAM, request_id="req_c36_a", person_id=ALICE, now=NOW, state=RequestState.ENDED
+            )
+            with pytest.raises(ChangeRefused) as err_closed:
+                install_schedule_via_team_services_sync(
+                    agent, _sched("v4 after close"), mode="replace", authority_token=tok_a,
+                    seen_version=schedule_record_digest(s2),
+                )
+            assert err_closed.value.reason is ChangeRefusal.REQUEST_CLOSED
+        finally:
+            set_agent_ref(None)
+    finally:
+        forget_task_context_keys()
+
+
+def test_c38_objective_resume_surfaces_case_id_when_person_paused_linked_schedule(tmp_path: Path) -> None:
+    """C38: When a person pauses a linked schedule and the lead resumes the Objective, _switch_links reports case_id in incomplete and leaves the person's pause alone."""
+
+    from types import SimpleNamespace
+    from custom_agents.objective_lifecycle import _switch_links
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_messages.records.objectives import ObjectiveRecord, ObjectiveScheduleLink
+    from custom_tools.providers.objectives import _AgentLinkSwitch
+    from storage.schedule_changes import ScheduleWriter
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.task_work_support import set_agent_ref
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+    try:
+        settings = _sqlite_settings(tmp_path, "c38_obj.db")
+        sched_store = ScheduleStore(storage_settings=settings)
+        tok = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
+        req_id = tok.bound_to.request_id
+        ChangeRequestStore(settings).open(team_id=TEAM, request_id=req_id, person_id=ALICE, now=NOW)
+
+        # Schedule created, then paused by the person AFTER req_id opened!
+        sched = ScheduledMessage(
+            schedule_id="sched_c38_1",
+            schedule_name="Managed sched",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_id="t_c38", task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+            payload_meta=MessageMeta(
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=ALICE),
+            ),
+            interval_ms=3_600_000,
+            next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+            created_at=NOW.isoformat(),
+            claim_team_id=TEAM,
+            enabled=True,
+        )
+        sched_store.add(sched, change_writer=ScheduleWriter.person(TEAM, ALICE))
+        sched_store.set_enabled("sched_c38_1", False, change_writer=ScheduleWriter.person(TEAM, ALICE))
+
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=tok))
+        fake_agent = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            authorization_config={"enabled": False},
+            _schedule_store=sched_store,
+            task_manager=SimpleNamespace(
+                current_task_id="task_c38",
+                get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+                storage_settings=settings,
+            ),
+            test_task_id="task_c38",
+        )
+        objective = ObjectiveRecord(
+            objective_id="obj_c38",
+            title="Test Obj",
+            desired_outcome="Ship cleanly",
+            why="Keep linked schedule in sync",
+            horizon="finite",
+            owner_canonical_user_id=ALICE,
+            schedule_links=[
+                ObjectiveScheduleLink(
+                    schedule_id="sched_c38_1",
+                    managed_by_objective=True,
+                    disabled_by_objective_pause=True,
+                )
+            ],
+        )
+        switcher = _AgentLinkSwitch(agent=fake_agent)
+        set_agent_ref(fake_agent)
+        try:
+            switched, failures, skipped = _switch_links(
+                objective, switcher, enabled=True, tolerate_missing=False
+            )
+        finally:
+            set_agent_ref(None)
+
+        assert switched == {}
+        assert skipped == []
+        assert len(failures) == 1
+        assert failures[0].startswith("schedule:sched_c38_1 refused: change_conflict case_id=")
+        # Person's pause is preserved!
+        still = sched_store.get_scheduled_message("sched_c38_1")
+        assert still is not None and still.enabled is False
+    finally:
+        forget_task_context_keys()
