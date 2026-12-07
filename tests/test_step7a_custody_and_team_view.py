@@ -1306,13 +1306,23 @@ def test_f18_schedules_install_holder_checks_for_root_task_run_permit_and_owner_
             custody_window={"renewed_by": "host_record", "seconds": 300},
             now=live_now,
         )
+        from storage.change_ledger import ChangeRequestStore
+
+        ChangeRequestStore(storage).open(
+            team_id=TEAM,
+            request_id="req_f18_root",
+            person_id="ada",
+            root_task_id="task_f18_root",
+            now=live_now,
+        )
         holder_frame = _verified_team_frame(
             "schedules.install", _body("req-f18-2", "sched_f18_user"), sender_agent="lead_1", authority=gw_tok, team=TEAM
         )
         installed = ops.answer(holder_frame)
         assert installed["outcome"] == "ok" and installed["state"] == "installed"
 
-        # 2. Standing run permit: refused for non-holder, accepted via unfinished ScheduleOccurrenceV1 (check b).
+        # 2. Standing run permit: refused for non-holder, refused request_closed when occurrence has no admitted
+        #    change_requests row, and accepted once the occurrence has an admitted scheduled-run request (F10, C39).
         run_permit = schedule_permit_token(
             sched_id, team=TEAM, schedule_id="sched_f18_user", person_ref=ada_ref, owner_permit=False, issued=live_now
         )
@@ -1363,6 +1373,22 @@ def test_f18_schedules_install_holder_checks_for_root_task_run_permit_and_owner_
                 ),
             )
             conn.commit()
+        unadmitted_run_frame = _verified_team_frame(
+            "schedules.install",
+            _body("req-f18-4-unadmitted", "sched_from_permit"),
+            sender_agent="worker_holder",
+            authority=run_permit,
+            team=TEAM,
+        )
+        assert ops.answer(unadmitted_run_frame)["outcome"] == "request_closed"
+
+        ChangeRequestStore(storage).open(
+            team_id=TEAM,
+            request_id="schedule_run_f18_occ_1",
+            person_id="ada",
+            root_task_id="task_occ_1",
+            now=live_now,
+        )
         ok_run_frame = _verified_team_frame(
             "schedules.install",
             _body("req-f18-4", "sched_from_permit"),
@@ -1407,6 +1433,18 @@ def test_f18_schedules_install_holder_checks_for_root_task_run_permit_and_owner_
             ops.answer(worker_owner_frame)
         assert refused_3.value.code == "bad_authority"
 
+        from tests.scheduled_run_support import seed_test_permit_run
+
+        seed_test_permit_run(
+            store,
+            team_id=TEAM,
+            schedule_id="sched_sys_maint",
+            task_id="task_f18_owner_maint",
+            request_id="schedule_run_f18_owner_maint",
+            agent_id="lead_1",
+            person_id="ada",
+            now=live_now,
+        )
         lead_owner_frame = _verified_team_frame(
             "schedules.install",
             _body("req-f18-6", "sched_from_owner"),
@@ -4361,145 +4399,141 @@ def test_c41_holds_local_scheduled_run_rejects_cross_schedule_local_task(tmp_pat
     from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState
-    from custom_messages.wire.authority_bindings import (
-        AuthorityTokenAudienceRecord,
-        AuthorityTokenBoundToRootTaskRecord,
-        AuthorityTokenIssuerRecord,
-        AuthorityTokenRecord,
-        schedule_permit_binding_id,
-    )
-    from custom_messages.wire.encoding import format_timestamp
-
-    storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c41.db")))
-    runtime_repo = create_runtime_state_repository(storage)
-
-    owner_permit_binding = schedule_permit_binding_id("sched_owner_maint", owner_permit=True)
-    owner_permit_token = AuthorityTokenRecord(
-        token_id="01950000-0000-7000-8000-000000000044",
-        issuer=AuthorityTokenIssuerRecord(
-            installation=INSTALLATION,
-            runtime="sched-rt-1",
-            membership_epoch=1,
-            key_id="k1",
-        ),
-        audience=AuthorityTokenAudienceRecord(installation=INSTALLATION, team=TEAM),
-        person="p-admin1111111111111111",
-        bound_to=AuthorityTokenBoundToRootTaskRecord(
-            type="root_task",
-            id=owner_permit_binding,
-            request_id=owner_permit_binding,
-        ),
-        schedule_id="sched_owner_maint",
-        issued_at=format_timestamp(NOW),
-        expires_at=format_timestamp(NOW + timedelta(days=1)),
-        algorithm="ed25519",
-        signature="A" * 86,
+    from custom_messages.wire.authority_bindings import AuthorityTokenRecord
+    from custom_transport.protocol1.authority_tokens import schedule_permit_token
+    from tests.broker_access_support import (
+        broker_people_store,
+        broker_person_ref,
+        broker_scheduler_identity,
+        forget_task_context_keys,
+        use_broker_authority_verifier,
     )
 
-    # Lead holds user A's local scheduled run (sched_user_a), an admin run (sched_maint_admin),
-    # and a local maintenance run backed by a standing owner permit (task_context=None, schedule_run.permit set).
-    snap = RuntimeSnapshotV3(
-        schema_version=3,
-        tasks=[
-            TaskSnapshotRecord(
-                task_id="task_local_user_a",
-                state=ProgressState.IN_PROGRESS.value,
-                task=Task(
+    forget_task_context_keys()
+    try:
+        broker_people_store().register(TEAM, "usr_admin", roles=("admin",))
+        use_broker_authority_verifier()
+        live_now = datetime.now(timezone.utc)
+        storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c41.db")))
+        runtime_repo = create_runtime_state_repository(storage)
+
+        owner_permit_token = AuthorityTokenRecord.model_validate(
+            schedule_permit_token(
+                broker_scheduler_identity(TEAM),
+                team=TEAM,
+                schedule_id="sched_owner_maint",
+                person_ref=broker_person_ref("usr_admin"),
+                owner_permit=True,
+                issued=live_now,
+            )
+        )
+
+        # Lead holds user A's local scheduled run (sched_user_a), an admin run (sched_maint_admin),
+        # and a local maintenance run backed by a standing owner permit (task_context=None, schedule_run.permit set).
+        snap = RuntimeSnapshotV3(
+            schema_version=3,
+            tasks=[
+                TaskSnapshotRecord(
                     task_id="task_local_user_a",
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="User A scheduled run",
+                    state=ProgressState.IN_PROGRESS.value,
+                    task=Task(
+                        task_id="task_local_user_a",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="User A scheduled run",
+                    ),
+                    header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
+                    meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_user_a")),
+                    owner_person_id="usr_a",
+                    protocol1_custody=False,
+                    awaiting_custody=False,
                 ),
-                header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
-                meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_user_a")),
-                owner_person_id="usr_a",
-                protocol1_custody=False,
-                awaiting_custody=False,
-            ),
-            TaskSnapshotRecord(
-                task_id="task_maint_real",
-                state=ProgressState.IN_PROGRESS.value,
-                task=Task(
+                TaskSnapshotRecord(
                     task_id="task_maint_real",
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="Admin maintenance run",
+                    state=ProgressState.IN_PROGRESS.value,
+                    task=Task(
+                        task_id="task_maint_real",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Admin maintenance run",
+                    ),
+                    header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
+                    meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_maint_admin")),
+                    owner_person_id="usr_admin",
+                    protocol1_custody=False,
+                    awaiting_custody=False,
                 ),
-                header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
-                meta=MessageMeta(gateway_context=GatewayContext(scheduled_job_id="sched_maint_admin")),
-                owner_person_id="usr_admin",
-                protocol1_custody=False,
-                awaiting_custody=False,
-            ),
-            TaskSnapshotRecord(
-                task_id="task_owner_permit_maint",
-                state=ProgressState.IN_PROGRESS.value,
-                task=Task(
+                TaskSnapshotRecord(
                     task_id="task_owner_permit_maint",
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="Owner-permit local maintenance run",
+                    state=ProgressState.IN_PROGRESS.value,
+                    task=Task(
+                        task_id="task_owner_permit_maint",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Owner-permit local maintenance run",
+                    ),
+                    header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
+                    meta=MessageMeta(
+                        gateway_context=GatewayContext(
+                            task_context=None,
+                            schedule_run=ScheduleRunIdentityV1(
+                                permit=owner_permit_token,
+                                context_id="schedule_run_c44",
+                                started_at_utc=live_now,
+                            ),
+                        )
+                    ),
+                    owner_person_id="usr_admin",
+                    protocol1_custody=False,
+                    awaiting_custody=False,
                 ),
-                header=MessageHeader(from_agent_id="scheduler", to_routing_path="lead_1"),
-                meta=MessageMeta(
-                    gateway_context=GatewayContext(
-                        task_context=None,
-                        schedule_run=ScheduleRunIdentityV1(
-                            permit=owner_permit_token,
-                            context_id="schedule_run_c44",
-                            started_at_utc=NOW,
-                        ),
-                    )
-                ),
-                owner_person_id="usr_admin",
-                protocol1_custody=False,
-                awaiting_custody=False,
-            ),
-        ],
-    )
-    runtime_repo.save_task_runtime(
-        owner_agent_id="lead_1",
-        owner_agent_name="TeamLead",
-        team_id=TEAM,
-        owner_named_agent_type="TeamArchitect",
-        runtime_state_json=snap.model_dump_json(),
-        expect_existing=False,
-    )
+            ],
+        )
+        runtime_repo.save_task_runtime(
+            owner_agent_id="lead_1",
+            owner_agent_name="TeamLead",
+            team_id=TEAM,
+            owner_named_agent_type="TeamArchitect",
+            runtime_state_json=snap.model_dump_json(),
+            expect_existing=False,
+        )
 
-    # Presenting sched_maint_admin bound to user A's local task_local_user_a MUST be refused!
-    assert not runtime_repo.holds_local_scheduled_run(
-        TEAM, "lead_1", schedule_id="sched_maint_admin", root_task_id="task_local_user_a"
-    )
-    # Matching both schedule_id and root_task_id succeeds.
-    assert runtime_repo.holds_local_scheduled_run(
-        TEAM, "lead_1", schedule_id="sched_maint_admin", root_task_id="task_maint_real"
-    )
-    assert runtime_repo.holds_local_scheduled_run(
-        TEAM, "lead_1", schedule_id="sched_user_a", root_task_id="task_local_user_a"
-    )
-    # Standing permit bound_root_task_id ('schedule_permit:...' AND 'schedule_owner_permit:...') matches by schedule_id.
-    assert runtime_repo.holds_local_scheduled_run(
-        TEAM,
-        "lead_1",
-        schedule_id="sched_maint_admin",
-        root_task_id="schedule_permit:sched_maint_admin",
-    )
-    assert runtime_repo.holds_local_scheduled_run(
-        TEAM,
-        "lead_1",
-        schedule_id="sched_owner_maint",
-        root_task_id="schedule_owner_permit:sched_owner_maint",
-    )
-    # Mismatched schedule with schedule_owner_permit: or non-permit cross-schedule root_task_id stays rejected.
-    assert not runtime_repo.holds_local_scheduled_run(
-        TEAM,
-        "lead_1",
-        schedule_id="sched_unknown",
-        root_task_id="schedule_owner_permit:sched_unknown",
-    )
-    assert not runtime_repo.holds_local_scheduled_run(
-        TEAM,
-        "lead_1",
-        schedule_id="sched_owner_maint",
-        root_task_id="task_local_user_a",
-    )
+        # Presenting sched_maint_admin bound to user A's local task_local_user_a MUST be refused!
+        assert not runtime_repo.holds_local_scheduled_run(
+            TEAM, "lead_1", schedule_id="sched_maint_admin", root_task_id="task_local_user_a"
+        )
+        # Matching both schedule_id and root_task_id succeeds.
+        assert runtime_repo.holds_local_scheduled_run(
+            TEAM, "lead_1", schedule_id="sched_maint_admin", root_task_id="task_maint_real"
+        )
+        assert runtime_repo.holds_local_scheduled_run(
+            TEAM, "lead_1", schedule_id="sched_user_a", root_task_id="task_local_user_a"
+        )
+        # Standing permit bound_root_task_id ('schedule_permit:...' AND 'schedule_owner_permit:...') matches by schedule_id.
+        assert runtime_repo.holds_local_scheduled_run(
+            TEAM,
+            "lead_1",
+            schedule_id="sched_maint_admin",
+            root_task_id="schedule_permit:sched_maint_admin",
+        )
+        assert runtime_repo.holds_local_scheduled_run(
+            TEAM,
+            "lead_1",
+            schedule_id="sched_owner_maint",
+            root_task_id="schedule_owner_permit:sched_owner_maint",
+        )
+        # Mismatched schedule with schedule_owner_permit: or non-permit cross-schedule root_task_id stays rejected.
+        assert not runtime_repo.holds_local_scheduled_run(
+            TEAM,
+            "lead_1",
+            schedule_id="sched_unknown",
+            root_task_id="schedule_owner_permit:sched_unknown",
+        )
+        assert not runtime_repo.holds_local_scheduled_run(
+            TEAM,
+            "lead_1",
+            schedule_id="sched_owner_maint",
+            root_task_id="task_local_user_a",
+        )
+    finally:
+        forget_task_context_keys()
 
 
 def test_c42_budget_exhausted_departure_reports_custody_failure_as_runtime_error(tmp_path: Path) -> None:

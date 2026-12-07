@@ -101,6 +101,7 @@ from access_control.authority_verifier import (
 )
 from custom_messages.wire.authority_bindings import (
     AuthorityTokenBoundToRootTaskRecord,
+    AuthorityTokenRecord,
     is_schedule_permit_binding,
 )
 from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
@@ -709,6 +710,12 @@ def close_request(
     )
 
 
+def schedule_run_token_digest(context_id: str, permit: AuthorityTokenRecord) -> str:
+    """Canonical digest stored in ``change_requests.token_digest`` for a permit-backed scheduled run (C40)."""
+
+    return sha256(f"{context_id}:{permit.model_dump_json()}".encode("utf-8")).hexdigest()
+
+
 def record_task_request_state(
     conn: Any,
     dialect: SqlDialect,
@@ -804,7 +811,7 @@ def record_task_request_state(
         run_request_id = str(schedule_run.context_id or "").strip()
         if not run_request_id:
             return
-        run_digest = sha256(f"{run_request_id}:{schedule_run.permit.model_dump_json()}".encode("utf-8")).hexdigest()
+        run_digest = schedule_run_token_digest(run_request_id, schedule_run.permit)
         if _reuse_admitted(run_request_id, run_digest):
             return
         active_verifier = verifier or get_process_verifier() or AuthorityTokenVerifier(None)

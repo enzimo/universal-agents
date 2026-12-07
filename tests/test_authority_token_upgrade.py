@@ -2744,6 +2744,36 @@ def test_09_postgres_first_start_conversion_end_to_end(tmp_path: Path) -> None:
         assert rescan.counts.converted_permits == 0
         assert rescan.counts.converted_schedule_runs == 0
         assert _snapshot_pg_rows() == after_first
+
+        # 10. C40: Re-saving the converted PostgreSQL snapshot (including in-flight scheduled run
+        #     task_pg_sched_run) with NO process verifier bound MUST succeed using the admitted
+        #     change_requests.token_digest opened during upgrade!
+        set_process_verifier(None)
+        pg_runtime_repo = create_runtime_state_repository(
+            storage_settings=config.resolve_manager_storage_settings(env={"POSTGRES_DSN": isolated_dsn})
+        )
+        pg_rows = pg_runtime_repo.load_task_runtime_by_owner("lead_pg")
+        assert len(pg_rows) == 1
+        pg_snapshot = RuntimeSnapshotV3.model_validate_json(pg_rows[0].runtime_state_json)
+        pg_wait = next(t for t in pg_snapshot.tasks if t.task_id == "task_pg_wait")
+        pg_updated = pg_snapshot.model_copy(
+            update={
+                "tasks": [
+                    pg_wait.model_copy(update={"state": ProgressState.IN_PROGRESS})
+                    if t.task_id == "task_pg_wait"
+                    else t
+                    for t in pg_snapshot.tasks
+                ]
+            }
+        )
+        pg_runtime_repo.save_task_runtime(
+            owner_agent_id="lead_pg",
+            owner_agent_name="LeadPG",
+            team_id=pg_team,
+            owner_named_agent_type="TeamArchitect",
+            runtime_state_json=pg_updated.model_dump_json(),
+            expect_existing=True,
+        )
     finally:
         forget_task_context_keys()
         with psycopg.connect(dsn, autocommit=True) as admin_conn:

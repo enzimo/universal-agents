@@ -1682,7 +1682,17 @@ the newer change nor the request's older instruction wins on its own (coordinati
   applies to everyone. Checked scheduled runs for a person admit and close their own
   `change_requests` row, write as `ChangeWriterKind.SCHEDULED` with their verified run id
   as `request_id`, and are subject to the same conflict rule (rule (b)); a checked
-  scheduled writer without a verified `request_id` is refused fail-closed.
+  scheduled writer without a verified `request_id` is refused fail-closed. For
+  permit-backed `schedules.install` calls (which carry no `task_context`, so the permit
+  does not carry `schedule_run.context_id`), `ScheduleOperations._resolve_permit_run_request_id`
+  (`team_services/schedules.py`) gathers the sender's active task ids from worker
+  occurrences (`unfinished_occurrences`), in-process lead runtime snapshots
+  (`local_scheduled_run_task_ids`), and `schedule_run` custody rows and maps them through
+  `ChangeCaseStore.find_request_id_for_root_task` to the run's admitted `request_id`. If
+  there is not exactly one admitted match, the install is refused with `request_closed`
+  (`event=team_schedule_install_permit_run_unresolved`), except when
+  `agent.request_conflict_checks` is disabled, in which case it falls back to an
+  unchecked scheduled writer (`event=team_schedule_install_permit_checks_disabled`).
 - **Seen changes and single-use `use_change`.** The ledger records the names of the fields
   each change set, never their values. After the brief, the store saves how far the
   request has seen (`change_reviews`, in a transaction of its own, because the refused one

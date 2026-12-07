@@ -67,7 +67,7 @@ from custom_messages.contracts.access_v2 import (
     SCHEDULE_RUN_ID_PREFIX,
     TeamPersonV1,
 )
-from custom_messages.enums import ScheduleManagementClass
+from custom_messages.enums import ProgressState, ScheduleManagementClass
 from custom_messages.system_schedules import is_system_work_kind
 from custom_messages.wire.authority_bindings import (
     AuthorityTokenRecord,
@@ -79,6 +79,13 @@ from custom_transport.protocol1.identity import HostIdentity
 from env_secrets import get_env_with_file_fallback
 from runtime_settings.security import present_removed_signing_key_env_vars
 from storage.access_repository import AccessRepository
+from storage.change_ledger import (
+    RequestState,
+    close_request,
+    ensure_ledger_tables,
+    open_request,
+    schedule_run_token_digest,
+)
 from storage.config import StorageSettings
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
@@ -539,6 +546,9 @@ class _ConversionContext:
     counts: ConversionCounts = field(default_factory=ConversionCounts)
     issues: list[ConversionIssue] = field(default_factory=list)
     ledger_backfills: list[tuple[str, str, str, str]] = field(default_factory=list)  # (team_id, request_id, person_id, token_digest)
+    schedule_run_admissions: list[tuple[str, str, str, str, str, str]] = field(
+        default_factory=list
+    )  # (team_id, request_id, person_id, root_task_id, token_digest, state)
 
     def _require_identities(self) -> SigningIdentities:
         if self.identities is None:
@@ -716,6 +726,7 @@ def _convert_json_tree(
     record_id: str,
     task_id_hint: str | None = None,
     on_root_gateway_token: Callable[[dict[str, Any], _LegacyTaskContext], None] | None = None,
+    on_root_schedule_run: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[Any, bool]:
     """Recursively convert any embedded legacy ``task_context`` or ``schedule_run`` inside JSON data."""
 
@@ -731,6 +742,7 @@ def _convert_json_tree(
                 record_id=f"{record_id}[{idx}]",
                 task_id_hint=item_task_hint,
                 on_root_gateway_token=None,
+                on_root_schedule_run=None,
             )
             new_list.append(converted)
             changed = changed or item_changed
@@ -756,12 +768,15 @@ def _convert_json_tree(
             on_root_gateway_token(new_token, legacy)
 
     if "schedule_run" in result and _is_legacy_schedule_run(result["schedule_run"]):
-        result["schedule_run"] = ctx.convert_schedule_run(
+        converted_run = ctx.convert_schedule_run(
             result["schedule_run"],
             table=table,
             record_id=record_id,
         )
+        result["schedule_run"] = converted_run
         changed = True
+        if converted_run is not None and on_root_schedule_run is not None:
+            on_root_schedule_run(converted_run)
 
     for key, val in list(result.items()):
         if key in ("task_context", "schedule_run"):
@@ -774,6 +789,7 @@ def _convert_json_tree(
                 record_id=record_id,
                 task_id_hint=local_task_hint,
                 on_root_gateway_token=on_root_gateway_token if key in ("meta", "gateway_context") else None,
+                on_root_schedule_run=on_root_schedule_run if key in ("meta", "gateway_context") else None,
             )
             if child_changed:
                 result[key] = converted
@@ -900,6 +916,29 @@ def _convert_active_task_runtime(conn: Any, dialect: SqlDialect, ctx: _Conversio
                 digest = hashlib.sha256(token_json.encode("utf-8")).hexdigest()
                 ctx.ledger_backfills.append((ctx.team_id, legacy.context_id, _owner, digest))
 
+        task_state_str = str(doc.get("state") or "") if is_root_task else ""
+
+        def _capture_schedule_run_admission(
+            converted_run: dict[str, Any],
+            *,
+            _owner: str = owner_person_id,
+            _task_id: str = str(record_id),
+            _state: str = task_state_str,
+        ) -> None:
+            if not _owner:
+                return
+            run_context_id = str(converted_run.get("context_id") or "").strip()
+            raw_permit = converted_run.get("permit")
+            if not run_context_id or not isinstance(raw_permit, Mapping):
+                return
+            if not raw_permit.get("person"):
+                return
+            permit_rec = AuthorityTokenRecord.model_validate(raw_permit)
+            digest = schedule_run_token_digest(run_context_id, permit_rec)
+            ctx.schedule_run_admissions.append(
+                (ctx.team_id, run_context_id, _owner, _task_id, digest, _state)
+            )
+
         updated, changed = _convert_json_tree(
             doc,
             ctx=ctx,
@@ -907,6 +946,7 @@ def _convert_active_task_runtime(conn: Any, dialect: SqlDialect, ctx: _Conversio
             record_id=str(record_id),
             task_id_hint=str(record_id) if section == "tasks" else None,
             on_root_gateway_token=_capture_ledger_digest if is_root_task else None,
+            on_root_schedule_run=_capture_schedule_run_admission if is_root_task else None,
         )
         if changed:
             serialized = canonical_json(updated)
@@ -918,20 +958,54 @@ def _convert_active_task_runtime(conn: Any, dialect: SqlDialect, ctx: _Conversio
 
 
 def _apply_ledger_backfills(conn: Any, dialect: SqlDialect, ctx: _ConversionContext) -> None:
-    """Backfill ``change_requests.token_digest`` for converted root tasks (C26)."""
+    """Backfill ``change_requests.token_digest`` for converted root tasks (C26) and open converted scheduled runs (C40)."""
 
-    if not ctx.ledger_backfills or not _table_exists(conn, dialect, "change_requests"):
-        return
-    ensure_column(conn, "change_requests", "token_digest", "TEXT NOT NULL DEFAULT ''", logger=LOGGER)
-    p = dialect.bind
-    for team_id, request_id, person_id, digest in ctx.ledger_backfills:
-        cursor = conn.execute(
-            f"UPDATE change_requests SET token_digest = {p} "
-            f"WHERE team_id = {p} AND request_id = {p} AND person_id = {p}",
-            (digest, team_id, request_id, person_id),
-        )
-        if getattr(cursor, "rowcount", 0) and cursor.rowcount > 0:
-            ctx.counts.ledger_digests_backfilled += int(cursor.rowcount)
+    if ctx.ledger_backfills and _table_exists(conn, dialect, "change_requests"):
+        ensure_column(conn, "change_requests", "token_digest", "TEXT NOT NULL DEFAULT ''", logger=LOGGER)
+        p = dialect.bind
+        for team_id, request_id, person_id, digest in ctx.ledger_backfills:
+            cursor = conn.execute(
+                f"UPDATE change_requests SET token_digest = {p} "
+                f"WHERE team_id = {p} AND request_id = {p} AND person_id = {p}",
+                (digest, team_id, request_id, person_id),
+            )
+            if getattr(cursor, "rowcount", 0) and cursor.rowcount > 0:
+                ctx.counts.ledger_digests_backfilled += int(cursor.rowcount)
+
+    if ctx.schedule_run_admissions:
+        ensure_ledger_tables(conn, dialect)
+        terminal_states = {
+            ProgressState.COMPLETED.value,
+            ProgressState.PARTIAL.value,
+            ProgressState.FAILED.value,
+            ProgressState.CANCELLED.value,
+            ProgressState.ABANDONED.value,
+        }
+        for team_id, request_id, person_id, root_task_id, digest, state in ctx.schedule_run_admissions:
+            if state.lower() in terminal_states:
+                req_state = RequestState.STOPPED if state.lower() == ProgressState.CANCELLED.value else RequestState.ENDED
+                close_request(
+                    conn,
+                    dialect,
+                    team_id=team_id,
+                    request_id=request_id,
+                    person_id=person_id,
+                    now=ctx.now,
+                    state=req_state,
+                    token_digest=digest,
+                    root_task_id=root_task_id,
+                )
+            else:
+                open_request(
+                    conn,
+                    dialect,
+                    team_id=team_id,
+                    request_id=request_id,
+                    person_id=person_id,
+                    now=ctx.now,
+                    token_digest=digest,
+                    root_task_id=root_task_id,
+                )
 
 
 def _convert_retired_task_runtime(conn: Any, dialect: SqlDialect, ctx: _ConversionContext) -> None:
