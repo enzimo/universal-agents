@@ -19,14 +19,17 @@ from custom_agents.control_runtime import stop_task_execution
 from custom_agents.execution_lanes import runs_in_parallel_lane
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUESTS_BLOCKER,
+    CHANGE_REVIEW_BLOCKER_TEXT,
     PAUSE_BLOCKER_FALLBACK,
     REQUIRED_INPUT_BLOCKER,
     WAITING_BLOCKER,
     answer_held,
     blocker_request_ids,
     get_human_interaction_blocker,
+    is_change_review_blocker,
     is_timed_wait_blocker,
 )
+from custom_messages.contracts.task_v1 import CHANGE_REVIEW_CASE_ID_KEY
 from custom_agents.timed_waits import wait_status_summary
 from custom_messages.contracts.control_v1 import (
     RuntimeWorkCancellationReceipt,
@@ -93,6 +96,9 @@ async def _runtime_work_root_summary(agent: Any, root: Any) -> RuntimeWorkSummar
         request_ids = blocker_request_ids(human_blocker)
         if request_ids:
             blocker = ACCESS_REQUESTS_BLOCKER.format(ids=", ".join(request_ids))
+        elif is_change_review_blocker(human_blocker):
+            case_label = str(human_blocker.get(CHANGE_REVIEW_CASE_ID_KEY) or "").strip() or "pending"
+            blocker = CHANGE_REVIEW_BLOCKER_TEXT.format(case_id=case_label)
         elif is_timed_wait_blocker(human_blocker):
             blocker = wait_status_summary(
                 human_blocker,

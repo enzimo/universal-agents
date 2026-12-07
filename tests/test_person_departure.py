@@ -615,14 +615,24 @@ def _knowledge(world: World) -> KnowledgeService:
 
 def _knowledge_actor(person_id: str = "") -> KnowledgeActor:
     return KnowledgeActor(kind=ActorKind.AGENT, actor_id=f"agent_for_{person_id or 'nobody'}", team_id=TEAM,
-                          work_person_id=person_id, task_id=f"task_{person_id}", work_id=f"ctx_{person_id}")
+                          work_person_id=person_id, task_id=f"task_{person_id}",
+                          work_id=f"ctx_{person_id}", request_id=f"ctx_{person_id}" if person_id else "")
 
 
 def _give_knowledge(world: World, person_id: str) -> None:
     """A personal page with a merged page's name leading to it, a pending team contribution, and a team page."""
 
+    from storage.change_ledger import ChangeRequestStore
+
     knowledge = _knowledge(world)
     actor = _knowledge_actor(person_id)
+    ChangeRequestStore(world.tasks.storage_settings).open(
+        team_id=TEAM,
+        request_id=actor.work_id,
+        person_id=person_id,
+        root_task_id=actor.task_id,
+        now=START,
+    )
     tea = knowledge.write(actor, "personal/tea", DraftInput(title="Tea", body=f"{person_id} keeps green tea notes.")).page
     more = knowledge.write(actor, "personal/tea-notes", DraftInput(title="Tea notes", body="Sencha first.")).page
     knowledge.merge(

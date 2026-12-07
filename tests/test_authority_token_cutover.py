@@ -481,11 +481,16 @@ def test_gateway_only_call_sites_refuse_scheduler_tokens_even_for_admins_c04(mon
         )
         monkeypatch.setattr("custom_agents.access_runtime.verified_task_context", lambda _a: sched_ctx)
         work_sched = change_writers.verified_work(agent)
-        assert work_sched.person_id == "usr_admin" and work_sched.request_id == ""
+        # R3: a scheduler-signed run for a person carries its own verified run context id (distinct from gateway).
+        assert work_sched.person_id == "usr_admin"
+        assert work_sched.request_id == sched_ctx.context_id
+        assert work_sched.request_id != "message_context_admin_gw"
+        assert work_sched.is_scheduled is True
 
         monkeypatch.setattr("custom_agents.access_runtime.verified_task_context", lambda _a: gw_ctx)
         work_gw = change_writers.verified_work(agent)
         assert work_gw.person_id == "usr_admin" and work_gw.request_id == "message_context_admin_gw"
+        assert work_gw.is_scheduled is False
 
 
 def test_change_ledger_rechecks_authority_token_and_protects_request_identity() -> None:
@@ -518,7 +523,8 @@ def test_change_ledger_rechecks_authority_token_and_protects_request_identity() 
     row = conn.execute("SELECT state FROM change_requests WHERE request_id=?", ("message_context_led_1",)).fetchone()
     assert row is not None and row[0] == "open"
 
-    # Scheduler token is ignored by the request ledger (does not open a person request).
+    # R3: scheduler-signed run for a person opens its own change_requests row under its run context id
+    # (never claiming or overwriting the gateway's request id).
     sched_snap = task_open.model_copy(
         update={
             "task_id": "task_sched_1",
@@ -526,7 +532,11 @@ def test_change_ledger_rechecks_authority_token_and_protects_request_identity() 
         }
     )
     record_task_request_state(conn, SQLITE, team_id=tv.TEAM, task=sched_snap, now=after_expiry, verifier=verifier)
-    assert conn.execute("SELECT COUNT(*) FROM change_requests").fetchone()[0] == 1
+    rows = conn.execute("SELECT request_id, state FROM change_requests ORDER BY request_id").fetchall()
+    assert len(rows) == 2
+    by_req = {str(r[0]): str(r[1]) for r in rows}
+    assert by_req["message_context_led_1"] == "open"
+    assert by_req[str(sched_token["bound_to"]["request_id"])] == "open"
 
     # Stripping or swapping the admitted gateway token is refused by require_same_request_identity.
     stripped = task_open.model_copy(update={"meta": MessageMeta(gateway_context=GatewayContext())})

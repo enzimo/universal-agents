@@ -23,7 +23,13 @@ from access_control.ownership import RESOURCE_FILE_PATH, WORKSPACE_FILE_READ, pr
 from access_control.safe_open import UnsafePath
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, is_sensitive_path
 from custom_tools import file_access
+from custom_tools.file_change_ledger import (
+    checked_move_file,
+    checked_write_text,
+    file_refusal_result,
+)
 from custom_tools.path_policy import PathPolicyError
+from storage.change_ledger import ChangeRefused
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.single_page_site_tools import website_base_url
 from custom_tools.workspace_scope import current_workspace_scope
@@ -102,7 +108,9 @@ def file_write(path: str, content: str, create_directories: bool = True) -> Dict
     over shell redirection when you need to create or update file contents.
     """
     try:
-        location = file_access.write_text(path, content, create_directories=create_directories)
+        location = checked_write_text(path, content, create_directories=create_directories)
+    except ChangeRefused as refusal:
+        return file_refusal_result(refusal)
     except PathPolicyError as exc:
         return _path_policy_result(path, exc)
     except Exception as exc:
@@ -124,7 +132,9 @@ def file_move(source: str, destination: str, keep_original: bool = False) -> Dic
     the person you work for (or the person sends it with /send in chat).
     """
     try:
-        origin, target = file_access.move_file(source, destination, keep_original=keep_original)
+        origin, target = checked_move_file(source, destination, keep_original=keep_original)
+    except ChangeRefused as refusal:
+        return file_refusal_result(refusal)
     except PathPolicyError as exc:
         return _path_policy_result(f"{source} -> {destination}", exc)
     except FileNotFoundError:

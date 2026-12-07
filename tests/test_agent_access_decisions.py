@@ -493,7 +493,8 @@ async def test_sender_audience_and_waiting_phase4_guards(tmp_path: Path, caplog:
         == "waiting_noop"
     )
 
-    # Phase 4 change-review states log a warning and return unsupported_phase4_state.
+    # Phase 4 change-review states now route through the access decision handler
+    # (unknown cases log change_review_decision_notice_ignored and return ignored).
     for p4_status in ({"state": "change_decided", "choice": "use_change"}, {"state": "change_not_decided"}):
         verified_p4, _ = _sign_and_verify_access_decision(
             clock=clock,
@@ -502,12 +503,12 @@ async def test_sender_audience_and_waiting_phase4_guards(tmp_path: Path, caplog:
             target_agent_id="agent-w1",
             body={"request_id": f"req_{p4_status['state']}", "task_id": "task_ad_1", "status": p4_status},
         )
-        with caplog.at_level(logging.WARNING, logger="custom_agents.protocol1_control_work"):
+        with caplog.at_level(logging.WARNING, logger="custom_agents.change_review_runtime"):
             result = await coord.handle_access_decision(
                 decode_access_decision(verified_p4), verified_p4, agent=agent, team_id=TEAM
             )
-        assert result == "unsupported_phase4_state"
-    assert "event=holder_access_decision_unsupported_phase4_state" in caplog.text
+        assert result == "ignored"
+    assert "event=change_review_decision_notice_ignored" in caplog.text
 
 
 @pytest.mark.asyncio

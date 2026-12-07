@@ -271,6 +271,8 @@ class DecodedAccessDecision:
     sender_runtime: str
     sender_is_team_services: bool
     expires_at_frame: datetime
+    choice: Optional[str] = None
+    seen_version: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -501,6 +503,8 @@ def decode_access_decision(verified: VerifiedFrame) -> DecodedAccessDecision:
         sender_runtime=sender_runtime,
         sender_is_team_services=is_ts,
         expires_at_frame=expires_at_frame,
+        choice=_opt_str(status.get("choice")),
+        seen_version=_opt_str(status.get("seen_version")),
     )
 
 
@@ -2260,18 +2264,6 @@ class Protocol1ControlCoordinator:
             )
             if decoded.state == "waiting":
                 return "waiting_noop"
-            if decoded.state in PHASE4_CHANGE_DECISION_STATES:
-                self._logger.warning(
-                    "Ignored Phase 4 change-review access.decision state on Step 9. "
-                    "event=holder_access_decision_unsupported_phase4_state team_id=%s task_id=%s "
-                    "request_id=%s state=%s agent_id=%s",
-                    team_id,
-                    decoded.task_id,
-                    decoded.request_id,
-                    decoded.state,
-                    self._agent_id,
-                )
-                return "unsupported_phase4_state"
 
             manager = getattr(agent, "task_manager", None)
             task_info = (

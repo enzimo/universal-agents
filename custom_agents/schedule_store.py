@@ -68,8 +68,10 @@ from custom_messages.enums import ChangeRefusal, ScheduleManagementClass, System
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 from default_values import STORAGE_DEFAULTS
 from id_generation import new_id
+from storage.change_ledger import ChangeRefused
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.operation_outcomes import CommandOutcome, OutcomeAlreadyStored
+from storage.schedule_changes import ScheduleWriter
 from storage.schedule_repository import UNFINISHED_RUNS, RowWrite, create_schedule_repository
 
 if TYPE_CHECKING:
@@ -852,6 +854,7 @@ class ScheduleStore:
         create_only: bool = False,
         owner_vouched: Optional[bool] = None,
         delivery_ref: Optional[str] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> str:
         """Install a schedule: create it, or replace the stored definition of one with its id.
 
@@ -924,9 +927,12 @@ class ScheduleStore:
 
         try:
             write = self._repository.write_locked(
-                msg.schedule_id, decide, deferred_message=deferred_message,
+                msg.schedule_id,
+                decide,
+                deferred_message=deferred_message,
+                change_writer=change_writer,
             )
-        except SystemScheduleMutationDenied:
+        except (SystemScheduleMutationDenied, ChangeRefused):
             raise
         except Exception as e:
             self._logger.error(f"Failed to add schedule {msg.schedule_id}: {e}")
@@ -954,6 +960,7 @@ class ScheduleStore:
             Callable[["ScheduledMessage", "ScheduledMessage"], Optional[ScheduleMutationPermit]]
         ] = None,
         command_outcome: Optional[CommandOutcome] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> ScheduleInstallResult:
         """Install a schedule atomically (``create``, ``replace``, ``ensure``, ``refresh``) with its command outcome."""
 
@@ -1209,6 +1216,7 @@ class ScheduleStore:
             msg.schedule_id,
             decide,
             command_outcome=command_outcome,
+            change_writer=change_writer,
         )
         result: ScheduleInstallResult = write.result
         self._logger.info(
@@ -1256,6 +1264,7 @@ class ScheduleStore:
         system_mutation_permit: Optional[ScheduleMutationPermit] = None,
         system_mutation_operation: ScheduleMutationOperation = ScheduleMutationOperation.UPDATE,
         system_mutation_request_binding: Optional[dict[str, Any]] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> "ScheduledMessage":
         """Save a change made to ``base``, a copy of the schedule read earlier, without overwriting anything newer.
 
@@ -1315,7 +1324,7 @@ class ScheduleStore:
                 remaining = _runs_after_edit(row.get("remaining_count"), candidate, base)
             return RowWrite(columns=_definition_columns(written, remaining_count=remaining), result=written)
 
-        write = self._repository.write_locked(schedule_id, decide)
+        write = self._repository.write_locked(schedule_id, decide, change_writer=change_writer)
         saved: ScheduledMessage = write.result
         self._logger.info("Schedule %s changed, next fire at %s", schedule_id, saved.next_fire_at)
         return saved
@@ -1402,6 +1411,7 @@ class ScheduleStore:
         system_mutation_request_binding: Optional[dict[str, Any]] = None,
         expected_record_digest: Optional[str] = None,
         command_outcome: Optional[CommandOutcome] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> bool:
         """Delete a schedule; False when there is none (or storage failed, logged).
 
@@ -1423,7 +1433,13 @@ class ScheduleStore:
             )
             return RowWrite(delete=True, result=True)
 
-        deleted = self._write_or_log(schedule_id, decide, action="remove", command_outcome=command_outcome)
+        deleted = self._write_or_log(
+            schedule_id,
+            decide,
+            action="remove",
+            command_outcome=command_outcome,
+            change_writer=change_writer,
+        )
         if deleted:
             self._logger.info(f"Schedule {schedule_id} removed.")
             self._end_schedule_access(schedule_id)
@@ -1431,8 +1447,15 @@ class ScheduleStore:
             self._logger.warning(f"Schedule {schedule_id} not found for removal.")
         return deleted
 
-    def _write_or_log(self, schedule_id: str, decide: Callable[[Optional[dict[str, Any]]], RowWrite], *, action: str,
-                      command_outcome: Optional[CommandOutcome] = None) -> bool:
+    def _write_or_log(
+        self,
+        schedule_id: str,
+        decide: Callable[[Optional[dict[str, Any]]], RowWrite],
+        *,
+        action: str,
+        command_outcome: Optional[CommandOutcome] = None,
+        change_writer: Optional[ScheduleWriter] = None,
+    ) -> bool:
         """Run a control change; refusals propagate, a storage failure is logged and reads as not changed.
 
         ``command_outcome`` (a person's command from the team services) stores the command's reply
@@ -1440,8 +1463,15 @@ class ScheduleStore:
         """
 
         try:
-            return bool(self._repository.write_locked(schedule_id, decide, command_outcome=command_outcome).result)
-        except (SystemScheduleMutationDenied, ScheduleWriteConflict, OutcomeAlreadyStored):
+            return bool(
+                self._repository.write_locked(
+                    schedule_id,
+                    decide,
+                    command_outcome=command_outcome,
+                    change_writer=change_writer,
+                ).result
+            )
+        except (SystemScheduleMutationDenied, ScheduleWriteConflict, OutcomeAlreadyStored, ChangeRefused):
             raise
         except Exception:
             if command_outcome is not None:
@@ -2051,6 +2081,7 @@ class ScheduleStore:
         system_mutation_request_binding: Optional[dict[str, Any]] = None,
         expected_record_digest: Optional[str] = None,
         command_outcome: Optional[CommandOutcome] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> bool:
         """Turn a schedule on or off (``_change_controls``)."""
 
@@ -2062,6 +2093,7 @@ class ScheduleStore:
             request_binding=system_mutation_request_binding,
             expected_record_digest=expected_record_digest,
             command_outcome=command_outcome,
+            change_writer=change_writer,
         )
 
     def set_paused_until(
@@ -2074,6 +2106,7 @@ class ScheduleStore:
         system_mutation_request_binding: Optional[dict[str, Any]] = None,
         expected_record_digest: Optional[str] = None,
         command_outcome: Optional[CommandOutcome] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> bool:
         """Pause a schedule until a time, or clear its pause (``_change_controls``)."""
 
@@ -2089,6 +2122,7 @@ class ScheduleStore:
             request_binding=system_mutation_request_binding,
             expected_record_digest=expected_record_digest,
             command_outcome=command_outcome,
+            change_writer=change_writer,
         )
 
     def resume(
@@ -2099,6 +2133,7 @@ class ScheduleStore:
         system_mutation_request_binding: Optional[dict[str, Any]] = None,
         expected_record_digest: Optional[str] = None,
         command_outcome: Optional[CommandOutcome] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> bool:
         """Clear a schedule's pause and turn it on, as one change with one permit (``_change_controls``)."""
 
@@ -2110,6 +2145,7 @@ class ScheduleStore:
             request_binding=system_mutation_request_binding,
             expected_record_digest=expected_record_digest,
             command_outcome=command_outcome,
+            change_writer=change_writer,
         )
 
     def _change_controls(
@@ -2122,6 +2158,7 @@ class ScheduleStore:
         request_binding: Optional[dict[str, Any]],
         expected_record_digest: Optional[str],
         command_outcome: Optional[CommandOutcome] = None,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> bool:
         """Change ``enabled`` and ``paused_until`` on the schedule as it is now; False when there is none.
 
@@ -2164,7 +2201,13 @@ class ScheduleStore:
                 columns["enabled"] = 1 if columns["enabled"] else 0
             return RowWrite(columns=columns, result=True, listed_digest=schedule_record_digest(candidate))
 
-        changed = self._write_or_log(schedule_id, decide, action=operation.value, command_outcome=command_outcome)
+        changed = self._write_or_log(
+            schedule_id,
+            decide,
+            action=operation.value,
+            command_outcome=command_outcome,
+            change_writer=change_writer,
+        )
         if changed:
             self._logger.info("Schedule %s %s: %s", schedule_id, operation.value, changes)
         else:

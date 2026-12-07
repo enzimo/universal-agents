@@ -107,10 +107,19 @@ def test_a_failing_recurring_job_is_reported_once_per_problem_and_once_when_it_w
 def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
     """The agent's last reply reaches only the run's requester, never notices (lead's decision, 2026-11-16)."""
     run = start_final_run(world, interval=DAILY, count=None)
+    task_id = run.task.task_id
     if work == "team":
-        run.meta.gateway_context.schedule_run = None
-        run.meta.gateway_context.task_context = signed_scheduler_token(None, team_id=TEAM, schedule_id=SCHEDULE_ID)
-    finish(world, run.task.task_id, ProgressState.IN_PROGRESS)
+        team_meta = run.meta.model_copy(deep=True)
+        team_meta.gateway_context.schedule_run = None
+        team_meta.gateway_context.task_context = signed_scheduler_token(None, team_id=TEAM, schedule_id=SCHEDULE_ID)
+        task_id = "task_team_workflow_refusal"
+        world.tasks.add_task(
+            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Check launches."),
+            run.header,
+            team_meta,
+            owner_person_id=None,
+        )
+    finish(world, task_id, ProgressState.IN_PROGRESS)
     reply = "The second registrar's account ID is still needed."
     worker = SimpleNamespace(
         id=world.worker.id, name="researcher", team_id=TEAM, named_agent_type=world.worker.named_agent_type,
@@ -121,11 +130,11 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
         _custody_release=None,
     )
     refusal = WorkflowCompletionRefused(
-        workflow_id="access_flow_1", task_id=run.task.task_id, title="Check domain prices", attempted_answer=reply,
+        workflow_id="access_flow_1", task_id=task_id, title="Check domain prices", attempted_answer=reply,
     )
 
     asyncio.run(fail_task_after_turn_error(
-        worker, run.task.task_id, world.tasks.get_task_info(run.task.task_id), refusal,
+        worker, task_id, world.tasks.get_task_info(task_id), refusal,
     ))
 
     assert reply in worker._send_task_error_response.await_args.args[3]  # the run's own requester

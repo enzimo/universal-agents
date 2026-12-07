@@ -864,6 +864,7 @@ class TaskManager(
         progress_summary: Optional[str] = None,
         root_conversation_id: Optional[str] = None,
         user_visible: bool = True,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.create_objective(
             title=title,
@@ -882,6 +883,7 @@ class TaskManager(
             progress_summary=progress_summary,
             root_conversation_id=root_conversation_id,
             user_visible=user_visible,
+            writer=writer,
         )
 
     def update_objective_progress(
@@ -895,6 +897,7 @@ class TaskManager(
         plan_id: Optional[str] = None,
         user_visible: bool = True,
         expected_version: Optional[str] = None,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.update_objective_progress(
             objective_id,
@@ -905,6 +908,7 @@ class TaskManager(
             plan_id=plan_id,
             user_visible=user_visible,
             expected_version=expected_version,
+            writer=writer,
         )
 
     def update_objective_status(
@@ -920,6 +924,7 @@ class TaskManager(
         user_visible: bool = True,
         deletion_operation_id: Optional[str] = None,
         expected_version: Optional[str] = None,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.update_objective_status(
             objective_id,
@@ -932,6 +937,7 @@ class TaskManager(
             user_visible=user_visible,
             deletion_operation_id=deletion_operation_id,
             expected_version=expected_version,
+            writer=writer,
         )
 
     def review_objective_after_task_terminal(

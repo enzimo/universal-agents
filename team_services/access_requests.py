@@ -179,6 +179,7 @@ class TeamAccessRequestService:
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
         authorization_enabled_fn: Callable[[], bool] = lambda: True,
+        change_reviews: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -190,6 +191,7 @@ class TeamAccessRequestService:
         self._installation_fn = installation_fn
         self._replay_ledger = replay_ledger
         self._authorization_enabled_fn = authorization_enabled_fn
+        self._change_reviews = change_reviews
         self._clock = clock
         self._logger = logger
 
@@ -445,6 +447,21 @@ class TeamAccessRequestService:
             raise FrameRefused("invalid_body", "access.request requires request_id, task_id, and what", at="/body")
 
         sender_agent_id, sender_agent_type, sender_role = self._verify_agent_sender(verified)
+
+        # Phase 4 Step 7 R2: Change reviews run BEFORE authorization_enabled_fn so they work
+        # regardless of whether team authorization is enabled or disabled.
+        if str(what.get("type") or "").strip() == "change_review" and self._change_reviews is not None:
+            return cast(
+                ReplayStatus,
+                await self._change_reviews.handle_change_review_request(
+                    delivery,
+                    request_id=request_id,
+                    task_id=task_id,
+                    what=what,
+                    sender_agent_id=sender_agent_id,
+                    sender_agent_type=sender_agent_type,
+                ),
+            )
 
         outbox = self._outbox_fn()
         installation = self._installation_fn()

@@ -122,6 +122,7 @@ def test_system_prompt_stays_within_reduction_target_vs_merge_baseline(prompt_ro
 FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
     "worker": frozenset(
         {
+            "ask_about_change",
             "brave_llm_context_artifact",
             "brave_web_search_artifact",
             "calculator",
@@ -179,6 +180,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
         {
             "activate_plan_execution",
             "apply_change",
+            "ask_about_change",
             "brave_llm_context_artifact",
             "brave_web_search_artifact",
             "calculator",
@@ -266,6 +268,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
     ),
     "system": frozenset(
         {
+            "ask_about_change",
             "brave_llm_context_artifact",
             "brave_web_search_artifact",
             "calculator",

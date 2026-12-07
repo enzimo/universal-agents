@@ -2435,6 +2435,7 @@ def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -
         fields=frozenset({ALL_FIELDS}) if archiving else changed,
         current=now,
         planned={name: planned[name] for name in sorted(changed)},
+        current_version=str(current.revision),
     )
 
 
@@ -2450,7 +2451,12 @@ def _change_writer(actor: KnowledgeActor) -> ChangeWriter:
     if actor.kind is ActorKind.PERSON:
         return ChangeWriter(ChangeWriterKind.PERSON, person_id=actor.work_person_id)
     if actor.kind is ActorKind.AGENT:
-        return work_writer(person_id=actor.work_person_id, request_id=actor.request_id, checked=actor.conflict_checks)
+        return work_writer(
+            person_id=actor.work_person_id,
+            request_id=actor.request_id,
+            checked=actor.conflict_checks,
+            scheduled=actor.is_scheduled,
+        )
     return ChangeWriter(ChangeWriterKind.SYSTEM)
 
 

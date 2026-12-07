@@ -89,7 +89,11 @@ from custom_tools.runtime_context import (
 from id_generation import (
     new_id,
 )
+from custom_agents.change_writers import agent_change_writer
 from storage.change_ledger import ChangeRefused
+from storage.heartbeat_changes import HeartbeatWriter
+from storage.objective_changes import ObjectiveWriter
+from storage.schedule_changes import ScheduleWriter
 
 if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
@@ -143,9 +147,23 @@ def _objective_payload(agent: "UniversalAgent", objective: ObjectiveRecord) -> d
 
 
 def _refused(refusal: ChangeRefused) -> dict[str, Any]:
-    """A change the store refused (``changed_since_read``), as a failed result."""
+    """A change the store refused (``changed_since_read`` or change-ledger conflict), as a failed result."""
 
-    return failed({"error": refusal.message, "error_code": refusal.reason.value, **refusal.details})
+    return failed(
+        {
+            "error": refusal.message,
+            "error_code": refusal.reason.value,
+            "reason_code": refusal.reason.value,
+            **refusal.details,
+        }
+    )
+
+
+def _objective_writer(agent: "UniversalAgent") -> ObjectiveWriter | None:
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not team_id:
+        return None
+    return ObjectiveWriter(team_id=team_id, writer=agent_change_writer(agent))
 
 
 
@@ -385,7 +403,10 @@ def create_objective(
             requires_user_confirmation=_coerce_tool_bool(requires_user_confirmation),
             current_focus=current_focus or None,
             progress_summary=progress_summary or None,
+            writer=_objective_writer(agent),
         )
+    except ChangeRefused as refusal:
+        return _refused(refusal)
     except (ValueError, json.JSONDecodeError, ObjectiveSaveFailed) as exc:
         return failed({"error": str(exc)})
 
@@ -525,6 +546,7 @@ def _update_progress(
             plan_id=plan_id or None,
             user_visible=_coerce_tool_bool(user_visible),
             expected_version=expected_version,
+            writer=_objective_writer(agent),
         )
     except ChangeRefused as refusal:
         return _refused(refusal)
@@ -593,6 +615,7 @@ def _update_status(
         user_visible=_coerce_tool_bool(user_visible),
         policy_person_id=person.person_id if person is not None else None,
         expected_version=expected_version,
+        writer=_objective_writer(agent),
     )
     try:
         outcome = agent.task_manager.operations_runtime.run_sync(
@@ -676,12 +699,17 @@ class _AgentLinkSwitch:
                 enabled,
             )
             return LinkSwitchResult.SKIPPED
+        team_id = str(getattr(self.agent, "team_id", "") or "").strip()
+        schedule_writer = (
+            ScheduleWriter(team_id, agent_change_writer(self.agent)) if team_id else None
+        )
         changed = store.set_enabled(
             link.schedule_id,
             enabled,
             operation=(
                 ScheduleMutationOperation.ENABLE if enabled else ScheduleMutationOperation.DISABLE
             ),
+            change_writer=schedule_writer,
         )
         return LinkSwitchResult.SWITCHED if changed else LinkSwitchResult.FAILED
 
@@ -691,7 +719,15 @@ class _AgentLinkSwitch:
         try:
             if self._heartbeats is None:
                 self._heartbeats = _heartbeat_store(self.agent)
-            item = self._heartbeats.set_item_enabled(link.heartbeat_item_id, enabled)
+            team_id = str(getattr(self.agent, "team_id", "") or "").strip()
+            heartbeat_writer = (
+                HeartbeatWriter(team_id, agent_change_writer(self.agent)) if team_id else None
+            )
+            item = self._heartbeats.set_item_enabled(
+                link.heartbeat_item_id, enabled, writer=heartbeat_writer
+            )
+        except ChangeRefused:
+            raise
         except Exception as exc:
             logger.warning(
                 "Objective lifecycle change could not switch a heartbeat item. "
@@ -1425,7 +1461,7 @@ def start_isolated_recovery(
             )
             wake_scheduler(agent)
         except Exception as exc:
-            outcome = getattr(exc, "outcome", None)
+            outcome = exc.reason.value if isinstance(exc, ChangeRefused) else getattr(exc, "outcome", None)
             getattr(agent, "_logger", logger).warning(
                 "Failed to install isolated-recovery checkpoint schedule; no checkpoint was set. "
                 "event=isolated_recovery_checkpoint_install_failed schedule_id=%s objective_id=%s "
@@ -1441,6 +1477,15 @@ def start_isolated_recovery(
                 "scheduled": False,
                 "error": str(exc),
                 "outcome": outcome,
+                **(
+                    {
+                        "error_code": exc.reason.value,
+                        "reason_code": exc.reason.value,
+                        **exc.details,
+                    }
+                    if isinstance(exc, ChangeRefused)
+                    else {}
+                ),
                 "notice": (
                     "No isolated-recovery checkpoint schedule was set, so the person will not be "
                     "asked automatically whether to continue, stop, or abort. Inform the person "

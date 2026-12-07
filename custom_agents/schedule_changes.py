@@ -74,6 +74,7 @@ from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleCapabilityRequirementsV1,
     ScheduleWorkerPolicySpecV1,
 )
+from storage.schedule_changes import ScheduleWriter
 
 logger = logging.getLogger(__name__)
 
@@ -514,12 +515,15 @@ class _Commit:
         schedule: ScheduledMessage,
         candidate: Optional[ScheduledMessage],
         changes: dict[str, Any],
+        *,
+        change_writer: Optional[ScheduleWriter] = None,
     ) -> None:
         self.store = store
         self.request = request
         self.schedule = schedule
         self.candidate = candidate
         self.changes = changes
+        self.change_writer = change_writer
         self.binding = request_binding(request)
 
     def __call__(self, permit: Optional[ScheduleMutationPermit]) -> dict[str, Any]:
@@ -578,6 +582,7 @@ class _Commit:
             system_mutation_permit=permit,
             system_mutation_operation=ScheduleMutationOperation.UPDATE,
             system_mutation_request_binding=self.binding,
+            change_writer=self.change_writer,
         )
         # update() has committed. Cleanup, policy attestation and the report
         # use separate transactions and cannot undo that saved change.
@@ -624,6 +629,7 @@ class _Commit:
             system_mutation_permit=permit,
             system_mutation_request_binding=self.binding,
             expected_record_digest=self.request.expected_record_digest,
+            change_writer=self.change_writer,
         )
         return {"paused_until": self.request.paused_until_utc, "paused": bool(paused)}
 
@@ -635,6 +641,7 @@ class _Commit:
             system_mutation_permit=permit,
             system_mutation_request_binding=self.binding,
             expected_record_digest=self.request.expected_record_digest,
+            change_writer=self.change_writer,
         )
         return {"disabled": bool(disabled)}
 
@@ -646,6 +653,7 @@ class _Commit:
             system_mutation_permit=permit,
             system_mutation_request_binding=self.binding,
             expected_record_digest=self.request.expected_record_digest,
+            change_writer=self.change_writer,
         )
         return {"resumed": bool(resumed)}
 
@@ -655,6 +663,7 @@ class _Commit:
             system_mutation_permit=permit,
             system_mutation_request_binding=self.binding,
             expected_record_digest=self.request.expected_record_digest,
+            change_writer=self.change_writer,
         )
         return {"removed": bool(removed)}
 
@@ -671,7 +680,11 @@ def _show_saved(result: dict[str, Any], saved: Optional[ScheduledMessage]) -> No
 
 
 def prepare_schedule_change(
-    store: ScheduleStore, request: ScheduleChangeRequestV1, *, person_id: Optional[str]
+    store: ScheduleStore,
+    request: ScheduleChangeRequestV1,
+    *,
+    person_id: Optional[str],
+    change_writer: Optional[ScheduleWriter] = None,
 ) -> PreparedScheduleChange:
     """Build the change against the person's schedule as it is now.
 
@@ -695,7 +708,7 @@ def prepare_schedule_change(
         owner_id=str(owner_canonical_user_id_for_schedule(schedule) or ""),
         binding=request_binding(request),
         changes=changes,
-        commit=_Commit(store, request, schedule, candidate, changes),
+        commit=_Commit(store, request, schedule, candidate, changes, change_writer=change_writer),
     )
 
 

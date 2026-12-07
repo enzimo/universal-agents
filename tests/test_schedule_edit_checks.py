@@ -261,13 +261,22 @@ class _ToolAgent:
     """TeamArchitect working on one person's gateway-signed request (one request of that person)."""
 
     def __init__(self, tmp_path: Path, store: ScheduleStore, person: str = PERSON_A) -> None:
+        from storage.change_ledger import ChangeRequestStore
+
+        token = signed_task_token(person, team_id=TEAM, roles=("owner",), root_task_id="task_current")
+        ChangeRequestStore(store._storage_settings).open(
+            team_id=TEAM,
+            request_id=token.bound_to.request_id,
+            person_id=person,
+            now=_now(),
+        )
         context = GatewayContext(
             canonical_user_id=person,
             user_id=person,
             session_key=f"session_{person}",
             chat_id=f"chat_{person}",
             channel_name="telegram",
-            task_context=signed_task_token(person, team_id=TEAM, roles=("owner",), root_task_id="task_current"),
+            task_context=token,
         )
         task_info = SimpleNamespace(
             header=MessageHeader(from_agent_id="gateway", to_routing_path="agent_lead", response_routing_key="gateway", agent_signature=""),

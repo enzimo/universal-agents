@@ -104,6 +104,17 @@ class SignedTaskManager:
         self.person_id = person_id
         if person_id is not None:
             signed = signed_task_token(person_id, team_id=team_id, roles=roles, root_task_id=task_id)
+            if storage_settings is not None:
+                from datetime import datetime, timezone
+                from storage.change_ledger import ChangeRequestStore
+
+                ChangeRequestStore(storage_settings).open(
+                    team_id=team_id,
+                    request_id=signed.bound_to.request_id,
+                    person_id=person_id,
+                    now=datetime.now(timezone.utc),
+                    root_task_id=task_id,
+                )
         else:
             signed = signed_scheduler_token(None, team_id=team_id, root_task_id=task_id, schedule_id=f"sched_{task_id}")
         # canonical_user_id locates the person's task folders (workspace scope).

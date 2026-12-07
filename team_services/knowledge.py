@@ -536,7 +536,8 @@ class KnowledgeOperations:
             work_person_id=now.person_id,
             task_id=task_id,
             work_id=work_id,
-            request_id="" if is_scheduled else work_id,
+            request_id=work_id,
+            is_scheduled=is_scheduled,
             conflict_checks=self._request_conflict_checks,
         )
         return _ResolvedActor(

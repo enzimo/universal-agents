@@ -28,6 +28,7 @@ from custom_tools.providers.access_workflows import PROVIDER as ACCESS_WORKFLOWS
 from custom_tools.providers.agent_management import PROVIDER as AGENT_MANAGEMENT_PROVIDER
 from custom_tools.providers.capabilities import PROVIDER as CAPABILITIES_PROVIDER
 from custom_tools.providers.capabilities import TEAM_SKILL_PLANS_PROVIDER
+from custom_tools.providers.change_review import PROVIDER as CHANGE_REVIEW_PROVIDER
 from custom_tools.providers.changes import PROVIDER as CHANGES_PROVIDER
 from custom_tools.providers.communication import PROVIDER as COMMUNICATION_PROVIDER
 from custom_tools.providers.context_memory import CONVERSATIONS_PROVIDER, OWN_CONTEXT_PROVIDER
@@ -118,6 +119,7 @@ TOOL_PROVIDERS = (
     OBJECTIVES_PROVIDER,
     EXECUTION_PLAN_PROVIDER,
     ACCESS_PROVIDER,
+    CHANGE_REVIEW_PROVIDER,
     TOOL_LOADING_PROVIDER,
     TOOL_SCRIPTS_PROVIDER,
     TOOL_SETUP_PROVIDER,

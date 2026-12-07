@@ -490,6 +490,15 @@ class RuntimeStateRepository(Protocol):
         root_task_id: Optional[str] = None,
     ) -> bool: ...
 
+    def local_scheduled_run_task_ids(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> list[str]: ...
+
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]: ...
 
     def load_task_runtime_by_owner(self, owner_agent_id: str) -> List[TaskRuntimeSnapshotRow]: ...
@@ -2073,8 +2082,27 @@ class _RelationalRuntimeStateRepository:
     ) -> bool:
         """Whether ``agent_id`` holds an active local scheduled run in runtime state/custody (#227 F18, C02, F4)."""
 
+        return bool(
+            self.local_scheduled_run_task_ids(
+                team_id,
+                agent_id,
+                schedule_id=schedule_id,
+                root_task_id=root_task_id,
+            )
+        )
+
+    def local_scheduled_run_task_ids(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> list[str]:
+        """Return active local scheduled-run task ids held by ``agent_id`` in runtime state (C39)."""
+
         if not team_id or not agent_id:
-            return False
+            return []
         if root_task_id:
             with self._connect() as conn:
                 if self._team_custody_table_exists(conn):
@@ -2090,7 +2118,7 @@ class _RelationalRuntimeStateRepository:
                         # F4 / F3: Tasks owned by team_services_task_custody are decided exclusively by
                         # TeamCustodyRepository.holds_root_task / holds_schedule_task (with person_ref and
                         # schedule_id matching); never fall back to local snapshots.
-                        return False
+                        return []
         non_permit_root_task_id = (
             root_task_id
             if root_task_id and not is_schedule_permit_binding(str(root_task_id))
@@ -2113,6 +2141,9 @@ class _RelationalRuntimeStateRepository:
                     if ctx.get("task_context_id") == expected_root_id:
                         return True
             return False
+
+        matched_ids: list[str] = []
+        seen_ids: set[str] = set()
         terminal = {"completed", "partial", "failed", "cancelled", "rejected", "abandoned"}
         for snapshot in self.load_task_runtime_by_owner(agent_id):
             if snapshot.team_id != team_id:
@@ -2181,11 +2212,15 @@ class _RelationalRuntimeStateRepository:
                         if non_permit_root_task_id is None or _matches_root_task(
                             tid, task_ctx, gw_task_ctx, non_permit_root_task_id
                         ):
-                            return True
+                            if tid not in seen_ids:
+                                seen_ids.add(tid)
+                                matched_ids.append(tid)
                     continue
                 if root_task_id and _matches_root_task(tid, task_ctx, gw_task_ctx, root_task_id):
-                    return True
-        return False
+                    if tid not in seen_ids:
+                        seen_ids.add(tid)
+                        matched_ids.append(tid)
+        return matched_ids
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]:
         try:

@@ -82,6 +82,11 @@ tools:
       - write down my plan for this task
       - mark a plan step as done
       - track an open question in my plan
+  fn:change_review:
+    queries:
+      - ask the person to decide a record change conflict
+      - resolve a change_conflict case with the person
+      - ask the person whether to keep the current record or use my planned change
   fn:files:
     queries:
       - save text to a file

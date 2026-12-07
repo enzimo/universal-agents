@@ -1587,6 +1587,14 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
     startup check (``end_grants_of_finished_tasks``).
     """
 
+    from custom_agents.change_review_runtime import withdraw_task_change_reviews
+
+    withdraw_task_change_reviews(
+        agent,
+        task_id,
+        expected_requester_agent_id=agent.id,
+        by="task_ended",
+    )
     requests = _withdraw_waiting_requests(
         agent,
         task_id,
@@ -2086,6 +2094,14 @@ def _on_custody_confirmed_task_requests(agent: Any, task_id: str) -> None:
 
     info = agent.task_manager.get_task_info(task_id)
     if info is not None and agent.task_manager.is_terminal_state(info.state):
+        from custom_agents.change_review_runtime import withdraw_task_change_reviews
+
+        withdraw_task_change_reviews(
+            agent,
+            task_id,
+            expected_requester_agent_id=agent.id,
+            by="task_ended",
+        )
         why = f"The task ended ({info.state.value}) first."
         _withdraw_waiting_requests(
             agent,
@@ -2131,6 +2147,17 @@ def _on_custody_confirmed_task_requests(agent: Any, task_id: str) -> None:
             keep_request_ids=frozenset(adopted_ids),
             trigger="confirm",
         )
+    try:
+        from custom_agents.change_review_runtime import rebind_change_reviews_for_task
+
+        rebind_change_reviews_for_task(agent, task_id)
+    except Exception:  # noqa: BLE001 - custody stays confirmed; periodic recovery retries
+        logger.exception(
+            "Could not rebind adopted task's waiting change reviews on custody confirmation. "
+            "event=change_review_confirm_rebind_failed task_id=%s agent_id=%s",
+            task_id,
+            agent.id,
+        )
 
 
 def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None) -> None:
@@ -2165,6 +2192,15 @@ def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None)
         why=why,
         expected_requester_agent_id=agent.id,
     )
+    if reason != CUSTODY_MOVED_REASSIGNED:
+        from custom_agents.change_review_runtime import withdraw_task_change_reviews
+
+        withdraw_task_change_reviews(
+            agent,
+            task_id,
+            expected_requester_agent_id=agent.id,
+            by="task_ended",
+        )
     clear_refused_actions_for_task(agent, task_id)
 
 

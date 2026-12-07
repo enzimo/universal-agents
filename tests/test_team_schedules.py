@@ -1267,12 +1267,27 @@ async def test_agent_schedules_install_enforces_seen_version_ownership_blobs_and
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
-            from tests.scheduled_run_support import seed_test_task_custody
+            from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+            from tests.scheduled_run_support import seed_test_permit_run, seed_test_task_custody
 
             bound_id = str(token.get("bound_to", {}).get("id") or "")
+            bound_req_id = str(token.get("bound_to", {}).get("request_id") or "") or None
             sched_id_tok = token.get("schedule_id")
             raw_person = token.get("person")
-            if bound_id and bound.schedule_ops._custody_repository is not None:
+            if is_schedule_permit_binding(bound_id) and isinstance(sched_id_tok, str) and sched_id_tok:
+                person_rec = people_store.team_person_by_ref(TEAM, str(raw_person)) if raw_person else None
+                if person_rec is not None:
+                    seed_test_permit_run(
+                        store,
+                        team_id=TEAM,
+                        schedule_id=sched_id_tok,
+                        task_id=f"task_permit_{sched_id_tok}",
+                        request_id=f"ctx_permit_{sched_id_tok}",
+                        agent_id="lead_1",
+                        person_id=person_rec.person_id,
+                        now=now,
+                    )
+            elif bound_id and bound.schedule_ops._custody_repository is not None:
                 seed_test_task_custody(
                     bound.schedule_ops._custody_repository,
                     team_id=TEAM,
@@ -1280,6 +1295,7 @@ async def test_agent_schedules_install_enforces_seen_version_ownership_blobs_and
                     holder_agent_id="lead_1",
                     schedule_id=str(sched_id_tok) if isinstance(sched_id_tok, str) and sched_id_tok else None,
                     person_ref=str(raw_person) if isinstance(raw_person, str) and raw_person else None,
+                    request_id=bound_req_id,
                 )
             frame = _verified_team_frame("schedules.install", body, sender_agent="lead_1", authority=token, team=TEAM)
             return checked_reply("schedules.install", await bound.schedule_ops.handle(frame))
@@ -1515,12 +1531,27 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
-            from tests.scheduled_run_support import seed_test_task_custody
+            from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+            from tests.scheduled_run_support import seed_test_permit_run, seed_test_task_custody
 
             bound_id = str(token.get("bound_to", {}).get("id") or "")
+            bound_req_id = str(token.get("bound_to", {}).get("request_id") or "") or None
             sched_id_tok = token.get("schedule_id")
             raw_person = token.get("person")
-            if bound_id and bound.schedule_ops._custody_repository is not None:
+            if is_schedule_permit_binding(bound_id) and isinstance(sched_id_tok, str) and sched_id_tok:
+                person_rec = people_store.team_person_by_ref(TEAM, str(raw_person)) if raw_person else None
+                if person_rec is not None:
+                    seed_test_permit_run(
+                        store,
+                        team_id=TEAM,
+                        schedule_id=sched_id_tok,
+                        task_id=f"task_permit_{sched_id_tok}",
+                        request_id=f"ctx_permit_{sched_id_tok}",
+                        agent_id="lead_1",
+                        person_id=person_rec.person_id,
+                        now=now,
+                    )
+            elif bound_id and bound.schedule_ops._custody_repository is not None:
                 seed_test_task_custody(
                     bound.schedule_ops._custody_repository,
                     team_id=TEAM,
@@ -1528,6 +1559,7 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
                     holder_agent_id="lead_1",
                     schedule_id=str(sched_id_tok) if isinstance(sched_id_tok, str) and sched_id_tok else None,
                     person_ref=str(raw_person) if isinstance(raw_person, str) and raw_person else None,
+                    request_id=bound_req_id,
                 )
             frame = _verified_team_frame("schedules.install", body, sender_agent="lead_1", authority=token, team=TEAM)
             return checked_reply("schedules.install", await bound.schedule_ops.handle(frame))
@@ -1590,6 +1622,13 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
 
         # 4. Administrator's internal_improvement owner permit creates user schedules UNVOUCHED and
         #    is refused for system-managed schedules (cannot bypass vouching via is_system_managed_schedule).
+        #    Create sched_ada_target beforehand so Step 5's permit run starts after it exists (C35).
+        vouched_ada = await _send(_user_body("req-ada-1", "sched_ada_target"), ada_gw_token)
+        assert store.is_owner_vouched("sched_ada_target") is True
+        ada_vouched_permit = store.run_permit("sched_ada_target")
+        assert ada_vouched_permit is not None
+        assert ada_vouched_permit.bound_to.id == f"{SCHEDULE_PERMIT_PREFIX}sched_ada_target"
+
         maint = ScheduledMessage(
             schedule_id="sched_internal_imp",
             schedule_name="internal_improvement:team",
@@ -1633,11 +1672,6 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
 
         # 5. Scheduler-signed replace on an existing vouched schedule drops vouching and replaces its vouched permit
         #    with an unvouched (no-roles) permit.
-        vouched_ada = await _send(_user_body("req-ada-1", "sched_ada_target"), ada_gw_token)
-        assert store.is_owner_vouched("sched_ada_target") is True
-        ada_vouched_permit = store.run_permit("sched_ada_target")
-        assert ada_vouched_permit is not None
-        assert ada_vouched_permit.bound_to.id == f"{SCHEDULE_PERMIT_PREFIX}sched_ada_target"
         replaced = await _send(
             _user_body(
                 "req-ada-rep",
@@ -2084,12 +2118,27 @@ async def test_scheduled_runs_install_agent_person_system_kinds_and_refuse_team_
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
-            from tests.scheduled_run_support import seed_test_task_custody
+            from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+            from tests.scheduled_run_support import seed_test_permit_run, seed_test_task_custody
 
             bound_id = str(token.get("bound_to", {}).get("id") or "")
+            bound_req_id = str(token.get("bound_to", {}).get("request_id") or "") or None
             sched_id_tok = token.get("schedule_id")
             raw_person = token.get("person")
-            if bound_id and bound.schedule_ops._custody_repository is not None:
+            if is_schedule_permit_binding(bound_id) and isinstance(sched_id_tok, str) and sched_id_tok:
+                person_rec = people_store.team_person_by_ref(TEAM, str(raw_person)) if raw_person else None
+                if person_rec is not None:
+                    seed_test_permit_run(
+                        store,
+                        team_id=TEAM,
+                        schedule_id=sched_id_tok,
+                        task_id=f"task_permit_{sched_id_tok}",
+                        request_id=f"ctx_permit_{sched_id_tok}",
+                        agent_id="lead_1",
+                        person_id=person_rec.person_id,
+                        now=now,
+                    )
+            elif bound_id and bound.schedule_ops._custody_repository is not None:
                 seed_test_task_custody(
                     bound.schedule_ops._custody_repository,
                     team_id=TEAM,
@@ -2097,6 +2146,7 @@ async def test_scheduled_runs_install_agent_person_system_kinds_and_refuse_team_
                     holder_agent_id="lead_1",
                     schedule_id=str(sched_id_tok) if isinstance(sched_id_tok, str) and sched_id_tok else None,
                     person_ref=str(raw_person) if isinstance(raw_person, str) and raw_person else None,
+                    request_id=bound_req_id,
                 )
             frame = _verified_team_frame("schedules.install", body, sender_agent="lead_1", authority=token, team=TEAM)
             return checked_reply("schedules.install", await bound.schedule_ops.handle(frame))

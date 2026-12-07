@@ -24,6 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.enums import ChangeRecordKind
 from storage.change_ledger import ALL_FIELDS, ChangeType, ChangeWriter, ChangeWriterKind, PlannedChange, RecordRef
 
@@ -78,6 +79,29 @@ def planned_creation(row: Mapping[str, Any]) -> PlannedChange:
     )
 
 
+def pinned_memory_record_digest_values(row: Mapping[str, Any]) -> str:
+    """The version digest of one stored memory fact given as a mapping (shared with ``pinned_memory_repository``, C13)."""
+
+    data = dict(row)
+    return contract_sha256(
+        {
+            "bank": data.get("bank"),
+            "team_id": data.get("team_id"),
+            "canonical_user_id": data.get("canonical_user_id"),
+            "memory_id": data.get("memory_id"),
+            "fact_uuid": data.get("fact_uuid"),
+            "updated_at_utc": data.get("updated_at_utc"),
+        }
+    )
+
+
+def _fact_version(row: Mapping[str, Any]) -> str:
+    data = dict(row)
+    if not data.get("fact_uuid"):
+        return ""
+    return pinned_memory_record_digest_values(data)
+
+
 def planned_update(current: Mapping[str, Any], next_values: Mapping[str, Any]) -> PlannedChange:
     """A change to an existing fact: the fields whose values differ from ``current``."""
 
@@ -90,6 +114,7 @@ def planned_update(current: Mapping[str, Any], next_values: Mapping[str, Any]) -
         fields=changed,
         current=now,
         planned={name: planned[name] for name in sorted(changed)},
+        current_version=_fact_version(current),
     )
 
 
@@ -102,6 +127,7 @@ def planned_removal(current: Mapping[str, Any]) -> PlannedChange:
         label=fact_label(current),
         fields=frozenset({ALL_FIELDS}),
         current=fact_values(current),
+        current_version=_fact_version(current),
     )
 
 
@@ -114,6 +140,7 @@ __all__ = [
     "MemoryWriter",
     "fact_label",
     "fact_values",
+    "pinned_memory_record_digest_values",
     "planned_creation",
     "planned_removal",
     "planned_update",

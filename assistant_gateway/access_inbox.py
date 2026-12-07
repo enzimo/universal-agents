@@ -54,6 +54,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Mapping
@@ -90,6 +92,8 @@ from assistant_gateway.proposal_follow_ups import (
 )
 from assistant_gateway.application.access_reviews import (
     ACCESS_REVIEW_CHOICE_LABELS,
+    CHANGE_REVIEW_CHOICES,
+    CHANGE_REVIEW_CHOICE_LABELS,
     WEB_CHANGE_CHOICE_LABELS,
     WEB_PROPOSAL_CHOICE_LABELS,
     WEB_REVIEW_CHOICE_LABELS,
@@ -138,6 +142,8 @@ from runtime_settings.instance_layout import InstanceLayout
 from runtime_settings.services import web_service_urls
 from id_generation import new_id
 from storage.access_repository import AccessRepository
+from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
+from storage.change_ledger import CaseState
 from storage.config import StorageSettings
 
 MAINTENANCE_INTERVAL_SECONDS = 5.0
@@ -149,6 +155,12 @@ LIFETIME_WORDS = {
 }
 UNCONFINED_ONE_TIME_WORDS = "one use (one call and all its commands), in this task"
 UNCONFINED_ONE_TIME_EFFECT = "One use covers one tool call and all its commands."
+_CHANGE_CHOICE_TO_STATUS: dict[str, str] = {
+    "keep_current": "kept",
+    "use_change": "used",
+    "stop_request": "stopped",
+    "withdrawn_by_message": "withdrawn",
+}
 
 
 def _request_lifetime_words(request: AccessRequestV1) -> str:
@@ -284,6 +296,7 @@ class GatewayAccessInbox:
         emit_delivery_event: Callable[[GatewayDeliveryEvent], Awaitable[None]],
         protocol1_work: GatewayProtocol1WorkPort | None = None,
         person_ref_resolver: Callable[[str], str | None] | None = None,
+        session_by_delivery_ref: Callable[[str], Any] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -293,6 +306,7 @@ class GatewayAccessInbox:
         self._emit = emit_delivery_event
         self._protocol1_work = protocol1_work
         self._person_ref_resolver = person_ref_resolver
+        self._session_by_delivery_ref = session_by_delivery_ref
         self._logger = logger or logging.getLogger(__name__)
         self._source = GatewayAccessRequestsSource(
             settings,
@@ -332,6 +346,13 @@ class GatewayAccessInbox:
         # Live proposal follow-up account-link forms and recent outcomes,
         # scoped strictly to the approving person.
         self._follow_ups = ProposalFollowUpTracker()
+        # Cached store for R2 change reviews (works even when authorization is off).
+        self._change_cases_store: ChangeCaseStore | None = None
+        # Per-card single-resolution claim guard: ensures the gateway sends at most one
+        # access.resolved (decision OR withdrawn_by_message) per change-review card.
+        self._change_resolution_lock = threading.Lock()
+        self._claimed_change_resolutions: dict[str, str] = {}
+        self._queued_change_resolutions: set[str] = set()
         self.access_map = GatewayAccessMap(
             requests=self.requests,
             person=self.person,
@@ -384,6 +405,13 @@ class GatewayAccessInbox:
 
     def requests(self) -> AccessRequests:
         return self._source.requests()
+
+    def change_cases(self) -> ChangeCaseStore | None:
+        """Open the shared ``change_cases`` store (works even when authorization is disabled)."""
+
+        if self._change_cases_store is None:
+            self._change_cases_store = ChangeCaseStore(self._settings.storage_settings)
+        return self._change_cases_store
 
     def setup_states(self) -> ToolSetupStates:
         """People's last known tool setup states, for the gateway's setup pages."""
@@ -777,6 +805,392 @@ class GatewayAccessInbox:
             "read": read,
         }
 
+    def _waiting_change_review_views(self, person_id: str) -> list[dict[str, Any]]:
+        cr_store = self.change_cases()
+        if cr_store is None:
+            return []
+        cases = cr_store.list_open_reviews_for_person(self._settings.team_id, person_id)
+        views: list[dict[str, Any]] = []
+        with self._change_resolution_lock:
+            claimed_map = dict(self._claimed_change_resolutions)
+        for case in cases:
+            if case.review_request_id and case.review_request_id in claimed_map:
+                continue
+            views.append(self.change_review_view(case, viewer_id=person_id))
+        return views
+
+    def change_review_view(self, case: ChangeCaseRecord, *, viewer_id: str = "") -> dict[str, Any]:
+        """Build the Inbox / Web Chat card payload for a Protocol 1 change review."""
+
+        with self._change_resolution_lock:
+            claimed = self._claimed_change_resolutions.get(case.review_request_id) if case.review_request_id else None
+            queued = bool(case.review_request_id and case.review_request_id in self._queued_change_resolutions)
+        if case.state is CaseState.ASKED and claimed:
+            status = "sending" if queued else _CHANGE_CHOICE_TO_STATUS.get(claimed, "withdrawn")
+            decision: str | None = "withdrawn" if claimed == "withdrawn_by_message" else claimed
+            can_decide = False
+        else:
+            status = "waiting" if case.state is CaseState.ASKED else case.state.value
+            decision = case.decision or None
+            can_decide = case.state is CaseState.ASKED and bool(viewer_id) and case.person_id == viewer_id
+
+        withdrawal_reason: str | None = None
+        if status == "withdrawn":
+            if claimed == "withdrawn_by_message" or case.decided_by == "person_message":
+                withdrawal_reason = "person_message"
+            elif case.decided_by:
+                withdrawal_reason = case.decided_by
+            else:
+                withdrawal_reason = "task_ended"
+
+        item_label = case.record_label or case.record_key or "this item"
+        question = (case.question or f"{item_label} changed since this request started.").strip()
+        brief = case.brief_dict()
+        raw_changes_val = brief.get("changes")
+        raw_changes: list[Any] = raw_changes_val if isinstance(raw_changes_val, list) else []
+        change_lines: list[str] = []
+        for entry in raw_changes[:5]:
+            if isinstance(entry, Mapping):
+                summary = str(entry.get("summary") or entry.get("description") or "").strip()
+                who = str(entry.get("by") or entry.get("actor") or "").strip()
+                when = str(entry.get("at") or "").strip()
+                raw_fields = entry.get("fields")
+                field_names = (
+                    [str(f).strip() for f in raw_fields if str(f).strip()]
+                    if isinstance(raw_fields, list)
+                    else []
+                )
+                if summary:
+                    change_lines.append(f"{summary} ({who})" if who else summary)
+                elif who or field_names or when:
+                    fields_part = ", ".join(field_names) if field_names else "record"
+                    parts = [who or "another writer", f"changed {fields_part}"]
+                    if when:
+                        parts.append(f"at {when}")
+                    change_lines.append(" ".join(parts))
+        earlier = brief.get("earlier_changes_not_listed")
+        if isinstance(earlier, int) and earlier > 0:
+            change_lines.append(f"+{earlier} earlier {'change' if earlier == 1 else 'changes'} not listed")
+        summary_text = "; ".join(change_lines)
+
+        def _format_brief_values(raw: Any, *, max_fields: int = 6, max_chars: int = 180) -> str:
+            if not isinstance(raw, Mapping) or not raw:
+                return ""
+            items: list[str] = []
+            for key, value in list(raw.items())[:max_fields]:
+                text = " ".join(str(value).split())
+                if len(text) > max_chars:
+                    text = text[: max_chars - 1].rstrip() + "…"
+                items.append(f"{key}: {text}")
+            if len(raw) > max_fields:
+                items.append(f"+{len(raw) - max_fields} more")
+            return "; ".join(items)
+
+        now_text = _format_brief_values(brief.get("now"))
+        planned_text = _format_brief_values(brief.get("you_planned"))
+        effects: list[str] = []
+        if summary_text:
+            effects.append(f"What changed: {summary_text}")
+        if now_text:
+            effects.append(f"Current values: {now_text}")
+        if planned_text:
+            effects.append(f"Planned change: {planned_text}")
+        if case.record_key and case.record_key != item_label:
+            effects.append(f"Item: {item_label} ({case.record_key})")
+        elif case.record_key:
+            effects.append(f"Item: {case.record_key}")
+        if case.planned_fields:
+            effects.append(f"Fields affected: {', '.join(case.planned_fields)}")
+        if case.version_shown:
+            effects.append(f"Current version: {case.version_shown}")
+
+        mine = bool(case.person_id) and case.person_id == viewer_id
+        person_name = self._memberships.display_name(case.person_id) if case.person_id else ""
+        decided_by_name: str | None = None
+        if case.decided_by and case.decided_by not in {"person_message", "task_ended", "expired", "system", "lead"}:
+            decided_by_name = self._memberships.display_name(case.decided_by) or None
+
+        agent_type = case.requester_agent_type or self._settings.lead_agent_type
+        return {
+            "request_id": case.review_request_id,
+            "case_id": case.case_id,
+            "kind": "change_review",
+            "change_kind": case.record_kind.value,
+            "effect": effects,
+            "rows": [],
+            "choice_effects": {},
+            "choice_effects_default": "",
+            "keep_help": "",
+            "kept_item_ids": [],
+            "title": f"Review change to {item_label}",
+            "summary": question,
+            "agent_type": agent_type,
+            "requested_by": None,
+            "for_whose_work": "your request" if mine else f"{person_name or 'this person'}'s request",
+            "working_for_you": mine,
+            "working_for_name": person_name,
+            "recipient": agent_type,
+            "target": case.record_key,
+            "target_name": item_label,
+            "level": "change_review",
+            "level_words": "",
+            "lifetime": "",
+            "lifetime_words": "",
+            "expires_at_utc": case.expires_at_utc or None,
+            "reason": summary_text or question,
+            "working_for": case.person_id,
+            "person_lacks_access": False,
+            "task_id": case.task_id,
+            "status": status,
+            "withdrawal_reason": withdrawal_reason,
+            "created_at_utc": case.opened_at_utc,
+            "decision": decision,
+            "decided_by_name": decided_by_name,
+            "decided_at_utc": case.decided_at_utc or None,
+            "apply_error": None,
+            "can_decide": can_decide,
+            "choices": [
+                {"choice": c, "label": CHANGE_REVIEW_CHOICE_LABELS[c]} for c in CHANGE_REVIEW_CHOICES
+            ]
+            if can_decide
+            else [],
+            "follow_up_links": [],
+            "follow_up_outcomes": [],
+            "follow_up_settling": False,
+            "follow_up_settling_until_utc": None,
+        }
+
+    async def _send_change_review_resolution(
+        self,
+        case: ChangeCaseRecord,
+        *,
+        person_id: str,
+        choice: str,
+        note: str = "",
+    ) -> str:
+        """Send or durably queue ``access.resolved``; returns ``'published'``, ``'queued'``, or ``'failed'`` (C27)."""
+
+        if self._protocol1_work is None:
+            self._logger.warning(
+                "Change review decision cannot be sent while protocol 1 work bridge is unavailable. "
+                "event=change_review_resolution_unavailable request_id=%s case_id=%s",
+                case.review_request_id,
+                case.case_id,
+            )
+            return "failed"
+        now = datetime.now(timezone.utc)
+        decision_id = deterministic_access_decision_id(
+            case.review_request_id,
+            decided_at_utc=now,
+            choice=choice,
+            decided_by_id=person_id,
+        )
+        dispatch = GatewayAccessResolvedDispatch(
+            request_id=case.review_request_id,
+            decision_id=decision_id,
+            choice=choice,
+            person_ref_resolver=functools.partial(self._resolve_decider_person_ref, case.team_id, person_id),
+            task_id=case.task_id or None,
+            note=note or None,
+            # Protocol 1 forbids access-only fields for change reviews.
+            kept_item_ids=(),
+            keep_hours=None,
+            keep=None,
+            hand_on=None,
+        )
+        try:
+            result = await self._protocol1_work.send_access_resolved(dispatch)
+        except Exception as exc:  # noqa: BLE001 - caller releases claim and surfaces refusal
+            self._logger.warning(
+                "Sending change review access.resolved failed. "
+                "event=change_review_resolution_failed request_id=%s case_id=%s choice=%s error_type=%s error=%s",
+                case.review_request_id,
+                case.case_id,
+                choice,
+                type(exc).__name__,
+                exc,
+            )
+            return "failed"
+        if bool(getattr(result, "published", False)):
+            return "published"
+        entry = getattr(result, "entry", None)
+        expired = bool(getattr(result, "expired", False)) or str(getattr(result, "status", "") or "") == "expired"
+        if entry is not None and not expired:
+            self._logger.warning(
+                "Change review decision queued in durable outbox; drainer will deliver it when connected. "
+                "event=change_review_resolution_deferred request_id=%s case_id=%s choice=%s status=%s reason=%s",
+                case.review_request_id,
+                case.case_id,
+                choice,
+                getattr(result, "status", None),
+                getattr(result, "reason", None),
+            )
+            return "queued"
+        return "failed"
+
+    async def _decide_change_review(
+        self,
+        person_id: str,
+        case: ChangeCaseRecord,
+        choice: str,
+        note: str,
+    ) -> dict[str, Any]:
+        person = self.person(person_id)
+        if person is None:
+            raise HandDownRefused("You are not an active member of this team.")
+        if case.person_id != person_id:
+            raise HandDownRefused("Only the person this request works for can decide how to handle this change.")
+        clean_choice = str(choice or "").strip()
+        if clean_choice not in CHANGE_REVIEW_CHOICES:
+            raise HandDownRefused("Choose keep_current, use_change, or stop_request.")
+        if case.state is not CaseState.ASKED:
+            raise HandDownRefused("This change review is already closed.")
+        req_id = case.review_request_id
+        with self._change_resolution_lock:
+            if req_id in self._claimed_change_resolutions:
+                raise HandDownRefused("A decision for this change review has already been sent.")
+            self._claimed_change_resolutions[req_id] = clean_choice
+        outcome = await self._send_change_review_resolution(
+            case,
+            person_id=person_id,
+            choice=clean_choice,
+            note=str(note or "").strip()[:2000],
+        )
+        if outcome == "failed":
+            with self._change_resolution_lock:
+                if self._claimed_change_resolutions.get(req_id) == clean_choice:
+                    self._claimed_change_resolutions.pop(req_id, None)
+                self._queued_change_resolutions.discard(req_id)
+            raise HandDownRefused("Could not send your decision to the team service; please try again.")
+        with self._change_resolution_lock:
+            if outcome == "queued":
+                self._queued_change_resolutions.add(req_id)
+            else:
+                self._queued_change_resolutions.discard(req_id)
+        return self.change_review_view(case, viewer_id=person_id)
+
+    async def withdraw_open_change_reviews_for_conversation(
+        self,
+        conversation_id: str,
+        *,
+        person_id: str,
+    ) -> int:
+        """Withdraw open change reviews in this thread before forwarding a person's message (R2, C06)."""
+
+        if not conversation_id or not person_id:
+            return 0
+        cr_store = self.change_cases()
+        if cr_store is None:
+            return 0
+        open_cases = await asyncio.to_thread(
+            cr_store.list_open_reviews_for_conversation,
+            self._settings.team_id,
+            conversation_id,
+            person_id,
+        )
+        sent = 0
+        for case in open_cases:
+            req_id = case.review_request_id
+            if not req_id:
+                continue
+            with self._change_resolution_lock:
+                if req_id in self._claimed_change_resolutions:
+                    continue
+                self._claimed_change_resolutions[req_id] = "withdrawn_by_message"
+            outcome = await self._send_change_review_resolution(
+                case,
+                person_id=person_id,
+                choice="withdrawn_by_message",
+            )
+            if outcome in {"published", "queued"}:
+                if outcome == "queued":
+                    with self._change_resolution_lock:
+                        self._queued_change_resolutions.add(req_id)
+                sent += 1
+            else:
+                with self._change_resolution_lock:
+                    if self._claimed_change_resolutions.get(req_id) == "withdrawn_by_message":
+                        self._claimed_change_resolutions.pop(req_id, None)
+                    self._queued_change_resolutions.discard(req_id)
+        return sent
+
+    def _change_review_announcement_session(self, case: ChangeCaseRecord) -> Any | None:
+        """Return the active chat session owned by ``case.person_id`` where this change review should appear.
+
+        R3 scheduled runs route strictly to the schedule's delivery chat (via ``delivery_ref``
+        or explicit ``conversation_id``) and NEVER fall back to the instance proactive session,
+        so schedules without a delivery chat stay Inbox-only.
+        """
+
+        candidates: list[Any] = []
+        if case.conversation_id:
+            candidates.append(self._sessions.get_session_by_conversation_id(case.conversation_id))
+        if case.delivery_ref and self._session_by_delivery_ref is not None:
+            try:
+                candidates.append(self._session_by_delivery_ref(case.delivery_ref))
+            except Exception:  # noqa: BLE001 - fall through cleanly to Inbox-only if lookup fails
+                self._logger.warning(
+                    "Could not resolve delivery_ref for change review announcement. "
+                    "event=change_review_delivery_ref_lookup_failed request_id=%s case_id=%s",
+                    case.review_request_id,
+                    case.case_id,
+                    exc_info=True,
+                )
+        if not case.schedule_id:
+            candidates.append(self._proactive_session())
+        for session in candidates:
+            owner = str(getattr(session, "owner_canonical_user_id", "") or "") if session is not None else ""
+            if not owner or getattr(session, "status", "") != "active":
+                continue
+            if owner == case.person_id:
+                return session
+        return None
+
+    async def announce_change_review(self, case: ChangeCaseRecord) -> bool:
+        """Announce a change review once in the requesting person's chat (or leave Inbox-only)."""
+
+        session = await asyncio.to_thread(self._change_review_announcement_session, case)
+        if session is None:
+            self._logger.info(
+                "No chat for this person to announce the change review; it waits in their Inbox. "
+                "event=change_review_inbox_only request_id=%s case_id=%s",
+                case.review_request_id,
+                case.case_id,
+            )
+            return False
+        url = self.review_url(case.review_request_id)
+        item = case.record_label or case.record_key or "an item"
+        question = (case.question or f"{item} changed since this request started.").strip()
+        footer = (
+            f"Choose how to proceed below, or review it in the Inbox: {url}"
+            if case.schedule_id
+            else f"Choose how to proceed below, or reply in this thread. Review it in the Inbox: {url}"
+        )
+        text = (
+            f"Question about a change to {item}:\n"
+            f"{question}\n"
+            f"{footer}"
+        )
+        await self._emit(
+            GatewayDeliveryEvent(
+                text=text,
+                session_key=session.session_key,
+                channel_name=session.channel_name,
+                user_id=session.user_id,
+                chat_id=session.chat_id,
+                thread_id=session.thread_id,
+                conversation_id=session.conversation_id,
+                scheduled_job_id=case.schedule_id or None,
+                correlation_id=None,
+                original_message_id=None,
+                message_type=ACCESS_REVIEW_MESSAGE_TYPE,
+                review_url=url,
+                access_request_id=case.review_request_id,
+                review_choices=CHANGE_REVIEW_CHOICES,
+            )
+        )
+        return True
+
     # -- reading and deciding (called from web handlers) -------------------------
 
     def _waiting_reviews(self, requests: AccessRequests, person: PersonPrincipal) -> list[tuple[AccessRequestV1, bool]]:
@@ -793,12 +1207,18 @@ class GatewayAccessInbox:
         person = self.person(person_id)
         if person is None:
             return {"reviews": [], "notices": [], "notices_total": 0, "notices_all_total": 0, "unread_notices": 0}
-        requests = self.requests()
-        reviews = [
-            self.review_view(requests, request, can_decide=can_decide, viewer_id=person_id)
-            for request, can_decide in self._waiting_reviews(requests, person)
-        ]
-        page = requests.service.store.notice_page(
+        reviews: list[dict[str, Any]] = []
+        if self._settings.authorization_enabled:
+            requests = self.requests()
+            reviews.extend(
+                self.review_view(requests, request, can_decide=can_decide, viewer_id=person_id)
+                for request, can_decide in self._waiting_reviews(requests, person)
+            )
+            store = requests.service.store
+        else:
+            store = self.access_store()
+        reviews.extend(self._waiting_change_review_views(person_id))
+        page = store.notice_page(
             self._settings.team_id,
             person_id=person_id,
             roles=_notice_roles(person),
@@ -822,12 +1242,18 @@ class GatewayAccessInbox:
         person = self.person(person_id)
         if person is None:
             return {"decidable_requests": 0, "unread_notices": 0}
-        requests = self.requests()
-        unread = requests.service.store.notice_page(
+        if self._settings.authorization_enabled:
+            requests = self.requests()
+            store = requests.service.store
+            decidable = sum(1 for _request, can_decide in self._waiting_reviews(requests, person) if can_decide)
+        else:
+            store = self.access_store()
+            decidable = 0
+        decidable += len(self._waiting_change_review_views(person_id))
+        unread = store.notice_page(
             self._settings.team_id, person_id=person_id, roles=_notice_roles(person),
             unread_only=True, offset=0, limit=0,
         ).unread
-        decidable = sum(1 for _request, can_decide in self._waiting_reviews(requests, person) if can_decide)
         return {"decidable_requests": decidable, "unread_notices": unread}
 
     async def counts(self, person_id: str) -> dict[str, int]:
@@ -838,6 +1264,16 @@ class GatewayAccessInbox:
     def _review(self, person_id: str, request_id: str) -> dict[str, Any] | None:
         person = self.person(person_id)
         if person is None:
+            return None
+        # R2 change reviews: strictly visible and decidable ONLY by the person the request works for.
+        cr_store = self.change_cases()
+        if cr_store is not None:
+            cr_case = cr_store.get_by_review_request_id(self._settings.team_id, request_id)
+            if cr_case is not None:
+                if cr_case.person_id != person_id:
+                    return None
+                return self.change_review_view(cr_case, viewer_id=person_id)
+        if not self._settings.authorization_enabled:
             return None
         requests = self.requests()
         request = requests.service.store.get_request(request_id)
@@ -926,6 +1362,12 @@ class GatewayAccessInbox:
         requests (None when there is no box, as in chat: yes), and
         ``kept_item_ids`` the rows ticked on a proposal.
         """
+
+        cr_store = self.change_cases()
+        if cr_store is not None:
+            cr_case = await asyncio.to_thread(cr_store.get_by_review_request_id, self._settings.team_id, request_id)
+            if cr_case is not None:
+                return await self._decide_change_review(person_id, cr_case, choice, note)
 
         self._hold_resolution(request_id)
         try:
@@ -1095,6 +1537,18 @@ class GatewayAccessInbox:
         """The request's current status (or ``task_moved`` for a custody-move withdrawal), or None if absent."""
 
         def read() -> str | None:
+            cr_store = self.change_cases()
+            if cr_store is not None:
+                cr_case = cr_store.get_by_review_request_id(self._settings.team_id, request_id)
+                if cr_case is not None:
+                    with self._change_resolution_lock:
+                        claimed = self._claimed_change_resolutions.get(request_id)
+                        queued = request_id in self._queued_change_resolutions
+                    if cr_case.state is CaseState.ASKED and claimed:
+                        return "sending" if queued else _CHANGE_CHOICE_TO_STATUS.get(claimed, "withdrawn")
+                    return "waiting" if cr_case.state is CaseState.ASKED else cr_case.state.value
+            if not self._settings.authorization_enabled:
+                return None
             request = self.requests().service.store.get_request(request_id)
             if request is None or request.team_id != self._settings.team_id:
                 return None
@@ -1161,7 +1615,7 @@ class GatewayAccessInbox:
             ref = self._person_ref_resolver(decider_id)
             if ref:
                 return ref
-        stored = self.requests().service.store.team_person(team_id, decider_id)
+        stored = self.access_store().team_person(team_id, decider_id)
         return stored.person_ref if stored is not None and stored.person_ref else None
 
     async def _mark_resolution_sent_safe(self, request: AccessRequestV1, *, log_message: str) -> bool:
@@ -1403,6 +1857,27 @@ class GatewayAccessInbox:
             return False
         state_type = str(state.get("type") or "").strip()
         if state_type == "open":
+            what = state.get("what")
+            if isinstance(what, Mapping) and str(what.get("type") or "").strip() == "change_review":
+                cr_store = self.change_cases()
+                if cr_store is None:
+                    return False
+                claimed_case = await asyncio.to_thread(
+                    cr_store.claim_unannounced_review,
+                    self._settings.team_id,
+                    request_id,
+                    now=datetime.now(timezone.utc),
+                )
+                if claimed_case is None:
+                    self._logger.debug(
+                        "Skipping wire change-review announcement because it was already claimed or absent. "
+                        "event=gateway_change_review_already_claimed team_id=%s request_id=%s",
+                        self._settings.team_id,
+                        request_id,
+                    )
+                    return False
+                await self.announce_change_review(claimed_case)
+                return True
             store = self.access_store()
             claimed = await asyncio.to_thread(
                 store.claim_unannounced_request,
@@ -1420,6 +1895,9 @@ class GatewayAccessInbox:
             await self.announce(claimed)
             return True
         if state_type in {"decided", "closed", "refused"}:
+            with self._change_resolution_lock:
+                self._claimed_change_resolutions.pop(request_id, None)
+                self._queued_change_resolutions.discard(request_id)
             self._logger.info(
                 "Received wire access.review terminal/status update. "
                 "event=gateway_access_review_state_received team_id=%s request_id=%s state=%s",
@@ -1431,47 +1909,64 @@ class GatewayAccessInbox:
         return False
 
     async def run_once(self) -> None:
-        requests = self.requests()
-        store = requests.service.store
-        self._follow_ups.prune(requests.service.clock())
-        try:
-            await asyncio.to_thread(requests.recover_decisions)
-        except Exception:  # noqa: BLE001 - an unavailable store must not skip other Inbox work
-            self._logger.exception(
-                "Could not list access decisions awaiting reconciliation. event=access_decision_recovery_scan_failed"
-            )
-        # A grant carrying the approval id of a request that was not granted
-        # (only an older version stored grants before their outcome) does not
-        # stay in force (AccessRepository.end_grants_without_granted_outcome).
-        # A failure here must not skip the announcements and wake messages.
-        try:
-            await asyncio.to_thread(
-                store.end_grants_without_granted_outcome, self._settings.team_id, requests.service.clock()
-            )
-        except Exception:  # noqa: BLE001 - retried on the next pass
-            self._logger.exception(
-                "Could not check for grants whose request was not granted. "
-                "event=grants_without_outcome_check_failed team_id=%s",
-                self._settings.team_id,
-            )
-        for request in await asyncio.to_thread(store.claim_unannounced, self._settings.team_id):
+        if self._settings.authorization_enabled:
+            requests = self.requests()
+            store = requests.service.store
+            self._follow_ups.prune(requests.service.clock())
             try:
-                await self.announce(request)
-            except Exception:  # noqa: BLE001 - the review stays in the Inbox
+                await asyncio.to_thread(requests.recover_decisions)
+            except Exception:  # noqa: BLE001 - an unavailable store must not skip other Inbox work
                 self._logger.exception(
-                    "Could not announce an access request. event=access_review_announce_failed request_id=%s",
-                    request.request_id,
+                    "Could not list access decisions awaiting reconciliation. event=access_decision_recovery_scan_failed"
                 )
-        for request in await asyncio.to_thread(store.unsent_resolutions, self._settings.team_id):
-            if request.request_id in self._held_resolutions:
-                continue
+            # A grant carrying the approval id of a request that was not granted
+            # (only an older version stored grants before their outcome) does not
+            # stay in force (AccessRepository.end_grants_without_granted_outcome).
+            # A failure here must not skip the announcements and wake messages.
             try:
-                await self.send_resolution(request)
+                await asyncio.to_thread(
+                    store.end_grants_without_granted_outcome, self._settings.team_id, requests.service.clock()
+                )
             except Exception:  # noqa: BLE001 - retried on the next pass
                 self._logger.exception(
-                    "Could not tell an agent about its access decision. event=access_resolution_failed request_id=%s",
-                    request.request_id,
+                    "Could not check for grants whose request was not granted. "
+                    "event=grants_without_outcome_check_failed team_id=%s",
+                    self._settings.team_id,
                 )
+            for request in await asyncio.to_thread(store.claim_unannounced, self._settings.team_id):
+                try:
+                    await self.announce(request)
+                except Exception:  # noqa: BLE001 - the review stays in the Inbox
+                    self._logger.exception(
+                        "Could not announce an access request. event=access_review_announce_failed request_id=%s",
+                        request.request_id,
+                    )
+            for request in await asyncio.to_thread(store.unsent_resolutions, self._settings.team_id):
+                if request.request_id in self._held_resolutions:
+                    continue
+                try:
+                    await self.send_resolution(request)
+                except Exception:  # noqa: BLE001 - retried on the next pass
+                    self._logger.exception(
+                        "Could not tell an agent about its access decision. event=access_resolution_failed request_id=%s",
+                        request.request_id,
+                    )
+        cr_store = self.change_cases()
+        if cr_store is not None:
+            unannounced_cases = await asyncio.to_thread(
+                cr_store.claim_unannounced_reviews,
+                self._settings.team_id,
+                now=datetime.now(timezone.utc),
+            )
+            for case in unannounced_cases:
+                try:
+                    await self.announce_change_review(case)
+                except Exception:  # noqa: BLE001 - the review stays in the Inbox
+                    self._logger.exception(
+                        "Could not announce a change review. event=change_review_announce_failed request_id=%s case_id=%s",
+                        case.review_request_id,
+                        case.case_id,
+                    )
 
     async def run(self, stop_event: asyncio.Event, *, interval: float = MAINTENANCE_INTERVAL_SECONDS) -> None:
         while not stop_event.is_set():
@@ -1533,6 +2028,7 @@ def build_gateway_access_inbox(
     event_output: Any,
     protocol1_work: GatewayProtocol1WorkPort | None = None,
     person_ref_resolver: Callable[[str], str | None] | None = None,
+    session_by_delivery_ref: Callable[[str], Any] | None = None,
     logger: logging.Logger | None = None,
 ) -> GatewayAccessInbox:
     inbox = GatewayAccessInbox(
@@ -1543,6 +2039,7 @@ def build_gateway_access_inbox(
         emit_delivery_event=event_output.emit,
         protocol1_work=protocol1_work,
         person_ref_resolver=person_ref_resolver,
+        session_by_delivery_ref=session_by_delivery_ref,
         logger=logger,
     )
     if protocol1_work is not None:

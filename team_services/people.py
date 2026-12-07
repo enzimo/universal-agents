@@ -83,6 +83,7 @@ class InstallActorCheck:
     agent_id: Optional[str] = None
     gateway_signed_token: bool = False
     bound_root_task_id: Optional[str] = None
+    bound_request_id: Optional[str] = None
     is_lead_host: bool = False
     session_agent_role: Optional[str] = None
     person_ref: Optional[str] = None
@@ -241,6 +242,7 @@ def schedule_install_actor(
         if session is not None and isinstance(getattr(session, "agent_role", None), str)
         else None
     )
+    raw_request_id = getattr(bound, "request_id", None)
     return InstallActorCheck(
         person=CommandPerson(now.person_id, people.team_id, now.roles),
         reason="",
@@ -254,6 +256,11 @@ def schedule_install_actor(
         agent_id=verified.frame.issuer.agent if isinstance(verified.frame.issuer.agent, str) else None,
         gateway_signed_token=owner_vouched,
         bound_root_task_id=str(bound.id) if isinstance(bound.id, str) and bound.id else None,
+        bound_request_id=(
+            str(raw_request_id)
+            if isinstance(raw_request_id, str) and raw_request_id
+            else (str(bound.id) if not is_permit and isinstance(bound.id, str) and bound.id else None)
+        ),
         is_lead_host="lead_host" in set(certificate.roles),
         session_agent_role=session_agent_role,
         person_ref=authority.token.person,

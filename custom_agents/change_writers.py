@@ -27,19 +27,20 @@ class VerifiedWork:
 
     person_id: str  # empty for work for nobody
     work_id: str  # the signed context id; empty without a valid context
-    request_id: str  # the work id, only for a person's request
+    request_id: str  # the work id, for a person's request or person scheduled run (R3)
     conflict_checks: bool  # the operator's agent.request_conflict_checks switch, as this agent read it
+    is_scheduled: bool = False  # True for a person's scheduled run (R3)
 
     def change_writer(self) -> ChangeWriter:
-        return work_writer(person_id=self.person_id, request_id=self.request_id, checked=self.conflict_checks)
+        return work_writer(
+            person_id=self.person_id,
+            request_id=self.request_id,
+            checked=self.conflict_checks,
+            scheduled=self.is_scheduled,
+        )
 
 
-def verified_work(agent: Any) -> VerifiedWork:
-    """The active task's verified work; without a valid context, work for nobody."""
-
-    from custom_agents.access_runtime import verified_task_context
-
-    context = verified_task_context(agent)
+def _work_from_context(context: Any, *, conflict_checks: bool) -> VerifiedWork:
     person_id = str(context.person_id or "") if context is not None else ""
     work_id = str(context.context_id or "") if context is not None else ""
     is_request = (
@@ -49,10 +50,38 @@ def verified_work(agent: Any) -> VerifiedWork:
         and context.schedule_id is None
         and bool(person_id)
     )
+    is_scheduled = context is not None and bool(person_id) and not is_request
     return VerifiedWork(
         person_id=person_id,
         work_id=work_id,
-        request_id=work_id if is_request else "",
+        request_id=work_id if (is_request or is_scheduled) else "",
+        conflict_checks=conflict_checks,
+        is_scheduled=is_scheduled,
+    )
+
+
+def verified_work(agent: Any) -> VerifiedWork:
+    """The active task's verified work; without a valid context, work for nobody."""
+
+    from custom_agents.access_runtime import verified_task_context
+
+    return _work_from_context(
+        verified_task_context(agent),
+        conflict_checks=bool(getattr(agent, "_request_conflict_checks", True)),
+    )
+
+
+def verified_work_for_meta(agent: Any, meta: Any) -> VerifiedWork:
+    """Verified work derived from a turn's message meta (for context assembly outside tool calls)."""
+
+    from custom_agents.access_runtime import resolve_meta_identity
+
+    try:
+        context = resolve_meta_identity(agent, meta)
+    except Exception:
+        context = None
+    return _work_from_context(
+        context,
         conflict_checks=bool(getattr(agent, "_request_conflict_checks", True)),
     )
 
@@ -63,4 +92,4 @@ def agent_change_writer(agent: Any) -> ChangeWriter:
     return verified_work(agent).change_writer()
 
 
-__all__ = ["VerifiedWork", "agent_change_writer", "verified_work"]
+__all__ = ["VerifiedWork", "agent_change_writer", "verified_work", "verified_work_for_meta"]

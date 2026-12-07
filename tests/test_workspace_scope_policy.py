@@ -40,7 +40,20 @@ def task_agent(layout: InstanceLayout, person: str | None, *, signed: bool = Tru
     forged or damaged message would.
     """
 
+    from datetime import datetime, timezone
+    from storage.change_ledger import ChangeRequestStore
+
     context = signed_task_token(person, team_id=TEAM, roles=("member",)) if person else None
+    storage_settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}}
+    )
+    if signed and context is not None and person:
+        ChangeRequestStore(storage_settings).open(
+            team_id=TEAM,
+            request_id=context.bound_to.request_id,
+            person_id=person,
+            now=datetime.now(timezone.utc),
+        )
     meta = SimpleNamespace(
         gateway_context=(
             SimpleNamespace(canonical_user_id=person, task_context=context if signed else None) if person else None
@@ -49,9 +62,7 @@ def task_agent(layout: InstanceLayout, person: str | None, *, signed: bool = Tru
     task_manager = SimpleNamespace(
         current_task_id="task-1",
         get_task_info=lambda _task_id: SimpleNamespace(meta=meta),
-        storage_settings=resolve_storage_settings(
-            {"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}}
-        ),
+        storage_settings=storage_settings,
     )
     return SimpleNamespace(
         id="agent-files",
