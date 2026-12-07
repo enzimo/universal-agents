@@ -1180,22 +1180,95 @@ async def finish_unarchived_terminal_tasks(
     return results
 
 
+def _should_notify_pending_cancelled_candidate(
+    manager: Any,
+    task_id: str,
+) -> tuple[Any, str] | None:
+    """Re-verify on the operations lane that ``task_id`` is an unnotified confirmed CANCELLED task (C05)."""
+    execution_state = getattr(manager, "execution_state", None)
+    records = getattr(execution_state, "terminalization_records", None)
+    if not isinstance(records, dict):
+        return None
+    record = records.get(task_id)
+    if (
+        record is None
+        or record.terminal_state != ProgressState.CANCELLED
+        or record.requester_notified
+    ):
+        return None
+    task_info = manager.get_task_info(task_id)
+    if (
+        task_info is None
+        or task_info.state != ProgressState.CANCELLED
+        or bool(getattr(task_info, "awaiting_custody", False))
+    ):
+        return None
+    reason = record.reason or (
+        "; ".join(str(err) for err in (task_info.task.errors or []) if str(err).strip())
+        or "Task stopped by requester."
+    )
+    return task_info, reason
+
+
 async def _notify_confirmed_terminal_task_if_pending(
     agent: Any,
     manager: Any,
     task_id: str,
     *,
     send_error: Any,
-) -> None:
+) -> bool:
+    """Send any pending FAILED or CANCELLED requester reply once custody is confirmed.
+
+    Returns ``False`` only when sending a pending ``CANCELLED`` reply raised transiently so the
+    caller leaves the task unarchived for retry instead of archiving before notifying.
+    """
     if task_id in _in_flight_failure_replies(agent):
-        return
+        return True
     with failure_reply_in_flight(agent, task_id):
+        still_pending_cancel = await manager.operations_runtime.run(
+            partial(_should_notify_pending_cancelled_candidate, manager),
+            task_id,
+        )
+        if still_pending_cancel is not None:
+            cancel_info, cancel_reason = still_pending_cancel
+            from custom_agents.control_runtime import send_task_cancel_response
+
+            try:
+                await send_task_cancel_response(
+                    agent,
+                    cancel_info.task,
+                    cancel_info.header,
+                    cancel_info.meta,
+                    cancel_reason,
+                    custody_token=valid_custody_token(cancel_info),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - leave unarchived for retry
+                logger.warning(
+                    "Failed to notify requester for confirmed CANCELLED task; keeping record for retry. "
+                    "event=confirmed_cancelled_response_failed task_id=%s agent_id=%s error_type=%s",
+                    task_id,
+                    getattr(agent, "id", "-"),
+                    type(exc).__name__,
+                )
+                return False
+            control_coord = getattr(agent, "_protocol1_control_coordinator", None)
+            if control_coord is not None and callable(getattr(control_coord, "record_task_stopped", None)):
+                control_coord.record_task_stopped(task_id, response_sent=True)
+            await mark_requester_notified_best_effort(
+                agent,
+                manager,
+                task_id,
+                finish_archive=False,
+            )
+            return True
         still_pending = await manager.operations_runtime.run(
             partial(_should_notify_pending_failed_candidate, manager),
             task_id,
         )
         if still_pending is None:
-            return
+            return True
         current_info, current_reason, current_turn_finalized = still_pending
         await _notify_single_failed_candidate(
             agent,
@@ -1205,6 +1278,7 @@ async def _notify_confirmed_terminal_task_if_pending(
             turn_finalized=current_turn_finalized,
             send_error=send_error,
         )
+        return True
 
 
 async def _archive_confirmed_terminal_task(
@@ -1263,15 +1337,16 @@ async def finish_terminal_task_after_custody_confirmed(agent: Any, task_id: str)
         return False
 
     send_error = getattr(agent, "_send_task_error_response", None)
-    await _notify_confirmed_terminal_task_if_pending(
+    notified_ok = await _notify_confirmed_terminal_task_if_pending(
         agent, manager, task_id, send_error=send_error
     )
-    await _archive_confirmed_terminal_task(
-        agent,
-        manager,
-        task_id,
-        defer_archive_until_notified=callable(send_error),
-    )
+    if notified_ok:
+        await _archive_confirmed_terminal_task(
+            agent,
+            manager,
+            task_id,
+            defer_archive_until_notified=callable(send_error),
+        )
     logger.info(
         "Handled adopted terminal task after custody.confirmed. "
         "event=protocol1_terminal_custody_outcome agent_id=%s task_id=%s outcome=confirmed",

@@ -279,6 +279,15 @@ class RequestRepository(Protocol):
 
     def get_request_by_task_id(self, active_task_id: str) -> RequestRecord | None: ...
 
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, str | None]:
+        """Atomically record the first terminal ``task.result`` delivered for ``active_task_id``."""
+
     def get_running_request(
         self,
         *,

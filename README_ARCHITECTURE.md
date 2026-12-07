@@ -5164,6 +5164,11 @@ and `custom_messages.wire.topology.edge_allowed`) guard every message at:
 disallowed edges with durable `delivery.refused(reason='edge_not_allowed')` while
 preserving `fixed_rules` (direct `schedule_run`/`system_work` output to person,
 `task.probe` on `down`, and `access.request` to `team_services`).
+On release 0.10, `team_services/custody.py` also requires an authenticated lead
+session (`lead_host` certificate plus `session_role == "lead"`) for every
+agent-replying `task.request` copy on `work.team` so colocated workers on a lead
+host match remote workers and worker-originated delegations are refused under
+every topology (peer-delegation custody is not enabled).
 Every prompt renderer replaces self-claimed `from_agent_name` with a code-built
 `Verified Sender:` line derived from thread records, verified issuer roles,
 `TeamViewReader` roster, or verified people directory, and wraps all untrusted

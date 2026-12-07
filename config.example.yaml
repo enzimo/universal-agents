@@ -493,7 +493,7 @@ agent:
   same_role_runtime_takeover_enabled: true      # Same-role replacement agents may claim stale runtime snapshots.
   request_conflict_checks: true                 # Refuse a request's change to a record (a personal knowledge page) another of the person's requests changed while it ran, and any change from a stopped or ended request; false keeps only "changed since you read it" checks. Agents cannot change it.
   blob_retention_days: 7                        # Days to keep protocol 1 blobs (files and long text in OBJ_UA1_BLOBS) per owner before team services delete unowned blobs; departed people's blobs are deleted immediately (1 to 3650). Agents cannot change it.
-  allowed_topologies:                           # Team communication topologies allowed for new requests (mirrored to UA1_TEAM_VIEW_<team>; hub_and_spoke is the active default). Agents cannot change it.
+  allowed_topologies:                           # Team communication topologies allowed for new requests (mirrored to UA1_TEAM_VIEW_<team>; hub_and_spoke is the active default; worker-originated task.request delegations are refused under every topology on 0.10, so peer topologies apply only to questions, reports, and replies). Agents cannot change it.
     - hub_and_spoke
   steering_account_wait_seconds: 15             # Seconds team services wait for held workers' task.account reports before starting the lead steering turn (1 to 120, strictly less than steering_hold_seconds). Agents cannot change it.
   steering_hold_seconds: 300                    # Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout (2 to 3600). Agents cannot change it.

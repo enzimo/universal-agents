@@ -2018,6 +2018,10 @@ class Protocol1ControlCoordinator:
                         if coordinator is not None:
                             coordinator.record_unconfirmed_stop(
                                 decoded.task_id,
+                                task=task_info.task,
+                                header=task_info.header,
+                                meta=task_info.meta,
+                                reason=reason,
                                 reply_target=reply_target,
                                 reply_id=reply_id,
                                 sequence=info_seq if info_seq > 0 else None,
@@ -2041,6 +2045,20 @@ class Protocol1ControlCoordinator:
                                 agent_id=self._agent_id,
                                 logger=self._logger,
                             )
+                            if sent:
+                                if coordinator is not None:
+                                    coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
+                                from custom_agents.task_terminalization_runtime import (
+                                    mark_requester_notified_best_effort,
+                                )
+
+                                await mark_requester_notified_best_effort(
+                                    agent,
+                                    agent.task_manager,
+                                    decoded.task_id,
+                                    finish_archive=True,
+                                    clear_awaiting_custody=True,
+                                )
                         self.record_task_stopped(decoded.task_id, response_sent=sent)
                         return "stopped_unconfirmed"
 
