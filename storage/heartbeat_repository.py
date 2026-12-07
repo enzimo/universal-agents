@@ -604,13 +604,14 @@ class _RelationalHeartbeatRepository(ABC):
                     """,
                     (updated.title, updated.instruction, updated.target_agent_type, updated.objective_id, updated_at, heartbeat_item_id),
                 )
-                self._record_ledger(
-                    conn,
-                    writer,
-                    planned,
-                    version=heartbeat_ledger_version(updated, heartbeat_item_version(updated)),
-                    now=now,
-                )
+                if planned.fields:
+                    self._record_ledger(
+                        conn,
+                        writer,
+                        planned,
+                        version=heartbeat_ledger_version(updated, heartbeat_item_version(updated)),
+                        now=now,
+                    )
                 conn.commit()
             return updated
         except ChangeRefused as refused:
@@ -646,13 +647,14 @@ class _RelationalHeartbeatRepository(ABC):
                     (1 if enabled else 0, updated_at, heartbeat_item_id),
                 )
                 after = replace(item, enabled=enabled, updated_at=updated_at)
-                self._record_ledger(
-                    conn,
-                    writer,
-                    planned,
-                    version=heartbeat_ledger_version(after, heartbeat_item_version(after)),
-                    now=now,
-                )
+                if planned.fields:
+                    self._record_ledger(
+                        conn,
+                        writer,
+                        planned,
+                        version=heartbeat_ledger_version(after, heartbeat_item_version(after)),
+                        now=now,
+                    )
                 conn.commit()
             return bool(cursor.rowcount > 0)
         except ChangeRefused as refused:

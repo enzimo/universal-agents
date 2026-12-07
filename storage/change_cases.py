@@ -18,6 +18,7 @@ from custom_messages.enums import ChangeRecordKind
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_ledger import (
     CaseState,
+    _set_lock_timeout,
     ensure_ledger_tables,
 )
 from storage.config import StorageSettings
@@ -157,7 +158,7 @@ class ChangeCaseStore:
         if self._dialect is SQLITE:
             ensure_storage_parent_dir(self._target)
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             ensure_ledger_tables(conn, self._dialect)
             conn.commit()
 
@@ -224,7 +225,7 @@ class ChangeCaseStore:
         at = now.isoformat()
         exp = expires_at.isoformat()
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             row = conn.execute(
                 f"SELECT {_CASE_SELECT_COLUMNS} FROM change_cases WHERE team_id={p} AND case_id={p}{lock}",
                 (team_id, case_id),
@@ -292,7 +293,7 @@ class ChangeCaseStore:
         lock = " FOR UPDATE" if self._dialect is POSTGRES else ""
         at = now.isoformat()
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             row = conn.execute(
                 f"SELECT {_CASE_SELECT_COLUMNS} FROM change_cases WHERE team_id={p} AND review_request_id={p}{lock}",
                 (team_id, review_request_id),
@@ -339,7 +340,7 @@ class ChangeCaseStore:
         p = self._dialect.bind
         at = now.isoformat()
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             cursor = conn.execute(
                 f"""
                 UPDATE change_cases
@@ -492,7 +493,7 @@ class ChangeCaseStore:
         p = self._dialect.bind
         at = now.isoformat()
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             cursor = conn.execute(
                 f"""
                 UPDATE change_cases
@@ -520,7 +521,7 @@ class ChangeCaseStore:
         lock = " FOR UPDATE" if self._dialect is POSTGRES else ""
         at = now.isoformat()
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             rows = conn.execute(
                 f"""
                 SELECT {_CASE_SELECT_COLUMNS} FROM change_cases
@@ -558,6 +559,10 @@ class ChangeCaseStore:
             ).fetchall()
         return [_row_to_case(row) for row in rows]
 
+    def _begin_write(self, conn: Any) -> None:
+        conn.begin_write()
+        _set_lock_timeout(conn, self._dialect)
+
     def rebind_reviews_for_task(self, team_id: str, task_id: str, new_agent_id: str, *, now: datetime) -> list[str]:
         """Point open ``asked`` reviews for ``task_id`` at ``new_agent_id`` after restart/takeover."""
 
@@ -566,26 +571,18 @@ class ChangeCaseStore:
         p = self._dialect.bind
         at = now.isoformat()
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             rows = conn.execute(
                 f"""
-                SELECT review_request_id FROM change_cases
+                UPDATE change_cases
+                SET requester_agent_id={p}, updated_at_utc={p}
                 WHERE team_id={p} AND task_id={p} AND state={p} AND requester_agent_id <> {p}
+                RETURNING review_request_id
                 """,
-                (team_id, task_id, CaseState.ASKED.value, new_agent_id),
+                (new_agent_id, at, team_id, task_id, CaseState.ASKED.value, new_agent_id),
             ).fetchall()
-            moved = [str(r[0]) for r in rows if r[0]]
-            if moved:
-                conn.execute(
-                    f"""
-                    UPDATE change_cases
-                    SET requester_agent_id={p}, updated_at_utc={p}
-                    WHERE team_id={p} AND task_id={p} AND state={p} AND requester_agent_id <> {p}
-                    """,
-                    (new_agent_id, at, team_id, task_id, CaseState.ASKED.value, new_agent_id),
-                )
             conn.commit()
-        return moved
+        return [str(r[0]) for r in rows if r[0]]
 
     def withdraw_reviews_for_task(
         self,
@@ -608,22 +605,16 @@ class ChangeCaseStore:
             where += f" AND requester_agent_id={p}"
             params.append(expected_requester_agent_id)
         with self._connect() as conn:
-            conn.begin_write()
+            self._begin_write(conn)
             rows = conn.execute(
-                f"SELECT {_CASE_SELECT_COLUMNS} FROM change_cases WHERE {where}",
-                tuple(params),
-            ).fetchall()
-            if not rows:
-                conn.commit()
-                return []
-            conn.execute(
                 f"""
                 UPDATE change_cases
                 SET state={p}, decision='withdrawn', decided_by={p}, decided_at_utc={p}, updated_at_utc={p}
                 WHERE {where}
+                RETURNING {_CASE_SELECT_COLUMNS}
                 """,
                 (CaseState.WITHDRAWN.value, by, at, at, *params),
-            )
+            ).fetchall()
             conn.commit()
         return [_row_to_case(row) for row in rows]
 

@@ -568,7 +568,7 @@ class TeamChangeReviewService:
         )
         now = self._clock()
         expires_at = (
-            self._expiry_for_case(case, schedule_id or None, now)
+            await asyncio.to_thread(self._expiry_for_case, case, schedule_id or None, now)
             if self._expiry_for_case is not None
             else now + CHANGE_REVIEW_EXPIRY
         )
@@ -607,6 +607,19 @@ class TeamChangeReviewService:
                 task_id=task_id,
                 recipient_agent_id=sender_agent_id,
                 decision_body=build_change_review_decision_body(opened_case, request_id=request_id, task_id=task_id),
+            )
+        if opened_case.state is CaseState.ASKED and opened_case.review_request_id != request_id:
+            return await self._commit_decision(
+                delivery,
+                outbox=outbox,
+                installation=installation,
+                request_id=request_id,
+                task_id=task_id,
+                recipient_agent_id=sender_agent_id,
+                decision_body=_refuse(
+                    "not_allowed",
+                    f"Change review {opened_case.review_request_id} is already open for case {case_id}.",
+                ),
             )
 
         extra_entries: list[NewDurableOutboxEntry] = []
@@ -860,16 +873,17 @@ class TeamChangeReviewService:
         else:
             status = await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
 
-        await asyncio.to_thread(self._cases.mark_review_notified, self._team_id, request_id, now=now)
-
+        stop_succeeded = True
         if (status is ReplayStatus.NEW or is_same_redelivery) and choice == "stop_request":
-            await self._stop_request_tree(
+            stop_succeeded = await self._stop_request_tree(
                 case=updated_case,
                 custody_row=custody_row,
                 root_row=root_row,
                 person=decider_person,
                 note=note,
             )
+        if stop_succeeded:
+            await asyncio.to_thread(self._cases.mark_review_notified, self._team_id, request_id, now=now)
         if status is ReplayStatus.NEW:
             self._logger.info(
                 "Recorded change-review decision and enqueued notifications. "
@@ -893,18 +907,22 @@ class TeamChangeReviewService:
         root_row: Optional[TeamTaskCustodyRecord],
         person: Any,
         note: str,
-    ) -> None:
-        """Stop the request through ``TeamTaskStopper.stop_root_tree`` on ``stop_request``."""
+    ) -> bool:
+        """Stop the request through ``TeamTaskStopper.stop_root_tree`` on ``stop_request``.
+
+        Returns ``True`` when stopped or nothing remains open, ``False`` on transient failure
+        so ``retry_unnotified_closed_reviews`` retries the stop (F11).
+        """
 
         if self._stopper is None:
-            return
+            return True
         root_task_id = (
             (root_row.task_id if root_row is not None else None)
             or (custody_row.root_task_id if custody_row is not None else None)
             or case.task_id
         )
         if not root_task_id:
-            return
+            return True
         open_rows = await asyncio.to_thread(
             self._custody_repository.list_by_root_tasks,
             self._team_id,
@@ -912,7 +930,7 @@ class TeamChangeReviewService:
             open_only=True,
         )
         if not open_rows:
-            return
+            return True
         stop_reason = (
             f"Stopped at your request during change review ({case.record_label or case.record_key}): {note}"
             if note
@@ -926,7 +944,8 @@ class TeamChangeReviewService:
                 command_id=f"cr_stop_{case.review_request_id or case.case_id}",
                 reason=stop_reason,
             )
-        except Exception:  # noqa: BLE001 - decision is already recorded and access.decision(stop_request) was sent
+            return True
+        except Exception:  # noqa: BLE001 - decision is already recorded; upkeep retries stop while unnotified
             self._logger.exception(
                 "Could not stop request tree after stop_request change-review decision. "
                 "event=team_change_review_stop_failed team=%s case_id=%s root_task_id=%s",
@@ -934,6 +953,7 @@ class TeamChangeReviewService:
                 case.case_id,
                 root_task_id,
             )
+            return False
 
     async def handle_change_review_withdraw(
         self,
@@ -956,18 +976,22 @@ class TeamChangeReviewService:
         admitted_for_token = await asyncio.to_thread(
             self._cases.find_request_id_for_root_task, self._team_id, token_root_id, case.person_id
         )
-        if token_root_id != case_root_id and case.request_id not in {token_root_id, admitted_for_token or ""}:
+        allowed_request_ids = {rid for rid in (token_root_id, admitted_for_token) if rid}
+        if token_root_id != case_root_id and case.request_id not in allowed_request_ids:
             return {
                 "outcome": "not_own_request",
                 "message": "A lead may withdraw change reviews only for its own request.",
             }
+
+        def _decided_label_for(state: CaseState) -> str:
+            if state is CaseState.WITHDRAWN:
+                return "withdrawn"
+            if state is CaseState.EXPIRED:
+                return "expired"
+            return "decided"
+
         if case.state is not CaseState.ASKED:
-            decided_label = (
-                "withdrawn"
-                if case.state is CaseState.WITHDRAWN
-                else ("expired" if case.state is CaseState.EXPIRED else "decided")
-            )
-            return {"outcome": "ok", "state": "already_decided", "decided_state": decided_label}
+            return {"outcome": "ok", "state": "already_decided", "decided_state": _decided_label_for(case.state)}
 
         now = self._clock()
         updated, transitioned = await asyncio.to_thread(
@@ -980,7 +1004,8 @@ class TeamChangeReviewService:
             now=now,
         )
         if updated is None or not transitioned:
-            return {"outcome": "ok", "state": "already_decided", "decided_state": "withdrawn"}
+            label = _decided_label_for(updated.state) if updated is not None else "withdrawn"
+            return {"outcome": "ok", "state": "already_decided", "decided_state": label}
 
         await self._emit_service_closed_notifications(updated, custody_row=custody_row, close_reason="withdrawn")
         return {"outcome": "ok", "state": "withdrawn"}
@@ -991,6 +1016,7 @@ class TeamChangeReviewService:
         *,
         custody_row: Optional[TeamTaskCustodyRecord],
         close_reason: str,
+        mark_notified: bool = True,
     ) -> bool:
         """Idempotently enqueue ``access.review`` + ``access.decision`` and mark ``notified_at_utc`` (C25)."""
 
@@ -1064,7 +1090,7 @@ class TeamChangeReviewService:
                     correlation={"request_id": request_id, "task_id": task_id, "holder_agent_id": holder_agent_id},
                 ),
             )
-        if request_id:
+        if mark_notified and request_id:
             await asyncio.to_thread(self._cases.mark_review_notified, self._team_id, request_id, now=self._clock())
         return True
 
@@ -1246,22 +1272,32 @@ class TeamChangeReviewService:
                 case,
                 custody_row=custody_row,
                 close_reason=close_reason,
+                mark_notified=(case.state is not CaseState.STOPPED),
             )
             if ok:
-                sent += 1
                 if case.state is CaseState.STOPPED:
                     root_row = (
                         await asyncio.to_thread(self._custody_repository.get, self._team_id, custody_row.root_task_id)
                         if custody_row is not None and custody_row.root_task_id != custody_row.task_id
                         else custody_row
                     )
-                    await self._stop_request_tree(
+                    stopped_ok = await self._stop_request_tree(
                         case=case,
                         custody_row=custody_row,
                         root_row=root_row,
                         person=type("_P", (), {"person_id": case.person_id})(),
                         note=case.decision_note,
                     )
+                    if stopped_ok:
+                        await asyncio.to_thread(
+                            self._cases.mark_review_notified,
+                            self._team_id,
+                            case.review_request_id,
+                            now=self._clock(),
+                        )
+                        sent += 1
+                else:
+                    sent += 1
         return sent
 
     async def _maintain(self) -> None:

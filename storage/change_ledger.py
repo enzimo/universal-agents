@@ -1238,6 +1238,9 @@ def save_review(conn: Any, dialect: SqlDialect, review: PendingReview) -> None:
             version_shown, planned_fields, planned_digest, record_label, brief_json, opened_by
         ) VALUES ({', '.join([p] * 16)})
         ON CONFLICT (team_id, case_id) DO UPDATE SET
+            shown_position = CASE
+                WHEN excluded.shown_position > change_cases.shown_position
+                THEN excluded.shown_position ELSE change_cases.shown_position END,
             version_shown = excluded.version_shown,
             planned_fields = excluded.planned_fields,
             planned_digest = excluded.planned_digest,

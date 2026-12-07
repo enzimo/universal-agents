@@ -1701,9 +1701,10 @@ the newer change nor the request's older instruction wins on its own (coordinati
   again.
 - **Turn-start changed-record context line (R1d).** At the start of each model turn
   (`custom_agents/context_engine/default.py`), if another writer changed any record the
-  request had previously touched since the last turn, the runtime injects one short
-  value-free line naming the changed records and fields and advances `noticed_position`
-  in `change_requests` so each change is surfaced once.
+  request had previously touched since the last turn, `render_changed_records_line`
+  (`custom_agents/changed_records_context.py`) injects one short value-free line naming
+  the changed record kinds, labels, and writers, and advances `noticed_position` in
+  `change_reviews` once the invocation succeeds so each change is surfaced once.
 - **Change reviews over Protocol 1 (R2/R3).** When a write is refused with
   `change_conflict` or `needs_person_decision`, the task holder calls
   `ask_about_change(case_id, question)` (`custom_tools/providers/change_review.py`,
@@ -1730,14 +1731,16 @@ the newer change nor the request's older instruction wins on its own (coordinati
   authoritative state transitions and wire decisions. After restarts or lost notices,
   `resume_decided_change_reviews` rebinds open reviews and resumes decided waits from the
   persisted case record with the same deterministic directive as live delivery.
-- **Briefs.** Values come from the page the request is about to change, so
+- **Briefs.** Values come from the record the request is about to change, so
   its person may read them; anything that looks like a credential or an
   identity number is hidden, and each value is cut to 1,000 characters.
   Another person's writer is named only as "another team member".
-- **Escalation.** After three conflicts on one page within an hour, every
-  request's change to it is refused with `needs_person_decision` until the
-  hour has passed. Repeated conflicts in a single request count too.
-- **Creates and notes.** Creating a page and adding a note overwrite
+- **Escalation.** After three conflicts (`opened_by='conflict'`) on one record within an
+  hour, every request's change to it is refused with `needs_person_decision` until the
+  hour has passed or a person decision (`kept`, `used`, or `stopped`; never `withdrawn`
+  or `expired`) lifts escalation for earlier conflicts. Repeated conflicts in a single
+  request count too.
+- **Creates and notes.** Creating a record and adding a note overwrite
   nothing, so they are recorded and never refused by this rule.
 - **Closed requests.** A request that was stopped or has ended changes
   nothing (`request_closed`). This covers a worker still running after its

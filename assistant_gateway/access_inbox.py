@@ -853,14 +853,48 @@ class GatewayAccessInbox:
             if isinstance(entry, Mapping):
                 summary = str(entry.get("summary") or entry.get("description") or "").strip()
                 who = str(entry.get("by") or entry.get("actor") or "").strip()
-                if summary and who:
-                    change_lines.append(f"{summary} ({who})")
-                elif summary:
-                    change_lines.append(summary)
+                when = str(entry.get("at") or "").strip()
+                raw_fields = entry.get("fields")
+                field_names = (
+                    [str(f).strip() for f in raw_fields if str(f).strip()]
+                    if isinstance(raw_fields, list)
+                    else []
+                )
+                if summary:
+                    change_lines.append(f"{summary} ({who})" if who else summary)
+                elif who or field_names or when:
+                    fields_part = ", ".join(field_names) if field_names else "record"
+                    parts = [who or "another writer", f"changed {fields_part}"]
+                    if when:
+                        parts.append(f"at {when}")
+                    change_lines.append(" ".join(parts))
+        earlier = brief.get("earlier_changes_not_listed")
+        if isinstance(earlier, int) and earlier > 0:
+            change_lines.append(f"+{earlier} earlier {'change' if earlier == 1 else 'changes'} not listed")
         summary_text = "; ".join(change_lines)
+
+        def _format_brief_values(raw: Any, *, max_fields: int = 6, max_chars: int = 180) -> str:
+            if not isinstance(raw, Mapping) or not raw:
+                return ""
+            items: list[str] = []
+            for key, value in list(raw.items())[:max_fields]:
+                text = " ".join(str(value).split())
+                if len(text) > max_chars:
+                    text = text[: max_chars - 1].rstrip() + "…"
+                items.append(f"{key}: {text}")
+            if len(raw) > max_fields:
+                items.append(f"+{len(raw) - max_fields} more")
+            return "; ".join(items)
+
+        now_text = _format_brief_values(brief.get("now"))
+        planned_text = _format_brief_values(brief.get("you_planned"))
         effects: list[str] = []
         if summary_text:
             effects.append(f"What changed: {summary_text}")
+        if now_text:
+            effects.append(f"Current values: {now_text}")
+        if planned_text:
+            effects.append(f"Planned change: {planned_text}")
         if case.record_key and case.record_key != item_label:
             effects.append(f"Item: {item_label} ({case.record_key})")
         elif case.record_key:
@@ -1127,10 +1161,15 @@ class GatewayAccessInbox:
         url = self.review_url(case.review_request_id)
         item = case.record_label or case.record_key or "an item"
         question = (case.question or f"{item} changed since this request started.").strip()
+        footer = (
+            f"Choose how to proceed below, or review it in the Inbox: {url}"
+            if case.schedule_id
+            else f"Choose how to proceed below, or reply in this thread. Review it in the Inbox: {url}"
+        )
         text = (
             f"Question about a change to {item}:\n"
             f"{question}\n"
-            f"Choose how to proceed below, or reply in this thread. Review it in the Inbox: {url}"
+            f"{footer}"
         )
         await self._emit(
             GatewayDeliveryEvent(

@@ -828,11 +828,16 @@ async def test_live_phase4_step7_memory_and_schedule_conflicts_ask_and_decisions
         assert sha256_unpadded(blob_bytes) == brief_ref["sha256"]
         assert json.loads(blob_bytes.decode("utf-8"))["case_id"] == mem_case_id
 
-        # Strict person-only visibility + C08 single announcement
+        # Strict person-only visibility + C08 single announcement + F4 code-written brief rendered on card!
         await _wait_until(lambda: len(env.gateway_deliveries) == 1, timeout=5.0, message="gateway delivery")
         assert env.gateway_deliveries[0].message_type == ACCESS_REVIEW_MESSAGE_TYPE
         assert env.gateway_deliveries[0].access_request_id == review_req_id
-        assert len((await env.gw_inbox.inbox(ALICE_ID))["reviews"]) == 1
+        alice_reviews = (await env.gw_inbox.inbox(ALICE_ID))["reviews"]
+        assert len(alice_reviews) == 1
+        live_effects = "\n".join(alice_reviews[0]["effect"])
+        assert "What changed:" in live_effects and "fact_text" in live_effects
+        assert "Current values:" in live_effects and "Flight departs Wednesday 11:00." in live_effects
+        assert "Planned change:" in live_effects and "Flight departs Thursday 14:00." in live_effects
         assert (await env.gw_inbox.inbox(ADMIN_ID))["reviews"] == []
 
         # Admin refused locally AND refused over NATS with not_the_decider!

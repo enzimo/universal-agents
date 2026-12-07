@@ -110,6 +110,9 @@ def schedule_row_values(row: Mapping[str, Any]) -> dict[str, str]:
     memory_doc = schedule_doc.get("schedule_memory")
     if not isinstance(memory_doc, Mapping):
         memory_doc = {}
+    policy_doc = memory_doc.get("policy")
+    if not isinstance(policy_doc, Mapping):
+        policy_doc = {}
     enabled_raw = row.get("enabled")
     if enabled_raw is None:
         enabled_raw = schedule_doc.get("enabled", True)
@@ -120,7 +123,7 @@ def schedule_row_values(row: Mapping[str, Any]) -> dict[str, str]:
     repeat_raw = row.get("repeat_count")
     if repeat_raw is None:
         repeat_raw = schedule_doc.get("repeat_count")
-    notify_on_failure = memory_doc.get("notify_on_failure")
+    notify_on_failure = policy_doc.get("notify_on_failure")
     return {
         "schedule_name": str(row.get("schedule_name") or schedule_doc.get("schedule_name") or ""),
         "instruction": _extract_instruction(schedule_doc, payload_doc),
@@ -133,10 +136,10 @@ def schedule_row_values(row: Mapping[str, Any]) -> dict[str, str]:
         "paused_until": str(row.get("paused_until") or schedule_doc.get("paused_until") or ""),
         "expires_at_utc": str(row.get("expires_at_utc") or schedule_doc.get("expires_at_utc") or ""),
         "objective_id": str(row.get("objective_id") or schedule_doc.get("objective_id") or ""),
-        "schedule_kind": str(schedule_doc.get("schedule_kind") or ""),
+        "schedule_kind": str(memory_doc.get("schedule_kind") or ""),
         "action_type": str(row.get("action_type") or schedule_doc.get("action_type") or "task"),
-        "notify": str(memory_doc.get("notify") or ""),
-        "evidence_required": str(memory_doc.get("evidence_required") or ""),
+        "notify": str(policy_doc.get("notify") or ""),
+        "evidence_required": str(policy_doc.get("evidence_required") or ""),
         "notify_on_failure": "" if notify_on_failure is None else ("yes" if notify_on_failure else "no"),
     }
 

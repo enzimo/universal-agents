@@ -463,6 +463,9 @@ async def test_r3_gateway_routes_scheduled_review_to_delivery_chat_or_inbox_only
     assert emitted[0].scheduled_job_id == "sched_chat"
     assert emitted[0].message_type == ACCESS_REVIEW_MESSAGE_TYPE
     assert emitted[0].review_choices == CHANGE_REVIEW_CHOICES
+    # F12: Scheduled-run announcements omit "or reply in this thread" since replies cannot steer scheduled runs.
+    assert "reply in this thread" not in emitted[0].text.lower()
+    assert "review it in the inbox" in emitted[0].text.lower()
 
     # Both reviews appear in Alice's Inbox (and neither appears in admin's Inbox)!
     alice_reviews = (await inbox.inbox("user-alice"))["reviews"]

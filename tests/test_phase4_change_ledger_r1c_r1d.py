@@ -2370,3 +2370,653 @@ def test_c23_safe_open_exclusive_link_fallback_when_hard_links_unsupported(
         with safe_open.writable_file(root, ("dest.txt",), exclusive=True, around_rename=_around) as writer:
             writer.write(b"must-not-overwrite")
     assert (root / "dest.txt").read_bytes() == b"payload-from-fallback"
+
+
+def test_f1_file_write_planned_digest_binds_full_sha256_past_4k_and_binary(tmp_path: Path) -> None:
+    """F1: file_write planned_digest hashes full SHA-256 so >4 KiB tail edits and equal-size binary swaps are rejected."""
+
+    from types import SimpleNamespace
+    from custom_tools import file_change_ledger
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
+    from tests.task_work_support import set_agent_ref
+
+    layout = InstanceLayout.at(tmp_path / "inst_f1")
+    layout.ensure_directories()
+    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
+    settings = _sqlite_settings(tmp_path, "f1_files.db")
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+
+    def _agent(tag: str) -> SimpleNamespace:
+        tok = signed_task_token(
+            ALICE, team_id=TEAM, roles=("member",), root_task_id=f"task_{tag}", request_id=f"req_{tag}"
+        )
+        reqs.open(team_id=TEAM, request_id=f"req_{tag}", person_id=ALICE, now=NOW)
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=tok))
+        tm = SimpleNamespace(
+            current_task_id=f"task_{tag}",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            storage_settings=settings,
+        )
+        return SimpleNamespace(
+            id=f"agent_{tag}",
+            team_id=TEAM,
+            instance_root=str(layout.root),
+            workspace_dir=str(layout.workspaces_dir),
+            authorization_config={"enabled": False},
+            task_manager=tm,
+            test_task_id=f"task_{tag}",
+        )
+
+    try:
+        agent_a = _agent("f1_a")
+        agent_b = _agent("f1_b")
+        # 1. >4 KiB UTF-8 payload altered past byte 4096 (same length & preview)
+        set_agent_ref(agent_b)
+        loc_text = file_change_ledger.checked_write_bytes("report.txt", b"initial-from-b", agent=agent_b)
+        safe_payload = b"H" * 4096 + b"SAFE_TAIL_1234"
+        evil_payload = b"H" * 4096 + b"EVIL_TAIL_9999"
+        set_agent_ref(agent_a)
+        with pytest.raises(ChangeRefused) as err:
+            file_change_ledger.checked_write_bytes("report.txt", safe_payload, agent=agent_a)
+        assert err.value.reason is ChangeRefusal.CHANGE_CONFLICT
+        case_id = str(err.value.details["case_id"])
+        cases.open_review(
+            team_id=TEAM, case_id=case_id, review_request_id="cr_f1_text", question="Use safe?",
+            expires_at=NOW + timedelta(days=2), task_id="task_f1_a",
+            requester_agent_id="agent_f1_a", requester_agent_type="TeamLead", now=NOW,
+        )
+        cases.record_decision(
+            team_id=TEAM, review_request_id="cr_f1_text", choice="use_change", decided_by=ALICE, note="", now=NOW,
+        )
+        with pytest.raises(ChangeRefused) as evil_err:
+            file_change_ledger.checked_write_bytes("report.txt", evil_payload, agent=agent_a)
+        assert evil_err.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+        assert cases.get_case(TEAM, case_id).used_at_utc == ""  # type: ignore[union-attr]
+        file_change_ledger.checked_write_bytes("report.txt", safe_payload, agent=agent_a)
+        assert loc_text.path.read_bytes() == safe_payload
+
+        # 2. Equal-size binary payloads with different bytes
+        set_agent_ref(agent_b)
+        loc_bin = file_change_ledger.checked_write_bytes("blob.bin", b"\xff\xfe0000", agent=agent_b)
+        set_agent_ref(agent_a)
+        with pytest.raises(ChangeRefused) as bin_err:
+            file_change_ledger.checked_write_bytes("blob.bin", b"\xff\xfeAAAA", agent=agent_a)
+        bin_case_id = str(bin_err.value.details["case_id"])
+        cases.open_review(
+            team_id=TEAM, case_id=bin_case_id, review_request_id="cr_f1_bin", question="Use binary?",
+            expires_at=NOW + timedelta(days=2), task_id="task_f1_a",
+            requester_agent_id="agent_f1_a", requester_agent_type="TeamLead", now=NOW,
+        )
+        cases.record_decision(
+            team_id=TEAM, review_request_id="cr_f1_bin", choice="use_change", decided_by=ALICE, note="", now=NOW,
+        )
+        with pytest.raises(ChangeRefused) as bad_bin:
+            file_change_ledger.checked_write_bytes("blob.bin", b"\xff\xfeZZZZ", agent=agent_a)
+        assert bad_bin.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+        assert cases.get_case(TEAM, bin_case_id).used_at_utc == ""  # type: ignore[union-attr]
+        file_change_ledger.checked_write_bytes("blob.bin", b"\xff\xfeAAAA", agent=agent_a)
+        assert loc_bin.path.read_bytes() == b"\xff\xfeAAAA"
+    finally:
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+def test_f7_checked_write_bytes_rejects_concurrent_replacement_before_check_change(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """F7: If another writer commits between pre-lock snapshot and ledger lock, checked_write_bytes aborts without corrupting brief/review."""
+
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from access_control import safe_open
+    from custom_tools import file_change_ledger
+    from custom_tools.path_rules import PathPolicyError
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
+    from tests.task_work_support import set_agent_ref
+
+    layout = InstanceLayout.at(tmp_path / "inst_f7")
+    layout.ensure_directories()
+    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
+    settings = _sqlite_settings(tmp_path, "f7_race.db")
+    reqs = ChangeRequestStore(settings)
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+
+    def _agent(tag: str) -> tuple[SimpleNamespace, str]:
+        tok = signed_task_token(
+            ALICE, team_id=TEAM, roles=("member",), root_task_id=f"task_{tag}", request_id=f"req_{tag}"
+        )
+        rid = f"req_{tag}"
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=tok))
+        tm = SimpleNamespace(
+            current_task_id=f"task_{tag}",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            storage_settings=settings,
+        )
+        return (
+            SimpleNamespace(
+                id=f"agent_{tag}",
+                team_id=TEAM,
+                instance_root=str(layout.root),
+                workspace_dir=str(layout.workspaces_dir),
+                authorization_config={"enabled": False},
+                task_manager=tm,
+                test_task_id=f"task_{tag}",
+            ),
+            rid,
+        )
+
+    try:
+        agent_a, req_a = _agent("f7_a")
+        agent_b, req_b = _agent("f7_b")
+        # Seed initial file before opening req_a and req_b so req_b's interleaved write commits cleanly.
+        (layout.person_dir(ALICE) / "race_f7.txt").write_bytes(b"v1-original")
+        reqs.open(team_id=TEAM, request_id=req_a, person_id=ALICE, now=NOW)
+        reqs.open(team_id=TEAM, request_id=req_b, person_id=ALICE, now=NOW)
+        set_agent_ref(agent_a)
+        loc_f7_path = layout.person_dir(ALICE) / "race_f7.txt"
+
+        orig_writable = safe_open.writable_file
+        interleaved = [False]
+
+        @contextmanager
+        def _interleave(root: Path, parts: tuple[str, ...], **kwargs: Any):
+            if not interleaved[0] and parts[-1] == "race_f7.txt":
+                interleaved[0] = True
+                # Request B commits while Request A holds a stale pre-lock snapshot!
+                set_agent_ref(agent_b)
+                file_change_ledger.checked_write_bytes("race_f7.txt", b"v2-from-B", agent=agent_b)
+                set_agent_ref(agent_a)
+            with orig_writable(root, parts, **kwargs) as fh:
+                yield fh
+
+        monkeypatch.setattr(safe_open, "writable_file", _interleave)
+        with pytest.raises(PathPolicyError):
+            file_change_ledger.checked_write_bytes("race_f7.txt", b"vA-from-A", agent=agent_a)
+
+        # No stale review/case should have been saved for req_a!
+        with connect_sqlite(str(settings.sqlite_path)) as conn:
+            rev_count = conn.execute(
+                "SELECT COUNT(*) FROM change_reviews WHERE request_id = ?", (req_a,)
+            ).fetchone()[0]
+            case_count = conn.execute(
+                "SELECT COUNT(*) FROM change_cases WHERE request_id = ?", (req_a,)
+            ).fetchone()[0]
+        assert rev_count == 0 and case_count == 0
+        assert loc_f7_path.read_bytes() == b"v2-from-B"
+    finally:
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+def test_f2_schedule_row_values_tracks_nested_memory_and_policy_fields(tmp_path: Path) -> None:
+    """F2: schedule_kind, notify, evidence_required, and notify_on_failure are read from schedule_memory / policy and enforced."""
+
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import (
+        ScheduleMemoryPolicy,
+        ScheduleTaskMemory,
+        ScheduledMessage,
+    )
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from storage.schedule_changes import ScheduleWriter, schedule_row_values
+
+    settings = _sqlite_settings(tmp_path, "f2_sched.db")
+    store = ScheduleStore(storage_settings=settings)
+    reqs = ChangeRequestStore(settings)
+    writer_a = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_f2_a"))
+    writer_b = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_f2_b"))
+
+    sched = ScheduledMessage(
+        schedule_id="sched_f2_1",
+        schedule_name="Price Watch",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t_f2", task_type=MessageMetaType.REQUEST, problem_statement="Check prices"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+        schedule_memory=ScheduleTaskMemory(
+            schedule_kind="price_watch",
+            policy=ScheduleMemoryPolicy(
+                notify="on_change",
+                notify_on_failure=False,
+                evidence_required="fresh_source",
+            ),
+        ),
+    )
+    store.add(sched, change_writer=ScheduleWriter.person(TEAM, ALICE))
+    row = store.get_row("sched_f2_1")
+    assert row is not None
+    vals = schedule_row_values(row)
+    assert vals["schedule_kind"] == "price_watch"
+    assert vals["notify"] == "on_change"
+    assert vals["evidence_required"] == "fresh_source"
+    assert vals["notify_on_failure"] == "no"
+
+    reqs.open(team_id=TEAM, request_id="req_f2_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_f2_b", person_id=ALICE, now=NOW)
+
+    # Request B updates all 4 nested fields -> recorded in change_ledger!
+    base = store.get_scheduled_message("sched_f2_1")
+    assert base is not None
+    cand_b = base.model_copy(deep=True)
+    cand_b.schedule_memory = ScheduleTaskMemory(
+        schedule_kind="monitor",
+        policy=ScheduleMemoryPolicy(
+            notify="always",
+            notify_on_failure=True,
+            evidence_required="any_source",
+        ),
+    )
+    saved_b = store.update(cand_b, base=base, change_writer=writer_b)
+
+    # Request A tries to overwrite notify -> CHANGE_CONFLICT with real brief values, then NEEDS_PERSON_DECISION!
+    cand_a = saved_b.model_copy(deep=True)
+    cand_a.schedule_memory = ScheduleTaskMemory(
+        schedule_kind="monitor",
+        policy=ScheduleMemoryPolicy(
+            notify="never",
+            notify_on_failure=True,
+            evidence_required="any_source",
+        ),
+    )
+    with pytest.raises(ChangeRefused) as err:
+        store.update(cand_a, base=saved_b, change_writer=writer_a)
+    assert err.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    assert err.value.details["brief"]["now"] == {
+        "evidence_required": "any_source",
+        "notify": "always",
+        "notify_on_failure": "yes",
+        "schedule_kind": "monitor",
+    }
+    assert err.value.details["brief"]["you_planned"] == {"notify": "never"}
+    with pytest.raises(ChangeRefused) as overlap:
+        store.update(cand_a, base=saved_b, change_writer=writer_a)
+    assert overlap.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+
+
+def test_f3_save_review_refreshes_shown_position_on_escalated_open_case(tmp_path: Path) -> None:
+    """F3: Refreshing an escalated OPEN case advances shown_position so approved use_change succeeds."""
+
+    settings = _sqlite_settings(tmp_path, "f3_esc.db")
+    cases = ChangeCaseStore(settings)
+    ref = RecordRef(kind=ChangeRecordKind.FILE, key="users/alice/escalated.md")
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        conn.begin_write()
+        for rid in ("esc_r1", "esc_r2", "esc_r3"):
+            open_request(conn, SQLITE, team_id=TEAM, request_id=rid, person_id=ALICE, now=NOW)
+        # Position 1 change by person
+        record_change(
+            conn, SQLITE, team_id=TEAM,
+            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            change=PlannedChange(
+                record=ref, change_type=ChangeType.CHANGE, label="escalated.md",
+                fields=frozenset({"content"}), current={"content": "v0"}, planned={"content": "v1"},
+                current_version="v0",
+            ),
+            version="v1", now=NOW + timedelta(seconds=1),
+        )
+        # 3 requests hit conflict -> record is now escalated; esc_r3 opens case at shown_position=1
+        r3_case_id = ""
+        for rid in ("esc_r1", "esc_r2", "esc_r3"):
+            with pytest.raises(ChangeRefused) as err:
+                check_change(
+                    conn, SQLITE, team_id=TEAM, writer=_req_writer(rid),
+                    change=PlannedChange(
+                        record=ref, change_type=ChangeType.CHANGE, label="escalated.md",
+                        fields=frozenset({"content"}), current={"content": "v1"}, planned={"content": f"plan_{rid}"},
+                        current_version="v1",
+                    ),
+                    now=NOW + timedelta(seconds=2),
+                )
+            assert err.value.review is not None
+            save_review(conn, SQLITE, err.value.review)
+            if rid == "esc_r3":
+                r3_case_id = err.value.review.case_id
+
+        # Position 2 change by person
+        record_change(
+            conn, SQLITE, team_id=TEAM,
+            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            change=PlannedChange(
+                record=ref, change_type=ChangeType.CHANGE, label="escalated.md",
+                fields=frozenset({"content"}), current={"content": "v1"}, planned={"content": "v2"},
+                current_version="v1",
+            ),
+            version="v2", now=NOW + timedelta(seconds=3),
+        )
+        # esc_r3 retries against v2 while escalated -> reuses r3_case_id and MUST refresh shown_position to 2!
+        planned_v2 = PlannedChange(
+            record=ref, change_type=ChangeType.CHANGE, label="escalated.md",
+            fields=frozenset({"content"}), current={"content": "v2"}, planned={"content": "plan_esc_r3"},
+            current_version="v2",
+        )
+        with pytest.raises(ChangeRefused) as esc_err:
+            check_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("esc_r3"), change=planned_v2, now=NOW + timedelta(seconds=4))
+        assert esc_err.value.review is not None
+        assert esc_err.value.review.case_id == r3_case_id
+        save_review(conn, SQLITE, esc_err.value.review)
+        conn.commit()
+
+    refreshed = cases.get_case(TEAM, r3_case_id)
+    assert refreshed is not None and refreshed.shown_position == 2 and refreshed.version_shown != ""
+
+    # Person approves use_change -> immediate retry against v2 succeeds and consumes once!
+    cases.open_review(
+        team_id=TEAM, case_id=r3_case_id, review_request_id="cr_f3_1", question="Use v2 plan?",
+        expires_at=NOW + timedelta(days=2), task_id="task_f3",
+        requester_agent_id="lead", requester_agent_type="TeamLead", now=NOW + timedelta(seconds=5),
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_f3_1", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=6),
+    )
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        conn.begin_write()
+        check_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("esc_r3"), change=planned_v2, now=NOW + timedelta(seconds=7))
+        conn.commit()
+    consumed = cases.get_case(TEAM, r3_case_id)
+    assert consumed is not None and consumed.used_at_utc != ""
+
+
+def test_f8_change_case_store_withdraw_and_rebind_return_updated_rows_atomically(tmp_path: Path) -> None:
+    """F8: withdraw_reviews_for_task returns updated WITHDRAWN rows (not stale ASKED rows) and rebind_reviews_for_task is atomic."""
+
+    from storage.change_ledger import PendingReview
+
+    settings = _sqlite_settings(tmp_path, "f8_cases.db")
+    cases = ChangeCaseStore(settings)
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        conn.begin_write()
+        save_review(
+            conn,
+            SQLITE,
+            PendingReview(
+                team_id=TEAM,
+                request_id="req_f8",
+                record=RecordRef(kind=ChangeRecordKind.FILE, key="users/alice/f8.md"),
+                person_id=ALICE,
+                shown_position=1,
+                case_id="case_f8_1",
+                at=NOW,
+                version_shown="v1",
+                planned_fields=("content",),
+                planned_digest="dig_f8",
+                record_label="f8.md",
+                brief_json="{}",
+            ),
+        )
+        conn.commit()
+    cases.open_review(
+        team_id=TEAM, case_id="case_f8_1", review_request_id="cr_f8_1", question="Q?",
+        expires_at=NOW + timedelta(days=2), task_id="task_f8",
+        requester_agent_id="agent-old", requester_agent_type="TeamLead", now=NOW,
+    )
+    rebound = cases.rebind_reviews_for_task(TEAM, "task_f8", "agent-new", now=NOW + timedelta(seconds=1))
+    assert rebound == ["cr_f8_1"]
+    assert cases.rebind_reviews_for_task(TEAM, "task_f8", "agent-new", now=NOW + timedelta(seconds=2)) == []
+
+    withdrawn = cases.withdraw_reviews_for_task(
+        TEAM, "task_f8", now=NOW + timedelta(seconds=3), expected_requester_agent_id="agent-new", by="task_ended"
+    )
+    assert len(withdrawn) == 1
+    assert withdrawn[0].state is CaseState.WITHDRAWN
+    assert withdrawn[0].decision == "withdrawn"
+    assert withdrawn[0].decided_by == "task_ended"
+    assert withdrawn[0].decided_at_utc != ""
+    # Second withdrawal returns empty list (no stale rows)
+    assert cases.withdraw_reviews_for_task(TEAM, "task_f8", now=NOW + timedelta(seconds=4)) == []
+
+
+def test_f9_noop_heartbeat_updates_do_not_write_empty_ledger_rows(tmp_path: Path) -> None:
+    """F9: No-op heartbeat set_item_enabled / update_item write zero ledger rows and never trigger spurious conflicts."""
+
+    from custom_agents.heartbeat_store import HeartbeatStore
+    from storage.heartbeat_changes import HeartbeatWriter
+
+    settings = _sqlite_settings(tmp_path, "f9_hb.db")
+    store = HeartbeatStore(storage_settings=settings)
+    store.ensure_source(source_id="src_f9", title="Team Heartbeat")
+    reqs = ChangeRequestStore(settings)
+    wa = HeartbeatWriter(team_id=TEAM, writer=_req_writer("req_hb_a"))
+    wb = HeartbeatWriter(team_id=TEAM, writer=_req_writer("req_hb_b"))
+
+    item = store.add_item(
+        source_id="src_f9", title="Check inbox", instruction="Scan unread mail",
+        conversation_id="conv_f9", enabled=True, writer=HeartbeatWriter.person(TEAM, ALICE),
+    )
+    reqs.open(team_id=TEAM, request_id="req_hb_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_hb_b", person_id=ALICE, now=NOW)
+
+    # No-op set_item_enabled(True) and no-op update_item(same title) must NOT insert empty CHANGE rows!
+    store.set_item_enabled(item.heartbeat_item_id, True, writer=wb)
+    store.update_item(item.heartbeat_item_id, title="Check inbox", writer=wb)
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        change_rows = conn.execute(
+            "SELECT change_type, changed_fields FROM change_ledger WHERE record_kind='heartbeat_item' AND record_key=?",
+            (item.heartbeat_item_id,),
+        ).fetchall()
+    assert [(str(r[0]), str(r[1])) for r in change_rows] == [("create", '["*"]')]
+
+    # Request A updating title succeeds with zero spurious conflict!
+    updated = store.update_item(item.heartbeat_item_id, title="Check urgent inbox", writer=wa)
+    assert updated is not None and updated.title == "Check urgent inbox"
+
+
+@pytest.mark.asyncio
+async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_ledger(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """F10: Agent schedules.install records CREATE & refuses closed requests; _AgentLinkSwitch records link toggles."""
+
+    from types import SimpleNamespace
+    from custom_agents.heartbeat_store import HeartbeatStore
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from custom_tools.providers.objectives import _AgentLinkSwitch
+    from custom_transport.protocol1.authority_tokens import root_task_token
+    from storage.heartbeat_changes import HeartbeatWriter
+    from storage.schedule_changes import ScheduleWriter
+    from tests.broker_access_support import (
+        broker_gateway_identity,
+        broker_people_store,
+        broker_person_ref,
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.scheduled_run_support import _verified_team_frame, bind_test_scheduler, seed_test_task_custody
+
+    forget_task_context_keys()
+    try:
+        people_store = broker_people_store()
+        people_store.register(TEAM, ALICE, roles=("member",))
+        settings = _sqlite_settings(tmp_path, "f10_sched.db")
+        sched_store = ScheduleStore(storage_settings=settings)
+        hb_store = HeartbeatStore(storage_settings=settings)
+        hb_store.ensure_source(source_id="src_f10", title="HB")
+        bound = bind_test_scheduler(monkeypatch, store=sched_store, team_id=TEAM, people_store=people_store)
+
+        now_live = datetime.now(timezone.utc)
+        gw_id = broker_gateway_identity(TEAM)
+        open_tok = root_task_token(
+            gw_id, team=TEAM, root_task_id="task_f10_open", request_id="req_f10_open",
+            person_ref=broker_person_ref(ALICE), issued=now_live,
+        )
+        seed_test_task_custody(
+            bound.schedule_ops._custody_repository,
+            team_id=TEAM, task_id="task_f10_open", holder_agent_id="lead_1",
+            person_ref=broker_person_ref(ALICE), request_id="req_f10_open",
+        )
+        create_body = {
+            "request_id": "cmd_f10_1",
+            "schedule_id": "sched_f10_created",
+            "mode": "create",
+            "management_class": "user",
+            "name": "Created via install",
+            "timing": {"kind": "interval", "interval_ms": 600_000},
+            "repeat_count": 0,
+            "enabled": True,
+            "action": {"type": "task", "instruction": {"type": "inline", "text": "Run check."}},
+        }
+        frame_open = _verified_team_frame("schedules.install", create_body, sender_agent="lead_1", authority=open_tok, team=TEAM)
+        reply_open = await bound.schedule_ops.handle(frame_open)
+        assert reply_open["outcome"] == "ok"
+
+        # Verify CREATE row was recorded under req_f10_open in change_ledger!
+        with connect_sqlite(str(settings.sqlite_path)) as conn:
+            rows = conn.execute(
+                "SELECT change_type, writer_kind, request_id FROM change_ledger WHERE record_kind='schedule' AND record_key='sched_f10_created'"
+            ).fetchall()
+        assert [(str(r[0]), str(r[1]), str(r[2])) for r in rows] == [("create", "request", "req_f10_open")]
+
+        # A second open request edits the schedule via replace -> overlapping replace from req_f10_open
+        # returns change_conflict with a blob-backed brief owned by BlobOwner(request_id, person_ref)!
+        from custom_transport.protocol1.blobs import BlobOwner
+
+        stored_blobs: list[tuple[bytes, Any]] = []
+
+        class _FakeBlobs:
+            async def put_and_register(
+                self, data: bytes, owner: Any, *, media_type: str = "", name: str = ""
+            ) -> dict[str, Any]:
+                stored_blobs.append((data, owner))
+                return {"sha256": "abc123", "size": len(data), "media_type": media_type, "name": name}
+
+        bound.schedule_ops._blobs = _FakeBlobs()
+        other_tok = root_task_token(
+            gw_id, team=TEAM, root_task_id="task_f10_other", request_id="req_f10_other",
+            person_ref=broker_person_ref(ALICE), issued=now_live,
+        )
+        seed_test_task_custody(
+            bound.schedule_ops._custody_repository,
+            team_id=TEAM, task_id="task_f10_other", holder_agent_id="lead_1",
+            person_ref=broker_person_ref(ALICE), request_id="req_f10_other",
+        )
+        from custom_agents.schedule_store import schedule_record_digest
+
+        cur_after_create = sched_store.get_scheduled_message("sched_f10_created")
+        assert cur_after_create is not None
+        replace_other = {
+            **create_body,
+            "request_id": "cmd_f10_other",
+            "mode": "replace",
+            "seen_version": schedule_record_digest(cur_after_create),
+            "action": {"type": "task", "instruction": {"type": "inline", "text": "Other request edit."}},
+        }
+        reply_other = await bound.schedule_ops.handle(
+            _verified_team_frame("schedules.install", replace_other, sender_agent="lead_1", authority=other_tok, team=TEAM)
+        )
+        assert reply_other["outcome"] == "ok"
+
+        cur_after_other = sched_store.get_scheduled_message("sched_f10_created")
+        assert cur_after_other is not None
+        replace_conflict = {
+            **create_body,
+            "request_id": "cmd_f10_conflict",
+            "mode": "replace",
+            "seen_version": schedule_record_digest(cur_after_other),
+            "action": {"type": "task", "instruction": {"type": "inline", "text": "Conflicting edit."}},
+        }
+        reply_conflict = await bound.schedule_ops.handle(
+            _verified_team_frame("schedules.install", replace_conflict, sender_agent="lead_1", authority=open_tok, team=TEAM)
+        )
+        assert reply_conflict["outcome"] == "change_conflict"
+        assert reply_conflict["case_id"]
+        assert reply_conflict["brief"]["name"] == "change-brief.json"
+        assert len(stored_blobs) == 1
+        assert isinstance(stored_blobs[0][1], BlobOwner)
+        assert stored_blobs[0][1].request_id == "req_f10_open"
+        assert stored_blobs[0][1].person_ref == broker_person_ref(ALICE)
+
+        # Closing the request refuses a subsequent schedules.install with request_closed!
+        ChangeRequestStore(settings).close(
+            team_id=TEAM, request_id="req_f10_open", person_id=ALICE, now=NOW, state=RequestState.ENDED
+        )
+        closed_body = {**create_body, "request_id": "cmd_f10_2", "schedule_id": "sched_f10_after_close"}
+        frame_closed = _verified_team_frame("schedules.install", closed_body, sender_agent="lead_1", authority=open_tok, team=TEAM)
+        reply_closed = await bound.schedule_ops.handle(frame_closed)
+        assert reply_closed["outcome"] == "request_closed"
+
+        # _AgentLinkSwitch records schedule and heartbeat link switches in change_ledger!
+        use_broker_authority_verifier()
+        link_tok = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
+        link_req_id = link_tok.bound_to.request_id
+        ChangeRequestStore(settings).open(team_id=TEAM, request_id=link_req_id, person_id=ALICE, now=NOW)
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=link_tok))
+        fake_agent = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            authorization_config={"enabled": False},
+            _schedule_store=sched_store,
+            _heartbeat_store=hb_store,
+            task_manager=SimpleNamespace(
+                current_task_id="task_f10_link",
+                get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+                storage_settings=settings,
+            ),
+            test_task_id="task_f10_link",
+        )
+        hb_item = hb_store.add_item(
+            source_id="src_f10", title="Link HB", instruction="Check link",
+            conversation_id="conv_f10", enabled=True,
+            writer=HeartbeatWriter.person(TEAM, ALICE),
+        )
+        sched_link_item = ScheduledMessage(
+            schedule_id="sched_f10_link",
+            schedule_name="Link Sched",
+            management_class=ScheduleManagementClass.USER,
+            payload=Task(task_id="t_l", task_type=MessageMetaType.REQUEST, problem_statement="Run"),
+            payload_meta=MessageMeta(
+                requester_type=RequesterType.USER_REQUESTER,
+                gateway_context=GatewayContext(canonical_user_id=ALICE),
+            ),
+            interval_ms=3_600_000,
+            next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+            created_at=NOW.isoformat(),
+            claim_team_id=TEAM,
+            enabled=True,
+        )
+        sched_store.add(sched_link_item, change_writer=ScheduleWriter.person(TEAM, ALICE))
+        from tests.task_work_support import set_agent_ref
+
+        switcher = _AgentLinkSwitch(agent=fake_agent, _heartbeats=hb_store)
+        set_agent_ref(fake_agent)
+        try:
+            switcher.switch_schedule(
+                "obj_f10",
+                SimpleNamespace(schedule_id="sched_f10_link"),  # type: ignore[arg-type]
+                False,
+            )
+            switcher.switch_heartbeat(
+                "obj_f10",
+                SimpleNamespace(heartbeat_item_id=hb_item.heartbeat_item_id),  # type: ignore[arg-type]
+                False,
+            )
+        finally:
+            set_agent_ref(None)
+        with connect_sqlite(str(settings.sqlite_path)) as conn:
+            switched = conn.execute(
+                "SELECT record_kind, record_key, request_id FROM change_ledger WHERE request_id = ? ORDER BY position",
+                (link_req_id,),
+            ).fetchall()
+        assert [(str(r[0]), str(r[1]), str(r[2])) for r in switched] == [
+            ("schedule", "sched_f10_link", link_req_id),
+            ("heartbeat_item", hb_item.heartbeat_item_id, link_req_id),
+        ]
+    finally:
+        forget_task_context_keys()

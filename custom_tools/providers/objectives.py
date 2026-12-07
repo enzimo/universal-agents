@@ -91,7 +91,9 @@ from id_generation import (
 )
 from custom_agents.change_writers import agent_change_writer
 from storage.change_ledger import ChangeRefused
+from storage.heartbeat_changes import HeartbeatWriter
 from storage.objective_changes import ObjectiveWriter
+from storage.schedule_changes import ScheduleWriter
 
 if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
@@ -697,12 +699,17 @@ class _AgentLinkSwitch:
                 enabled,
             )
             return LinkSwitchResult.SKIPPED
+        team_id = str(getattr(self.agent, "team_id", "") or "").strip()
+        schedule_writer = (
+            ScheduleWriter(team_id, agent_change_writer(self.agent)) if team_id else None
+        )
         changed = store.set_enabled(
             link.schedule_id,
             enabled,
             operation=(
                 ScheduleMutationOperation.ENABLE if enabled else ScheduleMutationOperation.DISABLE
             ),
+            change_writer=schedule_writer,
         )
         return LinkSwitchResult.SWITCHED if changed else LinkSwitchResult.FAILED
 
@@ -712,7 +719,13 @@ class _AgentLinkSwitch:
         try:
             if self._heartbeats is None:
                 self._heartbeats = _heartbeat_store(self.agent)
-            item = self._heartbeats.set_item_enabled(link.heartbeat_item_id, enabled)
+            team_id = str(getattr(self.agent, "team_id", "") or "").strip()
+            heartbeat_writer = (
+                HeartbeatWriter(team_id, agent_change_writer(self.agent)) if team_id else None
+            )
+            item = self._heartbeats.set_item_enabled(
+                link.heartbeat_item_id, enabled, writer=heartbeat_writer
+            )
         except Exception as exc:
             logger.warning(
                 "Objective lifecycle change could not switch a heartbeat item. "

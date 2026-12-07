@@ -216,9 +216,13 @@ def seed_test_task_custody(
     schedule_id: Optional[str] = None,
     person_ref: Optional[str] = None,
     authority_token: Optional[dict[str, Any]] = None,
+    request_id: Optional[str] = None,
+    person_id: Optional[str] = None,
 ) -> None:
-    """Seed one claimed custody row in ``team_services_task_custody`` for F18 holder-checked tests."""
+    """Seed one claimed custody row in ``team_services_task_custody`` (and open ``change_requests``) for tests."""
 
+    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+    from storage.change_ledger import ChangeRequestStore
     from storage.team_custody_repository import NewTaskCustodyRequest
 
     now = datetime.now(timezone.utc)
@@ -231,13 +235,14 @@ def seed_test_task_custody(
         or (person_ref is not None and existing.person_ref != person_ref)
     ):
         effective_task_id = f"seed:{effective_task_id}:{holder_agent_id}"
+    resolved_request_id = str(request_id or "").strip() or f"req_{effective_task_id}"
     custody_repo.record_task_request_copy(
         NewTaskCustodyRequest(
             team_id=team_id,
             task_id=effective_task_id,
             root_task_id=resolved_root,
             parent_task_id=parent_task_id,
-            request_id=f"req_{effective_task_id}",
+            request_id=resolved_request_id,
             task_number=1,
             origin="schedule_run" if schedule_id else ("delegation" if parent_task_id else "person_request"),
             requester_id="web",
@@ -265,6 +270,31 @@ def seed_test_task_custody(
         custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now,
     )
+    storage_settings = getattr(custody_repo, "settings", None) or getattr(custody_repo, "_storage_settings", None)
+    if storage_settings is not None and resolved_request_id and not is_schedule_permit_binding(resolved_request_id):
+        resolved_person = str(person_id or "").strip()
+        if not resolved_person and person_ref:
+            try:
+                rec = AccessRepository(storage_settings).team_person_by_ref(team_id, person_ref)
+                if rec is not None:
+                    resolved_person = str(rec.person_id)
+            except Exception:
+                pass
+            if not resolved_person:
+                try:
+                    rec = broker_people_store().team_person_by_ref(team_id, person_ref)
+                    if rec is not None:
+                        resolved_person = str(rec.person_id)
+                except Exception:
+                    pass
+        if resolved_person:
+            ChangeRequestStore(storage_settings).open(
+                team_id=team_id,
+                request_id=resolved_request_id,
+                person_id=resolved_person,
+                root_task_id=resolved_root,
+                now=now,
+            )
 
 
 class FakeSchedulerHost:
@@ -444,6 +474,7 @@ class FakeSchedulerHost:
                         holder_agent_id=sender_agent,
                         schedule_id=seed_sched_id,
                         person_ref=seed_person_ref,
+                        request_id=str(authority.get("bound_to", {}).get("request_id") or "") or None,
                     )
         verified = _verified_team_frame(
             kind, payload, sender_agent=sender_agent, authority=authority, team=team_id

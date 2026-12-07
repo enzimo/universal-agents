@@ -1673,8 +1673,8 @@ test("change_review card renders question, effects, 3 choices without Keep boxes
     reason: "File changed outside this request.",
     expires_at_utc: "2026-12-09T12:00:00+00:00",
     choices: [
-      { choice: "keep_current", label: "Keep earlier content" },
-      { choice: "use_change", label: "Use updated content" },
+      { choice: "keep_current", label: "Keep current" },
+      { choice: "use_change", label: "Use this change" },
       { choice: "stop_request", label: "Stop request" },
     ],
   });
@@ -1697,8 +1697,8 @@ test("change_review card renders question, effects, 3 choices without Keep boxes
   assert.deepEqual(
     buttons.map(btn => [btn.getAttribute("data-choice"), btn.textContent]),
     [
-      ["keep_current", "Keep earlier content"],
-      ["use_change", "Use updated content"],
+      ["keep_current", "Keep current"],
+      ["use_change", "Use this change"],
       ["stop_request", "Stop request"],
     ],
   );
@@ -1715,8 +1715,10 @@ test("change_review card renders question, effects, 3 choices without Keep boxes
 
 test("change_review outcomes render kept, used, stopped, expired, and withdrawn (person_message & task_ended)", () => {
   const base = { kind: "change_review", decided_by_name: "Alice", decided_at_utc: "2026-12-07T15:00:00+00:00" };
-  assert.equal(decisionOutcome("keep_current", { ...base, status: "kept" }).label, "Kept earlier content");
-  assert.equal(decisionOutcome("use_change", { ...base, status: "used" }).label, "Using updated content");
+  assert.equal(decisionOutcome("keep_current", { ...base, status: "kept" }).label, "Kept current record");
+  assert.equal(decisionOutcome("use_change", { ...base, status: "used" }).label, "Approved planned change");
+  assert.equal(storedDecisionOutcome({ ...base, status: "kept" }, formatTime).label, "Kept current record");
+  assert.equal(storedDecisionOutcome({ ...base, status: "used" }, formatTime).label, "Approved planned change");
   assert.equal(decisionOutcome("stop_request", { ...base, status: "stopped" }).label, "Stopped request");
   assert.equal(decisionOutcome("keep_current", { ...base, status: "expired" }).label, "Expired");
 

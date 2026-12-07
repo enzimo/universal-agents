@@ -1283,3 +1283,66 @@ async def test_c28_reads_listed_with_pausing_tools_complete_while_second_pause_s
     assert by_id["tu_ra"]["status"] == "success"
     assert by_id["tu_cr"]["status"] == "error"
     assert any(NOT_RUN_TEXT in b.get("text", "") for b in by_id["tu_cr"]["content"])
+
+
+@pytest.mark.asyncio
+async def test_f6_remote_worker_defers_early_withdrawn_person_message_during_interrupt_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F6: Remote worker without local ChangeCaseStore routes early withdrawn(person_message) and inflight refused to DeferDelivery."""
+
+    from custom_agents import change_review_runtime
+    from custom_agents.access_request_runtime import handle_access_decision
+    from custom_agents.change_review_runtime import is_change_review_decision
+    from custom_agents.protocol1_control_work import DecodedAccessDecision
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+    remote_agent, _ = _make_agent(tmp_path, agent_id="worker-remote-f6", task_id="task_f6_rem", with_storage=False)
+    monkeypatch.setattr(change_review_runtime, "change_case_store_for_agent", lambda _a: None)
+    remote_agent.task_manager.update_main_task_state("task_f6_rem", ProgressState.IN_PROGRESS, NOW.isoformat())
+    remote_agent._interrupted_turn_sessions = {}
+    remote_agent._inflight_change_review_calls = {("task_f6_rem", "tu_f6"): "cr_f6_rem_1"}
+
+    # 1. Early withdrawn(person_message) while interrupt is still unwinding -> recognized & deferred (NOT ignored!)
+    early_withdrawn = DecodedAccessDecision(
+        request_id="cr_f6_rem_1",
+        task_id="task_f6_rem",
+        state="withdrawn",
+        level=None,
+        lifetime=None,
+        expires_at=None,
+        note=None,
+        refused_code=None,
+        refused_message=None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=NOW + timedelta(hours=1),
+        withdrawn_by="person_message",
+    )
+    assert is_change_review_decision(remote_agent, early_withdrawn) is True
+    with pytest.raises(DeferDelivery):
+        await handle_access_decision(remote_agent, decision=early_withdrawn)
+
+    # 2. Early withdrawn(task_ended) matching _inflight_change_review_calls -> recognized & deferred!
+    early_task_ended = DecodedAccessDecision(
+        request_id="cr_f6_rem_1",
+        task_id="task_f6_rem",
+        state="withdrawn",
+        level=None,
+        lifetime=None,
+        expires_at=None,
+        note=None,
+        refused_code=None,
+        refused_message=None,
+        decider=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        expires_at_frame=NOW + timedelta(hours=1),
+        withdrawn_by="task_ended",
+    )
+    assert is_change_review_decision(remote_agent, early_task_ended) is True
+    with pytest.raises(DeferDelivery):
+        await handle_access_decision(remote_agent, decision=early_task_ended)

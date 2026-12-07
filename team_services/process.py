@@ -515,6 +515,7 @@ def team_operations(
         custody_repository=custody_repo,
         runtime_state_repository=runtime_state_repo,
         edge_for_gateway_runtime=_edge_for_gateway_runtime,
+        request_conflict_checks=config.agent.request_conflict_checks,
     )
     families: list[OperationFamily] = [memory.family(), knowledge.family(), topics.family(), schedules.family()]
     if blob_service is not None:

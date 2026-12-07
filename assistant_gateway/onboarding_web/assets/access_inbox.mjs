@@ -90,8 +90,8 @@ const CHOICE_PRESENTATION = Object.freeze({
   approve_task: { style: "secondary", busyLabel: "Approving…", outcome: "Approved for this task" },
   approve_all: { style: "primary", busyLabel: "Approving…", outcome: "Approved as proposed" },
   deny: { style: "danger", busyLabel: "Denying…", outcome: "Denied" },
-  keep_current: { style: "secondary", busyLabel: "Saving…", outcome: "Kept earlier content" },
-  use_change: { style: "primary", busyLabel: "Saving…", outcome: "Using updated content" },
+  keep_current: { style: "secondary", busyLabel: "Saving…", outcome: "Kept current record" },
+  use_change: { style: "primary", busyLabel: "Saving…", outcome: "Approved planned change" },
   stop_request: { style: "danger", busyLabel: "Stopping…", outcome: "Stopped request" },
 });
 
@@ -331,16 +331,16 @@ export function decisionOutcome(choice, review, kept) {
   }
   if (status === "kept") {
     return {
-      label: "Kept earlier content",
+      label: "Kept current record",
       tone: "granted",
-      explanation: "Your decision was saved. The agent will continue with the earlier content.",
+      explanation: "Your decision was saved. The agent will leave the current record as it is.",
     };
   }
   if (status === "used") {
     return {
-      label: "Using updated content",
+      label: "Approved planned change",
       tone: "granted",
-      explanation: "Your decision was saved. The agent will continue using the updated content.",
+      explanation: "Your decision was saved. The agent will apply its planned change.",
     };
   }
   if (status === "stopped") {
@@ -422,8 +422,8 @@ export function storedDecisionOutcome(review, formatTime = localTime) {
       explanation: "Your decision is queued and will be delivered as soon as the team service reconnects.",
     };
   }
-  if (status === "kept") return { label: "Kept earlier content", tone: "granted", explanation: decided };
-  if (status === "used") return { label: "Using updated content", tone: "granted", explanation: decided };
+  if (status === "kept") return { label: "Kept current record", tone: "granted", explanation: decided };
+  if (status === "used") return { label: "Approved planned change", tone: "granted", explanation: decided };
   if (status === "stopped") return { label: "Stopped request", tone: "denied", explanation: `${decided} The request was stopped.` };
   if (status === "expired") {
     return {

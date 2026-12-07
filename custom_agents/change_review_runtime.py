@@ -280,7 +280,12 @@ def is_change_review_decision(agent: Any, decision: DecodedAccessDecision) -> bo
 
     if decision.state in _CHANGE_DECISION_STATES:
         return True
+    if decision.state == "withdrawn" and decision.withdrawn_by == "person_message":
+        return True
     if decision.state == "refused" and decision.refused_code == "not_own_case":
+        return True
+    inflight = getattr(agent, "_inflight_change_review_calls", None)
+    if isinstance(inflight, Mapping) and decision.request_id in inflight.values():
         return True
     _session, interrupt = _matching_interrupt_session(agent, decision.task_id, decision.request_id)
     if interrupt is not None:
@@ -810,8 +815,9 @@ async def _resume_change_review_if_decided(
     if case is None or case.state not in _TERMINAL_CASE_STATES:
         return 0
     response = decision_response_from_case(case)
-    if not response.get(CHANGE_REVIEW_REQUEST_ID_KEY):
-        response[CHANGE_REVIEW_REQUEST_ID_KEY] = review_request_id
+    # Bind the waiting blocker's review_request_id unconditionally so a case_id fallback
+    # match recovers any stale blocker (F5).
+    response[CHANGE_REVIEW_REQUEST_ID_KEY] = review_request_id
     from custom_agents.access_request_runtime import _task_lock_for
 
     async with _task_lock_for(agent, task_id):

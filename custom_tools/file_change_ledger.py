@@ -333,6 +333,7 @@ def checked_write_bytes(
             label=label,
             fields=frozenset({ALL_FIELDS}),
             planned={"content": new_preview},
+            planned_canonical={"content_sha256": new_version},
         )
     else:
         planned = PlannedChange(
@@ -343,11 +344,26 @@ def checked_write_bytes(
             current={"content": snapshot.preview},
             planned={"content": new_preview},
             current_version=snapshot.version,
+            planned_canonical={"content_sha256": new_version},
         )
 
     def _commit_under_lock(do_rename: Callable[[], None]) -> None:
         now = datetime.now(timezone.utc)
         with _ledger_write_tx(settings, team_id=team_id, record_keys=(record_key,)) as (conn, dialect):
+            # F7: Verify file identity under the ledger lock BEFORE check_change so a
+            # concurrent writer between _snapshot_existing_file and lock acquisition
+            # never produces a stale conflict brief or unusable version_shown.
+            cur_entry = safe_open.entry_status(location.root, location.parts)
+            actual_identity = (
+                (cur_entry.st_dev, cur_entry.st_ino, cur_entry.st_size, cur_entry.st_mtime_ns)
+                if cur_entry is not None
+                else _ABSENT_IDENTITY
+            )
+            if actual_identity != snapshot.identity:
+                raise UnsafePath(
+                    f"Target file {location.path} changed concurrently before write.",
+                    reason=safe_open.REASON_OPEN_FAILED,
+                )
             check_change(conn, dialect, team_id=team_id, writer=writer, change=planned, now=now)
             record_change(
                 conn,
@@ -446,6 +462,7 @@ def checked_move_file(
             label=target_key,
             fields=frozenset({ALL_FIELDS}),
             planned={"content": data_preview},
+            planned_canonical={"content_sha256": data_version},
         )
         src_planned: Optional[PlannedChange] = None
         if not keep_original and origin_key:

@@ -1628,3 +1628,264 @@ async def test_c27_gateway_queued_outbox_entry_keeps_claim_and_returns_sending(t
     assert press.outcome is AccessReviewOutcome.CLOSED
     assert "queued" in press.text.lower()
     assert len(p1.dispatches) == 1
+
+
+@pytest.mark.asyncio
+async def test_f4_change_review_view_renders_real_code_written_brief_fields(tmp_path: Path) -> None:
+    """F4: GatewayAccessInbox.change_review_view renders real change_ledger._brief changes, now, and you_planned."""
+
+    from storage.change_ledger import (
+        ChangeRefused,
+        ChangeType,
+        ChangeWriter,
+        ChangeWriterKind,
+        PlannedChange,
+        RecordRef,
+        check_change,
+        ensure_ledger_tables,
+        open_request,
+        record_change,
+        save_review,
+        work_writer,
+    )
+    from storage.sql_dialect import SQLITE
+    from storage.sqlite_connection import connect_sqlite
+
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f4_brief.db")}})
+    cases = ChangeCaseStore(storage)
+    ref = RecordRef(kind=ChangeRecordKind.FILE, key="users/alice/report.md")
+    with connect_sqlite(str(storage.sqlite_path)) as conn:
+        conn.begin_write()
+        ensure_ledger_tables(conn, SQLITE)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_f4_1", person_id="user-alice", now=now)
+        record_change(
+            conn, SQLITE, team_id=TEAM,
+            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id="user-alice"),
+            change=PlannedChange(
+                record=ref, change_type=ChangeType.CHANGE, label="report.md",
+                fields=frozenset({"content"}), current={"content": "v1"}, planned={"content": "alice-edit"},
+                current_version="v1",
+            ),
+            version="v2", now=now + timedelta(seconds=1),
+        )
+        with pytest.raises(ChangeRefused) as conflict:
+            check_change(
+                conn, SQLITE, team_id=TEAM,
+                writer=work_writer(person_id="user-alice", request_id="req_f4_1", checked=True),
+                change=PlannedChange(
+                    record=ref, change_type=ChangeType.CHANGE, label="report.md",
+                    fields=frozenset({"content"}), current={"content": "alice-edit"}, planned={"content": "agent-edit"},
+                    current_version="v2",
+                ),
+                now=now + timedelta(seconds=2),
+            )
+        assert conflict.value.review is not None
+        save_review(conn, SQLITE, conflict.value.review)
+        conn.commit()
+    opened, _ = cases.open_review(
+        team_id=TEAM, case_id=conflict.value.review.case_id, review_request_id="cr_f4_1",
+        question="Which edit should I use?", expires_at=now + timedelta(days=2),
+        task_id="task_f4", requester_agent_id="lead", requester_agent_type="TeamLead", now=now + timedelta(seconds=3),
+    )
+    assert opened is not None
+    inbox = GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=TEAM, instance_name="inst-f4", lead_agent_type="TeamLead",
+            inbox_url="http://localhost:8080/webchat", instance_root=tmp_path,
+            storage_settings=storage, cedar_binary=None, authorization_enabled=False,
+        ),
+        memberships=MembershipRoles(_StubIdentity()),
+        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _c: None),
+        proactive_session=lambda: None,
+        emit_delivery_event=AsyncMock(),
+        protocol1_work=None,
+        person_ref_resolver=lambda pid: f"pref_{pid}",
+    )
+    view = inbox.change_review_view(opened, viewer_id="user-alice")
+    effects_joined = "\n".join(view["effect"])
+    assert "What changed:" in effects_joined
+    assert "you (in the app)" in effects_joined
+    assert "content" in effects_joined
+    assert "Current values:" in effects_joined and "alice-edit" in effects_joined
+    assert "Planned change:" in effects_joined and "agent-edit" in effects_joined
+
+
+@pytest.mark.asyncio
+async def test_f5_duplicate_ask_about_change_refused_and_case_id_fallback_resumes_blocker(tmp_path: Path) -> None:
+    """F5: Duplicate access.request with a new request_id on an ASKED case is refused (not waiting), and case_id fallback resumes stale blocker."""
+
+    import asyncio
+
+    from custom_agents.change_review_runtime import resume_decided_change_reviews
+    from custom_agents.task_human_interaction_blockers import (
+        get_human_interaction_blocker,
+        record_human_interaction_blocker,
+    )
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import (
+        CHANGE_REVIEW_CASE_ID_KEY,
+        CHANGE_REVIEW_INTERRUPT_KIND,
+        CHANGE_REVIEW_REQUEST_ID_KEY,
+        Task,
+    )
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+
+    env = _build_team_services_stack(tmp_path)
+    now = env["clock_box"][0]
+    case = _seed_conflict_case(
+        env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now,
+    )
+    lead_session = SimpleNamespace(role="lead", agent_type="TeamLead")
+    lead_auth = _make_agent_authority(root_task_id="root-1", person_ref="pref_alice")
+
+    # First request opens cr_f5_first -> waiting
+    d1 = _make_delivery(
+        kind="access.request",
+        body={
+            "request_id": "cr_f5_first",
+            "task_id": "root-1",
+            "what": {"type": "change_review", "case_id": case.case_id, "question": "First ask?"},
+        },
+        now=now, issuer_runtime="rt_lead", issuer_agent="lead-1", cert_roles=("lead_host",),
+        session=lead_session, authority=lead_auth,
+    )
+    await env["access_requests"].handle_access_request(d1)
+    published_1 = [json.loads(p.decode("utf-8")) for _, p in env["js"].published]
+    assert any(
+        m["kind"] == "access.decision" and m["body"]["request_id"] == "cr_f5_first"
+        and m["body"]["status"]["state"] == "waiting"
+        for m in published_1
+    )
+
+    # Second request with NEW request_id cr_f5_second -> MUST be refused (not_allowed), NOT waiting!
+    d2 = _make_delivery(
+        kind="access.request",
+        body={
+            "request_id": "cr_f5_second",
+            "task_id": "root-1",
+            "what": {"type": "change_review", "case_id": case.case_id, "question": "Duplicate ask?"},
+        },
+        now=now + timedelta(seconds=1), issuer_runtime="rt_lead", issuer_agent="lead-1", cert_roles=("lead_host",),
+        session=lead_session, authority=lead_auth,
+    )
+    await env["access_requests"].handle_access_request(d2)
+    published_2 = [json.loads(p.decode("utf-8")) for _, p in env["js"].published]
+    dup_dec = next(
+        m["body"] for m in published_2
+        if m["kind"] == "access.decision" and m["body"]["request_id"] == "cr_f5_second"
+    )
+    assert dup_dec["status"]["state"] == "refused"
+    assert dup_dec["status"]["code"] == "not_allowed"
+    assert "cr_f5_first" in dup_dec["status"]["message"]
+
+    # Also prove resume_decided_change_reviews recovers a stale blocker keyed on cr_f5_second via case_id fallback!
+    env["case_store"].record_decision(
+        team_id=TEAM, review_request_id="cr_f5_first", choice="use_change",
+        decided_by="user-alice", note="Go ahead", now=now + timedelta(minutes=1),
+    )
+    tm = TaskManager(db_path=str(env["storage"].sqlite_path))
+    tm.set_owner_identity("lead-1", "TeamLead", TEAM, "TeamLead")
+    tm.add_task(
+        Task(task_id="root-1", task_type=MessageMetaType.REQUEST, problem_statement="Recover F5"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(
+            conversation_id="conv-alice-1", requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="user-alice"),
+        ),
+        owner_person_id="user-alice",
+    )
+    tm.update_main_task_state("root-1", ProgressState.WAITING, now.isoformat())
+    record_human_interaction_blocker(
+        tm, "root-1",
+        {
+            "kind": CHANGE_REVIEW_INTERRUPT_KIND,
+            CHANGE_REVIEW_REQUEST_ID_KEY: "cr_f5_second",
+            CHANGE_REVIEW_CASE_ID_KEY: case.case_id,
+            "summary": "Waiting on stale id",
+        },
+    )
+    agent = SimpleNamespace(
+        id="lead-1", team_id=TEAM, named_agent_type="TeamLead", storage_settings=env["storage"],
+        task_manager=tm, _interrupted_turn_sessions={}, _has_pending_work=False,
+        paused=True, _should_exit=asyncio.Event(),
+    )
+    assert await resume_decided_change_reviews(agent, now=100.0) == 1
+    assert get_human_interaction_blocker(tm, "root-1") is None
+    assert tm.get_task_info("root-1").state == ProgressState.ACCEPTED
+
+
+@pytest.mark.asyncio
+async def test_f11_stop_request_keeps_unnotified_on_stopper_failure_and_retries_in_upkeep(tmp_path: Path) -> None:
+    """F11: If stop_root_tree fails transiently on stop_request, notified_at_utc stays empty and upkeep retries it."""
+
+    env = _build_team_services_stack(tmp_path)
+    now = env["clock_box"][0]
+    case = _seed_conflict_case(
+        env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now,
+    )
+    env["case_store"].open_review(
+        team_id=TEAM, case_id=case.case_id, review_request_id="cr_f11_1", question="Stop?",
+        expires_at=now + timedelta(days=2), task_id="root-1",
+        requester_agent_id="lead-1", requester_agent_type="TeamLead", now=now,
+    )
+
+    attempts = [0]
+
+    async def _flaky_stop(**kwargs: Any) -> None:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise RuntimeError("transient NATS outage")
+
+    env["change_reviews"]._stopper = SimpleNamespace(stop_root_tree=_flaky_stop)
+
+    res_del = _make_delivery(
+        kind="access.resolved",
+        body={"request_id": "cr_f11_1", "decision_id": "dec_f11_1", "choice": "stop_request", "note": "Abort"},
+        now=now + timedelta(seconds=1), issuer_runtime="edge_main", issuer_agent=None, cert_roles=("gateway",),
+        authority=_make_gateway_authority(request_id="cr_f11_1", person_ref="pref_alice"),
+    )
+    await env["access_decisions"].handle_access_resolved(res_del)
+    assert attempts[0] == 1
+    after_fail = env["case_store"].get_case(TEAM, case.case_id)
+    assert after_fail is not None and after_fail.state is CaseState.STOPPED
+    assert after_fail.notified_at_utc == ""
+
+    # Upkeep retries stop_root_tree -> succeeds -> marks notified_at_utc!
+    assert await env["change_reviews"].retry_unnotified_closed_reviews() == 1
+    assert attempts[0] == 2
+    after_retry = env["case_store"].get_case(TEAM, case.case_id)
+    assert after_retry is not None and after_retry.notified_at_utc != ""
+    assert await env["change_reviews"].retry_unnotified_closed_reviews() == 0
+
+
+@pytest.mark.asyncio
+async def test_f14_withdraw_lost_race_reports_actual_terminal_state(tmp_path: Path, monkeypatch: Any) -> None:
+    """F14: When handle_change_review_withdraw loses a concurrent decision race, it reports actual decided_state."""
+
+    env = _build_team_services_stack(tmp_path)
+    now = env["clock_box"][0]
+    case = _seed_conflict_case(
+        env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now,
+    )
+    env["case_store"].open_review(
+        team_id=TEAM, case_id=case.case_id, review_request_id="cr_f14_1", question="Q?",
+        expires_at=now + timedelta(days=2), task_id="root-1",
+        requester_agent_id="lead-1", requester_agent_type="TeamLead", now=now,
+    )
+    orig_record = env["case_store"].record_decision
+
+    def _race_record(**kwargs: Any) -> Any:
+        # Simulate the person deciding keep_current just before withdraw's UPDATE executes.
+        orig_record(
+            team_id=TEAM, review_request_id="cr_f14_1", choice="keep_current",
+            decided_by="user-alice", note="", now=now + timedelta(seconds=1),
+        )
+        return orig_record(**kwargs)
+
+    monkeypatch.setattr(env["case_store"], "record_decision", _race_record)
+    res = await env["change_reviews"].handle_change_review_withdraw(
+        review_request_id="cr_f14_1", token_root_id="root-1",
+    )
+    assert res == {"outcome": "ok", "state": "already_decided", "decided_state": "decided"}
