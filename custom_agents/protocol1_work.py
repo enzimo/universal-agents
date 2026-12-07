@@ -9135,21 +9135,42 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
-        _ = verified
         is_cancelled_result = decoded.outcome_state == "cancelled"
-        await asyncio.to_thread(
-            verify_requester_task_result_holder,
-            team_custody_repo,
-            delegated_repo,
-            team_id=team_id,
-            task_id=decoded.task_id,
-            sender_agent_id=decoded.sender_agent_id,
-            custody_token=decoded.custody_token,
-            receiver_agent_id=agent_id,
-            receiver_is_lead=is_lead,
-            allow_cancelled_terminal=is_cancelled_result,
-            logger=agent_logger,
-        )
+        try:
+            await asyncio.to_thread(
+                verify_requester_task_result_holder,
+                team_custody_repo,
+                delegated_repo,
+                team_id=team_id,
+                task_id=decoded.task_id,
+                sender_agent_id=decoded.sender_agent_id,
+                custody_token=decoded.custody_token,
+                receiver_agent_id=agent_id,
+                receiver_is_lead=is_lead,
+                allow_cancelled_terminal=is_cancelled_result,
+                logger=agent_logger,
+            )
+        except DeliveryRefused:
+            from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
+
+            late_decision = await asyncio.to_thread(
+                handle_requester_late_work_arrival,
+                work_ledger=bridge_holder[0]._work_ledger() if bridge_holder else None,
+                team_custody_repo=team_custody_repo,
+                team_id=team_id,
+                task_id=decoded.task_id,
+                sender_agent_id=decoded.sender_agent_id,
+                kind="task.result",
+                verified=verified,
+                custody_token=decoded.custody_token,
+                receiver_agent_id=agent_id,
+                receiver_is_lead=is_lead,
+                now=clock(),
+                logger=agent_logger,
+            )
+            if late_decision.action == "refuse_not_holder":
+                raise
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         # C16(2): requester closes its local delegated subtask on stop and treats any later
         # cancelled task.result as optional/idempotent without failing or dead-lettering.
         if is_cancelled_result:
@@ -9534,18 +9555,42 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         is_lessons_report = decoded.kind_type == "lessons" and decoded.lessons_envelope is not None
-        provenance = await asyncio.to_thread(
-            verify_report_or_question_holder,
-            team_custody_repo,
-            getattr(agent, "_schedule_store", None),
-            team_id=team_id,
-            task_id=decoded.task_id,
-            sender_agent_id=decoded.sender_agent_id,
-            receiver_agent_id=agent_id,
-            receiver_is_lead=is_lead,
-            require_lead_receiver=not is_lessons_report,
-            logger=agent_logger,
-        )
+        require_lead = not is_lessons_report
+        try:
+            provenance = await asyncio.to_thread(
+                verify_report_or_question_holder,
+                team_custody_repo,
+                getattr(agent, "_schedule_store", None),
+                team_id=team_id,
+                task_id=decoded.task_id,
+                sender_agent_id=decoded.sender_agent_id,
+                receiver_agent_id=agent_id,
+                receiver_is_lead=is_lead,
+                require_lead_receiver=require_lead,
+                logger=agent_logger,
+            )
+        except DeliveryRefused:
+            if require_lead and not is_lead:
+                raise
+            from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
+
+            late_decision = await asyncio.to_thread(
+                handle_requester_late_work_arrival,
+                work_ledger=bridge_holder[0]._work_ledger() if bridge_holder else None,
+                team_custody_repo=team_custody_repo,
+                team_id=team_id,
+                task_id=decoded.task_id,
+                sender_agent_id=decoded.sender_agent_id,
+                kind="task.report",
+                verified=verified,
+                receiver_agent_id=agent_id,
+                receiver_is_lead=is_lead,
+                now=clock(),
+                logger=agent_logger,
+            )
+            if late_decision.action == "refuse_not_holder":
+                raise
+            return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         if is_lessons_report and decoded.lessons_envelope is not None:
             handler = getattr(agent, "_handle_after_action_report", None)
             lessons_content = decoded.lessons_envelope.msg_content

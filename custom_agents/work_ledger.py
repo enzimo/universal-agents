@@ -849,6 +849,18 @@ class WorkLedger:
             max_event_seq=max_seq,
         )
 
+    def get_event_by_id(self, event_id: str) -> Optional[WorkLedgerEventRow]:
+        """Indexed O(1) lookup of one ledger event by ``event_id`` (C31)."""
+
+        return cast(
+            Optional[WorkLedgerEventRow],
+            self._repository.get_work_ledger_event_by_id(
+                team_id=self.team_id,
+                owner_agent_id=self.owner_agent_id,
+                event_id=event_id,
+            ),
+        )
+
     def list_events_since(
         self,
         *,

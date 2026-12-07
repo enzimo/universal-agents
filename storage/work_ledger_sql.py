@@ -2797,6 +2797,28 @@ def apply_work_ledger_changes_on_conn(
     )
 
 
+def get_ledger_event_by_id_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    event_id: str,
+) -> Optional[WorkLedgerEventRow]:
+    """Indexed O(1) lookup of one ``WorkLedger`` event by ``event_id`` (C31)."""
+
+    b = dialect.bind
+    row = conn.execute(
+        f"""
+        SELECT {_EVENT_COLS}
+        FROM agent_work_ledger_events
+        WHERE team_id = {b} AND owner_agent_id = {b} AND event_id = {b}
+        """,
+        (team_id, owner_agent_id, event_id),
+    ).fetchone()
+    return None if row is None else _row_to_event(row)
+
+
 def allocate_work_ledger_progress_sequence_on_conn(
     conn: Any,
     dialect: SqlDialect,
@@ -2897,6 +2919,7 @@ __all__ = [
     "ensure_work_ledger_schema",
     "format_short_label",
     "format_task_label",
+    "get_ledger_event_by_id_on_conn",
     "get_ledger_label_by_idempotency_on_conn",
     "get_ledger_label_by_record_id_on_conn",
     "get_ledger_label_on_conn",

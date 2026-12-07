@@ -97,6 +97,7 @@ from .work_ledger_sql import (
     close_work_ledger_tasks_on_conn,
     delete_work_ledger_for_owners_on_conn,
     ensure_work_ledger_schema,
+    get_ledger_event_by_id_on_conn,
     get_ledger_label_by_idempotency_on_conn,
     get_ledger_label_by_record_id_on_conn,
     get_ledger_label_on_conn,
@@ -438,6 +439,10 @@ class RuntimeStateRepository(Protocol):
         task_id: Optional[str] = None,
         open_only: bool = False,
     ) -> list[WorkLedgerWaitRow]: ...
+
+    def get_work_ledger_event_by_id(
+        self, *, team_id: str, owner_agent_id: str, event_id: str
+    ) -> Optional[WorkLedgerEventRow]: ...
 
     def list_work_ledger_events_since(
         self,
@@ -3477,6 +3482,18 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 task_id=task_id,
                 open_only=open_only,
+            )
+
+    def get_work_ledger_event_by_id(
+        self, *, team_id: str, owner_agent_id: str, event_id: str
+    ) -> Optional[WorkLedgerEventRow]:
+        with self._connect() as conn:
+            return get_ledger_event_by_id_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                event_id=event_id,
             )
 
     def list_work_ledger_events_since(

@@ -53,7 +53,9 @@ from storage.protocol1_replay_ledger import ReplayStatus
 from storage.team_custody_repository import (
     CustodyRequestRefused,
     CustodyStopResult,
+    LateWorkRecord,
     NewTaskCustodyRequest,
+    STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_REJECTED,
     STATE_WITHDRAWN,
@@ -78,6 +80,7 @@ from team_services.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
     decision_ahead_used_fact,
+    late_work_fact,
     normalize_fact_id,
     steering_seen_fact,
 )
@@ -1285,6 +1288,72 @@ class TeamCustodyService:
                     entries.append(fact_entry)
             return tuple(entries)
 
+        raw_causation = getattr(verified.frame, "causation_id", None)
+        primary_message_id = (
+            raw_causation.strip()
+            if isinstance(raw_causation, str) and raw_causation.strip()
+            else str(verified.frame.message_id)
+        )
+
+        def _build_former_holder_moved(
+            rec: TeamTaskCustodyRecord,
+            former_holder: str,
+            moved_seq: int,
+        ) -> NewDurableOutboxEntry:
+            outbox, installation = self._require_outbox_and_installation()
+            reason = (
+                "cancelled"
+                if rec.state == STATE_CANCELLED
+                else ("withdrawn" if rec.state == STATE_WITHDRAWN else "reassigned")
+            )
+            return outbox.prepare_entry(
+                kind="custody.moved",
+                team=self._team_id,
+                body={
+                    "task_id": rec.task_id,
+                    "custody_token": max(1, int(rec.custody_token)),
+                    "sequence": int(moved_seq),
+                    "reason": reason,
+                },
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "agent",
+                    "id": former_holder,
+                },
+                correlation={
+                    "task_id": rec.task_id,
+                    "former_holder": former_holder,
+                    "late_message_id": primary_message_id,
+                    "reason": reason,
+                },
+            )
+
+        def _build_late_work_fact(
+            rec: TeamTaskCustodyRecord,
+            late_rec: LateWorkRecord,
+        ) -> Sequence[NewDurableOutboxEntry]:
+            if (
+                rec.requester_target != "agent"
+                or not rec.requester_id
+                or rec.requester_id == late_rec.former_holder_agent_id
+            ):
+                return ()
+            outbox, installation = self._require_outbox_and_installation()
+            ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+            fact_entry = ledger_fact_pub.prepare_entry(
+                outbox,
+                installation=installation,
+                recipient_agent_id=rec.requester_id,
+                fact_id=normalize_fact_id("late_work", rec.task_id, late_rec.message_id),
+                task_id=rec.task_id,
+                fact=late_work_fact(
+                    former_holder=late_rec.former_holder_agent_id,
+                    message_id=late_rec.message_id,
+                ),
+            )
+            return (fact_entry,) if fact_entry is not None else ()
+
         result = await asyncio.to_thread(
             self._repository.record_task_result_copy,
             team_id=self._team_id,
@@ -1296,7 +1365,27 @@ class TeamCustodyService:
             now=now,
             replay_admission=delivery.admission,
             build_decision_ahead_forward_outbox=_build_forward_result_outbox,
+            primary_message_id=primary_message_id,
+            copy_message_id=verified.frame.message_id,
+            result_body=body,
+            build_former_holder_moved_outbox=_build_former_holder_moved,
+            build_late_work_fact_outbox=_build_late_work_fact,
         )
+        if result.late_work_recorded is not None:
+            await self._publish_entry_best_effort(result.outbox_entry)
+            for extra_entry in result.extra_outbox_entries:
+                await self._publish_entry_best_effort(extra_entry)
+            self._logger.info(
+                "Stored late task.result from former holder without auto-adopting and notified requester. "
+                "event=team_custody_late_work_recorded team=%s task_id=%s former_holder=%s "
+                "message_id=%s outcome_state=%s",
+                self._team_id,
+                task_id,
+                result.late_work_recorded.former_holder_agent_id,
+                result.late_work_recorded.message_id,
+                result.late_work_recorded.outcome_state,
+            )
+            return result.replay_status
         if result.refusal_code is not None:
             self._logger.warning(
                 "Refused task.result copy on work.team due to holder/custody mismatch. "
@@ -2201,8 +2290,27 @@ class TeamCustodyService:
             )
         return pruned
 
+    async def purge_expired_late_work(self, *, now: Optional[datetime] = None) -> tuple[int, int]:
+        """Prune expired late-work and former-holder rows past retention (A3, C05)."""
+
+        moment = now or self._clock()
+        late_pruned, former_pruned = await asyncio.to_thread(
+            self._repository.purge_expired_late_work,
+            team_id=self._team_id,
+            now=moment,
+        )
+        if late_pruned > 0 or former_pruned > 0:
+            self._logger.info(
+                "Pruned expired late-work and former-holder custody rows. "
+                "event=team_custody_late_work_pruned team=%s late_work=%d former_holders=%d",
+                self._team_id,
+                late_pruned,
+                former_pruned,
+            )
+        return late_pruned, former_pruned
+
     async def maintain(self) -> None:
-        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, pending withdrawals, and flush team view (C56, C39)."""
+        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, pending withdrawals, late-work retention, and flush team view (C56, C39, C05)."""
 
         now = self._clock()
         steps = (
@@ -2210,6 +2318,7 @@ class TeamCustodyService:
             ("sweep_dead_holder_stop_requested", self.sweep_dead_holder_stop_requested),
             ("close_finished_legacy_migrated_rows", self.close_finished_legacy_migrated_rows),
             ("prune_terminal_pending_access_withdrawals", self.prune_terminal_pending_access_withdrawals),
+            ("purge_expired_late_work", self.purge_expired_late_work),
             ("sync_pending_team_view", self.sync_pending_team_view),
         )
         for step_name, step_fn in steps:

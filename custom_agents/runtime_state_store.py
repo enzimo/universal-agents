@@ -724,6 +724,15 @@ class RuntimeStateStore:
             open_only=open_only,
         )
 
+    def get_work_ledger_event_by_id(
+        self, *, team_id: str, owner_agent_id: str, event_id: str
+    ) -> Optional[WorkLedgerEventRow]:
+        return self._repository.get_work_ledger_event_by_id(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            event_id=event_id,
+        )
+
     def list_work_ledger_events_since(
         self,
         *,

@@ -78,6 +78,7 @@ _RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _VALID_HELD_STATES = frozenset({"held", "outcome_unknown", "sent", "completed"})
 _PROTECTED_HELD_STATES = frozenset({"held", "outcome_unknown"})
 _NOTE_TEXT_MAX = 4000
+CUTOFF_DISCONNECT_GRACE_SECONDS = 30  # 3 host-record intervals (10s) so short NATS reconnect blips never fire cut-off deadlines (C32)
 
 CUSTODY_WINDOW_EXPIRED_HOLD_NOTE = (
     "This host's custody window has expired while cut off. Outward and irreversible "
@@ -302,18 +303,27 @@ def is_agent_host_cut_off(
     task_id: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> bool:
-    """Return ``True`` when ``agent`` is cut off based strictly on host connection state and custody window (C23, C28).
+    """Return ``True`` when ``agent`` has been genuinely cut off (C23, C28, C32).
 
+    Decides strictly from ``AgentProcessHost.is_connected`` (requiring ``last_host_record_at``
+    to be at least ``CUTOFF_DISCONNECT_GRACE_SECONDS`` old when present so brief NATS reconnect
+    blips never fire cut-off deadlines prematurely) and the task's custody window.
     Connected hosts with unrelated queued/pending_sign outbox rows are NOT treated as cut off.
     """
 
     if agent is None:
         return False
+    clock_fn = getattr(agent, "_clock", None)
+    moment = _utc(now) if now is not None else _utc(clock_fn() if callable(clock_fn) else utc_now())
     agent_host = getattr(agent, "_agent_host", None)
     if agent_host is not None and hasattr(agent_host, "is_connected"):
         if not bool(agent_host.is_connected):
-            return True
-    if task_id and is_task_custody_window_expired(agent, task_id, now=now):
+            last_record = parse_utc_opt(getattr(agent_host, "last_host_record_at", None))
+            if last_record is None:
+                return True
+            if (moment - last_record).total_seconds() >= CUTOFF_DISCONNECT_GRACE_SECONDS:
+                return True
+    if task_id and is_task_custody_window_expired(agent, task_id, now=moment):
         return True
     return False
 
@@ -958,11 +968,17 @@ class PendingReportRuntime:
             if callable(lister):
                 active_rows = lister(resolved_owner_scope, task_id)
                 if any(getattr(row, "kind", None) == "task.progress" for row in active_rows):
-                    self._ledger.allocate_progress_sequence(
+                    # C33: Still keep the local checkpoint fresh (content-hashed, no-op when unchanged)
+                    # and leave last_progress_at untouched so the very first pass after the queued row
+                    # drains on reconnect immediately emits fresh progress without waiting a full interval.
+                    await self.write_checkpoint(
                         task_id,
-                        custody_token=token,
-                        emitted_at=now_iso,
-                        bump_sequence=False,
+                        status=status,
+                        state=state,
+                        extra_state=extra_state,
+                        blobs=blobs,
+                        owner=owner,
+                        now=moment,
                         durable=durable,
                     )
                     return None
@@ -1431,17 +1447,18 @@ async def run_holder_cutoff_pass(
                 resolved_rule = (task.deadline_rule or resolve_cutoff_deadline_action(agent)).strip()
                 if resolved_rule not in VALID_CUTOFF_DEADLINE_ACTIONS:
                     resolved_rule = resolve_cutoff_deadline_action(agent)
+                # C31: Indexed O(1) lookup by deterministic event_id so crash-retry dedupe
+                # never misses even after >50 unrelated ledger events.
                 prior_seq: Optional[int] = None
                 if resolved_rule in {"partial_result", "stop"}:
-                    for ev in runtime.ledger.list_events_since(after_seq=0, limit=50, newest_first=True):
-                        if (
-                            ev.task_id == task.task_id
-                            and ev.kind == EVENT_CUTOFF_DEADLINE_TRIGGERED
-                            and ev.details.get("deadline_at") == task.deadline_at
-                            and isinstance(ev.details.get("sequence"), int)
-                        ):
-                            prior_seq = int(ev.details["sequence"])
-                            break
+                    trigger_event_id = (
+                        f"deadline_partial:{task.task_id}:{task.deadline_at}"
+                        if resolved_rule == "partial_result"
+                        else f"deadline_stop:{task.task_id}:{task.deadline_at}"
+                    )
+                    prior_ev = runtime.ledger.get_event_by_id(trigger_event_id)
+                    if prior_ev is not None and isinstance(prior_ev.details.get("sequence"), int):
+                        prior_seq = int(prior_ev.details["sequence"])
                 if prior_seq is not None:
                     next_result_seq = prior_seq
                 elif resolved_rule in {"partial_result", "stop"}:
@@ -1518,7 +1535,17 @@ async def _finalize_cutoff_deadline_stop(
     authority: Optional[Mapping[str, Any]],
     schedule_run: Any,
 ) -> None:
-    """Cancel any live turn, route through ``stop_task_execution`` + terminalization, and close ledger (C27)."""
+    """Publish the prepared cut-off deadline result idempotently, cancel any live turn via
+    ``stop_task_execution(send_response=False)``, and close the ledger row (C27, C31, C33).
+
+    Both ``partial_result`` and ``stop`` send their pre-validated ``TaskResultBody`` (carrying
+    the allocated monotonic ``sequence``) through ``send_prepared_task_result`` first so crash
+    retries always hit the exact wire idempotency key, then invoke ``stop_task_execution`` with
+    ``send_response=False`` to cancel any live turn, cascade to subtasks, and write the
+    ``TaskTerminalizationRecord`` for archiving. Note: for ``partial_result``, the local
+    ``TaskManager`` stop records ``CANCELLED`` while the wire ``task.result`` and ``WorkLedger``
+    record ``partial``.
+    """
 
     from custom_agents.control_runtime import stop_task_execution
     from custom_agents.turn_registry import running_turn_works
@@ -1535,34 +1562,17 @@ async def _finalize_cutoff_deadline_stop(
         task_info is not None
         and getattr(getattr(agent, "task_manager", None), "operations_runtime", None) is not None
     )
+    terminal_ledger_state = "partial" if dl_res.action == "partial_result" else "cancelled"
     try:
-        if dl_res.action == "partial_result":
-            send_prepared = getattr(bridge, "send_prepared_task_result", None)
-            if callable(send_prepared) and dl_res.task_result_body is not None:
-                await send_prepared(
-                    body=dl_res.task_result_body,
-                    reply_target=reply_target,
-                    reply_id=reply_id,
-                    authority=authority,
-                    schedule_run=schedule_run,
-                )
-            if has_stop_runtime:
-                await stop_task_execution(
-                    agent,
-                    task_info=task_info,
-                    reason=dl_res.reason,
-                    cascade_to_subtasks=True,
-                    command_id=command_id,
-                    send_response=False,
-                )
-            runtime.ledger.close_task(
-                task_id=task.task_id,
-                terminal_state="partial",
-                durable=True,
+        send_prepared = getattr(bridge, "send_prepared_task_result", None)
+        if callable(send_prepared) and dl_res.task_result_body is not None:
+            await send_prepared(
+                body=dl_res.task_result_body,
+                reply_target=reply_target,
+                reply_id=reply_id,
+                authority=authority,
+                schedule_run=schedule_run,
             )
-            return
-
-        # dl_res.action == "stop"
         if has_stop_runtime:
             await stop_task_execution(
                 agent,
@@ -1570,21 +1580,11 @@ async def _finalize_cutoff_deadline_stop(
                 reason=dl_res.reason,
                 cascade_to_subtasks=True,
                 command_id=command_id,
-                send_response=True,
+                send_response=False,
             )
-        else:
-            send_prepared = getattr(bridge, "send_prepared_task_result", None)
-            if callable(send_prepared) and dl_res.task_result_body is not None:
-                await send_prepared(
-                    body=dl_res.task_result_body,
-                    reply_target=reply_target,
-                    reply_id=reply_id,
-                    authority=authority,
-                    schedule_run=schedule_run,
-                )
         runtime.ledger.close_task(
             task_id=task.task_id,
-            terminal_state="cancelled",
+            terminal_state=terminal_ledger_state,
             durable=True,
         )
     finally:
@@ -1601,6 +1601,7 @@ async def _finalize_cutoff_deadline_stop(
 
 __all__ = [
     "CUSTODY_WINDOW_EXPIRED_HOLD_NOTE",
+    "CUTOFF_DISCONNECT_GRACE_SECONDS",
     "DeadlineEvaluationResult",
     "EVENT_ASSUMPTION_RECORDED",
     "EVENT_ASSUMPTION_REWORK_COMPLETED",

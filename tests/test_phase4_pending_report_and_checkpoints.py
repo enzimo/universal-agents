@@ -1213,7 +1213,7 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
     assert markers[0].steer_id == "steer_c23_1"
 
     # 3. Production run_holder_cutoff_pass emits checkpoint using team interval (120s) and does NOT fire
-    # cut-off deadline while connected (nc.is_connected=True), even with a stale pending_sign row in outbox (C28)!
+    # cut-off deadline while connected (nc.is_connected=True), even with a stale row in outbox (C28)!
     outbox.enqueue(
         kind="task.report",
         team=TEAM,
@@ -1229,6 +1229,7 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
         agent="researcher-2",
     )
     clock.advance(11 * 60)  # Past dl, still connected!
+    proc_host.host.last_host_record_at = clock.now
     pass1 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass1["checkpoints_emitted"] == 1
     assert pass1["deadline_actions"] == []
@@ -1237,16 +1238,25 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
 
     # Within team interval (60s < 120s) -> does not emit a second checkpoint yet.
     clock.advance(60)
+    proc_host.host.last_host_record_at = clock.now
     pass2 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass2["checkpoints_emitted"] == 0
 
     # At +120s -> emits next progress, but C29 content-hash dedupe reuses the exact same blob (still 1 blob put)!
     clock.advance(65)
+    proc_host.host.last_host_record_at = clock.now
     pass3 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass3["checkpoints_emitted"] == 1
     assert len(blobs.puts) == 1  # C29: unchanged content did NOT upload a second blob!
 
-    # 4. C27 + C28: Now host disconnects (nc.is_connected=False) while a LIVE turn is registered in turn_registry!
+    # 4. C32: Brief NATS reconnect blip (is_connected=False, last_host_record_at only 5s old) MUST NOT fire deadline!
+    nc_stub.is_connected = False
+    clock.advance(5)
+    blip_pass = await run_holder_cutoff_pass(agent, now=clock.now)
+    assert blip_pass["deadline_actions"] == []
+    assert ledger.get_task("sub_c23").is_open is True
+
+    # 5. C27 + C28 + C32: Disconnect lasts past 30s grace while a LIVE turn is registered in turn_registry!
     import asyncio as _asyncio
     from custom_agents.task_terminalization_runtime import finish_unarchived_terminal_tasks
     from custom_agents.turn_registry import end_turn, start_turn
@@ -1268,7 +1278,7 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
 
     turn_task = _asyncio.create_task(_live_worker_turn())
     await turn_started.wait()
-    nc_stub.is_connected = False
+    clock.advance(30)  # Now 35s since last_host_record_at >= CUTOFF_DISCONNECT_GRACE_SECONDS!
 
     pass4 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass4["deadline_actions"] == [{"task_id": "sub_c23", "action": "partial_result"}]
@@ -1466,6 +1476,180 @@ async def test_checkpoint_content_dedupe_and_cutoff_progress_coalescing_c29(tmp_
         if row.kind == "task.progress"
     ]
     assert len(active_progress) == 1
+
+    # C33: After reconnect drains the queued row, the VERY NEXT pass emits fresh progress immediately
+    # (last_progress_at was not pushed forward during coalescing)!
+    outbox._js = js  # type: ignore[assignment]
+    proc_host.host.nc.is_connected = True
+    proc_host.host.last_host_record_at = clock.now
+    assert await outbox.drain_once() == 1
+    res_after_reconnect = await run_holder_cutoff_pass(agent, now=clock.now)
+    assert res_after_reconnect["checkpoints_emitted"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cutoff_deadline_stop_branch_cancels_turn_archives_and_dedupes_after_60_events_c31(
+    tmp_path: Path,
+) -> None:
+    """C31: The 'stop' deadline branch publishes through send_prepared_task_result with the allocated
+    sequence, cancels the live turn via stop_task_execution, archives via sweep, and never publishes
+    a duplicate task.result on crash-retry even after >60 unrelated ledger events."""
+
+    import asyncio as _asyncio
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_agents.pending_report_runtime import run_holder_cutoff_pass
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_terminalization_runtime import finish_unarchived_terminal_tasks
+    from custom_agents.turn_registry import end_turn, start_turn
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+    from storage.work_ledger_sql import WorkLedgerChanges, WorkLedgerEventAppend
+
+    clock = _MutableClock()
+    store, ledger = _make_ledger(tmp_path, "c31_stop.db")
+    dl = BASE_TIME + timedelta(minutes=5)
+    ledger.register_task(
+        task_id="sub_c31",
+        root_task_id="root_c31",
+        parent_task_id="root_c31",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        deadline_at=format_timestamp(dl),
+        deadline_rule="stop",
+        durable=True,
+    )
+    tm = TaskManager(db_path=str(tmp_path / "c31_tm.db"))
+    tm.set_owner_identity("researcher-2", "researcher-2", TEAM, "Researcher")
+    tm.add_task(
+        Task(task_id="sub_c31", parent_task_id="root_c31", task_type=MessageMetaType.REQUEST, problem_statement="Stop me"),
+        MessageHeader(from_agent_id="lead", response_routing_key="lead"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="alice",
+    )
+    tm.update_main_task_state("sub_c31", ProgressState.IN_PROGRESS, format_timestamp(clock.now))
+    tm.get_task_info("sub_c31").custody_token = 3
+
+    outbox_repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c31_outbox.db")))
+    )
+    js = _RecordingJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=_worker_identity,
+        clock=clock,
+    )
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="researcher-2",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=cast(Any, SimpleNamespace()),
+        identity_provider=_worker_identity,
+        on_task_request=_noop,
+        runtime_state_store=store,
+        team_lead_id_provider=lambda: "lead",
+        clock=clock,
+    )
+    proc_host = object.__new__(AgentProcessHost)
+    proc_host.host = cast(Any, SimpleNamespace(last_host_record_at=BASE_TIME, nc=SimpleNamespace(is_connected=False)))
+    agent = SimpleNamespace(
+        id="researcher-2",
+        team_id=TEAM,
+        task_manager=tm,
+        _clock=clock,
+        _work_ledger=ledger,
+        _protocol1_work_bridge=bridge,
+        _agent_host=proc_host,
+        _stop_reasons_by_task_id={},
+        _running_turns={},
+        _finalize_conversation_turn=_noop,
+        _logger=SimpleNamespace(
+            info=lambda *a, **k: None,
+            warning=lambda *a, **k: None,
+            error=lambda *a, **k: None,
+            debug=lambda *a, **k: None,
+            exception=lambda *a, **k: None,
+        ),
+        paused=True,
+    )
+
+    turn_started = _asyncio.Event()
+    turn_cancelled = {"flag": False}
+
+    async def _live_turn() -> None:
+        with task_work("sub_c31"):
+            start_turn(agent, "sub_c31")
+            turn_started.set()
+            try:
+                await _asyncio.sleep(30.0)
+            except _asyncio.CancelledError:
+                turn_cancelled["flag"] = True
+                raise
+            finally:
+                end_turn(agent)
+
+    turn_task = _asyncio.create_task(_live_turn())
+    await turn_started.wait()
+
+    clock.advance(6 * 60)  # Past deadline and past 30s disconnect grace
+    res = await run_holder_cutoff_pass(agent, now=clock.now)
+    assert res["deadline_actions"] == [{"task_id": "sub_c31", "action": "stop"}]
+    with pytest.raises(_asyncio.CancelledError):
+        await turn_task
+    assert turn_cancelled["flag"] is True
+    assert ledger.get_task("sub_c31").is_open is False
+
+    await finish_unarchived_terminal_tasks(agent, now_ts=format_timestamp(clock.now))
+    assert tm.get_task_info("sub_c31") is None
+    assert tm.get_task_from_db("sub_c31") is not None
+
+    result_frames = [
+        json.loads(p.decode("utf-8"))
+        for _, p, _ in js.published
+        if json.loads(p.decode("utf-8")).get("kind") == "task.result"
+    ]
+    assert len(result_frames) == 2  # Exactly ONE cancelled task.result (copy + primary)
+    validated = TaskResultBody.model_validate(result_frames[-1]["body"])
+    assert validated.outcome.state == "cancelled"
+    assert validated.outcome.custody_token == 3
+    assert validated.outcome.reason == "stopped"
+
+    # Insert 65 unrelated events and simulate crash-retry (ledger row still open) -> ZERO duplicate result!
+    noise = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"c31_noise:{i}",
+            kind="noise",
+            effect="noise",
+            summary=f"Noise {i}",
+            now=format_timestamp(clock.now),
+        )
+        for i in range(65)
+    )
+    ledger.apply_changes(WorkLedgerChanges(events=noise), durable=False)
+    ledger.register_task(
+        task_id="sub_c31",
+        root_task_id="root_c31",
+        parent_task_id="root_c31",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        state="open",
+        deadline_at=format_timestamp(dl),
+        deadline_rule="stop",
+        durable=True,
+    )
+    before_retry = len(js.published)
+    await run_holder_cutoff_pass(agent, now=clock.now)
+    assert len(js.published) == before_retry
 
 
 @pytest.mark.asyncio

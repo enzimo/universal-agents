@@ -204,6 +204,15 @@ tools:
       decide_steering: write
       set_intent: write
 
+  - tool_id: fn:custody
+    provider: custody
+    display_name: Task custody and late work
+    description: Reassign a cut-off or overdue subtask to another agent or worker pool (optionally from its latest checkpoint) and adopt, merge, or drop late work from a former holder.
+    tool_sets: [team_lead_runtime]
+    functions:
+      reassign_subtask_custody: write
+      decide_late_work: write
+
   # Worker pools (owner's decision 2026-10-04): delegated tasks wait in their
   # worker type's shared queue and the runtime starts workers up to each pool
   # size. The team lead sees the queues and pools, sets pool sizes inside the
