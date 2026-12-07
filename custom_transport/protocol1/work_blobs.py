@@ -779,7 +779,9 @@ async def store_checkpoint_blob(
         )
     if not isinstance(payload, Mapping):
         raise ValueError("Checkpoint payload must be a mapping.")
-    encoded_bytes = json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded_bytes = json.dumps(
+        dict(payload), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
     if len(encoded_bytes) > MAX_CHECKPOINT_BLOB_BYTES:
         raise BlobTooLarge(
             f"Checkpoint payload ({len(encoded_bytes):,} bytes) exceeds {MAX_CHECKPOINT_BLOB_BYTES:,} bytes."

@@ -306,15 +306,30 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
         is True
     )
 
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+
+    tm = TaskManager(db_path=str(tmp_path / "d51_tm.db"))
+    tm.set_owner_identity("worker_1", "worker_1", TEAM, "Researcher")
+    tm.add_task(
+        Task(task_id="sub_d51", task_type=MessageMetaType.REQUEST, problem_statement="Local work"),
+        MessageHeader(from_agent_id="lead", response_routing_key="lead"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="alice",
+    )
+    tm.get_task_info("sub_d51").custody_window = dict(intermittent_window)
+
     reg = WorkerHoldRegistry(clock=clock)
     pending_runtime = PendingReportRuntime(ledger, clock=clock)
     agent = SimpleNamespace(
         id="worker_1",
+        task_manager=tm,
         _clock=clock,
         _worker_hold_registry=reg,
         _work_ledger=ledger,
         _pending_report_runtime=pending_runtime,
-        _custody_windows_by_task={"sub_d51": intermittent_window},
     )
 
     access_calls: list[str] = []
@@ -351,6 +366,7 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
             ("tu_held_del", "python_env", {"action": "delete", "env_name": "old"}),
             ("tu_held_unconf", "shell", {"command": "ls", "unconfined": True}),
             ("tu_held_http", "http_request", {"url": "https://example.com"}),
+            ("tu_held_stopq", "control_task_queue", {"action": "stop", "task_id": "sub_d51"}),
         ):
             ev_held = BeforeToolCallEvent(
                 agent=dummy_strands,
@@ -366,11 +382,11 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
 
         assert access_calls == ["publish_single_page_site"]  # Spy was NOT called -> zero one-time grants spent!
         wire_held = pending_runtime.wire_held_actions("sub_d51")
-        assert len(wire_held) == 6
+        assert len(wire_held) == 7
         assert all(h["state"] == "held" for h in wire_held)
-        assert len(reg.held_actions("sub_d51")) == 6
+        assert len(reg.held_actions("sub_d51")) == 7
 
-        # 3. C26: Local workspace writes, sandboxed no-network code, waits, and assumptions CONTINUE after window expiry!
+        # 3. C26 + C30: Local workspace writes, sandboxed offline code, waits, local pause, and assumptions CONTINUE!
         for tid_use, tname, tinput in (
             ("tu_local_read", "file_read", {"path": "notes.md"}),
             ("tu_local_write", "file_write", {"path": "draft.md", "content": "working draft"}),
@@ -378,6 +394,8 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
             ("tu_local_py", "python_env", {"action": "run", "code": "print(42)"}),
             ("tu_local_wait", "wait", {"minutes": 1}),
             ("tu_local_asm", "record_task_assumption", {"text": "Using Q3 numbers"}),
+            ("tu_local_listq", "list_task_queue", {}),
+            ("tu_local_pauseq", "control_task_queue", {"action": "pause", "task_id": "sub_d51"}),
         ):
             ev_local = BeforeToolCallEvent(
                 agent=dummy_strands,
@@ -395,9 +413,11 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
             "python_env",
             "wait",
             "record_task_assumption",
+            "list_task_queue",
+            "control_task_queue",
         ]
 
-    # 4. C26: Connected host (host_record window) driven by real AgentProcessHost.last_host_record_at!
+    # 4. C26 + C28: Connected host (host_record window) driven by real AgentProcessHost.last_host_record_at + TaskManager!
     ledger.register_task(
         task_id="sub_conn_d51",
         root_task_id="root_conn_d51",
@@ -406,9 +426,16 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
         person_ref="alice",
         durable=True,
     )
-    fake_host = SimpleNamespace(last_host_record_at=clock.now, is_connected=True)
-    agent._agent_host = fake_host
-    agent._custody_windows_by_task["sub_conn_d51"] = connected_window
+    tm.add_task(
+        Task(task_id="sub_conn_d51", task_type=MessageMetaType.REQUEST, problem_statement="Connected task"),
+        MessageHeader(from_agent_id="lead", response_routing_key="lead"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="alice",
+    )
+    tm.get_task_info("sub_conn_d51").custody_window = dict(connected_window)
+    proc_host = object.__new__(AgentProcessHost)
+    proc_host.host = cast(Any, SimpleNamespace(last_host_record_at=clock.now, nc=SimpleNamespace(is_connected=True)))
+    agent._agent_host = proc_host
     with task_work("sub_conn_d51"):
         # Fresh host record (10s old < 120s) -> outward tool allowed.
         clock.advance(10)
@@ -1113,6 +1140,14 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
         blob_store=blobs,
         clock=clock,
     )
+    from access_catalog.catalog import load_catalog
+    from custom_agents.agent_host import AgentProcessHost
+
+    assert load_catalog().resolve_function("record_task_assumption", {}).level is AccessLevel.WRITE
+
+    nc_stub = SimpleNamespace(is_connected=True)
+    proc_host = object.__new__(AgentProcessHost)
+    proc_host.host = cast(Any, SimpleNamespace(last_host_record_at=clock.now, nc=nc_stub))
     agent = SimpleNamespace(
         id="researcher-2",
         team_id=TEAM,
@@ -1121,7 +1156,11 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
         _clock=clock,
         _work_ledger=ledger,
         _protocol1_work_bridge=bridge,
-        _is_cut_off=False,
+        _agent_host=proc_host,
+        _stop_reasons_by_task_id={},
+        _running_turns={},
+        _finalize_conversation_turn=_noop,
+        _logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None, exception=lambda *a, **k: None),
         mid_turn_task_steering_enabled=True,
         paused=True,
     )
@@ -1174,7 +1213,21 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
     assert markers[0].steer_id == "steer_c23_1"
 
     # 3. Production run_holder_cutoff_pass emits checkpoint using team interval (120s) and does NOT fire
-    # cut-off deadline while connected (_is_cut_off=False), even after deadline_at!
+    # cut-off deadline while connected (nc.is_connected=True), even with a stale pending_sign row in outbox (C28)!
+    outbox.enqueue(
+        kind="task.report",
+        team=TEAM,
+        body={
+            "report_id": "rep_stale_c28",
+            "task_id": "sub_c23",
+            "sequence": 1,
+            "for_person": False,
+            "summary": "Queued note",
+            "kind": {"type": "notice", "text": "Queued note", "urgency": "normal"},
+        },
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+        agent="researcher-2",
+    )
     clock.advance(11 * 60)  # Past dl, still connected!
     pass1 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass1["checkpoints_emitted"] == 1
@@ -1187,29 +1240,76 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
     pass2 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass2["checkpoints_emitted"] == 0
 
-    # At +120s -> emits next checkpoint!
+    # At +120s -> emits next progress, but C29 content-hash dedupe reuses the exact same blob (still 1 blob put)!
     clock.advance(65)
     pass3 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass3["checkpoints_emitted"] == 1
+    assert len(blobs.puts) == 1  # C29: unchanged content did NOT upload a second blob!
 
-    # 4. Now host becomes cut off past deadline -> run_holder_cutoff_pass prepares and publishes
-    # typed partial_result through bridge.send_prepared_task_result and closes task!
-    agent._is_cut_off = True
+    # 4. C27 + C28: Now host disconnects (nc.is_connected=False) while a LIVE turn is registered in turn_registry!
+    import asyncio as _asyncio
+    from custom_agents.task_terminalization_runtime import finish_unarchived_terminal_tasks
+    from custom_agents.turn_registry import end_turn, start_turn
+
+    turn_started = _asyncio.Event()
+    turn_cancelled = {"flag": False}
+
+    async def _live_worker_turn() -> None:
+        with task_work("sub_c23"):
+            start_turn(agent, "sub_c23")
+            turn_started.set()
+            try:
+                await _asyncio.sleep(30.0)
+            except _asyncio.CancelledError:
+                turn_cancelled["flag"] = True
+                raise
+            finally:
+                end_turn(agent)
+
+    turn_task = _asyncio.create_task(_live_worker_turn())
+    await turn_started.wait()
+    nc_stub.is_connected = False
+
     pass4 = await run_holder_cutoff_pass(agent, now=clock.now)
     assert pass4["deadline_actions"] == [{"task_id": "sub_c23", "action": "partial_result"}]
+    with pytest.raises(_asyncio.CancelledError):
+        await turn_task
+    assert turn_cancelled["flag"] is True
     assert ledger.get_task("sub_c23").is_open is False
-    assert tm.get_task_info("sub_c23").state == ProgressState.PARTIAL
+
+    # Terminalization record was written and sweep archives the task cleanly!
+    await finish_unarchived_terminal_tasks(agent, now_ts=format_timestamp(clock.now))
+    assert tm.get_task_info("sub_c23") is None
+    assert tm.get_task_from_db("sub_c23") is not None
+
     result_frames = [
         json.loads(payload.decode("utf-8"))
         for _, payload, _ in js.published
         if json.loads(payload.decode("utf-8")).get("kind") == "task.result"
     ]
-    assert len(result_frames) >= 1
+    assert len(result_frames) == 2  # Exactly ONE task.result (copy + primary)!
     validated_result = TaskResultBody.model_validate(result_frames[-1]["body"])
     assert validated_result.outcome.state == "partial"
     assert validated_result.outcome.custody_token == 2
     assert "asm_q3_scope" in validated_result.outcome.missing
     assert validated_result.assumptions is not None and len(validated_result.assumptions) == 1
+
+    # C27 crash-between-send-and-close dedupe: re-open ledger row & re-run pass -> ZERO second task.result!
+    ledger.register_task(
+        task_id="sub_c23",
+        root_task_id="root_c23",
+        parent_task_id="root_c23",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        state="open",
+        deadline_at=format_timestamp(dl),
+        durable=True,
+    )
+    published_before_retry = len(js.published)
+    await run_holder_cutoff_pass(agent, now=clock.now)
+    assert len(js.published) == published_before_retry  # Deterministic cutoff_idem_key prevented duplicate send!
 
 
 @pytest.mark.asyncio
@@ -1249,11 +1349,24 @@ async def test_connected_host_record_publish_feeds_last_host_record_at_c26(tmp_p
     assert written == [("host", "worker-host-1")]
     assert proc_host.last_host_record_at == BASE_TIME
 
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+
+    tm = TaskManager(db_path=str(tmp_path / "c26_host_tm.db"))
+    tm.set_owner_identity("worker_1", "worker_1", TEAM, "Researcher")
+    tm.add_task(
+        Task(task_id="sub_h", task_type=MessageMetaType.REQUEST, problem_statement="Host window task"),
+        MessageHeader(from_agent_id="lead", response_routing_key="lead"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="alice",
+    )
+    tm.get_task_info("sub_h").custody_window = {"renewed_by": "host_record", "seconds": 120}
     agent = SimpleNamespace(
         id="worker_1",
+        task_manager=tm,
         _clock=clock,
         _agent_host=proc_host,
-        _custody_windows_by_task={"sub_h": {"renewed_by": "host_record", "seconds": 120}},
     )
     clock.advance(60)
     assert is_task_custody_window_expired(agent, "sub_h", now=clock.now) is False
@@ -1263,3 +1376,205 @@ async def test_connected_host_record_publish_feeds_last_host_record_at_c26(tmp_p
     await msg_host._publish("active")
     assert proc_host.last_host_record_at == clock.now
     assert is_task_custody_window_expired(agent, "sub_h", now=clock.now) is False
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_content_dedupe_and_cutoff_progress_coalescing_c29(tmp_path: Path) -> None:
+    """C29: Ten unchanged periodic passes upload only 1 UA1_BLOBS checkpoint; one simulated hour
+    cut off leaves at most 1 active task.progress outbox row for the task."""
+
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_agents.pending_report_runtime import EVENT_CHECKPOINT_RECORDED, run_holder_cutoff_pass
+
+    clock = _MutableClock()
+    store, ledger = _make_ledger(tmp_path, "c29_dedupe.db")
+    ledger.register_task(
+        task_id="sub_c29",
+        root_task_id="root_c29",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        durable=True,
+    )
+
+    blobs = _MemoryBlobStore()
+    outbox_repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c29_outbox.db")))
+    )
+    js = _RecordingJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=_worker_identity,
+        clock=clock,
+    )
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="researcher-2",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=cast(Any, SimpleNamespace()),
+        identity_provider=_worker_identity,
+        on_task_request=_noop,
+        runtime_state_store=store,
+        team_lead_id_provider=lambda: "lead",
+        blob_store=blobs,
+        clock=clock,
+    )
+    proc_host = object.__new__(AgentProcessHost)
+    proc_host.host = cast(Any, SimpleNamespace(last_host_record_at=clock.now, nc=SimpleNamespace(is_connected=True)))
+    agent = SimpleNamespace(
+        id="researcher-2",
+        team_id=TEAM,
+        team_settings={"checkpoint_interval_seconds": 300},
+        _clock=clock,
+        _work_ledger=ledger,
+        _protocol1_work_bridge=bridge,
+        _agent_host=proc_host,
+    )
+
+    # 1. Ten unchanged passes while connected -> ONLY 1 blob upload and 1 checkpoint_recorded event!
+    for _ in range(10):
+        await run_holder_cutoff_pass(agent, now=clock.now)
+        clock.advance(305)
+    assert len(blobs.puts) == 1
+    ckpt_events = [
+        ev for ev in ledger.list_events_since(after_seq=0, limit=200) if ev.kind == EVENT_CHECKPOINT_RECORDED
+    ]
+    assert len(ckpt_events) == 1
+
+    # 2. One simulated hour (12 intervals of 300s) cut off (JetStream rejects publish so outbox stays pending)
+    # -> AT MOST 1 active task.progress row queued in protocol1_durable_outbox!
+    class _OfflineJetStream:
+        async def publish(self, *_a: Any, **_k: Any) -> Any:
+            raise ConnectionError("nats link severed")
+
+    outbox._js = _OfflineJetStream()  # type: ignore[assignment]
+    proc_host.host.nc.is_connected = False
+    for _ in range(12):
+        await run_holder_cutoff_pass(agent, now=clock.now)
+        clock.advance(305)
+    active_progress = [
+        row
+        for row in outbox_repo.list_active_for_task(f"host:{TEAM}:worker-host-1", "sub_c29")
+        if row.kind == "task.progress"
+    ]
+    assert len(active_progress) == 1
+
+
+@pytest.mark.asyncio
+async def test_steering_rework_storage_failure_does_not_abort_hold_release_or_steering_seen_c30(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C30: A transient storage failure in mark_steering_corrected_assumptions logs a warning but
+    never aborts hold release or steering_seen delivery."""
+
+    import custom_agents.pending_report_runtime as pr_mod
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+
+    register_protocol1_steering_hooks()
+    clock = _MutableClock()
+    tm = TaskManager(db_path=str(tmp_path / "c30_tm.db"))
+    tm.set_owner_identity("researcher-2", "researcher-2", TEAM, "Researcher")
+    tm.add_task(
+        Task(
+            task_id="sub_c30",
+            parent_task_id="root_c30",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Work",
+        ),
+        MessageHeader(from_agent_id="lead", response_routing_key="lead"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="alice",
+    )
+    tm.update_main_task_state("sub_c30", ProgressState.IN_PROGRESS, format_timestamp(clock.now))
+    tm.get_task_info("sub_c30").custody_token = 1
+
+    outbox_repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c30_outbox.db")))
+    )
+    js = _RecordingJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=_worker_identity,
+        clock=clock,
+    )
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="researcher-2",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=cast(Any, SimpleNamespace()),
+        identity_provider=_worker_identity,
+        on_task_request=_noop,
+        team_lead_id_provider=lambda: "lead",
+        clock=clock,
+    )
+    reg = WorkerHoldRegistry(clock=clock)
+    reg.apply_hold(
+        task_id="sub_c30",
+        steer_id="hold_c30",
+        person_steering_id="ps_c30",
+        issued_at=clock.now,
+        expires_at=clock.now + timedelta(seconds=60),
+    )
+    agent = SimpleNamespace(
+        id="researcher-2",
+        team_id=TEAM,
+        task_manager=tm,
+        _clock=clock,
+        _worker_hold_registry=reg,
+        _protocol1_work_bridge=bridge,
+        mid_turn_task_steering_enabled=True,
+        paused=True,
+    )
+
+    def _boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("simulated sqlite busy")
+
+    monkeypatch.setattr(pr_mod, "mark_steering_corrected_assumptions", _boom)
+    decoded = DecodedTaskSteer(
+        task_id="sub_c30",
+        steer_id="steer_c30_ok",
+        person_steering_id="ps_c30",
+        action_type="guidance",
+        guidance_source="lead",
+        guidance_text="Correct asm_1: proceed with updated numbers.",
+        attachments=(),
+        replied_message=None,
+        sender_agent_id="lead",
+        sender_runtime="lead-host-1",
+        sender_is_team_services=False,
+        sender_is_lead=True,
+        expires_at=clock.now + timedelta(minutes=5),
+        issued_at=clock.now,
+    )
+    outcome = await apply_protocol1_task_steer(
+        agent,
+        task_info=tm.get_task_info("sub_c30"),
+        decoded=decoded,
+        blob_store=None,
+    )
+    assert outcome == "guidance_applied"
+    assert reg.is_actively_held("sub_c30") is False
+    assert any(
+        json.loads(p.decode("utf-8")).get("body", {}).get("steering_seen") == "steer_c30_ok"
+        for _, p, _ in js.published
+    )

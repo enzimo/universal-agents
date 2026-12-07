@@ -907,9 +907,10 @@ class WorkLedger:
         *,
         custody_token: int,
         emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
         durable: bool = True,
     ) -> int:
-        """Atomically allocate the single durable holder sequence for ``task_id`` (C25)."""
+        """Atomically allocate the single durable holder sequence for ``task_id`` (C25, C29)."""
 
         return int(
             self._repository.allocate_work_ledger_progress_sequence(
@@ -918,6 +919,7 @@ class WorkLedger:
                 task_id=task_id,
                 custody_token=custody_token,
                 emitted_at=emitted_at,
+                bump_sequence=bump_sequence,
                 durable=durable,
             )
         )

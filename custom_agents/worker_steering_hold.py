@@ -331,12 +331,12 @@ _CUSTODY_WINDOW_ALLOWED_LOCAL_TOOL_IDS = frozenset(
         "fn:execution_plan",
         "fn:solution_variations",
         "fn:skills",
-        "fn:task_queue",
         "fn:tool_loading",
     }
 )
 _CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS = frozenset({"code:shell", "code:python"})
 _CUSTODY_WINDOW_HELD_PYTHON_ACTIONS = frozenset({"install", "delete"})
+_CUSTODY_WINDOW_ALLOWED_TASK_QUEUE_ACTIONS = frozenset({"pause", "resume"})
 
 
 def is_custody_window_held_tool(
@@ -347,13 +347,14 @@ def is_custody_window_held_tool(
     selected_tool: Any = None,
     _depth: int = 0,
 ) -> bool:
-    """Return ``True`` when ``tool_name`` must be held after custody-window expiry (Decision 51, C26).
+    """Return ``True`` when ``tool_name`` must be held after custody-window expiry (Decision 51, C26, C30).
 
     Per 11A.10, after the custody window passes the holder keeps working locally (workspace
-    reads/writes, sandboxed no-network code, local waits, assumption/ledger notes) while
-    holding actions that reach outside the team or cannot be undone (broker/HTTP/CLI/MCP
-    calls, publishing, external messaging, web research, unconfined code, package installs,
-    delegation, and deletes).
+    reads/writes, sandboxed offline code with network access stripped by ``code_access``,
+    local waits, assumption/ledger notes, and local pause/resume) while holding actions that
+    reach outside the team or cannot be undone (broker/HTTP/CLI/MCP calls, publishing,
+    external messaging, web research, unconfined code, package installs, tool-level deletes,
+    ``control_task_queue(action='stop')``, and delegation).
     """
 
     if isinstance(selected_tool, StructuredOutputTool):
@@ -385,6 +386,13 @@ def is_custody_window_held_tool(
     except Exception:  # noqa: BLE001 - fail closed if catalog resolution fails
         return True
     if resolution.level is AccessLevel.FULL:
+        return True
+    if resolution.tool_id == "fn:task_queue":
+        if cleaned_name == "list_task_queue":
+            return False
+        if cleaned_name == "control_task_queue":
+            action = str(args_dict.get("action") or "").strip().lower()
+            return action not in _CUSTODY_WINDOW_ALLOWED_TASK_QUEUE_ACTIONS
         return True
     if resolution.tool_id in _CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS:
         if bool(args_dict.get("unconfined")):

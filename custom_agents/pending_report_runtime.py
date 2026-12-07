@@ -28,6 +28,7 @@ Implements Phase 4 Section 11A.10 holder-side invariants on top of ``WorkLedger`
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -51,9 +52,10 @@ from custom_agents.work_ledger import (
     work_ledger_for_agent,
 )
 from custom_messages.enums import ProgressState
+from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import TaskResultBody
-from custom_transport.protocol1.blobs import BlobError, BlobOwner
+from custom_transport.protocol1.blobs import BlobError, BlobOwner, sha256_unpadded
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.work_blobs import store_checkpoint_blob
@@ -248,34 +250,28 @@ def is_custody_window_expired(
 def _resolve_task_custody_window_and_host_timing(
     agent: Any,
     task_id: str,
-) -> tuple[Optional[Mapping[str, Any]], Optional[datetime], Optional[datetime]]:
-    custody_window: Optional[Mapping[str, Any]] = None
-    override_map = getattr(agent, "_custody_windows_by_task", None)
-    if isinstance(override_map, Mapping):
-        cand = override_map.get(task_id)
-        if isinstance(cand, Mapping):
-            custody_window = cand
-    if custody_window is None:
-        manager = getattr(agent, "task_manager", None)
-        getter = getattr(manager, "get_task_info", None) if manager is not None else None
-        if callable(getter):
-            try:
-                info = getter(task_id)
-            except Exception:  # noqa: BLE001 - best-effort lookup on hook path
-                info = None
-            raw_window = getattr(info, "custody_window", None) if info is not None else None
-            if isinstance(raw_window, Mapping):
-                custody_window = raw_window
+) -> tuple[Optional[Mapping[str, Any]], Optional[datetime]]:
+    """Read ``custody_window`` from ``TaskManager`` and ``last_host_record_at`` from ``AgentProcessHost`` (C28)."""
 
-    last_host_record_at: Optional[datetime] = parse_utc_opt(getattr(agent, "_last_host_record_at", None))
-    disconnected_since: Optional[datetime] = parse_utc_opt(getattr(agent, "_disconnected_since", None))
+    custody_window: Optional[Mapping[str, Any]] = None
+    manager = getattr(agent, "task_manager", None)
+    getter = getattr(manager, "get_task_info", None) if manager is not None else None
+    if callable(getter):
+        try:
+            info = getter(task_id)
+        except Exception:  # noqa: BLE001 - best-effort lookup on hook path
+            info = None
+        raw_window = getattr(info, "custody_window", None) if info is not None else None
+        if isinstance(raw_window, Mapping):
+            custody_window = raw_window
+
     agent_host = getattr(agent, "_agent_host", None)
-    if agent_host is not None:
-        if last_host_record_at is None:
-            last_host_record_at = parse_utc_opt(getattr(agent_host, "last_host_record_at", None))
-        if disconnected_since is None:
-            disconnected_since = parse_utc_opt(getattr(agent_host, "disconnected_since", None))
-    return custody_window, last_host_record_at, disconnected_since
+    last_host_record_at: Optional[datetime] = (
+        parse_utc_opt(getattr(agent_host, "last_host_record_at", None))
+        if agent_host is not None
+        else None
+    )
+    return custody_window, last_host_record_at
 
 
 def is_task_custody_window_expired(
@@ -284,13 +280,11 @@ def is_task_custody_window_expired(
     *,
     now: Optional[datetime] = None,
 ) -> bool:
-    """Return ``True`` when ``task_id`` on ``agent`` has passed its custody window (Decision 51, C26)."""
+    """Return ``True`` when ``task_id`` on ``agent`` has passed its custody window (Decision 51, C26, C28)."""
 
     if agent is None or not task_id:
         return False
-    custody_window, last_host_record_at, disconnected_since = (
-        _resolve_task_custody_window_and_host_timing(agent, task_id)
-    )
+    custody_window, last_host_record_at = _resolve_task_custody_window_and_host_timing(agent, task_id)
     if custody_window is None:
         return False
     clock_fn = getattr(agent, "_clock", None)
@@ -299,7 +293,6 @@ def is_task_custody_window_expired(
         custody_window,
         now=moment,
         last_host_record_at=last_host_record_at,
-        disconnected_since=disconnected_since,
     )
 
 
@@ -309,30 +302,19 @@ def is_agent_host_cut_off(
     task_id: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> bool:
-    """Return ``True`` when ``agent`` is currently cut off from NATS / team services (C23)."""
+    """Return ``True`` when ``agent`` is cut off based strictly on host connection state and custody window (C23, C28).
+
+    Connected hosts with unrelated queued/pending_sign outbox rows are NOT treated as cut off.
+    """
 
     if agent is None:
         return False
-    explicit = getattr(agent, "_is_cut_off", None)
-    if isinstance(explicit, bool):
-        return explicit
     agent_host = getattr(agent, "_agent_host", None)
-    if agent_host is not None:
-        if hasattr(agent_host, "is_connected") and not bool(agent_host.is_connected):
+    if agent_host is not None and hasattr(agent_host, "is_connected"):
+        if not bool(agent_host.is_connected):
             return True
     if task_id and is_task_custody_window_expired(agent, task_id, now=now):
         return True
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    outbox = getattr(bridge, "_outbox", None) if bridge is not None else None
-    repo = getattr(outbox, "repository", None) if outbox is not None else None
-    owner_scope = getattr(outbox, "owner_scope", None) if outbox is not None else None
-    if repo is not None and owner_scope:
-        if task_id and callable(getattr(repo, "list_active_for_task", None)):
-            if len(repo.list_active_for_task(owner_scope, task_id, limit=1)) > 0:
-                return True
-        elif callable(getattr(repo, "count_pending", None)):
-            if int(repo.count_pending(owner_scope)) > 0:
-                return True
     return False
 
 
@@ -849,11 +831,12 @@ class PendingReportRuntime:
             for m in self.list_rework_markers(task_id)
         ]
         resolved_summary = (summary or status or task.history_summary or state).strip()[:SHORT_TEXT_MAX]
+        # C29: Deterministic content-addressed payload without volatile recorded_at so unchanged
+        # checkpoints reuse the existing checkpoint_ref with zero blob uploads or ledger churn.
         payload: dict[str, Any] = {
             "schema_version": 1,
             "task_id": task.task_id,
             "root_task_id": task.root_task_id,
-            "recorded_at": now_iso,
             "status": (status or state).strip()[:SHORT_TEXT_MAX],
             "state": state,
             "intent_version": task.intent_version,
@@ -864,6 +847,16 @@ class PendingReportRuntime:
         }
         if extra_state:
             payload["extra_state"] = dict(extra_state)
+
+        canonical_bytes = json.dumps(
+            payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        content_sha256 = sha256_unpadded(canonical_bytes)
+        if (
+            isinstance(task.checkpoint_ref, Mapping)
+            and str(task.checkpoint_ref.get("sha256") or "") == content_sha256
+        ):
+            return dict(task.checkpoint_ref)
 
         new_ref: Optional[dict[str, Any]] = None
         if blobs is not None and owner is not None:
@@ -885,9 +878,14 @@ class PendingReportRuntime:
 
         with self._lock:
             fresh_task = self._require_task(task_id)
+            if (
+                new_ref is None
+                and (fresh_task.history_summary or "") == resolved_summary
+            ):
+                return dict(fresh_task.checkpoint_ref) if isinstance(fresh_task.checkpoint_ref, Mapping) else None
             effective_ref = new_ref if new_ref is not None else fresh_task.checkpoint_ref
             event = WorkLedgerEventAppend(
-                event_id=f"ckpt:{task_id}:{uuid.uuid4().hex[:10]}",
+                event_id=f"ckpt:{task_id}:{content_sha256[:12]}:{uuid.uuid4().hex[:6]}",
                 kind=EVENT_CHECKPOINT_RECORDED,
                 effect="checkpoint_recorded",
                 summary=f"Checkpoint saved: {resolved_summary[:120]}",
@@ -926,12 +924,14 @@ class PendingReportRuntime:
         checkpoint_interval_seconds: Optional[int] = None,
         blobs: Optional[BlobStore] = None,
         owner: Optional[BlobOwner] = None,
+        outbox_repository: Any = None,
+        owner_scope: Optional[str] = None,
         extra_state: Optional[Mapping[str, Any]] = None,
         now: Optional[datetime] = None,
         force: bool = False,
         durable: bool = True,
     ) -> Optional[int]:
-        """Emit a monotonic ``task.progress`` checkpoint when ``checkpoint_interval_seconds`` has elapsed (C23, C25)."""
+        """Emit a monotonic ``task.progress`` checkpoint when ``checkpoint_interval_seconds`` has elapsed (C23, C25, C29)."""
 
         moment = _utc(now) if now is not None else _utc(self._clock())
         now_iso = format_timestamp(moment)
@@ -941,6 +941,31 @@ class PendingReportRuntime:
         if not force and last_at is not None:
             if (moment - last_at).total_seconds() < interval:
                 return None
+
+        token = max(1, int(custody_token))
+        # C29: Coalesce periodic progress while an unsent task.progress row for this task is
+        # already queued in the outbox (e.g., while cut off) so outbox rows do not accumulate.
+        resolved_outbox_repo = outbox_repository
+        resolved_owner_scope = owner_scope
+        if resolved_outbox_repo is None and agent is not None:
+            bridge = getattr(agent, "_protocol1_work_bridge", None)
+            outbox = getattr(bridge, "_outbox", None) if bridge is not None else None
+            if outbox is not None:
+                resolved_outbox_repo = getattr(outbox, "repository", None)
+                resolved_owner_scope = getattr(outbox, "owner_scope", None)
+        if not force and resolved_outbox_repo is not None and resolved_owner_scope:
+            lister = getattr(resolved_outbox_repo, "list_active_for_task", None)
+            if callable(lister):
+                active_rows = lister(resolved_owner_scope, task_id)
+                if any(getattr(row, "kind", None) == "task.progress" for row in active_rows):
+                    self._ledger.allocate_progress_sequence(
+                        task_id,
+                        custody_token=token,
+                        emitted_at=now_iso,
+                        bump_sequence=False,
+                        durable=durable,
+                    )
+                    return None
 
         checkpoint_ref = await self.write_checkpoint(
             task_id,
@@ -952,7 +977,6 @@ class PendingReportRuntime:
             now=moment,
             durable=durable,
         )
-        token = max(1, int(custody_token))
         next_seq = self._ledger.allocate_progress_sequence(
             task_id,
             custody_token=token,
@@ -1096,7 +1120,12 @@ class PendingReportRuntime:
                 task_id=task.task_id,
                 root_task_id=task.root_task_id,
                 person_ref=task.person_ref,
-                details={"rule": "stop", "deadline_at": task.deadline_at},
+                details={
+                    "rule": "stop",
+                    "deadline_at": task.deadline_at,
+                    "sequence": seq,
+                    "custody_token": token,
+                },
                 now=now_iso,
             )
             self._ledger.apply_changes(WorkLedgerChanges(events=(event,)), durable=durable)
@@ -1149,7 +1178,12 @@ class PendingReportRuntime:
             task_id=task.task_id,
             root_task_id=task.root_task_id,
             person_ref=task.person_ref,
-            details={"rule": "partial_result", "deadline_at": task.deadline_at},
+            details={
+                "rule": "partial_result",
+                "deadline_at": task.deadline_at,
+                "sequence": seq,
+                "custody_token": token,
+            },
             now=now_iso,
         )
         self._ledger.apply_changes(WorkLedgerChanges(events=(event,)), durable=durable)
@@ -1372,6 +1406,13 @@ async def run_holder_cutoff_pass(
         gw = getattr(getattr(task_info, "meta", None), "gateway_context", None) if task_info is not None else None
         delivery_ref = getattr(gw, "delivery_ref", None) if gw is not None else None
         conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None) if task_info is not None else None
+        raw_token = getattr(gw, "task_context", None) if gw is not None else None
+        authority = (
+            raw_token.model_dump(mode="json", exclude_none=True)
+            if isinstance(raw_token, AuthorityTokenRecord)
+            else None
+        )
+        schedule_run = getattr(gw, "schedule_run", None) if gw is not None else None
         steering_seen: Optional[str] = None
         if task_info is not None and getattr(getattr(task_info, "task", None), "execution_history", None):
             for entry in reversed(task_info.task.execution_history):
@@ -1390,16 +1431,28 @@ async def run_holder_cutoff_pass(
                 resolved_rule = (task.deadline_rule or resolve_cutoff_deadline_action(agent)).strip()
                 if resolved_rule not in VALID_CUTOFF_DEADLINE_ACTIONS:
                     resolved_rule = resolve_cutoff_deadline_action(agent)
-                next_result_seq = (
-                    runtime.ledger.allocate_progress_sequence(
+                prior_seq: Optional[int] = None
+                if resolved_rule in {"partial_result", "stop"}:
+                    for ev in runtime.ledger.list_events_since(after_seq=0, limit=50, newest_first=True):
+                        if (
+                            ev.task_id == task.task_id
+                            and ev.kind == EVENT_CUTOFF_DEADLINE_TRIGGERED
+                            and ev.details.get("deadline_at") == task.deadline_at
+                            and isinstance(ev.details.get("sequence"), int)
+                        ):
+                            prior_seq = int(ev.details["sequence"])
+                            break
+                if prior_seq is not None:
+                    next_result_seq = prior_seq
+                elif resolved_rule in {"partial_result", "stop"}:
+                    next_result_seq = runtime.ledger.allocate_progress_sequence(
                         task.task_id,
                         custody_token=custody_token,
                         emitted_at=format_timestamp(moment),
                         durable=True,
                     )
-                    if resolved_rule in {"partial_result", "stop"}
-                    else max(1, task.progress_sequence + 1)
-                )
+                else:
+                    next_result_seq = max(1, task.progress_sequence)
                 dl_res = runtime.evaluate_cutoff_deadline(
                     task.task_id,
                     now=moment,
@@ -1415,25 +1468,18 @@ async def run_holder_cutoff_pass(
                 if dl_res.action != "none":
                     summary["deadline_actions"].append({"task_id": task.task_id, "action": dl_res.action})
                 if dl_res.should_stop_work and dl_res.task_result_body is not None:
-                    send_prepared = getattr(bridge, "send_prepared_task_result", None)
-                    if callable(send_prepared):
-                        await send_prepared(
-                            body=dl_res.task_result_body,
-                            reply_target=req_target,
-                            reply_id=req_id,
-                        )
-                    terminal_state = (
-                        ProgressState.PARTIAL if dl_res.action == "partial_result" else ProgressState.CANCELLED
+                    await _finalize_cutoff_deadline_stop(
+                        agent,
+                        bridge=bridge,
+                        runtime=runtime,
+                        task=task,
+                        task_info=task_info,
+                        dl_res=dl_res,
+                        reply_target=req_target,
+                        reply_id=req_id,
+                        authority=authority,
+                        schedule_run=schedule_run,
                     )
-                    runtime.ledger.close_task(
-                        task_id=task.task_id,
-                        terminal_state="partial" if dl_res.action == "partial_result" else "cancelled",
-                        durable=True,
-                    )
-                    manager = getattr(agent, "task_manager", None)
-                    updater = getattr(manager, "update_main_task_state", None) if manager is not None else None
-                    if callable(updater) and task_info is not None:
-                        updater(task.task_id, terminal_state, format_timestamp(moment))
                     continue
 
         # 2. Emit periodic task.progress checkpoint when interval has elapsed.
@@ -1457,6 +1503,100 @@ async def run_holder_cutoff_pass(
                 summary["checkpoints_emitted"] += 1
 
     return summary
+
+
+async def _finalize_cutoff_deadline_stop(
+    agent: Any,
+    *,
+    bridge: Any,
+    runtime: PendingReportRuntime,
+    task: WorkLedgerTaskRow,
+    task_info: Any,
+    dl_res: DeadlineEvaluationResult,
+    reply_target: str,
+    reply_id: str,
+    authority: Optional[Mapping[str, Any]],
+    schedule_run: Any,
+) -> None:
+    """Cancel any live turn, route through ``stop_task_execution`` + terminalization, and close ledger (C27)."""
+
+    from custom_agents.control_runtime import stop_task_execution
+    from custom_agents.turn_registry import running_turn_works
+
+    command_id = f"cutoff_deadline:{task.task_id}:{task.deadline_at}"
+    stop_reasons = getattr(agent, "_stop_reasons_by_task_id", None)
+    if isinstance(stop_reasons, dict):
+        stop_reasons[task.task_id] = dl_res.reason
+    hold_registry = getattr(agent, "_worker_hold_registry", None)
+    if hold_registry is not None and callable(getattr(hold_registry, "mark_stopped", None)):
+        hold_registry.mark_stopped(task.task_id)
+
+    has_stop_runtime = (
+        task_info is not None
+        and getattr(getattr(agent, "task_manager", None), "operations_runtime", None) is not None
+    )
+    try:
+        if dl_res.action == "partial_result":
+            send_prepared = getattr(bridge, "send_prepared_task_result", None)
+            if callable(send_prepared) and dl_res.task_result_body is not None:
+                await send_prepared(
+                    body=dl_res.task_result_body,
+                    reply_target=reply_target,
+                    reply_id=reply_id,
+                    authority=authority,
+                    schedule_run=schedule_run,
+                )
+            if has_stop_runtime:
+                await stop_task_execution(
+                    agent,
+                    task_info=task_info,
+                    reason=dl_res.reason,
+                    cascade_to_subtasks=True,
+                    command_id=command_id,
+                    send_response=False,
+                )
+            runtime.ledger.close_task(
+                task_id=task.task_id,
+                terminal_state="partial",
+                durable=True,
+            )
+            return
+
+        # dl_res.action == "stop"
+        if has_stop_runtime:
+            await stop_task_execution(
+                agent,
+                task_info=task_info,
+                reason=dl_res.reason,
+                cascade_to_subtasks=True,
+                command_id=command_id,
+                send_response=True,
+            )
+        else:
+            send_prepared = getattr(bridge, "send_prepared_task_result", None)
+            if callable(send_prepared) and dl_res.task_result_body is not None:
+                await send_prepared(
+                    body=dl_res.task_result_body,
+                    reply_target=reply_target,
+                    reply_id=reply_id,
+                    authority=authority,
+                    schedule_run=schedule_run,
+                )
+        runtime.ledger.close_task(
+            task_id=task.task_id,
+            terminal_state="cancelled",
+            durable=True,
+        )
+    finally:
+        if isinstance(stop_reasons, dict):
+            still_running = any(
+                work.task_id == task.task_id
+                and work.turn_owner is not None
+                and not work.turn_owner.done()
+                for work in running_turn_works(agent)
+            )
+            if not still_running:
+                stop_reasons.pop(task.task_id, None)
 
 
 __all__ = [

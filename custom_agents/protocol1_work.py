@@ -4946,8 +4946,10 @@ class AgentProtocol1WorkBridge:
         body: Mapping[str, Any],
         reply_target: str,
         reply_id: str,
+        authority: Optional[Mapping[str, Any]] = None,
+        schedule_run: Any = None,
     ) -> PublishAttemptResult:
-        """Enqueue and publish a pre-validated ``task.result`` body (e.g., cut-off deadline partial/stop, C23)."""
+        """Enqueue and publish a pre-validated ``task.result`` body idempotently with authority/schedule_run (C23, C27)."""
 
         cleaned_id = str(reply_id or "").strip()
         if reply_target not in {"agent", "edge"} or not cleaned_id:
@@ -4955,29 +4957,42 @@ class AgentProtocol1WorkBridge:
                 f"send_prepared_task_result requires reply_target in ('agent','edge') and non-empty reply_id, "
                 f"got {reply_target!r}:{reply_id!r}"
             )
-        identity = self._identity_provider()
         task_id = str(body.get("task_id") or "").strip()
-        audience = {
-            "installation": identity.installation,
-            "team": self.team_id,
-            "target": reply_target,
-            "id": cleaned_id,
-        }
-        correlation: dict[str, str] = {
-            "task_id": task_id,
-            "agent_id": self.agent_id,
-        }
-        if reply_target == "edge":
-            correlation["reply_edge"] = cleaned_id
-        else:
-            correlation["requester_agent_id"] = cleaned_id
-        return await self._enqueue_and_publish_checked(
+        outcome = body.get("outcome") if isinstance(body.get("outcome"), Mapping) else {}
+        custody_token = max(1, int(outcome.get("custody_token") or 1))
+        seq = max(1, int(body.get("sequence") or 1))
+        idem_key = idempotency_key("task.result", task_id, self.agent_id, custody_token, seq)
+
+        async def _build_entry() -> IdempotentOutboxEntry:
+            identity = self._identity_provider()
+            audience = {
+                "installation": identity.installation,
+                "team": self.team_id,
+                "target": reply_target,
+                "id": cleaned_id,
+            }
+            correlation: dict[str, str] = {
+                "task_id": task_id,
+                "agent_id": self.agent_id,
+            }
+            if reply_target == "edge":
+                correlation["reply_edge"] = cleaned_id
+            else:
+                correlation["requester_agent_id"] = cleaned_id
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=dict(body),
+                audience=audience,
+                agent=self.agent_id,
+                correlation=correlation,
+            )
+
+        return await self._publish_or_enqueue_idempotent_checked(
             kind="task.result",
-            team=self.team_id,
-            body=dict(body),
-            audience=audience,
-            agent=self.agent_id,
-            correlation=correlation,
+            idempotency_key=idem_key,
+            build_entry=_build_entry,
+            authority=authority,
+            schedule_run=schedule_run,
         )
 
     async def send_task_account(

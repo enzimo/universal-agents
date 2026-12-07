@@ -363,6 +363,7 @@ class RuntimeStateRepository(Protocol):
         task_id: str,
         custody_token: int,
         emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
         durable: bool = True,
     ) -> int: ...
 
@@ -3305,9 +3306,10 @@ class _RelationalRuntimeStateRepository:
         task_id: str,
         custody_token: int,
         emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
         durable: bool = True,
     ) -> int:
-        """Atomically allocate the single durable holder message sequence for ``task_id`` (C25)."""
+        """Atomically allocate the single durable holder message sequence for ``task_id`` (C25, C29)."""
 
         connect = self._connect_durable if durable else self._connect
         with connect() as conn:
@@ -3320,6 +3322,7 @@ class _RelationalRuntimeStateRepository:
                 task_id=task_id,
                 custody_token=custody_token,
                 emitted_at=emitted_at,
+                bump_sequence=bump_sequence,
             )
             conn.commit()
             return seq

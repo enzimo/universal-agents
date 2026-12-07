@@ -588,6 +588,7 @@ class RuntimeStateStore:
         task_id: str,
         custody_token: int,
         emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
         durable: bool = True,
     ) -> int:
         return self._repository.allocate_work_ledger_progress_sequence(
@@ -596,6 +597,7 @@ class RuntimeStateStore:
             task_id=task_id,
             custody_token=custody_token,
             emitted_at=emitted_at,
+            bump_sequence=bump_sequence,
             durable=durable,
         )
 

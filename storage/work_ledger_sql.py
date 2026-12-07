@@ -2806,11 +2806,15 @@ def allocate_work_ledger_progress_sequence_on_conn(
     task_id: str,
     custody_token: int,
     emitted_at: Optional[str] = None,
+    bump_sequence: bool = True,
 ) -> int:
-    """Atomically allocate the single durable holder message sequence for ``task_id`` (C25).
+    """Atomically allocate the single durable holder message sequence for ``task_id`` (C25, C29).
 
-    Resets to 1 when ``custody_token`` advances past ``progress_custody_token``; otherwise
-    increments ``progress_sequence`` monotonically. Uses ``FOR UPDATE`` on PostgreSQL.
+    When ``bump_sequence=True``, resets to 1 when ``custody_token`` advances past
+    ``progress_custody_token`` and otherwise increments ``progress_sequence`` monotonically.
+    When ``bump_sequence=False``, refreshes ``last_progress_at`` without consuming a new
+    sequence (used when coalescing periodic progress while an unsent frame is already queued).
+    Uses ``FOR UPDATE`` on PostgreSQL.
     """
 
     b = dialect.bind
@@ -2828,7 +2832,10 @@ def allocate_work_ledger_progress_sequence_on_conn(
     cur_seq = int(row[0] or 0)
     cur_token = int(row[1] or 0)
     token = max(1, int(custody_token))
-    if token > cur_token:
+    if not bump_sequence:
+        next_seq = cur_seq
+        next_token = max(cur_token, token)
+    elif token > cur_token:
         next_seq = 1
         next_token = token
     else:

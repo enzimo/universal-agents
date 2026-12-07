@@ -193,7 +193,7 @@ tools:
     tool_sets: [agent_runtime, standard]
     functions:
       inspect_work_ledger: read
-      record_task_assumption: read
+      record_task_assumption: write
 
   - tool_id: fn:steering
     provider: steering

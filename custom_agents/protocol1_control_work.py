@@ -1637,15 +1637,26 @@ async def apply_protocol1_task_steer(
         pending_map = {}
         agent._pending_proactive_task_steering = pending_map
     pending_map.setdefault(task_id, []).append(steering)
-    # C23: Mark any declared assumptions referenced by this guidance for dependent rework.
-    from custom_agents.pending_report_runtime import mark_steering_corrected_assumptions
+    # C23 + C30: Mark any declared assumptions referenced by this guidance for dependent rework.
+    # Best-effort so a transient storage error never aborts hold release or steering_seen confirmation.
+    try:
+        from custom_agents.pending_report_runtime import mark_steering_corrected_assumptions
 
-    mark_steering_corrected_assumptions(
-        agent,
-        task_id=task_id,
-        guidance_text=text,
-        steer_id=decoded.steer_id,
-    )
+        mark_steering_corrected_assumptions(
+            agent,
+            task_id=task_id,
+            guidance_text=text,
+            steer_id=decoded.steer_id,
+        )
+    except Exception:  # noqa: BLE001 - steering delivery must still finish cleanly
+        logger.warning(
+            "Failed to mark referenced assumptions for rework during task.steer; continuing steer delivery. "
+            "event=steering_assumption_rework_mark_failed agent_id=%s task_id=%s steer_id=%s",
+            getattr(agent, "id", "-"),
+            task_id,
+            decoded.steer_id,
+            exc_info=True,
+        )
     # F1: Clear the matching hold and wake safe-point waiters ONLY AFTER attachments,
     # history, and pending_map are durably in place so the resumed worker reads guidance.
     _clear_matching_hold()
