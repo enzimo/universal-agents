@@ -3,26 +3,27 @@
 Implements Phase 4 Section 11A.10 holder-side invariants on top of ``WorkLedger``:
 
 - **Durable pending report:** Persists declared assumptions (with ``affects`` lists and
-  dependent rework markers when steering corrects an assumption), held/in-flight outward
-  actions, running ``UA1_BLOBS`` checkpoint refs, and owed outputs + live outbox queue
-  counts for each held task.
-- **Decision 51 custody-window guard:** Once an intermittent host's ``custody_window.ends_at``
-  passes (or a connected host remains cut off past ``custody_window.seconds``), outward and
-  state-changing tool calls are held pre-access (order ``-100.0``, zero spent one-time
-  grants) while local read-only work continues.
-- **Post-access durable outward-action tracking (C06):** In-flight outward tool markers are
-  persisted to ``WorkLedger.held_actions`` only **after** ``AccessDecisionHook`` permits the
-  call (never before), cleared/completed in ``AfterToolCallEvent`` on completion or
-  cancellation, and reconciled to ``outcome_unknown`` on restart after a crash mid-action.
-- **Running checkpoints & periodic ``task.progress``:** Stores compact JSON checkpoints in
-  ``UA1_BLOBS`` (falling back cleanly to local state when cut off) and emits monotonic
-  ``task.progress`` updates at least every ``checkpoint_interval_seconds`` (``<= 5m``) with
-  ``checkpoint``, ``assumptions``, ``held_actions``, ``expected_finish``, and
-  ``steering_seen``.
-- **Cut-off deadline actions:** When a task's ``deadline_at`` arrives while cut off, acts per
-  ``deadline_rule`` (default ``cutoff_deadline_action`` = ``partial_result``): prepares a
-  contract-valid ``task.result(outcome={state:'partial', ...})``, stops cleanly (``stop``),
-  or records continuation (``continue``).
+  dependent rework markers when steering corrects an assumption), held/unknown-outcome
+  outward actions, running ``UA1_BLOBS`` checkpoint refs, and owed outputs + live outbox
+  queue counts for each held task.
+- **Decision 51 custody-window guard (C26):** Once an intermittent host's
+  ``custody_window.ends_at`` passes, or a connected host's newest ``UA1_HOSTS`` liveness
+  record ages past ``custody_window.seconds``, actions that reach outside the team or cannot
+  be undone are held pre-access (order ``-100.0``, zero spent one-time grants) while local
+  workspace writes, sandboxed no-network code, local waits, and read-only work continue.
+- **Post-access durable outward-action tracking (C06, C24):** In-flight outward tool markers
+  are persisted to ``WorkLedger.held_actions`` only **after** ``AccessDecisionHook`` permits
+  the call (never before), removed cleanly on completion or cancellation (never evicting
+  ``held`` or ``outcome_unknown`` records), and reconciled to ``outcome_unknown`` on restart
+  recovery after a crash mid-action.
+- **Single durable per-task progress sequence (C25):** Periodic ``task.progress`` checkpoints
+  and steering-hold ``steering_seen`` receipts allocate from one atomic durable counter on
+  ``agent_work_ledger_tasks`` (resetting when ``custody_token`` advances) so neither stream
+  can collide or drop updates across restarts.
+- **Production cut-off pass & deadline handler (C23):** Invoked from
+  ``scheduled_runtime.py`` on each agent pass to emit periodic ``task.progress`` checkpoints
+  (``<= checkpoint_interval_seconds``) and execute cut-off deadline actions
+  (``partial_result`` | ``continue`` | ``stop``) when cut off.
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ from custom_agents.work_ledger import (
     parse_utc_opt,
     work_ledger_for_agent,
 )
+from custom_messages.enums import ProgressState
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import TaskResultBody
 from custom_transport.protocol1.blobs import BlobError, BlobOwner
@@ -72,11 +74,12 @@ _LOGGER = logging.getLogger(__name__)
 
 _RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _VALID_HELD_STATES = frozenset({"held", "outcome_unknown", "sent", "completed"})
+_PROTECTED_HELD_STATES = frozenset({"held", "outcome_unknown"})
 _NOTE_TEXT_MAX = 4000
 
 CUSTODY_WINDOW_EXPIRED_HOLD_NOTE = (
-    "This host's custody window has expired while cut off. Outward and state-changing "
-    "actions are held until reconnection confirms custody; local read-only work may continue."
+    "This host's custody window has expired while cut off. Outward and irreversible "
+    "actions are held until reconnection confirms custody; local workspace work may continue."
 )
 
 EVENT_ASSUMPTION_RECORDED = "assumption_recorded"
@@ -118,6 +121,44 @@ def _sanitize_affects(raw: Sequence[str]) -> list[str]:
         if len(result) >= MAX_LIST_ITEMS:
             break
     return result
+
+
+def _is_protected_held_item(item: Mapping[str, Any]) -> bool:
+    return bool(item.get("_in_flight")) or str(item.get("state") or "") in _PROTECTED_HELD_STATES
+
+
+def _upsert_held_action_preserving_protected(
+    items: list[dict[str, Any]],
+    entry: dict[str, Any],
+    *,
+    task_id: str,
+    logger: logging.Logger,
+) -> list[dict[str, Any]]:
+    """Insert or update ``entry`` in ``items`` without ever evicting ``held`` or ``outcome_unknown`` records (C24)."""
+
+    aid = str(entry.get("action_id") or "")
+    for idx, existing in enumerate(items):
+        if str(existing.get("action_id") or "") == aid:
+            items[idx] = entry
+            return items
+    if len(items) < MAX_HELD_ACTIONS:
+        items.append(entry)
+        return items
+    # Try dropping the oldest non-protected entry first.
+    for idx, existing in enumerate(items):
+        if not _is_protected_held_item(existing):
+            del items[idx]
+            items.append(entry)
+            return items
+    # All MAX_HELD_ACTIONS slots are protected held/outcome_unknown records: never evict them!
+    logger.warning(
+        "Held actions list is full of protected held/outcome_unknown entries; keeping existing records intact. "
+        "event=pending_report_held_actions_full task_id=%s max_entries=%d dropped_action_id=%s",
+        task_id,
+        MAX_HELD_ACTIONS,
+        aid,
+    )
+    return items
 
 
 def resolve_checkpoint_interval_seconds(agent: Any, override: Optional[int] = None) -> int:
@@ -174,13 +215,14 @@ def is_custody_window_expired(
     custody_window: Optional[Mapping[str, Any]],
     *,
     now: datetime,
+    last_host_record_at: Optional[datetime] = None,
     disconnected_since: Optional[datetime] = None,
 ) -> bool:
-    """Return ``True`` once this holder's custody window has elapsed (Decision 51).
+    """Return ``True`` once this holder's custody window has elapsed (Decision 51, C26).
 
     - Intermittent hosts (``renewed_by == "reconnection"``): expired when ``now >= ends_at``.
-    - Connected hosts (``renewed_by == "host_record"``): expired when the host has been
-      disconnected for at least ``seconds`` (``now >= disconnected_since + seconds``).
+    - Connected hosts (``renewed_by == "host_record"``): expired when the newest verified
+      ``UA1_HOSTS`` liveness record (or explicit disconnect timestamp) is at least ``seconds`` old.
     """
 
     if not isinstance(custody_window, Mapping) or not custody_window:
@@ -194,21 +236,19 @@ def is_custody_window_expired(
         return now_utc >= ends_at
     if renewed_by == "host_record":
         seconds = custody_window.get("seconds")
-        if (
-            disconnected_since is None
-            or isinstance(seconds, bool)
-            or not isinstance(seconds, int)
-            or seconds <= 0
-        ):
+        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
             return False
-        return now_utc >= (_utc(disconnected_since) + timedelta(seconds=seconds))
+        ref_moment = last_host_record_at if last_host_record_at is not None else disconnected_since
+        if ref_moment is None:
+            return False
+        return now_utc >= (_utc(ref_moment) + timedelta(seconds=seconds))
     return False
 
 
-def _resolve_task_custody_window_and_disconnect(
+def _resolve_task_custody_window_and_host_timing(
     agent: Any,
     task_id: str,
-) -> tuple[Optional[Mapping[str, Any]], Optional[datetime]]:
+) -> tuple[Optional[Mapping[str, Any]], Optional[datetime], Optional[datetime]]:
     custody_window: Optional[Mapping[str, Any]] = None
     override_map = getattr(agent, "_custody_windows_by_task", None)
     if isinstance(override_map, Mapping):
@@ -227,12 +267,15 @@ def _resolve_task_custody_window_and_disconnect(
             if isinstance(raw_window, Mapping):
                 custody_window = raw_window
 
+    last_host_record_at: Optional[datetime] = parse_utc_opt(getattr(agent, "_last_host_record_at", None))
     disconnected_since: Optional[datetime] = parse_utc_opt(getattr(agent, "_disconnected_since", None))
-    if disconnected_since is None:
-        agent_host = getattr(agent, "_agent_host", None)
-        if agent_host is not None:
+    agent_host = getattr(agent, "_agent_host", None)
+    if agent_host is not None:
+        if last_host_record_at is None:
+            last_host_record_at = parse_utc_opt(getattr(agent_host, "last_host_record_at", None))
+        if disconnected_since is None:
             disconnected_since = parse_utc_opt(getattr(agent_host, "disconnected_since", None))
-    return custody_window, disconnected_since
+    return custody_window, last_host_record_at, disconnected_since
 
 
 def is_task_custody_window_expired(
@@ -241,11 +284,13 @@ def is_task_custody_window_expired(
     *,
     now: Optional[datetime] = None,
 ) -> bool:
-    """Return ``True`` when ``task_id`` on ``agent`` has passed its custody window (Decision 51)."""
+    """Return ``True`` when ``task_id`` on ``agent`` has passed its custody window (Decision 51, C26)."""
 
     if agent is None or not task_id:
         return False
-    custody_window, disconnected_since = _resolve_task_custody_window_and_disconnect(agent, task_id)
+    custody_window, last_host_record_at, disconnected_since = (
+        _resolve_task_custody_window_and_host_timing(agent, task_id)
+    )
     if custody_window is None:
         return False
     clock_fn = getattr(agent, "_clock", None)
@@ -253,8 +298,42 @@ def is_task_custody_window_expired(
     return is_custody_window_expired(
         custody_window,
         now=moment,
+        last_host_record_at=last_host_record_at,
         disconnected_since=disconnected_since,
     )
+
+
+def is_agent_host_cut_off(
+    agent: Any,
+    *,
+    task_id: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> bool:
+    """Return ``True`` when ``agent`` is currently cut off from NATS / team services (C23)."""
+
+    if agent is None:
+        return False
+    explicit = getattr(agent, "_is_cut_off", None)
+    if isinstance(explicit, bool):
+        return explicit
+    agent_host = getattr(agent, "_agent_host", None)
+    if agent_host is not None:
+        if hasattr(agent_host, "is_connected") and not bool(agent_host.is_connected):
+            return True
+    if task_id and is_task_custody_window_expired(agent, task_id, now=now):
+        return True
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    outbox = getattr(bridge, "_outbox", None) if bridge is not None else None
+    repo = getattr(outbox, "repository", None) if outbox is not None else None
+    owner_scope = getattr(outbox, "owner_scope", None) if outbox is not None else None
+    if repo is not None and owner_scope:
+        if task_id and callable(getattr(repo, "list_active_for_task", None)):
+            if len(repo.list_active_for_task(owner_scope, task_id, limit=1)) > 0:
+                return True
+        elif callable(getattr(repo, "count_pending", None)):
+            if int(repo.count_pending(owner_scope)) > 0:
+                return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -324,7 +403,7 @@ class PendingReportRuntime:
         self._clock = clock
         self._logger = logger
         self._lock = threading.RLock()
-        self._progress_state: dict[str, tuple[int, Optional[datetime]]] = {}
+        self._deadline_continue_noted: set[tuple[str, str]] = set()
 
     @property
     def ledger(self) -> WorkLedger:
@@ -515,7 +594,6 @@ class PendingReportRuntime:
                     if item.get("affects"):
                         updated["affects"] = list(item["affects"])
                     new_items.append(updated)
-                # When replacement_text is None/empty, the superseded assumption is retired.
             if not found:
                 return False
             event = WorkLedgerEventAppend(
@@ -564,7 +642,7 @@ class PendingReportRuntime:
             )
         return markers
 
-    # -- Held & post-access in-flight outward actions (Decision 51, C06) ----------
+    # -- Held & post-access in-flight outward actions (Decision 51, C06, C24) -----
 
     def record_held_action(
         self,
@@ -576,7 +654,7 @@ class PendingReportRuntime:
         state: str = "held",
         durable: bool = True,
     ) -> dict[str, Any]:
-        """Durably record or update a held outward action in ``WorkLedger.held_actions``."""
+        """Durably record or update a held outward action in ``WorkLedger.held_actions`` without evicting protected entries (C24)."""
 
         resolved_state = state if state in _VALID_HELD_STATES else "held"
         aid = _sanitize_record_id(action_id, prefix="act")
@@ -589,16 +667,9 @@ class PendingReportRuntime:
         with self._lock:
             task = self._require_task(task_id)
             items = [dict(item) for item in task.held_actions if isinstance(item, Mapping)]
-            replaced = False
-            for idx, existing in enumerate(items):
-                if str(existing.get("action_id") or "") == aid:
-                    items[idx] = entry
-                    replaced = True
-                    break
-            if not replaced:
-                items.append(entry)
-                if len(items) > MAX_HELD_ACTIONS:
-                    items = items[-MAX_HELD_ACTIONS:]
+            items = _upsert_held_action_preserving_protected(
+                items, entry, task_id=task_id, logger=self._logger
+            )
             self._persist_task_fields(task, held_actions=items, durable=durable)
         return dict(entry)
 
@@ -611,7 +682,7 @@ class PendingReportRuntime:
         summary: str,
         durable: bool = True,
     ) -> dict[str, Any]:
-        """Write the single durable post-access in-flight outward action marker (C06)."""
+        """Write the single durable post-access in-flight outward action marker (C06, C24)."""
 
         aid = _sanitize_record_id(action_id, prefix="act")
         now_iso = format_timestamp(_utc(self._clock()))
@@ -626,16 +697,9 @@ class PendingReportRuntime:
         with self._lock:
             task = self._require_task(task_id)
             items = [dict(item) for item in task.held_actions if isinstance(item, Mapping)]
-            replaced = False
-            for idx, existing in enumerate(items):
-                if str(existing.get("action_id") or "") == aid:
-                    items[idx] = entry
-                    replaced = True
-                    break
-            if not replaced:
-                items.append(entry)
-                if len(items) > MAX_HELD_ACTIONS:
-                    items = items[-MAX_HELD_ACTIONS:]
+            items = _upsert_held_action_preserving_protected(
+                items, entry, task_id=task_id, logger=self._logger
+            )
             self._persist_task_fields(task, held_actions=items, durable=durable)
         return dict(entry)
 
@@ -647,7 +711,7 @@ class PendingReportRuntime:
         outcome: Literal["completed", "sent", "outcome_unknown", "cancelled"] = "completed",
         durable: bool = True,
     ) -> bool:
-        """Finalize or clear a post-access in-flight outward marker in ``AfterToolCallEvent`` (C06)."""
+        """Clear a post-access in-flight outward marker on completion/cancellation or finalize ``outcome_unknown`` (C06, C24)."""
 
         aid = str(action_id or "").strip()
         if not aid:
@@ -667,13 +731,15 @@ class PendingReportRuntime:
                     new_items.append(item)
                     continue
                 changed = True
-                if outcome == "cancelled":
-                    continue  # Refused or cancelled before side effect — drop cleanly.
+                # C24: Remove routine completed/sent/cancelled calls so held_actions never fills up
+                # or evicts real held and outcome_unknown records. Keep only outcome_unknown.
+                if outcome != "outcome_unknown":
+                    continue
                 finalized = {
                     "action_id": aid,
                     "action_type": sanitize_action_type(str(item.get("action_type") or "tool")),
                     "summary": str(item.get("summary") or "")[:SHORT_TEXT_MAX] or "outward_action",
-                    "state": outcome,
+                    "state": "outcome_unknown",
                 }
                 new_items.append(finalized)
             if not changed:
@@ -751,26 +817,7 @@ class PendingReportRuntime:
             return []
         return encode_wire_held_actions(task.held_actions)
 
-    # -- Running UA1_BLOBS checkpoints & periodic task.progress -------------------
-
-    def _load_progress_state_locked(self, task_id: str) -> tuple[int, Optional[datetime]]:
-        cached = self._progress_state.get(task_id)
-        if cached is not None:
-            return cached
-        max_seq = 0
-        last_at: Optional[datetime] = None
-        events = self._ledger.list_events_since(after_seq=0, limit=500, newest_first=True)
-        for ev in events:
-            if ev.task_id != task_id or ev.kind != EVENT_PROGRESS_CHECKPOINT_EMITTED:
-                continue
-            raw_seq = ev.details.get("sequence")
-            if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq > max_seq:
-                max_seq = raw_seq
-            parsed = parse_utc_opt(ev.details.get("emitted_at") or ev.created_at)
-            if parsed is not None and (last_at is None or parsed > last_at):
-                last_at = parsed
-        self._progress_state[task_id] = (max_seq, last_at)
-        return max_seq, last_at
+    # -- Running UA1_BLOBS checkpoints & periodic task.progress (C23, C25) --------
 
     async def write_checkpoint(
         self,
@@ -873,6 +920,7 @@ class PendingReportRuntime:
         reply_id: str,
         status: str,
         state: str = "working",
+        agent: Any = None,
         expected_finish: Optional[datetime | str] = None,
         steering_seen: Optional[str] = None,
         checkpoint_interval_seconds: Optional[int] = None,
@@ -883,19 +931,16 @@ class PendingReportRuntime:
         force: bool = False,
         durable: bool = True,
     ) -> Optional[int]:
-        """Emit a monotonic ``task.progress`` checkpoint when ``checkpoint_interval_seconds`` has elapsed.
-
-        Returns the emitted monotonic ``sequence`` number, or ``None`` if the interval has not elapsed.
-        """
+        """Emit a monotonic ``task.progress`` checkpoint when ``checkpoint_interval_seconds`` has elapsed (C23, C25)."""
 
         moment = _utc(now) if now is not None else _utc(self._clock())
-        interval = resolve_checkpoint_interval_seconds(None, override=checkpoint_interval_seconds)
-        with self._lock:
-            last_seq, last_at = self._load_progress_state_locked(task_id)
-            if not force and last_at is not None:
-                if (moment - last_at).total_seconds() < interval:
-                    return None
-            next_seq = last_seq + 1
+        now_iso = format_timestamp(moment)
+        interval = resolve_checkpoint_interval_seconds(agent, override=checkpoint_interval_seconds)
+        task = self._require_task(task_id)
+        last_at = parse_utc_opt(task.last_progress_at)
+        if not force and last_at is not None:
+            if (moment - last_at).total_seconds() < interval:
+                return None
 
         checkpoint_ref = await self.write_checkpoint(
             task_id,
@@ -907,11 +952,18 @@ class PendingReportRuntime:
             now=moment,
             durable=durable,
         )
+        token = max(1, int(custody_token))
+        next_seq = self._ledger.allocate_progress_sequence(
+            task_id,
+            custody_token=token,
+            emitted_at=now_iso,
+            durable=durable,
+        )
         assumptions = self.wire_assumptions(task_id)
         held_actions = self.wire_held_actions(task_id)
         await send_progress(
             task_id=task_id,
-            custody_token=max(1, int(custody_token)),
+            custody_token=token,
             sequence=next_seq,
             state=state,
             reply_target=reply_target,
@@ -923,37 +975,36 @@ class PendingReportRuntime:
             expected_finish=expected_finish,
             steering_seen=steering_seen,
         )
-        now_iso = format_timestamp(moment)
-        with self._lock:
-            task = self._require_task(task_id)
-            self._progress_state[task_id] = (next_seq, moment)
-            event = WorkLedgerEventAppend(
-                event_id=f"progress:{task_id}:{next_seq}:{uuid.uuid4().hex[:8]}",
-                kind=EVENT_PROGRESS_CHECKPOINT_EMITTED,
-                effect="progress_checkpoint_emitted",
-                summary=f"Emitted task.progress checkpoint seq={next_seq}: {status[:100]}",
-                task_id=task.task_id,
-                root_task_id=task.root_task_id,
-                person_ref=task.person_ref,
-                details={
-                    "sequence": next_seq,
-                    "custody_token": max(1, int(custody_token)),
-                    "state": state,
-                    "emitted_at": now_iso,
-                    "has_checkpoint_ref": checkpoint_ref is not None,
-                },
-                now=now_iso,
-            )
-            self._ledger.apply_changes(WorkLedgerChanges(events=(event,)), durable=durable)
+        fresh = self._require_task(task_id)
+        event = WorkLedgerEventAppend(
+            event_id=f"progress:{task_id}:{token}:{next_seq}:{uuid.uuid4().hex[:8]}",
+            kind=EVENT_PROGRESS_CHECKPOINT_EMITTED,
+            effect="progress_checkpoint_emitted",
+            summary=f"Emitted task.progress checkpoint seq={next_seq}: {status[:100]}",
+            task_id=fresh.task_id,
+            root_task_id=fresh.root_task_id,
+            person_ref=fresh.person_ref,
+            details={
+                "sequence": next_seq,
+                "custody_token": token,
+                "state": state,
+                "emitted_at": now_iso,
+                "has_checkpoint_ref": checkpoint_ref is not None,
+            },
+            now=now_iso,
+        )
+        self._ledger.apply_changes(WorkLedgerChanges(events=(event,)), durable=durable)
         return next_seq
 
-    # -- Cut-off deadline evaluation & partial-result builder ---------------------
+    # -- Cut-off deadline evaluation & partial-result builder (C23) ---------------
 
     def evaluate_cutoff_deadline(
         self,
         task_id: str,
         *,
         now: Optional[datetime] = None,
+        is_cut_off: bool = True,
+        agent: Any = None,
         custody_token: int = 1,
         sequence: int = 1,
         default_action: Optional[str] = None,
@@ -971,33 +1022,37 @@ class PendingReportRuntime:
         moment = _utc(now) if now is not None else _utc(self._clock())
         task = self._require_task(task_id)
         deadline_dt = parse_utc_opt(task.deadline_at)
-        if deadline_dt is None or moment < deadline_dt:
+        if not is_cut_off or deadline_dt is None or moment < deadline_dt:
             return DeadlineEvaluationResult(
                 action="none",
                 deadline_at=deadline_dt,
                 should_stop_work=False,
-                reason="Deadline not set or not yet reached.",
+                reason="Holder is connected or deadline not yet reached.",
             )
-        raw_rule = (task.deadline_rule or default_action or AGENT_DEFAULTS.cutoff_deadline_action.value).strip()
-        rule = raw_rule if raw_rule in VALID_CUTOFF_DEADLINE_ACTIONS else AGENT_DEFAULTS.cutoff_deadline_action.value
+        resolved_default = resolve_cutoff_deadline_action(agent, override=default_action)
+        raw_rule = (task.deadline_rule or resolved_default).strip()
+        rule = raw_rule if raw_rule in VALID_CUTOFF_DEADLINE_ACTIONS else resolved_default
         now_iso = format_timestamp(moment)
         wire_assumptions = encode_wire_assumptions(task.assumptions)
         wire_held = encode_wire_held_actions(task.held_actions)
         rework_markers = self.list_rework_markers(task_id)
 
         if rule == "continue":
-            event = WorkLedgerEventAppend(
-                event_id=f"deadline_continue:{task_id}:{uuid.uuid4().hex[:8]}",
-                kind=EVENT_CUTOFF_DEADLINE_TRIGGERED,
-                effect="deadline_continue",
-                summary=f"Cut-off deadline {task.deadline_at} passed; continuing work per rule='continue'.",
-                task_id=task.task_id,
-                root_task_id=task.root_task_id,
-                person_ref=task.person_ref,
-                details={"rule": "continue", "deadline_at": task.deadline_at},
-                now=now_iso,
-            )
-            self._ledger.apply_changes(WorkLedgerChanges(events=(event,)), durable=durable)
+            continue_key = (task.task_id, str(task.deadline_at or ""))
+            if continue_key not in self._deadline_continue_noted:
+                self._deadline_continue_noted.add(continue_key)
+                event = WorkLedgerEventAppend(
+                    event_id=f"deadline_continue:{task_id}:{task.deadline_at}",
+                    kind=EVENT_CUTOFF_DEADLINE_TRIGGERED,
+                    effect="deadline_continue",
+                    summary=f"Cut-off deadline {task.deadline_at} passed; continuing work per rule='continue'.",
+                    task_id=task.task_id,
+                    root_task_id=task.root_task_id,
+                    person_ref=task.person_ref,
+                    details={"rule": "continue", "deadline_at": task.deadline_at},
+                    now=now_iso,
+                )
+                self._ledger.apply_changes(WorkLedgerChanges(events=(event,)), durable=durable)
             return DeadlineEvaluationResult(
                 action="continue",
                 deadline_at=deadline_dt,
@@ -1034,7 +1089,7 @@ class PendingReportRuntime:
             }
             validated = TaskResultBody.model_validate(body).model_dump(mode="json", exclude_none=True)
             event = WorkLedgerEventAppend(
-                event_id=f"deadline_stop:{task_id}:{uuid.uuid4().hex[:8]}",
+                event_id=f"deadline_stop:{task_id}:{task.deadline_at}",
                 kind=EVENT_CUTOFF_DEADLINE_TRIGGERED,
                 effect="deadline_stop",
                 summary=f"Stopped task at cut-off deadline {task.deadline_at} per rule='stop'.",
@@ -1087,7 +1142,7 @@ class PendingReportRuntime:
         body["outcome"] = outcome
         validated_partial = TaskResultBody.model_validate(body).model_dump(mode="json", exclude_none=True)
         event = WorkLedgerEventAppend(
-            event_id=f"deadline_partial:{task_id}:{uuid.uuid4().hex[:8]}",
+            event_id=f"deadline_partial:{task_id}:{task.deadline_at}",
             kind=EVENT_CUTOFF_DEADLINE_TRIGGERED,
             effect="deadline_partial_result",
             summary=f"Prepared partial task.result at cut-off deadline {task.deadline_at}.",
@@ -1115,6 +1170,7 @@ class PendingReportRuntime:
         outbox_repository: Any = None,
         owner_scope: Optional[str] = None,
         custody_window: Optional[Mapping[str, Any]] = None,
+        last_host_record_at: Optional[datetime] = None,
         disconnected_since: Optional[datetime] = None,
         now: Optional[datetime] = None,
     ) -> PendingReportSnapshot:
@@ -1156,9 +1212,6 @@ class PendingReportRuntime:
             for item in task.held_actions
             if isinstance(item, Mapping) and item.get("_in_flight")
         )
-        with self._lock:
-            last_seq, last_at = self._load_progress_state_locked(task_id)
-
         return PendingReportSnapshot(
             task_id=task.task_id,
             owed_outputs=tuple(owed),
@@ -1169,13 +1222,14 @@ class PendingReportRuntime:
             in_flight_outward_actions=in_flight,
             checkpoint_ref=dict(task.checkpoint_ref) if isinstance(task.checkpoint_ref, Mapping) else None,
             history_summary=task.history_summary,
-            last_progress_sequence=last_seq,
-            last_progress_at=last_at,
+            last_progress_sequence=task.progress_sequence,
+            last_progress_at=parse_utc_opt(task.last_progress_at),
             deadline_at=task.deadline_at,
             deadline_rule=task.deadline_rule,
             custody_window_expired=is_custody_window_expired(
                 custody_window,
                 now=moment,
+                last_host_record_at=last_host_record_at,
                 disconnected_since=disconnected_since,
             ),
         )
@@ -1198,15 +1252,211 @@ def get_pending_report_runtime(
         return None
     resolved_clock = clock or getattr(agent, "_clock", None) or utc_now
     with _FALLBACK_LOCK:
-        runtime = _FALLBACK_RUNTIMES.get(agent)
+        runtime: Optional[PendingReportRuntime] = None
+        try:
+            runtime = _FALLBACK_RUNTIMES.get(agent)
+        except TypeError:
+            runtime = None
         if runtime is None:
             runtime = PendingReportRuntime(ledger, clock=resolved_clock)
-            _FALLBACK_RUNTIMES[agent] = runtime
+            try:
+                _FALLBACK_RUNTIMES[agent] = runtime
+            except TypeError:
+                pass
             try:
                 setattr(agent, "_pending_report_runtime", runtime)
             except Exception:  # noqa: BLE001 - frozen/slotted agent shim
                 pass
         return runtime
+
+
+def reconcile_task_in_flight_on_recovery(agent: Any, task_id: str) -> list[dict[str, Any]]:
+    """Production startup-recovery hook reconciling crashed ``_in_flight`` outward markers to ``outcome_unknown`` (C23)."""
+
+    runtime = get_pending_report_runtime(agent)
+    if runtime is None or not task_id:
+        return []
+    return runtime.reconcile_in_flight_on_recovery(task_id)
+
+
+def mark_steering_corrected_assumptions(
+    agent: Any,
+    *,
+    task_id: str,
+    guidance_text: str,
+    steer_id: Optional[str] = None,
+) -> list[ReworkMarker]:
+    """Production steering hook marking open assumptions referenced by ``guidance_text`` for rework (C23)."""
+
+    runtime = get_pending_report_runtime(agent)
+    if runtime is None or not task_id or not guidance_text.strip():
+        return []
+    task = runtime.ledger.get_task(task_id)
+    if task is None or not task.assumptions:
+        return []
+    markers: list[ReworkMarker] = []
+    for item in task.assumptions:
+        if not isinstance(item, Mapping):
+            continue
+        aid = str(item.get("assumption_id") or "").strip()
+        if not aid:
+            continue
+        pattern = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(aid)}(?![A-Za-z0-9_.-])")
+        if pattern.search(guidance_text):
+            markers.append(
+                runtime.mark_assumption_rework(
+                    task_id,
+                    assumption_id=aid,
+                    correction_text=guidance_text,
+                    steer_id=steer_id,
+                )
+            )
+    return markers
+
+
+def _blob_owner_for_task(agent: Any, task: WorkLedgerTaskRow) -> BlobOwner:
+    if task.person_ref and task.root_task_id:
+        return BlobOwner(request_id=task.root_task_id, person_ref=task.person_ref)
+    agent_id = str(getattr(agent, "id", "") or task.owner_agent_id or "agent")
+    return BlobOwner(agent_id=agent_id)
+
+
+def _task_info_best_effort(agent: Any, task_id: str) -> Any:
+    manager = getattr(agent, "task_manager", None)
+    getter = getattr(manager, "get_task_info", None) if manager is not None else None
+    if callable(getter):
+        try:
+            return getter(task_id)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _progress_state_name_for_task(task_info: Any) -> str:
+    raw_state = getattr(task_info, "state", None)
+    if raw_state in {ProgressState.WAITING, ProgressState.PAUSED}:
+        return "waiting"
+    return "working"
+
+
+async def run_holder_cutoff_pass(
+    agent: Any,
+    *,
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Production periodic pass for held tasks: emit checkpoints (<=5m) and execute cut-off deadlines (C23)."""
+
+    summary: dict[str, Any] = {"checkpoints_emitted": 0, "deadline_actions": []}
+    runtime = get_pending_report_runtime(agent)
+    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    if runtime is None or bridge is None:
+        return summary
+
+    clock_fn = getattr(agent, "_clock", None)
+    moment = _utc(now) if now is not None else _utc(clock_fn() if callable(clock_fn) else utc_now())
+    interval = resolve_checkpoint_interval_seconds(agent)
+    blobs = getattr(bridge, "_blob_store", None)
+    open_tasks = runtime.ledger.list_tasks(open_only=True)
+
+    for task in open_tasks:
+        req_target = str(task.requester_target or "").strip()
+        req_id = str(task.requester_id or "").strip()
+        if req_target not in {"agent", "edge"} or not req_id:
+            continue
+        task_info = _task_info_best_effort(agent, task.task_id)
+        if task_info is not None and bool(getattr(task_info, "awaiting_custody", False)):
+            continue
+        custody_token = int(getattr(task_info, "custody_token", 0) or 0)
+        if custody_token < 1:
+            custody_token = max(1, int(task.progress_custody_token or 1))
+        gw = getattr(getattr(task_info, "meta", None), "gateway_context", None) if task_info is not None else None
+        delivery_ref = getattr(gw, "delivery_ref", None) if gw is not None else None
+        conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None) if task_info is not None else None
+        steering_seen: Optional[str] = None
+        if task_info is not None and getattr(getattr(task_info, "task", None), "execution_history", None):
+            for entry in reversed(task_info.task.execution_history):
+                details = getattr(entry, "details", None)
+                if isinstance(details, Mapping):
+                    sid = str(details.get("steering_id") or details.get("steer_id") or "").strip()
+                    if sid:
+                        steering_seen = sid
+                        break
+
+        cut_off = is_agent_host_cut_off(agent, task_id=task.task_id, now=moment)
+        # 1. Check cut-off deadline first (only triggers when actually cut off).
+        if task.deadline_at and cut_off:
+            deadline_dt = parse_utc_opt(task.deadline_at)
+            if deadline_dt is not None and moment >= deadline_dt:
+                resolved_rule = (task.deadline_rule or resolve_cutoff_deadline_action(agent)).strip()
+                if resolved_rule not in VALID_CUTOFF_DEADLINE_ACTIONS:
+                    resolved_rule = resolve_cutoff_deadline_action(agent)
+                next_result_seq = (
+                    runtime.ledger.allocate_progress_sequence(
+                        task.task_id,
+                        custody_token=custody_token,
+                        emitted_at=format_timestamp(moment),
+                        durable=True,
+                    )
+                    if resolved_rule in {"partial_result", "stop"}
+                    else max(1, task.progress_sequence + 1)
+                )
+                dl_res = runtime.evaluate_cutoff_deadline(
+                    task.task_id,
+                    now=moment,
+                    is_cut_off=True,
+                    agent=agent,
+                    custody_token=custody_token,
+                    sequence=next_result_seq,
+                    delivery_ref=delivery_ref,
+                    conversation_id=conversation_id,
+                    require_delivery_ref=(req_target == "edge"),
+                    steering_seen=steering_seen,
+                )
+                if dl_res.action != "none":
+                    summary["deadline_actions"].append({"task_id": task.task_id, "action": dl_res.action})
+                if dl_res.should_stop_work and dl_res.task_result_body is not None:
+                    send_prepared = getattr(bridge, "send_prepared_task_result", None)
+                    if callable(send_prepared):
+                        await send_prepared(
+                            body=dl_res.task_result_body,
+                            reply_target=req_target,
+                            reply_id=req_id,
+                        )
+                    terminal_state = (
+                        ProgressState.PARTIAL if dl_res.action == "partial_result" else ProgressState.CANCELLED
+                    )
+                    runtime.ledger.close_task(
+                        task_id=task.task_id,
+                        terminal_state="partial" if dl_res.action == "partial_result" else "cancelled",
+                        durable=True,
+                    )
+                    manager = getattr(agent, "task_manager", None)
+                    updater = getattr(manager, "update_main_task_state", None) if manager is not None else None
+                    if callable(updater) and task_info is not None:
+                        updater(task.task_id, terminal_state, format_timestamp(moment))
+                    continue
+
+        # 2. Emit periodic task.progress checkpoint when interval has elapsed.
+        if callable(getattr(bridge, "send_task_progress", None)):
+            emitted_seq = await runtime.maybe_emit_periodic_progress(
+                task.task_id,
+                send_progress=bridge.send_task_progress,
+                custody_token=custody_token,
+                reply_target=req_target,
+                reply_id=req_id,
+                status=task.history_summary or "Working on task",
+                state=_progress_state_name_for_task(task_info),
+                agent=agent,
+                steering_seen=steering_seen,
+                checkpoint_interval_seconds=interval,
+                blobs=blobs,
+                owner=_blob_owner_for_task(agent, task),
+                now=moment,
+            )
+            if emitted_seq is not None:
+                summary["checkpoints_emitted"] += 1
+
+    return summary
 
 
 __all__ = [
@@ -1224,8 +1474,12 @@ __all__ = [
     "PendingReportSnapshot",
     "ReworkMarker",
     "get_pending_report_runtime",
+    "is_agent_host_cut_off",
     "is_custody_window_expired",
     "is_task_custody_window_expired",
+    "mark_steering_corrected_assumptions",
+    "reconcile_task_in_flight_on_recovery",
     "resolve_checkpoint_interval_seconds",
     "resolve_cutoff_deadline_action",
+    "run_holder_cutoff_pass",
 ]

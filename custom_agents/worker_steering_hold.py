@@ -319,6 +319,96 @@ def is_outward_or_non_local_tool(
     return False
 
 
+_CUSTODY_WINDOW_ALLOWED_LOCAL_TOOL_IDS = frozenset(
+    {
+        "fn:files",
+        "fn:local_context",
+        "fn:calculator",
+        "fn:wait",
+        "fn:long_wait",
+        "fn:work_ledger",
+        "fn:own_context",
+        "fn:execution_plan",
+        "fn:solution_variations",
+        "fn:skills",
+        "fn:task_queue",
+        "fn:tool_loading",
+    }
+)
+_CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS = frozenset({"code:shell", "code:python"})
+_CUSTODY_WINDOW_HELD_PYTHON_ACTIONS = frozenset({"install", "delete"})
+
+
+def is_custody_window_held_tool(
+    agent: Any,
+    tool_name: str,
+    arguments: Optional[Mapping[str, Any]] = None,
+    *,
+    selected_tool: Any = None,
+    _depth: int = 0,
+) -> bool:
+    """Return ``True`` when ``tool_name`` must be held after custody-window expiry (Decision 51, C26).
+
+    Per 11A.10, after the custody window passes the holder keeps working locally (workspace
+    reads/writes, sandboxed no-network code, local waits, assumption/ledger notes) while
+    holding actions that reach outside the team or cannot be undone (broker/HTTP/CLI/MCP
+    calls, publishing, external messaging, web research, unconfined code, package installs,
+    delegation, and deletes).
+    """
+
+    if isinstance(selected_tool, StructuredOutputTool):
+        return False
+    cleaned_name = str(tool_name or "").strip()
+    if not cleaned_name:
+        return True
+    if cleaned_name == "run_tool_script":
+        return True
+    if cleaned_name == "call_tool":
+        if _depth >= 1 or not isinstance(arguments, Mapping):
+            return True
+        inner_name = str(arguments.get("name") or "").strip()
+        if not inner_name or inner_name == "call_tool":
+            return True
+        inner_inputs = arguments.get("inputs")
+        return is_custody_window_held_tool(
+            agent,
+            inner_name,
+            inner_inputs if isinstance(inner_inputs, Mapping) else None,
+            _depth=_depth + 1,
+        )
+    if cleaned_name in FUNCTION_BACKING_BROKER_TOOLS:
+        return True
+    catalog = _agent_tool_catalog(agent)
+    args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
+    try:
+        resolution = catalog.resolve_function(cleaned_name, args_dict)
+    except Exception:  # noqa: BLE001 - fail closed if catalog resolution fails
+        return True
+    if resolution.level is AccessLevel.FULL:
+        return True
+    if resolution.tool_id in _CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS:
+        if bool(args_dict.get("unconfined")):
+            return True
+        if resolution.tool_id == "code:python":
+            action = str(args_dict.get("action") or "").strip().lower()
+            if action in _CUSTODY_WINDOW_HELD_PYTHON_ACTIONS:
+                return True
+        return False
+    if resolution.tool_id in _CUSTODY_WINDOW_ALLOWED_LOCAL_TOOL_IDS:
+        if "delete" in cleaned_name.lower() or "remove" in cleaned_name.lower():
+            return True
+        return False
+    if not is_outward_or_non_local_tool(
+        agent,
+        cleaned_name,
+        arguments,
+        selected_tool=selected_tool,
+        _depth=_depth,
+    ):
+        return False
+    return True
+
+
 def _wire_tool_id_for_name(agent: Any, tool_name: str) -> str:
     cleaned = str(tool_name or "").strip()
     if not cleaned:
@@ -1188,7 +1278,22 @@ async def send_steering_seen_progress_best_effort(
             reply_target, reply_id = row_rt, row_rid
     if custody_token < 1:
         return False
-    sequence = registry.next_progress_sequence(task_id)
+    # C25: Allocate from the single durable per-task WorkLedger progress sequence when available
+    # so periodic checkpoints and steering_seen receipts never collide or regress across restarts.
+    sequence: Optional[int] = None
+    from custom_agents.work_ledger import work_ledger_for_agent
+
+    ledger = work_ledger_for_agent(agent)
+    if ledger is not None and ledger.get_task(task_id) is not None:
+        try:
+            sequence = ledger.allocate_progress_sequence(
+                task_id,
+                custody_token=custody_token,
+            )
+        except Exception:  # noqa: BLE001 - fall back to in-memory counter if task disappeared
+            sequence = None
+    if sequence is None:
+        sequence = registry.next_progress_sequence(task_id)
     try:
         await bridge.send_task_progress(
             task_id=task_id,
@@ -1655,8 +1760,19 @@ class WorkerSteeringHoldPlugin:
             task_id,
             now=self._registry._clock(),
         )
-        if outward and (steering_held or window_expired):
-            if steering_held:
+        hold_for_steering = outward and steering_held
+        hold_for_window = (
+            not hold_for_steering
+            and window_expired
+            and is_custody_window_held_tool(
+                self.runtime_agent,
+                tool_name,
+                arguments,
+                selected_tool=selected_tool,
+            )
+        )
+        if hold_for_steering or hold_for_window:
+            if hold_for_steering:
                 await self._emit_local_timeout_notices(task_id)
             action_id = (
                 str(event.tool_use.get("toolUseId") or "").strip()
@@ -1664,7 +1780,7 @@ class WorkerSteeringHoldPlugin:
             )
             hold_summary = (
                 f"Held outward tool call '{tool_name}' during steering hold."
-                if steering_held
+                if hold_for_steering
                 else f"Held outward tool call '{tool_name}' after custody window expiry."
             )
             self._registry.record_held_action(
@@ -1683,7 +1799,7 @@ class WorkerSteeringHoldPlugin:
                         summary=hold_summary,
                         state="held",
                     )
-            if steering_held and self._registry.is_actively_held(task_id):
+            if hold_for_steering and self._registry.is_actively_held(task_id):
                 event.cancel_tool = json.dumps(
                     {
                         "status": "held_for_steering",
@@ -1694,7 +1810,7 @@ class WorkerSteeringHoldPlugin:
                         ),
                     }
                 )
-            elif steering_held:
+            elif hold_for_steering:
                 event.cancel_tool = json.dumps(
                     {
                         "status": "held_after_steering_timeout",
@@ -1769,6 +1885,7 @@ __all__ = [
     "extract_last_steering_seen_from_history",
     "get_worker_hold_registry",
     "history_closed_person_steering_session",
+    "is_custody_window_held_tool",
     "is_outward_or_non_local_tool",
     "mark_turn_ended_and_flush_safe_point",
     "record_local_hold_timeout_history",

@@ -4940,6 +4940,46 @@ class AgentProtocol1WorkBridge:
             },
         )
 
+    async def send_prepared_task_result(
+        self,
+        *,
+        body: Mapping[str, Any],
+        reply_target: str,
+        reply_id: str,
+    ) -> PublishAttemptResult:
+        """Enqueue and publish a pre-validated ``task.result`` body (e.g., cut-off deadline partial/stop, C23)."""
+
+        cleaned_id = str(reply_id or "").strip()
+        if reply_target not in {"agent", "edge"} or not cleaned_id:
+            raise ValueError(
+                f"send_prepared_task_result requires reply_target in ('agent','edge') and non-empty reply_id, "
+                f"got {reply_target!r}:{reply_id!r}"
+            )
+        identity = self._identity_provider()
+        task_id = str(body.get("task_id") or "").strip()
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": reply_target,
+            "id": cleaned_id,
+        }
+        correlation: dict[str, str] = {
+            "task_id": task_id,
+            "agent_id": self.agent_id,
+        }
+        if reply_target == "edge":
+            correlation["reply_edge"] = cleaned_id
+        else:
+            correlation["requester_agent_id"] = cleaned_id
+        return await self._enqueue_and_publish_checked(
+            kind="task.result",
+            team=self.team_id,
+            body=dict(body),
+            audience=audience,
+            agent=self.agent_id,
+            correlation=correlation,
+        )
+
     async def send_task_account(
         self,
         *,

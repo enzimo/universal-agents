@@ -1044,6 +1044,28 @@ class AgentProcessHost:
 
         return await self._on_host_loop(wait())
 
+    @property
+    def last_host_record_at(self) -> Optional[datetime]:
+        """Timestamp of the newest verified ``UA1_HOSTS`` liveness record written by this host (C26)."""
+
+        msg_host = self.host
+        if msg_host is None:
+            return None
+        raw = getattr(msg_host, "last_host_record_at", None)
+        return raw if isinstance(raw, datetime) else None
+
+    @property
+    def is_connected(self) -> bool:
+        """Whether this host's NATS connection is currently connected."""
+
+        msg_host = self.host
+        if msg_host is None:
+            return False
+        nc = getattr(msg_host, "nc", None)
+        if nc is None:
+            return False
+        return bool(getattr(nc, "is_connected", False))
+
     def _call_on_agent_loop(self, hosted: _HostedAgent, function: Callable[[], Any], *, what: str) -> None:
         """Run ``function`` on the agent's own loop as a plain callback: callbacks run in the order they are handed."""
 

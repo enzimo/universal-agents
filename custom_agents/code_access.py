@@ -588,8 +588,17 @@ def code_access(
         elif outcome is not None:
             level, path = outcome
             mounts[level].append(path)
+    network_allowed = planner.network()
+    if network_allowed and planner.task_id:
+        from custom_agents.pending_report_runtime import is_task_custody_window_expired
+
+        if is_task_custody_window_expired(agent, planner.task_id):
+            network_allowed = False
+            notes.append(
+                "Sandbox network access disabled while this task's custody window is expired (Decision 51)."
+            )
     planned = CodeAccess(
-        tuple(mounts[AccessLevel.WRITE]), tuple(mounts[AccessLevel.READ]), planner.network(), notes=tuple(notes)
+        tuple(mounts[AccessLevel.WRITE]), tuple(mounts[AccessLevel.READ]), network_allowed, notes=tuple(notes)
     )
     logger.info(
         "Code sandbox access planned. event=code_access_planned agent_id=%s task_id=%s tool_id=%s "

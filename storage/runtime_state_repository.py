@@ -92,6 +92,7 @@ from .work_ledger_sql import (
     WorkLedgerLabelRow as WorkLedgerLabelRow,
     WorkLedgerTaskRow as WorkLedgerTaskRow,
     WorkLedgerWaitRow as WorkLedgerWaitRow,
+    allocate_work_ledger_progress_sequence_on_conn,
     apply_work_ledger_changes_on_conn,
     close_work_ledger_tasks_on_conn,
     delete_work_ledger_for_owners_on_conn,
@@ -353,6 +354,17 @@ class RuntimeStateRepository(Protocol):
         changes: WorkLedgerChanges,
         durable: bool = False,
     ) -> WorkLedgerApplyResult: ...
+
+    def allocate_work_ledger_progress_sequence(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        durable: bool = True,
+    ) -> int: ...
 
     def get_work_ledger_task(
         self, *, team_id: str, owner_agent_id: str, task_id: str
@@ -3284,6 +3296,33 @@ class _RelationalRuntimeStateRepository:
             )
             conn.commit()
             return result
+
+    def allocate_work_ledger_progress_sequence(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        durable: bool = True,
+    ) -> int:
+        """Atomically allocate the single durable holder message sequence for ``task_id`` (C25)."""
+
+        connect = self._connect_durable if durable else self._connect
+        with connect() as conn:
+            self._begin_recovery(conn)
+            seq = allocate_work_ledger_progress_sequence_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                custody_token=custody_token,
+                emitted_at=emitted_at,
+            )
+            conn.commit()
+            return seq
 
     def get_work_ledger_task(
         self, *, team_id: str, owner_agent_id: str, task_id: str

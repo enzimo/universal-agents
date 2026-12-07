@@ -185,6 +185,7 @@ class MessageHost:
     _liveness_sequence: int = 0
     # The state the last host record said, None before the first; records are written one at a time.
     _reported_state: Optional[str] = None
+    last_host_record_at: Optional[datetime] = None
     _reporting: asyncio.Lock = field(default_factory=asyncio.Lock)
     _last_trust_refresh: Optional[datetime] = None
     _last_forget: Optional[datetime] = None
@@ -764,6 +765,7 @@ class MessageHost:
                                        issued_at=now, expires_at=now + LIVENESS_LIFETIME)
         await self.records.put("host", runtime, document)
         self._reported_state = state
+        self.last_host_record_at = now
 
     async def renew_if_due(self) -> None:
         """Renew the certificate once two thirds of its life are gone; on another contract, only once drained."""

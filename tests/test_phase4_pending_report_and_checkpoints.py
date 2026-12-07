@@ -284,7 +284,7 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
         "renewed_by": "reconnection",
         "ends_at": format_timestamp(window_end),
     }
-    # Pure helper checks for both intermittent and connected hosts.
+    # Pure helper checks for both intermittent and connected hosts (C26).
     assert is_custody_window_expired(intermittent_window, now=BASE_TIME + timedelta(minutes=29)) is False
     assert is_custody_window_expired(intermittent_window, now=window_end) is True
     connected_window = {"renewed_by": "host_record", "seconds": 120}
@@ -293,7 +293,7 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
         is_custody_window_expired(
             connected_window,
             now=BASE_TIME + timedelta(seconds=119),
-            disconnected_since=BASE_TIME,
+            last_host_record_at=BASE_TIME,
         )
         is False
     )
@@ -301,7 +301,7 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
         is_custody_window_expired(
             connected_window,
             now=BASE_TIME + timedelta(seconds=120),
-            disconnected_since=BASE_TIME,
+            last_host_record_at=BASE_TIME,
         )
         is True
     )
@@ -331,49 +331,107 @@ async def test_custody_window_expiry_holds_outward_actions_pre_access_with_zero_
 
     dummy_strands: Any = SimpleNamespace()
     with task_work("sub_d51"):
-        # 1. Before custody window ends: outward tool passes -100.0 and reaches access hook.
+        # 1. Before custody window ends: outward tool (publish_single_page_site) passes -100.0 and reaches access hook.
         ev_open = BeforeToolCallEvent(
             agent=dummy_strands,
-            selected_tool=cast(Any, SimpleNamespace(tool_name="file_write")),
-            tool_use={"toolUseId": "tu_open_1", "name": "file_write", "input": {"path": "out.txt"}},
+            selected_tool=cast(Any, SimpleNamespace(tool_name="publish_single_page_site")),
+            tool_use={"toolUseId": "tu_open_1", "name": "publish_single_page_site", "input": {}},
             invocation_state={},
         )
         await hooks.invoke_callbacks_async(ev_open)
         assert not ev_open.cancel_tool
-        assert access_calls == ["file_write"]
+        assert access_calls == ["publish_single_page_site"]
 
-        # 2. Advance past intermittent custody window end -> outward tool held BEFORE access (zero grants spent)!
+        # 2. Advance past intermittent custody window end -> outward/irreversible tools held BEFORE access (zero grants)!
         clock.advance(31 * 60)
-        ev_held = BeforeToolCallEvent(
-            agent=dummy_strands,
-            selected_tool=cast(Any, SimpleNamespace(tool_name="file_write")),
-            tool_use={"toolUseId": "tu_held_1", "name": "file_write", "input": {"path": "out2.txt"}},
-            invocation_state={},
-        )
-        await hooks.invoke_callbacks_async(ev_held)
-        assert ev_held.cancel_tool
-        cancel_payload = json.loads(str(ev_held.cancel_tool))
-        assert cancel_payload["status"] == "held_after_custody_window_expired"
-        assert cancel_payload["reason"] == CUSTODY_WINDOW_EXPIRED_HOLD_NOTE
-        assert access_calls == ["file_write"]  # Spy was NOT called -> zero one-time grants spent!
+        for tid_use, tname, tinput in (
+            ("tu_held_pub", "publish_single_page_site", {}),
+            ("tu_held_web", "exa_search", {"query": "prices"}),
+            ("tu_held_pip", "python_env", {"action": "install", "packages": ["requests"]}),
+            ("tu_held_del", "python_env", {"action": "delete", "env_name": "old"}),
+            ("tu_held_unconf", "shell", {"command": "ls", "unconfined": True}),
+            ("tu_held_http", "http_request", {"url": "https://example.com"}),
+        ):
+            ev_held = BeforeToolCallEvent(
+                agent=dummy_strands,
+                selected_tool=cast(Any, SimpleNamespace(tool_name=tname)),
+                tool_use={"toolUseId": tid_use, "name": tname, "input": tinput},
+                invocation_state={},
+            )
+            await hooks.invoke_callbacks_async(ev_held)
+            assert ev_held.cancel_tool, f"Expected {tname} to be held after custody window expiry"
+            cancel_payload = json.loads(str(ev_held.cancel_tool))
+            assert cancel_payload["status"] == "held_after_custody_window_expired"
+            assert cancel_payload["reason"] == CUSTODY_WINDOW_EXPIRED_HOLD_NOTE
 
-        # Held action persisted durably in WorkLedger.held_actions AND WorkerHoldRegistry.
+        assert access_calls == ["publish_single_page_site"]  # Spy was NOT called -> zero one-time grants spent!
         wire_held = pending_runtime.wire_held_actions("sub_d51")
-        assert len(wire_held) == 1
-        assert wire_held[0]["action_id"] == "tu_held_1"
-        assert wire_held[0]["state"] == "held"
-        assert len(reg.held_actions("sub_d51")) == 1
+        assert len(wire_held) == 6
+        assert all(h["state"] == "held" for h in wire_held)
+        assert len(reg.held_actions("sub_d51")) == 6
 
-        # 3. Local read-only work STILL proceeds while custody window is expired!
-        ev_read = BeforeToolCallEvent(
+        # 3. C26: Local workspace writes, sandboxed no-network code, waits, and assumptions CONTINUE after window expiry!
+        for tid_use, tname, tinput in (
+            ("tu_local_read", "file_read", {"path": "notes.md"}),
+            ("tu_local_write", "file_write", {"path": "draft.md", "content": "working draft"}),
+            ("tu_local_shell", "shell", {"command": "python -c 'print(1+1)'"}),
+            ("tu_local_py", "python_env", {"action": "run", "code": "print(42)"}),
+            ("tu_local_wait", "wait", {"minutes": 1}),
+            ("tu_local_asm", "record_task_assumption", {"text": "Using Q3 numbers"}),
+        ):
+            ev_local = BeforeToolCallEvent(
+                agent=dummy_strands,
+                selected_tool=cast(Any, SimpleNamespace(tool_name=tname)),
+                tool_use={"toolUseId": tid_use, "name": tname, "input": tinput},
+                invocation_state={},
+            )
+            await hooks.invoke_callbacks_async(ev_local)
+            assert not ev_local.cancel_tool, f"Expected local tool {tname} to be allowed after custody window expiry"
+        assert access_calls == [
+            "publish_single_page_site",
+            "file_read",
+            "file_write",
+            "shell",
+            "python_env",
+            "wait",
+            "record_task_assumption",
+        ]
+
+    # 4. C26: Connected host (host_record window) driven by real AgentProcessHost.last_host_record_at!
+    ledger.register_task(
+        task_id="sub_conn_d51",
+        root_task_id="root_conn_d51",
+        requester_target="agent",
+        requester_id="lead",
+        person_ref="alice",
+        durable=True,
+    )
+    fake_host = SimpleNamespace(last_host_record_at=clock.now, is_connected=True)
+    agent._agent_host = fake_host
+    agent._custody_windows_by_task["sub_conn_d51"] = connected_window
+    with task_work("sub_conn_d51"):
+        # Fresh host record (10s old < 120s) -> outward tool allowed.
+        clock.advance(10)
+        ev_fresh = BeforeToolCallEvent(
             agent=dummy_strands,
-            selected_tool=cast(Any, SimpleNamespace(tool_name="file_read")),
-            tool_use={"toolUseId": "tu_read_1", "name": "file_read", "input": {"path": "notes.md"}},
+            selected_tool=cast(Any, SimpleNamespace(tool_name="publish_single_page_site")),
+            tool_use={"toolUseId": "tu_conn_ok", "name": "publish_single_page_site", "input": {}},
             invocation_state={},
         )
-        await hooks.invoke_callbacks_async(ev_read)
-        assert not ev_read.cancel_tool
-        assert access_calls == ["file_write", "file_read"]
+        await hooks.invoke_callbacks_async(ev_fresh)
+        assert not ev_fresh.cancel_tool
+
+        # Host stops refreshing UA1_HOSTS for >= 120s -> outward tool held pre-access!
+        clock.advance(115)
+        ev_stale = BeforeToolCallEvent(
+            agent=dummy_strands,
+            selected_tool=cast(Any, SimpleNamespace(tool_name="publish_single_page_site")),
+            tool_use={"toolUseId": "tu_conn_held", "name": "publish_single_page_site", "input": {}},
+            invocation_state={},
+        )
+        await hooks.invoke_callbacks_async(ev_stale)
+        assert ev_stale.cancel_tool
+        assert json.loads(str(ev_stale.cancel_tool))["status"] == "held_after_custody_window_expired"
 
 
 @pytest.mark.asyncio
@@ -483,7 +541,47 @@ async def test_post_access_in_flight_outward_tracking_skips_refused_and_reconcil
         assert reg.in_flight_outward_actions("sub_c06") == []
         snap_done = pending_runtime.get_pending_report("sub_c06")
         assert snap_done.in_flight_outward_actions == ()
-        assert any(a["action_id"] == "tu_ok_1" and a["state"] == "completed" for a in snap_done.held_actions)
+        # C24: Completed routine outward calls are removed cleanly so held_actions never fills up!
+        assert not any(a["action_id"] == "tu_ok_1" for a in snap_done.held_actions)
+
+        # C24 anti-eviction: 1 held + 1 outcome_unknown survive 60 completed file_write calls intact!
+        pending_runtime.record_held_action(
+            "sub_c06",
+            action_id="held_send_email",
+            action_type="send_email",
+            summary="Held customer email.",
+            state="held",
+        )
+        pending_runtime.record_held_action(
+            "sub_c06",
+            action_id="tu_unknown_http",
+            action_type="http_post",
+            summary="Unknown HTTP post outcome.",
+            state="outcome_unknown",
+        )
+        for idx in range(60):
+            tid_loop = f"tu_loop_{idx}"
+            await hooks.invoke_callbacks_async(
+                BeforeToolCallEvent(
+                    agent=dummy_strands,
+                    selected_tool=cast(Any, SimpleNamespace(tool_name="file_write")),
+                    tool_use={"toolUseId": tid_loop, "name": "file_write", "input": {"path": f"f{idx}.txt"}},
+                    invocation_state={},
+                )
+            )
+            await hooks.invoke_callbacks_async(
+                AfterToolCallEvent(
+                    agent=dummy_strands,
+                    selected_tool=cast(Any, SimpleNamespace(tool_name="file_write")),
+                    tool_use={"toolUseId": tid_loop, "name": "file_write", "input": {}},
+                    invocation_state={},
+                    result={"toolUseId": tid_loop, "status": "success", "content": []},
+                )
+            )
+        surviving_ids = {a["action_id"]: a["state"] for a in pending_runtime.wire_held_actions("sub_c06")}
+        assert surviving_ids["held_send_email"] == "held"
+        assert surviving_ids["tu_unknown_http"] == "outcome_unknown"
+        assert len(surviving_ids) == 2
 
         # 3. Access ALLOWED + exception during tool execution -> cleared from in-flight, finalized outcome_unknown!
         exc_before = BeforeToolCallEvent(
@@ -516,17 +614,18 @@ async def test_post_access_in_flight_outward_tracking_skips_refused_and_reconcil
         )
         await hooks.invoke_callbacks_async(crash_before)
 
-    # Fresh runtime on the same SQLite DB simulates process restart after crash.
-    restarted_runtime = PendingReportRuntime(
-        WorkLedger(repository=store, team_id=TEAM, owner_agent_id="worker_1"),
-        clock=clock,
-    )
-    reconciled = restarted_runtime.reconcile_in_flight_on_recovery("sub_c06")
+    # Fresh runtime + agent on same SQLite DB invokes production reconcile_task_in_flight_on_recovery (C23)!
+    from custom_agents.pending_report_runtime import reconcile_task_in_flight_on_recovery
+
+    restarted_ledger = WorkLedger(repository=store, team_id=TEAM, owner_agent_id="worker_1")
+    restarted_agent = SimpleNamespace(id="worker_1", _work_ledger=restarted_ledger, _clock=clock)
+    reconciled = reconcile_task_in_flight_on_recovery(restarted_agent, "sub_c06")
     assert len(reconciled) == 1
     assert reconciled[0]["action_id"] == "tu_crash_1"
     assert reconciled[0]["state"] == "outcome_unknown"
     # Second reconciliation is a no-op.
-    assert restarted_runtime.reconcile_in_flight_on_recovery("sub_c06") == []
+    assert reconcile_task_in_flight_on_recovery(restarted_agent, "sub_c06") == []
+    restarted_runtime = PendingReportRuntime(restarted_ledger, clock=clock)
     assert restarted_runtime.get_pending_report("sub_c06").in_flight_outward_actions == ()
 
 
@@ -752,3 +851,415 @@ def test_cutoff_deadline_actions_partial_result_continue_and_stop(tmp_path: Path
     assert parsed_stop.outcome.state == "cancelled"
     assert parsed_stop.outcome.custody_token == 4
     assert parsed_stop.outcome.reason == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_shared_durable_progress_sequence_across_periodic_steering_and_500_event_restart_c25(
+    tmp_path: Path,
+) -> None:
+    """C25: Periodic checkpoints and steering_seen receipts share one durable per-task sequence on
+    WorkLedger, survive >500 unrelated events across restarts, reset on custody_token advance, and
+    are all accepted by the requester stand-in without any stale drops."""
+
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+    from custom_agents.worker_steering_hold import send_steering_seen_progress_best_effort
+    from custom_messages.contracts.routing_v1 import MessageHeader
+    from storage.work_ledger_sql import WorkLedgerChanges, WorkLedgerEventAppend
+
+    clock = _MutableClock()
+    worker_store, worker_ledger = _make_ledger(tmp_path, "c25_worker.db")
+    worker_ledger.register_task(
+        task_id="sub_c25",
+        root_task_id="root_c25",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        durable=True,
+    )
+    # Requester side (lead) WorkLedger with S1 stand-in for sub_c25.
+    _lead_store, lead_ledger = _make_ledger(tmp_path, "c25_lead.db")
+    lead_ledger = WorkLedger(repository=_lead_store, team_id=TEAM, owner_agent_id="lead")
+    lead_ledger.register_task(task_id="root_c25", root_task_id="root_c25", person_ref="alice", durable=True)
+    lead_ledger.allocate_label(
+        task_id="root_c25",
+        label_kind="subtask",
+        record_id="sub_c25",
+        summary="Worker subtask",
+        metadata={"holder": "researcher-2", "custody_token": 1, "progress_sequence": 0},
+        durable=True,
+    )
+
+    outbox_repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c25_outbox.db")))
+    )
+    js = _RecordingJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=_worker_identity,
+        clock=clock,
+    )
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="researcher-2",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=cast(Any, SimpleNamespace()),
+        identity_provider=_worker_identity,
+        on_task_request=_noop,
+        runtime_state_store=worker_store,
+        team_lead_id_provider=lambda: "lead",
+        clock=clock,
+    )
+    worker_agent = SimpleNamespace(
+        id="researcher-2",
+        team_id=TEAM,
+        _clock=clock,
+        _work_ledger=worker_ledger,
+        _protocol1_work_bridge=bridge,
+    )
+    task_info = SimpleNamespace(
+        task=Task(task_id="sub_c25", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
+        header=MessageHeader(from_agent_id="lead", response_routing_key="lead"),
+        custody_token=1,
+    )
+
+    runtime = PendingReportRuntime(worker_ledger, clock=clock)
+    # 1. Periodic checkpoint -> seq 1
+    seq1 = await runtime.maybe_emit_periodic_progress(
+        "sub_c25",
+        send_progress=bridge.send_task_progress,
+        custody_token=1,
+        reply_target="agent",
+        reply_id="lead",
+        status="Checkpoint 1",
+        checkpoint_interval_seconds=60,
+    )
+    assert seq1 == 1
+
+    # 2. steering_seen receipt -> seq 2 (must NOT collide with 1!)
+    assert await send_steering_seen_progress_best_effort(
+        worker_agent, task_info=task_info, steer_id="steer_c25_a", summary="Saw steer A"
+    )
+    # 3. Periodic checkpoint -> seq 3
+    clock.advance(65)
+    seq3 = await runtime.maybe_emit_periodic_progress(
+        "sub_c25",
+        send_progress=bridge.send_task_progress,
+        custody_token=1,
+        reply_target="agent",
+        reply_id="lead",
+        status="Checkpoint 3",
+        checkpoint_interval_seconds=60,
+    )
+    assert seq3 == 3
+    # 4. steering_seen receipt -> seq 4
+    assert await send_steering_seen_progress_best_effort(
+        worker_agent, task_info=task_info, steer_id="steer_c25_b", summary="Saw steer B"
+    )
+
+    # Extract every primary task.progress published and feed into the real requester stand-in!
+    emitted_bodies = [
+        json.loads(payload.decode("utf-8"))["body"]
+        for subj, payload, _ in js.published
+        if ".work.control.lead" in subj
+    ]
+    assert [b["sequence"] for b in emitted_bodies] == [1, 2, 3, 4]
+    for idx, body in enumerate(emitted_bodies, start=1):
+        changes = build_ledger_effect_changes(
+            "task.progress",
+            body,
+            event_id=f"ev_c25_{idx}",
+            task_id="root_c25",
+            root_task_id="root_c25",
+            person_ref="alice",
+            sender_agent_id="researcher-2",
+            message_id=f"msg_c25_{idx}",
+            now=format_timestamp(clock.now),
+        )
+        assert not changes.is_empty
+        lead_ledger.apply_changes(changes, durable=True)
+    standin = lead_ledger.get_label_by_record_id(label_kind="subtask", record_id="sub_c25", task_id="root_c25")
+    assert standin is not None
+    assert standin.metadata["progress_sequence"] == 4
+    assert standin.metadata["steering_seen"] == "steer_c25_b"
+
+    # Insert > 500 unrelated ledger events, then restart PendingReportRuntime -> seq MUST continue at 5!
+    noise_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"noise:{i}",
+            kind="noise",
+            effect="noise",
+            summary=f"Noise {i}",
+            task_id=None,
+            now=format_timestamp(clock.now),
+        )
+        for i in range(520)
+    )
+    worker_ledger.apply_changes(WorkLedgerChanges(events=noise_events), durable=False)
+    clock.advance(65)
+    restarted_runtime = PendingReportRuntime(
+        WorkLedger(repository=worker_store, team_id=TEAM, owner_agent_id="worker_1"),
+        clock=clock,
+    )
+    seq5 = await restarted_runtime.maybe_emit_periodic_progress(
+        "sub_c25",
+        send_progress=bridge.send_task_progress,
+        custody_token=1,
+        reply_target="agent",
+        reply_id="lead",
+        status="Checkpoint after 520 events and restart",
+        checkpoint_interval_seconds=60,
+    )
+    assert seq5 == 5
+
+    # Advancing custody_token resets the sequence cleanly to 1!
+    clock.advance(65)
+    seq_tok2 = await restarted_runtime.maybe_emit_periodic_progress(
+        "sub_c25",
+        send_progress=bridge.send_task_progress,
+        custody_token=2,
+        reply_target="agent",
+        reply_id="lead",
+        status="Checkpoint under custody_token=2",
+        checkpoint_interval_seconds=60,
+    )
+    assert seq_tok2 == 1
+
+
+@pytest.mark.asyncio
+async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_steering_rework_c23(
+    tmp_path: Path,
+) -> None:
+    """C23: Exercises all real production callers end-to-end: record_task_assumption tool,
+    apply_protocol1_task_steer rework marking, and run_holder_cutoff_pass (periodic checkpoints
+    using team checkpoint_interval_seconds + cut-off-only deadline partial_result execution)."""
+
+    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+
+    register_protocol1_steering_hooks()
+    from custom_agents.pending_report_runtime import run_holder_cutoff_pass
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+    from custom_tools.providers.work_ledger import record_task_assumption
+    from custom_tools.runtime_context import set_agent_ref
+
+    clock = _MutableClock()
+    store, ledger = _make_ledger(tmp_path, "c23_prod.db")
+    dl = BASE_TIME + timedelta(minutes=10)
+    ledger.register_task(
+        task_id="sub_c23",
+        root_task_id="root_c23",
+        parent_task_id="root_c23",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        deadline_at=format_timestamp(dl),
+        deadline_rule=None,  # Must fall back to team cutoff_deadline_action='partial_result'
+        durable=True,
+    )
+
+    tm = TaskManager(db_path=str(tmp_path / "c23_tm.db"))
+    tm.set_owner_identity("researcher-2", "researcher-2", TEAM, "Researcher")
+    tm.add_task(
+        Task(
+            task_id="sub_c23",
+            parent_task_id="root_c23",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Prepare Q3 cost breakdown",
+        ),
+        MessageHeader(from_agent_id="lead", response_routing_key="lead"),
+        MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+        owner_person_id="alice",
+    )
+    tm.update_main_task_state("sub_c23", ProgressState.IN_PROGRESS, format_timestamp(clock.now))
+    tm.get_task_info("sub_c23").custody_token = 2
+
+    blobs = _MemoryBlobStore()
+    outbox_repo = Protocol1DurableOutboxRepository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c23_outbox.db")))
+    )
+    js = _RecordingJetStream()
+    outbox = Protocol1DurableOutbox(
+        outbox_repo,
+        js,
+        owner_scope=f"host:{TEAM}:worker-host-1",
+        identity_provider=_worker_identity,
+        clock=clock,
+    )
+
+    async def _noop(*_a: Any, **_k: Any) -> None:
+        return None
+
+    bridge = AgentProtocol1WorkBridge(
+        team_id=TEAM,
+        agent_id="researcher-2",
+        agent_role="worker",
+        outbox=outbox,
+        replay_ledger=cast(Any, SimpleNamespace()),
+        identity_provider=_worker_identity,
+        on_task_request=_noop,
+        runtime_state_store=store,
+        team_lead_id_provider=lambda: "lead",
+        blob_store=blobs,
+        clock=clock,
+    )
+    agent = SimpleNamespace(
+        id="researcher-2",
+        team_id=TEAM,
+        task_manager=tm,
+        team_settings={"checkpoint_interval_seconds": 120, "cutoff_deadline_action": "partial_result"},
+        _clock=clock,
+        _work_ledger=ledger,
+        _protocol1_work_bridge=bridge,
+        _is_cut_off=False,
+        mid_turn_task_steering_enabled=True,
+        paused=True,
+    )
+
+    # 1. Production @tool record_task_assumption records assumption durably in WorkLedger!
+    set_agent_ref(cast(Any, agent))
+    try:
+        with task_work("sub_c23"):
+            tool_out = json.loads(
+                record_task_assumption(
+                    text="Report covers Q3 only.",
+                    affects=["section_2", "summary_table"],
+                    assumption_id="asm_q3_scope",
+                )
+            )
+    finally:
+        set_agent_ref(None)
+    assert tool_out["status"] == "recorded"
+    assert tool_out["assumption"]["assumption_id"] == "asm_q3_scope"
+
+    # 2. Production apply_protocol1_task_steer marks asm_q3_scope for rework when steering corrects it!
+    decoded_steer = DecodedTaskSteer(
+        task_id="sub_c23",
+        steer_id="steer_c23_1",
+        person_steering_id="ps_c23_1",
+        action_type="guidance",
+        guidance_source="lead",
+        guidance_text="Update asm_q3_scope: include Q2 figures too.",
+        attachments=(),
+        replied_message=None,
+        sender_agent_id="lead",
+        sender_runtime="lead-host-1",
+        sender_is_team_services=False,
+        sender_is_lead=True,
+        expires_at=clock.now + timedelta(minutes=5),
+        issued_at=clock.now,
+    )
+    steer_outcome = await apply_protocol1_task_steer(
+        agent,
+        task_info=tm.get_task_info("sub_c23"),
+        decoded=decoded_steer,
+        blob_store=blobs,
+    )
+    assert steer_outcome == "guidance_applied"
+    runtime = PendingReportRuntime(ledger, clock=clock)
+    markers = runtime.list_rework_markers("sub_c23")
+    assert len(markers) == 1
+    assert markers[0].assumption_id == "asm_q3_scope"
+    assert markers[0].affects == ("section_2", "summary_table")
+    assert markers[0].steer_id == "steer_c23_1"
+
+    # 3. Production run_holder_cutoff_pass emits checkpoint using team interval (120s) and does NOT fire
+    # cut-off deadline while connected (_is_cut_off=False), even after deadline_at!
+    clock.advance(11 * 60)  # Past dl, still connected!
+    pass1 = await run_holder_cutoff_pass(agent, now=clock.now)
+    assert pass1["checkpoints_emitted"] == 1
+    assert pass1["deadline_actions"] == []
+    assert len(blobs.puts) == 1
+    assert ledger.get_task("sub_c23").is_open is True
+
+    # Within team interval (60s < 120s) -> does not emit a second checkpoint yet.
+    clock.advance(60)
+    pass2 = await run_holder_cutoff_pass(agent, now=clock.now)
+    assert pass2["checkpoints_emitted"] == 0
+
+    # At +120s -> emits next checkpoint!
+    clock.advance(65)
+    pass3 = await run_holder_cutoff_pass(agent, now=clock.now)
+    assert pass3["checkpoints_emitted"] == 1
+
+    # 4. Now host becomes cut off past deadline -> run_holder_cutoff_pass prepares and publishes
+    # typed partial_result through bridge.send_prepared_task_result and closes task!
+    agent._is_cut_off = True
+    pass4 = await run_holder_cutoff_pass(agent, now=clock.now)
+    assert pass4["deadline_actions"] == [{"task_id": "sub_c23", "action": "partial_result"}]
+    assert ledger.get_task("sub_c23").is_open is False
+    assert tm.get_task_info("sub_c23").state == ProgressState.PARTIAL
+    result_frames = [
+        json.loads(payload.decode("utf-8"))
+        for _, payload, _ in js.published
+        if json.loads(payload.decode("utf-8")).get("kind") == "task.result"
+    ]
+    assert len(result_frames) >= 1
+    validated_result = TaskResultBody.model_validate(result_frames[-1]["body"])
+    assert validated_result.outcome.state == "partial"
+    assert validated_result.outcome.custody_token == 2
+    assert "asm_q3_scope" in validated_result.outcome.missing
+    assert validated_result.assumptions is not None and len(validated_result.assumptions) == 1
+
+
+@pytest.mark.asyncio
+async def test_connected_host_record_publish_feeds_last_host_record_at_c26(tmp_path: Path) -> None:
+    """C26: Real MessageHost._publish updates last_host_record_at, exposed via AgentProcessHost.last_host_record_at
+    into is_task_custody_window_expired for connected host_record custody windows."""
+
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_agents.pending_report_runtime import is_task_custody_window_expired
+    from custom_transport.protocol1.host_runtime import MessageHost
+
+    clock = _MutableClock()
+    written: list[tuple[str, str]] = []
+
+    class _FakeRecords:
+        def signed(self, kind: str, key: str, body: Mapping[str, Any], **_kw: Any) -> dict[str, Any]:
+            return {"record": kind, "key": key, "body": dict(body)}
+
+        async def put(self, kind: str, key: str, document: Mapping[str, Any]) -> None:
+            _ = document
+            written.append((kind, key))
+
+    msg_host = object.__new__(MessageHost)
+    msg_host.records = cast(Any, _FakeRecords())
+    msg_host.clock = clock
+    msg_host._liveness_sequence = 0
+    msg_host._reported_state = None
+    msg_host.last_host_record_at = None
+    msg_host.profile = cast(Any, SimpleNamespace(runtime="worker-host-1"))
+    msg_host.liveness_body = cast(Any, lambda state: {"state": state})  # type: ignore[method-assign]
+
+    proc_host = object.__new__(AgentProcessHost)
+    proc_host.host = msg_host
+
+    assert proc_host.last_host_record_at is None
+    await msg_host._publish("active")
+    assert written == [("host", "worker-host-1")]
+    assert proc_host.last_host_record_at == BASE_TIME
+
+    agent = SimpleNamespace(
+        id="worker_1",
+        _clock=clock,
+        _agent_host=proc_host,
+        _custody_windows_by_task={"sub_h": {"renewed_by": "host_record", "seconds": 120}},
+    )
+    clock.advance(60)
+    assert is_task_custody_window_expired(agent, "sub_h", now=clock.now) is False
+    clock.advance(60)
+    assert is_task_custody_window_expired(agent, "sub_h", now=clock.now) is True
+    # Writing a fresh host record renews the connected window immediately!
+    await msg_host._publish("active")
+    assert proc_host.last_host_record_at == clock.now
+    assert is_task_custody_window_expired(agent, "sub_h", now=clock.now) is False

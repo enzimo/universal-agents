@@ -189,10 +189,11 @@ tools:
   - tool_id: fn:work_ledger
     provider: work_ledger
     display_name: Work ledger
-    description: Inspect your open tasks, subtasks, questions, attachments, reports, waits, and recent changes by short label.
+    description: Inspect your open tasks, subtasks, questions, attachments, reports, waits, and recent changes by short label, and record working assumptions on the current task.
     tool_sets: [agent_runtime, standard]
     functions:
       inspect_work_ledger: read
+      record_task_assumption: read
 
   - tool_id: fn:steering
     provider: steering

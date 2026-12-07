@@ -1637,6 +1637,15 @@ async def apply_protocol1_task_steer(
         pending_map = {}
         agent._pending_proactive_task_steering = pending_map
     pending_map.setdefault(task_id, []).append(steering)
+    # C23: Mark any declared assumptions referenced by this guidance for dependent rework.
+    from custom_agents.pending_report_runtime import mark_steering_corrected_assumptions
+
+    mark_steering_corrected_assumptions(
+        agent,
+        task_id=task_id,
+        guidance_text=text,
+        steer_id=decoded.steer_id,
+    )
     # F1: Clear the matching hold and wake safe-point waiters ONLY AFTER attachments,
     # history, and pending_map are durably in place so the resumed worker reads guidance.
     _clear_matching_hold()

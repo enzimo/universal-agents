@@ -580,6 +580,25 @@ class RuntimeStateStore:
             durable=durable,
         )
 
+    def allocate_work_ledger_progress_sequence(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        durable: bool = True,
+    ) -> int:
+        return self._repository.allocate_work_ledger_progress_sequence(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+            custody_token=custody_token,
+            emitted_at=emitted_at,
+            durable=durable,
+        )
+
     def get_work_ledger_task(
         self, *, team_id: str, owner_agent_id: str, task_id: str
     ) -> Optional[WorkLedgerTaskRow]:

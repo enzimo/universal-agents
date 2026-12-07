@@ -901,6 +901,27 @@ class WorkLedger:
             ),
         )
 
+    def allocate_progress_sequence(
+        self,
+        task_id: str,
+        *,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        durable: bool = True,
+    ) -> int:
+        """Atomically allocate the single durable holder sequence for ``task_id`` (C25)."""
+
+        return int(
+            self._repository.allocate_work_ledger_progress_sequence(
+                team_id=self.team_id,
+                owner_agent_id=self.owner_agent_id,
+                task_id=task_id,
+                custody_token=custody_token,
+                emitted_at=emitted_at,
+                durable=durable,
+            )
+        )
+
     def register_task(
         self,
         *,
@@ -1816,6 +1837,9 @@ def build_admission_work_ledger_changes(
 def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
     """Return a ``WorkLedger`` for ``agent`` when runtime storage and team identity exist."""
 
+    existing = getattr(agent, "_work_ledger", None)
+    if isinstance(existing, WorkLedger):
+        return existing
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     agent_id = str(getattr(agent, "id", "") or "").strip()
     manager = getattr(agent, "task_manager", None)

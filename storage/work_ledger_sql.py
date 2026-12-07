@@ -40,6 +40,7 @@ import logging
 from typing import Any, Mapping, Optional, Sequence
 
 from storage.sql_dialect import POSTGRES, SqlDialect
+from storage.table_columns import ensure_column
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -180,6 +181,9 @@ class WorkLedgerTaskRow:
     created_at: str
     updated_at: str
     last_event_seq: int
+    progress_sequence: int = 0
+    progress_custody_token: int = 0
+    last_progress_at: Optional[str] = None
 
     @property
     def label(self) -> str:
@@ -481,10 +485,16 @@ def ensure_work_ledger_schema(conn: Any) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             last_event_seq INTEGER NOT NULL DEFAULT 0,
+            progress_sequence INTEGER NOT NULL DEFAULT 0,
+            progress_custody_token INTEGER NOT NULL DEFAULT 0,
+            last_progress_at TEXT,
             PRIMARY KEY (team_id, owner_agent_id, task_id)
         )
         """
     )
+    ensure_column(conn, "agent_work_ledger_tasks", "progress_sequence", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, "agent_work_ledger_tasks", "progress_custody_token", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, "agent_work_ledger_tasks", "last_progress_at", "TEXT")
     conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_work_ledger_tasks_number
@@ -616,7 +626,7 @@ _TASK_COLS = (
     "intent_text, deadline_at, deadline_rule, plan_ref_json, checkpoint_ref_json, "
     "history_summary, subtask_counter, question_counter, attachment_counter, report_counter, "
     "assumptions_json, held_actions_json, decisions_ahead_json, digest_cursor_seq, "
-    "created_at, updated_at, last_event_seq"
+    "created_at, updated_at, last_event_seq, progress_sequence, progress_custody_token, last_progress_at"
 )
 
 _LABEL_COLS = (
@@ -666,6 +676,9 @@ def _row_to_task(raw: Sequence[Any]) -> WorkLedgerTaskRow:
         created_at=str(raw[26]),
         updated_at=str(raw[27]),
         last_event_seq=int(raw[28]),
+        progress_sequence=int(raw[29] or 0) if len(raw) > 29 else 0,
+        progress_custody_token=int(raw[30] or 0) if len(raw) > 30 else 0,
+        last_progress_at=None if (len(raw) <= 31 or raw[31] is None) else str(raw[31]),
     )
 
 
@@ -1219,7 +1232,7 @@ def upsert_ledger_task_on_conn(
         task_number = _bump_task_number(
             conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, ts=ts
         )
-        placeholders = ", ".join(b for _ in range(29))
+        placeholders = ", ".join(b for _ in range(32))
         conn.execute(
             f"""
             INSERT INTO agent_work_ledger_tasks ({_TASK_COLS})
@@ -1255,6 +1268,9 @@ def upsert_ledger_task_on_conn(
                 ts,
                 ts,
                 initial_cursor_seq,
+                0,
+                0,
+                None,
             ),
         )
     else:
@@ -2781,6 +2797,58 @@ def apply_work_ledger_changes_on_conn(
     )
 
 
+def allocate_work_ledger_progress_sequence_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    task_id: str,
+    custody_token: int,
+    emitted_at: Optional[str] = None,
+) -> int:
+    """Atomically allocate the single durable holder message sequence for ``task_id`` (C25).
+
+    Resets to 1 when ``custody_token`` advances past ``progress_custody_token``; otherwise
+    increments ``progress_sequence`` monotonically. Uses ``FOR UPDATE`` on PostgreSQL.
+    """
+
+    b = dialect.bind
+    lock_clause = " FOR UPDATE" if dialect == POSTGRES else ""
+    row = conn.execute(
+        f"""
+        SELECT progress_sequence, progress_custody_token, last_progress_at
+        FROM agent_work_ledger_tasks
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}{lock_clause}
+        """,
+        (team_id, owner_agent_id, task_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Task {task_id!r} not found in agent_work_ledger_tasks.")
+    cur_seq = int(row[0] or 0)
+    cur_token = int(row[1] or 0)
+    token = max(1, int(custody_token))
+    if token > cur_token:
+        next_seq = 1
+        next_token = token
+    else:
+        next_seq = cur_seq + 1
+        next_token = max(cur_token, token)
+    now_iso = emitted_at or _utc_now_iso()
+    conn.execute(
+        f"""
+        UPDATE agent_work_ledger_tasks
+        SET progress_sequence = {b},
+            progress_custody_token = {b},
+            last_progress_at = COALESCE({b}, last_progress_at),
+            updated_at = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+        """,
+        (next_seq, next_token, emitted_at, now_iso, team_id, owner_agent_id, task_id),
+    )
+    return next_seq
+
+
 __all__ = [
     "CLOSED_TASK_PRUNE_KEEP",
     "LABEL_CLOSED_STATES",
@@ -2813,6 +2881,7 @@ __all__ = [
     "WorkLedgerWaitUpsert",
     "advance_digest_cursor_on_conn",
     "allocate_ledger_label_on_conn",
+    "allocate_work_ledger_progress_sequence_on_conn",
     "append_ledger_event_on_conn",
     "apply_work_ledger_changes_on_conn",
     "close_ledger_wait_on_conn",

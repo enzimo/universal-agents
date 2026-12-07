@@ -236,4 +236,44 @@ def inspect_work_ledger(
     return json.dumps(result)
 
 
-PROVIDER = ToolProvider(name="work_ledger", tools=(inspect_work_ledger,))
+@tool
+def record_task_assumption(
+    text: str,
+    affects: Optional[list[str]] = None,
+    assumption_id: str = "",
+) -> str:
+    """Record a working assumption for the current task so later steering can mark dependent parts for rework.
+
+    Pass a clear ``text`` statement of the assumption, optional ``affects`` names of sections,
+    files, or subtask labels that rely on it, and an optional short ``assumption_id`` (for
+    example ``asm_q3_scope``). Recorded assumptions are included in periodic progress
+    checkpoints and the final task result.
+    """
+
+    agent = get_agent_ref()
+    if agent is None:
+        return json.dumps({"error": "No active agent context is available."})
+    task_id = bound_task_id()
+    if not task_id:
+        return json.dumps({"error": "No active task is bound to this turn."})
+    from custom_agents.pending_report_runtime import get_pending_report_runtime
+
+    runtime = get_pending_report_runtime(agent)
+    if runtime is None:
+        return json.dumps({"error": "Work ledger is not configured on this agent."})
+    if runtime.ledger.get_task(task_id) is None:
+        return json.dumps({"error": "The current task is not registered in the work ledger."})
+    cleaned_text = str(text or "").strip()
+    if not cleaned_text:
+        return json.dumps({"error": "Assumption text must not be empty."})
+    cleaned_affects = [str(item).strip() for item in (affects or ()) if str(item or "").strip()]
+    saved = runtime.record_assumption(
+        task_id,
+        text=cleaned_text,
+        affects=cleaned_affects,
+        assumption_id=assumption_id.strip() or None,
+    )
+    return json.dumps({"status": "recorded", "assumption": saved})
+
+
+PROVIDER = ToolProvider(name="work_ledger", tools=(inspect_work_ledger, record_task_assumption))
