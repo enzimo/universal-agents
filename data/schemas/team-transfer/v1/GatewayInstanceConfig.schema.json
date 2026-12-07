@@ -362,8 +362,8 @@
           "default": "partial_result",
           "enum": [
             "partial_result",
-            "continue",
-            "stop"
+            "stop",
+            "continue"
           ],
           "title": "Cutoff Deadline Action",
           "type": "string"

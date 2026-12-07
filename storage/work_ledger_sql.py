@@ -81,7 +81,19 @@ TASK_CLOSED_STATES = frozenset(
 )
 LABEL_OPEN_STATES = frozenset({"open", "standin", "waiting"})
 LABEL_CLOSED_STATES = frozenset(
-    {"resolved", "answered", "closed", "cancelled", "late_work", "refused", "handed_back", "failed", "expired"}
+    {
+        "resolved",
+        "answered",
+        "closed",
+        "cancelled",
+        "late_work",
+        "refused",
+        "handed_back",
+        "failed",
+        "expired",
+        "superseded",
+        "abandoned",
+    }
 )
 WAIT_OPEN_STATES = frozenset({"open"})
 
@@ -298,6 +310,8 @@ class WorkLedgerLabelStateUpdate:
     summary: Optional[str] = None
     metadata_patch: Optional[Mapping[str, Any]] = None
     monotonic_int_field: Optional[str] = None
+    monotonic_tuple_fields: Optional[tuple[str, ...]] = None
+    list_merge_patches: Optional[Mapping[str, tuple[Optional[str], Sequence[Any]]]] = None
     now: Optional[str] = None
 
 
@@ -1602,6 +1616,39 @@ def update_ledger_label_state_on_conn(
                 existing.record_id,
             )
             return existing
+    if spec.monotonic_tuple_fields and spec.metadata_patch:
+        inc_tuple: list[int] = []
+        stored_tuple: list[int] = []
+        comparable = True
+        for field_name in spec.monotonic_tuple_fields:
+            inc_v = spec.metadata_patch.get(field_name)
+            cur_v = existing.metadata.get(field_name)
+            if (
+                isinstance(inc_v, int)
+                and not isinstance(inc_v, bool)
+                and isinstance(cur_v, int)
+                and not isinstance(cur_v, bool)
+            ):
+                inc_tuple.append(inc_v)
+                stored_tuple.append(cur_v)
+            else:
+                comparable = False
+                break
+        if comparable and tuple(inc_tuple) < tuple(stored_tuple):
+            _LOGGER.warning(
+                "Ignored stale WorkLedger label update with older %s (%s < %s). "
+                "event=work_ledger_stale_label_update_ignored team_id=%s owner_agent_id=%s "
+                "task_id=%s label=%s record_id=%s",
+                spec.monotonic_tuple_fields,
+                tuple(inc_tuple),
+                tuple(stored_tuple),
+                team_id,
+                owner_agent_id,
+                existing.task_id,
+                existing.label,
+                existing.record_id,
+            )
+            return existing
     target_state = existing.state
     if spec.state is not None and spec.state != existing.state:
         # C23: Never transition a label out of LABEL_CLOSED_STATES (answered, resolved, closed,
@@ -1625,6 +1672,30 @@ def update_ledger_label_state_on_conn(
     merged_meta = dict(existing.metadata)
     if spec.metadata_patch:
         merged_meta.update(spec.metadata_patch)
+    if spec.list_merge_patches:
+        for list_field, (key_field, incoming_items) in spec.list_merge_patches.items():
+            raw_cur = merged_meta.get(list_field)
+            cur_list: list[Any] = list(raw_cur) if isinstance(raw_cur, list) else []
+            for inc_item in incoming_items:
+                if key_field and isinstance(inc_item, Mapping):
+                    inc_key = inc_item.get(key_field)
+                    matched_idx = next(
+                        (
+                            idx
+                            for idx, cur_el in enumerate(cur_list)
+                            if isinstance(cur_el, Mapping) and cur_el.get(key_field) == inc_key
+                        ),
+                        None,
+                    )
+                    if matched_idx is not None:
+                        updated_el = dict(cur_list[matched_idx])
+                        updated_el.update(dict(inc_item))
+                        cur_list[matched_idx] = updated_el
+                    else:
+                        cur_list.append(dict(inc_item))
+                elif inc_item not in cur_list:
+                    cur_list.append(inc_item)
+            merged_meta[list_field] = cur_list
     summary = existing.summary if spec.summary is None else spec.summary
     if target_state == existing.state and summary == existing.summary and merged_meta == existing.metadata:
         return existing

@@ -282,6 +282,9 @@ class DecodedProtocol1TaskRequest:
     thread_record: Optional[Any] = None
     intent_version: Optional[int] = None
     intent_text: Optional[str] = None
+    deadline_at: Optional[str] = None
+    deadline_rule: Optional[str] = None
+    expected_offline_until: Optional[str] = None
 
     @property
     def reply_edge(self) -> Optional[str]:
@@ -522,6 +525,14 @@ def decode_task_request_envelope(
                 else 0
             )
 
+    raw_deadline = work.get("deadline")
+    decoded_deadline_at: Optional[str] = None
+    decoded_deadline_rule: Optional[str] = None
+    if isinstance(raw_deadline, Mapping):
+        decoded_deadline_at = _optional_str(raw_deadline, "at")
+        decoded_deadline_rule = _optional_str(raw_deadline, "rule")
+    decoded_expected_offline_until = _optional_str(work, "expected_offline_until")
+
     task = Task(
         task_id=task_id,
         parent_task_id=parent_task_id,
@@ -606,6 +617,9 @@ def decode_task_request_envelope(
         reassignment_notice=reassignment_notice,
         intent_version=decoded_intent_version,
         intent_text=decoded_intent_text,
+        deadline_at=decoded_deadline_at,
+        deadline_rule=decoded_deadline_rule,
+        expected_offline_until=decoded_expected_offline_until,
     )
 
 
@@ -4084,6 +4098,9 @@ class AgentProtocol1WorkBridge:
         decisions_ahead: Sequence[Mapping[str, Any]] = (),
         intent_version: Optional[int] = None,
         intent_text: Optional[str] = None,
+        deadline_at: Optional[datetime | str] = None,
+        deadline_rule: Optional[str] = None,
+        expected_offline_until: Optional[datetime | str] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
@@ -4176,7 +4193,52 @@ class AgentProtocol1WorkBridge:
             decisions_ahead=decisions_ahead,
             intent_version=intent_version,
             intent_text=intent_text,
+            deadline_at=deadline_at,
+            deadline_rule=deadline_rule,
+            expected_offline_until=expected_offline_until,
         )
+        # C03: Persist requester-set deadline and expected_offline_until onto the S<n> stand-in.
+        resolved_parent_tid = parent_task_id if parent_task_id is not None else task.parent_task_id
+        if resolved_parent_tid:
+            standin_ledger = self._work_ledger()
+            if standin_ledger is not None:
+                standin_meta: dict[str, Any] = {
+                    "delegated_at": format_timestamp(self._clock()),
+                }
+                wire_deadline = body.get("work", {}).get("deadline")
+                if isinstance(wire_deadline, Mapping):
+                    standin_meta["deadline_at"] = str(wire_deadline["at"])
+                    standin_meta["deadline_rule"] = str(wire_deadline["rule"])
+                wire_offline = body.get("work", {}).get("expected_offline_until")
+                if isinstance(wire_offline, str) and wire_offline.strip():
+                    standin_meta["expected_offline_until"] = wire_offline.strip()
+                try:
+                    from storage.work_ledger_sql import (
+                        LABEL_KIND_SUBTASK,
+                        WorkLedgerChanges,
+                        WorkLedgerLabelStateUpdate,
+                    )
+
+                    await asyncio.to_thread(
+                        standin_ledger.apply_changes,
+                        WorkLedgerChanges(
+                            label_updates=(
+                                WorkLedgerLabelStateUpdate(
+                                    task_id=str(resolved_parent_tid),
+                                    label_kind=LABEL_KIND_SUBTASK,
+                                    record_id=task.task_id,
+                                    state=None,
+                                    metadata_patch=standin_meta,
+                                ),
+                            )
+                        ),
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    self._logger.debug(
+                        "[%s] Skipped stand-in deadline metadata sync on delegation send: %s",
+                        self.agent_id,
+                        exc,
+                    )
         identity = self._identity_provider()
         audience = {
             "installation": identity.installation,
@@ -7321,6 +7383,9 @@ async def dispatch_agent_protocol1_outbound(
     ttl_seconds: Optional[float] = None,
     require_bridge: bool = False,
     custody_token: Optional[int] = None,
+    deadline_at: Optional[datetime | str] = None,
+    deadline_rule: Optional[str] = None,
+    expected_offline_until: Optional[datetime | str] = None,
 ) -> bool:
     """Route Step 7a agent-to-agent and pool kinds over protocol 1.
 
@@ -7620,6 +7685,37 @@ async def dispatch_agent_protocol1_outbound(
                 if isinstance(root_stmt, str) and root_stmt.strip():
                     propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
                     propagated_intent_text = normalize_intent_text(root_stmt)
+        resolved_deadline_at: Optional[datetime | str] = deadline_at
+        resolved_deadline_rule: Optional[str] = deadline_rule
+        resolved_expected_offline: Optional[datetime | str] = expected_offline_until
+        if (
+            resolved_deadline_at is None
+            or resolved_deadline_rule is None
+            or resolved_expected_offline is None
+        ) and content.parent_task_id:
+            standin_ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+            if standin_ledger is not None:
+                try:
+                    existing_sub = await asyncio.to_thread(
+                        standin_ledger.get_label_by_record_id,
+                        label_kind="subtask",
+                        record_id=content.task_id,
+                        task_id=content.parent_task_id,
+                    )
+                    if existing_sub is not None:
+                        s_meta = existing_sub.metadata or {}
+                        if resolved_deadline_at is None and s_meta.get("deadline_at"):
+                            resolved_deadline_at = str(s_meta["deadline_at"])
+                        if resolved_deadline_rule is None and s_meta.get("deadline_rule"):
+                            resolved_deadline_rule = str(s_meta["deadline_rule"])
+                        if resolved_expected_offline is None and s_meta.get("expected_offline_until"):
+                            resolved_expected_offline = str(s_meta["expected_offline_until"])
+                except Exception:  # noqa: BLE001
+                    pass
+        if resolved_deadline_at is not None and not resolved_deadline_rule:
+            from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
+
+            _, _, resolved_deadline_rule = resolve_cutoff_waiting_settings(agent)
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -7641,6 +7737,9 @@ async def dispatch_agent_protocol1_outbound(
             decisions_ahead=raw_decisions_ahead or (),
             intent_version=propagated_intent_version,
             intent_text=propagated_intent_text,
+            deadline_at=resolved_deadline_at,
+            deadline_rule=resolved_deadline_rule,
+            expected_offline_until=resolved_expected_offline,
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,
@@ -7865,6 +7964,9 @@ async def dispatch_protocol1_outbound(
     for_administrators: bool = False,
     require_bridge: bool = False,
     custody_token: Optional[int] = None,
+    deadline_at: Optional[datetime | str] = None,
+    deadline_rule: Optional[str] = None,
+    expected_offline_until: Optional[datetime | str] = None,
 ) -> bool:
     """Combined protocol 1 outbound dispatcher covering Step 6a/6b gateway kinds and Step 7a agent/pool kinds."""
 
@@ -7883,6 +7985,9 @@ async def dispatch_protocol1_outbound(
         ttl_seconds=ttl_seconds,
         require_bridge=require_bridge,
         custody_token=custody_token,
+        deadline_at=deadline_at,
+        deadline_rule=deadline_rule,
+        expected_offline_until=expected_offline_until,
     )
 
 
@@ -7954,6 +8059,9 @@ async def send_agent_outbound(
     ttl_seconds: Optional[float] = None,
     for_administrators: bool = False,
     custody_token: Optional[int] = None,
+    deadline_at: Optional[datetime | str] = None,
+    deadline_rule: Optional[str] = None,
+    expected_offline_until: Optional[datetime | str] = None,
 ) -> Optional[int]:
     """Shared agent outbound send boundary: dispatches through protocol 1 when a bridge is attached.
 
@@ -7972,6 +8080,9 @@ async def send_agent_outbound(
         ttl_seconds=ttl_seconds,
         for_administrators=for_administrators,
         custody_token=custody_token,
+        deadline_at=deadline_at,
+        deadline_rule=deadline_rule,
+        expected_offline_until=expected_offline_until,
     ):
         return None
     if has_bridge:
@@ -8424,6 +8535,10 @@ def build_agent_protocol1_work_bridge(
                 req_kwargs["thread_record"] = decoded.thread_record
             if (accepts_var_kw or "request_intent_text" in param_names) and decoded.intent_text:
                 req_kwargs["request_intent_text"] = decoded.intent_text
+            if (accepts_var_kw or "request_deadline_at" in param_names) and decoded.deadline_at:
+                req_kwargs["request_deadline_at"] = decoded.deadline_at
+            if (accepts_var_kw or "request_deadline_rule" in param_names) and decoded.deadline_rule:
+                req_kwargs["request_deadline_rule"] = decoded.deadline_rule
             status = await handle_req(**req_kwargs)
             refresh = getattr(agent, "_refresh_self_agent_state", None)
             if callable(refresh):
@@ -9669,6 +9784,13 @@ def build_agent_protocol1_work_bridge(
             receiver_is_lead=is_lead,
             logger=agent_logger,
         )
+        if bridge_holder:
+            await bridge_holder[0]._apply_registry_ledger_effect(
+                "task.progress",
+                verified,
+                event_id=f"task.progress:{decoded.task_id}:{decoded.custody_token}:{decoded.sequence}",
+                task_id=decoded.task_id,
+            )
         agent_logger.debug(
             "Recorded protocol 1 task.progress update from authoritative holder. "
             "event=protocol1_task_progress_received team_id=%s task_id=%s sender=%s state=%s",
@@ -9684,7 +9806,6 @@ def build_agent_protocol1_work_bridge(
         verified: VerifiedFrame,
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
-        _ = verified
         await asyncio.to_thread(
             verify_requester_task_result_holder,
             team_custody_repo,
@@ -9697,6 +9818,13 @@ def build_agent_protocol1_work_bridge(
             receiver_is_lead=is_lead,
             logger=agent_logger,
         )
+        if bridge_holder:
+            await bridge_holder[0]._apply_registry_ledger_effect(
+                "task.account",
+                verified,
+                event_id=f"task.account:{decoded.task_id}:{verified.frame.message_id}",
+                task_id=decoded.task_id,
+            )
         agent_logger.debug(
             "Recorded protocol 1 task.account update from authoritative holder. "
             "event=protocol1_task_account_received team_id=%s task_id=%s sender=%s",

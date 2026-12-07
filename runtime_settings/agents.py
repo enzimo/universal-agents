@@ -3,7 +3,7 @@
 from __future__ import annotations
 import copy
 from functools import lru_cache
-from typing import Any, Dict, Literal, Optional
+from typing import Any, Dict, Literal, Optional, TypeAlias, cast, get_args
 from pydantic import BaseModel, Field, field_validator, model_validator
 from runtime_settings.knowledge import KnowledgeSettings
 from runtime_settings.memory import (
@@ -38,9 +38,9 @@ from default_values import (
     MIN_STEERING_HOLD_MARGIN_SECONDS,
     MIN_STEERING_HOLD_SECONDS,
     MIN_UNREACHABLE_OVERDUE_SECONDS,
-    VALID_CUTOFF_DEADLINE_ACTIONS,
 )
 from custom_messages.wire.kinds import TOPOLOGIES as WIRE_TOPOLOGIES
+from custom_messages.wire.models import WorkContextDeadline
 from runtime_settings.common import (
     _default_conversation_compactor_config,
     _merge_missing_defaults,
@@ -137,21 +137,27 @@ def refuse_per_type_cutoff_waiting_settings(agent_overrides: Any, agent_type: st
             )
 
 
-def validate_cutoff_deadline_action(value: Any) -> Literal["partial_result", "continue", "stop"]:
-    """Validate ``agent.cutoff_deadline_action`` against the closed wire deadline rule enum."""
+CutoffDeadlineAction: TypeAlias = Literal["partial_result", "stop", "continue"]
+CUTOFF_DEADLINE_RULES: tuple[str, ...] = tuple(
+    str(item) for item in get_args(WorkContextDeadline.model_fields["rule"].annotation)
+)
+
+
+def validate_cutoff_deadline_action(value: Any) -> CutoffDeadlineAction:
+    """Validate ``agent.cutoff_deadline_action`` against ``WorkContextDeadline.rule``."""
 
     if not isinstance(value, str):
         raise ValueError(
             "agent.cutoff_deadline_action must be one of "
-            f"{', '.join(VALID_CUTOFF_DEADLINE_ACTIONS)}, not {value!r}."
+            f"{', '.join(CUTOFF_DEADLINE_RULES)}, not {value!r}."
         )
     cleaned = value.strip()
-    if cleaned not in VALID_CUTOFF_DEADLINE_ACTIONS:
+    if cleaned not in CUTOFF_DEADLINE_RULES:
         raise ValueError(
             "agent.cutoff_deadline_action must be one of "
-            f"{', '.join(VALID_CUTOFF_DEADLINE_ACTIONS)}, not {value!r}."
+            f"{', '.join(CUTOFF_DEADLINE_RULES)}, not {value!r}."
         )
-    return cleaned  # type: ignore[return-value]
+    return cast(CutoffDeadlineAction, cleaned)
 
 
 def check_tool_presentation(value: Optional[str]) -> Optional[str]:
@@ -256,8 +262,9 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     steering_hold_margin_seconds: int = AGENT_DEFAULTS.steering_hold_margin_seconds.value
     unreachable_overdue_seconds: int = AGENT_DEFAULTS.unreachable_overdue_seconds.value
     checkpoint_interval_seconds: int = AGENT_DEFAULTS.checkpoint_interval_seconds.value
-    cutoff_deadline_action: Literal["partial_result", "continue", "stop"] = (
-        "partial_result"
+    cutoff_deadline_action: CutoffDeadlineAction = cast(
+        CutoffDeadlineAction,
+        AGENT_DEFAULTS.cutoff_deadline_action.value,
     )
     same_role_runtime_takeover_enabled: bool = (
         AGENT_DEFAULTS.same_role_runtime_takeover_enabled.value
@@ -396,7 +403,7 @@ class AgentRuntimeDefaultsSettings(BaseModel):
 
     @field_validator("cutoff_deadline_action", mode="before")
     @classmethod
-    def _validate_cutoff_deadline_action(cls, value: Any) -> Literal["partial_result", "continue", "stop"]:
+    def _validate_cutoff_deadline_action(cls, value: Any) -> CutoffDeadlineAction:
         return validate_cutoff_deadline_action(value)
 
     @field_validator(*TOOL_LIST_FIELDS)

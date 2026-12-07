@@ -1821,6 +1821,8 @@ async def _handle_task_request(
     from_pool: bool = False,
     thread_record: Any = None,
     request_intent_text: Optional[str] = None,
+    request_deadline_at: Optional[str] = None,
+    request_deadline_rule: Optional[str] = None,
 ) -> Any:
     """
     Handles a new incoming task request using the TaskManager.
@@ -2015,6 +2017,8 @@ async def _handle_task_request(
                 thread_record=thread_record,
                 received_request_attachments=received_request_attachments,
                 request_intent_text=request_intent_text,
+                request_deadline_at=request_deadline_at,
+                request_deadline_rule=request_deadline_rule,
             )
             replay_status_box.append(status)
             return bool(added)
@@ -2034,6 +2038,8 @@ async def _handle_task_request(
             thread_record=thread_record,
             received_request_attachments=received_request_attachments,
             request_intent_text=request_intent_text,
+            request_deadline_at=request_deadline_at,
+            request_deadline_rule=request_deadline_rule,
         )
 
     admitted = await _admit_with_custody(
