@@ -9492,12 +9492,19 @@ frames, and adds zero-turn fixed-message reminders:
   `forward_result_to_person` / `forward_progress_to_person` forwards directly to the root
   request's gateway edge and emits `ledger.fact(decision_ahead_used)` to the lead (never
   duplicating edge-replying `schedule_run` frames, and clearing `decisions_ahead` on worker job
-  runs). To prevent double-answer races across >6s `team_services` outages,
-  `team_services_task_custody` persists an atomic `answered_message_id` single-answer claim
-  (`claim_request_terminal_result`, idempotent for the winning message and refusing late
-  non-winning messages), the lead consults both its paged `WorkLedger` (`decision_ahead_used`
-  facts) and durable root custody state before replying, and the gateway records a durable
-  per-root answer marker (`assistant_gateway.protocol1_work`) so at most one terminal answer is
+  runs). To prevent double-answer races across >6s `team_services` outages:
+  (1) `team_services_task_custody` (`storage/team_custody_repository.py`) retains
+  `holder_agent_id` when `decisions_ahead` closes the root row (`decision_ahead_forwarded_at` /
+  `decision_ahead_result_forwarded`) and accepts a matching late lead `completed`/`partial` root
+  `task.result` copy idempotently without creating former-holder or late-work rows;
+  (2) the lead (`custom_agents/protocol1_work.py::_root_already_forwarded_by_decision_ahead`)
+  consults both durable root custody state and its paged `WorkLedger` (`decision_ahead_used`
+  facts) before publishing a root `task.result`; and
+  (3) the gateway (`gateway_requests` in `storage/gateway_state_repository.py` and
+  `assistant_gateway/protocol1_work.py`) persists the atomic `answered_message_id` /
+  `answered_at` single-answer claim via `claim_request_terminal_result` (serialized via SQLite
+  `BEGIN IMMEDIATE` and a per-task PostgreSQL `pg_advisory_xact_lock`, idempotent for the
+  winning `message_id` and refusing late non-winning messages) so at most one terminal answer is
   delivered to the person across restarts or concurrent deliveries.
 - **Bounded post-rotation grace on idempotent session RPCs (`custom_transport.protocol1.live`, `custom_agents.agent_host`):**
   When operator-mode NATS credential rotation (`rotate_credentials`) reconnects the client socket

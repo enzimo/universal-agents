@@ -514,10 +514,15 @@ def test_schedules_v9_export_upgrades_and_imports_to_current_v10(tmp_path: Path)
                         "fixed_message_edge_id",
                     ):
                         parsed.pop(v10_field, None)
-                    msg_meta = parsed.get("msg_meta")
-                    if isinstance(msg_meta, dict):
-                        msg_meta.pop("decisions_ahead", None)
-                        msg_meta.pop("root_request", None)
+                    payload_meta = parsed.get("payload_meta")
+                    assert isinstance(payload_meta, dict), "expected exported schedule YAML to include payload_meta"
+                    for v10_meta_field in (
+                        "decisions_ahead",
+                        "root_request_blob_ref",
+                        "root_request_context_text",
+                    ):
+                        payload_meta.pop(v10_meta_field, None)
+                        assert v10_meta_field not in payload_meta
                     dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
                     new_md = md[: match.start()] + "```yaml\n" + dumped + "```" + md[match.end() :]
                     rec = {**rec, "schedule": {**rec["schedule"], "markdown": new_md}}
@@ -549,3 +554,7 @@ def test_schedules_v9_export_upgrades_and_imports_to_current_v10(tmp_path: Path)
     assert imported_sched.action_type == "task"
     assert imported_sched.fixed_message_text is None
     assert imported_sched.fixed_message_attachments is None
+    assert imported_sched.fixed_message_edge_id is None
+    assert imported_sched.payload_meta.decisions_ahead is None
+    assert imported_sched.payload_meta.root_request_blob_ref is None
+    assert imported_sched.payload_meta.root_request_context_text is None

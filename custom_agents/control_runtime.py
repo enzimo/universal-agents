@@ -433,6 +433,16 @@ async def cancel_task_tree_locally(
             reason,
             custody_token=captured_token,
         )
+        # If archival failed transiently during run_cancel_task, mark requester_notified so a
+        # subsequent recovery sweep archives without re-sending a duplicate cancel reply (F1).
+        if await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task_id
+        ) is not None:
+            from custom_agents.task_terminalization_runtime import mark_requester_notified_best_effort
+
+            await mark_requester_notified_best_effort(
+                agent, agent.task_manager, task_id, finish_archive=False
+            )
     return result
 
 

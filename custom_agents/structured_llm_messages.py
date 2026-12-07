@@ -1206,8 +1206,6 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
     deadline_at: SkipJsonSchema[None] = None
     deadline_rule: SkipJsonSchema[None] = None
     expected_offline_until: SkipJsonSchema[None] = None
-    forward_subtask: SkipJsonSchema[None] = None
-    note: SkipJsonSchema[None] = None
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -1614,6 +1612,19 @@ class CompatibleModelTaskQueryPayload(FireworksModelTaskQueryPayload):
     """TaskQuery payload."""
 
 
+class CompatibleWorkerTaskQueryPayload(CompatibleModelTaskQueryPayload):
+    """TaskQuery payload."""
+
+    message: str = Field(
+        min_length=1,
+        description="Query or response text.",
+    )
+    relay_question_label: SkipJsonSchema[None] = None
+    target_question_label: SkipJsonSchema[None] = None
+    answer_from_subtask: SkipJsonSchema[None] = None
+    wait_for_subtask: SkipJsonSchema[None] = None
+
+
 CompatibleTurnActionType = Literal[
     "delegate_task",
     "manager_escalation",
@@ -1864,6 +1875,10 @@ class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
 
     action_type: CompatibleWorkerTurnActionType = Field(
         description="Action type."
+    )
+    task_query: Optional[CompatibleWorkerTaskQueryPayload] = Field(
+        default=None,
+        description=_COMPATIBLE_TASK_QUERY_DESCRIPTION,
     )
     manager_escalation: Optional[Dict[str, Any]] = Field(
         default=None, description="Worker escalation metadata for TeamArchitect."

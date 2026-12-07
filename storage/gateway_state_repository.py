@@ -3126,6 +3126,11 @@ class _RelationalGatewayStateRepository:
         with self._connect() as conn:
             if not isinstance(conn, _BorrowedConnection):
                 conn.begin_write()  # type: ignore[attr-defined]
+            if self._dialect is POSTGRES:
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"gateway_request_terminal_result:{active_task_id}",),
+                )
             existing = conn.execute(
                 f"""
                 SELECT answered_message_id

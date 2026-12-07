@@ -2328,3 +2328,352 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             if payload.get("kind") == "task.handback" and (payload.get("body") or {}).get("task_id") == task_id:
                 handbacks.append(payload)
         assert handbacks == []
+
+
+@pytest.mark.asyncio
+async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via_sweep(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: When a restarted Protocol 1 worker holds a confirmed CANCELLED task whose cancel reply
+    fails transiently (or crashes between custody confirmation and send), finish_unarchived_terminal_tasks
+    keeps the task unarchived until send_task_cancel_response succeeds and then archives it."""
+
+    from custom_agents import task_terminalization_runtime
+    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
+    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
+    from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+    from custom_messages.wire.authority_bindings import (
+        AuthorityTokenAudienceRecord,
+        AuthorityTokenBoundToRootTaskRecord,
+        AuthorityTokenIssuerRecord,
+        AuthorityTokenRecord,
+    )
+    from runtime_settings.agents import ScheduleWorkersConfig
+
+    register_protocol1_stop_executor_hook()
+    register_protocol1_recovery_hooks()
+    register_confirmation_timeout_handback_hook()
+    db_path = tmp_path / "f1_cancel_retry.db"
+    settings = _sqlite_settings(tmp_path, "f1_cancel_retry.db")
+
+    # 1. Worker admits awaiting_custody=True task and receives task.stop before custody.confirmed.
+    tm1 = TaskManager(db_path=str(db_path), storage_settings=settings)
+    tm1.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
+    task_id = "task_f1_cancel_retry"
+    task_context = AuthorityTokenRecord(
+        token_id="0194f0a0-0000-7000-8000-0000000000f1",
+        issuer=AuthorityTokenIssuerRecord(
+            installation="inst-1",
+            runtime="gateway-1",
+            membership_epoch=1,
+            key_id="key-1",
+        ),
+        audience=AuthorityTokenAudienceRecord(installation="inst-1", team=TEAM_ID),
+        person="pref-alice",
+        bound_to=AuthorityTokenBoundToRootTaskRecord(
+            type="root_task", id="root_f1", request_id="root_f1"
+        ),
+        issued_at=NOW.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        expires_at=(NOW + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        algorithm="ed25519",
+        signature="A" * 86,
+    )
+    assert tm1.add_task(
+        Task(
+            task_id=task_id,
+            parent_task_id="root_f1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Stopped before confirm, transient send error after confirm",
+        ),
+        MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1"),
+        MessageMeta(
+            is_response_requested=True,
+            gateway_context=GatewayContext(task_context=task_context),
+        ),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        protocol1_root_task_id="root_f1",
+    )
+
+    def _make_stub_with_bridge(tm: TaskManager) -> tuple[Any, Any, Any]:
+        host_stub = SimpleNamespace(
+            team=TEAM_ID,
+            profile=SimpleNamespace(runtime="worker-host-f1"),
+            host=SimpleNamespace(nc=None, identity=None, live=None),
+            loop=None,
+            team_view_reader=None,
+        )
+        agent_stub = SimpleNamespace(
+            id="worker_f1",
+            name="WorkerF1",
+            team_id=TEAM_ID,
+            named_agent_type="Researcher",
+            is_team_lead=False,
+            task_manager=tm,
+            deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
+            _protocol1_host=host_stub,
+            team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
+            schedule_workers=ScheduleWorkersConfig(),
+            _runtime_loop=None,
+            _team_custody_repository=None,
+            _active_turn_registry=None,
+            _refresh_self_agent_state=AsyncMock(),
+            _notify_context_after_turn=AsyncMock(),
+            _finalize_conversation_turn=AsyncMock(),
+            named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
+            _agent_id_by_name={},
+            _stop_reasons_by_task_id={},
+            _pending_proactive_task_steering={},
+            _conversation_store=None,
+            _conversation_compactor=None,
+            _conversation_summary_generator=None,
+            _conversation_artifact_offloader=None,
+            _running_turns={},
+            _active_tasks=set(),
+            _owned_tasks=set(),
+            _logger=logging.getLogger("test.f1.worker"),
+        )
+        bridge = build_agent_protocol1_work_bridge(
+            agent_stub,
+            host_stub,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+        )
+        agent_stub._protocol1_work_bridge = bridge
+        return agent_stub, agent_stub._protocol1_control_coordinator, agent_stub._protocol1_custody_coordinator
+
+    agent1, ctrl1, coord1 = _make_stub_with_bridge(tm1)
+    stop_v = _make_stop_verified(task_id, stop_id="stop_f1_1", reason="Cancelled pre-confirm")
+    assert (
+        await ctrl1.handle_task_stop(
+            decode_task_stop(stop_v),
+            stop_v,
+            agent=agent1,
+            team_custody_repo=None,
+            team_id=TEAM_ID,
+        )
+        == "stopped_unconfirmed"
+    )
+    await coord1.close()
+
+    # 2. Restart worker, restore_runtime_state(), and inject a transient send error on first attempt.
+    tm2 = TaskManager(db_path=str(db_path), storage_settings=settings)
+    tm2.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
+    assert tm2.restore_runtime_state() is not None
+    agent2, ctrl2, coord2 = _make_stub_with_bridge(tm2)
+
+    attempts = {"count": 0}
+    sent_results: list[dict[str, Any]] = []
+
+    async def _flaky_send_outbound(
+        _agent: Any,
+        *,
+        message: Any,
+        routing_key: Optional[str],
+        custody_token: Optional[int] = None,
+    ) -> None:
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise RuntimeError("transient NATS disconnect during cancel send")
+        sent_results.append(
+            {
+                "task": message.msg_content,
+                "routing_key": routing_key,
+                "custody_token": custody_token,
+            }
+        )
+
+    monkeypatch.setattr("custom_agents.protocol1_work.send_agent_outbound", _flaky_send_outbound)
+
+    # 3. custody.confirmed arrives -> confirms token=7, first send raises transiently -> MUST stay unarchived!
+    conf_v = _make_confirmed_verified(task_id, custody_token=7, sequence=1)
+    outcome = await coord2.handle_custody_confirmed(
+        decode_custody_confirmed(conf_v, connection_class="connected"),
+        conf_v,
+        host_connection_class="connected",
+    )
+    assert outcome == "confirmed"
+    assert attempts["count"] == 1
+    assert sent_results == []
+    info_after_confirm = tm2.get_task_info(task_id)
+    assert info_after_confirm is not None
+    assert info_after_confirm.awaiting_custody is False
+    assert info_after_confirm.custody_token == 7
+    rec_after_confirm = tm2.execution_state.terminalization_records.get(task_id)
+    assert rec_after_confirm is not None and rec_after_confirm.requester_notified is False
+
+    # 4. A sweep with notify_failed_requesters=False must NOT silently archive the unnotified task!
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent2,
+        (NOW + timedelta(seconds=10)).isoformat(),
+        spaced_pass=False,
+        notify_failed_requesters=False,
+    )
+    assert attempts["count"] == 1
+    assert tm2.get_task_info(task_id) is not None
+    await coord2.close()
+
+    # 5. Simulate a crash/restart between confirmation and reply delivery; startup sweep retries and archives!
+    tm3 = TaskManager(db_path=str(db_path), storage_settings=settings)
+    tm3.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
+    assert tm3.restore_runtime_state() is not None
+    agent3, ctrl3, coord3 = _make_stub_with_bridge(tm3)
+    await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+        agent3,
+        (NOW + timedelta(seconds=15)).isoformat(),
+        spaced_pass=False,
+        notify_failed_requesters=True,
+    )
+    assert attempts["count"] == 2
+    assert len(sent_results) == 1
+    assert sent_results[0]["custody_token"] == 7
+    assert sent_results[0]["task"].task_state[-1][0] == ProgressState.CANCELLED
+    assert tm3.get_task_info(task_id) is None
+    assert task_id not in tm3.execution_state.terminalization_records
+    archived = tm3.get_task_from_db(task_id)
+    assert archived is not None and archived["status"] == ProgressState.CANCELLED.value
+    assert ctrl3.is_task_stopped(task_id)
+    await coord3.close()
+
+
+def test_f2_postgres_claim_request_terminal_result_acquires_advisory_xact_lock() -> None:
+    """F2: On PostgreSQL, claim_request_terminal_result acquires a per-task pg_advisory_xact_lock
+    so multi-row concurrent claims sharing active_task_id cannot race or deadlock."""
+
+    from contextlib import contextmanager
+    from storage.gateway_state_repository import POSTGRES, _RelationalGatewayStateRepository
+
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeCursor:
+        def __init__(self, *, row: Any = None, rowcount: int = 0) -> None:
+            self._row = row
+            self.rowcount = rowcount
+
+        def fetchone(self) -> Any:
+            return self._row
+
+    class _FakeConn:
+        def begin_write(self) -> None:
+            executed.append(("BEGIN_WRITE", None))
+
+        def execute(self, sql: str, params: Any = None) -> _FakeCursor:
+            executed.append((sql.strip(), params))
+            if sql.strip().startswith("UPDATE gateway_requests"):
+                return _FakeCursor(rowcount=1)
+            return _FakeCursor(row=None)
+
+        def commit(self) -> None:
+            executed.append(("COMMIT", None))
+
+    class _FakePostgresRepo(_RelationalGatewayStateRepository):
+        _dialect = POSTGRES
+
+        def __init__(self) -> None:
+            pass
+
+        @contextmanager
+        def _connect(self) -> Any:
+            yield _FakeConn()
+
+    repo = _FakePostgresRepo()
+    claimed, winner = repo.claim_request_terminal_result(
+        active_task_id="root_pg_1",
+        message_id="msg_pg_1",
+        answered_at=NOW.isoformat(),
+    )
+    assert (claimed, winner) == (True, "msg_pg_1")
+    lock_calls = [
+        (sql, params)
+        for sql, params in executed
+        if "pg_advisory_xact_lock(hashtextextended(%s, 0))" in sql
+    ]
+    assert lock_calls == [
+        (
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            ("gateway_request_terminal_result:root_pg_1",),
+        )
+    ]
+    lock_idx = next(
+        idx for idx, (sql, _) in enumerate(executed) if "pg_advisory_xact_lock" in sql
+    )
+    select_idx = next(
+        idx for idx, (sql, _) in enumerate(executed) if "FROM gateway_requests" in sql
+    )
+    assert lock_idx < select_idx
+
+
+@pytest.mark.asyncio
+async def test_f7_agent_process_host_cleanup_wake_runs_immediately_after_session_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F7: When _open_session succeeds while _cleanup_needed is True, _hold_session sets
+    _cleanup_wake so _session_cleanup re-runs immediately instead of sleeping SESSION_CLEANUP_SECONDS."""
+
+    from custom_agents import agent_host as agent_host_mod
+    from custom_agents.agent_host import AgentProcessHost, lead_host_profile
+    from runtime_settings.instance_layout import InstanceLayout
+
+    monkeypatch.setattr(agent_host_mod, "SESSION_CLEANUP_SECONDS", 60.0)
+    layout = InstanceLayout.at(tmp_path / "inst_f7")
+    profile = lead_host_profile(TEAM_ID, ("TeamArchitect",), 2)
+    host = AgentProcessHost(layout, profile, TEAM_ID)
+    host._stop = asyncio.Event()
+    host._cleanup_wake = asyncio.Event()
+    host._cleanup_needed = True
+
+    calls: list[float] = []
+    first_pass_done = asyncio.Event()
+    second_pass_done = asyncio.Event()
+
+    async def _fake_close_earlier_sessions() -> None:
+        calls.append(asyncio.get_running_loop().time())
+        if len(calls) == 1:
+            # First run sees opening session -> keeps _cleanup_needed = True so retry is needed.
+            host._cleanup_needed = True
+            first_pass_done.set()
+        else:
+            host._cleanup_needed = False
+            second_pass_done.set()
+
+    host._close_earlier_sessions = _fake_close_earlier_sessions  # type: ignore[method-assign]
+    host.host = SimpleNamespace(
+        identity=SimpleNamespace(installation=INSTALL_ID),
+        live=SimpleNamespace(serve=AsyncMock(return_value=SimpleNamespace())),
+    )  # type: ignore[assignment]
+    hosted = SimpleNamespace(
+        agent=SimpleNamespace(id="lead_f7"),
+        agent_type="TeamArchitect",
+        definition="0" * 64,
+        opening=False,
+        session=None,
+        subscription=SimpleNamespace(),
+        written=None,
+        close_reason=None,
+    )
+    host.agents["lead_f7"] = hosted  # type: ignore[assignment]
+
+    async def _fake_open_session(_hosted: Any) -> bool:
+        _hosted.session = "sess_f7_1"
+        return True
+
+    host._open_session = _fake_open_session  # type: ignore[method-assign]
+    host._write_record = AsyncMock()  # type: ignore[method-assign]
+    host._start_work_bridge = lambda _h: None  # type: ignore[method-assign]
+
+    cleanup_task = asyncio.create_task(host._session_cleanup())
+    try:
+        await asyncio.wait_for(first_pass_done.wait(), timeout=2.0)
+        # _session_cleanup is now sleeping up to 60s on _first_of(_stop, _cleanup_wake).
+        t0 = asyncio.get_running_loop().time()
+        await host._hold_session(hosted)  # type: ignore[arg-type]
+        await asyncio.wait_for(second_pass_done.wait(), timeout=1.0)
+        elapsed = asyncio.get_running_loop().time() - t0
+        assert len(calls) == 2
+        assert elapsed < 1.0
+    finally:
+        host._stop.set()
+        await asyncio.wait_for(cleanup_task, timeout=2.0)

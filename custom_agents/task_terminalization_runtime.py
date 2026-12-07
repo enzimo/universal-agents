@@ -840,6 +840,65 @@ def _pending_failed_notification_candidates(
     return candidates
 
 
+def _cancelled_notification_candidate_for_record(
+    manager: Any,
+    task_id: str,
+    record: Any,
+    *,
+    spaced_pass: bool,
+    now_ts: str | None,
+) -> tuple[Any, str] | None:
+    if record.terminal_state != ProgressState.CANCELLED or record.requester_notified:
+        return None
+    if spaced_pass and now_ts is not None:
+        anchor = record.last_spaced_attempt_at or record.first_failed_at
+        if anchor is not None and _elapsed_seconds(anchor, now_ts) < MIN_SPACED_RETRY_INTERVAL_SECONDS:
+            return None
+    task_info = manager.get_task_info(task_id)
+    if (
+        task_info is None
+        or task_info.state != ProgressState.CANCELLED
+        or bool(getattr(task_info, "awaiting_custody", False))
+        or not bool(getattr(task_info, "protocol1_custody", False))
+        or not bool(getattr(task_info.meta, "is_response_requested", False))
+    ):
+        return None
+    reason = record.reason or (
+        "; ".join(str(err) for err in (task_info.task.errors or []) if str(err).strip())
+        or "Task stopped by requester."
+    )
+    return task_info, reason
+
+
+def _pending_cancelled_notification_candidates(
+    manager: Any,
+    *,
+    spaced_pass: bool = False,
+    now_ts: str | None = None,
+    exclude_task_ids: Collection[str] = (),
+) -> list[tuple[Any, str]]:
+    """Collect confirmed Protocol 1 CANCELLED tasks whose requester has not yet been notified (F1)."""
+    execution_state = getattr(manager, "execution_state", None)
+    records = getattr(execution_state, "terminalization_records", None)
+    if not isinstance(records, dict):
+        return []
+    excluded = set(exclude_task_ids)
+    candidates: list[tuple[Any, str]] = []
+    for task_id, record in list(records.items()):
+        if task_id in excluded:
+            continue
+        candidate = _cancelled_notification_candidate_for_record(
+            manager,
+            task_id,
+            record,
+            spaced_pass=spaced_pass,
+            now_ts=now_ts,
+        )
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
 def _next_terminalization_retry_delay(manager: Any, now_dt: datetime) -> float | None:
     """Compute seconds until the earliest pending terminalization record is eligible for retry."""
     execution_state = getattr(manager, "execution_state", None)
@@ -1103,6 +1162,106 @@ async def _notify_pending_failed_requesters(
             )
 
 
+async def _notify_single_cancelled_candidate(
+    agent: Any,
+    manager: Any,
+    task_info: Any,
+    *,
+    reason: str,
+) -> bool:
+    """Send a confirmed Protocol 1 CANCELLED task's reply once custody is confirmed (C05/F1).
+
+    Returns ``False`` only when ``send_task_cancel_response`` raised transiently so callers
+    leave the task unarchived for retry instead of archiving before notifying.
+    """
+    task_id = task_info.task.task_id
+    custody_status, closed_state = await _custody_reply_status(agent, task_id)
+    if custody_status == "closed":
+        logger.info(
+            "Skipping recovered cancellation reply because team_services custody already closed the task. "
+            "event=recovered_cancelled_already_closed_in_custody task_id=%s agent_id=%s custody_state=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            closed_state,
+        )
+        await mark_requester_notified_best_effort(
+            agent,
+            manager,
+            task_id,
+            finish_archive=False,
+        )
+        return True
+    from custom_agents.control_runtime import send_task_cancel_response
+
+    try:
+        await send_task_cancel_response(
+            agent,
+            task_info.task,
+            task_info.header,
+            task_info.meta,
+            reason,
+            custody_token=valid_custody_token(task_info),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - leave unarchived for retry
+        logger.warning(
+            "Failed to notify requester for confirmed CANCELLED task; keeping record for retry. "
+            "event=confirmed_cancelled_response_failed task_id=%s agent_id=%s error_type=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+            type(exc).__name__,
+        )
+        return False
+    control_coord = getattr(agent, "_protocol1_control_coordinator", None)
+    if control_coord is not None and callable(getattr(control_coord, "record_task_stopped", None)):
+        control_coord.record_task_stopped(task_id, response_sent=True)
+    await mark_requester_notified_best_effort(
+        agent,
+        manager,
+        task_id,
+        finish_archive=False,
+    )
+    return True
+
+
+async def _notify_pending_cancelled_requesters(
+    agent: Any,
+    manager: Any,
+    *,
+    now_ts: str,
+    spaced_pass: bool,
+) -> None:
+    run_ops = manager.operations_runtime.run
+    notify_candidates = await run_ops(
+        partial(
+            _pending_cancelled_notification_candidates,
+            manager,
+            spaced_pass=spaced_pass,
+            now_ts=now_ts,
+            exclude_task_ids=_in_flight_failure_replies(agent),
+        )
+    )
+    for task_info, _reason in notify_candidates:
+        task_id = task_info.task.task_id
+        if task_id in _in_flight_failure_replies(agent):
+            continue
+        with failure_reply_in_flight(agent, task_id):
+            still_pending = await run_ops(
+                partial(_should_notify_pending_cancelled_candidate, manager),
+                task_id,
+            )
+            if still_pending is None:
+                continue
+            current_info, current_reason = still_pending
+            await _notify_single_cancelled_candidate(
+                agent,
+                manager,
+                current_info,
+                reason=current_reason,
+            )
+
+
 async def _schedule_terminal_aar_batches(agent: Any, results: list[Any]) -> None:
     schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
     if not callable(schedule_aar):
@@ -1135,13 +1294,15 @@ async def finish_unarchived_terminal_tasks(
     """Finish pending terminalizations recorded in ``execution_state.terminalization_records``.
 
     - When ``notify_failed_requesters=True``, finalizes the conversation turn
-      and notifies each eligible unnotified ``FAILED`` task's requester BEFORE
+      and notifies each eligible unnotified ``FAILED`` task's requester—and any
+      unnotified confirmed Protocol 1 ``CANCELLED`` task's requester—BEFORE
       archiving (forwarding any valid Protocol 1 ``custody_token``), persisting
       ``requester_notified=True`` on success so a send error or crash before
       reply never loses the notification and a crash after persisting the flag
       never notifies twice.
-    - Keeps unnotified ``FAILED`` tasks unarchived (bounded by spaced retry
-      limits) until their requester reply succeeds.
+    - Keeps unnotified ``FAILED`` and confirmed Protocol 1 ``CANCELLED`` tasks
+      unarchived (bounded by spaced retry limits) until their requester reply
+      succeeds.
     - Schedules AAR review batches returned by newly archived ``COMPLETED`` tasks.
     - Wakes the pending-work drain when ``wake=True`` and any pass ran (e.g. a
       plan-step retry or resumed root task may have been enqueued).
@@ -1160,6 +1321,12 @@ async def finish_unarchived_terminal_tasks(
             spaced_pass=spaced_pass,
             send_error=send_error,
         )
+        await _notify_pending_cancelled_requesters(
+            agent,
+            manager,
+            now_ts=now_ts,
+            spaced_pass=spaced_pass,
+        )
 
     results = list(
         await run_ops(
@@ -1167,7 +1334,7 @@ async def finish_unarchived_terminal_tasks(
                 manager.finish_pending_terminalizations,
                 now_ts=now_ts,
                 spaced_pass=spaced_pass,
-                defer_archive_until_notified=callable(send_error),
+                defer_archive_until_notified=callable(send_error) or notify_failed_requesters,
                 exclude_task_ids=tuple(_in_flight_failure_replies(agent)),
             )
         )
@@ -1184,30 +1351,21 @@ def _should_notify_pending_cancelled_candidate(
     manager: Any,
     task_id: str,
 ) -> tuple[Any, str] | None:
-    """Re-verify on the operations lane that ``task_id`` is an unnotified confirmed CANCELLED task (C05)."""
+    """Re-verify on the operations lane that ``task_id`` is an unnotified confirmed CANCELLED task (C05/F1)."""
     execution_state = getattr(manager, "execution_state", None)
     records = getattr(execution_state, "terminalization_records", None)
     if not isinstance(records, dict):
         return None
     record = records.get(task_id)
-    if (
-        record is None
-        or record.terminal_state != ProgressState.CANCELLED
-        or record.requester_notified
-    ):
+    if record is None:
         return None
-    task_info = manager.get_task_info(task_id)
-    if (
-        task_info is None
-        or task_info.state != ProgressState.CANCELLED
-        or bool(getattr(task_info, "awaiting_custody", False))
-    ):
-        return None
-    reason = record.reason or (
-        "; ".join(str(err) for err in (task_info.task.errors or []) if str(err).strip())
-        or "Task stopped by requester."
+    return _cancelled_notification_candidate_for_record(
+        manager,
+        task_id,
+        record,
+        spaced_pass=False,
+        now_ts=None,
     )
-    return task_info, reason
 
 
 async def _notify_confirmed_terminal_task_if_pending(
@@ -1223,7 +1381,7 @@ async def _notify_confirmed_terminal_task_if_pending(
     caller leaves the task unarchived for retry instead of archiving before notifying.
     """
     if task_id in _in_flight_failure_replies(agent):
-        return True
+        return False
     with failure_reply_in_flight(agent, task_id):
         still_pending_cancel = await manager.operations_runtime.run(
             partial(_should_notify_pending_cancelled_candidate, manager),
@@ -1231,38 +1389,12 @@ async def _notify_confirmed_terminal_task_if_pending(
         )
         if still_pending_cancel is not None:
             cancel_info, cancel_reason = still_pending_cancel
-            from custom_agents.control_runtime import send_task_cancel_response
-
-            try:
-                await send_task_cancel_response(
-                    agent,
-                    cancel_info.task,
-                    cancel_info.header,
-                    cancel_info.meta,
-                    cancel_reason,
-                    custody_token=valid_custody_token(cancel_info),
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - leave unarchived for retry
-                logger.warning(
-                    "Failed to notify requester for confirmed CANCELLED task; keeping record for retry. "
-                    "event=confirmed_cancelled_response_failed task_id=%s agent_id=%s error_type=%s",
-                    task_id,
-                    getattr(agent, "id", "-"),
-                    type(exc).__name__,
-                )
-                return False
-            control_coord = getattr(agent, "_protocol1_control_coordinator", None)
-            if control_coord is not None and callable(getattr(control_coord, "record_task_stopped", None)):
-                control_coord.record_task_stopped(task_id, response_sent=True)
-            await mark_requester_notified_best_effort(
+            return await _notify_single_cancelled_candidate(
                 agent,
                 manager,
-                task_id,
-                finish_archive=False,
+                cancel_info,
+                reason=cancel_reason,
             )
-            return True
         still_pending = await manager.operations_runtime.run(
             partial(_should_notify_pending_failed_candidate, manager),
             task_id,

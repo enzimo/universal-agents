@@ -2724,6 +2724,70 @@ def test_worker_turn_decision_forbids_lead_only_fields_and_converts_identically(
         l_s.actions[0].scheduled_message.model_dump(exclude={"schedule_id"})
     )
 
+    # F5: CompatibleWorkerTurnDecision hides all four lead-only task_query fields in its JSON schema
+    # and rejects non-null values for all four at validation time (schema/validation symmetry).
+    compat_worker_schema = CompatibleWorkerTurnDecision.model_json_schema()
+    compat_tq_defs = [
+        defn.get("properties", {})
+        for name, defn in compat_worker_schema.get("$defs", {}).items()
+        if "TaskQueryPayload" in name
+    ]
+    assert compat_tq_defs, "Expected TaskQueryPayload definition in CompatibleWorkerTurnDecision schema"
+    lead_only_tq_fields = {
+        "relay_question_label",
+        "target_question_label",
+        "answer_from_subtask",
+        "wait_for_subtask",
+    }
+    for props in compat_tq_defs:
+        assert not (lead_only_tq_fields & set(props)), (
+            f"Lead-only task_query fields leaked into CompatibleWorkerTurnDecision schema: "
+            f"{sorted(lead_only_tq_fields & set(props))}"
+        )
+    for bad_field, qtype, val in (
+        ("relay_question_label", "request", "Q1"),
+        ("target_question_label", "response", "Q1"),
+        ("answer_from_subtask", "response", "S1"),
+        ("wait_for_subtask", "response", "S2"),
+    ):
+        with pytest.raises(ValidationError):
+            CompatibleWorkerTurnDecision.model_validate(
+                {
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {
+                                "query_type": qtype,
+                                "message": "x",
+                                bad_field: val,
+                            },
+                        }
+                    ]
+                }
+            )
+
+    # F6: ModelWorkerDelegateTaskAction preserves exact field and extra='forbid' symmetry with
+    # ModelDelegateTaskAction (no stray forward_subtask or note fields).
+    from custom_agents.structured_llm_messages import (
+        ModelDelegateTaskAction,
+        ModelWorkerDelegateTaskAction,
+    )
+
+    delegate_payload = {
+        "action_type": "delegate_task",
+        "task": {"problem_statement": "Investigate issue"},
+    }
+    lead_del = ModelDelegateTaskAction.model_validate(delegate_payload)
+    worker_del = ModelWorkerDelegateTaskAction.model_validate(delegate_payload)
+    assert set(worker_del.model_dump().keys()) == set(lead_del.model_dump().keys()) | {
+        "manager_escalation",
+    }
+    assert "forward_subtask" not in worker_del.model_dump()
+    assert "note" not in worker_del.model_dump()
+    for stray_key in ("forward_subtask", "note"):
+        with pytest.raises(ValidationError):
+            ModelWorkerDelegateTaskAction.model_validate({**delegate_payload, stray_key: None})
+
 
 def _write_golden_fixture() -> None:
     expectations = {case.case_id: _run_golden_case(case) for case in GOLDEN_CASES}
