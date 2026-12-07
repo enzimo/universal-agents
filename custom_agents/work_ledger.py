@@ -20,12 +20,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
 import re
-from typing import Any, Mapping, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, cast
 
-from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.models import LedgerSnapshot
 from default_values import AGENT_DEFAULTS, MAX_UNREACHABLE_OVERDUE_SECONDS
-from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
 from storage.work_ledger_sql import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_BY_PREFIX,
@@ -55,6 +52,14 @@ from storage.work_ledger_sql import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def format_timestamp(value: datetime) -> str:
+    """Lazily delegate to ``custom_messages.wire.encoding.format_timestamp`` so CLI imports stay light (C07)."""
+
+    from custom_messages.wire.encoding import format_timestamp as _wire_format_timestamp
+
+    return _wire_format_timestamp(value)
 
 # Contract schema limits (contracts/messages/v1/schemas/common.schema.json#/$defs/ledger_snapshot).
 MAX_SNAPSHOT_DELEGATIONS = 200
@@ -107,7 +112,16 @@ TERMINAL_STANDIN_STATES = frozenset(
 )
 MAX_CUTOFF_ABANDON_SECONDS = MAX_UNREACHABLE_OVERDUE_SECONDS  # 7 days (604,800s)
 DEFAULT_QUIET_AFTER_SECONDS = 300
-OFFLINE_ROSTER_AVAILABILITIES = UNREACHABLE_ROSTER_AVAILABILITIES
+if TYPE_CHECKING:
+    OFFLINE_ROSTER_AVAILABILITIES: frozenset[str]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "OFFLINE_ROSTER_AVAILABILITIES":
+        from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+
+        return UNREACHABLE_ROSTER_AVAILABILITIES
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def parse_utc_opt(raw: Any) -> Optional[datetime]:
@@ -1301,6 +1315,8 @@ class WorkLedger:
         if task.history_summary and task.history_summary.strip():
             snapshot["history_summary"] = task.history_summary.strip()[:MAX_SNAPSHOT_HISTORY_SUMMARY]
         # Validate against generated wire contract model so malformed snapshots never block handback.
+        from custom_messages.wire.models import LedgerSnapshot
+
         validated = LedgerSnapshot.model_validate(snapshot)
         return validated.model_dump(mode="json", exclude_none=True)
 
@@ -1312,6 +1328,8 @@ class WorkLedger:
         durable: bool = False,
     ) -> WorkLedgerTaskRow:
         """Restore a validated ``common.$defs.ledger_snapshot`` into ``task_id``."""
+
+        from custom_messages.wire.models import LedgerSnapshot
 
         validated = LedgerSnapshot.model_validate(dict(snapshot))
         payload = validated.model_dump(mode="json", exclude_none=True)
@@ -1804,6 +1822,8 @@ def build_admission_work_ledger_changes(
     raw_snapshot = getattr(redispatch, "ledger_snapshot", None)
     if isinstance(raw_snapshot, Mapping):
         try:
+            from custom_messages.wire.models import LedgerSnapshot
+
             validated = LedgerSnapshot.model_validate(dict(raw_snapshot))
             snapshot_restores.append(
                 WorkLedgerSnapshotRestore(

@@ -24,10 +24,6 @@ import logging
 import re
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from custom_agents.protocol1_routing import (
-    is_top_level_scheduled_or_system_work,
-    render_topology_contact_paragraph,
-)
 from custom_agents.thread_records import (
     DEFAULT_THREAD_TOPOLOGY,
     TaskThreadDelegationRow,
@@ -552,24 +548,23 @@ def resolve_verified_sender(
     # 1. Top-level durable thread record for scheduled / system runs: always wins over header.from_agent_id
     #    and any stale copied header issuer kind (which on real Protocol 1 sends is the issuing agent host's id,
     #    or on a stored schedule may reflect the turn that created the schedule, C23/C25).
-    if (
-        thread_record is not None
-        and is_top_level_scheduled_or_system_work(origin, thread_record.parent_task_id)
-        and is_initial_request
-    ):
-        return _format_scheduled_or_system_sender(
-            origin=origin,
-            people_directory=people_directory,
-            person_lookup=person_lookup,
-            team_id=team_id,
-            verified_person_id=verified_person_id,
-            person_ref=person_ref,
-            thread_label=thread_label,
-            has_verified_record=True,
-            receiver_agent_id=receiver_agent_id,
-            task_id=resolved_task_id,
-            logger=logger,
-        )
+    if thread_record is not None and is_initial_request:
+        from custom_agents.protocol1_routing import is_top_level_scheduled_or_system_work
+
+        if is_top_level_scheduled_or_system_work(origin, thread_record.parent_task_id):
+            return _format_scheduled_or_system_sender(
+                origin=origin,
+                people_directory=people_directory,
+                person_lookup=person_lookup,
+                team_id=team_id,
+                verified_person_id=verified_person_id,
+                person_ref=person_ref,
+                thread_label=thread_label,
+                has_verified_record=True,
+                receiver_agent_id=receiver_agent_id,
+                task_id=resolved_task_id,
+                logger=logger,
+            )
 
     # 2. Explicit scheduler issuer (Protocol 1 top-level schedule_run/system_work or local timer dispatch)
     #    or timer/schedule request when no thread record exists yet — strictly top-level only (C25).
@@ -928,6 +923,8 @@ def render_agent_self_identity_block(
     safe_type = sanitize_single_line_metadata(agent_type, fallback="Agent", max_chars=120)
     safe_team = sanitize_single_line_metadata(team_id, fallback="-", max_chars=120)
     safe_id = sanitize_single_line_metadata(agent_id, fallback="-", max_chars=120)
+    from custom_agents.protocol1_routing import render_topology_contact_paragraph
+
     contact_paragraph = render_topology_contact_paragraph(
         norm_role,
         topology=topology,

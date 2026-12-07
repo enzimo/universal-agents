@@ -786,7 +786,7 @@ def _left_to_the_gone_lead(agent: SimpleNamespace) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("draining", [True, False], ids=["draining", "not_draining"])
 async def test_a_draining_agent_resumes_its_own_ended_setup_runs_and_takes_over_no_other(
-    tmp_path, monkeypatch, woken, results, draining
+    tmp_path, monkeypatch, woken, results, draining, caplog
 ) -> None:
     from custom_agents import runtime_recovery
     from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -794,20 +794,37 @@ async def test_a_draining_agent_resumes_its_own_ended_setup_runs_and_takes_over_
     # The draining lead saved two tasks: one whose run ended while it was down, one whose run still waits.
     _saved_setup_waits(tmp_path, DRAINING_LEAD, (OWN_TASK, "run-own", True), (LATER_TASK, "run-own-later", False))
     _saved_setup_waits(tmp_path, GONE_LEAD, (GONE_TASK, "run-gone", True))
-    # The other lead is gone: without the drain, the starting lead would take its saved work over.
+    # The other lead is gone: a fresh non-draining replacement (with no own saved work) takes it over.
     monkeypatch.setattr(runtime_recovery, "gone_owner_ids",
                         AsyncMock(side_effect=lambda _agent, ids, **_kw: [owner for owner in ids if owner == GONE_LEAD]))
     monkeypatch.setattr(runtime_recovery, "tell_task_about_its_restarts", AsyncMock())
     agent = _starting_lead(tmp_path, draining=draining)
     manager = agent.task_manager
 
-    await runtime_recovery.recover_runtime_after_restart(agent)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await runtime_recovery.recover_runtime_after_restart(agent)
+    # C10: Startup WorkLedger terminal reconciliation must succeed with zero pickle/reconcile warnings.
+    assert "work_ledger_terminal_reconcile_failed" not in caplog.text
 
     if not draining:
-        # The control: the gone lead's task is taken over here too, and its ended setup run resumes it.
-        assert sorted(manager.task_state.task_queue) == sorted([OWN_TASK, GONE_TASK])
-        for task_id in (OWN_TASK, GONE_TASK):
-            assert manager.read_runtime_resume_directive(task_id).startswith(tool_setup_run_runtime.RUN_ENDED_NOTE)
+        # Phase 4 Step 1 C08 Option a: an agent with its own saved state restores its own work first
+        # (resuming OWN_TASK), while a fresh non-draining replacement without own saved state takes
+        # over GONE_LEAD's saved work and resumes GONE_TASK.
+        assert list(manager.task_state.task_queue) == [OWN_TASK]
+        assert manager.read_runtime_resume_directive(OWN_TASK).startswith(tool_setup_run_runtime.RUN_ENDED_NOTE)
+        replacement = _starting_lead(tmp_path, draining=False)
+        replacement.id = "lead-fresh-replacement"
+        replacement.task_manager.set_owner_identity(
+            "lead-fresh-replacement", "lead-fresh-replacement", "team", "TeamArchitect"
+        )
+        with caplog.at_level(logging.WARNING):
+            await runtime_recovery.recover_runtime_after_restart(replacement)
+        assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+        assert list(replacement.task_manager.task_state.task_queue) == [GONE_TASK]
+        assert replacement.task_manager.read_runtime_resume_directive(GONE_TASK).startswith(
+            tool_setup_run_runtime.RUN_ENDED_NOTE
+        )
         return
 
     # At start: its own task whose run ended resumes from a note, once, at the front of its queue, without waking

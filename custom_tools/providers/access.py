@@ -138,6 +138,7 @@ def _format_wire_access_status(
                 "status": STATUS_REFUSED,
                 "request_id": request_id,
                 "code": wire_status.get("code"),
+                "reason": msg,
                 "message": msg,
             }
         )

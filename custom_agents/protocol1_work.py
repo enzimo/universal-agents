@@ -7084,10 +7084,12 @@ async def _root_already_forwarded_by_decision_ahead(
                         if did:
                             forward_decision_ids.add(did)
         if forward_decision_ids:
-            # C14/C19: Page task-scoped events in ascending event_seq order so neither
+            # C14/C19/C21: Page task-scoped events in ascending event_seq order so neither
             # unrelated-task ledger growth nor >50 post-fact events on a busy root task
-            # can push this root task's decision_ahead_used fact out of reach.
+            # can push this root task's decision_ahead_used fact out of reach. Log a
+            # warning if the page cap is exhausted without reaching the end of the stream.
             cursor = 0
+            hit_page_cap = True
             for _ in range(20):
                 page = await asyncio.to_thread(
                     ledger.query_events_since,
@@ -7097,6 +7099,7 @@ async def _root_already_forwarded_by_decision_ahead(
                     newest_first=False,
                 )
                 if not page.events:
+                    hit_page_cap = False
                     break
                 for ev in page.events:
                     if getattr(ev, "task_id", None) != root_task_id:
@@ -7111,8 +7114,16 @@ async def _root_already_forwarded_by_decision_ahead(
                         return True
                 next_cursor = max((int(getattr(ev, "event_seq", 0) or 0) for ev in page.events), default=cursor)
                 if len(page.events) < 200 or next_cursor <= cursor:
+                    hit_page_cap = False
                     break
                 cursor = next_cursor
+            if hit_page_cap:
+                _LOGGER.warning(
+                    "Stopped scanning WorkLedger for decision_ahead_used after reaching the 20-page cap. "
+                    "event=decision_ahead_lookup_page_cap root_task_id=%s cursor=%s",
+                    root_task_id,
+                    cursor,
+                )
     return False
 
 

@@ -447,10 +447,16 @@ async def test_agents_use_every_function_for_whom_it_was_authorized_and_hand_it_
         )
 
         # 5. A worker asks; TeamArchitect's row may be handed on, so nobody is asked.
+        import asyncio
+
         set_agent_ref(world.worker)
         asked = json.loads(
-            access_tools.request_access(
-                tool_id=TOOL_ID, level="full", reason="Search the tickets", tool_context=Context("tu-worker")
+            await asyncio.to_thread(
+                access_tools.request_access,
+                tool_id=TOOL_ID,
+                level="full",
+                reason="Search the tickets",
+                tool_context=Context("tu-worker"),
             )
         )
         assert asked["status"] == "granted", asked

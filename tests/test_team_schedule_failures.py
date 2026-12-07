@@ -187,7 +187,7 @@ async def test_a_saved_invalid_pause_can_be_listed_and_resumed_without_repairing
     card, = (await stack.website.list_web_chat_schedules(
         stack.web_context("ada", ada_session.session_key),
     )).schedules
-    assert card.available_actions == ("resume", "remove")
+    assert card.available_actions == ("resume", "remove", "switch_to_fixed_message")
     assert team.ask("schedules.resume", {"schedule_id": "sched_a", "seen_version": row["seen_version"]})["outcome"] == "ok"
     assert team.store.read_scheduled_message("sched_a").paused_until is None
 

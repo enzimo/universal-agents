@@ -441,6 +441,22 @@ def test_command_line_gateways_load_no_host_code() -> None:
     assert result.stdout.strip() == "[]"
 
 
+def test_runtime_settings_lazy_wire_validators_still_reject_unknown_values() -> None:
+    """C07: Deferring wire imports in runtime_settings.agents preserves exact wire validation."""
+    from runtime_settings.agents import (
+        validate_allowed_topologies,
+        validate_cutoff_deadline_action,
+    )
+
+    with pytest.raises(ValueError, match="unknown topology 'bogus_mesh'"):
+        validate_allowed_topologies(["hub_and_spoke", "bogus_mesh"])
+    assert validate_allowed_topologies(["hub_and_spoke", "all_peers"]) == ["hub_and_spoke", "all_peers"]
+
+    with pytest.raises(ValueError, match="agent.cutoff_deadline_action must be one of"):
+        validate_cutoff_deadline_action("explode")
+    assert validate_cutoff_deadline_action("partial_result") == "partial_result"
+
+
 @pytest.mark.asyncio
 async def test_the_gateway_service_starts_its_host_on_its_connection_and_closes_it_first(tmp_path: Path) -> None:
     events: list[tuple[str, Any]] = []

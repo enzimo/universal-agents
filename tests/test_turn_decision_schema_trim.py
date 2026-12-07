@@ -2630,6 +2630,8 @@ def test_worker_turn_decision_forbids_lead_only_fields_and_converts_identically(
     from pydantic import ValidationError
 
     from custom_agents.structured_llm_messages import (
+        ModelTaskResponseAction,
+        ModelTaskResponsePayload,
         ScheduleMessageAction,
         TaskQueryAction,
         TaskResponseAction,
@@ -2661,9 +2663,19 @@ def test_worker_turn_decision_forbids_lead_only_fields_and_converts_identically(
         with pytest.raises(ValidationError) as exc_info:
             ModelWorkerTurnDecision.model_validate({"actions": bad_actions})
         assert any(
-            err.get("type") == "extra_forbidden" and field_name in err.get("loc", ())
+            err.get("type") == "none_required" and field_name in err.get("loc", ())
             for err in exc_info.value.errors()
         ), (field_name, exc_info.value.errors())
+
+    # C20: Explicit nulls serialized by a lead ModelAgentTurnDecision (e.g. test fake models
+    # dumping model_dump_json() for a worker turn) MUST parse cleanly under ModelWorkerTurnDecision.
+    lead_dump_json = ModelAgentTurnDecision(
+        actions=[ModelTaskResponseAction(task=ModelTaskResponsePayload(answer="hi"))]
+    ).model_dump_json()
+    parsed_worker = ModelWorkerTurnDecision.model_validate_json(lead_dump_json)
+    assert isinstance(parsed_worker.actions[0], ModelTaskResponseAction)
+    assert parsed_worker.actions[0].task is not None
+    assert parsed_worker.actions[0].task.answer == "hi"
 
     # Valid worker actions convert to the exact same runtime actions as ModelAgentTurnDecision.
     valid_query = {

@@ -995,7 +995,9 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
             ),
         )
     )
-    # Seed 225 unrelated events on another task so an unfiltered 200-event oldest-first scan misses root_outage_1.
+    # Seed 225 unrelated events on another task AND 450 pre-fact events on root_outage_1 itself
+    # so C14/C19/C21 exercises at least two real SQLite cursor continuation pages (after_seq > 0)
+    # before locating decision_ahead_used!
     unrelated_events = tuple(
         WorkLedgerEventAppend(
             event_id=f"ev_noise_{i}",
@@ -1010,7 +1012,21 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         )
         for i in range(225)
     )
-    remote_ledger.apply_changes(WorkLedgerChanges(events=unrelated_events))
+    pre_fact_root_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"ev_root_before_{i}",
+            task_id="root_outage_1",
+            root_task_id="root_outage_1",
+            person_ref="usr_alice",
+            kind="ledger.fact",
+            effect="record",
+            summary=f"Pre-fact root event {i}",
+            details={"fact_type": "note", "idx": i},
+            now=(now + timedelta(seconds=230 + i)).isoformat(),
+        )
+        for i in range(450)
+    )
+    remote_ledger.apply_changes(WorkLedgerChanges(events=unrelated_events + pre_fact_root_events))
     # Emit the real ledger.fact(decision_ahead_used) through build_ledger_effect_changes to verify exact schema match.
     da_fact_changes = build_ledger_effect_changes(
         "ledger.fact",
@@ -1027,11 +1043,11 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         task_id="root_outage_1",
         root_task_id="root_outage_1",
         person_ref="usr_alice",
-        now=(now + timedelta(seconds=230)).isoformat(),
+        now=(now + timedelta(seconds=700)).isoformat(),
     )
     remote_ledger.apply_changes(da_fact_changes)
-    # C19: Also append 65 post-fact events on root_outage_1 itself so a fixed newest-50 window
-    # would miss decision_ahead_used, confirming paged task-scoped lookup still finds it.
+    # Also append 65 post-fact events on root_outage_1 itself so a fixed newest-50 window
+    # would miss decision_ahead_used.
     post_fact_root_events = tuple(
         WorkLedgerEventAppend(
             event_id=f"ev_root_after_{i}",
@@ -1042,7 +1058,7 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
             effect="record",
             summary=f"Post-fact root event {i}",
             details={"fact_type": "note", "idx": i},
-            now=(now + timedelta(seconds=240 + i)).isoformat(),
+            now=(now + timedelta(seconds=710 + i)).isoformat(),
         )
         for i in range(65)
     )
@@ -1075,6 +1091,47 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
     assert remote_closed_ids == ["root_outage_1"]
     assert closed_ids == ["root_outage_1"]
     assert "event=protocol1_root_result_suppressed_by_decision_ahead" in caplog.text
+
+    # C21: If a ledger hits the 20-page scan cap without returning a short page or finding
+    # decision_ahead_used, log event=decision_ahead_lookup_page_cap instead of failing silently.
+    from custom_agents.protocol1_work import _root_already_forwarded_by_decision_ahead
+
+    class _FullPageLedger:
+        def list_labels(self, *, task_id: str) -> list[Any]:
+            return [
+                SimpleNamespace(
+                    label_kind=LABEL_KIND_SUBTASK,
+                    metadata={"decisions_ahead": [{"decision_id": "da_cap_1", "kind": DECISION_FORWARD_RESULT}]},
+                )
+            ]
+
+        def query_events_since(
+            self,
+            *,
+            after_seq: int = 0,
+            limit: int = 200,
+            task_id: Optional[str] = None,
+            newest_first: bool = False,
+        ) -> Any:
+            events = tuple(
+                SimpleNamespace(
+                    event_seq=after_seq + i + 1,
+                    task_id=task_id,
+                    details={"fact_type": "note"},
+                )
+                for i in range(limit)
+            )
+            return SimpleNamespace(events=events)
+
+    cap_bridge = SimpleNamespace(
+        team_id=TEAM_EX,
+        team_custody_repo=None,
+        _work_ledger=lambda: _FullPageLedger(),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert await _root_already_forwarded_by_decision_ahead(cap_bridge, "root_cap_1") is False
+    assert "event=decision_ahead_lookup_page_cap" in caplog.text
 
 
 # ---------------------------------------------------------------------------

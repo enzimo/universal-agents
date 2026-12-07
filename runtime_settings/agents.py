@@ -39,8 +39,6 @@ from default_values import (
     MIN_STEERING_HOLD_SECONDS,
     MIN_UNREACHABLE_OVERDUE_SECONDS,
 )
-from custom_messages.wire.kinds import TOPOLOGIES as WIRE_TOPOLOGIES
-from custom_messages.wire.models import WorkContextDeadline
 from runtime_settings.common import (
     _default_conversation_compactor_config,
     _merge_missing_defaults,
@@ -54,6 +52,24 @@ TOOL_LIST_FIELDS = ("tool_allowlist", "tool_blocklist")
 DEFAULT_TOPOLOGY_NAME = "hub_and_spoke"
 
 
+@lru_cache(maxsize=1)
+def _wire_topologies() -> frozenset[str]:
+    """Lazily load canonical topology names from ``custom_messages.wire.kinds`` (C07)."""
+
+    from custom_messages.wire.kinds import TOPOLOGIES
+
+    return frozenset(TOPOLOGIES)
+
+
+@lru_cache(maxsize=1)
+def _cutoff_deadline_rules() -> tuple[str, ...]:
+    """Lazily load canonical cutoff deadline rules from ``custom_messages.wire.models`` (C07)."""
+
+    from custom_messages.wire.models import WorkContextDeadline
+
+    return tuple(str(item) for item in get_args(WorkContextDeadline.model_fields["rule"].annotation))
+
+
 def validate_allowed_topologies(value: Any) -> list[str]:
     """Validate team-wide ``agent.allowed_topologies`` against ``custom_messages.wire.kinds.TOPOLOGIES``."""
 
@@ -61,6 +77,7 @@ def validate_allowed_topologies(value: Any) -> list[str]:
         return [DEFAULT_TOPOLOGY_NAME]
     if isinstance(value, str) or not isinstance(value, (list, tuple)):
         raise ValueError("agent.allowed_topologies must be a list of topology names.")
+    wire_topologies = _wire_topologies()
     deduped: list[str] = []
     seen: set[str] = set()
     for raw in value:
@@ -69,17 +86,17 @@ def validate_allowed_topologies(value: Any) -> list[str]:
         name = raw.strip()
         if not name:
             raise ValueError("agent.allowed_topologies entries must be non-empty topology names.")
-        if name not in WIRE_TOPOLOGIES:
-            valid = ", ".join(sorted(WIRE_TOPOLOGIES))
+        if name not in wire_topologies:
+            valid = ", ".join(sorted(wire_topologies))
             raise ValueError(
                 f"agent.allowed_topologies contains unknown topology {name!r}; expected one of: {valid}."
             )
         if name not in seen:
             seen.add(name)
             deduped.append(name)
-    if not deduped or len(deduped) > len(WIRE_TOPOLOGIES):
+    if not deduped or len(deduped) > len(wire_topologies):
         raise ValueError(
-            f"agent.allowed_topologies must contain 1..{len(WIRE_TOPOLOGIES)} valid topology names."
+            f"agent.allowed_topologies must contain 1..{len(wire_topologies)} valid topology names."
         )
     if DEFAULT_TOPOLOGY_NAME not in deduped:
         raise ValueError(
@@ -138,24 +155,30 @@ def refuse_per_type_cutoff_waiting_settings(agent_overrides: Any, agent_type: st
 
 
 CutoffDeadlineAction: TypeAlias = Literal["partial_result", "stop", "continue"]
-CUTOFF_DEADLINE_RULES: tuple[str, ...] = tuple(
-    str(item) for item in get_args(WorkContextDeadline.model_fields["rule"].annotation)
-)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CUTOFF_DEADLINE_RULES":
+        return _cutoff_deadline_rules()
+    if name == "WIRE_TOPOLOGIES":
+        return _wire_topologies()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def validate_cutoff_deadline_action(value: Any) -> CutoffDeadlineAction:
     """Validate ``agent.cutoff_deadline_action`` against ``WorkContextDeadline.rule``."""
 
+    rules = _cutoff_deadline_rules()
     if not isinstance(value, str):
         raise ValueError(
             "agent.cutoff_deadline_action must be one of "
-            f"{', '.join(CUTOFF_DEADLINE_RULES)}, not {value!r}."
+            f"{', '.join(rules)}, not {value!r}."
         )
     cleaned = value.strip()
-    if cleaned not in CUTOFF_DEADLINE_RULES:
+    if cleaned not in rules:
         raise ValueError(
             "agent.cutoff_deadline_action must be one of "
-            f"{', '.join(CUTOFF_DEADLINE_RULES)}, not {value!r}."
+            f"{', '.join(rules)}, not {value!r}."
         )
     return cast(CutoffDeadlineAction, cleaned)
 

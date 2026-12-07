@@ -1773,9 +1773,10 @@ async def recover_runtime_after_restart(agent: Any) -> None:
     work_ledger = work_ledger_for_agent(agent)
     if work_ledger is not None:
         try:
+            # C10: Pass a zero-arg closure so TaskOperationRuntime.run does not deep-copy
+            # live TaskManager state (event loop / contextvars / futures).
             await agent.task_manager.operations_runtime.run(
-                work_ledger.reconcile_terminal_tasks,
-                agent.task_manager,
+                lambda: work_ledger.reconcile_terminal_tasks(agent.task_manager),
             )
         except Exception as exc:
             agent._logger.warning(
