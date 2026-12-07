@@ -837,6 +837,19 @@ async def test_a_draining_agent_resumes_its_own_ended_setup_runs_and_takes_over_
     assert woken == []
     _left_to_the_gone_lead(agent)
 
+    # C22: A fresh draining replacement with NO saved work of its own must also refuse to adopt
+    # GONE_LEAD's saved work on startup (proving is_contract_draining blocks _take_over_saved_tasks).
+    draining_replacement = _starting_lead(tmp_path, draining=True)
+    draining_replacement.id = "lead-fresh-draining-replacement"
+    draining_replacement.task_manager.set_owner_identity(
+        "lead-fresh-draining-replacement", "lead-fresh-draining-replacement", "team", "TeamArchitect"
+    )
+    with caplog.at_level(logging.WARNING):
+        await runtime_recovery.recover_runtime_after_restart(draining_replacement)
+    assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+    assert list(draining_replacement.task_manager.task_state.task_queue) == []
+    _left_to_the_gone_lead(draining_replacement)
+
     # Critique C07: the run the waiting task holds ends after the start, with no wake-up reaching the agent, while
     # it drains. Only the scheduler pass resumes that task: once, from a note, and still not the gone lead's.
     ended(agent, "run-own-later")

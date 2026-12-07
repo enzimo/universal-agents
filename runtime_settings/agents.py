@@ -160,8 +160,6 @@ CutoffDeadlineAction: TypeAlias = Literal["partial_result", "stop", "continue"]
 def __getattr__(name: str) -> Any:
     if name == "CUTOFF_DEADLINE_RULES":
         return _cutoff_deadline_rules()
-    if name == "WIRE_TOPOLOGIES":
-        return _wire_topologies()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

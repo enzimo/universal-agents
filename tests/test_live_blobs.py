@@ -514,7 +514,7 @@ async def test_live_multi_owner_retention_departure_deletion_fa6_sweep_and_cr3_r
 @pytest.mark.nats
 @pytest.mark.asyncio
 async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recovery(
-    tmp_path: Path, broker: str, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F15 (A4) & F21/F16: Real UserGateway + GatewayPersonLifecycle + team_services + tokenless lead_host over live NATS."""
 
@@ -527,10 +527,9 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
     from custom_transport.protocol1.host_runtime import MessageHost
     from custom_transport.protocol1.joining import HostProfile
     from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_operations, team_services_profile
+    from tests.operator_nats_support import operator_nats_installation
     from tests.test_live_team_services import (
         audience as team_services_audience,
-        host as start_host,
-        installation,
         until_team_services_serve,
     )
 
@@ -547,8 +546,6 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
         state_storage_sqlite_path=str(gateway_db),
         named_agent_type="TeamArchitect",
     )
-    config.transport.nats_url = broker
-    config.transport.nats_servers = [broker]
 
     owner_id = config.user.canonical_user_id
     alice_id = "user_alice_live"
@@ -575,12 +572,16 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
     lead_profile = HostProfile("lead-host-1", (LIVE_TEAM,), ("lead_host",))
     worker_profile = HostProfile("worker-host-1", (LIVE_TEAM,), ("worker_host",))
 
-    async with AsyncExitStack() as stack:
-        await installation(
-            stack, broker, config.layout,
-            team_services_profile(LIVE_TEAM), gateway_profile(LIVE_TEAM), lead_profile, worker_profile,
-        )
-        # Construct UserGateway AFTER installation() prepares trust/bootstrap.json so its real MessageHost starts.
+    async with operator_nats_installation(
+        tmp_path / "op_nats",
+        config.layout,
+        LIVE_TEAM,
+        (team_services_profile(LIVE_TEAM), gateway_profile(LIVE_TEAM), lead_profile, worker_profile),
+    ) as cluster, AsyncExitStack() as stack:
+        config.transport.nats_url = cluster.nats_url
+        config.transport.nats_servers = [cluster.nats_url]
+        # Construct UserGateway AFTER operator_nats_installation() prepares trust/bootstrap.json and
+        # operator-mode bootstrap-nats.json so its real MessageHost performs two-phase bootstrap join.
         gateway = UserGateway(
             config,
             output_sink=None,
@@ -599,14 +600,23 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
         carol_ref = people_dir.person_ref(carol_id)
         assert alice_ref and bob_ref and carol_ref
 
-        ts_nc = await connect_plain(stack, broker, TEAM_SERVICES_RUNTIME)
-        js = ts_nc.jetstream()
+        lead_host, _lead_adapter = await cluster.start_host(stack, lead_profile)
+        worker_host, _worker_adapter = await cluster.start_host(stack, worker_profile)
+        assert lead_host.live is not None and worker_host.live is not None
+        lead_js = lead_host.live.nc.jetstream()
+
+        ts_adapter = cluster.build_adapter(TEAM_SERVICES_RUNTIME, jetstream=True)
+        ts_host = MessageHost(config.layout, team_services_profile(LIVE_TEAM), None, adapter=ts_adapter)
+        await ts_host.start(report=False)
+        stack.push_async_callback(ts_adapter.close)
+        assert ts_host.live is not None
+        js = ts_host.live.nc.jetstream()
 
         # F21 & F16: Seed a persisted pending delete AND a departed person's indexed owner BEFORE serve_team starts,
         # proving live prepare() deletes both before svc.team serves!
         repo = BlobIndexRepository(config.manager_storage_settings)
         crashed_put = await put_blob(
-            js, LIVE_TEAM, b"pre-crash pending delete bytes",
+            lead_js, LIVE_TEAM, b"pre-crash pending delete bytes",
             BlobOwner(request_id="req_pre_crash", person_ref=stale_ref),
         )
         repo.queue_pending_delete(
@@ -614,7 +624,7 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
             target_nuid=crashed_put.nuid, person_ref=stale_ref,
         )
         offline_departed_put = await put_blob(
-            js, LIVE_TEAM, b"offline departed person bytes",
+            lead_js, LIVE_TEAM, b"offline departed person bytes",
             BlobOwner(request_id="req_offline_dep", person_ref=stale_ref),
         )
         repo.register_owner(
@@ -624,14 +634,13 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
         )
 
         stop = asyncio.Event()
-        ts_host = MessageHost(config.layout, team_services_profile(LIVE_TEAM), ts_nc)
         serving = asyncio.create_task(
             serve_team(
                 ts_host,
                 LIVE_TEAM,
                 stop,
                 team_operations(config, ts_host.clock, js=js, host=ts_host),
-                credentials_enforced=False,
+                credential_lifetime_seconds=cluster.credential_lifetime_seconds,
             )
         )
         try:
@@ -639,22 +648,17 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
 
             # Startup prepare() already deleted both pre-crash and offline-departed blobs!
             with pytest.raises(BlobDeleted):
-                await get_blob(js, LIVE_TEAM, crashed_put.sha256)
+                await get_blob(lead_js, LIVE_TEAM, crashed_put.sha256)
             with pytest.raises(BlobDeleted):
-                await get_blob(js, LIVE_TEAM, offline_departed_put.sha256)
+                await get_blob(lead_js, LIVE_TEAM, offline_departed_put.sha256)
             assert repo.list_pending_deletes(LIVE_TEAM) == ()
             assert not repo.has_owners(LIVE_TEAM, offline_departed_put.sha256)
-
-            lead_host = await start_host(stack, broker, config.layout, lead_profile)
-            worker_host = await start_host(stack, broker, config.layout, worker_profile)
 
             await gateway.connect(start_services=False)
 
             # Upload and register blobs through real NATS blobs.register via lead_host!
-            assert lead_host.live is not None and worker_host.live is not None
-
             async def _reg_via_nats(data: bytes, owner: BlobOwner, req_id: str) -> str:
-                put = await put_blob(js, LIVE_TEAM, data, owner)
+                put = await put_blob(lead_js, LIVE_TEAM, data, owner)
                 body: dict[str, Any] = {
                     "request_id": req_id,
                     "sha256": put.sha256,
@@ -697,15 +701,15 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
                 actor=admin_actor, target=alice_id, enabled=False, channel_name="website", chat_scope="web-chat",
             )
             with pytest.raises(BlobDeleted):
-                await get_blob(js, LIVE_TEAM, alice_only_sha)
-            assert await get_blob(js, LIVE_TEAM, shared_sha) == b"alice and bob shared live bytes"
+                await get_blob(lead_js, LIVE_TEAM, alice_only_sha)
+            assert await get_blob(lead_js, LIVE_TEAM, shared_sha) == b"alice and bob shared live bytes"
 
             # 3. GatewayPersonLifecycle.remove(...) for Bob immediately deletes the now-unowned shared blob!
             await lifecycle.remove(
                 actor=admin_actor, target=bob_id, channel_name="website", chat_scope="web-chat",
             )
             with pytest.raises(BlobDeleted):
-                await get_blob(js, LIVE_TEAM, shared_sha)
+                await get_blob(lead_js, LIVE_TEAM, shared_sha)
 
             # 4. Tokenless worker_host cannot call team.delete_person_data over real NATS (sender role refused).
             access.record_person(TeamPersonV1(
@@ -718,7 +722,7 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
                     "team.delete_person_data", {"request_id": "del_worker_nope", "person": carol_ref},
                     team_services_audience(worker_host), team=LIVE_TEAM,
                 )
-            assert await get_blob(js, LIVE_TEAM, carol_only_sha) == b"carol exclusive live bytes"
+            assert await get_blob(lead_js, LIVE_TEAM, carol_only_sha) == b"carol exclusive live bytes"
 
             # 5. Tokenless lead_host MessageHost is refused (wrong_sender) and leaves Carol's blob intact;
             #    only a gateway host with an administrator command_token may call team.delete_person_data!
@@ -728,7 +732,7 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
                     team_services_audience(lead_host), team=LIVE_TEAM,
                 )
             assert lead_exc.value.code == "wrong_sender"
-            assert await get_blob(js, LIVE_TEAM, carol_only_sha) == b"carol exclusive live bytes"
+            assert await get_blob(lead_js, LIVE_TEAM, carol_only_sha) == b"carol exclusive live bytes"
 
             gw_del = await gateway._command_operations._team_commands.request(
                 "team.delete_person_data", {"person": carol_ref}, person_id=owner_id,
@@ -742,7 +746,7 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
                 "dlq_copies_kept": 0,
             }
             with pytest.raises(BlobDeleted):
-                await get_blob(js, LIVE_TEAM, carol_only_sha)
+                await get_blob(lead_js, LIVE_TEAM, carol_only_sha)
         finally:
             if gateway is not None:
                 await gateway.close()

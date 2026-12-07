@@ -150,7 +150,9 @@ async def test_a_persons_task_list_is_relayed_to_the_agents_host_and_back(
 
 
 @pytest.mark.asyncio
-async def test_a_real_agent_opens_its_session_through_its_process_host(tmp_path: Path) -> None:
+async def test_a_real_agent_opens_its_session_through_its_process_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A real agent's own NATS connection carries its host's protocol 1 traffic.
 
     Replies to a host's requests must arrive under its inbox (``_INBOX.<host>.``); agents
@@ -168,6 +170,8 @@ async def test_a_real_agent_opens_its_session_through_its_process_host(tmp_path:
         "custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()
     ):
         async with protocol1_team(tmp_path, team_id, ("TeamArchitect",)) as host:
+            monkeypatch.setenv("NATS_URL", host._test_nats_url)  # type: ignore[attr-defined]
+            monkeypatch.setenv("NATS_SERVERS", host._test_nats_url)  # type: ignore[attr-defined]
             lead = _agent(agent_id=new_id("lead"), name="lead", team_id=team_id, named_agent_type="TeamArchitect",
                           db_path=tmp_path / "lead.db", workspace_dir=tmp_path, is_lead=True)
             running = [(lead, await _start_agent(lead))]

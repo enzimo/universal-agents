@@ -1620,3 +1620,733 @@ async def test_a1_4_compensating_send_clears_unconfirmed_stop_reply_so_late_conf
     assert h["sent_results"] == []
     assert h["sent_handbacks"] == []
     await h["custody_coord"].close()
+
+
+@pytest.mark.asyncio
+async def test_live_host_notify_connection_rotated_bounds_inflight_request_wait() -> None:
+    """When credential rotation reconnects NATS while an idempotent session RPC is in flight,
+    notify_connection_rotated bounds the remaining wait instead of stalling for the full 30s expiry."""
+
+    from custom_transport.protocol1.live import LiveHost, ServiceUnavailable
+
+    gate = asyncio.Event()
+
+    class _SlowNc:
+        def new_inbox(self) -> str:
+            return "_INBOX.host-1.abc"
+
+        async def request(self, subject: str, data: bytes, *, timeout: float, headers: dict[str, str]) -> Any:
+            await gate.wait()
+            return SimpleNamespace(data=b"", subject=subject, headers={})
+
+    live = LiveHost(
+        nc=_SlowNc(),
+        identity=SimpleNamespace(runtime="host-1"),  # type: ignore[arg-type]
+        trust=SimpleNamespace(),  # type: ignore[arg-type]
+    )
+    live.sign = lambda *a, **kw: {"subject": "ua.v1.t.svc.team"}  # type: ignore[method-assign]
+    live.encode = lambda frame: (b"{}", {})
+
+    req_task = asyncio.create_task(
+        live.request(
+            "sessions.open",
+            {"request_id": "open-1"},
+            {"installation": INSTALL_ID, "team": TEAM_ID, "target": "team_services", "id": TEAM_ID},
+            team=TEAM_ID,
+            post_rotation_grace_seconds=0.05,
+        )
+    )
+    await asyncio.sleep(0.02)
+    live.notify_connection_rotated()
+    with pytest.raises(ServiceUnavailable):
+        await asyncio.wait_for(req_task, timeout=2.0)
+
+
+@pytest.mark.integration
+@pytest.mark.live
+@pytest.mark.nats
+@pytest.mark.asyncio
+async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accepted(
+    tmp_path: Path,
+) -> None:
+    """Live operator-mode NATS A1.1: a worker colocated on lead_host (session role='worker')
+    publishing a sideways task.request is refused by real team_services with
+    delivery.refused(reason='edge_not_allowed') and creates no custody record, while the lead
+    session on the same lead_host (session role='lead') is accepted."""
+
+    import json
+    from contextlib import AsyncExitStack
+
+    from custom_agents.agent_host import (
+        LEAD_HOST_RUNTIME,
+        AgentProcessHost,
+        definition_sha256,
+        lead_host_profile,
+    )
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+    from custom_messages.wire.queues import agent_consumers
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from custom_transport.protocol1.live import utc_now
+    from id_generation import new_id
+    from nats.js.api import ConsumerConfig
+    from runtime_settings.instance_layout import InstanceLayout
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
+    from team_services.process import serve_team, team_services_profile
+    from team_services.stream_withdrawal import StreamWithdrawalService
+    from team_services.team_view import TeamViewTaskWriter
+    from team_services.work_inbox import TeamWorkInbox
+    from tests.operator_nats_support import operator_nats_installation
+    from tests.test_live_team_services import until_team_services_serve
+
+    team_id = new_id("team_a11")[:20]
+    layout = InstanceLayout.at(tmp_path / "instance")
+    lead_profile = lead_host_profile(team_id, ("TeamArchitect", "Researcher"), 4)
+    definition = definition_sha256("ab" * 32)
+    loop = asyncio.get_running_loop()
+
+    async def _until(cond: Any, timeout: float = 20.0) -> None:
+        deadline = loop.time() + timeout
+        while not cond():
+            if loop.time() > deadline:
+                raise AssertionError("Timed out waiting for live A1.1 condition")
+            await asyncio.sleep(0.05)
+
+    async with operator_nats_installation(
+        tmp_path / "op_nats",
+        layout,
+        team_id,
+        (team_services_profile(team_id), lead_profile),
+    ) as cluster, AsyncExitStack() as stack:
+        ts_storage = _sqlite_settings(tmp_path, "live_a11_ts.db")
+        ts_outbox_repo = Protocol1DurableOutboxRepository(ts_storage)
+        ts_replay = Protocol1ReplayLedger(ts_storage, receiver_scope=f"team~{team_id}")
+        custody_repo = TeamCustodyRepository(ts_storage)
+        ts_adapter = cluster.build_adapter(TEAM_SERVICES_RUNTIME, jetstream=True)
+        stack.push_async_callback(ts_adapter.close)
+        ts_host = MessageHost(layout, team_services_profile(team_id), None, adapter=ts_adapter)
+        ts_logger = logging.getLogger("test.live_a11.ts")
+        ts_outbox = Protocol1DurableOutbox(
+            ts_outbox_repo,
+            lambda: None if ts_host.live is None else jetstream_for_host(ts_host.live),
+            owner_scope=f"team_services:{team_id}",
+            identity_provider=lambda: ts_host.live.identity,  # type: ignore[union-attr]
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        team_view = TeamViewTaskWriter(
+            team_id=team_id,
+            records_fn=lambda: ts_host.records,
+            repository=custody_repo,
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        stream_withdrawal = StreamWithdrawalService(
+            team_id=team_id,
+            nc_fn=lambda: None if ts_host.live is None else ts_host.live.nc,
+            logger=ts_logger,
+        )
+        custody_svc = TeamCustodyService(
+            team_id=team_id,
+            repository=custody_repo,
+            team_view=team_view,
+            outbox_fn=lambda: ts_outbox,
+            installation_fn=lambda: ts_host.live.identity.installation if ts_host.live is not None else None,
+            stream_withdrawal=stream_withdrawal,
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        work_inbox = TeamWorkInbox(
+            team_id=team_id,
+            live_fn=lambda: ts_host.live,
+            conversations=None,  # type: ignore[arg-type]
+            outbox_repository=ts_outbox_repo,
+            replay_ledger=ts_replay,
+            custody=custody_svc,
+            outbox=ts_outbox,
+            refresh_trust_fn=ts_host.refresh_trust,
+            owner_scope=f"team_services:{team_id}",
+            clock=utc_now,
+            logger=ts_logger,
+        )
+        stop = asyncio.Event()
+        serving = asyncio.create_task(
+            serve_team(
+                ts_host,
+                team_id,
+                stop,
+                families=(work_inbox.family(),),
+                credential_lifetime_seconds=cluster.credential_lifetime_seconds,
+            )
+        )
+
+        async def _stop_ts() -> None:
+            stop.set()
+            try:
+                await asyncio.wait_for(serving, timeout=10.0)
+            except BaseException:
+                serving.cancel()
+                await asyncio.gather(serving, return_exceptions=True)
+
+        stack.push_async_callback(_stop_ts)
+        await until_team_services_serve(ts_host, serving)
+
+        lead_adapter = cluster.build_adapter(LEAD_HOST_RUNTIME, jetstream=True)
+        stack.push_async_callback(lead_adapter.close)
+        lead_host = AgentProcessHost(layout, lead_profile, team_id)
+        stack.push_async_callback(lead_host.stop)
+        lead_host.ensure_started(None, adapter=lead_adapter)
+        await lead_host.wait_for_usable_partition(timeout=20)
+
+        lead_id = lead_host.draw_agent_id(prefix="lead")
+        worker_id = lead_host.draw_agent_id(prefix="worker")
+        lead_host.attach(
+            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", _runtime_loop=loop),
+            agent_type="TeamArchitect",
+            definition=definition,
+            nc=None,
+        )
+        lead_host.attach(
+            SimpleNamespace(id=worker_id, named_agent_type="Researcher", _runtime_loop=loop),
+            agent_type="Researcher",
+            definition=definition,
+            nc=None,
+        )
+        await _until(
+            lambda: (
+                lead_id in lead_host.agents
+                and lead_host.agents[lead_id].session is not None
+                and worker_id in lead_host.agents
+                and lead_host.agents[worker_id].session is not None
+            )
+        )
+        assert lead_host.host is not None and lead_host.host.live is not None
+        assert lead_host.host.identity.session_records[lead_id].agent_role == "lead"
+        assert lead_host.host.identity.session_records[worker_id].agent_role == "worker"
+
+        # Wait until InstallationAuthority.follow_placements created control~<worker_id>.
+        tr = contract_transport()
+        worker_ctrl = next(
+            c
+            for c in agent_consumers(tr, team_id, worker_id, DEFAULT_PARTITION_COUNT)
+            if c.config["durable_name"].startswith("control~")
+        )
+        lead_js = jetstream_for_host(lead_host.host.live)
+        assert cluster.auth_adapter.nats_connection is not None
+        auth_js = cluster.auth_adapter.nats_connection.jetstream()
+        await _until(
+            lambda: True,  # check via async poll below
+        )
+        for _ in range(100):
+            try:
+                await auth_js.consumer_info(worker_ctrl.stream, worker_ctrl.config["durable_name"])
+                break
+            except Exception:
+                await asyncio.sleep(0.05)
+        else:
+            await auth_js.add_consumer(worker_ctrl.stream, config=ConsumerConfig(**worker_ctrl.config))
+
+        sender_outbox = Protocol1DurableOutbox(
+            Protocol1DurableOutboxRepository(_sqlite_settings(tmp_path, "live_a11_sender.db")),
+            lambda: lead_js,
+            owner_scope=f"test_sender:{team_id}",
+            identity_provider=lambda: lead_host.host.identity,  # type: ignore[union-attr]
+            clock=utc_now,
+            logger=logging.getLogger("test.live_a11.sender"),
+        )
+        pool_audience = {
+            "installation": cluster.installation,
+            "team": team_id,
+            "target": "pool",
+            "id": "Researcher",
+        }
+
+        # 1. Colocated worker on lead_host sends sideways task.request -> refused with edge_not_allowed!
+        sideways_task_id = f"task_sideways_{uuid4().hex[:8]}"
+        sideways_body = build_delegated_task_request_body(
+            task_id=sideways_task_id,
+            parent_task_id=f"root_{sideways_task_id}",
+            root_task_id=f"root_{sideways_task_id}",
+            reply_target="agent",
+            reply_id=worker_id,
+            target_kind="pool",
+            target_id="Researcher",
+            instructions="Unauthorized sideways delegation from colocated worker on lead_host.",
+            topology="hub_and_spoke",
+        )
+        sideways_pub = await sender_outbox.enqueue_and_publish(
+            kind="task.request",
+            team=team_id,
+            body=sideways_body,
+            audience=pool_audience,
+            agent=worker_id,
+        )
+        assert sideways_pub.published is True
+
+        # Wait for delivery.refused on worker's real control~ consumer!
+        ctrl_sub = await lead_js.pull_subscribe_bind(
+            worker_ctrl.config["durable_name"],
+            stream=worker_ctrl.stream,
+        )
+        refused_frame: Optional[dict[str, Any]] = None
+        deadline = loop.time() + 15.0
+        while loop.time() < deadline and refused_frame is None:
+            try:
+                msgs = await ctrl_sub.fetch(1, timeout=0.5)
+            except Exception:
+                continue
+            for msg in msgs:
+                await msg.ack()
+                payload = json.loads(msg.data.decode("utf-8"))
+                if (
+                    payload.get("kind") == "delivery.refused"
+                    and (payload.get("body") or {}).get("task_id") == sideways_task_id
+                ):
+                    refused_frame = payload
+                    break
+        assert refused_frame is not None, "Expected delivery.refused for colocated worker sideways task.request"
+        assert refused_frame["body"]["reason"] == "edge_not_allowed"
+        assert custody_repo.get(team_id, sideways_task_id) is None
+
+        # 2. Lead session on the SAME lead_host sends task.request -> accepted and recorded in custody!
+        lead_task_id = f"task_lead_{uuid4().hex[:8]}"
+        lead_body = build_delegated_task_request_body(
+            task_id=lead_task_id,
+            parent_task_id=f"root_{lead_task_id}",
+            root_task_id=f"root_{lead_task_id}",
+            reply_target="agent",
+            reply_id=lead_id,
+            target_kind="pool",
+            target_id="Researcher",
+            instructions="Authorized delegation from actual lead session on lead_host.",
+            topology="hub_and_spoke",
+        )
+        lead_pub = await sender_outbox.enqueue_and_publish(
+            kind="task.request",
+            team=team_id,
+            body=lead_body,
+            audience=pool_audience,
+            agent=lead_id,
+        )
+        assert lead_pub.published is True
+
+        await _until(lambda: custody_repo.get(team_id, lead_task_id) is not None, timeout=15.0)
+        accepted = custody_repo.get(team_id, lead_task_id)
+        assert accepted is not None
+        assert accepted.requester_id == lead_id
+        assert accepted.target_id == "Researcher"
+
+
+@pytest.mark.integration
+@pytest.mark.live
+@pytest.mark.nats
+@pytest.mark.asyncio
+async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_result_over_nats(
+    tmp_path: Path,
+) -> None:
+    """Live operator-mode NATS A1.4: delivering task.stop to a worker holding an awaiting_custody
+    task before custody.confirmed arrives publishes a real signed cancelled task.result (with the
+    confirmed custody_token) to the requester's JetStream consumer and zero task.handback frames."""
+
+    import json
+    from contextlib import AsyncExitStack
+
+    from custom_agents.agent_host import (
+        LEAD_HOST_RUNTIME,
+        AgentProcessHost,
+        definition_sha256,
+        lead_host_profile,
+        startup_agent_host_profile,
+    )
+    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
+    from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
+    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+    from custom_messages.wire.queues import agent_consumers, team_consumers
+    from custom_transport.protocol1.contract_files import transport as contract_transport
+    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from custom_transport.protocol1.live import utc_now
+    from id_generation import new_id
+    from nats.js.api import ConsumerConfig
+    from runtime_settings.instance_layout import InstanceLayout
+    from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+    from team_services.process import team_services_profile
+    from tests.operator_nats_support import operator_nats_installation
+
+    register_protocol1_stop_executor_hook()
+    team_id = new_id("team_a14")[:20]
+    layout = InstanceLayout.at(tmp_path / "instance")
+    lead_profile = lead_host_profile(team_id, ("TeamArchitect",), 2)
+    worker_runtime = "agent-Researcher"
+    worker_profile = startup_agent_host_profile(team_id, worker_runtime, "Researcher")
+    definition = definition_sha256("cd" * 32)
+    loop = asyncio.get_running_loop()
+
+    async def _until(cond: Any, timeout: float = 20.0) -> None:
+        deadline = loop.time() + timeout
+        while not cond():
+            if loop.time() > deadline:
+                raise AssertionError("Timed out waiting for live A1.4 condition")
+            await asyncio.sleep(0.05)
+
+    async with operator_nats_installation(
+        tmp_path / "op_nats",
+        layout,
+        team_id,
+        (team_services_profile(team_id), lead_profile, worker_profile),
+    ) as cluster, AsyncExitStack() as stack:
+        ts_host, _ts_adapter, _serving, _stop_ev = await cluster.start_team_services(stack)
+
+        lead_adapter = cluster.build_adapter(LEAD_HOST_RUNTIME, jetstream=True)
+        stack.push_async_callback(lead_adapter.close)
+        lead_host = AgentProcessHost(layout, lead_profile, team_id)
+        stack.push_async_callback(lead_host.stop)
+        lead_host.ensure_started(None, adapter=lead_adapter)
+
+        worker_adapter = cluster.build_adapter(worker_runtime, jetstream=True)
+        stack.push_async_callback(worker_adapter.close)
+        worker_host = AgentProcessHost(layout, worker_profile, team_id)
+        stack.push_async_callback(worker_host.stop)
+        worker_host.ensure_started(None, adapter=worker_adapter)
+
+        await lead_host.wait_for_usable_partition(timeout=20)
+        await worker_host.wait_for_usable_partition(timeout=20)
+
+        lead_id = lead_host.draw_agent_id(prefix="lead")
+        worker_id = worker_host.draw_agent_id(prefix="worker")
+        lead_host.attach(
+            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", _runtime_loop=loop),
+            agent_type="TeamArchitect",
+            definition=definition,
+            nc=None,
+        )
+        worker_host.attach(
+            SimpleNamespace(id=worker_id, named_agent_type="Researcher", _runtime_loop=loop),
+            agent_type="Researcher",
+            definition=definition,
+            nc=None,
+        )
+        await _until(
+            lambda: (
+                lead_id in lead_host.agents
+                and lead_host.agents[lead_id].session is not None
+                and worker_id in worker_host.agents
+                and worker_host.agents[worker_id].session is not None
+            )
+        )
+        assert lead_host.host is not None and lead_host.host.live is not None
+        assert worker_host.host is not None and worker_host.host.live is not None
+        assert ts_host.live is not None
+
+        tr = contract_transport()
+        assert cluster.auth_adapter.nats_connection is not None
+        auth_js = cluster.auth_adapter.nats_connection.jetstream()
+        for aid in (lead_id, worker_id):
+            for c in agent_consumers(tr, team_id, aid, DEFAULT_PARTITION_COUNT):
+                for _ in range(100):
+                    try:
+                        await auth_js.consumer_info(c.stream, c.config["durable_name"])
+                        break
+                    except Exception:
+                        await asyncio.sleep(0.05)
+                else:
+                    await auth_js.add_consumer(c.stream, config=ConsumerConfig(**c.config))
+
+        # Build worker TaskManager + real Protocol1CustodyCoordinator + Protocol1ControlCoordinator
+        # + real AgentProtocol1WorkBridge backed by live operator-mode JetStream!
+        worker_storage = _sqlite_settings(tmp_path, "live_a14_worker.db")
+        worker_tm = TaskManager(
+            db_path=str(tmp_path / "live_a14_worker.db"),
+            storage_settings=worker_storage,
+        )
+        worker_tm.set_owner_identity(worker_id, "Researcher", team_id, "Researcher")
+        task_id = f"task_live_a14_{uuid4().hex[:8]}"
+        root_id = f"root_{task_id}"
+        assert worker_tm.add_task(
+            Task(
+                task_id=task_id,
+                parent_task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Work stopped before custody confirmation on live NATS.",
+            ),
+            MessageHeader(from_agent_id=lead_id, response_routing_key=lead_id),
+            MessageMeta(is_response_requested=True),
+            owner_person_id="usr_alice",
+            protocol1_custody=True,
+            awaiting_custody=True,
+            protocol1_root_task_id=root_id,
+        )
+
+        # Verified team view naming lead_id as role='lead' and worker_id as role='worker'.
+        lead_entry = SimpleNamespace(
+            agent=lead_id, agent_id=lead_id, agent_type="TeamArchitect", role="lead", availability="accepting"
+        )
+        worker_entry = SimpleNamespace(
+            agent=worker_id, agent_id=worker_id, agent_type="Researcher", role="worker", availability="accepting"
+        )
+        snap = SimpleNamespace(
+            topologies=("hub_and_spoke",),
+            agents={lead_id: lead_entry, worker_id: worker_entry},
+            roster={lead_id: lead_entry, worker_id: worker_entry},
+        )
+
+        class _StaticTeamView:
+            def snapshot(self) -> Any:
+                return snap
+
+            def roster_agent(self, aid: str) -> Any:
+                return snap.roster.get(aid)
+
+            async def lookup_roster_agent(self, aid: str, *, refresh: bool = False) -> Any:
+                return snap.roster.get(aid)
+
+        worker_js = jetstream_for_host(worker_host.host.live)
+        worker_replay = Protocol1ReplayLedger(worker_storage, receiver_scope=f"agent:{team_id}:{worker_id}")
+        worker_outbox_repo = Protocol1DurableOutboxRepository(worker_storage)
+
+        stop_handled = asyncio.Event()
+        confirmed_handled = asyncio.Event()
+        shared_locks = PerTaskLockRegistry()
+        worker_control = Protocol1ControlCoordinator(
+            agent_id=worker_id,
+            task_lock_registry=shared_locks,
+        )
+        worker_agent_stub = SimpleNamespace(
+            id=worker_id,
+            name="Researcher",
+            team_id=team_id,
+            named_agent_type="Researcher",
+            is_team_lead=False,
+            task_manager=worker_tm,
+            _protocol1_control_coordinator=worker_control,
+            _protocol1_custody_coordinator=None,
+            _protocol1_work_bridge=None,
+            team_comms=None,
+            deferred_inbox=None,
+            _active_turn_registry=None,
+            _refresh_self_agent_state=AsyncMock(),
+            _notify_context_after_turn=AsyncMock(),
+            _finalize_conversation_turn=AsyncMock(),
+            named_agent_type_queue_map={f"{team_id}_user": f"{team_id}_user_queue"},
+            _agent_id_by_name={},
+            _stop_reasons_by_task_id={},
+            _pending_proactive_task_steering={},
+            _conversation_store=None,
+            _conversation_compactor=None,
+            _conversation_summary_generator=None,
+            _conversation_artifact_offloader=None,
+            _running_turns={},
+            _active_tasks=set(),
+            _owned_tasks=set(),
+            _logger=logging.getLogger("test.live_a14.worker"),
+        )
+
+        async def _on_confirmed_live(tid: str) -> None:
+            from custom_agents.task_terminalization_runtime import (
+                finish_terminal_task_after_custody_confirmed,
+            )
+
+            await finish_terminal_task_after_custody_confirmed(worker_agent_stub, tid)
+
+        async def _on_late_terminal_live(
+            task: Any,
+            header: Any,
+            meta: Any,
+            reason: str,
+            terminal_state: Any,
+            custody_token: int,
+        ) -> None:
+            if terminal_state == ProgressState.CANCELLED:
+                from custom_agents.control_runtime import send_task_cancel_response
+                from custom_agents.task_terminalization_runtime import mark_requester_notified_best_effort
+
+                await send_task_cancel_response(
+                    worker_agent_stub, task, header, meta, reason, custody_token=custody_token
+                )
+                worker_control.record_task_stopped(task.task_id, response_sent=True)
+                await mark_requester_notified_best_effort(
+                    worker_agent_stub,
+                    worker_tm,
+                    task.task_id,
+                    finish_archive=True,
+                    clear_awaiting_custody=True,
+                )
+
+        async def _send_handback(*_a: Any, **_kw: Any) -> None:
+            raise AssertionError("task.handback must not be called when stopped before custody.confirmed")
+
+        worker_coord = Protocol1CustodyCoordinator(
+            agent_id=worker_id,
+            task_manager=worker_tm,
+            on_timeout_handback=_send_handback,
+            on_compensating_handback=_send_handback,
+            on_confirmed=_on_confirmed_live,
+            on_late_terminal_custody_confirmed=_on_late_terminal_live,
+            is_task_stopped=worker_control.is_task_stopped,
+            task_lock_registry=shared_locks,
+            ack_wait_seconds=30.0,
+        )
+        worker_agent_stub._protocol1_custody_coordinator = worker_coord
+
+        async def _on_task_stop(decoded: Any, verified: Any, adm: ReplayAdmission) -> ReplayStatus:
+            outcome = await worker_control.handle_task_stop(
+                decoded,
+                verified,
+                agent=worker_agent_stub,
+                team_custody_repo=None,
+                team_id=team_id,
+            )
+            assert outcome == "stopped_unconfirmed"
+            stop_handled.set()
+            return worker_replay.record_standalone(adm)
+
+        async def _on_custody_confirmed(decoded: Any, verified: Any, adm: ReplayAdmission) -> ReplayStatus:
+            await worker_coord.handle_custody_confirmed(
+                decoded,
+                verified,
+                host_connection_class="connected",
+            )
+            confirmed_handled.set()
+            return worker_replay.record_standalone(adm)
+
+        worker_bridge = create_agent_protocol1_work_bridge(
+            team_id=team_id,
+            agent_id=worker_id,
+            outbox_repository=worker_outbox_repo,
+            replay_ledger=worker_replay,
+            js=worker_js,
+            owner_scope=f"host:{team_id}:{worker_runtime}",
+            identity_provider=lambda: worker_host.host.identity,  # type: ignore[union-attr]
+            on_task_request=lambda _d, adm: asyncio.sleep(0, result=worker_replay.record_standalone(adm)),
+            on_task_stop=_on_task_stop,
+            on_custody_confirmed=_on_custody_confirmed,
+            agent_role="worker",
+            custody_coordinator=worker_coord,
+            team_view_reader=_StaticTeamView(),
+        )
+        worker_agent_stub._protocol1_work_bridge = worker_bridge
+
+        bridge_stop = asyncio.Event()
+        bridge_task = asyncio.create_task(worker_bridge.run(worker_host.host, bridge_stop))
+
+        async def _stop_bridge() -> None:
+            bridge_stop.set()
+            try:
+                await asyncio.wait_for(bridge_task, timeout=10.0)
+            except BaseException:
+                bridge_task.cancel()
+                await asyncio.gather(bridge_task, return_exceptions=True)
+            await worker_coord.close()
+
+        stack.push_async_callback(_stop_bridge)
+
+        # 1. Lead publishes real signed task.stop over operator-mode JetStream BEFORE custody.confirmed!
+        lead_outbox = Protocol1DurableOutbox(
+            Protocol1DurableOutboxRepository(_sqlite_settings(tmp_path, "live_a14_lead.db")),
+            lambda: jetstream_for_host(lead_host.host.live),
+            owner_scope=f"lead_sender:{team_id}",
+            identity_provider=lambda: lead_host.host.identity,  # type: ignore[union-attr]
+            clock=utc_now,
+            logger=logging.getLogger("test.live_a14.lead"),
+        )
+        stop_pub = await lead_outbox.enqueue_and_publish(
+            kind="task.stop",
+            team=team_id,
+            body={
+                "task_id": task_id,
+                "stop_id": f"stop_{uuid4().hex[:8]}",
+                "reason": "Cancelled before custody confirmation",
+                "cascade_to_subtasks": False,
+            },
+            audience={
+                "installation": cluster.installation,
+                "team": team_id,
+                "target": "agent",
+                "id": worker_id,
+            },
+            agent=lead_id,
+        )
+        assert stop_pub.published is True
+        await asyncio.wait_for(stop_handled.wait(), timeout=15.0)
+
+        # 2. team_services publishes real signed custody.confirmed over operator-mode JetStream!
+        ts_outbox = Protocol1DurableOutbox(
+            Protocol1DurableOutboxRepository(_sqlite_settings(tmp_path, "live_a14_ts.db")),
+            lambda: jetstream_for_host(ts_host.live),
+            owner_scope=f"ts_sender:{team_id}",
+            identity_provider=lambda: ts_host.live.identity,  # type: ignore[union-attr]
+            clock=utc_now,
+            logger=logging.getLogger("test.live_a14.ts"),
+        )
+        confirm_pub = await ts_outbox.enqueue_and_publish(
+            kind="custody.confirmed",
+            team=team_id,
+            body={
+                "task_id": task_id,
+                "custody_token": 1,
+                "sequence": 1,
+                "reason": "claimed",
+                "custody_window": {"renewed_by": "host_record", "seconds": 120},
+            },
+            audience={
+                "installation": cluster.installation,
+                "team": team_id,
+                "target": "agent",
+                "id": worker_id,
+            },
+        )
+        assert confirm_pub.published is True
+        await asyncio.wait_for(confirmed_handled.wait(), timeout=15.0)
+
+        # 3. Verify lead's real JetStream consumer agent~<lead_id> receives a signed cancelled task.result
+        #    with custody_token=1, and UA1_TEAM_WORK_<team> received ZERO task.handback frames!
+        lead_inbox = next(
+            c
+            for c in agent_consumers(tr, team_id, lead_id, DEFAULT_PARTITION_COUNT)
+            if c.config["durable_name"].startswith("agent~")
+        )
+        lead_js = jetstream_for_host(lead_host.host.live)
+        lead_sub = await lead_js.pull_subscribe_bind(
+            lead_inbox.config["durable_name"],
+            stream=lead_inbox.stream,
+        )
+        result_frame: Optional[dict[str, Any]] = None
+        deadline = loop.time() + 15.0
+        while loop.time() < deadline and result_frame is None:
+            try:
+                msgs = await lead_sub.fetch(1, timeout=0.5)
+            except Exception:
+                continue
+            for msg in msgs:
+                await msg.ack()
+                payload = json.loads(msg.data.decode("utf-8"))
+                if payload.get("kind") == "task.result" and (payload.get("body") or {}).get("task_id") == task_id:
+                    result_frame = payload
+                    break
+        assert result_frame is not None, "Expected signed cancelled task.result on lead's agent~ consumer"
+        assert result_frame["body"]["outcome"]["state"] == "cancelled"
+        assert result_frame["body"]["outcome"]["custody_token"] == 1
+        assert worker_tm.get_task_info(task_id) is None
+
+        # Verify ZERO task.handback frames were published to team_services stream.
+        ts_cons = next(
+            c for c in team_consumers(tr, team_id) if c.config["durable_name"].startswith("team~")
+        )
+        ts_js = jetstream_for_host(ts_host.live)
+        ts_sub = await ts_js.pull_subscribe_bind(
+            ts_cons.config["durable_name"],
+            stream=ts_cons.stream,
+        )
+        handbacks: list[dict[str, Any]] = []
+        try:
+            ts_msgs = await ts_sub.fetch(20, timeout=0.5)
+        except Exception:
+            ts_msgs = []
+        for msg in ts_msgs:
+            await msg.ack()
+            payload = json.loads(msg.data.decode("utf-8"))
+            if payload.get("kind") == "task.handback" and (payload.get("body") or {}).get("task_id") == task_id:
+                handbacks.append(payload)
+        assert handbacks == []

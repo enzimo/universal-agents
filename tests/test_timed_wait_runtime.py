@@ -1271,6 +1271,38 @@ async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adop
     saved_owners = {row.owner_agent_id for row in mgr.runtime_state_store.peek_task_runtime_by_role(TEST_TEAM, "Worker")}
     assert gone_owner in saved_owners
 
+    # C22: A fresh draining replacement with NO saved work of its own must also refuse to adopt
+    # gone_owner's saved timed wait on startup (proving is_contract_draining blocks _take_over_saved_tasks).
+    draining_replacement = _make_runtime_agent(db_path, add_initial_task=False)
+    draining_replacement.id = "agent-fresh-draining-worker-tw"
+    draining_replacement.task_manager.set_owner_identity(
+        "agent-fresh-draining-worker-tw", "WorkerFreshDraining", TEST_TEAM, "Worker"
+    )
+    draining_replacement.same_role_runtime_takeover_enabled = True
+    draining_replacement._recovery_retry_deadline_seconds = lambda: None
+    draining_replacement.deferred_inbox = SimpleNamespace(
+        stored_team_id=AsyncMock(return_value=None),
+        restore_role=AsyncMock(return_value=False),
+        restore=AsyncMock(return_value=False),
+    )
+    draining_replacement._contract_drain = ContractDrain(
+        reason="another message contract",
+        started_at=now_box[0],
+        holds_back_unstarted=True,
+    )
+    with caplog.at_level(logging.WARNING):
+        await runtime_recovery.recover_runtime_after_restart(draining_replacement)
+    assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+    assert list(draining_replacement.task_manager.task_state.task_queue) == []
+    assert draining_replacement.task_manager.get_task_info(gone_task) is None
+    saved_after = {
+        row.owner_agent_id
+        for row in draining_replacement.task_manager.runtime_state_store.peek_task_runtime_by_role(
+            TEST_TEAM, "Worker"
+        )
+    }
+    assert gone_owner in saved_after
+
     # Even a pool worker drain holding back unstarted tasks may start its own resumed wait.
     assert await may_start_next_task(agent) is True
 

@@ -481,6 +481,8 @@ class MessageHost:
                     )
             if rotate_adapter and self.adapter is not None and self.adapter.has_credential_source:
                 await self.adapter.rotate_credentials(str(token), active_keys.nats_signing_key())
+                if self.live is not None:
+                    self.live.notify_connection_rotated()
         if self.on_credential is None:
             return
         hook_result = self.on_credential(connection, partitions, rotated_nats_key)

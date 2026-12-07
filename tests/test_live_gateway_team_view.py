@@ -336,36 +336,43 @@ async def _running_gateway(stack: AsyncExitStack, config, transitions: list):
 
 @pytest.mark.asyncio
 async def test_the_gateway_itself_follows_its_lead_from_the_records(
-    broker: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811 - the shared live NATS fixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Review F9, through UserGateway and the gateway service's runtime: the saved route of a previous run is cleared
     when the records are read and have no lead; the lead's record sets the route; the Status page shows what the
     lead's host lists; the lead leaving makes it unavailable."""
 
     from assistant_gateway import team_view
+    from tests.operator_nats_support import operator_nats_installation
 
     # Long enough for the join and the first catch-up (under 1 s here) on a busy runner (critique C10).
     monkeypatch.setattr(team_view, "LEAD_START_SECONDS", 5.0)
-    config = _gateway_config(tmp_path, broker, saved="lead_from_last_run")
     lead_profile = lead_host_profile(TEAM, ("TeamArchitect", "Researcher"), 2)  # the lead and one worker
     transitions: list = []
-    stop = asyncio.Event()
-    async with AsyncExitStack() as stack:
-        await installation(stack, broker, config.layout, team_services_profile(TEAM), gateway_profile(TEAM),
-                           lead_profile)
-        services_host = MessageHost(config.layout, team_services_profile(TEAM),
-                                    await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        await _serve(stack, services_host, stop)
+    layout = InstanceLayout.at(tmp_path / "instance")
+    async with operator_nats_installation(
+        tmp_path / "op_nats",
+        layout,
+        TEAM,
+        (team_services_profile(TEAM), gateway_profile(TEAM), lead_profile),
+    ) as cluster, AsyncExitStack() as stack:
+        config = _gateway_config(tmp_path, cluster.nats_url, saved="lead_from_last_run")
+        await cluster.start_team_services(stack)
 
         gateway = await _running_gateway(stack, config, transitions)
         # No lead in the records: the previous run's route is cleared, once.
         assert config.manager.manager_agent_id is None
         assert transitions == [("unavailable", "lead_from_last_run")]
 
-        lead_host, lead_nc = await _started(stack, broker, LEAD_HOST_RUNTIME, AgentProcessHost(
-            config.layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS), refused_retry_seconds=(0.3, 1.0)))
+        lead_adapter = cluster.build_adapter(LEAD_HOST_RUNTIME, jetstream=True)
+        stack.push_async_callback(lead_adapter.close)
+        lead_host = AgentProcessHost(
+            config.layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS), refused_retry_seconds=(0.3, 1.0)
+        )
+        stack.push_async_callback(lead_host.stop)
+        lead_host.ensure_started(None, adapter=lead_adapter)
         lead_host.attach(stand_in("lead_1", "TeamLead", "TeamArchitect", is_lead=True), agent_type="TeamArchitect",
-                         definition=DEFINITION, nc=lead_nc, state=("idle", True))
+                         definition=DEFINITION, nc=None, state=("idle", True))
         await _until(lambda: config.manager.manager_agent_id == "lead_1")
         assert transitions[-1] == ("available", "lead_1", True)
 
@@ -392,25 +399,34 @@ async def test_the_gateway_itself_follows_its_lead_from_the_records(
 
 @pytest.mark.asyncio
 async def test_a_lead_running_when_the_gateway_starts_is_followed_without_any_transition_notice(
-    broker: str, tmp_path: Path,  # noqa: F811 - the shared live NATS fixture
+    tmp_path: Path,
 ) -> None:
     """Review F5: the gateway's start replaces the previous run's saved route with the running lead directly: no
     unavailable transition, and the route is the lead's when connect returns."""
 
-    config = _gateway_config(tmp_path, broker, saved="lead_from_last_run")
+    from tests.operator_nats_support import operator_nats_installation
+
     lead_profile = lead_host_profile(TEAM, ("TeamArchitect",), 1)
     transitions: list = []
-    stop = asyncio.Event()
-    async with AsyncExitStack() as stack:
-        await installation(stack, broker, config.layout, team_services_profile(TEAM), gateway_profile(TEAM),
-                           lead_profile)
-        services_host = MessageHost(config.layout, team_services_profile(TEAM),
-                                    await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-        await _serve(stack, services_host, stop)
-        lead_host, lead_nc = await _started(stack, broker, LEAD_HOST_RUNTIME, AgentProcessHost(
-            config.layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS)))
+    layout = InstanceLayout.at(tmp_path / "instance")
+    async with operator_nats_installation(
+        tmp_path / "op_nats",
+        layout,
+        TEAM,
+        (team_services_profile(TEAM), gateway_profile(TEAM), lead_profile),
+    ) as cluster, AsyncExitStack() as stack:
+        config = _gateway_config(tmp_path, cluster.nats_url, saved="lead_from_last_run")
+        await cluster.start_team_services(stack)
+        lead_adapter = cluster.build_adapter(LEAD_HOST_RUNTIME, jetstream=True)
+        stack.push_async_callback(lead_adapter.close)
+        lead_host = AgentProcessHost(
+            config.layout, lead_profile, TEAM, handlers=dict(LIVE_CONTROL_HANDLERS)
+        )
+        stack.push_async_callback(lead_host.stop)
+        lead_host.ensure_started(None, adapter=lead_adapter)
         lead_host.attach(stand_in("lead_1", "TeamLead", "TeamArchitect", is_lead=True), agent_type="TeamArchitect",
-                         definition=DEFINITION, nc=lead_nc, state=("idle", True))
+                         definition=DEFINITION, nc=None, state=("idle", True))
+        await _until(lambda: "lead_1" in lead_host.agents and lead_host.agents["lead_1"].session is not None)
 
         await _running_gateway(stack, config, transitions)
         assert config.manager.manager_agent_id == "lead_1"

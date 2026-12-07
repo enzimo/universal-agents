@@ -517,6 +517,38 @@ async def _run_power_loss_scenario(
                         start_live_agent_protocol1_work,
                     )
 
+                    # Register the delegating lead peer (reply_route) in a verified TeamViewReader
+                    # snapshot before agent2 connects so Layer 2 hub_and_spoke classifies worker -> lead
+                    # frames as 'up' across both same-ID restarts and different-ID takeovers without
+                    # weakening any topology guards.
+                    from types import SimpleNamespace as _SimpleNamespace
+
+                    _lead_roster_entry = _SimpleNamespace(
+                        agent=reply_route,
+                        agent_id=reply_route,
+                        agent_type="TeamArchitect",
+                        role="lead",
+                        availability="accepting",
+                    )
+                    _lead_snapshot = _SimpleNamespace(
+                        topologies=("hub_and_spoke",),
+                        agents={reply_route: _lead_roster_entry},
+                        roster={reply_route: _lead_roster_entry},
+                    )
+
+                    class _VerifiedLeadTeamViewReader:
+                        def snapshot(self) -> Any:
+                            return _lead_snapshot
+
+                        def roster_agent(self, aid: str) -> Any:
+                            return _lead_roster_entry if aid == reply_route else None
+
+                        async def lookup_roster_agent(self, aid: str, *, refresh: bool = False) -> Any:
+                            return _lead_roster_entry if aid == reply_route else None
+
+                    lead_team_view_reader = _VerifiedLeadTeamViewReader()
+                    agent2._team_view_reader = lead_team_view_reader
+
                     async with LiveNatsClient(team_id, transport=transport_cfg_2, servers=[nats_url_2]):
                         agent2_task = await _start_agent(agent2)
                         second_agent_tasks.append((agent2, agent2_task))
@@ -536,6 +568,8 @@ async def _run_power_loss_scenario(
                             subscribe_inbox=True,
                             subscribe_control=False,
                         )
+                        if getattr(agent2, "_protocol1_work_bridge", None) is not None:
+                            agent2._protocol1_work_bridge._team_view_reader = lead_team_view_reader
                         transport_p1 = contract_transport()
                         reply_cons = next(
                             c
