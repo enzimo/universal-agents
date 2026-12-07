@@ -894,7 +894,14 @@ class _RelationalPinnedMemoryRepository:
         )
         self._delete_active(conn, snapshot, changed_at=changed_at)
 
-    def _delete_active(self, conn: Any, row: Mapping[str, Any], *, changed_at: str) -> None:
+    def _delete_active(
+        self,
+        conn: Any,
+        row: Mapping[str, Any],
+        *,
+        changed_at: str,
+        team_id: str = "",
+    ) -> None:
         b = self._dialect.bind
         conn.execute(
             f"""
@@ -907,7 +914,7 @@ class _RelationalPinnedMemoryRepository:
         on_record_removed(
             conn,
             self._dialect,
-            team_id=str(row["team_id"] or ""),
+            team_id=str(row["team_id"] or team_id or ""),
             resource_key=res_key,
             person_scope=person_scope,
             now=parse_utc(changed_at),
@@ -1024,7 +1031,7 @@ class _RelationalPinnedMemoryRepository:
             actor=undo.actor,
             created_at=undo.now,
         )
-        self._delete_active(undo.conn, snapshot, changed_at=undo.now)
+        self._delete_active(undo.conn, snapshot, changed_at=undo.now, team_id=undo.writer.team_id)
         self._record_ledger(undo.conn, undo.writer, planned, version="", now=undo.now)
         return {"event_id": undo_event_id, "deleted": True}
 
@@ -1469,7 +1476,7 @@ class _RelationalPinnedMemoryRepository:
             snapshot = dict(row)
             planned = planned_removal(snapshot)
             self._check_ledger(conn, writer, planned, now=now)
-            self._delete_active(conn, snapshot, changed_at=now)
+            self._delete_active(conn, snapshot, changed_at=now, team_id=writer.team_id)
             event_id = self._insert_event(
                 conn,
                 event_type="delete",

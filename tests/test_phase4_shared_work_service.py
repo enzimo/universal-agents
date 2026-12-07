@@ -98,6 +98,12 @@ class _FakePeople(PeopleDirectory):
     def person_by_ref(self, ref: str) -> Optional[PersonNow]:
         return self._records.get(ref)
 
+    def person_ref(self, person_id: str) -> Optional[str]:
+        for ref, rec in self._records.items():
+            if rec.person_id == person_id:
+                return ref
+        return None
+
 
 def _people() -> _FakePeople:
     return _FakePeople(
@@ -146,13 +152,19 @@ def _make_verified(
     bound_type: str = "root_task",
     has_authority: bool = True,
 ) -> VerifiedFrame:
+    body_digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    idem_suffix = str(body.get("request_id") or "019a0000-0000-7000-8000-000000000001")
+    idem_key = f"{kind}:{idem_suffix}"
     frame = SimpleNamespace(
         message_id="019a0000-0000-7000-8000-000000000001",
+        idempotency_key=idem_key,
         kind=kind,
+        issued_at="2026-12-07T19:00:00.000Z",
+        expires_at="2026-12-07T19:05:00.000Z",
         issuer=SimpleNamespace(installation="inst_1", team=TEAM, runtime="rt_1", agent=agent_id, session="sess_1"),
         audience=SimpleNamespace(installation="inst_1", team=TEAM, target="team", id=TEAM),
     )
-    cert = SimpleNamespace(roles=cert_roles) if cert_roles else None
+    cert = SimpleNamespace(roles=cert_roles, agent_types=(agent_type,)) if cert_roles else None
     session = SimpleNamespace(agent=agent_id, agent_type=agent_type, agent_role="lead") if has_session else None
     authority = None
     if has_authority:
@@ -163,9 +175,6 @@ def _make_verified(
                 schedule_id=schedule_id,
             )
         )
-    body_digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    idem_suffix = str(body.get("request_id") or "019a0000-0000-7000-8000-000000000001")
-    idem_key = f"{kind}:{idem_suffix}"
     return VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
         body=body,
@@ -2563,3 +2572,783 @@ def test_cp6_postgres_close_request_and_concurrency_races_c10_c19_c27_c29() -> N
         else:
             # Delete committed before wait -> read-only existence check MUST have refused with not_found!
             assert reply_w["outcome"] == "not_found"
+
+    # Part D (C30): usermem deletes (both via delete_usermem with writer.team_id and direct empty team_id='')
+    # racing shared_work.claim and shared_work.wait on PostgreSQL 19 -> ZERO phantom live claims or waits!
+    from storage.coordination_repository import on_record_removed
+
+    for i in range(20):
+        created_um = mem_repo.create_usermem(
+            canonical_user_id=ALICE,
+            fact_text=f"C30 usermem claim race {i}",
+            capacity=100,
+            writer=alice_writer,
+        )
+        assert created_um.fact is not None
+        um_id = created_um.fact.memory_id
+        um_key = f"record:memory_fact:usermem:{um_id}"
+        bu1 = threading.Barrier(2)
+        res_um: dict[str, Any] = {}
+        err_um: list[Exception] = []
+
+        def _del_um_claim() -> None:
+            try:
+                bu1.wait(timeout=10)
+                if i % 2 == 0:
+                    mem_repo.delete_usermem(canonical_user_id=ALICE, memory_id=um_id, writer=alice_writer)
+                else:
+                    # Also exercise the empty team_id='' branch (e.g. expiry prune / writer-less delete).
+                    with connect_postgres(dsn) as dconn:
+                        dconn.begin_write()
+                        dconn.execute(
+                            "DELETE FROM pinned_memory_facts_active "
+                            "WHERE bank = 'usermem' AND canonical_user_id = %s AND memory_id = %s",
+                            (ALICE, um_id),
+                        )
+                        on_record_removed(
+                            dconn,
+                            POSTGRES,
+                            team_id="",
+                            resource_key=um_key,
+                            person_scope=ALICE,
+                            now=live_now,
+                        )
+                        dconn.commit()
+            except Exception as exc:  # noqa: BLE001
+                err_um.append(exc)
+
+        def _do_um_claim() -> None:
+            try:
+                bu1.wait(timeout=10)
+                res_um["reply"] = ops_live.answer(
+                    _make_verified(
+                        kind="shared_work.claim",
+                        body={
+                            "request_id": f"c30_um_clm_{i}",
+                            "task_id": "task_a",
+                            "resources": [um_key],
+                            "reason": f"Claim usermem {i}",
+                        },
+                        agent_id="agent_a1",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_um.append(exc)
+
+        tu1 = threading.Thread(target=_del_um_claim)
+        tu2 = threading.Thread(target=_do_um_claim)
+        tu1.start()
+        tu2.start()
+        tu1.join(timeout=15)
+        tu2.join(timeout=15)
+        assert not err_um, f"C30 usermem claim race iteration {i} raised: {err_um}"
+        reply_uc = res_um["reply"]
+        if reply_uc["outcome"] == "ok":
+            with coord.connect() as conn:
+                crow = conn.execute(
+                    f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = %s AND claim_id = %s",
+                    (TEAM, reply_uc["claim"]["claim_id"]),
+                ).fetchone()
+            assert crow is not None and str(crow[0]) == "ended"
+        else:
+            assert reply_uc["outcome"] == "invalid_request"
+
+        # Now usermem delete vs shared_work.wait (pre-claimed by req_a, waited on by req_c of Alice).
+        created_umw = mem_repo.create_usermem(
+            canonical_user_id=ALICE,
+            fact_text=f"C30 usermem wait race {i}",
+            capacity=100,
+            writer=alice_writer,
+        )
+        assert created_umw.fact is not None
+        umw_id = created_umw.fact.memory_id
+        umw_key = f"record:memory_fact:usermem:{umw_id}"
+        pre_um = ops_live.answer(
+            _make_verified(
+                kind="shared_work.claim",
+                body={
+                    "request_id": f"c30_um_pre_{i}",
+                    "task_id": "task_a",
+                    "resources": [umw_key],
+                    "reason": f"Pre-claim usermem {i}",
+                },
+                agent_id="agent_a1",
+            )
+        )
+        assert pre_um["outcome"] == "ok"
+
+        bu2 = threading.Barrier(2)
+        res_umw: dict[str, Any] = {}
+        err_umw: list[Exception] = []
+
+        def _del_um_wait() -> None:
+            try:
+                bu2.wait(timeout=10)
+                mem_repo.delete_usermem(canonical_user_id=ALICE, memory_id=umw_id, writer=alice_writer)
+            except Exception as exc:  # noqa: BLE001
+                err_umw.append(exc)
+
+        def _do_um_wait() -> None:
+            try:
+                bu2.wait(timeout=10)
+                res_umw["reply"] = ops_live.answer(
+                    _make_verified(
+                        kind="shared_work.wait",
+                        body={
+                            "request_id": f"c30_um_wait_{i}",
+                            "task_id": "task_c",
+                            "on": {"type": "resource", "resource": umw_key, "reason": f"Wait usermem {i}"},
+                        },
+                        agent_id="agent_c1",
+                        root_task_id="root_c",
+                        request_id="req_c",
+                        person_ref=ALICE_REF,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_umw.append(exc)
+
+        tuw1 = threading.Thread(target=_del_um_wait)
+        tuw2 = threading.Thread(target=_do_um_wait)
+        tuw1.start()
+        tuw2.start()
+        tuw1.join(timeout=15)
+        tuw2.join(timeout=15)
+        assert not err_umw, f"C30 usermem wait race iteration {i} raised: {err_umw}"
+        reply_uw = res_umw["reply"]
+        if reply_uw["outcome"] == "ok":
+            wid = reply_uw["wait_id"]
+            with coord.connect() as conn:
+                wrow = conn.execute(
+                    f"SELECT state, ended_why FROM {WORK_WAITS_TABLE} WHERE team_id = %s AND wait_id = %s",
+                    (TEAM, wid),
+                ).fetchone()
+                pwe_map = {r.wait_id: r.ended for r in list_pending_wait_ends(conn, POSTGRES, team_id=TEAM)}
+            assert wrow is not None and (str(wrow[0]), str(wrow[1])) == ("ended", "record_removed")
+            assert pwe_map.get(wid) == {"why": "record_removed"}
+        else:
+            assert reply_uw["outcome"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C31: real TeamCustodyService & CustodyOperations drive SharedWorkOperations hooks across all 4 cases."""
+
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from storage.coordination_repository import WORK_CLAIMS_TABLE, WORK_WAITS_TABLE
+    from storage.protocol1_durable_repository import NewDurableOutboxEntry, Protocol1DurableOutboxRepository
+    from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
+    from storage.team_custody_repository import STATE_CLAIMED, TeamCustodyRepository
+    from team_services.custody import TeamCustodyService
+    from team_services.custody_operations import CustodyOperations
+
+    class _NoopTeamView:
+        async def sync_record(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    class _CustodyStubOutbox:
+        def prepare_entry(self, **kwargs: Any) -> NewDurableOutboxEntry:
+            kind = str(kwargs["kind"])
+            body = dict(kwargs["body"])
+            mid = f"019a0000-0000-7000-8000-{len(body):012d}"
+            return NewDurableOutboxEntry(
+                message_id=mid,
+                owner_scope=f"team_services:{TEAM}",
+                team_id=TEAM,
+                kind=kind,
+                primary_subject=f"ua.v1.{TEAM}.ts.work.control.{kwargs['audience']['id']}",
+                primary_headers={},
+                primary_frame_text=json.dumps({"kind": kind, "body": body}),
+                primary_idempotency_key=f"{kind}:{mid}",
+                created_at_utc=NOW,
+                expires_at_utc=NOW + timedelta(days=1),
+                effective_expires_at_utc=NOW + timedelta(days=1),
+                task_id=str(body.get("task_id") or ""),
+                correlation=dict(kwargs.get("correlation") or {}),
+            )
+
+        async def publish_entry(self, _entry: Any) -> None:
+            return None
+
+    settings = _settings(tmp_path, "cp7_c31_hooks.db")
+    coord = create_coordination_repository(settings)
+    custody_repo = TeamCustodyRepository(settings)
+    Protocol1DurableOutboxRepository(settings)
+    Protocol1ReplayLedger(settings, receiver_scope=f"work.team:{TEAM}")
+    outbox = _RecordingOutbox()
+    custody_outbox = _CustodyStubOutbox()
+
+    # Seed root_a (with worker child task_a_child), root_b, and root_c.
+    _claim_custody_task(custody_repo, task_id="root_a", root_task_id="root_a", holder_agent_id="agent_a1", person_ref=ALICE_REF)
+    _claim_custody_task(
+        custody_repo,
+        task_id="task_a_child",
+        root_task_id="root_a",
+        holder_agent_id="agent_a_w1",
+        person_ref=ALICE_REF,
+        parent_task_id="root_a",
+    )
+    _claim_custody_task(custody_repo, task_id="root_b", root_task_id="root_b", holder_agent_id="agent_b1", person_ref=BOB_REF)
+    _claim_custody_task(custody_repo, task_id="root_c", root_task_id="root_c", holder_agent_id="agent_c1", person_ref=BOB_REF)
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, root_task_id="root_a", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=BOB, root_task_id="root_b", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_c", person_id=BOB, root_task_id="root_c", now=NOW)
+        conn.commit()
+
+    ops = SharedWorkOperations(
+        coord,
+        _people(),
+        custody_repo,
+        outbox_fn=lambda: outbox,  # type: ignore[arg-type,return-value]
+        installation_fn=lambda: "inst_1",
+        clock=lambda: NOW,
+    )
+    custody_svc = TeamCustodyService(
+        team_id=TEAM,
+        repository=custody_repo,
+        team_view=_NoopTeamView(),  # type: ignore[arg-type]
+        outbox_fn=lambda: custody_outbox,  # type: ignore[arg-type,return-value]
+        installation_fn=lambda: "inst_1",
+        clock=lambda: NOW,
+    )
+    custody_svc.set_shared_work(ops)
+
+    def _delivery(kind: str, body: dict[str, Any], *, agent_id: str, msg_id: str) -> DurableDelivery:
+        vf = _make_verified(kind=kind, body=body, agent_id=agent_id, root_task_id=str(body.get("task_id") or "root_a"))
+        setattr(vf.frame, "message_id", msg_id)
+        setattr(vf.frame, "idempotency_key", f"{kind}:{msg_id}")
+        vf = VerifiedFrame(
+            frame=vf.frame,
+            body=vf.body,
+            raw=vf.raw,
+            replay_key=ReplayKey(installation="inst_1", runtime="rt_1", membership_epoch=1, message_id=msg_id),
+            frame_digest=vf.frame_digest,
+            certificate=vf.certificate,
+            authority=vf.authority,
+            session=vf.session,
+        )
+        admission = ReplayAdmission.from_verified(f"work.team:{TEAM}", vf, now=NOW)
+        return DurableDelivery(
+            verified=vf,
+            admission=admission,
+            message=SimpleNamespace(metadata=SimpleNamespace(sequence=SimpleNamespace(stream=1), num_delivered=1)),
+            stored_at=NOW,
+            arrived_on=f"ua.v1.{TEAM}.sender.work.team",
+        )
+
+    # root_a claims file:team/shared.md; root_b claims file:team/other.md.
+    clm_a = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c31_clm_a", "task_id": "root_a", "resources": ["file:team/shared.md"], "reason": "A edit"},
+            agent_id="agent_a1",
+            root_task_id="root_a",
+            request_id="req_a",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert clm_a["outcome"] == "ok"
+    clm_b = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c31_clm_b", "task_id": "root_b", "resources": ["file:team/other.md"], "reason": "B edit"},
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert clm_b["outcome"] == "ok"
+
+    # Case 2: Worker subtask task_a_child waits on file:team/other.md, then finishes via real handle_task_result_copy.
+    # Must cancel ONLY task_a_child's wait and leave root_a's active claim on file:team/shared.md alive!
+    w_child = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={
+                "request_id": "c31_w_child",
+                "task_id": "task_a_child",
+                "on": {"type": "resource", "resource": "file:team/other.md", "reason": "Child needs other"},
+            },
+            agent_id="agent_a_w1",
+            root_task_id="root_a",
+            request_id="req_a",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert w_child["outcome"] == "ok"
+
+    child_row = custody_repo.get(TEAM, "task_a_child")
+    assert child_row is not None
+    await custody_svc.handle_task_result_copy(
+        _delivery(
+            "task.result",
+            {
+                "task_id": "task_a_child",
+                "outcome": {"state": "completed", "custody_token": child_row.custody_token},
+                "summary": "Child done",
+            },
+            agent_id="agent_a_w1",
+            msg_id="019a0000-0000-7000-8000-00000000c311",
+        )
+    )
+    with coord.connect() as conn:
+        cw_state = conn.execute(
+            f"SELECT state, ended_why FROM {WORK_WAITS_TABLE} WHERE team_id = ? AND wait_id = ?",
+            (TEAM, w_child["wait_id"]),
+        ).fetchone()
+        ca_state = conn.execute(
+            f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?",
+            (TEAM, clm_a["claim"]["claim_id"]),
+        ).fetchone()
+    assert cw_state is not None and (str(cw_state[0]), str(cw_state[1])) == ("ended", "cancelled")
+    assert ca_state is not None and str(ca_state[0]) == "active"
+
+    # Case 3: Handback copy on root_c cancels root_c's pending wait silently (no wait.ended).
+    w_c_hb = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={
+                "request_id": "c31_w_c_hb",
+                "task_id": "root_c",
+                "on": {"type": "resource", "resource": "file:team/other.md", "reason": "C waiting"},
+            },
+            agent_id="agent_c1",
+            root_task_id="root_c",
+            request_id="req_c",
+            person_ref=BOB_REF,
+        )
+    )
+    assert w_c_hb["outcome"] == "ok"
+    c_row = custody_repo.get(TEAM, "root_c")
+    assert c_row is not None
+    outbox.published.clear()
+    await custody_svc.handle_task_handback_copy(
+        _delivery(
+            "task.handback",
+            {
+                "task_id": "root_c",
+                "handback_id": "hb_c31_1",
+                "custody_token": c_row.custody_token,
+                "disposition": "not_started",
+                "reason": "Shutting down cleanly",
+            },
+            agent_id="agent_c1",
+            msg_id="019a0000-0000-7000-8000-00000000c312",
+        )
+    )
+    with coord.connect() as conn:
+        hb_w = conn.execute(
+            f"SELECT state, ended_why FROM {WORK_WAITS_TABLE} WHERE team_id = ? AND wait_id = ?",
+            (TEAM, w_c_hb["wait_id"]),
+        ).fetchone()
+    assert hb_w is not None and (str(hb_w[0]), str(hb_w[1])) == ("ended", "cancelled")
+    assert outbox.published == []
+
+    # Re-claim root_c for Cases 1 and 4.
+    with coord.connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "UPDATE team_services_task_custody SET state = ?, holder_agent_id = ? WHERE team_id = ? AND task_id = ?",
+            (STATE_CLAIMED, "agent_c1", TEAM, "root_c"),
+        )
+        conn.commit()
+
+    # Case 1: root_b waits on file:team/shared.md; root_a finishes via real handle_task_result_copy ->
+    # ends root_a's claim, grants root_b, and publishes wait.ended(claim_granted) to agent_b1!
+    w_b_shared = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={
+                "request_id": "c31_w_b_shared",
+                "task_id": "root_b",
+                "on": {"type": "resource", "resource": "file:team/shared.md", "reason": "B takes shared"},
+            },
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert w_b_shared["outcome"] == "ok"
+
+    a_row = custody_repo.get(TEAM, "root_a")
+    assert a_row is not None
+    outbox.published.clear()
+    await custody_svc.handle_task_result_copy(
+        _delivery(
+            "task.result",
+            {
+                "task_id": "root_a",
+                "outcome": {"state": "completed", "custody_token": a_row.custody_token},
+                "summary": "Root A done",
+            },
+            agent_id="agent_a1",
+            msg_id="019a0000-0000-7000-8000-00000000c313",
+        )
+    )
+    assert len(outbox.published) == 1
+    assert outbox.published[0]["body"]["wait_id"] == w_b_shared["wait_id"]
+    assert outbox.published[0]["body"]["ended"]["why"] == "claim_granted"
+    assert outbox.published[0]["audience"]["id"] == "agent_b1"
+
+    # Case 4: Real CustodyOperations move cancels the moved task's unpublished grant and logs
+    # event=shared_work_grant_released_no_holder, immediately granting & publishing to the next waiter!
+    _claim_custody_task(custody_repo, task_id="root_d", root_task_id="root_d", holder_agent_id="agent_d1", person_ref=BOB_REF)
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_d", person_id=BOB, root_task_id="root_d", now=NOW)
+        conn.commit()
+    w_c_move = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={
+                "request_id": "c31_w_c_move",
+                "task_id": "root_c",
+                "on": {"type": "resource", "resource": "file:team/other.md", "reason": "C before move"},
+            },
+            agent_id="agent_c1",
+            root_task_id="root_c",
+            request_id="req_c",
+            person_ref=BOB_REF,
+        )
+    )
+    w_d_next = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={
+                "request_id": "c31_w_d_next",
+                "task_id": "root_d",
+                "on": {"type": "resource", "resource": "file:team/other.md", "reason": "D next"},
+            },
+            agent_id="agent_d1",
+            root_task_id="root_d",
+            request_id="req_d",
+            person_ref=BOB_REF,
+        )
+    )
+    assert w_c_move["outcome"] == "ok" and w_d_next["outcome"] == "ok"
+
+    # Release root_b's claim via sync ops.answer so root_c's grant is staged in pending_wait_ends (unpublished).
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.release",
+                body={"request_id": "c31_rel_b", "task_id": "root_b", "claim_id": clm_b["claim"]["claim_id"]},
+                agent_id="agent_b1",
+                root_task_id="root_b",
+                request_id="req_b",
+                person_ref=BOB_REF,
+            )
+        )["outcome"]
+        == "ok"
+    )
+    # Drive REAL CustodyOperations.handle(custody.decide) pool reassignment with admin override ->
+    # commits decide_custody_reassign, calls custody_service.notify_shared_work_task_moved(root_c),
+    # releases root_c's unpublished grant with event=shared_work_grant_released_no_holder, and grants root_d!
+    custody_ops = CustodyOperations(
+        team_id=TEAM,
+        custody_service=custody_svc,
+        people=_people(),
+        records_fn=lambda: None,
+        trust_fn=lambda: None,
+        clock=lambda: NOW + timedelta(minutes=6),
+    )
+    c_row_before_move = custody_repo.get(TEAM, "root_c")
+    assert c_row_before_move is not None
+    decide_body = {
+        "request_id": "cmd_decide_c31",
+        "task_id": "root_c",
+        "seen_custody_token": c_row_before_move.custody_token,
+        "decision": {
+            "type": "reassign",
+            "to": {"target": "pool", "pool": "Researcher"},
+        },
+        "override": {"warning_shown": "both_holders_may_act"},
+    }
+    decide_frame = _make_verified(
+        kind="custody.decide",
+        body=decide_body,
+        agent_id="gateway_1",
+        cert_roles=("gateway",),
+        has_session=False,
+        bound_type="command",
+        root_task_id="cmd_decide_c31",
+        request_id="cmd_decide_c31",
+        person_ref=ADMIN_REF,
+    )
+    # Match gateway command_person's sender-signed authority check (issuer installation/runtime == certificate).
+    setattr(decide_frame.certificate, "installation", "inst_1")
+    setattr(decide_frame.certificate, "runtime", "rt_1")
+    setattr(decide_frame.authority, "certificate", decide_frame.certificate)
+
+    outbox.published.clear()
+    caplog.clear()
+    caplog.set_level("INFO", logger="storage.coordination_repository")
+    decide_reply = await custody_ops.handle(decide_frame)
+    assert decide_reply["outcome"] == "ok", f"Unexpected custody.decide reply: {decide_reply}"
+    assert any("shared_work_grant_released_no_holder" in r.getMessage() for r in caplog.records)
+    assert len(outbox.published) == 1
+    assert outbox.published[0]["body"]["wait_id"] == w_d_next["wait_id"]
+    assert outbox.published[0]["body"]["ended"]["why"] == "claim_granted"
+    assert outbox.published[0]["audience"]["id"] == "agent_d1"
+
+
+def test_cp7_repeat_terminal_close_skips_coordination_cleanup_c32(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C32: repeat close_request and repeat terminal team-maintenance saves skip end_request_coordination_tx."""
+
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from storage import coordination_repository as coord_mod
+    from storage.change_ledger import RequestState, close_request, record_task_request_state
+
+    settings = _settings(tmp_path, "cp7_c32.db")
+    coord = create_coordination_repository(settings)
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_c32", person_id=ALICE, root_task_id="root_c32", now=NOW)
+        conn.commit()
+
+    calls: list[tuple[str, str]] = []
+    real_end = coord_mod.end_request_coordination_tx
+
+    def _spy(conn: Any, dialect: Any, *, team_id: str, request_id: str = "", root_task_id: str = "", now: datetime) -> dict[str, int]:
+        calls.append((request_id, root_task_id))
+        return real_end(conn, dialect, team_id=team_id, request_id=request_id, root_task_id=root_task_id, now=now)
+
+    monkeypatch.setattr(coord_mod, "end_request_coordination_tx", _spy)
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        close_request(conn, SQLITE, team_id=TEAM, request_id="req_c32", person_id=ALICE, state=RequestState.ENDED, now=NOW, root_task_id="root_c32")
+        conn.commit()
+    assert len(calls) == 1
+
+    # Second close_request on already-closed request MUST be a no-op (0 additional cleanup calls).
+    with coord.connect() as conn:
+        conn.begin_write()
+        close_request(conn, SQLITE, team_id=TEAM, request_id="req_c32", person_id=ALICE, state=RequestState.ENDED, now=NOW + timedelta(seconds=5), root_task_id="root_c32")
+        conn.commit()
+    assert len(calls) == 1
+
+    # Ownerless team-maintenance root: runs cleanup on transition into terminal, skips on repeat terminal save.
+    maint_snap = TaskSnapshotRecord(
+        task_id="root_maint_c32",
+        state=ProgressState.COMPLETED,
+        task=Task(task_id="root_maint_c32", task_type=MessageMetaType.REQUEST, problem_statement="Maint"),
+        header=MessageHeader(message_id="msg_m1", timestamp=NOW.isoformat()),
+        meta=MessageMeta(),
+        owner_person_id=None,
+    )
+    with coord.connect() as conn:
+        conn.begin_write()
+        record_task_request_state(conn, SQLITE, team_id=TEAM, task=maint_snap, now=NOW, previous_state=ProgressState.IN_PROGRESS)
+        conn.commit()
+    assert len(calls) == 2
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        record_task_request_state(conn, SQLITE, team_id=TEAM, task=maint_snap, now=NOW + timedelta(seconds=5), previous_state=ProgressState.COMPLETED)
+        conn.commit()
+    assert len(calls) == 2
+
+
+def test_cp7_tasks_inventory_claims_and_waiting_for(tmp_path: Path) -> None:
+    """A2: tasks.inventory.reply populates newest-first claims (max 8 + total, omitted when 0) and waiting_for."""
+
+    from team_services.people import CommandPerson
+    from team_services.tasks import TaskOperations
+
+    settings = _settings(tmp_path, "cp7_inventory.db")
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+
+    _claim_custody_task(custody, task_id="root_1", root_task_id="root_1", holder_agent_id="agent_a1", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="root_2", root_task_id="root_2", holder_agent_id="agent_a2", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="root_3", root_task_id="root_3", holder_agent_id="agent_a3", person_ref=ALICE_REF)
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_1", person_id=ALICE, root_task_id="root_1", now=NOW)
+        update_request_registry_metadata(conn, SQLITE, team_id=TEAM, request_id="req_1", title="Q4 roadmap", last_activity_at=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_2", person_id=ALICE, root_task_id="root_2", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_3", person_id=ALICE, root_task_id="root_3", now=NOW)
+        lock_team_coordination(conn, SQLITE, TEAM)
+        # Seed 9 live claims on root_1 (inventory must show newest 8 and claims_total == 9).
+        for idx in range(9):
+            insert_claim_tx(
+                conn,
+                SQLITE,
+                team_id=TEAM,
+                claim_id=f"clm_inv_{idx:02d}",
+                request_id="req_1",
+                root_task_id="root_1",
+                person_id=ALICE,
+                agent_id="agent_a1",
+                task_id="root_1",
+                reason=f"Claim {idx}",
+                resources=[f"file:team/inv_{idx}.md"],
+                created_at=NOW + timedelta(seconds=idx),
+                ends_at=NOW + timedelta(minutes=15),
+            )
+        # Seed resource wait on root_2 (0 claims!).
+        insert_wait_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            wait_id="wait_inv_res",
+            request_id="req_2",
+            root_task_id="root_2",
+            task_id="root_2",
+            person_id=ALICE,
+            agent_id="agent_a2",
+            target_type="resource",
+            resource_key="file:team/inv_0.md",
+            reason="Wait for inv_0",
+            created_at=NOW,
+            ends_by=NOW + timedelta(minutes=35),
+        )
+        # Seed 1 claim + request wait on root_3 targeting root_1.
+        insert_claim_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            claim_id="clm_inv_r3",
+            request_id="req_3",
+            root_task_id="root_3",
+            person_id=ALICE,
+            agent_id="agent_a3",
+            task_id="root_3",
+            reason="Holding r3",
+            resources=["file:team/r3.md"],
+            created_at=NOW,
+            ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            wait_id="wait_inv_req",
+            request_id="req_3",
+            root_task_id="root_3",
+            task_id="root_3",
+            person_id=ALICE,
+            agent_id="agent_a3",
+            target_type="request",
+            target_root_task_id="root_1",
+            target_request_id="req_1",
+            created_at=NOW,
+            ends_by=NOW + timedelta(minutes=35),
+        )
+        conn.commit()
+
+    task_ops = TaskOperations(
+        team_id=TEAM,
+        custody_repository=custody,
+        custody_service=SimpleNamespace(),  # type: ignore[arg-type]
+        stopper=SimpleNamespace(),  # type: ignore[arg-type]
+        people=_people(),
+        coordination_repository=coord,
+        clock=lambda: NOW,
+    )
+    reply = task_ops._build_inventory(
+        CommandPerson(ALICE, TEAM, ("member",)),
+        {"offset": 0, "limit": 20, "child_offset": 0, "child_limit": 20},
+    )
+    assert reply["outcome"] == "ok"
+    by_root = {r["root_task_id"]: r for r in reply["roots"]}
+
+    # root_1: 8 newest claims + claims_total=9, no waiting_for.
+    assert by_root["root_1"]["claims_total"] == 9
+    assert len(by_root["root_1"]["claims"]) == 8
+    assert by_root["root_1"]["claims"][0]["claim_id"] == "clm_inv_08"
+    assert "waiting_for" not in by_root["root_1"]
+
+    # root_2: NO claims / claims_total keys (minItems: 1), resource waiting_for present.
+    assert "claims" not in by_root["root_2"]
+    assert "claims_total" not in by_root["root_2"]
+    assert by_root["root_2"]["waiting_for"] == {
+        "on": {"type": "resource", "resource": "file:team/inv_0.md"},
+        "ends_by": "2026-12-07T19:35:00.000Z",
+    }
+
+    # root_3: 1 claim + request waiting_for with title from change_requests.
+    assert by_root["root_3"]["claims_total"] == 1
+    assert by_root["root_3"]["waiting_for"] == {
+        "on": {"type": "request", "root_task_id": "root_1", "title": "Q4 roadmap"},
+        "ends_by": "2026-12-07T19:35:00.000Z",
+    }
+
+
+def test_cp7_covered_team_services_record_busy_replies(tmp_path: Path) -> None:
+    """A2: memory, schedules, and knowledge team services map ChangeRefusal.RECORD_BUSY to schema-valid record_busy replies."""
+
+    from custom_messages.enums import ChangeRefusal
+    from custom_messages.wire.frame import body_model
+    from knowledge_base.records import KnowledgeError
+    from storage.change_ledger import ChangeRefused
+    from team_services.knowledge import _ledger_refusal_details
+    from team_services.memory import MemoryOperations
+    from team_services.people import CommandPerson
+    from team_services.schedules import ScheduleOperations
+
+    claim_block = {
+        "claim_id": "clm_busy_1",
+        "resource": "record:memory_fact:coremem:1",
+        "ends_at": "2026-12-07T19:15:00.000Z",
+        "whose": "same_person",
+        "notes_total": 1,
+    }
+    busy_err = ChangeRefused(
+        ChangeRefusal.RECORD_BUSY,
+        "Another request holds a live claim on that record.",
+        details={"retry_at": "2026-12-07T19:15:00.000Z", "claim": claim_block},
+    )
+    person = CommandPerson(ALICE, TEAM, ("member",))
+
+    # 1. MemoryOperations._refusal -> schema-valid memory.replace.reply
+    mem_ops = object.__new__(MemoryOperations)
+    mem_reply = mem_ops._refusal("replace", {"bank": "coremem", "memory_id": 1}, person, busy_err)
+    assert mem_reply["outcome"] == "record_busy"
+    assert mem_reply["retry_at"] == "2026-12-07T19:15:00.000Z"
+    assert mem_reply["claim"] == claim_block
+    body_model("memory.replace.reply")[0].validate_python(mem_reply)
+
+    # 2. ScheduleOperations._install_refusal & _refusal -> schema-valid schedules.{install,update}.reply
+    sched_claim = {**claim_block, "resource": "record:schedule:sched_1"}
+    sched_err = ChangeRefused(
+        ChangeRefusal.RECORD_BUSY,
+        "Schedule is claimed.",
+        details={"retry_at": "2026-12-07T19:15:00.000Z", "claim": sched_claim},
+    )
+    sched_ops = object.__new__(ScheduleOperations)
+    sched_install_reply = sched_ops._install_refusal(person, {"schedule_id": "sched_1"}, sched_err)
+    assert sched_install_reply["outcome"] == "record_busy" and sched_install_reply["claim"] == sched_claim
+    body_model("schedules.install.reply")[0].validate_python(sched_install_reply)
+
+    sched_update_reply = sched_ops._refusal(person, "update", {"schedule_id": "sched_1"}, sched_err)
+    assert sched_update_reply["outcome"] == "record_busy" and sched_update_reply["claim"] == sched_claim
+    body_model("schedules.update.reply")[0].validate_python(sched_update_reply)
+
+    # 3. KnowledgeOperations _ledger_refusal_details -> schema-valid knowledge.write.reply
+    kb_claim = {**claim_block, "resource": "record:knowledge_page:team:guide"}
+    kb_err = KnowledgeError(
+        "record_busy",
+        "Page is claimed.",
+        details={"retry_at": "2026-12-07T19:15:00.000Z", "claim": kb_claim},
+    )
+    kb_details = _ledger_refusal_details("record_busy", kb_err)
+    assert kb_details is not None
+    kb_reply = {"outcome": "record_busy", "message": "Page is claimed.", **kb_details}
+    body_model("knowledge.write.reply")[0].validate_python(kb_reply)

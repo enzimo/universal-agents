@@ -813,6 +813,7 @@ def team_operations(
             access_repository=access_repo,
             access_decisions=access_decisions,
             change_reviews=change_reviews,
+            coordination_repository=coordination_repo,
             clock=clock,
             logger=_LOGGER,
         )

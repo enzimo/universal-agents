@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
+
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.values import parse_timestamp
 
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 AGENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
@@ -76,6 +79,30 @@ def valid_agent_type(value: Optional[str]) -> Optional[str]:
     return text if text and AGENT_TYPE_RE.fullmatch(text) else None
 
 
+def record_busy_reply(details: Mapping[str, Any], message: str) -> Optional[dict[str, Any]]:
+    """Build a schema-valid ``record_busy`` reply from ``ChangeRefused.details``, or ``None`` if ``retry_at`` is invalid."""
+
+    raw_retry = details.get("retry_at")
+    if isinstance(raw_retry, datetime):
+        retry_at = format_timestamp(utc(raw_retry))
+    elif isinstance(raw_retry, str) and raw_retry.strip():
+        try:
+            retry_at = format_timestamp(utc(parse_timestamp(raw_retry.strip())))
+        except Exception:
+            return None
+    else:
+        return None
+    reply: dict[str, Any] = {
+        "outcome": "record_busy",
+        "retry_at": retry_at,
+        "message": short_text(message, max_len=DEFAULT_MESSAGE_MAX_CHARS, fallback="That record is currently claimed."),
+    }
+    claim = details.get("claim")
+    if isinstance(claim, dict):
+        reply["claim"] = claim
+    return reply
+
+
 __all__ = [
     "AGENT_ID_RE",
     "AGENT_TYPE_RE",
@@ -83,6 +110,7 @@ __all__ = [
     "DEFAULT_MESSAGE_MAX_CHARS",
     "RECORD_ID_RE",
     "message_reply",
+    "record_busy_reply",
     "short_text",
     "utc",
     "valid_agent_id",

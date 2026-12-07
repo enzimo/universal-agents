@@ -444,6 +444,10 @@ def coordination_table_statements(dialect: SqlDialect) -> list[str]:
         ON {WORK_CLAIMS_TABLE}(team_id, request_id, state)
         """,
         f"""
+        CREATE INDEX IF NOT EXISTS idx_work_claims_root_state
+        ON {WORK_CLAIMS_TABLE}(team_id, root_task_id, state)
+        """,
+        f"""
         CREATE INDEX IF NOT EXISTS idx_work_claims_person_state
         ON {WORK_CLAIMS_TABLE}(team_id, person_id, state)
         """,
@@ -494,6 +498,10 @@ def coordination_table_statements(dialect: SqlDialect) -> list[str]:
         ON {RESOURCE_NOTES_TABLE}(team_id, request_id, state)
         """,
         f"""
+        CREATE INDEX IF NOT EXISTS idx_resource_notes_root
+        ON {RESOURCE_NOTES_TABLE}(team_id, root_task_id, state)
+        """,
+        f"""
         CREATE INDEX IF NOT EXISTS idx_resource_notes_person
         ON {RESOURCE_NOTES_TABLE}(team_id, person_id)
         """,
@@ -533,6 +541,10 @@ def coordination_table_statements(dialect: SqlDialect) -> list[str]:
         f"""
         CREATE INDEX IF NOT EXISTS idx_work_waits_request_state
         ON {WORK_WAITS_TABLE}(team_id, request_id, state)
+        """,
+        f"""
+        CREATE INDEX IF NOT EXISTS idx_work_waits_root_state
+        ON {WORK_WAITS_TABLE}(team_id, root_task_id, state)
         """,
         f"""
         CREATE INDEX IF NOT EXISTS idx_work_waits_target_request
@@ -1185,9 +1197,22 @@ def on_record_removed(
     p = dialect.bind
     now_iso = format_storage_utc(now)
     if team_id:
+        lock_team_coordination(conn, dialect, team_id)
         team_ids = [team_id]
     else:
-        found: set[str] = set()
+        # C30: when team_id is empty (e.g. usermem expiry prune or writer-less delete), lock every
+        # team coordination row in deterministic ascending team_id order BEFORE reading any active
+        # claims/notes/waits, so a concurrent claim/wait cannot commit on a deleted record.
+        if dialect is POSTGRES:
+            conn.execute(f"SET LOCAL lock_timeout = '{COORDINATION_LOCK_TIMEOUT_MS}ms'")
+            lock_rows = conn.execute(
+                f"SELECT team_id FROM {COORDINATION_LOCKS_TABLE} ORDER BY team_id ASC FOR UPDATE"
+            ).fetchall()
+        else:
+            lock_rows = conn.execute(
+                f"SELECT team_id FROM {COORDINATION_LOCKS_TABLE} ORDER BY team_id ASC"
+            ).fetchall()
+        found: set[str] = {str(r[0]) for r in lock_rows if r[0]}
         for table, active_state in (
             (WORK_CLAIM_RESOURCES_TABLE, ClaimState.ACTIVE.value),
             (RESOURCE_NOTES_TABLE, NoteState.ACTIVE.value),
@@ -1201,10 +1226,11 @@ def on_record_removed(
                 if r[0]:
                     found.add(str(r[0]))
         team_ids = sorted(found)
+        for tid in team_ids:
+            lock_team_coordination(conn, dialect, tid)
 
     staged: list[PendingWaitEndRecord] = []
     for tid in team_ids:
-        lock_team_coordination(conn, dialect, tid)
         # 1. End active claim resource entries on this record and close any claim with zero active resources left.
         affected_claims = conn.execute(
             f"""
@@ -1443,6 +1469,16 @@ class CoordinationRepository:
             if not dry_run:
                 conn.commit()
             return result
+
+
+@dataclass(frozen=True)
+class RootCoordinationSnapshot:
+    """Live claims and earliest active wait for one root task in ``tasks.inventory.reply``."""
+
+    claims: tuple[ClaimRecord, ...] = ()
+    claims_total: int = 0
+    earliest_wait: Optional[WorkWaitRecord] = None
+    wait_target_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -2178,19 +2214,17 @@ def end_request_coordination_tx(
     req_ph = ", ".join(p for _ in sorted_reqs)
     root_ph = ", ".join(p for _ in sorted_roots)
 
-    # 1. End all ACTIVE claims owned by this request and collect freed (resource_key, person_scope).
-    claim_rows = conn.execute(
-        f"""
-        SELECT claim_id, ends_at_utc FROM {WORK_CLAIMS_TABLE}
-        WHERE team_id = {p} AND state = {p}
-          AND (request_id IN ({req_ph}) OR root_task_id IN ({root_ph}))
-        """,
-        (team_id, ClaimState.ACTIVE.value, *sorted_reqs, *sorted_roots),
-    ).fetchall()
+    # 1. End all ACTIVE claims owned by this request (index-backed queries on request_id and root_task_id, C32).
+    claim_ids_set: set[str] = set()
+    for col, vals, ph in (("request_id", sorted_reqs, req_ph), ("root_task_id", sorted_roots, root_ph)):
+        for crow in conn.execute(
+            f"SELECT claim_id FROM {WORK_CLAIMS_TABLE} WHERE team_id = {p} AND {col} IN ({ph}) AND state = {p}",
+            (team_id, *vals, ClaimState.ACTIVE.value),
+        ).fetchall():
+            claim_ids_set.add(str(crow[0]))
     freed_resources: list[tuple[str, str]] = []
     claims_ended = 0
-    for crow in claim_rows:
-        cid = str(crow[0])
+    for cid in sorted(claim_ids_set):
         rrows = conn.execute(
             f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE team_id = {p} AND claim_id = {p}",
             (team_id, cid),
@@ -2207,30 +2241,32 @@ def end_request_coordination_tx(
         )
         claims_ended += 1
 
-    # 2. Start the 1-day post-request TTL on this request's active notes (expires_at_utc = now + 1d).
-    cur_notes = conn.execute(
-        f"""
-        UPDATE {RESOURCE_NOTES_TABLE}
-        SET expires_at_utc = {p}
-        WHERE team_id = {p} AND state = {p} AND expires_at_utc = ''
-          AND (request_id IN ({req_ph}) OR root_task_id IN ({root_ph}))
-        """,
-        (note_expires_iso, team_id, NoteState.ACTIVE.value, *sorted_reqs, *sorted_roots),
-    )
-    notes_timed = int(cur_notes.rowcount or 0)
+    # 2. Start the 1-day post-request TTL on this request's active notes (index-backed updates, C32).
+    notes_timed = 0
+    for col, vals, ph in (("request_id", sorted_reqs, req_ph), ("root_task_id", sorted_roots, root_ph)):
+        cur_notes = conn.execute(
+            f"""
+            UPDATE {RESOURCE_NOTES_TABLE}
+            SET expires_at_utc = {p}
+            WHERE team_id = {p} AND {col} IN ({ph}) AND state = {p} AND expires_at_utc = ''
+            """,
+            (note_expires_iso, team_id, *vals, NoteState.ACTIVE.value),
+        )
+        notes_timed += int(cur_notes.rowcount or 0)
 
-    # 3. End all WAITING waits owned BY this request silently (no wait.ended message), collecting freed resources.
-    own_waits = conn.execute(
-        f"""
-        SELECT wait_id, target_type, resource_key, person_scope FROM {WORK_WAITS_TABLE}
-        WHERE team_id = {p} AND state = {p}
-          AND (request_id IN ({req_ph}) OR root_task_id IN ({root_ph}))
-        """,
-        (team_id, WaitState.WAITING.value, *sorted_reqs, *sorted_roots),
-    ).fetchall()
+    # 3. End all WAITING waits owned BY this request silently (index-backed lookups, C32).
+    own_waits_map: dict[str, tuple[str, str, str]] = {}
+    for col, vals, ph in (("request_id", sorted_reqs, req_ph), ("root_task_id", sorted_roots, root_ph)):
+        for wrow in conn.execute(
+            f"""
+            SELECT wait_id, target_type, resource_key, person_scope FROM {WORK_WAITS_TABLE}
+            WHERE team_id = {p} AND {col} IN ({ph}) AND state = {p}
+            """,
+            (team_id, *vals, WaitState.WAITING.value),
+        ).fetchall():
+            own_waits_map[str(wrow[0])] = (str(wrow[1]), str(wrow[2]), str(wrow[3]))
     waits_cancelled = 0
-    for wrow in own_waits:
-        wid, ttype, rkey, pscope = str(wrow[0]), str(wrow[1]), str(wrow[2]), str(wrow[3])
+    for wid, (ttype, rkey, pscope) in sorted(own_waits_map.items()):
         conn.execute(
             f"""
             UPDATE {WORK_WAITS_TABLE}
@@ -2686,6 +2722,133 @@ def prune_coordination_records(
     return {table: count for table, count in totals.items() if count > 0}
 
 
+def read_roots_coordination_for_inventory(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    root_task_ids: Sequence[str],
+    now: datetime,
+) -> dict[str, RootCoordinationSnapshot]:
+    """Batch-read live claims (newest first, up to 8) and earliest active wait per root for ``tasks.inventory.reply``."""
+
+    unique_roots = sorted({str(rid).strip() for rid in root_task_ids if str(rid or "").strip()})
+    if not team_id or not unique_roots or not coordination_tables_present(conn, dialect):
+        return {}
+    p = dialect.bind
+    now_iso = _utc_iso(parse_utc(now))
+    ph = ", ".join(p for _ in unique_roots)
+
+    claims_by_root: dict[str, list[ClaimRecord]] = {}
+    claim_rows = conn.execute(
+        f"""
+        SELECT team_id, claim_id, request_id, root_task_id, person_id, agent_id, task_id,
+               reason, resources_json, created_at_utc, ends_at_utc, extensions_used, state, ended_at_utc
+        FROM {WORK_CLAIMS_TABLE}
+        WHERE team_id = {p} AND root_task_id IN ({ph}) AND state = {p} AND ends_at_utc > {p}
+        ORDER BY created_at_utc DESC, claim_id DESC
+        """,
+        (team_id, *unique_roots, ClaimState.ACTIVE.value, now_iso),
+    ).fetchall()
+    for row in claim_rows:
+        try:
+            res_list = tuple(str(x) for x in json.loads(str(row[8] or "[]")) if isinstance(x, str))
+        except Exception:
+            res_list = ()
+        rec = ClaimRecord(
+            team_id=str(row[0]),
+            claim_id=str(row[1]),
+            request_id=str(row[2]),
+            root_task_id=str(row[3]),
+            person_id=str(row[4] or ""),
+            agent_id=str(row[5]),
+            task_id=str(row[6]),
+            reason=str(row[7] or ""),
+            resources=res_list,
+            created_at_utc=str(row[9]),
+            ends_at_utc=str(row[10]),
+            extensions_used=int(row[11] or 0),
+            state=ClaimState(str(row[12])),
+            ended_at_utc=str(row[13] or ""),
+        )
+        claims_by_root.setdefault(rec.root_task_id, []).append(rec)
+
+    wait_by_root: dict[str, WorkWaitRecord] = {}
+    wait_rows = conn.execute(
+        f"""
+        SELECT team_id, wait_id, seq, request_id, root_task_id, task_id, person_id, agent_id,
+               target_type, resource_key, person_scope, target_root_task_id, target_request_id,
+               reason, created_at_utc, ends_by_utc, state, ended_why, granted_claim_id, ended_at_utc
+        FROM {WORK_WAITS_TABLE}
+        WHERE team_id = {p} AND root_task_id IN ({ph}) AND state = {p} AND ends_by_utc > {p}
+        ORDER BY seq ASC
+        """,
+        (team_id, *unique_roots, WaitState.WAITING.value, now_iso),
+    ).fetchall()
+    target_req_ids: set[str] = set()
+    for row in wait_rows:
+        rid = str(row[4])
+        if rid in wait_by_root:
+            continue
+        ttype: Literal["resource", "request"] = "request" if str(row[8]) == "request" else "resource"
+        wrec = WorkWaitRecord(
+            team_id=str(row[0]),
+            wait_id=str(row[1]),
+            seq=int(row[2]),
+            request_id=str(row[3]),
+            root_task_id=rid,
+            task_id=str(row[5]),
+            person_id=str(row[6] or ""),
+            agent_id=str(row[7]),
+            target_type=ttype,
+            resource_key=str(row[9] or ""),
+            person_scope=str(row[10] or ""),
+            target_root_task_id=str(row[11] or ""),
+            target_request_id=str(row[12] or ""),
+            reason=str(row[13] or ""),
+            created_at_utc=str(row[14]),
+            ends_by_utc=str(row[15]),
+            state=WaitState(str(row[16])),
+            ended_why=str(row[17] or ""),
+            granted_claim_id=str(row[18] or ""),
+            ended_at_utc=str(row[19] or ""),
+        )
+        wait_by_root[rid] = wrec
+        if wrec.target_type == "request" and wrec.target_request_id:
+            target_req_ids.add(wrec.target_request_id)
+
+    titles: dict[str, str] = {}
+    if target_req_ids:
+        sorted_treqs = sorted(target_req_ids)
+        tph = ", ".join(p for _ in sorted_treqs)
+        trows = conn.execute(
+            f"SELECT request_id, {CHANGE_REQUESTS_TITLE_COLUMN} FROM {CHANGE_REQUESTS_TABLE} "
+            f"WHERE team_id = {p} AND request_id IN ({tph})",
+            (team_id, *sorted_treqs),
+        ).fetchall()
+        titles = {
+            str(r[0]): _clean_short_text(r[1], max_len=REQUEST_TITLE_MAX_CHARS, fallback="Running request")
+            for r in trows
+        }
+
+    result: dict[str, RootCoordinationSnapshot] = {}
+    for rid in unique_roots:
+        r_claims = claims_by_root.get(rid, [])
+        r_wait = wait_by_root.get(rid)
+        if not r_claims and r_wait is None:
+            continue
+        title = ""
+        if r_wait is not None and r_wait.target_type == "request":
+            title = titles.get(r_wait.target_request_id, "Running request")
+        result[rid] = RootCoordinationSnapshot(
+            claims=tuple(r_claims[:MAX_LIST_ITEMS]),
+            claims_total=len(r_claims),
+            earliest_wait=r_wait,
+            wait_target_title=title,
+        )
+    return result
+
+
 def create_coordination_repository(settings: StorageSettings) -> CoordinationRepository:
     """Create a ``CoordinationRepository`` for SQLite or PostgreSQL."""
 
@@ -2727,6 +2890,7 @@ __all__ = [
     "RequestKind",
     "ResourceNoteRecord",
     "ResourceRelation",
+    "RootCoordinationSnapshot",
     "WAIT_MAX_DURATION",
     "WORK_CLAIMS_TABLE",
     "WORK_CLAIM_RESOURCES_TABLE",
@@ -2763,6 +2927,7 @@ __all__ = [
     "prefix_upper_bound",
     "prune_coordination_batch",
     "prune_coordination_records",
+    "read_roots_coordination_for_inventory",
     "record_exists_readonly",
     "record_ref_to_resource_key",
     "resource_relation",

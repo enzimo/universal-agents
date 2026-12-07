@@ -708,7 +708,7 @@ def close_request(
         raise ValueError("A request is closed as stopped or ended.")
     _set_lock_timeout(conn, dialect)
     p = dialect.bind
-    conn.execute(
+    cur = conn.execute(
         f"""
         INSERT INTO change_requests (
             team_id, request_id, person_id, start_position, state, opened_at_utc, closed_at_utc,
@@ -738,16 +738,19 @@ def close_request(
             RequestState.OPEN.value,
         ),
     )
-    from storage import coordination_repository as _coord
+    # C32: run coordination cleanup ONLY when the request actually transitioned into a closed state
+    # (or was newly inserted closed); repeat terminal saves are no-ops and never take coordination locks.
+    if int(cur.rowcount or 0) > 0:
+        from storage import coordination_repository as _coord
 
-    _coord.end_request_coordination_tx(
-        conn,
-        dialect,
-        team_id=team_id,
-        request_id=request_id,
-        root_task_id=root_task_id,
-        now=now,
-    )
+        _coord.end_request_coordination_tx(
+            conn,
+            dialect,
+            team_id=team_id,
+            request_id=request_id,
+            root_task_id=root_task_id,
+            now=now,
+        )
 
 
 REQUEST_TERMINAL_STATES: frozenset[ProgressState] = frozenset(
@@ -939,6 +942,7 @@ def record_task_request_state(
     task: TaskSnapshotRecord,
     now: datetime,
     verifier: AuthorityTokenVerifier | None = None,
+    previous_state: ProgressState | None = None,
 ) -> None:
     """Save a root request or person scheduled run's lifecycle with its task (R1, R3, C01).
 
@@ -953,8 +957,13 @@ def record_task_request_state(
     if not team_id:
         return
     if not task.owner_person_id:
-        # C01 / C27: team-maintenance roots have no change_requests row, so end their claims/notes/waits directly.
-        if not task.task.parent_task_id and task.state in REQUEST_TERMINAL_STATES:
+        # C01 / C27 / C32: team-maintenance roots have no change_requests row; end their
+        # claims/notes/waits only when entering a terminal state (skip repeat terminal saves).
+        if (
+            not task.task.parent_task_id
+            and task.state in REQUEST_TERMINAL_STATES
+            and previous_state not in REQUEST_TERMINAL_STATES
+        ):
             from storage import coordination_repository as _coord
 
             _coord.end_request_coordination_tx(

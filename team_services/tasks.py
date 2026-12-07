@@ -75,6 +75,13 @@ from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
 from storage.access_repository import AccessRepository, AccessStoreConflict
+from storage.coordination_repository import (
+    MAX_RESOURCES_PER_CALL,
+    CoordinationRepository,
+    RootCoordinationSnapshot,
+    parse_utc as _parse_coord_utc,
+    read_roots_coordination_for_inventory,
+)
 from storage.plan_repository import PlanRepository
 from storage.runtime_state_repository import RuntimeStateRepository
 from storage.team_custody_repository import (
@@ -839,6 +846,7 @@ class TaskOperations:
         access_repository: Optional[AccessRepository] = None,
         access_decisions: Optional[Any] = None,
         change_reviews: Optional[Any] = None,
+        coordination_repository: Optional[CoordinationRepository] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -850,6 +858,7 @@ class TaskOperations:
         self._schedule_store = schedule_store
         self._plan_repository = plan_repository
         self._change_reviews = change_reviews
+        self._coordination_repository = coordination_repository
         self._activity = activity or TaskActivityReader(team_id=team_id, clock=clock, logger=logger)
         self._steering = steering
         self._steering_decisions = steering_decisions
@@ -959,6 +968,16 @@ class TaskOperations:
         window_roots = [payload for kind, payload in window if kind == "root"]
         # C09: one shared read of what each root on the page does and waits for.
         activity = self._activity.read_roots(window_roots) if window_roots else {}
+        coordination_by_root: dict[str, RootCoordinationSnapshot] = {}
+        if self._coordination_repository is not None and window_roots:
+            with self._coordination_repository.connect() as conn:
+                coordination_by_root = read_roots_coordination_for_inventory(
+                    conn,
+                    self._coordination_repository.dialect,
+                    team_id=self._team_id,
+                    root_task_ids=[tree.root_task_id for tree in window_roots],
+                    now=_utc(self._clock()),
+                )
 
         shown_roots: list[dict[str, Any]] = []
         shown_schedules: list[dict[str, Any]] = []
@@ -971,6 +990,7 @@ class TaskOperations:
                 wire_root = self._wire_root(
                     payload,
                     activity[payload.root_task_id],
+                    coordination=coordination_by_root.get(payload.root_task_id),
                     child_offset=child_offset,
                     child_limit=child_limit,
                 )
@@ -1007,6 +1027,7 @@ class TaskOperations:
         tree: RootTree,
         activity: RootActivity,
         *,
+        coordination: Optional[RootCoordinationSnapshot] = None,
         child_offset: int,
         child_limit: int,
     ) -> dict[str, Any]:
@@ -1040,6 +1061,33 @@ class TaskOperations:
             valid = _valid_record_id(value)
             if valid is not None:
                 root_payload[key] = valid
+        if coordination is not None:
+            if coordination.claims:
+                root_payload["claims"] = [
+                    {
+                        "claim_id": claim.claim_id,
+                        "resources": list(claim.resources)[:MAX_RESOURCES_PER_CALL],
+                        "ends_at": format_timestamp(_utc(_parse_coord_utc(claim.ends_at_utc))),
+                        "extensions_left": claim.extensions_left,
+                        "reason": _short_text(claim.reason, max_len=500) or "Working on resource",
+                    }
+                    for claim in coordination.claims
+                ]
+                root_payload["claims_total"] = coordination.claims_total
+            if coordination.earliest_wait is not None:
+                wait = coordination.earliest_wait
+                if wait.target_type == "request":
+                    on_obj: dict[str, Any] = {
+                        "type": "request",
+                        "root_task_id": wait.target_root_task_id or wait.target_request_id,
+                        "title": _short_text(coordination.wait_target_title, max_len=200) or "Running request",
+                    }
+                else:
+                    on_obj = {"type": "resource", "resource": wait.resource_key}
+                root_payload["waiting_for"] = {
+                    "on": on_obj,
+                    "ends_by": format_timestamp(_utc(_parse_coord_utc(wait.ends_by_utc))),
+                }
         return root_payload
 
     def _wire_child(self, child: TeamTaskCustodyRecord) -> dict[str, Any]:

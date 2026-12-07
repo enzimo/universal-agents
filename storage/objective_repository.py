@@ -677,7 +677,9 @@ class _RelationalObjectiveRepository:
                         now=now,
                     )
                 if objective.status is ObjectiveStatus.DELETED:
-                    obj_team = writer.team_id if writer is not None and writer.team_id else ""
+                    obj_team = (
+                        writer.team_id if writer is not None and writer.team_id else ""
+                    ) or str(objective.team_id or "")
                     on_record_removed(
                         conn,
                         self._dialect,
