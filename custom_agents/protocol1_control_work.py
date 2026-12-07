@@ -290,6 +290,21 @@ class DecodedLedgerFact:
 
 
 @dataclass(frozen=True)
+class DecodedWaitEnded:
+    """Decoded agent-side representation of a verified protocol 1 ``wait.ended`` frame (A3, CP9)."""
+
+    wait_id: str
+    task_id: str
+    root_task_id: str
+    ended: dict[str, Any]
+    body: dict[str, Any]
+    sender_agent_id: Optional[str]
+    sender_runtime: str
+    sender_is_team_services: bool
+    expires_at_frame: datetime
+
+
+@dataclass(frozen=True)
 class EarlyStopEntry:
     """Bounded buffered ``task.stop`` that arrived before its matching ``task.request``."""
 
@@ -592,6 +607,96 @@ def verify_ledger_fact_sender_and_audience(
         raise FrameRefused(
             "wrong_audience",
             f"ledger.fact audience {audience.team}:{audience.target}:{audience.id} does not match {team_id}:agent:{expected_agent_id}",
+            at="/audience",
+        )
+
+
+def decode_wait_ended(verified: VerifiedFrame) -> DecodedWaitEnded:
+    """Decode and schema-validate a verified protocol 1 ``wait.ended`` frame (A3, CP9)."""
+
+    raw_body = verified.raw.get("body")
+    if not isinstance(raw_body, Mapping):
+        raise FrameRefused("invalid_body", "wait.ended body must be an object", at="/body")
+    sender_agent_id, sender_runtime, sender_is_team_services, _ = _verified_sender_flags(verified)
+    if not sender_is_team_services:
+        raise FrameRefused(
+            "wrong_sender",
+            "wait.ended must be sent by team_services without an agent session",
+            at="/issuer",
+        )
+    try:
+        adapter, _ = body_model("wait.ended")
+        validated = adapter.validate_python(dict(raw_body))
+        normalized = validated.model_dump(mode="json", exclude_none=True)
+    except Exception as exc:
+        raise FrameRefused("invalid_body", f"Invalid wait.ended body: {exc}", at="/body") from exc
+    return DecodedWaitEnded(
+        wait_id=str(normalized["wait_id"]),
+        task_id=str(normalized["task_id"]),
+        root_task_id=str(normalized["root_task_id"]),
+        ended=dict(normalized["ended"]),
+        body=normalized,
+        sender_agent_id=sender_agent_id,
+        sender_runtime=sender_runtime,
+        sender_is_team_services=sender_is_team_services,
+        expires_at_frame=_utc(parse_timestamp(verified.frame.expires_at)),
+    )
+
+
+def verify_wait_ended_sender_and_audience(
+    decoded: DecodedWaitEnded,
+    verified: VerifiedFrame,
+    *,
+    expected_agent_id: str,
+    team_id: str,
+    logger: logging.Logger = _LOGGER,
+) -> None:
+    """Verify ``wait.ended`` came from this installation's ``team_services`` for ``expected_agent_id``."""
+
+    frame = verified.frame
+    issuer = frame.issuer
+    audience = frame.audience
+    cert = verified.certificate
+    if (
+        cert is None
+        or not decoded.sender_is_team_services
+        or issuer.installation != audience.installation
+        or cert.installation != audience.installation
+        or issuer.team != team_id
+    ):
+        logger.warning(
+            "Refused wait.ended from unauthorized or cross-installation/cross-team sender. "
+            "event=agent_wait_ended_wrong_sender team_id=%s wait_id=%s task_id=%s "
+            "issuer_installation=%s audience_installation=%s issuer_team=%s sender_runtime=%s",
+            team_id,
+            decoded.wait_id,
+            decoded.task_id,
+            issuer.installation,
+            audience.installation,
+            issuer.team,
+            decoded.sender_runtime,
+        )
+        raise FrameRefused(
+            "wrong_sender",
+            "wait.ended must be sent by this installation's team_services without an agent session",
+            at="/issuer",
+        )
+    if audience.team != team_id or audience.target != "agent" or audience.id != expected_agent_id:
+        logger.warning(
+            "Refused wait.ended with mismatched audience. "
+            "event=agent_wait_ended_wrong_audience team_id=%s wait_id=%s task_id=%s "
+            "expected_agent=%s audience=%s:%s:%s",
+            team_id,
+            decoded.wait_id,
+            decoded.task_id,
+            expected_agent_id,
+            audience.team,
+            audience.target,
+            audience.id,
+        )
+        raise FrameRefused(
+            "wrong_audience",
+            f"wait.ended audience {audience.team}:{audience.target}:{audience.id} does not match {team_id}:agent:{expected_agent_id}",
             at="/audience",
         )
 
@@ -2521,6 +2626,39 @@ class Protocol1ControlCoordinator:
             return False
         return await on_root_closed(root_task_id)
 
+    async def handle_wait_ended(
+        self,
+        decoded: DecodedWaitEnded,
+        verified: VerifiedFrame,
+        *,
+        agent: Any,
+        team_id: str,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> bool:
+        """Verify and dispatch one ``wait.ended`` control frame to ``shared_work_runtime`` (A3, CP9)."""
+
+        expected_agent = (
+            str(taken_over_from_agent_id).strip()
+            if taken_over_from_agent_id
+            else self._agent_id
+        )
+        verify_wait_ended_sender_and_audience(
+            decoded,
+            verified,
+            expected_agent_id=expected_agent,
+            team_id=team_id,
+            logger=self._logger,
+        )
+        from custom_agents.shared_work_runtime import handle_wait_ended as dispatch_wait_ended
+
+        return await dispatch_wait_ended(
+            agent,
+            wait_id=decoded.wait_id,
+            task_id=decoded.task_id,
+            ended=decoded.ended,
+            frame_expires_at=decoded.expires_at_frame,
+        )
+
 
 # -- outbound agent helpers ---------------------------------------------------------
 
@@ -2602,6 +2740,7 @@ __all__ = [
     "DecodedLedgerFact",
     "DecodedTaskSteer",
     "DecodedTaskStop",
+    "DecodedWaitEnded",
     "EarlyStopEntry",
     "PHASE4_CHANGE_DECISION_STATES",
     "Protocol1ControlCoordinator",
@@ -2617,6 +2756,7 @@ __all__ = [
     "decode_ledger_fact",
     "decode_task_steer",
     "decode_task_stop",
+    "decode_wait_ended",
     "deterministic_steer_id",
     "deterministic_stop_id",
     "get_team_custody_repository",
@@ -2628,6 +2768,7 @@ __all__ = [
     "verify_access_decision_custody",
     "verify_access_decision_sender_and_audience",
     "verify_ledger_fact_sender_and_audience",
+    "verify_wait_ended_sender_and_audience",
     "verify_and_keep_protocol1_steer_attachments",
     "verify_task_steer_sender_and_holder",
     "verify_task_stop_sender",

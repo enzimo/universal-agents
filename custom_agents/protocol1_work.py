@@ -98,6 +98,7 @@ from custom_agents.protocol1_control_work import (
     DecodedLedgerFact,
     DecodedTaskSteer,
     DecodedTaskStop,
+    DecodedWaitEnded,
     Protocol1ControlCoordinator,
     apply_protocol1_task_steer,
     build_task_steer_body,
@@ -106,6 +107,7 @@ from custom_agents.protocol1_control_work import (
     decode_ledger_fact,
     decode_task_steer,
     decode_task_stop,
+    decode_wait_ended,
     send_compensating_cancelled_result,
     verify_access_decision_sender_and_audience,
 )
@@ -1760,6 +1762,10 @@ LedgerFactHandler = Callable[
     [DecodedLedgerFact, VerifiedFrame, ReplayAdmission, Optional[str]],
     Awaitable[ReplayStatus],
 ]
+WaitEndedHandler = Callable[
+    [DecodedWaitEnded, VerifiedFrame, ReplayAdmission, Optional[str]],
+    Awaitable[ReplayStatus],
+]
 QuestionClosedHandler = Callable[
     [DecodedQuestionClosed, VerifiedFrame, ReplayAdmission, Optional[str]],
     Awaitable[ReplayStatus],
@@ -1822,6 +1828,7 @@ class AgentProtocol1WorkBridge:
         on_task_steer: Optional[TaskSteerHandler] = None,
         on_access_decision: Optional[AccessDecisionHandler] = None,
         on_ledger_fact: Optional[LedgerFactHandler] = None,
+        on_wait_ended: Optional[WaitEndedHandler] = None,
         on_question_closed: Optional[QuestionClosedHandler] = None,
         validate_question_closed: Optional[QuestionClosedValidator] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
@@ -1901,6 +1908,7 @@ class AgentProtocol1WorkBridge:
         self._on_task_steer = on_task_steer
         self._on_access_decision = on_access_decision
         self._on_ledger_fact = on_ledger_fact
+        self._on_wait_ended = on_wait_ended
         self._on_question_closed = on_question_closed
         self._validate_question_closed = validate_question_closed
         self._on_control_delivery = on_control_delivery
@@ -2673,6 +2681,19 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: fact_handler(
                         decoded_fact,
+                        delivery.verified,
+                        delivery.admission,
+                        taken_over_from_agent_id,
+                    )
+                )
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+        if kind == "wait.ended":
+            decoded_wait = decode_wait_ended(delivery.verified)
+            if self._on_wait_ended is not None:
+                wait_handler = self._on_wait_ended
+                return await self._invoke_on_agent_loop(
+                    lambda: wait_handler(
+                        decoded_wait,
                         delivery.verified,
                         delivery.admission,
                         taken_over_from_agent_id,
@@ -6866,6 +6887,7 @@ def create_agent_protocol1_work_bridge(
     on_task_steer: Optional[TaskSteerHandler] = None,
     on_access_decision: Optional[AccessDecisionHandler] = None,
     on_ledger_fact: Optional[LedgerFactHandler] = None,
+    on_wait_ended: Optional[WaitEndedHandler] = None,
     on_question_closed: Optional[QuestionClosedHandler] = None,
     validate_question_closed: Optional[QuestionClosedValidator] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
@@ -6966,6 +6988,7 @@ def create_agent_protocol1_work_bridge(
         on_task_steer=on_task_steer,
         on_access_decision=on_access_decision,
         on_ledger_fact=on_ledger_fact,
+        on_wait_ended=on_wait_ended,
         on_question_closed=on_question_closed,
         validate_question_closed=validate_question_closed,
         on_control_delivery=on_control_delivery,
@@ -10383,6 +10406,21 @@ def build_agent_protocol1_work_bridge(
         )
         return status
 
+    async def _handle_wait_ended(
+        decoded: DecodedWaitEnded,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        await control_coordinator.handle_wait_ended(
+            decoded,
+            verified,
+            agent=agent,
+            team_id=team_id,
+            taken_over_from_agent_id=taken_over_from_agent_id,
+        )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
     async def _admit_credential_form_result(
         decoded: DecodedProtocol1CredentialFormResult,
         replay_admission: ReplayAdmission,
@@ -10625,6 +10663,7 @@ def build_agent_protocol1_work_bridge(
         on_task_steer=_handle_task_steer,
         on_access_decision=_handle_access_decision,
         on_ledger_fact=_handle_ledger_fact,
+        on_wait_ended=_handle_wait_ended,
         validate_question_closed=_validate_question_closed,
         handlers_apply_ledger_effects=True,
         on_terminal_result_task_closed=_on_terminal_result_task_closed,
@@ -10673,6 +10712,7 @@ __all__ = [
     "AgentTaskQuestionHandler",
     "ControlDeliveryHandler",
     "LedgerFactHandler",
+    "WaitEndedHandler",
     "QuestionClosedHandler",
     "CredentialFormResultAdmissionHandler",
     "CustodyConfirmedHandler",

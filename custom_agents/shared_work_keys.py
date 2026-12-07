@@ -228,6 +228,8 @@ def resolve_resource_key(spec: str | Mapping[str, Any], *, agent: Any = None) ->
         raise ValueError("Each resource must be a canonical resource key string or a resource object.")
 
     kind = str(spec.get("type") or "").strip().lower()
+    if (not kind or kind == "key") and "key" in spec:
+        return resolve_resource_key(str(spec.get("key") or ""), agent=agent)
     if kind == "file":
         return file_path_to_resource_key(str(spec.get("path") or ""), agent=agent, is_folder=False)
     if kind == "folder":

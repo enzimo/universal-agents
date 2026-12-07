@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
 from custom_agents.agent_requests import agent_blob_store, ask_team
+from custom_agents.task_authority import extract_authority_token_from_meta
 from custom_agents.schedule_store import (
     SCHEDULE_INSTALLED,
     SCHEDULE_REPLACED,
@@ -64,20 +65,10 @@ def extract_task_delivery_ref(meta: Any) -> Optional[str]:
 def extract_task_authority_token(meta: Any) -> dict[str, Any]:
     """Return the active task's protocol 1 authority token as a wire dict, or raise ``PermissionError``."""
 
-    gateway_context = getattr(meta, "gateway_context", None)
-    if gateway_context is None:
-        raise PermissionError("Current task carries no verified authority token to install a schedule.")
-    token = getattr(gateway_context, "task_context", None)
-    if token is None:
-        schedule_run = getattr(gateway_context, "schedule_run", None)
-        token = getattr(schedule_run, "permit", None) if schedule_run is not None else None
+    token = extract_authority_token_from_meta(meta, allow_schedule_permit=True)
     if token is None:
         raise PermissionError("Current task carries no verified authority token to install a schedule.")
-    if hasattr(token, "model_dump"):
-        return dict(token.model_dump(mode="json", exclude_none=True))
-    if isinstance(token, Mapping):
-        return dict(token)
-    raise PermissionError("Current task authority token has an unsupported format.")
+    return token
 
 
 def _wire_timestamp(value: Any) -> str:

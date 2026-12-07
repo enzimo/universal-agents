@@ -58,6 +58,10 @@ from custom_agents.task_terminalization_runtime import (
     finish_unarchived_terminal_tasks,
     seconds_until_next_terminalization_retry,
 )
+from custom_agents.shared_work_runtime import (
+    resume_due_shared_work_waits,
+    seconds_until_next_shared_work_fallback,
+)
 from custom_agents.timed_wait_runtime import resume_due_timed_waits, seconds_until_next_resume
 from custom_agents.tool_setup_run_runtime import resume_ended_setup_runs
 from custom_agents.orphaned_work_takeover import take_over_orphaned_work
@@ -1955,6 +1959,13 @@ async def _resume_due_timed_waits_step(agent: Any) -> None:
             "Could not check for due timed waits. event=timed_wait_check_failed agent_id=%s",
             agent.id,
         )
+    try:
+        await resume_due_shared_work_waits(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not check for due shared-work wait fallbacks. event=shared_work_wait_check_failed agent_id=%s",
+            agent.id,
+        )
 
 
 async def _scheduler_pass(
@@ -2326,6 +2337,9 @@ async def _idle_sleep_seconds(agent: Any, can_claim_scheduled_work: bool, *, par
     next_timed_wait = await seconds_until_next_resume(agent)
     if next_timed_wait is not None:
         sleep_seconds = min(sleep_seconds, next_timed_wait)
+    next_shared_work_wait = seconds_until_next_shared_work_fallback(agent)
+    if next_shared_work_wait is not None:
+        sleep_seconds = min(sleep_seconds, next_shared_work_wait)
     next_terminalization = await seconds_until_next_terminalization_retry(agent)
     if next_terminalization is not None:
         sleep_seconds = min(sleep_seconds, next_terminalization)
