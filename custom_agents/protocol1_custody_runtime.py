@@ -2955,12 +2955,39 @@ def verify_requester_task_result_holder(
     receiver_agent_id: Optional[str] = None,
     receiver_is_lead: bool = False,
     allow_cancelled_terminal: bool = False,
+    sender_is_team_services: bool = False,
     logger: logging.Logger = _LOGGER,
 ) -> str:
     """Verify sender, recipient, and ``custody_token`` on a delegated ``task.result`` (raises ``DeliveryRefused``)."""
 
     row = team_custody_repo.get(team_id, task_id)
     if row is not None:
+        if sender_is_team_services and row.is_terminal:
+            if receiver_agent_id is not None and not receiver_is_lead and (
+                row.requester_target != "agent" or row.requester_id != receiver_agent_id
+            ):
+                logger.warning(
+                    "Non-requester agent refused team_services adopted task.result. "
+                    "event=requester_task_result_wrong_recipient team_id=%s task_id=%s receiver=%s "
+                    "expected_requester=%s:%s",
+                    team_id,
+                    task_id,
+                    receiver_agent_id,
+                    row.requester_target,
+                    row.requester_id,
+                )
+                raise DeliveryRefused(
+                    "not_holder",
+                    task_id=task_id,
+                    current_custody_token=row.custody_token if row.custody_token >= 1 else None,
+                )
+            if custody_token is not None and row.custody_token >= 1 and custody_token != row.custody_token:
+                raise DeliveryRefused(
+                    "stale_custody",
+                    task_id=task_id,
+                    current_custody_token=row.custody_token,
+                )
+            return row.holder_agent_id or "team_services"
         cancelled_prior_holder_match = bool(
             allow_cancelled_terminal
             and row.state in {STATE_CANCELLED, STATE_WITHDRAWN}

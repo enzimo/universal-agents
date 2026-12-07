@@ -2399,8 +2399,14 @@ class AgentProtocol1WorkBridge:
         return self._host_accepting_work is not None and not self._host_accepting_work()
 
     async def _check_inbox_ready(self) -> bool:
-        """Gate inbox pulls by host drain/accepting state and agent admission readiness on its loop (C30, C31)."""
+        """Gate inbox pulls by reconnect control barrier, host drain state, and agent admission readiness (C02, C30, C31)."""
 
+        barrier = getattr(self, "_reconnect_barrier", None)
+        if barrier is not None and barrier.is_blocking_admissions:
+            with contextlib.suppress(Exception):
+                await barrier.check_caught_up_once()
+            if barrier.is_blocking_admissions:
+                return False
         if self._is_host_draining():
             return False
         if self._inbox_ready is None:
@@ -2414,8 +2420,14 @@ class AgentProtocol1WorkBridge:
         return bool(await self._invoke_on_agent_loop(_eval_ready))
 
     async def _check_pool_ready(self) -> bool:
-        """Gate pool pulls on ``UA1_POOL_WORK_<team>`` by host drain state and ``may_take_pool_task``."""
+        """Gate pool pulls on ``UA1_POOL_WORK_<team>`` by reconnect control barrier, host drain state, and ``may_take_pool_task`` (C02)."""
 
+        barrier = getattr(self, "_reconnect_barrier", None)
+        if barrier is not None and barrier.is_blocking_admissions:
+            with contextlib.suppress(Exception):
+                await barrier.check_caught_up_once()
+            if barrier.is_blocking_admissions:
+                return False
         if self._is_host_draining():
             return False
         if self._pool_ready is None:
@@ -5310,6 +5322,14 @@ class AgentProtocol1WorkBridge:
             is_closing=closing_fn,
             logger=self._logger,
         )
+        if not taken_over:
+            from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrier
+
+            barrier = getattr(self, "_reconnect_barrier", None)
+            if barrier is None:
+                barrier = ReconnectControlBarrier(agent_id=self.agent_id, logger=self._logger)
+                self._reconnect_barrier = barrier
+            barrier.attach_control_receiver(control_rx)
         return control_rx, inbox_rx
 
     def build_receivers(
@@ -9136,6 +9156,11 @@ def build_agent_protocol1_work_bridge(
         replay_admission: ReplayAdmission,
     ) -> ReplayStatus:
         is_cancelled_result = decoded.outcome_state == "cancelled"
+        sender_is_ts = bool(
+            verified.certificate is not None
+            and "team_services" in verified.certificate.roles
+            and not (isinstance(verified.frame.issuer.agent, str) and verified.frame.issuer.agent.strip())
+        )
         try:
             await asyncio.to_thread(
                 verify_requester_task_result_holder,
@@ -9148,6 +9173,7 @@ def build_agent_protocol1_work_bridge(
                 receiver_agent_id=agent_id,
                 receiver_is_lead=is_lead,
                 allow_cancelled_terminal=is_cancelled_result,
+                sender_is_team_services=sender_is_ts,
                 logger=agent_logger,
             )
         except DeliveryRefused:
@@ -9171,6 +9197,25 @@ def build_agent_protocol1_work_bridge(
             if late_decision.action == "refuse_not_holder":
                 raise
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+        # C34: Deduplicate a team_services-emitted adopted task.result when decide_late_work_control
+        # already delivered the exact adopted late result synchronously into deferred_inbox.
+        if sender_is_ts and bridge_holder and team_custody_repo is not None:
+            ledger_for_dedupe = bridge_holder[0]._work_ledger()
+            if ledger_for_dedupe is not None:
+                from custom_agents.protocol1_late_work import adopted_late_work_event_id
+                from storage.team_late_work_sql import LATE_WORK_STATUS_ADOPTED
+
+                adopted_rows = await asyncio.to_thread(
+                    team_custody_repo.list_late_work,
+                    team_id,
+                    decoded.task_id,
+                    status=LATE_WORK_STATUS_ADOPTED,
+                )
+                for adopted_row in adopted_rows:
+                    marker_id = adopted_late_work_event_id(decoded.task_id, adopted_row.message_id)
+                    existing_marker = await asyncio.to_thread(ledger_for_dedupe.get_event_by_id, marker_id)
+                    if existing_marker is not None:
+                        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         # C16(2): requester closes its local delegated subtask on stop and treats any later
         # cancelled task.result as optional/idempotent without failing or dead-lettering.
         if is_cancelled_result:
@@ -10424,6 +10469,12 @@ def build_agent_protocol1_work_bridge(
         logger=agent_logger,
     )
     bridge_holder.append(bridge)
+    from custom_agents.protocol1_reconnect_barrier import attach_reconnect_barrier, get_reconnect_barrier
+
+    shared_barrier = get_reconnect_barrier(agent, create=True)
+    if shared_barrier is not None:
+        attach_reconnect_barrier(agent, shared_barrier)
+        bridge._reconnect_barrier = shared_barrier
     if not outbox_holder:
         outbox_holder.append(bridge._outbox)
     return bridge

@@ -75,6 +75,7 @@ from storage.team_late_work_sql import (
     TEAM_FORMER_HOLDERS_TABLE,
     TEAM_LATE_WORK_TABLE,
     ensure_team_late_work_schema,
+    former_holder_lost_reason_in_tx,
     insert_late_work_in_tx,
     is_former_holder_in_tx,
     list_former_holders_in_tx,
@@ -2525,7 +2526,7 @@ class TeamCustodyRepository:
                 return None
             # Canonical lock order (C05): team_services_task_custody -> team_services_task_former_holders
             # -> team_services_late_work -> replay/outbox.
-            known_former = is_former_holder_in_tx(
+            lost_reason = former_holder_lost_reason_in_tx(
                 conn,
                 self.dialect,
                 team_id=team_id,
@@ -2534,6 +2535,7 @@ class TeamCustodyRepository:
                 outcome_custody_token=outcome_custody_token,
                 for_update=True,
             )
+            known_former = lost_reason is not None
             if not known_former:
                 # Backstop for rows where prior_holder_agent_id predates the former-holder table:
                 # accept only when sender matches prior_holder_agent_id and carries an older token.
@@ -2552,6 +2554,14 @@ class TeamCustodyRepository:
                 else ReplayStatus.NEW
             )
             if status is not ReplayStatus.NEW:
+                conn.commit()
+                return CustodyTransitionResult(False, row, None, status)
+
+            # C34: A cancelled task.result from a former holder displaced by adoption or stop
+            # (or on an already-terminal task) is a benign stop acknowledgment, never adoptable late work.
+            if outcome_state == "cancelled" and (
+                row.is_terminal or lost_reason in {"adopted_elsewhere", "cancelled"}
+            ):
                 conn.commit()
                 return CustodyTransitionResult(False, row, None, status)
 
@@ -5685,11 +5695,16 @@ class TeamCustodyRepository:
         build_moved_current_outbox: Optional[
             Callable[[TeamTaskCustodyRecord, str, int, int], NewDurableOutboxEntry]
         ] = None,
-        build_edge_result_outbox: Optional[
+        build_requester_result_outbox: Optional[
             Callable[[TeamTaskCustodyRecord, LateWorkRecord], Optional[NewDurableOutboxEntry]]
         ] = None,
     ) -> CustodyDecideResult:
-        """Atomically adopt a pending former-holder ``task.result`` via ``custody.decide(adopt_late_work)`` (A3, C05)."""
+        """Atomically adopt a pending former-holder ``task.result`` via ``custody.decide(adopt_late_work)`` (A3, C05, C34, C35).
+
+        Always enqueues ``custody.moved(reason="adopted_elsewhere")`` to a displaced claimed holder
+        so its Decision 51 outward-action window closes immediately; ``stop_current`` controls only
+        whether ``task.stop`` (cascading to subtasks) is also sent (C35).
+        """
 
         p = self.dialect.bind
         now_utc = _utc(now)
@@ -5815,13 +5830,14 @@ class TeamCustodyRepository:
             assert updated is not None
 
             outbox_entries: list[DurableOutboxEntry] = []
+            # C35: Always notify a displaced claimed holder with custody.moved(adopted_elsewhere)
+            # so it immediately holds outward/irreversible actions; stop_current gates only task.stop.
             if (
-                stop_current
-                and row.state == STATE_CLAIMED
+                row.state == STATE_CLAIMED
                 and old_holder
                 and old_holder != late.former_holder_agent_id
             ):
-                if build_stop_current_outbox is not None:
+                if stop_current and build_stop_current_outbox is not None:
                     outbox_entries.append(
                         insert_outbox_entry_in_tx(
                             conn,
@@ -5837,10 +5853,10 @@ class TeamCustodyRepository:
                             build_moved_current_outbox(row, old_holder, old_token, moved_seq),
                         )
                     )
-            if row.requester_target == "edge" and build_edge_result_outbox is not None:
-                edge_spec = build_edge_result_outbox(updated, late)
-                if edge_spec is not None:
-                    outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, edge_spec))
+            if build_requester_result_outbox is not None:
+                requester_spec = build_requester_result_outbox(updated, late)
+                if requester_spec is not None:
+                    outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, requester_spec))
 
             reply = command_outcome.save(
                 conn,
@@ -5903,6 +5919,24 @@ class TeamCustodyRepository:
     ) -> bool:
         with self._connect() as conn:
             return is_former_holder_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                task_id=task_id,
+                agent_id=agent_id,
+                outcome_custody_token=outcome_custody_token,
+            )
+
+    def former_holder_lost_reason(
+        self,
+        team_id: str,
+        task_id: str,
+        agent_id: str,
+        *,
+        outcome_custody_token: Optional[int] = None,
+    ) -> Optional[str]:
+        with self._connect() as conn:
+            return former_holder_lost_reason_in_tx(
                 conn,
                 self.dialect,
                 team_id=team_id,

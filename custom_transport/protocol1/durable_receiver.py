@@ -358,6 +358,9 @@ class Protocol1DurableReceiver:
         self._refresh_task: Optional[asyncio.Task[None]] = None
         self._last_refresh_trigger: float = 0.0
         self._verified_in_flight: dict[int, VerifiedFrame] = {}
+        self._in_flight_count: int = 0
+        self._last_completed_stream_seq: int = 0
+        self._delivery_observers: list[Callable[[int, int], None]] = []
         self._stop = asyncio.Event()
         self._runner = PullRunner(
             name=spec.name,
@@ -383,6 +386,45 @@ class Protocol1DurableReceiver:
     @property
     def hold_tracker(self) -> DeadLetterHoldTracker:
         return self._hold_tracker
+
+    @property
+    def in_flight_count(self) -> int:
+        """Number of pulled deliveries currently executing inside ``_handle_message`` (C02)."""
+
+        return self._in_flight_count
+
+    @property
+    def last_completed_stream_seq(self) -> int:
+        """Highest JetStream stream sequence whose handler finished on this receiver (C02)."""
+
+        return self._last_completed_stream_seq
+
+    def add_delivery_observer(self, observer: Callable[[int, int], None]) -> None:
+        """Register a lightweight callback invoked with ``(in_flight_count, last_completed_stream_seq)``."""
+
+        if observer not in self._delivery_observers:
+            self._delivery_observers.append(observer)
+
+    def remove_delivery_observer(self, observer: Callable[[int, int], None]) -> None:
+        """Remove a previously registered delivery observer."""
+
+        with contextlib.suppress(ValueError):
+            self._delivery_observers.remove(observer)
+
+    def _notify_delivery_observers(self) -> None:
+        for observer in tuple(self._delivery_observers):
+            with contextlib.suppress(Exception):
+                observer(self._in_flight_count, self._last_completed_stream_seq)
+
+    async def consumer_watermark(self) -> tuple[int, int, int]:
+        """Query ``(num_pending, num_ack_pending, delivered_stream_seq)`` from JetStream without pulling (C02)."""
+
+        info = await self._js.consumer_info(self.spec.stream, self.spec.consumer)
+        num_pending = max(0, int(getattr(info, "num_pending", 0) or 0))
+        num_ack_pending = max(0, int(getattr(info, "num_ack_pending", 0) or 0))
+        delivered = getattr(info, "delivered", None)
+        delivered_stream_seq = max(0, int(getattr(delivered, "stream_seq", 0) or 0))
+        return num_pending, num_ack_pending, delivered_stream_seq
 
     def _is_stopping_or_closing(self) -> bool:
         return self._stop.is_set() or bool(self._is_closing())
@@ -555,6 +597,24 @@ class Protocol1DurableReceiver:
     async def _handle_message(self, message: Any) -> None:
         msg_key = id(message)
         self._verified_in_flight.pop(msg_key, None)
+        self._in_flight_count += 1
+        self._notify_delivery_observers()
+        stream_seq = 0
+        with contextlib.suppress(Exception):
+            meta = getattr(message, "metadata", None)
+            seq_obj = getattr(meta, "sequence", None)
+            raw_seq = getattr(seq_obj, "stream", None)
+            if isinstance(raw_seq, int) and raw_seq > 0:
+                stream_seq = raw_seq
+        try:
+            await self._handle_message_body(message, msg_key=msg_key)
+        finally:
+            self._in_flight_count = max(0, self._in_flight_count - 1)
+            if stream_seq > self._last_completed_stream_seq:
+                self._last_completed_stream_seq = stream_seq
+            self._notify_delivery_observers()
+
+    async def _handle_message_body(self, message: Any, *, msg_key: int) -> None:
         now = self._live.clock()
         stored_at = _stored_at_utc(message, fallback=now)
         raw_bytes = bytes(message.data)

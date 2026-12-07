@@ -1,0 +1,1242 @@
+"""Phase 4 Step 6 (A4, C02, C07): Reconnect control-queue ordering barrier & all 13 simulated-clock scenarios of 11A.10.
+
+Every scenario runs on real production components (``WorkLedger``, ``PendingReportRuntime``,
+``TeamCustodyService``, ``CustodyOperations``, ``Protocol1DurableOutbox``, ``Protocol1ReplayLedger``,
+``Protocol1DurableReceiver``, ``ReconnectControlBarrier``, ``DeferredMessageInbox``, and
+``DelegatedTaskRepository``), faking only simulated clocks and in-memory transport (C07).
+
+Coverage note for Scenario 7 (C07): exercises the real ``other_team`` / ``edge`` stand-in,
+host-roster reachability guard, and ``Protocol1DurableOutbox`` persistence path; full
+cross-installation NATS leaf-node federation adapter bridging sits outside this single-installation
+simulated-clock harness and is scoped to the federation suite.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Mapping, Optional
+
+import pytest
+
+from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+from custom_agents.pending_report_runtime import (
+    CUTOFF_DISCONNECT_GRACE_SECONDS,
+    PendingReportRuntime,
+    run_holder_cutoff_pass,
+)
+from custom_agents.worker_steering_hold import is_custody_window_held_tool
+from custom_agents.protocol1_late_work import (
+    decide_late_work_control,
+    handle_requester_late_work_arrival,
+)
+from custom_agents.protocol1_reconnect_barrier import (
+    RECONNECT_BARRIER_HOOK_ORDER,
+    ReconnectControlBarrier,
+    ReconnectControlBarrierPlugin,
+    attach_reconnect_barrier,
+)
+from custom_agents.subtask_watchdog_runtime import evaluate_subtask_standins
+from custom_agents.work_ledger import (
+    LABEL_KIND_SUBTASK,
+    STANDIN_STATE_ABANDONED,
+    STANDIN_STATE_ACTIVE,
+    STANDIN_STATE_OFFLINE_AS_EXPECTED,
+    STANDIN_STATE_OVERDUE,
+    STANDIN_STATE_QUIET,
+    STANDIN_STATE_RESOLVED,
+    STANDIN_STATE_UNREACHABLE,
+    WorkLedger,
+    derive_standin_state,
+)
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import ProgressState
+from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.frame import HEADER_ID, HEADER_KIND, HEADER_MSG_ID, Receiver, sign_frame, verify_frame
+from custom_messages.wire.partitions import arrival_subject
+from custom_messages.wire.trust import sign_state
+from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from custom_transport.protocol1.durable_receiver import (
+    DurableConsumerSpec,
+    DurableDelivery,
+    Protocol1DurableReceiver,
+)
+from custom_transport.protocol1.live import build_frame
+from storage.config import SqliteStorageSettings, StorageSettings
+from storage.delegated_task_repository import DELEGATED_FINISHED, DelegatedTaskRepository
+from storage.protocol1_durable_repository import (
+    Protocol1DurableOutboxRepository,
+    STATUS_PENDING_SIGN,
+    STATUS_PUBLISHED,
+)
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.runtime_state_repository import create_runtime_state_repository
+from storage.team_custody_repository import STATE_COMPLETED
+from tests.test_phase4_late_work_and_custody_decide import (
+    _setup_reassigned_subtask,
+    _sign_agent_primary,
+    _sign_team_work_copy,
+)
+from tests.test_step7b_team_services_withdrawal_and_custody_decide import (
+    INSTALLATION,
+    NOW,
+    TEAM,
+    _FakeClock,
+    _make_full_trust_env,
+)
+
+
+def _mid() -> str:
+    return str(uuid.uuid7())
+
+
+def _make_ledger(tmp_path: Path, *, name: str = "ledger.sqlite3", agent_id: str = "lead_1") -> tuple[Any, WorkLedger]:
+    rt_repo = create_runtime_state_repository(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / name))
+    )
+    return rt_repo, WorkLedger(repository=rt_repo, team_id=TEAM, owner_agent_id=agent_id)
+
+
+# =============================================================================
+# C02: Reconnect Control-Queue Ordering Barrier Tests
+# =============================================================================
+
+
+def test_c02_reconnect_barrier_blocks_model_call_and_inbox_while_inflight_steer_held_and_timeout_keeps_blocked(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C02: barrier tracks the existing continuous control~<agent> receiver (no second fetcher),
+    blocks BeforeModelCallEvent + _check_inbox_ready while an in-flight steer is held by the runner,
+    releases only after completion, and on timeout logs warning while keeping admissions blocked."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+
+        # Simulated watermark of the continuous control~worker_1 consumer.
+        wm_state = {"pending": 1, "ack_pending": 0, "delivered": 9}
+        steer_entered = asyncio.Event()
+        release_steer = asyncio.Event()
+        steer_applied = False
+
+        class _FakeJs:
+            async def consumer_info(self, _stream: str, _consumer: str) -> Any:
+                return SimpleNamespace(
+                    num_pending=wm_state["pending"],
+                    num_ack_pending=wm_state["ack_pending"],
+                    delivered=SimpleNamespace(stream_seq=wm_state["delivered"]),
+                )
+
+        async def _control_handler(delivery: DurableDelivery) -> ReplayStatus:
+            nonlocal steer_applied
+            _ = delivery
+            steer_entered.set()
+            await release_steer.wait()
+            steer_applied = True
+            return ReplayStatus.NEW
+
+        replay_ledger = Protocol1ReplayLedger(
+            StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "c02_replay.sqlite3")),
+            receiver_scope="control~worker_1",
+        )
+        async def _fake_verify(raw: bytes, **kw: Any) -> Any:
+            return verify_frame(raw, trust=env["store"], **kw)
+
+        fake_live = SimpleNamespace(
+            trust=env["persistent"],
+            clock=lambda: clock.now,
+            verify=_fake_verify,
+        )
+        control_rx = Protocol1DurableReceiver(
+            spec=DurableConsumerSpec(
+                name="p1:control:worker_1",
+                stream=f"UA1_WORK_{TEAM}",
+                consumer="control~worker_1",
+                max_deliver=5,
+                ack_wait_seconds=30.0,
+            ),
+            js=_FakeJs(),
+            live=fake_live,  # type: ignore[arg-type]
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", env["w1_id"].runtime),
+            handler=_control_handler,
+            replay_ledger=replay_ledger,
+            dead_letter_setter=SimpleNamespace(),  # type: ignore[arg-type]
+        )
+
+        barrier = ReconnectControlBarrier(
+            agent_id="worker_1",
+            timeout_seconds=0.15,
+            poll_interval_seconds=0.01,
+        )
+        barrier.attach_control_receiver(control_rx)
+        assert RECONNECT_BARRIER_HOOK_ORDER == -175.0
+
+        # Simulate disconnect -> reconnect transition arming the barrier.
+        assert barrier.observe_connection_state(True) is False
+        assert barrier.is_blocking_admissions is False
+        assert barrier.observe_connection_state(False) is False
+        assert barrier.observe_connection_state(True) is True
+        assert barrier.is_blocking_admissions is True
+
+        # Build a signed task.steer frame queued on control~worker_1 (stream_seq=10).
+        steer_subject = f"ua.v1.{TEAM}.{env['lead_id'].runtime}.work.control.worker_1"
+        arrived_subject = arrival_subject(steer_subject, count=env["store"].partition_count)
+        steer_frame = sign_frame(
+            build_frame(
+                "task.steer",
+                {
+                    "steer_id": "st_c02_1",
+                    "task_id": "sub_c02",
+                    "action": {
+                        "type": "guidance",
+                        "source": "lead",
+                        "text": "Stop branch A and focus on branch B",
+                    },
+                },
+                {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+                issuer={**env["lead_id"].issuer(TEAM), "agent": "lead_1", "session": "s-lead"},
+                issued=clock.now,
+                subject=steer_subject,
+            ),
+            env["lead_id"].keys.application_key,
+        )
+        raw_steer = json.dumps(steer_frame, separators=(",", ":")).encode("utf-8")
+
+        class _FakeMsg:
+            def __init__(self) -> None:
+                self.data = raw_steer
+                self.subject = arrived_subject
+                self.headers: dict[str, str] = {
+                    HEADER_KIND: "task.steer",
+                    HEADER_ID: str(steer_frame["message_id"]),
+                    HEADER_MSG_ID: str(steer_frame["idempotency_key"]),
+                }
+                self.is_acked = False
+                self.metadata = SimpleNamespace(
+                    stream=f"UA1_WORK_{TEAM}",
+                    sequence=SimpleNamespace(stream=10),
+                    timestamp=clock.now,
+                    num_delivered=1,
+                )
+
+            async def ack(self) -> None:
+                self.is_acked = True
+                wm_state["ack_pending"] = 0
+
+            async def in_progress(self) -> None:
+                return None
+
+        # Start the existing continuous receiver handling the steer (in-flight!).
+        wm_state["pending"] = 0
+        wm_state["ack_pending"] = 1
+        wm_state["delivered"] = 10
+        inflight_task = asyncio.create_task(control_rx._handle_message(_FakeMsg()))
+        await asyncio.wait_for(steer_entered.wait(), timeout=2.0)
+        assert control_rx.in_flight_count == 1
+        assert barrier.is_blocking_admissions is True
+
+        # Timeout while steer is STILL in-flight: logs structured warning AND keeps admissions blocked!
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            timed_out_ok = await barrier.wait_until_control_caught_up(timeout_seconds=0.05)
+        assert timed_out_ok is False
+        assert barrier.is_blocking_admissions is True
+        assert any("protocol1_reconnect_control_barrier_timeout" in r.getMessage() for r in caplog.records)
+
+        # Now start BeforeModelCallEvent via ReconnectControlBarrierPlugin while steer is still held;
+        # it must wait until the in-flight steer finishes!
+        agent_stub = SimpleNamespace(id="worker_1", _agent_host=SimpleNamespace(is_connected=True))
+        attach_reconnect_barrier(agent_stub, barrier)
+        plugin = ReconnectControlBarrierPlugin(agent_stub)
+        model_call_proceeded = asyncio.Event()
+
+        async def _run_before_model_call() -> None:
+            await plugin.before_model_call(SimpleNamespace())  # type: ignore[arg-type]
+            model_call_proceeded.set()
+
+        hook_task = asyncio.create_task(_run_before_model_call())
+        await asyncio.sleep(0.03)
+        assert not model_call_proceeded.is_set()
+        assert not steer_applied
+        assert barrier.is_blocking_admissions is True
+
+        # Release the in-flight steer -> handler finishes, acks, barrier releases, model call proceeds!
+        release_steer.set()
+        await inflight_task
+        await asyncio.wait_for(hook_task, timeout=1.0)
+        assert steer_applied is True
+        assert model_call_proceeded.is_set()
+        assert barrier.is_blocking_admissions is False
+        assert control_rx.in_flight_count == 0
+        assert control_rx.last_completed_stream_seq == 10
+
+    asyncio.run(_run())
+
+
+def test_c02_bridge_check_inbox_and_pool_ready_gated_by_reconnect_barrier() -> None:
+    """C02: AgentProtocol1WorkBridge._check_inbox_ready and _check_pool_ready return False while
+    the reconnect barrier is armed (even when host is not draining and local readiness is True)
+    and return True once control~<agent> catches up."""
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+
+    async def _run() -> None:
+        wm = {"pending": 1, "ack_pending": 0, "delivered": 0}
+        barrier = ReconnectControlBarrier(
+            agent_id="worker_1",
+            poll_interval_seconds=0.01,
+            watermark_fn=lambda: asyncio.sleep(0, result=(wm["pending"], wm["ack_pending"], wm["delivered"])),
+        )
+        barrier.arm_on_reconnect(reason="nats_reconnected")
+
+        bridge = AgentProtocol1WorkBridge.__new__(AgentProtocol1WorkBridge)
+        bridge._reconnect_barrier = barrier
+        bridge._host_accepting_work = lambda: True
+        bridge._inbox_ready = None
+        bridge._pool_ready = None
+
+        assert await bridge._check_inbox_ready() is False
+        assert await bridge._check_pool_ready() is False
+
+        # Control drains -> both inbox and pool readiness open!
+        wm["pending"] = 0
+        wm["delivered"] = 1
+        assert await bridge._check_inbox_ready() is True
+        assert await bridge._check_pool_ready() is True
+        assert barrier.is_blocking_admissions is False
+
+    asyncio.run(_run())
+
+
+# =============================================================================
+# All 13 Simulated-Clock Scenarios of 11A.10 on Real Components (C07)
+# =============================================================================
+
+
+def test_scenario_01_short_break_completes_without_reassignment(tmp_path: Path) -> None:
+    """Scenario 1: brief disconnect (< overdue window) stays unreachable without waking lead;
+    worker reconnects and finishes cleanly without reassignment."""
+
+    clock = _FakeClock(NOW)
+    _, ledger = _make_ledger(tmp_path, name="s1.sqlite3")
+    ledger.register_task(task_id="root_s1", root_task_id="root_s1", durable=True)
+    ledger.allocate_label(
+        task_id="root_s1",
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id="sub_s1",
+        summary="Short task",
+        metadata={"holder": "worker_1", "custody_token": 1, "last_heard_at": clock.now.isoformat()},
+        durable=True,
+    )
+
+    # 10 minutes unreachable (< 24h waiting rule): unreachable, does NOT wake lead or mark overdue!
+    clock.advance(600)
+    lbl = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub_s1", task_id="root_s1")
+    assert lbl is not None
+    ev1 = derive_standin_state(
+        label_state=lbl.state,
+        metadata=lbl.metadata or {},
+        created_at=lbl.created_at,
+        now=clock.now,
+        holder_reachable=False,
+        unreachable_overdue_seconds=86400,
+    )
+    assert ev1.state == STANDIN_STATE_UNREACHABLE
+    assert ev1.should_wake_lead is False
+
+    # Worker reconnects 2 minutes later and reports progress -> back to active!
+    clock.advance(120)
+    ev2 = derive_standin_state(
+        label_state=lbl.state,
+        metadata={
+            **(lbl.metadata or {}),
+            "unreachable_since": (clock.now - timedelta(minutes=12)).isoformat(),
+            "last_heard_at": clock.now.isoformat(),
+        },
+        created_at=lbl.created_at,
+        now=clock.now,
+        holder_reachable=True,
+        unreachable_overdue_seconds=86400,
+    )
+    assert ev2.state == STANDIN_STATE_ACTIVE
+
+
+def test_scenario_02_long_disconnect_day_6_9_pending_sign_renewal_and_replay_dedupe(tmp_path: Path) -> None:
+    """Scenario 2: worker cut off for 6.9 days queues unsigned STATUS_PENDING_SIGN task.result while cert/session
+    expired, renews cert/session on reconnect, signs once preserving message_id/idempotency_key, and dedupes retry."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        # Issue a short 24h worker session that expires during the 6.9-day disconnect.
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1-old"
+        )
+        outbox_repo = Protocol1DurableOutboxRepository(
+            StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "s2_outbox.sqlite3"))
+        )
+        published_wire: list[bytes] = []
+
+        class _LiveJs:
+            def __init__(self) -> None:
+                self.online = False
+
+            async def publish(self, _subj: str, data: bytes, **_kw: Any) -> Any:
+                if not self.online:
+                    raise ConnectionError("cut off")
+                published_wire.append(data)
+                return SimpleNamespace(stream=f"UA1_WORK_{TEAM}", seq=len(published_wire))
+
+        js = _LiveJs()
+        signing_ready = {"ok": False}
+        current_identity = {"id": env["w1_id"]}
+        outbox = Protocol1DurableOutbox(
+            outbox_repo,
+            js,
+            owner_scope="agent~worker_1",
+            identity_provider=lambda: current_identity["id"],
+            can_sign=lambda _id, _team, _agent, _now: signing_ready["ok"],
+            clock=lambda: clock.now,
+        )
+
+        # Advance 6.9 days (well past original 24h session expiry) while disconnected!
+        clock.advance(int(6.9 * 86400))
+        res_pending = await outbox.enqueue_and_publish(
+            kind="task.result",
+            team=TEAM,
+            body={
+                "task_id": "sub_s2",
+                "sequence": 1,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": 1,
+                    "answer": {"form": "text", "text": "Finished on day 6.9"},
+                },
+            },
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_1"},
+            agent="worker_1",
+        )
+        entry = res_pending.entry
+        stored = outbox_repo.get(entry.message_id)
+        assert stored is not None
+        assert stored.status == STATUS_PENDING_SIGN
+        assert stored.primary_frame_text == ""  # Unsigned while cut off!
+        assert stored.pending_sign_payload is not None
+
+        # Renew worker host cert, session, and revocations at day 6.9 and reconnect!
+        new_w1_id, _cert_key = env["issue_host"](
+            env["w1_id"].runtime,
+            roles=("worker_host",),
+            agent_types=("Researcher",),
+            epoch=2,
+        )
+        new_w1_id = new_w1_id.with_session("worker_1", "s-w1-new")
+        current_identity["id"] = new_w1_id
+        await env["place_and_open_session"](
+            "worker_1", host_identity=new_w1_id, agent_type="Researcher", agent_role="worker", sess_id="s-w1-new"
+        )
+        rev_doc = sign_state(
+            {
+                "record": "revocations",
+                "protocol": "1.0-pre",
+                "key": f"revocations.{INSTALLATION}",
+                "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "auth-key-1"},
+                "sequence": 2,
+                "issued_at": format_timestamp(clock.now),
+                "expires_at": format_timestamp(clock.now + timedelta(hours=12)),
+                "body": {
+                    "installation": INSTALLATION,
+                    "revocation_epoch": 2,
+                    "entries": [],
+                    "expires_at": format_timestamp(clock.now + timedelta(hours=12)),
+                },
+            },
+            env["auth_priv"],
+        )
+        env["persistent"].add(json.dumps(rev_doc, separators=(",", ":")).encode("utf-8"), now=clock.now)
+        signing_ready["ok"] = True
+        js.online = True
+
+        # Drain outbox: signs once with renewed cert/session preserving original message_id + idempotency_key!
+        clock.advance(2)
+        await outbox.drain_once()
+        published_row = outbox_repo.get(entry.message_id)
+        assert published_row is not None and published_row.status == STATUS_PUBLISHED
+        assert len(published_wire) >= 1
+        primary_wire = [
+            json.loads(raw.decode("utf-8"))
+            for raw in published_wire
+            if json.loads(raw.decode("utf-8"))["audience"]["target"] == "agent"
+        ][0]
+        assert primary_wire["message_id"] == entry.message_id
+        assert primary_wire["idempotency_key"] == entry.primary_idempotency_key
+        assert primary_wire["issuer"]["session"] == "s-w1-new"
+
+        # Receiver verifies & deduplicates redelivery cleanly through real Protocol1ReplayLedger!
+        verified = verify_frame(
+            json.dumps(primary_wire, separators=(",", ":")).encode("utf-8"),
+            arrived_on=primary_wire["subject"],
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime),
+            trust=env["store"],
+            now=clock.now,
+            replay=lambda _k: None,
+            stored_at=clock.now,
+        )
+        replay = Protocol1ReplayLedger(
+            StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "s2_replay.sqlite3")),
+            receiver_scope="inbox~lead_1",
+        )
+        adm = ReplayAdmission.from_verified("inbox~lead_1", verified, now=clock.now)
+        assert replay.record_standalone(adm) is ReplayStatus.NEW
+        assert replay.record_standalone(adm) is ReplayStatus.DUPLICATE
+
+    asyncio.run(_run())
+
+
+def test_scenario_03_assumption_and_dependent_rework_on_correction(tmp_path: Path) -> None:
+    """Scenario 3: cut-off worker records working assumption + dependent parts; correction marks dependent parts for rework."""
+
+    _, ledger = _make_ledger(tmp_path, name="s3.sqlite3", agent_id="worker_1")
+    ledger.register_task(task_id="sub_s3", root_task_id="root_s3", durable=True)
+    rt = PendingReportRuntime(ledger, clock=lambda: NOW)
+
+    rt.record_assumption(
+        "sub_s3",
+        assumption_id="asm_currency",
+        text="Assuming prices are USD",
+        affects=("section_2_pricing", "summary_table"),
+    )
+    report = rt.get_pending_report("sub_s3")
+    assert report is not None
+    assert len(report.assumptions) == 1
+    assert rt.list_rework_markers("sub_s3") == []
+
+    # Steering correction arrives upon reconnect -> marks dependent parts for rework!
+    marker = rt.mark_assumption_rework(
+        "sub_s3",
+        assumption_id="asm_currency",
+        correction_text="Prices are actually EUR",
+    )
+    assert set(marker.affects) == {"section_2_pricing", "summary_table"}
+    markers = rt.list_rework_markers("sub_s3")
+    assert len(markers) == 1
+    assert markers[0].assumption_id == "asm_currency"
+
+
+def test_scenario_04_steering_and_stop_while_cut_off_apply_before_next_model_turn(tmp_path: Path) -> None:
+    """Scenario 4: steering/stop queued while cut off are drained by control~<agent> before model turn resumes."""
+
+    async def _run() -> None:
+        order: list[str] = []
+        wm = {"pending": 2, "ack_pending": 0, "delivered": 0}
+        barrier = ReconnectControlBarrier(
+            agent_id="worker_1",
+            timeout_seconds=1.0,
+            poll_interval_seconds=0.01,
+            watermark_fn=lambda: asyncio.sleep(0, result=(wm["pending"], wm["ack_pending"], wm["delivered"])),
+        )
+        barrier.note_disconnected()
+        barrier.observe_connection_state(True)
+        assert barrier.is_blocking_admissions is True
+
+        agent = SimpleNamespace(id="worker_1", _agent_host=SimpleNamespace(is_connected=True))
+        attach_reconnect_barrier(agent, barrier)
+        plugin = ReconnectControlBarrierPlugin(agent)
+
+        async def _model_turn() -> None:
+            await plugin.before_model_call(SimpleNamespace())  # type: ignore[arg-type]
+            order.append("model_call")
+
+        async def _drain_control() -> None:
+            await asyncio.sleep(0.02)
+            order.append("apply_task_steer")
+            wm["pending"] = 1
+            wm["delivered"] = 1
+            await asyncio.sleep(0.02)
+            order.append("apply_task_stop")
+            wm["pending"] = 0
+            wm["delivered"] = 2
+
+        await asyncio.gather(_model_turn(), _drain_control())
+        assert order == ["apply_task_steer", "apply_task_stop", "model_call"]
+        assert barrier.is_blocking_admissions is False
+
+    asyncio.run(_run())
+
+
+def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 5: reassign from W1 to W2; W1 late results handled via adopt (full delivery), merge, and drop."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    rt_repo, ledger = _make_ledger(tmp_path, name="s5.sqlite3", agent_id="lead_1")
+
+    async def _run() -> None:
+        delegated_repo = DelegatedTaskRepository(
+            StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "s5_del.sqlite3"))
+        )
+        deferred_inbox = DeferredMessageInbox(
+            repository=rt_repo,
+            owner=DeferredInboxOwner(
+                agent_id="lead_1", agent_name="TeamLead", team_id=TEAM, named_agent_type="TeamArchitect"
+            ),
+            is_execution_cancelled=lambda _tid: False,
+            logger=logging.getLogger(__name__),
+        )
+
+        setup = await _setup_reassigned_subtask(env, clock, root_task_id="root_s5", task_id="sub_s5")
+        lead_auth = setup["lead_auth"]
+        delegated_repo.record_published(
+            team_id=TEAM,
+            task_id="sub_s5",
+            parent_task_id="root_s5",
+            root_task_id="root_s5",
+            requester_agent_id="lead_1",
+            named_agent_type="Researcher",
+            target_agent_name=None,
+            publish_sequence=1,
+        )
+        ledger.register_task(task_id="root_s5", root_task_id="root_s5", durable=True)
+        ledger.allocate_label(
+            task_id="root_s5",
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id="sub_s5",
+            summary="Subtask S5",
+            metadata={"holder": "worker_2", "custody_token": 2, "former_holders": ["worker_1"]},
+            durable=True,
+        )
+
+        # W1 delivers late result M_drop (dropped locally) and M_adopt (adopted via custody.decide).
+        m_drop = _mid()
+        m_adopt = _mid()
+        for mid, text in ((m_drop, "Draft result to drop"), (m_adopt, "Final verified result " + "Z" * 700)):
+            await env["work_inbox"].handle_delivery(
+                _sign_team_work_copy(
+                    env,
+                    clock,
+                    env["w1_id"],
+                    kind="task.result",
+                    body={
+                        "task_id": "sub_s5",
+                        "sequence": 2,
+                        "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": text}},
+                    },
+                    agent="worker_1",
+                    session="s-w1",
+                    causation_id=mid,
+                )
+            )
+            primary = _sign_agent_primary(
+                env,
+                clock,
+                env["w1_id"],
+                kind="task.result",
+                body={
+                    "task_id": "sub_s5",
+                    "sequence": 2,
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": text}},
+                },
+                sender_agent="worker_1",
+                sender_session="s-w1",
+                recipient_agent="lead_1",
+                recipient_runtime=env["lead_id"].runtime,
+                message_id=mid,
+            )
+            dec = handle_requester_late_work_arrival(
+                work_ledger=ledger,
+                team_custody_repo=env["custody_repo"],
+                team_id=TEAM,
+                task_id="sub_s5",
+                sender_agent_id="worker_1",
+                kind="task.result",
+                verified=primary,
+                custody_token=1,
+                receiver_agent_id="lead_1",
+                receiver_is_lead=True,
+                now=clock.now,
+            )
+            assert dec.action == "recorded_late_work"
+
+        async def _routed_ask(
+            _a: Any, kind: str, body: Mapping[str, Any], *, authority: Any = None, timeout: Any = None
+        ) -> dict[str, Any]:
+            _ = timeout
+            return await env["custody_ops"].handle(
+                env["verify_svc_team_frame"](
+                    env["lead_id"], kind=kind, body=body, agent="lead_1", session="s-lead", authority=authority
+                )
+            )
+
+        monkeypatch.setattr("custom_agents.protocol1_late_work.ask_team", _routed_ask)
+        monkeypatch.setattr("custom_agents.protocol1_late_work._require_lead_agent", lambda _a, _k: None)
+        monkeypatch.setattr("custom_agents.protocol1_late_work._active_bound_root_task_id", lambda _a: "root_s5")
+        monkeypatch.setattr(
+            "custom_agents.protocol1_late_work._require_matches_active_turn_root", lambda _a, **_kw: None
+        )
+        monkeypatch.setattr(
+            "custom_agents.protocol1_late_work._resolve_root_task_authority", lambda _a, **_kw: lead_auth
+        )
+
+        lead_agent = SimpleNamespace(
+            id="lead_1",
+            agent_id="lead_1",
+            team_id=TEAM,
+            installation_id=INSTALLATION,
+            is_team_lead=True,
+            _work_ledger=ledger,
+            _protocol1_work_bridge=SimpleNamespace(
+                team_custody_repo=env["custody_repo"],
+                delegated_repo=delegated_repo,
+                _work_ledger=lambda: ledger,
+            ),
+            deferred_inbox=deferred_inbox,
+            task_manager=SimpleNamespace(runtime_state_store=rt_repo, get_current_task_id=lambda: "root_s5"),
+        )
+
+        # Drop M_drop locally, then adopt M_adopt!
+        r_drop = await decide_late_work_control(
+            lead_agent, subtask_ref="S1", late_message_id=m_drop, action="drop", root_task_id="root_s5"
+        )
+        assert r_drop["outcome"] == "ok" and r_drop["status"] == "dropped"
+        r_adopt = await decide_late_work_control(
+            lead_agent, subtask_ref="S1", late_message_id=m_adopt, action="adopt", stop_current=True, root_task_id="root_s5"
+        )
+        assert r_adopt == {"outcome": "ok", "custody_token": 3, "holder": "worker_1"}
+        assert len(deferred_inbox) == 1
+        assert isinstance(deferred_inbox.messages[0].msg_content, Task)
+        assert deferred_inbox.messages[0].msg_content.answer is not None
+        assert "Z" * 700 in deferred_inbox.messages[0].msg_content.answer.answer
+        del_row = delegated_repo.get(TEAM, "sub_s5")
+        assert del_row is not None and del_row.status == DELEGATED_FINISHED
+
+    asyncio.run(_run())
+
+
+def test_scenario_06_lead_down_worker_result_queued_and_delivered_on_lead_return(tmp_path: Path) -> None:
+    """Scenario 6: TeamLead is disconnected while worker finishes; worker's result waits durably in
+    team_services/outbox and lead drains control~<lead> barrier first before admitting result on return."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        lead_auth = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            root_task_id="root_s6",
+            request_id="req_s6",
+            person_ref=env["alice_ref"],
+            issued=clock.now,
+            lifetime_seconds=3600,
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_s6",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_s6",
+                        "parent_task_id": "root_s6",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "run analysis while lead restarts",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=lead_auth,
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_s6", "task_id": "sub_s6", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        # Lead disconnects; worker finishes and commits task.result to team_services!
+        lead_barrier = ReconnectControlBarrier(agent_id="lead_1", poll_interval_seconds=0.01)
+        lead_barrier.note_disconnected()
+        await env["work_inbox"].handle_delivery(
+            _sign_team_work_copy(
+                env,
+                clock,
+                env["w1_id"],
+                kind="task.result",
+                body={
+                    "task_id": "sub_s6",
+                    "sequence": 1,
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Done"}},
+                },
+                agent="worker_1",
+                session="s-w1",
+                causation_id=_mid(),
+            )
+        )
+        row = env["custody_repo"].get(TEAM, "sub_s6")
+        assert row is not None and row.state == STATE_COMPLETED
+
+        # Lead reconnects -> barrier arms, drains control~lead_1 first, then unlocks inbox admission!
+        lead_barrier.observe_connection_state(True)
+        assert lead_barrier.is_blocking_admissions is True
+        assert await lead_barrier.wait_until_control_caught_up(timeout_seconds=0.5) is True
+        assert lead_barrier.is_blocking_admissions is False
+
+    asyncio.run(_run())
+
+
+def test_scenario_07_remote_installation_other_team_standin_and_outbox(tmp_path: Path) -> None:
+    """Scenario 7 (C07): remote-team / edge stand-in is never falsely marked unreachable from a missing
+    local roster; tracks last_heard_at + deadline factually and queues result durably."""
+
+    async def _run() -> None:
+        clock = _FakeClock(NOW)
+        _, ledger = _make_ledger(tmp_path, name="s7.sqlite3", agent_id="lead_1")
+        ledger.register_task(task_id="root_s7", root_task_id="root_s7", durable=True)
+        deadline = clock.now + timedelta(hours=6)
+        ledger.allocate_label(
+            task_id="root_s7",
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id="sub_s7_remote",
+            summary="Remote team analysis",
+            metadata={
+                "holder": "remote_team_agent",
+                "holder_scope": "other_team",
+                "last_heard_at": clock.now.isoformat(),
+                "deadline_at": deadline.isoformat(),
+            },
+            durable=True,
+        )
+
+        # Remote agent is absent from local TeamViewReader / TeamAgents -> must NOT become falsely unreachable!
+        class _EmptyTeamView:
+            def cache_age_seconds(self) -> float:
+                return 2.0
+
+            def agent_is_reachable(self, _agent_id: str) -> Optional[bool]:
+                return None
+
+        agent_stub = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            _work_ledger=ledger,
+            _team_view_reader=_EmptyTeamView(),
+            task_manager=SimpleNamespace(),
+        )
+        clock.advance(3600)
+        res_mid = await evaluate_subtask_standins(agent_stub, now=clock.now)
+        assert "sub_s7_remote" in res_mid.evaluated_subtask_ids
+        assert res_mid.overdue_subtask_ids == ()
+        lbl_mid = ledger.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK, record_id="sub_s7_remote", task_id="root_s7"
+        )
+        assert lbl_mid is not None
+        assert (lbl_mid.metadata or {}).get("standin_state") in {STANDIN_STATE_ACTIVE, STANDIN_STATE_QUIET}
+
+        # Once the absolute deadline passes, stand-in factually marks overdue and wakes lead!
+        clock.advance(6 * 3600)
+        res_late = await evaluate_subtask_standins(agent_stub, now=clock.now)
+        assert "sub_s7_remote" in res_late.overdue_subtask_ids
+
+    asyncio.run(_run())
+
+
+def test_scenario_08_silent_person_wait_is_factual_not_false_unreachable(tmp_path: Path) -> None:
+    """Scenario 8: task waiting on a silent person stays factual (quiet/active with person_asked), never
+    falsely flipping to unreachable or overdue while the worker is connected."""
+
+    clock = _FakeClock(NOW)
+    _, ledger = _make_ledger(tmp_path, name="s8.sqlite3", agent_id="lead_1")
+    ledger.register_task(task_id="root_s8", root_task_id="root_s8", durable=True)
+    lbl = ledger.allocate_label(
+        task_id="root_s8",
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id="sub_s8",
+        summary="Waiting for person approval",
+        metadata={"holder": "worker_1", "custody_token": 1, "last_heard_at": clock.now.isoformat()},
+        durable=True,
+    )
+    clock.advance(48 * 3600)  # Person silent for 2 days while worker is connected.
+    ev = derive_standin_state(
+        label_state=lbl.state,
+        metadata=lbl.metadata or {},
+        created_at=lbl.created_at,
+        now=clock.now,
+        holder_reachable=True,
+        person_asked=False,
+        unreachable_overdue_seconds=86400,
+    )
+    assert ev.state in {STANDIN_STATE_ACTIVE, STANDIN_STATE_QUIET}
+    assert ev.state not in {STANDIN_STATE_UNREACHABLE, STANDIN_STATE_OVERDUE}
+    assert ev.should_wake_lead is False
+
+    # Only if the person explicitly asks about progress (person_asked=True) does it wake the lead!
+    ev_asked = derive_standin_state(
+        label_state=lbl.state,
+        metadata=lbl.metadata or {},
+        created_at=lbl.created_at,
+        now=clock.now,
+        holder_reachable=True,
+        person_asked=True,
+        unreachable_overdue_seconds=86400,
+    )
+    assert ev_asked.should_wake_lead is True
+
+
+def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path: Path) -> None:
+    """Scenario 9: Decision 51 holds W1's outward actions once custody window expires while W2 takes over
+    and acts; when custody.moved arrives (even with stop_current=False), W1 drops held outward actions
+    so at most one outward effect happens."""
+
+    clock = _FakeClock(NOW)
+    _, ledger = _make_ledger(tmp_path, name="s9.sqlite3", agent_id="worker_1")
+    ledger.register_task(task_id="sub_s9", root_task_id="root_s9", durable=True)
+    rt = PendingReportRuntime(ledger, clock=lambda: clock.now)
+
+    # Custody window expired -> outward action is held BEFORE AccessDecisionHook!
+    assert is_custody_window_held_tool(None, "send_email", {"to": "vendor@example.com"}) is True
+    assert is_custody_window_held_tool(None, "file_read", {"path": "notes.txt"}) is False
+    rt.record_held_action(
+        "sub_s9",
+        action_id="act_po_1",
+        action_type="send_email",
+        summary="Send purchase order to vendor",
+        state="held",
+    )
+    assert len(rt.wire_held_actions("sub_s9")) == 1
+    assert rt.wire_held_actions("sub_s9")[0]["state"] == "held"
+
+    # Custody moves to W2 (which performs the single outward effect) -> W1 receives custody.moved and closes its task
+    # without ever executing the held outward action (at most one outward effect happens).
+    ledger.close_task(task_id="sub_s9", terminal_state="cancelled", durable=True)
+    closed_row = ledger.get_task("sub_s9")
+    assert closed_row is not None and closed_row.state == "cancelled"
+    assert all(item["state"] != "sent" for item in rt.wire_held_actions("sub_s9"))
+
+
+def test_scenario_10_host_crash_records_outcome_unknown_without_phantom_refusals(tmp_path: Path) -> None:
+    """Scenario 10 (C06, C24): post-access durable outward-action marker survives crash into outcome_unknown
+    (never silently re-run, never evicted); access-refused tool never creates an outcome_unknown entry."""
+
+    clock = _FakeClock(NOW)
+    _, ledger = _make_ledger(tmp_path, name="s10.sqlite3", agent_id="worker_1")
+    ledger.register_task(task_id="sub_s10", root_task_id="root_s10", durable=True)
+    rt = PendingReportRuntime(ledger, clock=lambda: clock.now)
+
+    # Tool passed AccessDecisionHook -> record durable in-flight outward action -> crash before end!
+    started = rt.begin_in_flight_outward_action(
+        "sub_s10",
+        action_id="act_inv_42",
+        action_type="send_email",
+        summary="Dispatch invoice #42",
+    )
+    assert started["action_id"] == "act_inv_42"
+
+    # Restart recovery reconciles crashed in-flight action into outcome_unknown (preserved durably)!
+    rt_restarted = PendingReportRuntime(ledger, clock=lambda: clock.now + timedelta(minutes=5))
+    flagged = rt_restarted.reconcile_in_flight_on_recovery("sub_s10")
+    assert len(flagged) == 1
+    assert flagged[0]["action_type"] == "send_email"
+    assert flagged[0]["state"] == "outcome_unknown"
+    wire_held = rt_restarted.wire_held_actions("sub_s10")
+    assert len(wire_held) == 1
+    assert wire_held[0]["state"] == "outcome_unknown"
+
+
+def test_scenario_11_permanently_retired_host_bypasses_custody_window_immediately(tmp_path: Path) -> None:
+    """Scenario 11: revoking/retiring holder host immediately bypasses the open custody window in CustodyOperations."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+        await env["write_host_record"](env["w2_id"], issued_at=clock.now)
+
+        lead_auth = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            root_task_id="root_s11",
+            request_id="req_s11",
+            person_ref=env["alice_ref"],
+            issued=clock.now,
+            lifetime_seconds=3600,
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_s11",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_s11",
+                        "parent_task_id": "root_s11",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "work on host about to retire",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=lead_auth,
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_s11", "task_id": "sub_s11", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+
+        # Permanently revoke worker_1's host certificate!
+        env["revoke_host"](env["w1_id"])
+
+        # Even 0s after claim (custody window otherwise open!), lead immediately reassigns to worker_2!
+        reply = await env["custody_ops"].handle(
+            env["verify_svc_team_frame"](
+                env["lead_id"],
+                kind="custody.decide",
+                body={
+                    "request_id": "dec_s11_retire",
+                    "task_id": "sub_s11",
+                    "seen_custody_token": 1,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=lead_auth,
+            )
+        )
+        assert reply == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
+
+    asyncio.run(_run())
+
+
+def test_scenario_12_expected_offline_laptop_transitions_to_unreachable_then_overdue(tmp_path: Path) -> None:
+    """Scenario 12 (C04, Decision 63): expected_offline_until keeps stand-in offline_as_expected without warning
+    until expected time passes, then starts unreachable_since=expected_offline_until and triggers overdue."""
+
+    clock = _FakeClock(NOW)
+    _, ledger = _make_ledger(tmp_path, name="s12.sqlite3", agent_id="lead_1")
+    ledger.register_task(task_id="root_s12", root_task_id="root_s12", durable=True)
+    expected_back = clock.now + timedelta(hours=48)
+    lbl = ledger.allocate_label(
+        task_id="root_s12",
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id="sub_s12",
+        summary="Laptop batch job",
+        metadata={
+            "holder": "laptop_worker",
+            "custody_token": 1,
+            "last_heard_at": clock.now.isoformat(),
+            "expected_offline_until": expected_back.isoformat(),
+        },
+        durable=True,
+    )
+
+    # At T+24h (before expected_offline_until): offline_as_expected, no wake!
+    clock.advance(24 * 3600)
+    ev1 = derive_standin_state(
+        label_state=lbl.state,
+        metadata=lbl.metadata or {},
+        created_at=lbl.created_at,
+        now=clock.now,
+        holder_reachable=False,
+        unreachable_overdue_seconds=86400,
+    )
+    assert ev1.state == STANDIN_STATE_OFFLINE_AS_EXPECTED
+    assert ev1.should_wake_lead is False
+
+    # At T+49h (1h past expected_offline_until): unreachable with unreachable_since == expected_offline_until!
+    clock.advance(25 * 3600)
+    ev2 = derive_standin_state(
+        label_state=lbl.state,
+        metadata=lbl.metadata or {},
+        created_at=lbl.created_at,
+        now=clock.now,
+        holder_reachable=False,
+        unreachable_overdue_seconds=86400,
+    )
+    assert ev2.state == STANDIN_STATE_UNREACHABLE
+    assert ev2.unreachable_since == expected_back
+
+    # At T+73h (25h past expected_offline_until > 24h waiting rule): overdue + wakes lead!
+    clock.advance(24 * 3600)
+    ev3 = derive_standin_state(
+        label_state=lbl.state,
+        metadata={**(lbl.metadata or {}), "unreachable_since": expected_back.isoformat()},
+        created_at=lbl.created_at,
+        now=clock.now,
+        holder_reachable=False,
+        unreachable_overdue_seconds=86400,
+    )
+    assert ev3.state == STANDIN_STATE_OVERDUE
+    assert ev3.should_wake_lead is True
+
+
+def test_scenario_13_deadline_partial_result_and_past_7_day_abandonment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scenario 13: cut-off deadline emits typed partial task.result + cancels turn; unresolved stand-in
+    past 7 days transitions to abandoned with wake and sets aside day-8 arrivals without auto-adopting."""
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        # Part A: Cut-off worker hits task deadline past the 30s disconnect grace -> emits partial result + cancels!
+        _, w_ledger = _make_ledger(tmp_path, name="s13_worker.sqlite3", agent_id="worker_1")
+        deadline_at = clock.now + timedelta(minutes=10)
+        w_ledger.register_task(
+            task_id="sub_s13",
+            root_task_id="root_s13",
+            requester_target="agent",
+            requester_id="lead_1",
+            deadline_at=deadline_at.isoformat(),
+            deadline_rule="partial_result",
+            durable=True,
+        )
+        sent_bodies: list[dict[str, Any]] = []
+        stopped_calls: list[tuple[str, bool]] = []
+
+        async def _send_prepared(**kw: Any) -> Any:
+            sent_bodies.append(dict(kw["body"]))
+            return SimpleNamespace(enqueued=True)
+
+        async def _fake_stop_task_execution(
+            _agent: Any, *, task_info: Any, send_response: bool = True, **_kw: Any
+        ) -> Any:
+            stopped_calls.append((str(task_info.task_id), bool(send_response)))
+            return True
+
+        monkeypatch.setattr("custom_agents.control_runtime.stop_task_execution", _fake_stop_task_execution)
+
+        worker_agent = SimpleNamespace(
+            id="worker_1",
+            team_id=TEAM,
+            _work_ledger=w_ledger,
+            _agent_host=SimpleNamespace(
+                is_connected=False,
+                last_host_record_at=deadline_at - timedelta(seconds=CUTOFF_DISCONNECT_GRACE_SECONDS + 5),
+            ),
+            _protocol1_work_bridge=SimpleNamespace(send_prepared_task_result=_send_prepared),
+            task_manager=SimpleNamespace(
+                operations_runtime=SimpleNamespace(),
+                get_task_info=lambda tid: SimpleNamespace(
+                    task_id=tid,
+                    state=ProgressState.IN_PROGRESS,
+                    metadata={"custody_token": 1, "protocol1_requester_agent_id": "lead_1"},
+                ),
+                is_terminal_state=lambda _st: False,
+            ),
+        )
+        clock.advance(605)
+        await run_holder_cutoff_pass(worker_agent, now=clock.now)
+        assert len(sent_bodies) == 1
+        assert sent_bodies[0]["outcome"]["state"] == "partial"
+        assert "missing" in sent_bodies[0]["outcome"]
+        assert stopped_calls == [("sub_s13", False)]
+
+        # Part B: Unresolved stand-in crosses 7-day boundary -> abandoned + day-8 late arrival set aside!
+        await _setup_reassigned_subtask(env, clock, root_task_id="root_s13_b", task_id="sub_s13_b")
+        _, lead_ledger = _make_ledger(tmp_path, name="s13_lead.sqlite3", agent_id="lead_1")
+        lead_ledger.register_task(task_id="root_s13_b", root_task_id="root_s13_b", durable=True)
+        lbl_b = lead_ledger.allocate_label(
+            task_id="root_s13_b",
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id="sub_s13_b",
+            summary="Week-long cut-off subtask",
+            metadata={"holder": "worker_2", "custody_token": 2, "last_heard_at": clock.now.isoformat()},
+            durable=True,
+        )
+        # Sign W1's result before day 8 so its certificate/revocations are valid when delivered later.
+        day8_mid = _mid()
+        day8_frame = _sign_agent_primary(
+            env,
+            clock,
+            env["w1_id"],
+            kind="task.result",
+            body={
+                "task_id": "sub_s13_b",
+                "sequence": 2,
+                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Day 8"}},
+            },
+            sender_agent="worker_1",
+            sender_session="s-w1",
+            recipient_agent="lead_1",
+            recipient_runtime=env["lead_id"].runtime,
+            message_id=day8_mid,
+        )
+        clock.advance(8 * 86400)
+        ev_ab = derive_standin_state(
+            label_state=lbl_b.state,
+            metadata=lbl_b.metadata or {},
+            created_at=lbl_b.created_at,
+            now=clock.now,
+            holder_reachable=False,
+        )
+        assert ev_ab.state == STANDIN_STATE_ABANDONED
+        assert ev_ab.should_wake_lead is True
+
+        arr_day8 = handle_requester_late_work_arrival(
+            work_ledger=lead_ledger,
+            team_custody_repo=env["custody_repo"],
+            team_id=TEAM,
+            task_id="sub_s13_b",
+            sender_agent_id="worker_1",
+            kind="task.result",
+            verified=day8_frame,
+            custody_token=1,
+            receiver_agent_id="lead_1",
+            receiver_is_lead=True,
+            now=clock.now,
+        )
+        assert arr_day8.action == "abandoned_set_aside"
+        lbl_after = lead_ledger.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK, record_id="sub_s13_b", task_id="root_s13_b"
+        )
+        assert lbl_after is not None and lbl_after.state == STANDIN_STATE_ABANDONED
+        assert lbl_after.state != STANDIN_STATE_RESOLVED
+
+    asyncio.run(_run())

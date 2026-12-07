@@ -428,6 +428,8 @@ class AgentProcessHost:
                 on_credential=self._on_credential_changed,
             )
             self.host.on_other_contract(self._other_contract)
+            if self.adapter is not None and hasattr(self.adapter, "add_reconnect_callback"):
+                self.adapter.add_reconnect_callback(self._arm_hosted_reconnect_barriers)
             self._task = self.loop.create_task(self._run(), name="agent_process_host")
 
     def attach(
@@ -1053,6 +1055,16 @@ class AgentProcessHost:
             return None
         raw = getattr(msg_host, "last_host_record_at", None)
         return raw if isinstance(raw, datetime) else None
+
+    def _arm_hosted_reconnect_barriers(self) -> None:
+        """Arm every hosted agent's reconnect control-queue barrier on NATS reconnect (A4, C02)."""
+
+        from custom_agents.protocol1_reconnect_barrier import get_reconnect_barrier
+
+        for hosted in tuple(self.agents.values()):
+            barrier = get_reconnect_barrier(hosted.agent, create=False)
+            if barrier is not None:
+                barrier.arm_on_reconnect(reason="nats_reconnected")
 
     @property
     def is_connected(self) -> bool:

@@ -218,6 +218,46 @@ def record_former_holder_in_tx(
     return int(cursor.rowcount or 0) == 1
 
 
+def former_holder_lost_reason_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    task_id: str,
+    agent_id: str,
+    outcome_custody_token: Optional[int] = None,
+    for_update: bool = False,
+) -> Optional[str]:
+    """Return the recorded ``lost_reason`` iff ``agent_id`` previously held confirmed custody, else None."""
+
+    cleaned_agent = str(agent_id or "").strip()
+    if not cleaned_agent:
+        return None
+    p = dialect.bind
+    suffix = " FOR UPDATE" if for_update and dialect == POSTGRES else ""
+    if outcome_custody_token is not None:
+        row = conn.execute(
+            f"""SELECT lost_reason FROM {TEAM_FORMER_HOLDERS_TABLE}
+                WHERE team_id = {p}
+                  AND task_id = {p}
+                  AND holder_agent_id = {p}
+                  AND custody_token = {p}
+                LIMIT 1{suffix}""",
+            (team_id, task_id, cleaned_agent, int(outcome_custody_token)),
+        ).fetchone()
+        return None if row is None else str(row[0])
+    row = conn.execute(
+        f"""SELECT lost_reason FROM {TEAM_FORMER_HOLDERS_TABLE}
+            WHERE team_id = {p}
+              AND task_id = {p}
+              AND holder_agent_id = {p}
+            ORDER BY custody_token DESC
+            LIMIT 1{suffix}""",
+        (team_id, task_id, cleaned_agent),
+    ).fetchone()
+    return None if row is None else str(row[0])
+
+
 def is_former_holder_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -230,31 +270,18 @@ def is_former_holder_in_tx(
 ) -> bool:
     """Return True iff ``agent_id`` previously held confirmed custody (matching ``outcome_custody_token`` when given)."""
 
-    cleaned_agent = str(agent_id or "").strip()
-    if not cleaned_agent:
-        return False
-    p = dialect.bind
-    suffix = " FOR UPDATE" if for_update and dialect == POSTGRES else ""
-    if outcome_custody_token is not None:
-        row = conn.execute(
-            f"""SELECT 1 FROM {TEAM_FORMER_HOLDERS_TABLE}
-                WHERE team_id = {p}
-                  AND task_id = {p}
-                  AND holder_agent_id = {p}
-                  AND custody_token = {p}
-                LIMIT 1{suffix}""",
-            (team_id, task_id, cleaned_agent, int(outcome_custody_token)),
-        ).fetchone()
-        return row is not None
-    row = conn.execute(
-        f"""SELECT 1 FROM {TEAM_FORMER_HOLDERS_TABLE}
-            WHERE team_id = {p}
-              AND task_id = {p}
-              AND holder_agent_id = {p}
-            LIMIT 1{suffix}""",
-        (team_id, task_id, cleaned_agent),
-    ).fetchone()
-    return row is not None
+    return (
+        former_holder_lost_reason_in_tx(
+            conn,
+            dialect,
+            team_id=team_id,
+            task_id=task_id,
+            agent_id=agent_id,
+            outcome_custody_token=outcome_custody_token,
+            for_update=for_update,
+        )
+        is not None
+    )
 
 
 def list_former_holders_in_tx(
@@ -459,6 +486,7 @@ __all__ = [
     "TEAM_FORMER_HOLDERS_TABLE",
     "TEAM_LATE_WORK_TABLE",
     "ensure_team_late_work_schema",
+    "former_holder_lost_reason_in_tx",
     "insert_late_work_in_tx",
     "is_former_holder_in_tx",
     "list_former_holders_in_tx",

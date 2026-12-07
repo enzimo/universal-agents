@@ -1224,15 +1224,13 @@ class CustodyOperations:
                 },
             )
 
-        def _build_edge_result(
+        def _build_requester_result(
             updated_row: TeamTaskCustodyRecord,
             late_rec: LateWorkRecord,
         ) -> Optional[NewDurableOutboxEntry]:
-            if (
-                updated_row.requester_target != "edge"
-                or not updated_row.requester_id
-                or not updated_row.delivery_ref
-            ):
+            if updated_row.requester_target not in {"edge", "agent"} or not updated_row.requester_id:
+                return None
+            if updated_row.requester_target == "edge" and not updated_row.delivery_ref:
                 return None
             late_body = late_rec.body
             raw_outcome = late_body.get("outcome")
@@ -1244,8 +1242,11 @@ class CustodyOperations:
                 "task_id": updated_row.task_id,
                 "sequence": max(1, int(updated_row.custody_sequence)),
                 "outcome": outcome_copy,
-                "delivery_ref": updated_row.delivery_ref,
             }
+            if isinstance(late_body.get("summary"), str) and late_body["summary"].strip():
+                result_body["summary"] = late_body["summary"]
+            if updated_row.requester_target == "edge" and updated_row.delivery_ref:
+                result_body["delivery_ref"] = updated_row.delivery_ref
             if updated_row.conversation_id:
                 result_body["conversation_id"] = updated_row.conversation_id
             return outbox.prepare_entry(
@@ -1255,12 +1256,13 @@ class CustodyOperations:
                 audience={
                     "installation": installation,
                     "team": self._team_id,
-                    "target": "edge",
+                    "target": updated_row.requester_target,
                     "id": updated_row.requester_id,
                 },
                 correlation={
                     "task_id": updated_row.task_id,
                     "adopted_late_message_id": late_rec.message_id,
+                    "adopted_former_holder": late_rec.former_holder_agent_id,
                 },
             )
 
@@ -1277,7 +1279,7 @@ class CustodyOperations:
                 command_outcome=outcome,
                 build_stop_current_outbox=_build_stop_current,
                 build_moved_current_outbox=_build_moved_current,
-                build_edge_result_outbox=_build_edge_result,
+                build_requester_result_outbox=_build_requester_result,
             )
         except OutcomeAlreadyStored as already:
             return already.reply

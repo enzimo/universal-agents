@@ -787,18 +787,20 @@ class DecodedDelegatedTaskResult:
     steering_seen: Optional[str] = None
 
 
-def decode_delegated_task_result(
-    verified: VerifiedFrame,
+def decode_task_result_body_to_envelope(
+    body: Mapping[str, Any],
     *,
+    message_id: str,
+    idempotency_key: str,
+    sender_agent_id: str,
+    sender_runtime_id: str,
     receiver_agent_id: str,
+    issued_at: Any,
     answer_text_override: Optional[str] = None,
     attachments: Sequence[UserTaskAttachment] = (),
 ) -> DecodedDelegatedTaskResult:
-    """Decode a worker ``task.result`` frame into an internal ``Task(RESPONSE)`` envelope."""
+    """Decode a validated ``task.result`` wire body into an internal ``Task(RESPONSE)`` envelope (shared with C34)."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise FrameRefused("invalid_body", "task.result body must be an object", at="/body")
     outcome = body.get("outcome")
     if not isinstance(outcome, Mapping):
         raise FrameRefused("invalid_body", "task.result requires outcome object", at="/body/outcome")
@@ -884,11 +886,8 @@ def decode_delegated_task_result(
     )
     decoded_attachments = list(attachments) if attachments else decode_protocol1_attachments(artifact_refs)
 
-    issuer_agent = verified.frame.issuer.agent
-    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
-    sender_id = sender_agent_id or verified.frame.issuer.runtime
-    raw_issued = verified.frame.issued_at
-    timestamp = raw_issued if isinstance(raw_issued, str) else format_timestamp(raw_issued)
+    sender_id = sender_agent_id or sender_runtime_id
+    timestamp = issued_at if isinstance(issued_at, str) else format_timestamp(issued_at)
 
     task = Task(
         task_id=task_id,
@@ -903,8 +902,8 @@ def decode_delegated_task_result(
     envelope = MessageEnvelope(
         msg_content=task,
         msg_header=MessageHeader(
-            message_id=verified.frame.message_id,
-            idempotency_key=verified.frame.idempotency_key,
+            message_id=message_id,
+            idempotency_key=idempotency_key,
             from_agent_id=sender_id,
             to_routing_path=receiver_agent_id,
             agent_signature="",
@@ -930,11 +929,38 @@ def decode_delegated_task_result(
         progress_state=progress_state,
         custody_token=custody_token,
         sender_agent_id=sender_agent_id,
-        sender_runtime_id=verified.frame.issuer.runtime,
+        sender_runtime_id=sender_runtime_id,
         answer_text_file=answer_text_file,
         artifact_refs=artifact_refs,
         intent_version=decoded_intent_version,
         steering_seen=_optional_str(body, "steering_seen"),
+    )
+
+
+def decode_delegated_task_result(
+    verified: VerifiedFrame,
+    *,
+    receiver_agent_id: str,
+    answer_text_override: Optional[str] = None,
+    attachments: Sequence[UserTaskAttachment] = (),
+) -> DecodedDelegatedTaskResult:
+    """Decode a worker ``task.result`` frame into an internal ``Task(RESPONSE)`` envelope."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.result body must be an object", at="/body")
+    issuer_agent = verified.frame.issuer.agent
+    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    return decode_task_result_body_to_envelope(
+        body,
+        message_id=verified.frame.message_id,
+        idempotency_key=verified.frame.idempotency_key,
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+        receiver_agent_id=receiver_agent_id,
+        issued_at=verified.frame.issued_at,
+        answer_text_override=answer_text_override,
+        attachments=attachments,
     )
 
 
