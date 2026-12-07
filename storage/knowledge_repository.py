@@ -2435,6 +2435,7 @@ def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -
         fields=frozenset({ALL_FIELDS}) if archiving else changed,
         current=now,
         planned={name: planned[name] for name in sorted(changed)},
+        current_version=str(current.revision),
     )
 
 

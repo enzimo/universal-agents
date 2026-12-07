@@ -85,7 +85,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -137,7 +137,17 @@ ALL_FIELDS = "*"
 # entries count as having set every field (``_add_changed_fields``).
 CHANGED_FIELDS_COLUMN = "changed_fields"
 OLDER_ENTRY_FIELDS = json.dumps([ALL_FIELDS])
+RECORD_LABEL_COLUMN = "record_label"
 TOKEN_DIGEST_COLUMN = "token_digest"
+ROOT_TASK_ID_COLUMN = "root_task_id"
+NOTICED_POSITION_COLUMN = "noticed_position"
+OPENED_BY_CONFLICT = "conflict"
+OPENED_BY_ESCALATION = "escalation"
+OPENED_BY_OVERLAP = "overlap"
+# Only real person decisions lift record escalation (never expiry or withdrawal).
+PERSON_DECIDED_CASE_STATES = frozenset({"kept", "used", "stopped"})
+# Maximum length of a sanitized record label stored for R1d turn-start notices.
+RECORD_LABEL_LIMIT = 120
 # Escalation: this many conflicts on one record within the window make every
 # request's change to it wait for the person until the window has passed.
 ESCALATION_CASES = 3
@@ -218,6 +228,12 @@ def work_writer(*, person_id: str, request_id: str, checked: bool) -> ChangeWrit
 
 class CaseState(StrEnum):
     OPEN = "open"  # the request was shown the brief
+    ASKED = "asked"  # ask_about_change opened a person review in the Inbox
+    KEPT = "kept"  # person chose keep_current
+    USED = "used"  # person chose use_change (single-use tracked by used_at_utc)
+    STOPPED = "stopped"  # person chose stop_request
+    WITHDRAWN = "withdrawn"  # withdrawn by person message in thread or task end
+    EXPIRED = "expired"  # review deadline passed without a decision
 
 
 @dataclass(frozen=True)
@@ -237,6 +253,10 @@ class PlannedChange:
     as text, from saved state the writer's person may read; they only explain
     a refusal, and the ledger stores field names, never values. ``label`` is
     how the record is named to the agent ("personal/trip").
+    ``current_version`` is the stored record's current version at check time,
+    required for single-use ``Use this change`` matching. ``planned_canonical``
+    overrides ``planned`` when the store normalizes structured values for
+    canonical digest computation.
     """
 
     record: RecordRef
@@ -245,6 +265,22 @@ class PlannedChange:
     fields: frozenset[str] = frozenset()
     current: Mapping[str, str] = field(default_factory=dict)
     planned: Mapping[str, str] = field(default_factory=dict)
+    current_version: str = ""
+    planned_canonical: Mapping[str, Any] | None = None
+
+
+def planned_values_digest(fields: Iterable[str], planned_values: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 hex digest of a planned change's field names and normalized values."""
+
+    canonical_fields = sorted({str(name) for name in fields})
+    canonical_values = {str(key): planned_values[key] for key in sorted(planned_values, key=str)}
+    payload = json.dumps(
+        {"fields": canonical_fields, "values": canonical_values},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -258,6 +294,25 @@ class PendingReview:
     shown_position: int
     case_id: str
     at: datetime
+    version_shown: str = ""
+    planned_fields: tuple[str, ...] = ()
+    planned_digest: str = ""
+    record_label: str = ""
+    brief_json: str = ""
+    opened_by: str = OPENED_BY_CONFLICT
+
+
+@dataclass(frozen=True)
+class UnnoticedChange:
+    """One record modified by another counted writer after this request's ``noticed_position``."""
+
+    record: RecordRef
+    record_label: str
+    latest_position: int
+    writer_kind: ChangeWriterKind
+    writer_label: str
+    changed_at_utc: str
+    fields: tuple[str, ...]
 
 
 @dataclass
@@ -288,6 +343,66 @@ class _CountedChange:
     changed_at: str
 
 
+_CHANGE_CASES_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("version_shown", "TEXT NOT NULL DEFAULT ''"),
+    ("planned_fields", "TEXT NOT NULL DEFAULT '[]'"),
+    ("planned_digest", "TEXT NOT NULL DEFAULT ''"),
+    ("decision", "TEXT NOT NULL DEFAULT ''"),
+    ("decided_by", "TEXT NOT NULL DEFAULT ''"),
+    ("decided_at_utc", "TEXT NOT NULL DEFAULT ''"),
+    ("record_label", "TEXT NOT NULL DEFAULT ''"),
+    ("brief_json", "TEXT NOT NULL DEFAULT ''"),
+    ("review_request_id", "TEXT NOT NULL DEFAULT ''"),
+    ("question", "TEXT NOT NULL DEFAULT ''"),
+    ("decision_note", "TEXT NOT NULL DEFAULT ''"),
+    ("expires_at_utc", "TEXT NOT NULL DEFAULT ''"),
+    ("task_id", "TEXT NOT NULL DEFAULT ''"),
+    ("requester_agent_id", "TEXT NOT NULL DEFAULT ''"),
+    ("requester_agent_type", "TEXT NOT NULL DEFAULT ''"),
+    ("schedule_id", "TEXT NOT NULL DEFAULT ''"),
+    ("conversation_id", "TEXT NOT NULL DEFAULT ''"),
+    ("delivery_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("announced_at_utc", "TEXT NOT NULL DEFAULT ''"),
+    ("used_at_utc", "TEXT NOT NULL DEFAULT ''"),
+    ("opened_by", f"TEXT NOT NULL DEFAULT '{OPENED_BY_CONFLICT}'"),
+)
+
+_CHANGE_CASES_COLUMN_NAMES: tuple[str, ...] = (
+    "team_id",
+    "request_id",
+    "record_kind",
+    "record_key",
+    "case_id",
+    "shown_position",
+    "person_id",
+    "state",
+    "opened_at_utc",
+    "updated_at_utc",
+    *(name for name, _col_type in _CHANGE_CASES_EXTRA_COLUMNS),
+)
+
+
+def _change_cases_table_sql(dialect: SqlDialect, *, table_name: str = CHANGE_CASES_TABLE) -> str:
+    integer = "BIGINT" if dialect is POSTGRES else "INTEGER"
+    extra_defs = ",\n            ".join(f"{name} {col_type}" for name, col_type in _CHANGE_CASES_EXTRA_COLUMNS)
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table_name} (
+            team_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            record_kind TEXT NOT NULL,
+            record_key TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            shown_position {integer} NOT NULL,
+            person_id TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL,
+            opened_at_utc TEXT NOT NULL,
+            updated_at_utc TEXT NOT NULL,
+            {extra_defs},
+            PRIMARY KEY (team_id, case_id)
+        )
+        """
+
+
 def ledger_table_statements(dialect: SqlDialect) -> list[str]:
     """``CREATE ... IF NOT EXISTS`` for the ledger tables; run by ``ensure_ledger_tables``, which takes their setup lock."""
 
@@ -313,6 +428,7 @@ def ledger_table_statements(dialect: SqlDialect) -> list[str]:
             checked INTEGER NOT NULL DEFAULT 1,
             changed_at_utc TEXT NOT NULL,
             changed_fields TEXT NOT NULL,
+            record_label TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (team_id, position)
         )
         """,
@@ -330,6 +446,7 @@ def ledger_table_statements(dialect: SqlDialect) -> list[str]:
             opened_at_utc TEXT NOT NULL,
             closed_at_utc TEXT NOT NULL DEFAULT '',
             token_digest TEXT NOT NULL DEFAULT '',
+            root_task_id TEXT NOT NULL DEFAULT '',
             PRIMARY KEY (team_id, request_id)
         )
         """,
@@ -341,31 +458,89 @@ def ledger_table_statements(dialect: SqlDialect) -> list[str]:
             record_key TEXT NOT NULL,
             person_id TEXT NOT NULL DEFAULT '',
             reviewed_position {integer} NOT NULL,
+            noticed_position {integer} NOT NULL DEFAULT 0,
             updated_at_utc TEXT NOT NULL,
             PRIMARY KEY (team_id, request_id, record_kind, record_key)
         )
         """,
-        f"""
-        CREATE TABLE IF NOT EXISTS change_cases (
-            team_id TEXT NOT NULL,
-            request_id TEXT NOT NULL,
-            record_kind TEXT NOT NULL,
-            record_key TEXT NOT NULL,
-            case_id TEXT NOT NULL,
-            shown_position {integer} NOT NULL,
-            person_id TEXT NOT NULL DEFAULT '',
-            state TEXT NOT NULL,
-            opened_at_utc TEXT NOT NULL,
-            updated_at_utc TEXT NOT NULL,
-            PRIMARY KEY (team_id, case_id),
-            UNIQUE (team_id, request_id, record_kind, record_key, shown_position)
-        )
-        """,
+        _change_cases_table_sql(dialect),
         """
         CREATE INDEX IF NOT EXISTS idx_change_cases_record
         ON change_cases(team_id, record_kind, record_key, opened_at_utc)
         """,
     ]
+
+
+def _ledger_post_upgrade_index_statements() -> list[str]:
+    """Indexes referencing columns added during in-place upgrade; run after ``ensure_column``."""
+
+    return [
+        """
+        CREATE INDEX IF NOT EXISTS idx_change_ledger_request
+        ON change_ledger(team_id, request_id, record_kind, record_key)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_change_requests_root_task
+        ON change_requests(team_id, root_task_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_change_cases_review_request
+        ON change_cases(team_id, review_request_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_change_cases_person_state
+        ON change_cases(team_id, person_id, state)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_change_cases_request_record
+        ON change_cases(team_id, request_id, record_kind, record_key)
+        """,
+    ]
+
+
+def _drop_legacy_cases_position_unique(conn: Any, dialect: SqlDialect) -> None:
+    """Drop the legacy 5-column UNIQUE(team_id, request_id, record_kind, record_key, shown_position) constraint.
+
+    R2 allows opening a new follow-up case at the same ``shown_position`` after a
+    prior case was decided (for example after ``keep_current``). Existing R1a/R1b
+    databases carry that UNIQUE constraint and are upgraded in place here.
+    """
+
+    if dialect is POSTGRES:
+        rows = conn.execute(
+            """
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            WHERE t.relname = 'change_cases' AND c.contype = 'u'
+            """
+        ).fetchall()
+        for row in rows:
+            conname = str(row[0])
+            if conname.isidentifier() or all(ch.isalnum() or ch == "_" for ch in conname):
+                conn.execute(f'ALTER TABLE change_cases DROP CONSTRAINT IF EXISTS "{conname}"')
+        return
+
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='change_cases'"
+    ).fetchone()
+    if row is None:
+        return
+    ddl = str(row[0] or "")
+    if "UNIQUE" not in ddl.upper() or "shown_position" not in ddl:
+        return
+    cols = ", ".join(_CHANGE_CASES_COLUMN_NAMES)
+    conn.execute("DROP TABLE IF EXISTS change_cases__r2_upgrade")
+    conn.execute(_change_cases_table_sql(dialect, table_name="change_cases__r2_upgrade"))
+    conn.execute(f"INSERT INTO change_cases__r2_upgrade ({cols}) SELECT {cols} FROM change_cases")
+    conn.execute("DROP TABLE change_cases")
+    conn.execute("ALTER TABLE change_cases__r2_upgrade RENAME TO change_cases")
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_change_cases_record
+        ON change_cases(team_id, record_kind, record_key, opened_at_utc)
+        """
+    )
 
 
 def ensure_ledger_tables(conn: Any, dialect: SqlDialect) -> None:
@@ -375,11 +550,22 @@ def ensure_ledger_tables(conn: Any, dialect: SqlDialect) -> None:
     setup lock (``storage.schema_setup``) after the store's.
     """
 
+    integer = "BIGINT" if dialect is POSTGRES else "INTEGER"
     begin_schema_setup(conn, __name__)
     for statement in ledger_table_statements(dialect):
         conn.execute(statement)
     _add_changed_fields(conn)
+    ensure_column(conn, CHANGE_LEDGER_TABLE, RECORD_LABEL_COLUMN, "TEXT NOT NULL DEFAULT ''", logger=logger)
     ensure_column(conn, CHANGE_REQUESTS_TABLE, TOKEN_DIGEST_COLUMN, "TEXT NOT NULL DEFAULT ''", logger=logger)
+    ensure_column(conn, CHANGE_REQUESTS_TABLE, ROOT_TASK_ID_COLUMN, "TEXT NOT NULL DEFAULT ''", logger=logger)
+    ensure_column(
+        conn, CHANGE_REVIEWS_TABLE, NOTICED_POSITION_COLUMN, f"{integer} NOT NULL DEFAULT 0", logger=logger
+    )
+    for col_name, col_type in _CHANGE_CASES_EXTRA_COLUMNS:
+        ensure_column(conn, CHANGE_CASES_TABLE, col_name, col_type, logger=logger)
+    _drop_legacy_cases_position_unique(conn, dialect)
+    for statement in _ledger_post_upgrade_index_statements():
+        conn.execute(statement)
 
 
 def _add_changed_fields(conn: Any) -> None:
@@ -413,18 +599,23 @@ def open_request(
     person_id: str,
     now: datetime,
     token_digest: str = "",
+    root_task_id: str = "",
 ) -> int:
     """Record that a person's request started now; returns its start position (kept if already open)."""
 
     p = dialect.bind
     conn.execute(
         f"""
-        INSERT INTO change_requests (team_id, request_id, person_id, start_position, state, opened_at_utc, token_digest)
-        VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
+        INSERT INTO change_requests (
+            team_id, request_id, person_id, start_position, state, opened_at_utc, token_digest, root_task_id
+        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
         ON CONFLICT (team_id, request_id) DO UPDATE SET
             token_digest = CASE
                 WHEN change_requests.token_digest = '' AND excluded.token_digest <> ''
-                THEN excluded.token_digest ELSE change_requests.token_digest END
+                THEN excluded.token_digest ELSE change_requests.token_digest END,
+            root_task_id = CASE
+                WHEN change_requests.root_task_id = '' AND excluded.root_task_id <> ''
+                THEN excluded.root_task_id ELSE change_requests.root_task_id END
         """,
         (
             team_id,
@@ -434,6 +625,7 @@ def open_request(
             RequestState.OPEN.value,
             now.isoformat(),
             token_digest,
+            root_task_id,
         ),
     )
     row = conn.execute(
@@ -452,6 +644,7 @@ def close_request(
     state: RequestState,
     now: datetime,
     token_digest: str = "",
+    root_task_id: str = "",
 ) -> None:
     """Mark a request stopped or ended; later writes for it are refused (a missing row is added closed)."""
 
@@ -462,14 +655,18 @@ def close_request(
     conn.execute(
         f"""
         INSERT INTO change_requests (
-            team_id, request_id, person_id, start_position, state, opened_at_utc, closed_at_utc, token_digest
-        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
+            team_id, request_id, person_id, start_position, state, opened_at_utc, closed_at_utc,
+            token_digest, root_task_id
+        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
         ON CONFLICT (team_id, request_id) DO UPDATE SET
             state=excluded.state,
             closed_at_utc=excluded.closed_at_utc,
             token_digest = CASE
                 WHEN change_requests.token_digest = '' AND excluded.token_digest <> ''
-                THEN excluded.token_digest ELSE change_requests.token_digest END
+                THEN excluded.token_digest ELSE change_requests.token_digest END,
+            root_task_id = CASE
+                WHEN change_requests.root_task_id = '' AND excluded.root_task_id <> ''
+                THEN excluded.root_task_id ELSE change_requests.root_task_id END
         WHERE change_requests.state={p}
         """,
         (
@@ -481,6 +678,7 @@ def close_request(
             now.isoformat(),
             now.isoformat(),
             token_digest,
+            root_task_id,
             RequestState.OPEN.value,
         ),
     )
@@ -549,6 +747,7 @@ def record_task_request_state(
                 close_request(
                     conn, dialect, team_id=team_id, request_id=request_id,
                     person_id=task.owner_person_id, now=now, state=state, token_digest=token_digest,
+                    root_task_id=task.task_id,
                 )
                 prune(conn, dialect, team_id=team_id, before=now - LEDGER_RETENTION)
             return
@@ -587,12 +786,14 @@ def record_task_request_state(
         close_request(
             conn, dialect, team_id=team_id, request_id=verified.request_id,
             person_id=task.owner_person_id, now=now, state=state, token_digest=token_digest,
+            root_task_id=task.task_id,
         )
         prune(conn, dialect, team_id=team_id, before=now - LEDGER_RETENTION)
     else:
         open_request(
             conn, dialect, team_id=team_id, request_id=verified.request_id,
             person_id=task.owner_person_id, now=now, token_digest=token_digest,
+            root_task_id=task.task_id,
         )
 
 
@@ -624,6 +825,98 @@ def require_same_request_identity(previous: TaskSnapshotRecord, current: TaskSna
         raise IdentityRejected("An admitted request task cannot change or remove its original signed identity.")
 
 
+def _planned_digest_for(change: PlannedChange) -> str:
+    """Compute the canonical digest for ``change`` using normalized values when provided."""
+
+    values = change.planned_canonical if change.planned_canonical is not None else change.planned
+    return planned_values_digest(_stored_fields(change), values)
+
+
+def _consume_use_change_approval(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    writer: ChangeWriter,
+    change: PlannedChange,
+    others: list[_CountedChange],
+    now: datetime,
+) -> bool:
+    """Consume a single-use ``use_change`` decision if version, digest, and recency all match (C02)."""
+
+    lock = " FOR UPDATE" if dialect is POSTGRES else ""
+    _set_lock_timeout(conn, dialect)
+    p = dialect.bind
+    record = change.record
+    row = conn.execute(
+        f"""
+        SELECT case_id, shown_position, version_shown, planned_fields, planned_digest
+        FROM change_cases
+        WHERE team_id={p} AND request_id={p} AND record_kind={p} AND record_key={p}
+          AND state={p} AND decision={p} AND used_at_utc = ''
+        ORDER BY decided_at_utc DESC, shown_position DESC LIMIT 1{lock}
+        """,
+        (team_id, writer.request_id, record.kind.value, record.key, CaseState.USED.value, "use_change"),
+    ).fetchone()
+    if row is None:
+        return False
+    case_id = str(row[0])
+    shown_position = int(row[1])
+    version_shown = str(row[2] or "").strip()
+    expected_fields = set(json.loads(str(row[3] or "[]")))
+    expected_digest = str(row[4] or "").strip()
+    latest_other_pos = others[-1].position if others else 0
+    if latest_other_pos > shown_position:
+        return False
+    current_version = str(change.current_version or "").strip()
+    if not version_shown or not current_version:
+        logger.warning(
+            "Refused use_change approval because version_shown or current_version is empty. "
+            "event=change_ledger_use_change_missing_version request_id=%s record_kind=%s record_key=%s case_id=%s",
+            writer.request_id,
+            record.kind.value,
+            record.key,
+            case_id,
+        )
+        return False
+    actual_fields = set(_stored_fields(change))
+    actual_digest = _planned_digest_for(change)
+    if version_shown != current_version or actual_fields != expected_fields or actual_digest != expected_digest:
+        logger.info(
+            "Use-this-change approval did not match current version or planned values; left unused. "
+            "event=change_ledger_use_change_mismatch request_id=%s record_kind=%s record_key=%s case_id=%s "
+            "version_match=%s fields_match=%s digest_match=%s",
+            writer.request_id,
+            record.kind.value,
+            record.key,
+            case_id,
+            version_shown == current_version,
+            actual_fields == expected_fields,
+            actual_digest == expected_digest,
+        )
+        return False
+    at = now.isoformat()
+    cursor = conn.execute(
+        f"""
+        UPDATE change_cases
+        SET used_at_utc = {p}, updated_at_utc = {p}
+        WHERE team_id = {p} AND case_id = {p} AND used_at_utc = ''
+        """,
+        (at, at, team_id, case_id),
+    )
+    consumed = int(getattr(cursor, "rowcount", 0) or 0) > 0
+    if consumed:
+        logger.info(
+            "Consumed single-use use_change approval inside store write transaction. "
+            "event=change_ledger_use_change_consumed request_id=%s record_kind=%s record_key=%s case_id=%s",
+            writer.request_id,
+            record.kind.value,
+            record.key,
+            case_id,
+        )
+    return consumed
+
+
 def check_change(
     conn: Any,
     dialect: SqlDialect,
@@ -643,10 +936,30 @@ def check_change(
         raise _closed(writer, record, state)
     if change.change_type is not ChangeType.CHANGE:
         return
+    others = _counted_changes(conn, dialect, team_id=team_id, writer=writer, record=record, after=start)
+    if _consume_use_change_approval(
+        conn, dialect, team_id=team_id, writer=writer, change=change, others=others, now=now
+    ):
+        return
     until = _escalated_until(conn, dialect, team_id=team_id, record=record, now=now)
     if until is not None:
-        raise _escalated(writer, change, until)
-    others = _counted_changes(conn, dialect, team_id=team_id, writer=writer, record=record, after=start)
+        shown_pos = others[-1].position if others else current_position(conn, dialect, team_id)
+        case_id = _open_case_id(conn, dialect, team_id=team_id, writer=writer, record=record)
+        opened_by = OPENED_BY_CONFLICT if case_id else OPENED_BY_ESCALATION
+        if not case_id:
+            prior = _latest_case_id(conn, dialect, team_id=team_id, writer=writer, record=record)
+            case_id = _new_case_id(team_id, writer, record, shown_pos, prior_case_id=prior, tag=OPENED_BY_ESCALATION)
+        raise _escalated(
+            team_id,
+            writer,
+            change,
+            until,
+            others=others,
+            shown_position=shown_pos,
+            case_id=case_id,
+            opened_by=opened_by,
+            now=now,
+        )
     if others:
         seen = max(start, _reviewed_position(conn, dialect, team_id=team_id, writer=writer, record=record))
         unseen = [counted for counted in others if counted.position > seen]
@@ -655,8 +968,34 @@ def check_change(
             raise _not_yet_seen(team_id, writer, change, others=others, unseen=unseen, case_id=case_id, now=now)
     overlap = _overlapping_fields(change.fields, others)
     if overlap:
+        shown_pos = others[-1].position if others else current_position(conn, dialect, team_id)
         case_id = _open_case_id(conn, dialect, team_id=team_id, writer=writer, record=record)
-        raise _needs_person(writer, change, others=others, overlap=overlap, case_id=case_id)
+        opened_by = OPENED_BY_CONFLICT if case_id else OPENED_BY_OVERLAP
+        if not case_id:
+            prior = _latest_case_id(conn, dialect, team_id=team_id, writer=writer, record=record)
+            case_id = _new_case_id(team_id, writer, record, shown_pos, prior_case_id=prior, tag=OPENED_BY_OVERLAP)
+        raise _needs_person(
+            team_id,
+            writer,
+            change,
+            others=others,
+            overlap=overlap,
+            shown_position=shown_pos,
+            case_id=case_id,
+            opened_by=opened_by,
+            now=now,
+        )
+
+
+def _sanitized_record_label(label: str) -> str:
+    """Single-line, sensitive-content-checked, bounded label stored for R1d notices."""
+
+    cleaned = " ".join(str(label or "").split()).strip()
+    if not cleaned:
+        return ""
+    if _SENSITIVE_CONTENT.scan(cleaned).is_blocked:
+        return ""
+    return cleaned[:RECORD_LABEL_LIMIT]
 
 
 def record_change(
@@ -678,8 +1017,8 @@ def record_change(
         f"""
         INSERT INTO change_ledger (
             team_id, position, record_kind, record_key, change_type, writer_kind,
-            request_id, person_id, version, checked, changed_at_utc, changed_fields
-        ) VALUES ({', '.join([p] * 12)})
+            request_id, person_id, version, checked, changed_at_utc, changed_fields, record_label
+        ) VALUES ({', '.join([p] * 13)})
         """,
         (
             team_id,
@@ -694,6 +1033,7 @@ def record_change(
             1 if writer.checked else 0,
             now.isoformat(),
             json.dumps(_stored_fields(change)),
+            _sanitized_record_label(_record_label(change)),
         ),
     )
     logger.debug(
@@ -714,6 +1054,8 @@ def save_review(conn: Any, dialect: SqlDialect, review: PendingReview) -> None:
 
     The refused write rolled back, so this cannot share its transaction. A
     review only moves forward: a slower save never hides a newer change.
+    Open cases refresh their latest planned values/digest/brief on retry
+    (never mutating a case once asked or decided, C03).
     """
 
     p = dialect.bind
@@ -722,27 +1064,66 @@ def save_review(conn: Any, dialect: SqlDialect, review: PendingReview) -> None:
     conn.execute(
         f"""
         INSERT INTO change_reviews (
-            team_id, request_id, record_kind, record_key, person_id, reviewed_position, updated_at_utc
-        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p})
+            team_id, request_id, record_kind, record_key, person_id,
+            reviewed_position, noticed_position, updated_at_utc
+        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
         ON CONFLICT (team_id, request_id, record_kind, record_key) DO UPDATE SET
             reviewed_position = CASE
                 WHEN excluded.reviewed_position > change_reviews.reviewed_position
                 THEN excluded.reviewed_position ELSE change_reviews.reviewed_position END,
+            noticed_position = CASE
+                WHEN excluded.noticed_position > change_reviews.noticed_position
+                THEN excluded.noticed_position ELSE change_reviews.noticed_position END,
             updated_at_utc = excluded.updated_at_utc
         """,
-        (review.team_id, review.request_id, record.kind.value, record.key, review.person_id, review.shown_position, at),
+        (
+            review.team_id,
+            review.request_id,
+            record.kind.value,
+            record.key,
+            review.person_id,
+            review.shown_position,
+            review.shown_position,
+            at,
+        ),
     )
+    planned_fields_json = json.dumps(sorted(review.planned_fields))
     conn.execute(
         f"""
         INSERT INTO change_cases (
             team_id, request_id, record_kind, record_key, case_id, shown_position,
-            person_id, state, opened_at_utc, updated_at_utc
-        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})
-        ON CONFLICT (team_id, case_id) DO NOTHING
+            person_id, state, opened_at_utc, updated_at_utc,
+            version_shown, planned_fields, planned_digest, record_label, brief_json, opened_by
+        ) VALUES ({', '.join([p] * 16)})
+        ON CONFLICT (team_id, case_id) DO UPDATE SET
+            version_shown = excluded.version_shown,
+            planned_fields = excluded.planned_fields,
+            planned_digest = excluded.planned_digest,
+            record_label = CASE
+                WHEN excluded.record_label <> '' THEN excluded.record_label ELSE change_cases.record_label END,
+            brief_json = CASE
+                WHEN excluded.brief_json <> '' THEN excluded.brief_json ELSE change_cases.brief_json END,
+            updated_at_utc = excluded.updated_at_utc
+        WHERE change_cases.state = {p}
         """,
         (
-            review.team_id, review.request_id, record.kind.value, record.key, review.case_id, review.shown_position, review.person_id,
-            CaseState.OPEN.value, at, at,
+            review.team_id,
+            review.request_id,
+            record.kind.value,
+            record.key,
+            review.case_id,
+            review.shown_position,
+            review.person_id,
+            CaseState.OPEN.value,
+            at,
+            at,
+            review.version_shown,
+            planned_fields_json,
+            review.planned_digest,
+            _sanitized_record_label(review.record_label),
+            review.brief_json,
+            review.opened_by or OPENED_BY_CONFLICT,
+            CaseState.OPEN.value,
         ),
     )
     logger.info(
@@ -934,38 +1315,191 @@ def _open_case_id(conn: Any, dialect: SqlDialect, *, team_id: str, writer: Chang
         f"""
         SELECT case_id FROM change_cases
         WHERE team_id={p} AND request_id={p} AND record_kind={p} AND record_key={p} AND state={p}
-        ORDER BY shown_position DESC LIMIT 1
+        ORDER BY shown_position DESC, updated_at_utc DESC LIMIT 1
         """,
         (team_id, writer.request_id, record.kind.value, record.key, CaseState.OPEN.value),
     ).fetchone()
     return str(row[0]) if row is not None else ""
 
 
-def _new_case_id(team_id: str, writer: ChangeWriter, record: RecordRef, shown_position: int) -> str:
-    """A new ledger position is a new conflict; concurrent retries share its case id."""
+def _latest_case_id(conn: Any, dialect: SqlDialect, *, team_id: str, writer: ChangeWriter, record: RecordRef) -> str:
+    p = dialect.bind
+    row = conn.execute(
+        f"""
+        SELECT case_id FROM change_cases
+        WHERE team_id={p} AND request_id={p} AND record_kind={p} AND record_key={p}
+        ORDER BY shown_position DESC, updated_at_utc DESC LIMIT 1
+        """,
+        (team_id, writer.request_id, record.kind.value, record.key),
+    ).fetchone()
+    return str(row[0]) if row is not None else ""
 
-    identity = json.dumps([team_id, writer.request_id, record.kind.value, record.key, shown_position])
+
+def _new_case_id(
+    team_id: str,
+    writer: ChangeWriter,
+    record: RecordRef,
+    shown_position: int,
+    *,
+    prior_case_id: str = "",
+    tag: str = "",
+) -> str:
+    """A new ledger position (or post-decision follow-up) is a new case; concurrent retries share its id."""
+
+    parts: list[Any] = [team_id, writer.request_id, record.kind.value, record.key, shown_position]
+    if prior_case_id or tag:
+        parts.extend([prior_case_id, tag])
+    identity = json.dumps(parts)
     return f"case_{sha256(identity.encode()).hexdigest()[:16]}"
 
 
 def _escalated_until(
     conn: Any, dialect: SqlDialect, *, team_id: str, record: RecordRef, now: datetime
 ) -> datetime | None:
-    """When escalation of this record ends, or None when it is not escalated."""
+    """When escalation of this record ends, or None when it is not escalated.
+
+    Counts only primary conflict cases (``opened_by='conflict'``) opened after
+    both the sliding ``ESCALATION_WINDOW`` and the latest real person decision
+    (``kept``, ``used``, or ``stopped``) on this record (C04).
+    """
 
     p = dialect.bind
+    decided_states = sorted(PERSON_DECIDED_CASE_STATES)
+    state_binds = ", ".join([p] * len(decided_states))
+    latest_decided_row = conn.execute(
+        f"""
+        SELECT MAX(decided_at_utc) FROM change_cases
+        WHERE team_id={p} AND record_kind={p} AND record_key={p}
+          AND state IN ({state_binds}) AND decided_at_utc <> ''
+        """,
+        (team_id, record.kind.value, record.key, *decided_states),
+    ).fetchone()
+    window_floor = (now - ESCALATION_WINDOW).isoformat()
+    latest_decided = str(latest_decided_row[0] or "") if latest_decided_row is not None else ""
+    cutoff = max(window_floor, latest_decided)
     rows = conn.execute(
         f"""
         SELECT opened_at_utc FROM change_cases
-        WHERE team_id={p} AND record_kind={p} AND record_key={p} AND opened_at_utc > {p}
+        WHERE team_id={p} AND record_kind={p} AND record_key={p}
+          AND opened_by={p} AND opened_at_utc > {p}
         ORDER BY opened_at_utc DESC LIMIT {int(ESCALATION_CASES)}
         """,
-        (team_id, record.kind.value, record.key, (now - ESCALATION_WINDOW).isoformat()),
+        (team_id, record.kind.value, record.key, OPENED_BY_CONFLICT, cutoff),
     ).fetchall()
     if len(rows) < ESCALATION_CASES:
         return None
     # It lasts until the oldest of the latest conflicts leaves the window.
     return datetime.fromisoformat(str(rows[-1][0])) + ESCALATION_WINDOW
+
+
+def unnoticed_changes(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    request_id: str,
+    person_id: str,
+    limit: int = 8,
+) -> list[UnnoticedChange]:
+    """Records this request changed or saw a brief for that another counted writer changed after ``noticed_position``."""
+
+    if not team_id or not request_id or limit <= 0:
+        return []
+    p = dialect.bind
+    req_row = conn.execute(
+        f"SELECT start_position, state FROM change_requests WHERE team_id={p} AND request_id={p}",
+        (team_id, request_id),
+    ).fetchone()
+    if req_row is None or str(req_row[1]) != RequestState.OPEN.value:
+        return []
+    start_pos = int(req_row[0])
+    touched = conn.execute(
+        f"""
+        SELECT record_kind, record_key FROM change_ledger
+        WHERE team_id={p} AND request_id={p}
+        UNION
+        SELECT record_kind, record_key FROM change_reviews
+        WHERE team_id={p} AND request_id={p}
+        """,
+        (team_id, request_id, team_id, request_id),
+    ).fetchall()
+    if not touched:
+        return []
+    writers = ", ".join([p] * len(COUNTED_WRITERS))
+    writer_values = tuple(kind.value for kind in COUNTED_WRITERS)
+    results: list[UnnoticedChange] = []
+    for rec_kind_raw, rec_key_raw in touched:
+        rec_kind_str = str(rec_kind_raw)
+        rec_key = str(rec_key_raw)
+        rev = conn.execute(
+            f"""
+            SELECT reviewed_position, noticed_position FROM change_reviews
+            WHERE team_id={p} AND request_id={p} AND record_kind={p} AND record_key={p}
+            """,
+            (team_id, request_id, rec_kind_str, rec_key),
+        ).fetchone()
+        floor = max(start_pos, int(rev[0]) if rev else 0, int(rev[1]) if rev else 0)
+        newer = conn.execute(
+            f"""
+            SELECT position, writer_kind, person_id, changed_fields, changed_at_utc, record_label
+            FROM change_ledger
+            WHERE team_id={p} AND record_kind={p} AND record_key={p} AND position > {p}
+              AND writer_kind IN ({writers}) AND request_id <> {p} AND change_type <> {p} AND checked = 1
+            ORDER BY position DESC LIMIT 1
+            """,
+            (team_id, rec_kind_str, rec_key, floor, *writer_values, request_id, ChangeType.APPEND.value),
+        ).fetchone()
+        if newer is None:
+            continue
+        w_kind = ChangeWriterKind(str(newer[1]))
+        same_person = bool(person_id) and str(newer[2]) == person_id
+        label = str(newer[5] or "").strip() or rec_key
+        results.append(
+            UnnoticedChange(
+                record=RecordRef(ChangeRecordKind(rec_kind_str), rec_key),
+                record_label=label,
+                latest_position=int(newer[0]),
+                writer_kind=w_kind,
+                writer_label=_WRITER_LABELS[(w_kind, same_person)],
+                changed_at_utc=str(newer[4]),
+                fields=tuple(sorted(json.loads(str(newer[3])))),
+            )
+        )
+    results.sort(key=lambda item: item.latest_position, reverse=True)
+    return results[:limit]
+
+
+def advance_noticed_positions(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    request_id: str,
+    person_id: str,
+    positions: Mapping[RecordRef, int],
+    now: datetime,
+) -> None:
+    """Move ``change_reviews.noticed_position`` forward without altering ``reviewed_position`` (R1d)."""
+
+    if not positions:
+        return
+    p = dialect.bind
+    at = now.isoformat()
+    for record, position in positions.items():
+        conn.execute(
+            f"""
+            INSERT INTO change_reviews (
+                team_id, request_id, record_kind, record_key, person_id,
+                reviewed_position, noticed_position, updated_at_utc
+            ) VALUES ({p}, {p}, {p}, {p}, {p}, 0, {p}, {p})
+            ON CONFLICT (team_id, request_id, record_kind, record_key) DO UPDATE SET
+                noticed_position = CASE
+                    WHEN excluded.noticed_position > change_reviews.noticed_position
+                    THEN excluded.noticed_position ELSE change_reviews.noticed_position END,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (team_id, request_id, record.kind.value, record.key, person_id, int(position), at),
+        )
 
 
 def _overlapping_fields(planned: frozenset[str], others: list[_CountedChange]) -> frozenset[str]:
@@ -1046,11 +1580,43 @@ def _changes_text(writer: ChangeWriter, shown: list[_CountedChange]) -> str:
     return text if len(shown) == 1 else f"{len(shown)} changes, the latest: {text}"
 
 
-def _person_decides_text(overlap: frozenset[str]) -> str:
+def _person_decides_text(overlap: frozenset[str], *, case_id: str = "") -> str:
+    ask_hint = (
+        f"or ask the person with ask_about_change(case_id={case_id!r}, question=...)"
+        if case_id
+        else "or ask the person with ask_about_change"
+    )
     return (
         f"It set {_fields_text(overlap)}, which your change sets too, and only the person can decide which to keep. "
-        "Leave the record as it is, or read it again and save a change to other fields only; otherwise tell the "
-        "person in your reply what changed and what you planned."
+        f"Leave the record as it is, read it again and save a change to other fields only, {ask_hint}."
+    )
+
+
+def _pending_review_for(
+    team_id: str,
+    writer: ChangeWriter,
+    change: PlannedChange,
+    *,
+    shown_position: int,
+    case_id: str,
+    brief: Mapping[str, Any],
+    opened_by: str,
+    now: datetime,
+) -> PendingReview:
+    return PendingReview(
+        team_id=team_id,
+        request_id=writer.request_id,
+        person_id=writer.person_id,
+        record=change.record,
+        shown_position=shown_position,
+        case_id=case_id,
+        at=now,
+        version_shown=str(change.current_version or "").strip(),
+        planned_fields=tuple(_stored_fields(change)),
+        planned_digest=_planned_digest_for(change),
+        record_label=_record_label(change),
+        brief_json=json.dumps(brief, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+        opened_by=opened_by,
     )
 
 
@@ -1083,11 +1649,12 @@ def _not_yet_seen(
     record = change.record
     overlap = _overlapping_fields(change.fields, others)
     next_step = (
-        _person_decides_text(overlap)
+        _person_decides_text(overlap, case_id=case_id)
         if overlap
         else "Your change sets other fields, so read the record again and save it; it goes through unless the "
         "record changes again."
     )
+    brief = _brief(writer, change, unseen, case_id)
     logger.info(
         "Refused a change: another writer changed the record while this request ran. event=change_ledger_conflict "
         "request_id=%s record_kind=%s record_key=%s case_id=%s unseen=%s overlap=%s",
@@ -1098,24 +1665,35 @@ def _not_yet_seen(
         f"{_record_label(change)} was changed while this request was running ({_changes_text(writer, unseen)}), "
         "so this change was not made. The brief shows the record now and what you planned; you have now seen "
         f"this change. {next_step}",
-        {"record_kind": record.kind.value, "case_id": case_id, "brief": _brief(writer, change, unseen, case_id)},
-        review=PendingReview(
-            team_id=team_id,
-            request_id=writer.request_id,
-            person_id=writer.person_id,
-            record=record,
+        {"record_kind": record.kind.value, "case_id": case_id, "brief": brief},
+        review=_pending_review_for(
+            team_id,
+            writer,
+            change,
             shown_position=unseen[-1].position,
             case_id=case_id,
-            at=now,
+            brief=brief,
+            opened_by=OPENED_BY_CONFLICT,
+            now=now,
         ),
     )
 
 
 def _needs_person(
-    writer: ChangeWriter, change: PlannedChange, *, others: list[_CountedChange], overlap: frozenset[str], case_id: str
+    team_id: str,
+    writer: ChangeWriter,
+    change: PlannedChange,
+    *,
+    others: list[_CountedChange],
+    overlap: frozenset[str],
+    shown_position: int,
+    case_id: str,
+    opened_by: str,
+    now: datetime,
 ) -> ChangeRefused:
     record = change.record
     shown = [counted for counted in others if _overlapping_fields(change.fields, [counted])]
+    brief = _brief(writer, change, shown, case_id)
     logger.info(
         "Refused a change that sets fields another writer set while this request ran. "
         "event=change_ledger_needs_person request_id=%s record_kind=%s record_key=%s case_id=%s fields=%s",
@@ -1124,25 +1702,64 @@ def _needs_person(
     return ChangeRefused(
         ChangeRefusal.NEEDS_PERSON_DECISION,
         f"{_record_label(change)} was changed while this request was running ({_changes_text(writer, shown)}), "
-        f"so this change was not made. {_person_decides_text(overlap)}",
-        {"record_kind": record.kind.value, "case_id": case_id, "brief": _brief(writer, change, shown, case_id)},
+        f"so this change was not made. {_person_decides_text(overlap, case_id=case_id)}",
+        {"record_kind": record.kind.value, "case_id": case_id, "brief": brief},
+        review=_pending_review_for(
+            team_id,
+            writer,
+            change,
+            shown_position=shown_position,
+            case_id=case_id,
+            brief=brief,
+            opened_by=opened_by,
+            now=now,
+        ),
     )
 
 
-def _escalated(writer: ChangeWriter, change: PlannedChange, until: datetime) -> ChangeRefused:
+def _escalated(
+    team_id: str,
+    writer: ChangeWriter,
+    change: PlannedChange,
+    until: datetime,
+    *,
+    others: list[_CountedChange],
+    shown_position: int,
+    case_id: str,
+    opened_by: str,
+    now: datetime,
+) -> ChangeRefused:
     record = change.record
+    brief = _brief(writer, change, others, case_id) if others else {
+        "record": _record_label(change),
+        "case_id": case_id,
+        "changes": [],
+        "earlier_changes_not_listed": 0,
+        "now": {name: _shown_value(value) for name, value in sorted(change.current.items())},
+        "you_planned": {name: _shown_value(value) for name, value in sorted(change.planned.items())},
+    }
     logger.warning(
         "Refused a change to a record several requests conflicted over. event=change_ledger_escalated "
-        "request_id=%s record_kind=%s record_key=%s until=%s",
-        writer.request_id, record.kind.value, record.key, until.isoformat(),
+        "request_id=%s record_kind=%s record_key=%s case_id=%s until=%s",
+        writer.request_id, record.kind.value, record.key, case_id, until.isoformat(),
     )
     return ChangeRefused(
         ChangeRefusal.NEEDS_PERSON_DECISION,
         f"{_record_label(change)} met {ESCALATION_CASES} or more conflicts between requests within "
         f"{int(ESCALATION_WINDOW.total_seconds() // 60)} minutes, so requests' changes to it wait for the person "
-        f"until {until.isoformat()}. This change was not made. Leave the record as it is and tell the person in "
-        "your reply what you planned.",
-        {"record_kind": record.kind.value, "escalated_until": until.isoformat()},
+        f"until {until.isoformat()}. This change was not made. Leave the record as it is or ask the person with "
+        f"ask_about_change(case_id={case_id!r}, question=...).",
+        {"record_kind": record.kind.value, "case_id": case_id, "brief": brief, "escalated_until": until.isoformat()},
+        review=_pending_review_for(
+            team_id,
+            writer,
+            change,
+            shown_position=shown_position,
+            case_id=case_id,
+            brief=brief,
+            opened_by=opened_by,
+            now=now,
+        ),
     )
 
 
@@ -1165,20 +1782,31 @@ __all__ = [
     "ESCALATION_WINDOW",
     "LEDGER_LOCK_TIMEOUT_MS",
     "LEDGER_RETENTION",
+    "NOTICED_POSITION_COLUMN",
+    "OPENED_BY_CONFLICT",
+    "OPENED_BY_ESCALATION",
+    "OPENED_BY_OVERLAP",
+    "PERSON_DECIDED_CASE_STATES",
     "PendingReview",
     "PlannedChange",
+    "RECORD_LABEL_COLUMN",
+    "ROOT_TASK_ID_COLUMN",
     "RecordRef",
     "RequestState",
+    "UnnoticedChange",
+    "advance_noticed_positions",
     "check_change",
     "close_request",
     "current_position",
     "ensure_ledger_tables",
     "ledger_table_statements",
     "open_request",
+    "planned_values_digest",
     "prune",
     "record_change",
     "record_task_request_state",
     "require_same_request_identity",
     "save_review",
+    "unnoticed_changes",
     "work_writer",
 ]
