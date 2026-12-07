@@ -1992,3 +1992,149 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
     else:
         assert cancel_replies == [{"task_id": "sub_c33", "reason": "Lead pivoted away from this subtask."}]
     assert "sub_c33" not in worker._stop_reasons_by_task_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("awaiting_custody", [False, True], ids=["confirmed", "awaiting_custody"])
+async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_never_duplicates_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    awaiting_custody: bool,
+) -> None:
+    """C38: When a running turn registered in _running_turns outlasts ACTIVE_STOP_GRACE_SECONDS,
+    handle_task_stop's finally block preserves _stop_reasons_by_task_id until handle_interrupted_turn
+    consumes it — yielding exactly 1 cancel reply with the real reason (0 on awaiting_custody)."""
+
+    from custom_agents.control_runtime import cancel_task_tree_locally, handle_interrupted_turn
+    from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.turn_registry import TaskWork
+    from custom_tools.tool_stop import ToolStop
+    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_ROLE
+
+    monkeypatch.setattr("custom_agents.control_runtime.ACTIVE_STOP_GRACE_SECONDS", 0.05)
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    tm = TaskManager(
+        storage_settings=StorageSettings(
+            backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / f"c38_{awaiting_custody}.db"))
+        )
+    )
+    tm.set_owner_identity("worker_1", "Researcher-1", TEAM, "Researcher")
+    assert tm.add_task(
+        Task(
+            task_id="sub_c38",
+            parent_task_id="root_c38",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Long running work",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_agent_id="worker_1"),
+        MessageMeta(msg_correlation_id="corr_c38", root_task_id="root_c38"),
+        owner_person_id="person_1",
+        protocol1_custody=True,
+        awaiting_custody=awaiting_custody,
+        protocol1_root_task_id="root_c38",
+        protocol1_origin="delegation",
+    )
+    tm.update_main_task_state("sub_c38", ProgressState.IN_PROGRESS, format_timestamp(now))
+    sub_info = tm.get_task_info("sub_c38")
+    assert sub_info is not None
+
+    cancel_replies: list[dict[str, Any]] = []
+
+    async def _record_cancel_reply(_agent: Any, task: Any, _hdr: Any, _meta: Any, reason: str, **_kw: Any) -> None:
+        cancel_replies.append({"task_id": task.task_id, "reason": reason})
+
+    monkeypatch.setattr("custom_agents.control_runtime.send_task_cancel_response", _record_cancel_reply)
+
+    worker = SimpleNamespace(
+        id="worker_1",
+        name="Researcher-1",
+        team_id=TEAM,
+        is_team_lead=False,
+        mid_turn_steering={"enabled": True},
+        task_manager=tm,
+        _protocol1_work_bridge=_SpyBridge(clock=_MutableClock(now)),
+        _pending_proactive_task_steering={},
+        _processed_task_steering_ids=set(),
+        _interrupted_turn_sessions={},
+        _pending_interrupt_responses={},
+        _stop_reasons_by_task_id={},
+        _running_turns={},
+        _logger=logging.getLogger("test.c38"),
+    )
+    worker._consume_stop_reason = lambda tid: worker._stop_reasons_by_task_id.pop(tid, None)
+    worker._cancel_task_tree_locally = lambda **kw: cancel_task_tree_locally(worker, **kw)
+    worker._finalize_conversation_turn = AsyncMock(return_value=None)
+    worker._discard_task_steering_memory = lambda **_kw: False
+    worker._refresh_self_agent_state = AsyncMock(return_value=None)
+
+    turn_started = asyncio.Event()
+    allow_unwind = asyncio.Event()
+    stop_reason_text = "Lead stopped obsolete branch after pivot."
+
+    async def _slow_turn_body() -> None:
+        turn_started.set()
+        try:
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            # Outlast ACTIVE_STOP_GRACE_SECONDS (0.05s) while unwinding tools before re-raising.
+            await allow_unwind.wait()
+            raise
+
+    async def _turn_host() -> None:
+        inner = asyncio.create_task(_slow_turn_body())
+        worker._running_turns["sub_c38"] = TaskWork(
+            task_id="sub_c38",
+            turn_owner=inner,
+            tool_stop=ToolStop(agent_id="worker_1", task_id="sub_c38"),
+        )
+        try:
+            await inner
+        except asyncio.CancelledError:
+            await handle_interrupted_turn(worker, task_id="sub_c38", task_info=sub_info)
+        finally:
+            worker._running_turns.pop("sub_c38", None)
+
+    host_task = asyncio.create_task(_turn_host())
+    await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+
+    coord = Protocol1ControlCoordinator(agent_id="worker_1", logger=worker._logger)
+    decoded_stop = DecodedTaskStop(
+        task_id="sub_c38",
+        stop_id="stop_c38",
+        reason=stop_reason_text,
+        cascade_to_subtasks=True,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=now + timedelta(minutes=5),
+    )
+    verified_stop = SimpleNamespace(
+        frame=SimpleNamespace(issuer=SimpleNamespace(runtime="team-services-1", agent=None)),
+        certificate=SimpleNamespace(roles=(TEAM_SERVICES_ROLE,)),
+        authority=None,
+        session=None,
+    )
+    # handle_task_stop times out after 0.05s grace while inner turn is still blocked on allow_unwind.
+    outcome = await coord.handle_task_stop(
+        decoded_stop,
+        verified_stop,  # type: ignore[arg-type]
+        agent=worker,
+        team_custody_repo=None,
+        team_id=TEAM,
+    )
+    assert outcome == ("stopped_unconfirmed" if awaiting_custody else "stopped")
+    # C38: Stop reason MUST still be preserved while the slow turn is unwinding!
+    assert worker._stop_reasons_by_task_id.get("sub_c38") == stop_reason_text
+
+    # Now let the slow turn finish unwinding into handle_interrupted_turn.
+    allow_unwind.set()
+    await asyncio.wait_for(host_task, timeout=2.0)
+
+    assert "sub_c38" not in worker._stop_reasons_by_task_id
+    if awaiting_custody:
+        assert cancel_replies == [], "awaiting_custody must emit ZERO premature cancel replies even past grace"
+    else:
+        assert cancel_replies == [{"task_id": "sub_c38", "reason": stop_reason_text}]

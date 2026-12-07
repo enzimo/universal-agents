@@ -446,6 +446,7 @@ def _start_step8_team_services(
         installation_fn=lambda: INSTALLATION,
         clock=utc_now,
     )
+    custody_service.set_person_steering(person_steering)
     task_ops = TaskOperations(
         team_id=TEAM,
         custody_repository=custody_repo,
@@ -1421,16 +1422,19 @@ async def test_live_step8_tasks_steer_end_to_end_blob_forwarding_and_clarificati
         )
         assert steer_reply["outcome"] == "ok"
         assert steer_reply["state"] == "accepted"
+        assert steer_reply["holds_sent"] == 1
 
-        # Lead receives signed task.steer with blob attachment AND forwards signed task.steer to worker!
+        # Phase 4 Step 5 (A6): team_services holds the active worker (no blind auto-forward from lead),
+        # collects task.account over JetStream, and delivers signed task.steer with blob attachment to lead!
         await _wait_until(
             lambda: len(lead_steers) >= 1 and len(worker_steers) >= 1,
-            message="lead received task.steer and forwarded it to worker over NATS",
+            message="worker held, account collected, and lead received task.steer with attachment over NATS",
         )
         assert lead_steers[0].task_id == root_id
         assert len(lead_steers[0].attachments) == 1
         assert worker_steers[0].task_id == sub_id
-        assert "Use the attached region list." in (worker_steers[0].guidance_text or "")
+        assert worker_steers[0].action_type == "hold"
+        assert worker_steers[0].guidance_text is None
 
         # 2) C02: Clarifying-question answer sent over tasks.steer reaches lead's _pending_interrupt_responses!
         started_at = now

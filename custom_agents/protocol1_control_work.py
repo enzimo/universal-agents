@@ -437,7 +437,8 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
 
     sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     expires_at = parse_timestamp(str(verified.frame.expires_at))
-    issued_at = parse_timestamp(str(verified.frame.issued_at))
+    raw_issued = getattr(verified.frame, "issued_at", None)
+    issued_at = parse_timestamp(str(raw_issued)) if raw_issued is not None else None
     return DecodedTaskSteer(
         task_id=task_id,
         steer_id=steer_id,
@@ -1524,7 +1525,11 @@ async def apply_protocol1_task_steer(
             summary="Person steering applied",
             logger=logger,
         )
-        if bool(getattr(agent, "is_team_lead", False)) and decoded.person_steering_id:
+        if (
+            bool(getattr(agent, "is_team_lead", False))
+            and decoded.person_steering_id
+            and outcome == "guidance_applied"
+        ):
             from custom_agents.lead_steering_runtime import request_priority_steering_turn
 
             await request_priority_steering_turn(
@@ -1978,8 +1983,21 @@ class Protocol1ControlCoordinator:
                     self.record_task_stopped(decoded.task_id, response_sent=True)
                     return "stopped"
                 finally:
+                    # C38: Only clear the pre-recorded stop reason if no live turn still holds
+                    # decoded.task_id; a slow turn that outlasted ACTIVE_STOP_GRACE_SECONDS must
+                    # still observe stop_reason in handle_interrupted_turn so it suppresses any
+                    # duplicate or premature reply.
                     if isinstance(stop_reasons, dict):
-                        stop_reasons.pop(decoded.task_id, None)
+                        from custom_agents.turn_registry import running_turn_works
+
+                        still_running = any(
+                            work.task_id == decoded.task_id
+                            and work.turn_owner is not None
+                            and not work.turn_owner.done()
+                            for work in running_turn_works(agent)
+                        )
+                        if not still_running:
+                            stop_reasons.pop(decoded.task_id, None)
 
             archived = await _run_tm_op(
                 agent.task_manager,
@@ -2304,12 +2322,9 @@ class Protocol1ControlCoordinator:
         )
         thread_changes_for_fact: Any = None
         if decoded.fact_type == "intent_changed":
-            # C06: Update BOTH WorkLedger (every local task belonging to root_task_id — root
-            # on lead and subtasks on workers) AND ThreadRecordStore.intent_version in the
-            # same replay transaction.
-            from dataclasses import replace as dc_replace
+            # C06 + C41: Update ThreadRecordStore.intent_version alongside WorkLedgerIntentUpdate
+            # in ONE atomic SQL transaction per root_task_id (zero Python full-table scans).
             from storage.thread_record_sql import ThreadIntentVersionUpdate, ThreadRecordChanges
-            from storage.work_ledger_sql import WorkLedgerTaskUpsert
 
             raw_fact = decoded.body.get("fact") if isinstance(decoded.body, Mapping) else None
             fact_map = raw_fact if isinstance(raw_fact, Mapping) else {}
@@ -2317,7 +2332,6 @@ class Protocol1ControlCoordinator:
                 str(fact_map.get("root_task_id") or resolved_root_tid or decoded.task_id or "").strip()
             )
             intent_ver = max(0, int(fact_map.get("version") or 0))
-            intent_txt = str(fact_map.get("text") or "").strip()[:2000] or None
             if intent_root_tid:
                 thread_changes_for_fact = ThreadRecordChanges(
                     intent_version_updates=(
@@ -2327,27 +2341,6 @@ class Protocol1ControlCoordinator:
                         ),
                     )
                 )
-                if work_ledger is not None:
-                    local_tasks = await asyncio.to_thread(work_ledger.list_tasks, open_only=False)
-                    existing_upsert_ids = {u.task_id for u in changes.task_upserts}
-                    extra_upserts = list(changes.task_upserts)
-                    for t_row in local_tasks:
-                        if (
-                            t_row.task_id == intent_root_tid or t_row.root_task_id == intent_root_tid
-                        ) and t_row.task_id not in existing_upsert_ids:
-                            extra_upserts.append(
-                                WorkLedgerTaskUpsert(
-                                    task_id=t_row.task_id,
-                                    root_task_id=t_row.root_task_id,
-                                    person_ref=t_row.person_ref,
-                                    state=None,
-                                    intent_version=intent_ver,
-                                    intent_text=intent_txt,
-                                )
-                            )
-                            existing_upsert_ids.add(t_row.task_id)
-                    if len(extra_upserts) != len(changes.task_upserts):
-                        changes = dc_replace(changes, task_upserts=tuple(extra_upserts))
         commit_kwargs: dict[str, Any] = {
             "team_id": team_id,
             "owner_agent_id": self._agent_id,

@@ -363,10 +363,21 @@ class WorkLedgerSnapshotRestore:
 
 
 @dataclass(frozen=True)
+class WorkLedgerIntentUpdate:
+    """Monotonic ``intent_version`` / ``intent_text`` update for all local tasks of ``root_task_id`` (C41)."""
+
+    root_task_id: str
+    intent_version: int
+    intent_text: Optional[str] = None
+    now: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class WorkLedgerChanges:
     """Bundled durable WorkLedger mutations applied in one SQLite/PostgreSQL transaction."""
 
     task_upserts: tuple[WorkLedgerTaskUpsert, ...] = ()
+    intent_updates: tuple[WorkLedgerIntentUpdate, ...] = ()
     pre_restore_label_allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
     snapshot_restores: tuple[WorkLedgerSnapshotRestore, ...] = ()
     label_allocations: tuple[WorkLedgerLabelAllocation, ...] = ()
@@ -381,6 +392,7 @@ class WorkLedgerChanges:
     def is_empty(self) -> bool:
         return not (
             self.task_upserts
+            or self.intent_updates
             or self.pre_restore_label_allocations
             or self.snapshot_restores
             or self.label_allocations
@@ -2502,6 +2514,54 @@ def delete_work_ledger_for_owners_on_conn(
     prune_closed_work_ledger_tasks_on_conn(conn, dialect, owner_agent_ids=cleaned)
 
 
+def update_ledger_intent_for_root_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    spec: WorkLedgerIntentUpdate,
+) -> int:
+    """Monotonically update ``intent_version`` and ``intent_text`` for all local tasks of ``root_task_id`` (C41)."""
+
+    b = dialect.bind
+    ts = _utc_now_iso(spec.now)
+    new_ver = max(0, int(spec.intent_version))
+    cleaned_text = (
+        str(spec.intent_text).strip()[:2000]
+        if isinstance(spec.intent_text, str) and spec.intent_text.strip()
+        else None
+    )
+    cursor = conn.execute(
+        f"""
+        UPDATE agent_work_ledger_tasks
+        SET intent_text = CASE
+                WHEN {b} >= intent_version THEN COALESCE({b}, intent_text)
+                ELSE intent_text
+            END,
+            intent_version = CASE
+                WHEN {b} > intent_version THEN {b}
+                ELSE intent_version
+            END,
+            updated_at = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b}
+          AND (task_id = {b} OR root_task_id = {b})
+        """,
+        (
+            new_ver,
+            cleaned_text,
+            new_ver,
+            new_ver,
+            ts,
+            team_id,
+            owner_agent_id,
+            spec.root_task_id,
+            spec.root_task_id,
+        ),
+    )
+    return int(getattr(cursor, "rowcount", 0) or 0)
+
+
 def apply_work_ledger_changes_on_conn(
     conn: Any,
     dialect: SqlDialect,
@@ -2519,6 +2579,10 @@ def apply_work_ledger_changes_on_conn(
     for task_upsert in changes.task_upserts:
         upsert_ledger_task_on_conn(
             conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, spec=task_upsert
+        )
+    for intent_update in changes.intent_updates:
+        update_ledger_intent_for_root_on_conn(
+            conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, spec=intent_update
         )
     # C13: Allocate incoming request attachments BEFORE snapshot_restores so reassigned tasks
     # keep the exact same A1..An numbers while restore retains the higher counter for later files.

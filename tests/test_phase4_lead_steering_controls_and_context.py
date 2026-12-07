@@ -131,16 +131,26 @@ class _LeadMiniTaskManager:
         if info is not None:
             info.state = new_state
 
-    def enqueue_task(self, task_id: str, *, front: bool = False) -> None:
+    def enqueue_task(self, task_id: str, *, front: bool = False) -> bool:
+        from custom_agents.task_queue_safety import is_ready
+
+        if not is_ready(self, task_id):
+            return False
         q = self.task_state.task_queue
         if task_id in q:
-            return
+            if not front or q[0] == task_id:
+                return True
+            self.task_state.task_queue = deque(item for item in q if item != task_id)
+            self.task_state.task_queue.appendleft(task_id)
+            return True
         if front:
             q.appendleft(task_id)
         else:
             q.append(task_id)
+        return True
 
-    def _persist_runtime_state(self) -> None:
+    def _persist_runtime_state(self, *, task_id: Optional[str] = None) -> None:
+        _ = task_id
         return None
 
     def _check_queue_backlog_warning(self) -> None:
@@ -982,3 +992,97 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
     _discard_task_steering_memory(lead, task_id="root_term_2", reason="completed")
     assert coord.is_priority_requested("root_term_2") is False
     assert coord.was_decided("root_term_2", "ps_2") is False
+
+
+@pytest.mark.asyncio
+async def test_c40_completion_error_does_not_call_settle_failed_turn_and_task_query_request_runs_post_check(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C40:
+    1. A failure in _complete_task_and_schedule_aar_review propagates out of _resume_task_with_directive
+       without invoking settle_failed_turn on the already-completing task, while still running the
+       post-steering turn check.
+    2. TaskQuery REQUEST host on a lead root runs maybe_run_post_steering_turn_check after returning.
+    """
+
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_message_runtime import _handle_task_query_message
+    from custom_agents.task_resume_runtime import _resume_task_with_directive
+    from custom_messages.contracts.task_v1 import TaskQuery
+
+    tm = TaskManager(
+        storage_settings=StorageSettings(
+            backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c40.db"))
+        )
+    )
+    tm.set_owner_identity("lead_1", "Lead", TEAM, "TeamArchitect")
+    assert tm.add_task(
+        Task(task_id="root_c40", task_type=MessageMetaType.REQUEST, problem_statement="Root"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="corr_c40"),
+        owner_person_id="person_1",
+    )
+    tm.update_main_task_state("root_c40", ProgressState.WAITING, "2026-12-06T12:00:00Z")
+    parent_info = tm.get_task_info("root_c40")
+    assert parent_info is not None
+
+    failed_calls: list[str] = []
+    post_checks: list[str] = []
+
+    async def _fail_settle(_agent: Any, tid: str, _info: Any, _exc: Exception) -> None:
+        failed_calls.append(tid)
+
+    async def _record_post_check(_agent: Any, tid: Optional[str], **_kw: Any) -> bool:
+        if tid:
+            post_checks.append(tid)
+        return False
+
+    async def _boom_complete(_tid: str, _ts: str) -> None:
+        raise RuntimeError("aar scheduling exploded")
+
+    monkeypatch.setattr("custom_agents.task_resume_runtime.settle_failed_turn", _fail_settle)
+    monkeypatch.setattr("custom_agents.lead_steering_runtime.maybe_run_post_steering_turn_check", _record_post_check)
+
+    lead = SimpleNamespace(
+        id="lead_1",
+        name="Lead",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=tm,
+        _conversation_store=None,
+        process_llm_interaction=AsyncMock(
+            return_value=Task(task_id="root_c40", task_type=MessageMetaType.RESPONSE, answer="Final answer")
+        ),
+        _complete_task_and_schedule_aar_review=_boom_complete,
+        _logger=logging.getLogger("test.c40"),
+    )
+
+    with pytest.raises(RuntimeError, match="aar scheduling exploded"):
+        await _resume_task_with_directive(lead, parent_info, "Resume now")
+    assert failed_calls == [], "Completion error must never invoke settle_failed_turn"
+    assert post_checks == ["root_c40"]
+
+    # Part 2: TaskQuery REQUEST host on lead root runs post-steering turn check.
+    post_checks.clear()
+    req_query = TaskQuery(
+        task_query_id="tq_c40",
+        parent_task_id="root_c40",
+        query_type=MessageMetaType.REQUEST,
+        message="Need clarification",
+    )
+    lead.process_llm_interaction = AsyncMock(
+        return_value=TaskQuery(
+            task_query_id="tq_c40",
+            parent_task_id="root_c40",
+            query_type=MessageMetaType.RESPONSE,
+            message="Clarified",
+        )
+    )
+    await _handle_task_query_message(
+        lead,
+        req_query,
+        MessageHeader(from_agent_id="worker_1"),
+        MessageMeta(msg_correlation_id="corr_c40"),
+    )
+    assert post_checks == ["root_c40"]

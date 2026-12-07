@@ -1205,23 +1205,31 @@ async def _handle_task_query_for_parent(
         self._logger.info(
             f"[{self.id}] Processing TaskQuery REQUEST {task_query_msg.task_query_id} for LLM response."
         )
+        req_shutdown_cancelled = False
         try:
-            return_query: TaskQuery = await self.process_llm_interaction(
-                msg_content=task_query_msg,
-                msg_header=incoming_msg_header,
-                msg_meta=incoming_msg_meta,
+            try:
+                return_query: TaskQuery = await self.process_llm_interaction(
+                    msg_content=task_query_msg,
+                    msg_header=incoming_msg_header,
+                    msg_meta=incoming_msg_meta,
+                )
+            except asyncio.CancelledError:
+                # Runtime shutdown cancels this owner; a user stop cancels its child turn.
+                if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                    req_shutdown_cancelled = True
+                    raise
+                await handle_interrupted_turn(
+                    self, task_id=parent_task_id, task_info=parent_task_info
+                )
+                return
+            self._logger.info(
+                f"[{self.id}] Generated TaskQuery RESPONSE: [{return_query.task_query_id}]"
             )
-        except asyncio.CancelledError:
-            # Runtime shutdown cancels this owner; a user stop cancels its child turn.
-            if (owner := asyncio.current_task()) is not None and owner.cancelling():
-                raise
-            await handle_interrupted_turn(
-                self, task_id=parent_task_id, task_info=parent_task_info
-            )
-            return
-        self._logger.info(
-            f"[{self.id}] Generated TaskQuery RESPONSE: [{return_query.task_query_id}]"
-        )
+        finally:
+            if not req_shutdown_cancelled:
+                from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+                await maybe_run_post_steering_turn_check(self, parent_task_id)
 
     elif task_query_msg.query_type == MessageMetaType.RESPONSE:
         self._logger.info(
@@ -1450,11 +1458,28 @@ async def _handle_task_query_for_parent(
 
         shutdown_cancelled = False
         try:
-            result = await self.process_llm_interaction(
-                msg_content=parent_task_info.task,
-                msg_header=parent_task_info.header,
-                msg_meta=parent_task_info.meta,
-            )
+            try:
+                result = await self.process_llm_interaction(
+                    msg_content=parent_task_info.task,
+                    msg_header=parent_task_info.header,
+                    msg_meta=parent_task_info.meta,
+                )
+            except asyncio.CancelledError:
+                # Runtime shutdown cancels this owner; a user stop cancels its child turn.
+                if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                    shutdown_cancelled = True
+                    raise
+                await handle_interrupted_turn(
+                    self, task_id=parent_task_id, task_info=parent_task_info
+                )
+                return
+            except Exception as exc:
+                # The parent holds the execution slot (IN_PROGRESS above); release it.
+                await settle_failed_turn(self, parent_task_id, parent_task_info, exc)
+                return
+
+            # C40: Keep completion + AAR scheduling outside the inner turn-failure except block
+            # so completion errors propagate instead of failing an already-completing task.
             if (
                 isinstance(result, Task)
                 and result.answer
@@ -1474,19 +1499,6 @@ async def _handle_task_query_for_parent(
                     self._logger.info(
                         f"[{self.id}] Task: {parent_task_id} is now marked as COMPLETED"
                     )
-        except asyncio.CancelledError:
-            # Runtime shutdown cancels this owner; a user stop cancels its child turn.
-            if (owner := asyncio.current_task()) is not None and owner.cancelling():
-                shutdown_cancelled = True
-                raise
-            await handle_interrupted_turn(
-                self, task_id=parent_task_id, task_info=parent_task_info
-            )
-            return
-        except Exception as exc:
-            # The parent holds the execution slot (IN_PROGRESS above); release it.
-            await settle_failed_turn(self, parent_task_id, parent_task_info, exc)
-            return
         finally:
             if not shutdown_cancelled:
                 from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check

@@ -9019,10 +9019,10 @@ def build_agent_protocol1_work_bridge(
                 ledger = bridge_holder[0]._work_ledger()
                 if ledger is not None:
                     sub_lbl = await asyncio.to_thread(
-                        ledger.label_for_record,
-                        parent_task_id,
-                        "subtask",
-                        decoded.task_id,
+                        ledger.get_label_by_record_id,
+                        label_kind="subtask",
+                        record_id=decoded.task_id,
+                        task_id=parent_task_id,
                     )
                     raw_da = (sub_lbl.metadata or {}).get("decisions_ahead") if sub_lbl is not None else None
                     if isinstance(raw_da, list):

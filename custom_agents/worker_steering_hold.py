@@ -1052,21 +1052,26 @@ async def send_steering_seen_progress_best_effort(
     if bridge is None or not callable(getattr(bridge, "send_task_progress", None)):
         return False
     custody_token = int(getattr(task_info, "custody_token", 0) or 0)
-    if custody_token < 1:
-        from custom_agents.protocol1_control_work import get_team_custody_repository
+    reply_target, reply_id = _reply_target_for_task(task_info)
+    row = None
+    from custom_agents.protocol1_control_work import get_team_custody_repository
 
-        team_id = str(getattr(agent, "team_id", "") or "").strip()
-        repo = get_team_custody_repository(agent)
-        if repo is not None and team_id:
-            try:
-                row = await asyncio.to_thread(repo.get, team_id, task_id)
-                if row is not None and isinstance(row.custody_token, int) and row.custody_token >= 1:
-                    custody_token = row.custody_token
-            except Exception:  # noqa: BLE001
-                custody_token = 0
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    repo = get_team_custody_repository(agent)
+    if repo is not None and team_id:
+        try:
+            row = await asyncio.to_thread(repo.get, team_id, task_id)
+        except Exception:  # noqa: BLE001
+            row = None
+    if custody_token < 1 and row is not None and isinstance(row.custody_token, int) and row.custody_token >= 1:
+        custody_token = row.custody_token
+    if row is not None:
+        row_rt = str(getattr(row, "requester_target", "") or "").strip()
+        row_rid = str(getattr(row, "requester_id", "") or "").strip()
+        if row_rt in {"agent", "edge"} and row_rid:
+            reply_target, reply_id = row_rt, row_rid
     if custody_token < 1:
         return False
-    reply_target, reply_id = _reply_target_for_task(task_info)
     sequence = registry.next_progress_sequence(task_id)
     try:
         await bridge.send_task_progress(

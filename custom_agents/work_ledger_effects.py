@@ -31,6 +31,7 @@ from storage.work_ledger_sql import (
     LABEL_KIND_SUBTASK,
     WorkLedgerChanges,
     WorkLedgerEventAppend,
+    WorkLedgerIntentUpdate,
     WorkLedgerLabelAllocation,
     WorkLedgerLabelStateUpdate,
     WorkLedgerTaskUpsert,
@@ -140,6 +141,7 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     child_task_id = body_task_id if (body_task_id and body_task_id != task_id) else None
 
     task_upserts: list[WorkLedgerTaskUpsert] = []
+    intent_updates: list[WorkLedgerIntentUpdate] = []
     label_updates: list[WorkLedgerLabelStateUpdate] = []
     wait_upserts: list[WorkLedgerWaitUpsert] = []
     wait_closes: list[WorkLedgerWaitClose] = []
@@ -297,14 +299,10 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         resolved_root = root_tid or resolved_root
         details.update({"root_task_id": root_tid, "version": version, "text": text})
         summary = f"Intent updated to v{version}"
-        target_tid = task_id or root_tid
-        if target_tid and root_tid:
-            task_upserts.append(
-                WorkLedgerTaskUpsert(
-                    task_id=target_tid,
+        if root_tid:
+            intent_updates.append(
+                WorkLedgerIntentUpdate(
                     root_task_id=root_tid,
-                    person_ref=ctx.person_ref,
-                    state=None,
                     intent_version=version,
                     intent_text=text or None,
                     now=ctx.now,
@@ -313,6 +311,7 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
 
     return WorkLedgerChanges(
         task_upserts=tuple(task_upserts),
+        intent_updates=tuple(intent_updates),
         label_updates=tuple(label_updates),
         wait_upserts=tuple(wait_upserts),
         wait_closes=tuple(wait_closes),
