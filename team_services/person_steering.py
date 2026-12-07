@@ -639,9 +639,14 @@ class PersonSteeringService:
                 attachments=attachments,
                 replied_message=replied_message,
             )
+            has_unreachable = any(t.delivery_mode == TARGET_MODE_UNREACHABLE for t in targets)
             return SteeringSessionPlan(
                 create_session=True,
-                state=STEERING_STATE_PASSED_ON if direct_forwarded > 0 else STEERING_STATE_WITH_LEAD,
+                state=(
+                    STEERING_STATE_PASSED_ON
+                    if (direct_forwarded > 0 and not has_unreachable)
+                    else STEERING_STATE_WITH_LEAD
+                ),
                 holds_sent=0,
                 direct_forwarded_count=direct_forwarded,
                 account_wait_until=None,

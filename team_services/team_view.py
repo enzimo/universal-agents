@@ -1119,9 +1119,18 @@ class TeamViewWriter(TeamViewTaskWriter):
         return ok
 
     def is_agent_reachable(self, agent_id: str) -> bool:
-        """Return False when the cached team roster marks ``agent_id`` offline; True otherwise."""
+        """Return whether ``agent_id`` is reachable from authoritative live ``TeamAgents`` (or cached roster fallback)."""
 
-        snap = self._roster_snapshots.get(str(agent_id or "").strip())
+        aid = str(agent_id or "").strip()
+        if not aid:
+            return False
+        agents = self._team_agents
+        if agents is not None:
+            ready = getattr(agents, "ready", None)
+            is_ready = bool(ready.is_set()) if ready is not None and callable(getattr(ready, "is_set", None)) else True
+            if is_ready and callable(getattr(agents, "agent", None)):
+                return agents.agent(aid) is not None
+        snap = self._roster_snapshots.get(aid)
         if snap is None:
             return True
         return snap[3] != "offline"

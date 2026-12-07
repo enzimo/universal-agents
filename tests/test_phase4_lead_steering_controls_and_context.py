@@ -1086,3 +1086,170 @@ async def test_c40_completion_error_does_not_call_settle_failed_turn_and_task_qu
         MessageMeta(msg_correlation_id="corr_c40"),
     )
     assert post_checks == ["root_c40"]
+
+
+@pytest.mark.asyncio
+async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_on_shutdown_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F7: _resume_interrupted_task_turn calls maybe_run_post_steering_turn_check in finally unless cancelled."""
+
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.task_steering_runtime import (
+        StrandsInterruptedTurnSession,
+        TaskSteering,
+        TaskSteeringType,
+        _resume_interrupted_task_turn,
+    )
+    from custom_tools.runtime_context import TaskWork
+
+    tm = TaskManager(
+        storage_settings=StorageSettings(
+            backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f7.db"))
+        )
+    )
+    tm.set_owner_identity("lead_1", "Lead", TEAM, "TeamArchitect")
+    assert tm.add_task(
+        Task(task_id="root_f7", task_type=MessageMetaType.REQUEST, problem_statement="Root"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="corr_f7"),
+        owner_person_id="person_1",
+    )
+    tm.update_main_task_state("root_f7", ProgressState.WAITING, "2026-12-06T12:00:00Z")
+
+    post_checks: list[str] = []
+
+    async def _record_post_check(_agent: Any, tid: Optional[str], **_kw: Any) -> bool:
+        if tid:
+            post_checks.append(tid)
+        return True
+
+    async def _fake_run_resumed_ok(*_a: Any, **_kw: Any) -> str:
+        return "resumed_ok"
+
+    async def _fake_run_resumed_cancel(*_a: Any, **_kw: Any) -> str:
+        raise asyncio.CancelledError("shutdown")
+
+    monkeypatch.setattr("custom_agents.lead_steering_runtime.maybe_run_post_steering_turn_check", _record_post_check)
+    monkeypatch.setattr("custom_agents.task_steering_runtime._run_resumed_turn", _fake_run_resumed_ok)
+    monkeypatch.setattr("custom_agents.task_steering_runtime.stop_tool_calls", AsyncMock())
+
+    def _make_session() -> StrandsInterruptedTurnSession:
+        return StrandsInterruptedTurnSession(
+            task_id="root_f7",
+            strands=SimpleNamespace(),
+            invoke_kwargs={},
+            callback_handler=lambda *_a, **_kw: None,
+            full_prompt="prompt",
+            msg_content=tm.get_task_info("root_f7").task,  # type: ignore[union-attr]
+            msg_header=MessageHeader(from_agent_id="gateway"),
+            msg_meta=MessageMeta(msg_correlation_id="corr_f7"),
+            created_at="2026-12-06T12:00:00Z",
+            interrupts=[SimpleNamespace(interrupt_id="int_1")],  # type: ignore[list-item]
+        )
+
+    def _make_steering() -> TaskSteering:
+        return TaskSteering(
+            steering_id="ans_1",
+            steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+            target_task_id="root_f7",
+            guidance_text="Proceed",
+            interrupt_responses=[{"interrupt_id": "int_1", "response": "Proceed"}],
+        )
+
+    lead = SimpleNamespace(
+        id="lead_1",
+        name="Lead",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=tm,
+        _interrupted_turn_sessions={"root_f7": _make_session()},
+        _pending_interrupt_responses={"root_f7": _make_steering()},
+        _set_active_execution_context=lambda _tid: SimpleNamespace(is_requested=lambda: False),
+        _clear_active_execution_context=lambda: None,
+        _refresh_self_agent_state=AsyncMock(),
+        _logger=logging.getLogger("test.f7"),
+    )
+
+    # Normal resumed turn runs maybe_run_post_steering_turn_check in finally!
+    result = await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
+    assert result == "resumed_ok"
+    assert post_checks == ["root_f7"]
+
+    # CancelledError skips maybe_run_post_steering_turn_check cleanly!
+    post_checks.clear()
+    lead._interrupted_turn_sessions = {"root_f7": _make_session()}
+    lead._pending_interrupt_responses = {"root_f7": _make_steering()}
+    monkeypatch.setattr("custom_agents.task_steering_runtime._run_resumed_turn", _fake_run_resumed_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
+    assert post_checks == []
+
+
+@pytest.mark.asyncio
+async def test_f11_extend_hold_acknowledges_current_turn_only_and_preserves_c10_on_later_turns(
+    tmp_path: Path,
+) -> None:
+    """F11: extend_hold suppresses C10 on that turn only without marking the session permanently decided."""
+
+    from custom_agents.lead_steering_runtime import (
+        handle_post_steering_turn_check,
+        record_lead_steering_decision,
+    )
+    from storage.team_steering_sql import SteeringSessionRecord
+
+    now = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+    open_session = SteeringSessionRecord(
+        team_id=TEAM,
+        person_steering_id="ps_1",
+        root_task_id="root_1",
+        request_id="req_1",
+        lead_agent_id="lead_1",
+        person_ref="pref_alice",
+        text="Switch to US",
+        attachments_json=None,
+        replied_message_json=None,
+        state=STEERING_STATE_WITH_LEAD,
+        holds_sent=1,
+        direct_forwarded_count=0,
+        account_wait_until=now + timedelta(seconds=15),
+        hold_until=now + timedelta(seconds=300),
+        extension_used=True,
+        lead_notified_at=now,
+        lead_message_id="msg_lead_1",
+        decided_at=None,
+        decided_note=None,
+        timed_out_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    custody_repo = SimpleNamespace(
+        list_open_steering_sessions_for_root=lambda _team, _root: [open_session]
+    )
+    tm = _LeadMiniTaskManager(
+        {"root_1": _make_root_info("root_1", state=ProgressState.WAITING)},
+    )
+    lead = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=tm,
+    )
+    coord = get_lead_steering_coordinator(lead)
+
+    # Turn 1: open session ps_1 present at turn start; lead calls extend_hold -> NO C10 follow-up on turn 1.
+    coord.record_turn_open_sessions("root_1", {"ps_1"})
+    record_lead_steering_decision(
+        lead,
+        root_task_id="root_1",
+        person_steering_id="ps_1",
+        decision_type="extend_hold",
+    )
+    assert coord.was_decided("root_1", "ps_1") is False
+    assert await handle_post_steering_turn_check(lead, "root_1", custody_repo=custody_repo) is False
+
+    # Turn 2: session ps_1 is STILL open, lead finishes turn 2 without deciding -> C10 follow-up MUST fire!
+    coord.record_turn_open_sessions("root_1", {"ps_1"})
+    assert await handle_post_steering_turn_check(lead, "root_1", custody_repo=custody_repo) is True
+    assert list(tm.task_state.task_queue) == ["root_1"]

@@ -1056,3 +1056,105 @@ def test_concurrent_decide_vs_account_and_expiry_no_deadlock_single_dispatch(
         assert s2 is not None and s2.state == dispatches[0]
         repo_a.close()
         repo_b.close()
+
+
+def test_f3_fixed_width_iso_utc_whole_second_vs_microsecond_expiry(tmp_path: Path) -> None:
+    """F3: _iso_utc emits fixed-width microseconds so whole-second hold_until compares strictly < +500ms in SQL."""
+
+    from storage.team_steering_sql import _iso_utc
+
+    whole = datetime(2026, 10, 22, 4, 30, 0, 0, tzinfo=timezone.utc)
+    half_later = datetime(2026, 10, 22, 4, 30, 0, 500_000, tzinfo=timezone.utc)
+    assert _iso_utc(whole) == "2026-10-22T04:30:00.000000Z"
+    assert _iso_utc(half_later) == "2026-10-22T04:30:00.500000Z"
+    assert _iso_utc(whole) < _iso_utc(half_later)
+
+    _settings, repo, _outbox = _setup_repo(tmp_path)
+    _seed_claimed_task(repo, task_id="root_f3", root_task_id="root_f3", parent_task_id=None, holder_agent_id="lead_1")
+    _seed_claimed_task(repo, task_id="sub_f3", root_task_id="root_f3", parent_task_id="root_f3", holder_agent_id="worker_1")
+
+    repo.accept_person_steering_session(
+        team_id=TEAM,
+        task_id="root_f3",
+        steer_id="ps_f3",
+        expected_holder_agent_id="lead_1",
+        person_ref="person_alice",
+        text="Microsecond expiry check",
+        text_excerpt="Microsecond expiry check",
+        attachments=(),
+        replied_message=None,
+        command_outcome=_outcome("ps_f3"),
+        now=whole - timedelta(seconds=10),
+        plan_builder=lambda _r, _d: SteeringSessionPlan(
+            create_session=True,
+            state=STEERING_STATE_COLLECTING,
+            holds_sent=1,
+            direct_forwarded_count=0,
+            account_wait_until=whole,
+            hold_until=whole,
+            lead_outbox=None,
+            targets=(
+                SteeringTargetInsert(
+                    task_id="sub_f3",
+                    holder_agent_id="worker_1",
+                    delivery_mode=TARGET_MODE_HELD,
+                    reachable=True,
+                    hold_steer_id="hold_f3",
+                    hold_outbox=_make_outbox_entry("msg_hold_f3", task_id="sub_f3"),
+                ),
+            ),
+        ),
+    )
+
+    # At half_later (whole + 500ms), whole-second hold_until MUST be expired (previously 'Z' > '.' broke SQL <=)!
+    batch = repo.expire_due_steering_holds(
+        team_id=TEAM,
+        now=half_later,
+        build_timeout_release_outbox=lambda _s, t, _h: (
+            "to_f3",
+            _make_outbox_entry("msg_to_f3", task_id=t.task_id),
+        ),
+        build_hold_timed_out_fact=lambda s: _make_outbox_entry("fact_to_f3", kind="ledger.fact", task_id=s.root_task_id),
+    )
+    assert len(batch.expired_sessions) == 1
+    assert batch.expired_sessions[0].person_steering_id == "ps_f3"
+
+
+def test_f5_delete_person_steering_state_pg_canonical_lock_order() -> None:
+    """F5: delete_person_steering_state_in_tx locks sessions ASC FOR UPDATE before deleting targets/sessions/intents."""
+
+    from storage.team_steering_sql import delete_person_steering_state_in_tx
+
+    executed_sql: list[str] = []
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple[Any, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return list(self._rows)
+
+    class _FakePgConn:
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
+            _ = params
+            executed_sql.append(" ".join(sql.split()))
+            if "SELECT person_steering_id FROM team_services_steering_sessions" in sql:
+                return _FakeCursor([("ps_1",), ("ps_2",)])
+            return _FakeCursor([])
+
+    delete_person_steering_state_in_tx(
+        _FakePgConn(),
+        POSTGRES,
+        team_id=TEAM,
+        person_ref="person_departed",
+    )
+    assert len(executed_sql) == 5
+    # 1. Lock sessions in canonical ASC order FIRST.
+    assert executed_sql[0].startswith("SELECT person_steering_id FROM team_services_steering_sessions")
+    assert "ORDER BY person_steering_id ASC FOR UPDATE" in executed_sql[0]
+    # 2. Delete targets per locked session next.
+    assert executed_sql[1].startswith("DELETE FROM team_services_steering_targets")
+    assert executed_sql[2].startswith("DELETE FROM team_services_steering_targets")
+    # 3. Delete sessions, then intents.
+    assert executed_sql[3].startswith("DELETE FROM team_services_steering_sessions")
+    assert executed_sql[4].startswith("DELETE FROM team_services_request_intents")

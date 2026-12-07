@@ -578,8 +578,120 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
     assert sent_results[0]["intent_version"] == 1
     assert sent_results[0]["steering_seen"] == "steer_lead_42"
 
-    # Restarted worker (empty hold registry) still recovers steering_seen from persisted execution_history!
+    # F6: Restarted worker (empty hold registry) recovers steering_seen from real persisted history
+    # written by apply_protocol1_task_steer (canonical GUIDANCE_ACCEPTED_EVENT / STEERING_RELEASE_APPLIED_EVENT),
+    # while ignoring synthetic refusal clears (reason='guidance_cleared_hold_before_refusal').
+    from unittest.mock import AsyncMock
+
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+    from custom_agents.worker_steering_hold import (
+        STEERING_RELEASE_APPLIED_EVENT,
+        SYNTHETIC_REFUSAL_CLEAR_REASON,
+        extract_last_steering_seen_from_history,
+    )
+
+    register_protocol1_steering_hooks()
+    sub_hist_task = Task(
+        task_id="sub_1",
+        parent_task_id="root_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Analyze US revenue",
+        execution_history=[],
+    )
+    sub_hist_info = SimpleNamespace(
+        task=sub_hist_task,
+        meta=MessageMeta(msg_correlation_id="corr_1", root_task_id="root_1"),
+        header=MessageHeader(from_agent_id="lead_1", to_agent_id="worker_1"),
+        state=ProgressState.IN_PROGRESS,
+    )
+
+    def _append_hist(
+        _tid: str,
+        summary: str,
+        *,
+        entry_type: Any = TaskHistoryType.TASK_EVENT,
+        importance: Any = TaskHistoryImportance.NORMAL,
+        details: Optional[dict[str, Any]] = None,
+    ) -> TaskHistoryEntry:
+        entry = TaskHistoryEntry(
+            entry_id=f"h_{len(sub_hist_task.execution_history) + 1}",
+            task_id="sub_1",
+            timestamp=format_timestamp(NOW),
+            entry_type=entry_type,
+            importance=importance,
+            summary=summary,
+            details=details or {},
+        )
+        sub_hist_task.execution_history.append(entry)
+        return entry
+
+    worker_pre_restart = SimpleNamespace(
+        id="worker_1",
+        team_id=TEAM,
+        is_team_lead=False,
+        paused=True,
+        mid_turn_steering_enabled=True,
+        task_manager=SimpleNamespace(
+            operations_runtime=SimpleNamespace(run=AsyncMock(side_effect=lambda fn, *a, **kw: fn(*a, **kw))),
+            append_history_entry=_append_hist,
+            get_task_info=lambda tid: sub_hist_info if tid == "sub_1" else None,
+        ),
+        _protocol1_work_bridge=_ResultBridge(),
+    )
+    await apply_protocol1_task_steer(
+        worker_pre_restart,
+        task_info=sub_hist_info,
+        decoded=DecodedTaskSteer(
+            task_id="sub_1",
+            steer_id="steer_persisted_99",
+            person_steering_id="ps_99",
+            action_type="guidance",
+            guidance_source="lead",
+            guidance_text="Focus on US SaaS only.",
+            attachments=(),
+            replied_message=None,
+            sender_agent_id="lead_1",
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=NOW + timedelta(minutes=5),
+            issued_at=NOW,
+        ),
+        blob_store=None,
+    )
+    # Append a trailing synthetic refusal clear — must be ignored when recovering steering_seen!
+    sub_hist_task.execution_history.append(
+        TaskHistoryEntry(
+            entry_id="h_refusal_clear",
+            task_id="sub_1",
+            timestamp=format_timestamp(NOW + timedelta(seconds=1)),
+            entry_type=TaskHistoryType.TASK_EVENT,
+            importance=TaskHistoryImportance.NORMAL,
+            summary="Synthetic hold clear on refusal",
+            details={
+                "event": STEERING_RELEASE_APPLIED_EVENT,
+                "steer_id": "clear:steer_bad",
+                "reason": SYNTHETIC_REFUSAL_CLEAR_REASON,
+            },
+        )
+    )
+    assert extract_last_steering_seen_from_history(sub_hist_task.execution_history) == "steer_persisted_99"
+
     worker_restarted = SimpleNamespace(
+        id="worker_1",
+        team_id=TEAM,
+        is_team_lead=False,
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+        _protocol1_work_bridge=_ResultBridge(),
+    )
+    # Rebuild holds from persisted history ALSO restores last_steering_seen accurately.
+    rebuilt_reg = get_worker_hold_registry(worker_restarted)
+    rebuilt_reg.rebuild_holds_from_history(task_id="sub_1", history=sub_hist_task.execution_history)
+    assert rebuilt_reg.last_steering_seen("sub_1") == "steer_persisted_99"
+
+    # Even with a brand-new empty hold registry (no rebuild called), protocol1_work history fallback recovers it!
+    worker_restarted_empty = SimpleNamespace(
         id="worker_1",
         team_id=TEAM,
         is_team_lead=False,
@@ -592,24 +704,14 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
             parent_task_id="root_1",
             task_type=MessageMetaType.RESPONSE,
             answer="US revenue = $4.2M",
-            execution_history=[
-                TaskHistoryEntry(
-                    entry_id="hist_1",
-                    task_id="sub_1",
-                    timestamp=format_timestamp(NOW),
-                    entry_type=TaskHistoryType.TASK_EVENT,
-                    importance=TaskHistoryImportance.HIGH,
-                    summary="Applied lead steering",
-                    details={"event": "task_steering_guidance_applied", "steering_id": "steer_persisted_99"},
-                )
-            ],
+            execution_history=list(sub_hist_task.execution_history),
         ),
         msg_header=MessageHeader(from_agent_id="worker_1", to_agent_id="lead_1"),
         msg_meta=MessageMeta(msg_correlation_id="corr_1", root_task_id="root_1"),
     )
     assert (
         await dispatch_agent_protocol1_outbound(
-            worker_restarted, envelope=res_with_history, routing_key="lead_1"
+            worker_restarted_empty, envelope=res_with_history, routing_key="lead_1"
         )
         is True
     )

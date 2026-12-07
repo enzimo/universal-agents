@@ -1438,6 +1438,8 @@ async def _record_hold_cleared_on_refusal(
 ) -> None:
     """Persist release history if a hold was cleared before a guidance refusal so restarts agree (C02, C05)."""
 
+    from custom_agents.worker_steering_hold import SYNTHETIC_REFUSAL_CLEAR_REASON
+
     with contextlib.suppress(Exception):
         await _run_tm_op(
             agent.task_manager,
@@ -1451,7 +1453,7 @@ async def _record_hold_cleared_on_refusal(
                 "steer_id": f"clear:{decoded.steer_id}",
                 "person_steering_id": decoded.person_steering_id,
                 "sender": decoded.sender_agent_id or decoded.sender_runtime,
-                "reason": "guidance_cleared_hold_before_refusal",
+                "reason": SYNTHETIC_REFUSAL_CLEAR_REASON,
             },
         )
 
@@ -1541,27 +1543,38 @@ async def apply_protocol1_task_steer(
         return outcome
 
     registry = get_worker_hold_registry(agent)
-    cleared_holds: list[Any] = []
-    if is_subtask:
-        # C02: Subtask guidance clears any matching hold FIRST before any refusal check
-        # so a worker is never left stuck held after steering arrives.
-        cleared_holds = registry.clear_hold(
+    clear_all_if_unspecified = (
+        decoded.person_steering_id is None
+        and decoded.guidance_source in SESSION_GUIDANCE_SOURCES
+    )
+    # F1: Check whether a matching hold is open WITHOUT clearing/waking waiters yet so
+    # an active held worker cannot wake and commit a pre-steering result while attachments,
+    # history, or pending guidance are still being persisted. Every refusal and duplicate
+    # branch still clears the hold (keeping C02 intact).
+    has_matching_hold = is_subtask and registry.has_matching_hold(
+        task_id,
+        person_steering_id=decoded.person_steering_id,
+        steer_id=decoded.steer_id,
+        match_all_if_unspecified=clear_all_if_unspecified,
+    )
+
+    def _clear_matching_hold() -> list[Any]:
+        if not is_subtask:
+            return []
+        return registry.clear_hold(
             task_id,
             person_steering_id=decoded.person_steering_id,
             steer_id=decoded.steer_id,
-            clear_all_if_unspecified=(
-                decoded.person_steering_id is None
-                and decoded.guidance_source in SESSION_GUIDANCE_SOURCES
-            ),
+            clear_all_if_unspecified=clear_all_if_unspecified,
         )
-    was_held = bool(cleared_holds)
+
     allow_without_mid_turn = is_subtask and (
-        was_held
+        has_matching_hold
         or decoded.person_steering_id is not None
         or decoded.guidance_source in SESSION_GUIDANCE_SOURCES
     )
     if not mid_turn_steering_enabled(agent) and not allow_without_mid_turn:
-        if was_held:
+        if _clear_matching_hold():
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         logger.info(
             "Refused protocol 1 task.steer guidance because mid-turn steering is disabled for this agent. "
@@ -1573,7 +1586,7 @@ async def apply_protocol1_task_steer(
         raise DeliveryRefused("task_closed", task_id=task_id)
     text = (decoded.guidance_text or "").strip()
     if not text:
-        if was_held:
+        if _clear_matching_hold():
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_unknown", task_id=task_id)
     seen = getattr(agent, "_processed_task_steering_ids", None)
@@ -1582,7 +1595,7 @@ async def apply_protocol1_task_steer(
         agent._processed_task_steering_ids = seen
     _saved, saved_keys = _saved_proactive_guidance(task_info)
     if decoded.steer_id in seen or decoded.steer_id in saved_keys:
-        if was_held:
+        if _clear_matching_hold():
             schedule_pending_work(agent)
         return "duplicate_guidance"
 
@@ -1596,7 +1609,7 @@ async def apply_protocol1_task_steer(
             logger=logger,
         )
     except DeliveryRefused:
-        if was_held:
+        if _clear_matching_hold():
             await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise
     steering = TaskSteering(
@@ -1614,6 +1627,8 @@ async def apply_protocol1_task_steer(
     )
     recorded = await _record_guidance_history(agent, task_id, steering, applied=False)
     if not recorded:
+        if _clear_matching_hold():
+            await _record_hold_cleared_on_refusal(agent, task_id=task_id, decoded=decoded)
         raise DeliveryRefused("task_closed", task_id=task_id)
     seen.add(decoded.steer_id)
     pending_map = getattr(agent, "_pending_proactive_task_steering", None)
@@ -1621,6 +1636,9 @@ async def apply_protocol1_task_steer(
         pending_map = {}
         agent._pending_proactive_task_steering = pending_map
     pending_map.setdefault(task_id, []).append(steering)
+    # F1: Clear the matching hold and wake safe-point waiters ONLY AFTER attachments,
+    # history, and pending_map are durably in place so the resumed worker reads guidance.
+    _clear_matching_hold()
     await send_steering_seen_progress_best_effort(
         agent,
         task_info=task_info,

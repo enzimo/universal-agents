@@ -915,6 +915,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         )
     # A resumed turn is a new turn: it gets its own stop for its commands.
     tool_stop = agent._set_active_execution_context(task_id)
+    shutdown_cancelled = False
     try:
         try:
             await agent.task_manager.operations_runtime.run(
@@ -938,6 +939,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
             await settle_failed_turn(agent, task_id, task_info, _as_provider_timeout(exc))
             return None
     except asyncio.CancelledError:
+        shutdown_cancelled = True
         # Like a fresh turn (sdk.strands.turn): end the turn's tool work
         # wherever the stop landed, including while settling a failure.
         await stop_tool_calls(tool_stop, agent._logger, reason=TURN_CANCELLED_REASON)
@@ -945,6 +947,10 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     finally:
         agent._clear_active_execution_context()
         await agent._refresh_self_agent_state()
+        if not shutdown_cancelled:
+            from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+            await maybe_run_post_steering_turn_check(agent, task_id, logger=agent._logger)
 
 
 def _as_provider_timeout(error: Exception) -> Exception:

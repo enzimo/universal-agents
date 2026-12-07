@@ -1008,3 +1008,71 @@ async def test_tasks_progress_zero_hold_and_decisions_ahead_lifecycle_c07(tmp_pa
         assert p_da_1["steering"] == {"state": "passed_on", "held": 0, "reached": 1, "total": 1}
         sess_da = repo.get_steering_session(TEAM, "ps_da_prog")
         assert sess_da is not None and sess_da.state == STEERING_STATE_PASSED_ON
+
+
+@pytest.mark.asyncio
+async def test_f10_extend_hold_refuses_without_consuming_extension_when_clamped_not_later(
+    tmp_path: Path,
+) -> None:
+    """F10: extend_hold refuses without spending extension_used when clamped_upper <= session.hold_until."""
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_request_with_subtasks(
+            repo,
+            person_ref=env["alice_ref"],
+            now=now,
+            subtasks=(("sub_1", "worker_1", "Worker"),),
+        )
+        stack = _build_service_stack(env, hold_seconds=300)
+        ops: TaskOperations = stack["ops"]
+
+        await ops.handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_f10", "task_id": "root_1", "text": "Wait"},
+                person_ref=env["alice_ref"],
+                command_id="ps_f10",
+            )
+        )
+        # Immediately at t=0, session.hold_until == now + 300s == max_hold_until.
+        # Asking for +600s clamps to max_hold_until == session.hold_until -> must refuse WITHOUT spending extension_used!
+        noop_req = {
+            "request_id": "req_ext_noop",
+            "person_steering_id": "ps_f10",
+            "root_task_id": "root_1",
+            "decision": {
+                "type": "extend_hold",
+                "until": format_timestamp(now + timedelta(seconds=600)),
+            },
+        }
+        noop_reply = await ops.handle(
+            _lead_frame(kind="steering.decide", body=noop_req, token_root_task_id="root_1", person_ref=env["alice_ref"])
+        )
+        _validate_request_and_reply("steering.decide", noop_req, noop_reply)
+        assert noop_reply["outcome"] == "not_own_request"
+        sess_mid = repo.get_steering_session(TEAM, "ps_f10")
+        assert sess_mid is not None and sess_mid.extension_used is False
+
+        # Once time advances by 60s, max_hold_until = now + 360s > session.hold_until -> the single extension succeeds!
+        env["clock"].now = now + timedelta(seconds=60)
+        ok_req = {
+            "request_id": "req_ext_ok",
+            "person_steering_id": "ps_f10",
+            "root_task_id": "root_1",
+            "decision": {
+                "type": "extend_hold",
+                "until": format_timestamp(now + timedelta(seconds=360)),
+            },
+        }
+        ok_reply = await ops.handle(
+            _lead_frame(kind="steering.decide", body=ok_req, token_root_task_id="root_1", person_ref=env["alice_ref"])
+        )
+        _validate_request_and_reply("steering.decide", ok_req, ok_reply)
+        assert ok_reply["outcome"] == "ok"
+        assert ok_reply["state"] == "hold_extended"
+        sess_after = repo.get_steering_session(TEAM, "ps_f10")
+        assert sess_after is not None and sess_after.extension_used is True

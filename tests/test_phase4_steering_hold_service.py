@@ -812,3 +812,197 @@ async def test_c22_scanner_backs_off_on_persistent_error_and_unready_outbox(
         steering._outbox_fn = lambda: None
         assert await steering.scan_due_sessions() == (0, 0)
         assert await steering._next_sleep_seconds(made_progress=False) == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_f2_zero_hold_session_with_unreachable_subtasks_stays_with_lead_until_decided(
+    tmp_path: Path,
+) -> None:
+    """F2: 0-hold session with undecided unreachable subtasks does not auto-close on insert or root steering_seen."""
+
+    from team_services.decisions_ahead import serialize_decisions_ahead
+    from team_services.steering_decisions import SteeringDecisionService
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(
+            repo,
+            task_id="root_f2",
+            root_task_id="root_f2",
+            parent_task_id=None,
+            person_ref=env["alice_ref"],
+            now=now,
+            conversation_id="conv_f2",
+            target_id="lead_1",
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="sub_da",
+            root_task_id="root_f2",
+            parent_task_id="root_f2",
+            person_ref=env["alice_ref"],
+            now=now,
+            conversation_id="conv_f2",
+            target_id="worker_da",
+            claim_by=("worker_da", "Worker", "worker"),
+        )
+        _seed_task(
+            repo,
+            task_id="sub_off",
+            root_task_id="root_f2",
+            parent_task_id="root_f2",
+            person_ref=env["alice_ref"],
+            now=now,
+            conversation_id="conv_f2",
+            target_id="worker_off",
+            claim_by=("worker_off", "Worker", "worker"),
+        )
+        da_json = serialize_decisions_ahead([{"decision_id": "d_fwd", "kind": "forward_steering_to_holders"}])
+        with repo._connect() as conn:
+            conn.begin_write()
+            p = repo.dialect.bind
+            conn.execute(
+                f"UPDATE team_services_task_custody SET decisions_ahead_json = {p} WHERE team_id = {p} AND task_id = {p}",
+                (da_json, TEAM, "sub_da"),
+            )
+            conn.commit()
+
+        stack = _build_service_stack(env, offline_agents={"worker_off"})
+        decisions = SteeringDecisionService(
+            team_id=TEAM,
+            repository=repo,
+            custody_service=stack["custody"],
+            person_steering=stack["steering"],
+            team_view=stack["view"],
+            clock=env["clock"],
+        )
+        stack["ops"]._steering_decisions = decisions
+
+        reply = await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_f2", "task_id": "root_f2", "text": "Switch to US only"},
+                person_ref=env["alice_ref"],
+                command_id="ps_f2",
+            )
+        )
+        assert reply["holds_sent"] == 0
+        # Even though sub_da was directly forwarded (direct_forwarded_count=1), sub_off is unreachable
+        # and undecided -> session MUST remain with_lead, NOT prematurely passed_on!
+        sess = repo.get_steering_session(TEAM, "ps_f2")
+        assert sess is not None
+        assert sess.state == STEERING_STATE_WITH_LEAD
+        assert sess.direct_forwarded_count == 1
+
+        # Root steering_seen progress receipt must ALSO keep state='with_lead' while sub_off is undecided!
+        await stack["custody"].handle_task_progress_copy(
+            _signed_worker_delivery(
+                env,
+                kind="task.progress",
+                body={
+                    "task_id": "root_f2",
+                    "sequence": 1,
+                    "custody_token": 1,
+                    "status": "Reviewing unreachable subtask",
+                    "state": "working",
+                    "steering_seen": "ps_f2",
+                },
+                worker_agent_id="lead_1",
+                replay_key="prog_root_f2_seen",
+            )
+        )
+        sess_after_seen = repo.get_steering_session(TEAM, "ps_f2")
+        assert sess_after_seen is not None and sess_after_seen.state == STEERING_STATE_WITH_LEAD
+
+        # tasks.progress reports state='with_lead' (not prematurely 'passed_on')!
+        prog = await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.progress",
+                {"request_id": "prog_f2_1", "conversation_id": "conv_f2"},
+                person_ref=env["alice_ref"],
+                command_id="prog_f2_1",
+            )
+        )
+        assert prog["steering"]["state"] == "with_lead"
+
+        # Now steering.decide can decide the unreachable subtask cleanly!
+        lead_decide_frame = SimpleNamespace(
+            raw={
+                "kind": "steering.decide",
+                "idempotency_key": "steering.decide:req_f2_dec",
+                "body_digest": "digest_f2_dec",
+                "body": {
+                    "request_id": "req_f2_dec",
+                    "person_steering_id": "ps_f2",
+                    "root_task_id": "root_f2",
+                    "decision": {
+                        "type": "decided",
+                        "actions": [{"task_id": "sub_off", "action": {"type": "stop", "reason": "Offline"}}],
+                    },
+                },
+            },
+            frame=SimpleNamespace(
+                kind="steering.decide",
+                idempotency_key="steering.decide:req_f2_dec",
+                issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1", session="s-lead-1"),
+            ),
+            certificate=SimpleNamespace(roles=("lead_host",)),
+            session=SimpleNamespace(agent_role="lead", agent="lead_1"),
+            authority=SimpleNamespace(
+                token=SimpleNamespace(
+                    bound_to=SimpleNamespace(type="root_task", id="root_f2"),
+                    person=env["alice_ref"],
+                )
+            ),
+        )
+        dec_reply = await decisions.handle_steering_decide(lead_decide_frame)  # type: ignore[arg-type]
+        assert dec_reply["outcome"] == "ok"
+        assert dec_reply["state"] == "decided"
+        sess_final = repo.get_steering_session(TEAM, "ps_f2")
+        assert sess_final is not None and sess_final.state == "decided"
+
+
+def test_f4_team_view_writer_is_agent_reachable_consults_live_team_agents() -> None:
+    """F4: TeamViewWriter.is_agent_reachable uses live TeamAgents when ready and falls back to roster otherwise."""
+
+    import threading
+    from team_services.team_view import TeamViewWriter
+
+    class _FakeTeamAgents:
+        def __init__(self, *, ready: bool, live_ids: set[str]) -> None:
+            self.ready = threading.Event()
+            if ready:
+                self.ready.set()
+            self._live_ids = set(live_ids)
+
+        def agent(self, agent_id: str) -> Any:
+            return SimpleNamespace(agent=agent_id) if agent_id in self._live_ids else None
+
+    writer = object.__new__(TeamViewWriter)
+    writer._roster_snapshots = {}
+    writer._team_agents = _FakeTeamAgents(ready=True, live_ids={"worker_live"})
+
+    # Live agent -> reachable; uncached/departed/restarted offline worker -> NOT reachable!
+    assert writer.is_agent_reachable("worker_live") is True
+    assert writer.is_agent_reachable("worker_offline_uncached") is False
+    # Depart worker_live -> immediately unreachable even if stale snapshot says online.
+    writer._roster_snapshots["worker_live"] = ("hash", "Worker", "Worker", "online")
+    writer._team_agents._live_ids.discard("worker_live")
+    assert writer.is_agent_reachable("worker_live") is False
+
+    # When _team_agents is not ready yet, fall back to cached _roster_snapshots.
+    writer._team_agents.ready.clear()
+    writer._roster_snapshots["worker_cached_off"] = ("hash", "Worker", "Worker", "offline")
+    assert writer.is_agent_reachable("worker_live") is True
+    assert writer.is_agent_reachable("worker_cached_off") is False
+    assert writer.is_agent_reachable("worker_unknown_while_not_ready") is True
+
+    # When _team_agents is None, fall back to cached _roster_snapshots.
+    writer._team_agents = None
+    assert writer.is_agent_reachable("worker_cached_off") is False
+    assert writer.is_agent_reachable("worker_live") is True

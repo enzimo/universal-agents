@@ -73,6 +73,7 @@ class LeadSteeringTurnCoordinator:
         self._priority_roots: set[str] = set()
         self._active_steering_sessions_at_turn_start: dict[str, set[str]] = {}
         self._decided_sessions: dict[str, set[str]] = {}
+        self._extended_this_turn: dict[str, set[str]] = {}
         self._undecided_followups_used: dict[str, set[str]] = {}
 
     def mark_priority_requested(self, root_task_id: str) -> None:
@@ -105,6 +106,16 @@ class LeadSteeringTurnCoordinator:
         with self._lock:
             self._decided_sessions.setdefault(root_task_id, set()).add(person_steering_id)
 
+    def record_extension(self, root_task_id: str, person_steering_id: str) -> None:
+        """Acknowledge an ``extend_hold`` for the current turn only so later turns still enforce C10 (F11)."""
+
+        with self._lock:
+            self._extended_this_turn.setdefault(root_task_id, set()).add(person_steering_id)
+
+    def pop_turn_extended_sessions(self, root_task_id: str) -> set[str]:
+        with self._lock:
+            return self._extended_this_turn.pop(root_task_id, set())
+
     def was_decided(self, root_task_id: str, person_steering_id: str) -> bool:
         with self._lock:
             return person_steering_id in self._decided_sessions.get(root_task_id, ())
@@ -124,6 +135,7 @@ class LeadSteeringTurnCoordinator:
             self._priority_roots.discard(root_task_id)
             self._active_steering_sessions_at_turn_start.pop(root_task_id, None)
             self._decided_sessions.pop(root_task_id, None)
+            self._extended_this_turn.pop(root_task_id, None)
             self._undecided_followups_used.pop(root_task_id, None)
 
 
@@ -162,10 +174,13 @@ def record_lead_steering_decision(
     person_steering_id: str,
     decision_type: str,
 ) -> None:
-    """Record that the lead decided or extended ``person_steering_id`` on ``root_task_id`` (C10)."""
+    """Record that the lead decided or extended ``person_steering_id`` on ``root_task_id`` (C10, F11)."""
 
-    _ = decision_type
-    get_lead_steering_coordinator(agent).record_decision(root_task_id, person_steering_id)
+    coord = get_lead_steering_coordinator(agent)
+    if decision_type == "extend_hold":
+        coord.record_extension(root_task_id, person_steering_id)
+    else:
+        coord.record_decision(root_task_id, person_steering_id)
 
 
 def _inspect_and_promote_root_to_priority_queue(manager: Any, root_task_id: str) -> str:
@@ -324,6 +339,7 @@ async def handle_post_steering_turn_check(
         return False
     coord = get_lead_steering_coordinator(agent)
     had_open = coord.pop_turn_open_sessions(task_id)
+    extended_this_turn = coord.pop_turn_extended_sessions(task_id)
     if coord.is_priority_requested(task_id):
         return await request_priority_steering_turn(
             agent, task_id, reason="steering_arrived_mid_turn", logger=logger
@@ -344,6 +360,7 @@ async def handle_post_steering_turn_check(
         if s.person_steering_id in had_open
         and s.state in _OPEN_LEAD_DECISION_STATES
         and s.holds_sent > 0
+        and s.person_steering_id not in extended_this_turn
         and not coord.was_decided(task_id, s.person_steering_id)
     ]
     if not still_open:

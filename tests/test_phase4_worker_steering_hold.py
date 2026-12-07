@@ -2138,3 +2138,180 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         assert cancel_replies == [], "awaiting_custody must emit ZERO premature cancel replies even past grace"
     else:
         assert cancel_replies == [{"task_id": "sub_c38", "reason": stop_reason_text}]
+
+
+@pytest.mark.asyncio
+async def test_f1_hold_stays_open_during_async_attachment_verification_with_mid_turn_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: apply_protocol1_task_steer keeps the worker held until attachments, history, and pending guidance are persisted."""
+
+    sub_info = _make_subtask_info("sub_f1", state=ProgressState.IN_PROGRESS)
+    worker, _bridge, _tm = _make_worker_agent({"sub_f1": sub_info}, mid_turn_enabled=False)
+    reg = get_worker_hold_registry(worker)
+    now = datetime.now(timezone.utc)
+
+    # Hold the worker first.
+    await apply_protocol1_task_steer(
+        worker,
+        task_info=sub_info,
+        decoded=DecodedTaskSteer(
+            task_id="sub_f1",
+            steer_id="hold:ps_f1:sub_f1",
+            person_steering_id="ps_f1",
+            action_type="hold",
+            guidance_source=None,
+            guidance_text=None,
+            attachments=(),
+            replied_message=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=now + timedelta(seconds=60),
+            issued_at=now,
+        ),
+        blob_store=None,
+    )
+    assert reg.is_actively_held("sub_f1") is True
+
+    att_entered = asyncio.Event()
+    release_att = asyncio.Event()
+
+    async def _slow_keep_attachments(*_args: Any, **_kwargs: Any) -> list[Any]:
+        att_entered.set()
+        await release_att.wait()
+        return []
+
+    monkeypatch.setattr(
+        "custom_agents.protocol1_control_work.verify_and_keep_protocol1_steer_attachments",
+        _slow_keep_attachments,
+    )
+
+    waiter_task = asyncio.create_task(wait_for_steering_hold_before_commit(worker, "sub_f1"))
+    steer_task = asyncio.create_task(
+        apply_protocol1_task_steer(
+            worker,
+            task_info=sub_info,
+            decoded=DecodedTaskSteer(
+                task_id="sub_f1",
+                steer_id="decide:ps_f1:sub_f1",
+                person_steering_id="ps_f1",
+                action_type="guidance",
+                guidance_source="lead",
+                guidance_text="Switch to US market only.",
+                attachments=({"attachment_id": "att_1", "sha256": "abc"},),
+                replied_message=None,
+                sender_agent_id="lead_1",
+                sender_runtime="team-services-1",
+                sender_is_team_services=True,
+                sender_is_lead=False,
+                expires_at=now + timedelta(seconds=60),
+                issued_at=now,
+            ),
+            blob_store=None,
+        )
+    )
+
+    await asyncio.wait_for(att_entered.wait(), timeout=2.0)
+    await asyncio.sleep(0.05)
+    # While async attachment verification is in flight, hold MUST remain open so waiter does NOT wake early!
+    assert reg.is_actively_held("sub_f1") is True
+    assert not waiter_task.done()
+
+    # Release attachment verification -> guidance persists and queues BEFORE hold clears and wakes waiter!
+    release_att.set()
+    outcome = await asyncio.wait_for(steer_task, timeout=2.0)
+    assert outcome == "guidance_applied"
+    wait_result = await asyncio.wait_for(waiter_task, timeout=2.0)
+    assert wait_result == "released"
+    assert reg.is_actively_held("sub_f1") is False
+    pending = worker._pending_proactive_task_steering.get("sub_f1") or []
+    assert len(pending) == 1 and pending[0].steering_id == "decide:ps_f1:sub_f1"
+
+
+@pytest.mark.asyncio
+async def test_f8_tool_interrupt_pause_clears_tools_in_progress_so_hold_emits_safe_point() -> None:
+    """F8: mark_turn_ended clears paused/interrupted _tools_in_progress so a subsequent hold emits safe_point."""
+
+    sub_info = _make_subtask_info("sub_f8", state=ProgressState.WAITING)
+    worker, bridge, _tm = _make_worker_agent({"sub_f8": sub_info})
+    reg = get_worker_hold_registry(worker)
+    now = datetime.now(timezone.utc)
+
+    # Simulate a tool call starting and pausing via ToolInterruptEvent (so AfterToolCallEvent never runs).
+    reg.mark_turn_active("sub_f8")
+    reg.begin_tool("sub_f8", "call_interrupt_1", "request_access", outward=False)
+    assert reg.tools_in_progress("sub_f8") == ["request_access"]
+
+    # Turn ends when Strands returns a paused interrupt result.
+    reg.mark_turn_ended("sub_f8")
+    assert reg.tools_in_progress("sub_f8") == []
+
+    # Now task.steer(hold) arrives on the paused worker -> MUST emit BOTH immediate and safe_point accounts!
+    await apply_protocol1_task_steer(
+        worker,
+        task_info=sub_info,
+        decoded=DecodedTaskSteer(
+            task_id="sub_f8",
+            steer_id="hold:ps_f8:sub_f8",
+            person_steering_id="ps_f8",
+            action_type="hold",
+            guidance_source=None,
+            guidance_text=None,
+            attachments=(),
+            replied_message=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=now + timedelta(seconds=60),
+            issued_at=now,
+        ),
+        blob_store=None,
+    )
+    stages = [acct["stage_type"] for acct in bridge.accounts]
+    assert stages == ["immediate", "safe_point"]
+
+
+@pytest.mark.asyncio
+async def test_f9_immediate_account_reports_inflight_outward_tools_as_outcome_unknown() -> None:
+    """F9: In-flight outward tool calls appear in immediate task.account.held_actions with state='outcome_unknown'."""
+
+    sub_info = _make_subtask_info("sub_f9", state=ProgressState.IN_PROGRESS)
+    worker, bridge, _tm = _make_worker_agent({"sub_f9": sub_info})
+    reg = get_worker_hold_registry(worker)
+    now = datetime.now(timezone.utc)
+
+    reg.mark_turn_active("sub_f9")
+    reg.begin_tool("sub_f9", "call_local_1", "read_file", outward=False)
+    reg.begin_tool("sub_f9", "call_outward_1", "send_email", outward=True)
+
+    await apply_protocol1_task_steer(
+        worker,
+        task_info=sub_info,
+        decoded=DecodedTaskSteer(
+            task_id="sub_f9",
+            steer_id="hold:ps_f9:sub_f9",
+            person_steering_id="ps_f9",
+            action_type="hold",
+            guidance_source=None,
+            guidance_text=None,
+            attachments=(),
+            replied_message=None,
+            sender_agent_id=None,
+            sender_runtime="team-services-1",
+            sender_is_team_services=True,
+            sender_is_lead=False,
+            expires_at=now + timedelta(seconds=60),
+            issued_at=now,
+        ),
+        blob_store=None,
+    )
+    immediate = next(acct for acct in bridge.accounts if acct["stage_type"] == "immediate")
+    held_actions = immediate["held_actions"]
+    assert len(held_actions) == 1
+    assert held_actions[0]["action_id"] == "call_outward_1"
+    assert held_actions[0]["action_type"] == "send_email"
+    assert held_actions[0]["state"] == "outcome_unknown"
+    assert "send_email" in held_actions[0]["summary"]

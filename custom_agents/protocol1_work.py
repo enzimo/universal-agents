@@ -7729,7 +7729,10 @@ async def dispatch_agent_protocol1_outbound(
                         result_intent_version = max(0, int(getattr(t_rec, "intent_version", 0) or 0))
                 except Exception:  # noqa: BLE001
                     pass
-        from custom_agents.worker_steering_hold import get_worker_hold_registry
+        from custom_agents.worker_steering_hold import (
+            extract_last_steering_seen_from_history,
+            get_worker_hold_registry,
+        )
 
         result_steering_seen = get_worker_hold_registry(agent).last_steering_seen(content.task_id)
         if not result_steering_seen:
@@ -7738,21 +7741,7 @@ async def dispatch_agent_protocol1_outbound(
                 or getattr(content, "execution_history", None)
                 or ()
             )
-            for entry in reversed(list(history_source)):
-                details = getattr(entry, "details", None) or {}
-                ev_name = str(details.get("event") or "")
-                if ev_name in {
-                    "task_steering_guidance_applied",
-                    "task_steering_guidance_queued",
-                    "task_steering_hold_released",
-                    "steering_hold_released",
-                }:
-                    candidate_sid = str(
-                        details.get("steering_id") or details.get("steer_id") or ""
-                    ).strip()
-                    if candidate_sid:
-                        result_steering_seen = candidate_sid
-                        break
+            result_steering_seen = extract_last_steering_seen_from_history(history_source)
         await bridge.send_delegated_task_result(
             task=content,
             requester_agent_id=requester_agent_id,

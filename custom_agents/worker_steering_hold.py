@@ -36,6 +36,7 @@ import contextlib
 import functools
 import json
 import logging
+import re
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -81,13 +82,64 @@ WORKER_HOLD_BEFORE_MODEL_ORDER = -150.0
 STEERING_HOLD_APPLIED_EVENT = "task_steering_hold_applied"
 STEERING_RELEASE_APPLIED_EVENT = "task_steering_release_applied"
 STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT = "task_steering_hold_timed_out_locally"
+GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
+GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
+SYNTHETIC_REFUSAL_CLEAR_REASON = "guidance_cleared_hold_before_refusal"
 
 _GUIDANCE_HISTORY_EVENTS = frozenset(
     {
-        "task_steering_proactive_guidance_accepted",
-        "task_steering_proactive_guidance_applied",
+        GUIDANCE_ACCEPTED_EVENT,
+        GUIDANCE_APPLIED_EVENT,
     }
 )
+_ACTION_TYPE_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
+
+
+def _sanitize_action_type(raw: str) -> str:
+    """Sanitize a tool/action name to wire ``held_action.action_type`` (``^[a-z][a-z0-9_]{0,119}$``)."""
+
+    cleaned = _ACTION_TYPE_SANITIZE_RE.sub("_", str(raw or "").strip().lower()).strip("_")
+    if not cleaned:
+        return "tool"
+    if not ("a" <= cleaned[0] <= "z"):
+        cleaned = f"tool_{cleaned}"
+    return cleaned[:120]
+
+
+def _is_synthetic_refusal_clear(details: Mapping[str, Any], steer_id: str) -> bool:
+    return (
+        str(details.get("reason") or "").strip() == SYNTHETIC_REFUSAL_CLEAR_REASON
+        or steer_id.startswith("clear:")
+    )
+
+
+def extract_last_steering_seen_from_history(history: Sequence[Any]) -> Optional[str]:
+    """Return the latest accepted/applied guidance or real release steer id from task history (F6)."""
+
+    for entry in reversed(list(history or ())):
+        details = getattr(entry, "details", None)
+        if not isinstance(details, Mapping):
+            continue
+        ev_name = str(details.get("event") or "")
+        if ev_name in _GUIDANCE_HISTORY_EVENTS:
+            steering_payload = details.get("steering")
+            candidate_sid = str(
+                details.get("steering_id")
+                or details.get("steer_id")
+                or (
+                    steering_payload.get("steering_id")
+                    if isinstance(steering_payload, Mapping)
+                    else ""
+                )
+                or ""
+            ).strip()
+            if candidate_sid:
+                return candidate_sid
+        elif ev_name == STEERING_RELEASE_APPLIED_EVENT:
+            candidate_sid = str(details.get("steer_id") or details.get("steering_id") or "").strip()
+            if candidate_sid and not _is_synthetic_refusal_clear(details, candidate_sid):
+                return candidate_sid
+    return None
 
 HOLD_ENDED_WITHOUT_WORD_NOTE = (
     "Hold ended without word from the team lead; continuing local read-only work only "
@@ -319,7 +371,7 @@ class WorkerHoldRegistry:
         self._closed_sessions: dict[str, set[str]] = {}
         self._stopped_tasks: set[str] = set()
         self._active_turns: set[str] = set()
-        self._tools_in_progress: dict[str, dict[str, str]] = {}
+        self._tools_in_progress: dict[str, dict[str, tuple[str, bool]]] = {}
         self._held_actions: dict[str, list[dict[str, Any]]] = {}
         self._account_sequences: dict[str, int] = {}
         self._progress_sequences: dict[str, int] = {}
@@ -465,6 +517,36 @@ class WorkerHoldRegistry:
             task_sessions[session_key] = session
             return session, True
 
+    def has_matching_hold(
+        self,
+        task_id: str,
+        *,
+        person_steering_id: Optional[str] = None,
+        steer_id: Optional[str] = None,
+        match_all_if_unspecified: bool = False,
+    ) -> bool:
+        """Return whether ``task_id`` currently holds a session matching the selector without clearing it (F1)."""
+
+        cleaned_ps = str(person_steering_id or "").strip() or None
+        cleaned_steer = str(steer_id or "").strip() or None
+        with self._lock:
+            task_sessions = self._sessions.get(task_id)
+            if not task_sessions:
+                return False
+            if cleaned_ps is not None:
+                return any(
+                    key == cleaned_ps or sess.person_steering_id == cleaned_ps
+                    for key, sess in task_sessions.items()
+                )
+            if match_all_if_unspecified:
+                return bool(task_sessions)
+            if cleaned_steer is not None:
+                return any(
+                    key == cleaned_steer or cleaned_steer in sess.hold_steer_ids
+                    for key, sess in task_sessions.items()
+                )
+            return False
+
     def clear_hold(
         self,
         task_id: str,
@@ -556,10 +638,11 @@ class WorkerHoldRegistry:
             self._active_turns.discard(task_id)
 
     def mark_turn_ended(self, task_id: str) -> None:
-        """Mark a turn ended and wake any waiters on ``task_id`` (C09)."""
+        """Mark a turn ended, drop any interrupted in-flight tool entries, and wake waiters (C09, F8)."""
 
         with self._lock:
             self._active_turns.discard(task_id)
+            self._tools_in_progress.pop(task_id, None)
             self._wake_waiters_locked(task_id)
 
     def is_turn_active(self, task_id: str) -> bool:
@@ -621,9 +704,19 @@ class WorkerHoldRegistry:
                 s.timeout_notified = True
             return unnotified
 
-    def begin_tool(self, task_id: str, call_key: str, tool_name: str) -> None:
+    def begin_tool(
+        self,
+        task_id: str,
+        call_key: str,
+        tool_name: str,
+        *,
+        outward: bool = False,
+    ) -> None:
         with self._lock:
-            self._tools_in_progress.setdefault(task_id, {})[call_key] = tool_name
+            self._tools_in_progress.setdefault(task_id, {})[call_key] = (
+                str(tool_name),
+                bool(outward),
+            )
 
     def end_tool(self, task_id: str, call_key: str) -> None:
         with self._lock:
@@ -639,7 +732,30 @@ class WorkerHoldRegistry:
             bucket = self._tools_in_progress.get(task_id)
             if not bucket:
                 return []
-            return list(bucket.values())
+            return [name for name, _outward in bucket.values()]
+
+    def in_flight_outward_actions(self, task_id: str) -> list[dict[str, Any]]:
+        """Return in-flight outward tool calls formatted as ``held_actions`` with ``state='outcome_unknown'`` (F9)."""
+
+        with self._lock:
+            bucket = self._tools_in_progress.get(task_id)
+            if not bucket:
+                return []
+            actions: list[dict[str, Any]] = []
+            for call_key, (tool_name, is_outward) in bucket.items():
+                if not is_outward:
+                    continue
+                actions.append(
+                    {
+                        "action_id": call_key,
+                        "action_type": _sanitize_action_type(tool_name),
+                        "state": "outcome_unknown",
+                        "summary": f"In-flight outward tool call '{tool_name}' when steering hold arrived."[
+                            :SHORT_TEXT_MAX
+                        ],
+                    }
+                )
+            return actions
 
     def record_held_action(
         self,
@@ -651,7 +767,7 @@ class WorkerHoldRegistry:
     ) -> dict[str, Any]:
         entry = {
             "action_id": action_id,
-            "action_type": action_type,
+            "action_type": _sanitize_action_type(action_type),
             "state": "held",
             "summary": summary[:SHORT_TEXT_MAX],
         }
@@ -884,6 +1000,9 @@ class WorkerHoldRegistry:
                     if sess is not None:
                         sess.timed_out_locally = True
                         sess.timeout_notified = True
+            restored_seen = extract_last_steering_seen_from_history(history)
+            if restored_seen:
+                self._last_steering_seen[task_id] = restored_seen
             self._refresh_deadlines_locked(task_id)
             return self.all_sessions(task_id)
 
@@ -991,6 +1110,13 @@ async def send_worker_task_account_best_effort(
                 _wire_tool_id_for_name(agent, name)
                 for name in registry.tools_in_progress(task_id)
             ]
+            combined_actions = list(registry.held_actions(task_id))
+            seen_action_ids = {str(a.get("action_id") or "") for a in combined_actions}
+            for inflight in registry.in_flight_outward_actions(task_id):
+                aid = str(inflight.get("action_id") or "")
+                if aid and aid not in seen_action_ids:
+                    seen_action_ids.add(aid)
+                    combined_actions.append(inflight)
             await bridge.send_task_account(
                 task_id=task_id,
                 steer_id=session.initial_steer_id,
@@ -1000,7 +1126,7 @@ async def send_worker_task_account_best_effort(
                 reply_id=reply_id,
                 current_step=_current_step_summary(task_info),
                 tools_in_progress=tools,
-                held_actions=registry.held_actions(task_id),
+                held_actions=combined_actions,
             )
             registry.mark_immediate_account_sent(task_id, session.session_key)
         else:
@@ -1471,7 +1597,7 @@ class WorkerSteeringHoldPlugin:
                     }
                 )
             return
-        self._registry.begin_tool(task_id, call_key, tool_name)
+        self._registry.begin_tool(task_id, call_key, tool_name, outward=outward)
 
     async def after_tool_call(self, event: AfterToolCallEvent) -> None:
         task_id = bound_task_id()
@@ -1505,10 +1631,13 @@ class WorkerSteeringHoldPlugin:
 
 __all__ = [
     "ActiveHoldSession",
+    "GUIDANCE_ACCEPTED_EVENT",
+    "GUIDANCE_APPLIED_EVENT",
     "HOLD_ENDED_WITHOUT_WORD_NOTE",
     "STEERING_HOLD_APPLIED_EVENT",
     "STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT",
     "STEERING_RELEASE_APPLIED_EVENT",
+    "SYNTHETIC_REFUSAL_CLEAR_REASON",
     "WORKER_HOLD_AFTER_TOOL_ORDER",
     "WORKER_HOLD_BEFORE_MODEL_ORDER",
     "WORKER_HOLD_BEFORE_TOOL_ORDER",
@@ -1516,6 +1645,7 @@ __all__ = [
     "WorkerSteeringHoldPlugin",
     "attach_hold_registry_to_task_manager",
     "compute_local_hold_deadline",
+    "extract_last_steering_seen_from_history",
     "get_worker_hold_registry",
     "history_closed_person_steering_session",
     "is_outward_or_non_local_tool",

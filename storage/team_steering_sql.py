@@ -87,7 +87,7 @@ def _iso_utc(moment: datetime) -> str:
         moment = moment.replace(tzinfo=timezone.utc)
     else:
         moment = moment.astimezone(timezone.utc)
-    return moment.isoformat().replace("+00:00", "Z")
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _opt_iso(moment: Optional[datetime]) -> Optional[str]:
@@ -476,22 +476,29 @@ def delete_person_steering_state_in_tx(
     team_id: str,
     person_ref: str,
 ) -> None:
-    """Purge a departed person's steering sessions, targets, and intent records in-tx."""
+    """Purge a departed person's steering sessions, targets, and intent records in-tx (C14 lock order)."""
 
     p = dialect.bind
-    conn.execute(
-        f"""DELETE FROM {TEAM_STEERING_TARGETS_TABLE}
-            WHERE team_id = {p}
-              AND person_steering_id IN (
-                  SELECT person_steering_id FROM {TEAM_STEERING_SESSIONS_TABLE}
-                  WHERE team_id = {p} AND person_ref = {p}
-              )""",
-        (team_id, team_id, person_ref),
-    )
-    conn.execute(
-        f"DELETE FROM {TEAM_STEERING_SESSIONS_TABLE} WHERE team_id = {p} AND person_ref = {p}",
+    lock = _lock_clause(dialect)
+    # C14 canonical PostgreSQL lock order: sessions (ASC person_steering_id) -> targets -> sessions -> intents.
+    session_rows = conn.execute(
+        f"""SELECT person_steering_id FROM {TEAM_STEERING_SESSIONS_TABLE}
+            WHERE team_id = {p} AND person_ref = {p}
+            ORDER BY person_steering_id ASC{lock}""",
         (team_id, person_ref),
-    )
+    ).fetchall()
+    session_ids = [str(row[0]) for row in session_rows if row and row[0]]
+    for ps_id in session_ids:
+        conn.execute(
+            f"""DELETE FROM {TEAM_STEERING_TARGETS_TABLE}
+                WHERE team_id = {p} AND person_steering_id = {p}""",
+            (team_id, ps_id),
+        )
+    if session_ids:
+        conn.execute(
+            f"DELETE FROM {TEAM_STEERING_SESSIONS_TABLE} WHERE team_id = {p} AND person_ref = {p}",
+            (team_id, person_ref),
+        )
     conn.execute(
         f"DELETE FROM {TEAM_REQUEST_INTENTS_TABLE} WHERE team_id = {p} AND person_ref = {p}",
         (team_id, person_ref),
@@ -990,7 +997,8 @@ def record_steering_seen_in_tx(
     committed: list[DurableOutboxEntry] = []
 
     if task_id == root_task_id:
-        # C07: Lead acknowledging steering on a 0-hold session moves it from with_lead -> passed_on.
+        # C07 / F2: Lead acknowledging steering on a 0-hold session moves it from with_lead -> passed_on
+        # ONLY when no undecided unreachable subtask targets still require steering.decide.
         session = select_steering_session(conn, dialect, team_id, steering_seen, for_update=True)
         if (
             session is not None
@@ -998,14 +1006,22 @@ def record_steering_seen_in_tx(
             and session.state == STEERING_STATE_WITH_LEAD
             and session.holds_sent == 0
         ):
-            conn.execute(
-                f"""UPDATE {TEAM_STEERING_SESSIONS_TABLE}
-                    SET state = {p},
-                        decided_at = COALESCE(decided_at, {p}),
-                        updated_at = {p}
-                    WHERE team_id = {p} AND person_steering_id = {p}""",
-                (STEERING_STATE_PASSED_ON, now_text, now_text, team_id, session.person_steering_id),
+            locked_targets = select_steering_targets(
+                conn, dialect, team_id, session.person_steering_id, for_update=True
             )
+            has_undecided_unreachable = any(
+                target.delivery_mode == TARGET_MODE_UNREACHABLE and target.decision_action is None
+                for target in locked_targets
+            )
+            if not has_undecided_unreachable:
+                conn.execute(
+                    f"""UPDATE {TEAM_STEERING_SESSIONS_TABLE}
+                        SET state = {p},
+                            decided_at = COALESCE(decided_at, {p}),
+                            updated_at = {p}
+                        WHERE team_id = {p} AND person_steering_id = {p}""",
+                    (STEERING_STATE_PASSED_ON, now_text, now_text, team_id, session.person_steering_id),
+                )
         return committed
 
     # Unlocked discovery of candidate sessions, then lock session -> targets in canonical order (C14).
@@ -1215,9 +1231,15 @@ def extend_steering_hold_in_tx(
             "The requested hold extension deadline must be later than the current hold deadline.",
         )
 
-    # C03 / C20: Clamp upper bound to <= now + steering_hold_seconds and never move earlier than hold_until.
+    # C03 / C20 / F10: Clamp upper bound to <= now + steering_hold_seconds; refuse without
+    # spending extension_used if clamping does not extend beyond the current hold_until.
     clamped_upper = requested_until if requested_until <= max_hold_until else max_hold_until
-    effective_until = clamped_upper if clamped_upper >= session.hold_until else session.hold_until
+    if clamped_upper <= session.hold_until:
+        raise SteeringDecisionRefused(
+            "not_own_request",
+            "The requested hold extension deadline cannot extend past the current hold deadline yet.",
+        )
+    effective_until = clamped_upper
     targets = select_steering_targets(conn, dialect, team_id, person_steering_id, for_update=True)
     sent: list[dict[str, str]] = []
     unreachable: list[str] = []
