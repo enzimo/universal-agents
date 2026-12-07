@@ -815,17 +815,17 @@ class AgentDefaultValues:
     )
     steering_account_wait_seconds: DefaultValue[int] = default_value(
         15,
-        "Seconds team services wait for held workers' task.account reports before starting the lead steering turn (1 to 120).",
+        f"Seconds team services wait for held workers' task.account reports before starting the lead steering turn ({MIN_STEERING_ACCOUNT_WAIT_SECONDS} to {MAX_STEERING_ACCOUNT_WAIT_SECONDS}, strictly less than steering_hold_seconds).",
         onboarding_overridable=False,
     )
     steering_hold_seconds: DefaultValue[int] = default_value(
         300,
-        "Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout (1 to 3600).",
+        f"Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout ({MIN_STEERING_HOLD_SECONDS} to {MAX_STEERING_HOLD_SECONDS}, strictly greater than steering_account_wait_seconds).",
         onboarding_overridable=False,
     )
     steering_hold_margin_seconds: DefaultValue[int] = default_value(
         30,
-        "Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline (1 to 600).",
+        f"Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline ({MIN_STEERING_HOLD_MARGIN_SECONDS} to {MAX_STEERING_HOLD_MARGIN_SECONDS}).",
         onboarding_overridable=False,
     )
     max_tool_calls_per_task: DefaultValue[Optional[int]] = default_value(

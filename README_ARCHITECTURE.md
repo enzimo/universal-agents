@@ -9530,9 +9530,9 @@ frames, and adds zero-turn fixed-message reminders:
 
 - **Settings & storage (`runtime_settings`, `team_transfer.settings` v27, `storage.team_steering_sql`, `storage.team_custody_repository`):**
   Three bounded team steering timers are configured per team (and transferred in settings
-  version 27): `steering_account_wait_seconds` (default 15s, 1–120s), `steering_hold_seconds`
-  (default 300s, 1–900s, strictly greater than `steering_account_wait_seconds`), and
-  `steering_hold_margin_seconds` (default 30s, 1–180s). Three durable SQLite/PostgreSQL tables
+  version 27): `steering_account_wait_seconds` (default 15s, 1–120s, strictly less than
+  `steering_hold_seconds`), `steering_hold_seconds` (default 300s, 2–3600s), and
+  `steering_hold_margin_seconds` (default 30s, 1–600s). Three durable SQLite/PostgreSQL tables
   (`team_services_steering_sessions`, `team_services_steering_targets`, and
   `team_services_request_intent`) store open/closed steering sessions, per-subtask hold/account
   snapshots, and versioned shared request intent so holds survive lead and `team_services`

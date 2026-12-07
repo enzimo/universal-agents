@@ -1644,7 +1644,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     from datetime import timezone
     from assistant_gateway.application.team_commands import GatewayTeamCommandService
     from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
-    from custom_agents.task_steering_runtime import PERSON_GUIDANCE_SOURCE
+    from custom_messages.contracts.routing_v1 import PERSON_GUIDANCE_SOURCE
 
     sent_commands: list[tuple[str, dict[str, Any], str, str]] = []
 

@@ -32,6 +32,7 @@ from storage.protocol1_durable_repository import (
     NewDurableOutboxEntry,
     insert_outbox_entry_in_tx,
 )
+from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SqlDialect
 
 TEAM_STEERING_SESSIONS_TABLE = "team_services_steering_sessions"
@@ -376,6 +377,7 @@ def ensure_team_steering_schema(conn: Any, dialect: SqlDialect) -> None:
     """Create the SQLite + PostgreSQL steering-hold and request-intent tables and indexes."""
 
     _ = dialect
+    begin_schema_setup(conn, __name__)
     conn.execute(
         f"""CREATE TABLE IF NOT EXISTS {TEAM_STEERING_SESSIONS_TABLE} (
             team_id TEXT NOT NULL,

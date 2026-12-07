@@ -655,11 +655,12 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     ),
     "agent.steering_account_wait_seconds": (
         "Seconds team services wait for held workers' task.account reports before starting the lead "
-        "steering turn (default 15, 1 to 120). Only the operator changes it."
+        "steering turn (default 15, 1 to 120, strictly less than steering_hold_seconds). Only the "
+        "operator changes it."
     ),
     "agent.steering_hold_seconds": (
         "Seconds a steering hold waits for the lead's decision before releasing held workers with "
-        "person_after_timeout (default 300, 1 to 3600). Only the operator changes it."
+        "person_after_timeout (default 300, 2 to 3600). Only the operator changes it."
     ),
     "agent.steering_hold_margin_seconds": (
         "Extra margin seconds added to steering_hold_seconds for a held worker's local fallback "
