@@ -481,11 +481,17 @@ async def test_live_worker_disconnect_outbox_resign_dedupe_and_reconnect_control
         assert w1_barrier.is_blocking_admissions is True
 
         # Start the live control~worker_1 pull runner -> drains BOTH steer and stop on live JetStream!
+        # C40: barrier MUST release promptly via CONSUMER.INFO (< 1.5s, never stalling 5s on STREAM.MSG.GET)
+        # with zero NATS permission errors on the worker connection!
+        drain_started = asyncio.get_running_loop().time()
         await w1_control_rx.start()
         try:
-            await asyncio.wait_for(model_task, timeout=10.0)
+            await asyncio.wait_for(model_task, timeout=2.0)
         finally:
             await w1_control_rx.stop()
+        drain_elapsed = asyncio.get_running_loop().time() - drain_started
+        assert drain_elapsed < 1.5, f"Reconnect barrier took {drain_elapsed:.2f}s (expected < 1.5s, C40)"
+        assert w1_conn_2.errors.empty(), f"Unexpected NATS errors on worker_host: {w1_conn_2.errors.get_nowait()}"
 
         assert steers_applied == ["steer_live_cutoff_1"]
         assert "stop_live_cutoff_1" in stops_applied

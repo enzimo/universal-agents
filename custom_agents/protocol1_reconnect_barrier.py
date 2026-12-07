@@ -225,16 +225,6 @@ class ReconnectControlBarrier:
             reason,
         )
 
-    async def _query_subject_last_seq(self) -> Optional[int]:
-        if self._watermark_fn is not None or self._control_rx is None:
-            return None
-        fn = getattr(self._control_rx, "last_subject_stream_seq", None)
-        if not callable(fn):
-            return None
-        res = fn()
-        val = await res if inspect.isawaitable(res) else res
-        return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
-
     async def _query_watermark(self) -> Optional[tuple[int, int, int]]:
         if self._watermark_fn is not None:
             res = self._watermark_fn()
@@ -244,11 +234,13 @@ class ReconnectControlBarrier:
         return None
 
     async def check_caught_up_once(self) -> bool:
-        """Evaluate once whether everything queued on ``control~<agent>`` at arm time has been handled once (C38).
+        """Evaluate once whether everything queued on ``control~<agent>`` at arm time has been handled once (C38, C40).
 
-        Releases once the arm-time target sequence has completed at least one handler attempt
-        (including ``DeferDelivery``) and ``in_flight_count == 0``, so a deferred control frame
-        (which leaves ``num_ack_pending > 0``) never deadlocks with the inbox gate.
+        Uses only ``CONSUMER.INFO`` (``consumer_watermark``) — never ``STREAM.MSG.GET`` which agent
+        hosts do not hold on partition streams (C40): waits until ``num_pending == 0``, captures the
+        delivered ``stream_seq`` as the target, then releases once ``in_flight_count == 0`` and the
+        target has completed at least one handler attempt (including ``DeferDelivery``), so a deferred
+        control frame leaving ``num_ack_pending > 0`` never deadlocks with the inbox gate.
         """
 
         if not self._armed:
@@ -260,23 +252,18 @@ class ReconnectControlBarrier:
 
         watermark: Optional[tuple[int, int, int]] = None
         if not self._target_captured:
-            subject_last_seq = await self._query_subject_last_seq()
-            if subject_last_seq is not None:
-                self._target_stream_seq = max(0, int(subject_last_seq))
-                self._target_captured = True
-            else:
-                watermark = await self._query_watermark()
-                if watermark is None:
-                    if self.control_in_flight == 0:
-                        self.release(reason="in_flight_drained")
-                        return True
-                    return False
-                num_pending, _num_ack_pending, delivered_stream_seq = watermark
-                if int(num_pending) > 0:
-                    # Backlog queued at arm time has not yet been delivered to the receiver.
-                    return False
-                self._target_stream_seq = max(0, int(delivered_stream_seq))
-                self._target_captured = True
+            watermark = await self._query_watermark()
+            if watermark is None:
+                if self.control_in_flight == 0:
+                    self.release(reason="in_flight_drained")
+                    return True
+                return False
+            num_pending, _num_ack_pending, delivered_stream_seq = watermark
+            if int(num_pending) > 0:
+                # Backlog queued at arm time has not yet been delivered to the receiver.
+                return False
+            self._target_stream_seq = max(0, int(delivered_stream_seq))
+            self._target_captured = True
 
         in_flight = self.control_in_flight
         if in_flight > 0:

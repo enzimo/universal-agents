@@ -1503,14 +1503,15 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
             "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
         )
 
-        # Part 1: Deferred control frame (num_ack_pending stays 1!) releases barrier -> unblocks inbox!
-        wm_state = {"pending": 1, "ack_pending": 0, "delivered": 9, "last_seq": 10}
+        # Part 1 (C38 + C40): Deferred control frame (num_ack_pending stays 1!) releases barrier via
+        # CONSUMER.INFO only (never STREAM.MSG.GET) -> unblocks inbox!
+        wm_state = {"pending": 1, "ack_pending": 0, "delivered": 9}
         filter_subj = arrival_subject(
             f"ua.v1.{TEAM}.{env['ts_id'].runtime}.work.control.lead_1",
             count=env["store"].partition_count,
         )
 
-        class _FakeJsWithLastMsg:
+        class _FakeJsConsumerInfoOnly:
             async def consumer_info(self, _stream: str, _consumer: str) -> Any:
                 return SimpleNamespace(
                     num_pending=wm_state["pending"],
@@ -1519,11 +1520,15 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
                     config=SimpleNamespace(filter_subject=filter_subj),
                 )
 
-            async def get_last_msg(self, _stream: str, *, subject: str) -> Any:
-                assert subject == filter_subj
-                return SimpleNamespace(seq=wm_state["last_seq"])
+            async def get_last_msg(self, _stream: str, **_kw: Any) -> Any:
+                raise AssertionError("Agent hosts do not hold STREAM.MSG.GET on partition streams (C40)")
+
+        defer_entered = asyncio.Event()
+        release_defer = asyncio.Event()
 
         async def _defer_handler(_delivery: DurableDelivery) -> ReplayStatus:
+            defer_entered.set()
+            await release_defer.wait()
             raise DeferDelivery(delay_seconds=0.2, reason="person_steer_task_not_admitted")
 
         replay_ledger = Protocol1ReplayLedger(
@@ -1542,7 +1547,7 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
                 max_deliver=5,
                 ack_wait_seconds=30.0,
             ),
-            js=_FakeJsWithLastMsg(),
+            js=_FakeJsConsumerInfoOnly(),
             live=SimpleNamespace(trust=env["persistent"], clock=lambda: clock.now, verify=_fake_verify),  # type: ignore[arg-type]
             receiver=Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime),
             handler=_defer_handler,
@@ -1566,12 +1571,11 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
         assert barrier.is_blocking_admissions is True
         assert await bridge._check_inbox_ready() is False
 
-        # Capture arm-time target (seq=10 via get_last_msg). Still not caught up before delivery!
+        # While num_pending == 1, backlog has not yet been delivered; target not yet captured.
         assert await barrier.check_caught_up_once() is False
-        assert barrier._target_stream_seq == 10
+        assert barrier._target_captured is False
 
-        # Deliver seq=10; handler raises DeferDelivery -> nak(delay=0.2) leaves num_ack_pending=1,
-        # AND simulate steady new control traffic arriving (num_pending=3)!
+        # Deliver seq=10: receiver pulls it (num_pending=0, delivered=10, ack_pending=1, in_flight=1).
         steer_subj = f"ua.v1.{TEAM}.{env['ts_id'].runtime}.work.control.lead_1"
         steer_frame = sign_frame(
             build_frame(
@@ -1611,14 +1615,25 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
             async def in_progress(self) -> None:
                 return None
 
-        wm_state["pending"] = 3  # steady new control traffic after arming!
-        wm_state["ack_pending"] = 1  # deferred steer still ack-pending!
+        wm_state["pending"] = 0
+        wm_state["ack_pending"] = 1
         wm_state["delivered"] = 10
-        await control_rx._handle_message(_DeferredMsg())
+        inflight = asyncio.create_task(control_rx._handle_message(_DeferredMsg()))
+        await asyncio.wait_for(defer_entered.wait(), timeout=2.0)
+        # Watermark sees num_pending == 0 -> captures target_seq=10, stays armed while in_flight == 1!
+        assert await barrier.check_caught_up_once() is False
+        assert barrier._target_captured is True
+        assert barrier._target_stream_seq == 10
+        assert barrier.is_blocking_admissions is True
+
+        # Now new control traffic arrives (num_pending=3) and seq=10 raises DeferDelivery (ack_pending=1):
+        # once seq=10 completes its handler attempt, barrier releases -> inbox unblocks without deadlock!
+        wm_state["pending"] = 3
+        release_defer.set()
+        await inflight
         assert len(nacked) == 1
         assert control_rx.last_completed_stream_seq == 10
         assert control_rx.in_flight_count == 0
-        # Barrier released even though num_ack_pending == 1 and num_pending == 3 -> inbox unblocks!
         assert barrier.is_blocking_admissions is False
         assert await bridge._check_inbox_ready() is True
 
@@ -1718,9 +1733,8 @@ def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_
                     config=SimpleNamespace(filter_subject=arrived_subject),
                 )
 
-            async def get_last_msg(self, _stream: str, *, subject: str) -> Any:
-                _ = subject
-                return SimpleNamespace(seq=wm_state["last_seq"])
+            async def get_last_msg(self, _stream: str, **_kw: Any) -> Any:
+                raise AssertionError("Agent hosts do not hold STREAM.MSG.GET on partition streams (C40)")
 
         js_rx = _JsForReceivers()
         worker_host_stub = SimpleNamespace(
