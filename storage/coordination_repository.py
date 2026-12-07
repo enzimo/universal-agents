@@ -1447,20 +1447,30 @@ def delete_person_coordination_records(
     dialect: SqlDialect,
     *,
     person_id: str,
+    departed_request_ids: Sequence[tuple[str, str]] = (),
+    now: Optional[datetime] = None,
+    on_team_resources_freed: Optional[Any] = None,
 ) -> dict[str, int]:
-    """Delete all coordination rows belonging to or scoped to a departed person (A1, caller commits).
+    """Delete all coordination rows belonging to or scoped to a departed person (A1, C22, caller commits).
 
     Obeys the canonical lock order (C10): callers in ``PersonDepartureRepository.delete_person_records``
     delete covered-store rows first, then call this function which acquires ``lock_team_coordination``
     in deterministic sorted ``team_id`` order before deleting coordination rows.
+
+    Also ends any other person's active ``target_type='request'`` waits targeting one of the departed
+    person's requests (staging ``wait.ended(why='request_ended')``), and collects active team-space
+    resource keys freed by the deletion so the CP6 FIFO granter can evaluate queued waiters in the
+    same transaction via ``on_team_resources_freed``.
     """
 
     target_person = str(person_id or "").strip()
     if not target_person or not coordination_tables_present(conn, dialect):
         return {}
     p = dialect.bind
+    now_dt = now or datetime.now(timezone.utc)
+    now_iso = _utc_iso(now_dt)
 
-    team_ids: set[str] = set()
+    team_ids: set[str] = {str(t) for t, _ in departed_request_ids if t}
     for sql, params in (
         (f"SELECT DISTINCT team_id FROM {WORK_CLAIMS_TABLE} WHERE person_id = {p}", (target_person,)),
         (f"SELECT DISTINCT team_id FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE person_scope = {p}", (target_person,)),
@@ -1484,13 +1494,37 @@ def delete_person_coordination_records(
 
     claim_rows = conn.execute(
         f"""
-        SELECT team_id, claim_id FROM {WORK_CLAIMS_TABLE} WHERE person_id = {p}
-        UNION
-        SELECT DISTINCT team_id, claim_id FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE person_scope = {p}
+        SELECT team_id, claim_id, request_id, state, ends_at_utc FROM {WORK_CLAIMS_TABLE} WHERE person_id = {p}
         """,
-        (target_person, target_person),
+        (target_person,),
     ).fetchall()
-    claim_pairs = [(str(r[0]), str(r[1])) for r in claim_rows]
+    extra_claim_rows = conn.execute(
+        f"SELECT DISTINCT team_id, claim_id FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE person_scope = {p}",
+        (target_person,),
+    ).fetchall()
+    claim_pairs_set: set[tuple[str, str]] = {(str(r[0]), str(r[1])) for r in claim_rows}
+    for r in extra_claim_rows:
+        claim_pairs_set.add((str(r[0]), str(r[1])))
+    claim_pairs = sorted(claim_pairs_set)
+
+    # Collect active team-space resource keys freed by deleting the departed person's live claims (C22).
+    freed_by_team: dict[str, list[str]] = {}
+    all_departed_reqs: dict[str, set[str]] = {}
+    for t_id, req_id in departed_request_ids:
+        if t_id and req_id:
+            all_departed_reqs.setdefault(str(t_id), set()).add(str(req_id))
+    for r in claim_rows:
+        t_id, c_id, req_id, c_state, c_ends = str(r[0]), str(r[1]), str(r[2]), str(r[3]), str(r[4])
+        if req_id:
+            all_departed_reqs.setdefault(t_id, set()).add(req_id)
+        if c_state == ClaimState.ACTIVE.value and c_ends > now_iso:
+            r_rows = conn.execute(
+                f"SELECT resource_key FROM {WORK_CLAIM_RESOURCES_TABLE} "
+                f"WHERE team_id = {p} AND claim_id = {p} AND person_scope = ''",
+                (t_id, c_id),
+            ).fetchall()
+            for rr in r_rows:
+                freed_by_team.setdefault(t_id, []).append(str(rr[0]))
 
     res_deleted = 0
     for team_id, claim_id in claim_pairs:
@@ -1518,10 +1552,13 @@ def delete_person_coordination_records(
         deleted[WORK_CLAIMS_TABLE] = claims_deleted
 
     wait_rows = conn.execute(
-        f"SELECT team_id, wait_id FROM {WORK_WAITS_TABLE} WHERE person_id = {p} OR person_scope = {p}",
+        f"SELECT team_id, wait_id, request_id FROM {WORK_WAITS_TABLE} WHERE person_id = {p} OR person_scope = {p}",
         (target_person, target_person),
     ).fetchall()
     wait_pairs = [(str(r[0]), str(r[1])) for r in wait_rows]
+    for r in wait_rows:
+        if r[0] and r[2]:
+            all_departed_reqs.setdefault(str(r[0]), set()).add(str(r[2]))
 
     pending_deleted = 0
     for team_id, wait_id in wait_pairs:
@@ -1551,6 +1588,64 @@ def delete_person_coordination_records(
     if notes_deleted:
         deleted[RESOURCE_NOTES_TABLE] = notes_deleted
 
+    # End any remaining active waits (e.g. another person's) whose target was one of the departed person's requests (C22).
+    for team_id, req_ids in sorted(all_departed_reqs.items()):
+        if not req_ids:
+            continue
+        sorted_reqs = sorted(req_ids)
+        placeholders = ", ".join(p for _ in sorted_reqs)
+        dep_waits = conn.execute(
+            f"""
+            SELECT wait_id, root_task_id, task_id, agent_id, target_root_task_id
+            FROM {WORK_WAITS_TABLE}
+            WHERE team_id = {p} AND target_type = 'request' AND state = {p}
+              AND target_request_id IN ({placeholders})
+            """,
+            (team_id, WaitState.WAITING.value, *sorted_reqs),
+        ).fetchall()
+        for wrow in dep_waits:
+            w_id, w_root, w_task, w_agent, target_root = (
+                str(wrow[0]),
+                str(wrow[1]),
+                str(wrow[2]),
+                str(wrow[3]),
+                str(wrow[4]),
+            )
+            conn.execute(
+                f"""
+                UPDATE {WORK_WAITS_TABLE}
+                SET state = {p}, ended_why = 'request_ended', ended_at_utc = {p}
+                WHERE team_id = {p} AND wait_id = {p}
+                """,
+                (WaitState.ENDED.value, now_iso, team_id, w_id),
+            )
+            ended_payload = json.dumps(
+                {"why": "request_ended", "other_root_task_id": target_root or w_root},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            conn.execute(
+                f"""
+                INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
+                    team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
+                ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, '')
+                ON CONFLICT (team_id, wait_id) DO NOTHING
+                """,
+                (team_id, w_id, w_root, w_task, w_agent, ended_payload, now_iso),
+            )
+
+    if freed_by_team:
+        logger.info(
+            "Departed person's active team-resource claims were deleted; queued waiters may now be eligible. "
+            "event=shared_work_departure_freed person_id=%s teams=%s resource_count=%d",
+            target_person,
+            ",".join(sorted(freed_by_team)),
+            sum(len(v) for v in freed_by_team.values()),
+        )
+        if on_team_resources_freed is not None:
+            for team_id, keys in sorted(freed_by_team.items()):
+                on_team_resources_freed(conn, dialect, team_id=team_id, resource_keys=sorted(set(keys)), now=now_dt)
+
     return deleted
 
 
@@ -1579,11 +1674,15 @@ def prune_coordination_batch(
     team_param: tuple[Any, ...] = (team_id,) if team_id else ()
     skip_locked = " FOR UPDATE SKIP LOCKED" if dialect is POSTGRES else ""
 
+    # Prune both ended/released claims older than cutoff and stale 'active' claims whose
+    # ends_at_utc passed before cutoff (no claim ever outlives 35 minutes; C23).
     claim_where = (
-        f"{team_filter}state <> {p} "
-        f"AND (CASE WHEN ended_at_utc <> '' THEN ended_at_utc ELSE ends_at_utc END) < {p}"
+        f"{team_filter}("
+        f"(state <> {p} AND (CASE WHEN ended_at_utc <> '' THEN ended_at_utc ELSE ends_at_utc END) < {p}) "
+        f"OR (state = {p} AND ends_at_utc < {p})"
+        f")"
     )
-    claim_params = (*team_param, ClaimState.ACTIVE.value, cutoff_iso)
+    claim_params = (*team_param, ClaimState.ACTIVE.value, cutoff_iso, ClaimState.ACTIVE.value, cutoff_iso)
 
     wait_where = (
         f"{team_filter}state <> {p} "
@@ -1622,12 +1721,14 @@ def prune_coordination_batch(
                     WHERE EXISTS (
                         SELECT 1 FROM {WORK_CLAIMS_TABLE} c
                         WHERE c.team_id = r.team_id AND c.claim_id = r.claim_id
-                          AND c.state <> {p}
-                          AND (CASE WHEN c.ended_at_utc <> '' THEN c.ended_at_utc ELSE c.ends_at_utc END) < {p}
+                          AND (
+                            (c.state <> {p} AND (CASE WHEN c.ended_at_utc <> '' THEN c.ended_at_utc ELSE c.ends_at_utc END) < {p})
+                            OR (c.state = {p} AND c.ends_at_utc < {p})
+                          )
                           {f'AND c.team_id = {p}' if team_id else ''}
                     )
                     """,
-                    (ClaimState.ACTIVE.value, cutoff_iso, *team_param),
+                    (ClaimState.ACTIVE.value, cutoff_iso, ClaimState.ACTIVE.value, cutoff_iso, *team_param),
                 ).fetchone()
                 or [0]
             )[0]

@@ -88,3 +88,51 @@ def test_no_context_system_agent_derives_coordination_identity_from_active_task_
     assert work.coordination_id == "task_sys_root_1"
     assert writer == ChangeWriter(ChangeWriterKind.SYSTEM, coordination_request_id="task_sys_root_1")
     assert writer.effective_coordination_id == "task_sys_root_1"
+
+
+def test_c24_worker_held_grandchild_never_substitutes_missing_parent_for_root() -> None:
+    """C24: A worker process holds a grandchild whose parent is absent locally; never return the parent id."""
+
+    from custom_agents.change_writers import resolve_coordination_root_task_id
+    from custom_tools.runtime_context import task_work
+
+    # 1. Without protocol1_root_task_id, signed token bound_to.id supplies the true root.
+    bound = SimpleNamespace(id="task_true_root_1", request_id="req_true_1")
+    grandchild_with_token = SimpleNamespace(
+        protocol1_root_task_id=None,
+        task=SimpleNamespace(task_id="task_grandchild_1", parent_task_id="task_missing_parent_1"),
+        meta=SimpleNamespace(gateway_context=SimpleNamespace(task_context=SimpleNamespace(bound_to=bound))),
+    )
+    local_only_mgr = SimpleNamespace(
+        get_task_info=lambda tid: {"task_grandchild_1": grandchild_with_token}.get(tid)
+    )
+    agent = _agent(None)
+    agent.task_manager = local_only_mgr
+    with task_work("task_grandchild_1"):
+        assert resolve_coordination_root_task_id(agent) == "task_true_root_1"
+
+    # 2. Without protocol1_root_task_id or signed token, TaskManager.resolve_root_task_id wins.
+    grandchild_plain = SimpleNamespace(
+        protocol1_root_task_id=None,
+        task=SimpleNamespace(task_id="task_grandchild_2", parent_task_id="task_missing_parent_2"),
+        meta=None,
+    )
+    mgr_with_resolver = SimpleNamespace(
+        get_task_info=lambda tid: {"task_grandchild_2": grandchild_plain}.get(tid),
+        resolve_root_task_id=lambda tid: "task_true_root_2" if tid == "task_grandchild_2" else None,
+    )
+    agent2 = _agent(None)
+    agent2.task_manager = mgr_with_resolver
+    with task_work("task_grandchild_2"):
+        assert resolve_coordination_root_task_id(agent2) == "task_true_root_2"
+
+    # 3. Without any root metadata or resolver, never return the missing intermediate parent id.
+    mgr_no_resolver = SimpleNamespace(
+        get_task_info=lambda tid: {"task_grandchild_2": grandchild_plain}.get(tid)
+    )
+    agent3 = _agent(None)
+    agent3.task_manager = mgr_no_resolver
+    with task_work("task_grandchild_2"):
+        resolved = resolve_coordination_root_task_id(agent3)
+    assert resolved == "task_grandchild_2"
+    assert resolved != "task_missing_parent_2"

@@ -1185,7 +1185,11 @@ def test_c17_record_task_request_state_populates_kind_title_and_last_activity_fo
         header=MessageHeader(message_id="msg_chat_1", timestamp=live_now.isoformat()),
         meta=MessageMeta(
             conversation_id="conv_chat_1",
-            gateway_context=GatewayContext(task_context=chat_token),
+            # C21: real gateway requests always set heartbeat_source_id; must never classify as scheduled_run.
+            gateway_context=GatewayContext(
+                task_context=chat_token,
+                heartbeat_source_id="heartbeat_inst_main",
+            ),
         ),
         owner_person_id=ALICE,
     )
@@ -1208,7 +1212,11 @@ def test_c17_record_task_request_state_populates_kind_title_and_last_activity_fo
         ),
         header=MessageHeader(message_id="msg_par_1", timestamp=live_now.isoformat()),
         meta=MessageMeta(
-            gateway_context=GatewayContext(task_context=par_token, parallel_thread=True),
+            gateway_context=GatewayContext(
+                task_context=par_token,
+                parallel_thread=True,
+                heartbeat_source_id="heartbeat_inst_main",
+            ),
         ),
         owner_person_id=ALICE,
     )
@@ -1561,7 +1569,7 @@ def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -
                 "ag_a", "task_a1", "Alice note", format_storage_utc(NOW), "", NoteState.ACTIVE.value,
             ),
         )
-        # Bob: personal claim, wait on shared team resource Alice held, pending wait-end, note.
+        # Bob: personal claim, wait on shared team resource Alice held, wait targeting Alice's request (C22), note.
         insert_claim_tx(
             conn, dialect, team_id=TEAM, claim_id="clm_bob_personal", request_id="req_b1", root_task_id="root_b1",
             person_id=BOB, agent_id="ag_b", task_id="task_b1", reason="bob personal",
@@ -1572,6 +1580,12 @@ def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -
             task_id="task_b2", person_id=BOB, agent_id="ag_b", target_type="resource",
             resource_key="record:knowledge_page:team:roadmap", reason="bob waiting for team roadmap", created_at=NOW,
             ends_by=NOW + timedelta(minutes=30),
+        )
+        insert_wait_tx(
+            conn, dialect, team_id=TEAM, wait_id="wait_bob_on_alice_req", request_id="req_b3", root_task_id="root_b3",
+            task_id="task_b3", person_id=BOB, agent_id="ag_b", target_type="request",
+            target_root_task_id="root_a1", target_request_id="req_a1", reason="waiting on alice request",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
         )
         conn.execute(
             f"INSERT INTO {PENDING_WAIT_ENDS_TABLE} "
@@ -1601,13 +1615,22 @@ def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -
     with coord.connect() as conn:
         claims_left = [str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIMS_TABLE}").fetchall()]
         res_left = [str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIM_RESOURCES_TABLE}").fetchall()]
-        waits_left = [str(r[0]) for r in conn.execute(f"SELECT wait_id FROM {WORK_WAITS_TABLE}").fetchall()]
-        pwe_left = [str(r[0]) for r in conn.execute(f"SELECT wait_id FROM {PENDING_WAIT_ENDS_TABLE}").fetchall()]
+        waits_left = {
+            str(r[0]): (str(r[1]), str(r[2]))
+            for r in conn.execute(f"SELECT wait_id, state, ended_why FROM {WORK_WAITS_TABLE}").fetchall()
+        }
+        pwe_left = {
+            str(r[0]): json.loads(str(r[1]))
+            for r in conn.execute(f"SELECT wait_id, ended_json FROM {PENDING_WAIT_ENDS_TABLE}").fetchall()
+        }
         notes_left = [str(r[0]) for r in conn.execute(f"SELECT note_id FROM {RESOURCE_NOTES_TABLE}").fetchall()]
     assert claims_left == ["clm_bob_personal"]
     assert res_left == ["clm_bob_personal"]
-    assert waits_left == ["wait_bob_team"]
-    assert pwe_left == ["wait_bob_team"]
+    assert waits_left["wait_bob_team"] == (WaitState.WAITING.value, "")
+    # C22: wait targeting Alice's request ends with request_ended and stages wait.ended.
+    assert waits_left["wait_bob_on_alice_req"] == (WaitState.ENDED.value, "request_ended")
+    assert pwe_left["wait_bob_on_alice_req"] == {"why": "request_ended", "other_root_task_id": "root_a1"}
+    assert "wait_bob_team" in pwe_left
     assert notes_left == ["note_bob_1"]
 
 
@@ -1629,7 +1652,8 @@ def _seed_retention_and_verify(settings: StorageSettings, dialect: SqlDialect) -
     with coord.connect() as conn:
         conn.begin_write()
         lock_team_coordination(conn, dialect, TEAM)
-        # Claims: 1 old ended (prune), 1 recent ended (keep), 1 active with old created_at (keep).
+        # Claims: 1 old ended (prune), 1 stale active whose ends_at passed >7d ago (prune, C23),
+        # 1 recent ended (keep), 1 live active with future ends_at (keep).
         insert_claim_tx(
             conn, dialect, team_id=TEAM, claim_id="clm_old_ended", request_id="r1", root_task_id="rt1",
             person_id=ALICE, agent_id="ag1", task_id="t1", reason="old",
@@ -1638,6 +1662,11 @@ def _seed_retention_and_verify(settings: StorageSettings, dialect: SqlDialect) -
         conn.execute(
             f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p}",
             (ClaimState.ENDED.value, format_storage_utc(old), TEAM, "clm_old_ended"),
+        )
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_stale_active", request_id="r1b", root_task_id="rt1b",
+            person_id=ALICE, agent_id="ag1", task_id="t1b", reason="stale active",
+            resources=["record:knowledge_page:team:stale-active"], created_at=old, ends_at=old + timedelta(minutes=15),
         )
         insert_claim_tx(
             conn, dialect, team_id=TEAM, claim_id="clm_recent_ended", request_id="r2", root_task_id="rt2",
@@ -1726,9 +1755,9 @@ def _seed_retention_and_verify(settings: StorageSettings, dialect: SqlDialect) -
     )
     assert dry_res.succeeded is True
     dry_out = dry_res.outcomes[0]
-    assert dry_out.rows == 1
+    assert dry_out.rows == 2
     assert dry_out.related_rows == {
-        WORK_CLAIM_RESOURCES_TABLE: 1,
+        WORK_CLAIM_RESOURCES_TABLE: 2,
         WORK_WAITS_TABLE: 1,
         PENDING_WAIT_ENDS_TABLE: 2,
         RESOURCE_NOTES_TABLE: 2,
@@ -1745,9 +1774,9 @@ def _seed_retention_and_verify(settings: StorageSettings, dialect: SqlDialect) -
     )
     assert live_res.succeeded is True
     live_out = live_res.outcomes[0]
-    assert live_out.rows == 1
+    assert live_out.rows == 2
     assert live_out.related_rows == {
-        WORK_CLAIM_RESOURCES_TABLE: 1,
+        WORK_CLAIM_RESOURCES_TABLE: 2,
         WORK_WAITS_TABLE: 1,
         PENDING_WAIT_ENDS_TABLE: 2,
         RESOURCE_NOTES_TABLE: 2,
@@ -1764,26 +1793,23 @@ def _seed_retention_and_verify(settings: StorageSettings, dialect: SqlDialect) -
     assert pwe_left == {"wait_old_unpub", "wait_recent"}
     assert notes_left == {"note_active_open", "note_recent_exp"}
 
-    # 3. Also verify change_ledger.prune() prunes old ended coordination rows scoped to one team.
-    other_team = "team_other_ret"
+    # 3. C23: change_ledger.prune() leaves coordination pruning to the batched retention rule (no per-close scan).
     with coord.connect() as conn:
         conn.begin_write()
-        for t_id, cid in ((TEAM, "clm_ledger_prune_1"), (other_team, "clm_ledger_prune_other")):
-            lock_team_coordination(conn, dialect, t_id)
-            insert_claim_tx(
-                conn, dialect, team_id=t_id, claim_id=cid, request_id="r_lp", root_task_id="rt_lp",
-                person_id=ALICE, agent_id="ag1", task_id="t_lp", reason="old",
-                resources=["record:knowledge_page:team:lp"], created_at=old, ends_at=old + timedelta(minutes=15),
-            )
-            conn.execute(
-                f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p}",
-                (ClaimState.ENDED.value, format_storage_utc(old), t_id, cid),
-            )
+        lock_team_coordination(conn, dialect, TEAM)
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_not_touched_by_close", request_id="r_lp", root_task_id="rt_lp",
+            person_id=ALICE, agent_id="ag1", task_id="t_lp", reason="old",
+            resources=["record:knowledge_page:team:lp"], created_at=old, ends_at=old + timedelta(minutes=15),
+        )
+        conn.execute(
+            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p}",
+            (ClaimState.ENDED.value, format_storage_utc(old), TEAM, "clm_not_touched_by_close"),
+        )
         prune_ledger(conn, dialect, team_id=TEAM, before=NOW - timedelta(days=7))
         conn.commit()
         rem = {str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIMS_TABLE}").fetchall()}
-    assert "clm_ledger_prune_1" not in rem
-    assert "clm_ledger_prune_other" in rem
+    assert "clm_not_touched_by_close" in rem
 
 
 def test_cp3_retention_pruning_sqlite(tmp_path: Path) -> None:

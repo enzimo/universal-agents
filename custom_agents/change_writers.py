@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from custom_messages.wire.authority_bindings import GATEWAY_ISSUER_ROLE
+from custom_messages.wire.authority_bindings import GATEWAY_ISSUER_ROLE, is_schedule_permit_binding
 from storage.change_ledger import ChangeWriter, work_writer
 
 
@@ -58,34 +58,85 @@ def coordination_identity(context: Any, root_task_id: str = "") -> str:
     return str(root_task_id or "").strip()
 
 
-def _active_root_task_id(agent: Any) -> str:
-    """Resolve the active task's root task id from the bound runtime context (never model input)."""
+def resolve_coordination_root_task_id(
+    agent: Any,
+    *,
+    context: Any = None,
+    task_id: str | None = None,
+) -> str:
+    """Single shared root-task resolver for shared-work coordination (C18, C24).
+
+    Resolution order:
+    1. ``task_info.protocol1_root_task_id`` on the active task's record.
+    2. Verified signed context ``root_task_id`` or signed ``task_context.bound_to.id``
+       (excluding per-schedule permit bindings).
+    3. ``task_manager.resolve_root_task_id(task_id)`` when the local task manager holds the
+       parent chain (or is itself a root task).
+    4. Never returns a missing parent's id when a worker process holds a delegated grandchild
+       whose parent is not in the local task manager (C24): falls back to the bound ``task_id``.
+    """
 
     from custom_tools.runtime_context import active_tool_call, bound_task_id
 
-    call = active_tool_call()
-    task_id = str((call.task_id if call is not None and call.task_id else None) or bound_task_id() or "").strip()
-    if not task_id:
-        return ""
+    active_tid = str(task_id or "").strip()
+    if not active_tid:
+        call = active_tool_call()
+        active_tid = str((call.task_id if call is not None and call.task_id else None) or bound_task_id() or "").strip()
+
     task_manager = getattr(agent, "task_manager", None)
-    if task_manager is None or not hasattr(task_manager, "get_task_info"):
-        return task_id
-    seen: set[str] = set()
-    current_id = task_id
-    while current_id and current_id not in seen:
-        seen.add(current_id)
-        info = task_manager.get_task_info(current_id)
-        if info is None:
-            break
+    info = (
+        task_manager.get_task_info(active_tid)
+        if active_tid and task_manager is not None and hasattr(task_manager, "get_task_info")
+        else None
+    )
+
+    if info is not None:
         p1_root = str(getattr(info, "protocol1_root_task_id", "") or "").strip()
         if p1_root:
             return p1_root
-        task_obj = getattr(info, "task", None)
-        parent_id = str(getattr(task_obj, "parent_task_id", "") or "").strip() if task_obj is not None else ""
-        if not parent_id:
-            return current_id
-        current_id = parent_id
-    return current_id or task_id
+
+    ctx_root = str(getattr(context, "root_task_id", "") or "").strip() if context is not None else ""
+    if ctx_root and not is_schedule_permit_binding(ctx_root):
+        return ctx_root
+
+    if info is not None:
+        gw = getattr(getattr(info, "meta", None), "gateway_context", None)
+        token = getattr(gw, "task_context", None)
+        bound = getattr(token, "bound_to", None)
+        bound_id = str(getattr(bound, "id", "") or "").strip()
+        if bound_id and not is_schedule_permit_binding(bound_id):
+            return bound_id
+
+    if not active_tid:
+        return ""
+
+    if task_manager is not None:
+        resolver = getattr(task_manager, "resolve_root_task_id", None)
+        if callable(resolver):
+            resolved = resolver(active_tid)
+            if isinstance(resolved, str) and resolved.strip():
+                return resolved.strip()
+        if hasattr(task_manager, "get_task_info"):
+            seen: set[str] = set()
+            current_id = active_tid
+            while current_id and current_id not in seen:
+                seen.add(current_id)
+                cur_info = task_manager.get_task_info(current_id)
+                if cur_info is None:
+                    break
+                cur_p1 = str(getattr(cur_info, "protocol1_root_task_id", "") or "").strip()
+                if cur_p1:
+                    return cur_p1
+                task_obj = getattr(cur_info, "task", None)
+                parent_id = str(getattr(task_obj, "parent_task_id", "") or "").strip() if task_obj is not None else ""
+                if not parent_id:
+                    return current_id
+                # Only step up if the parent is actually present locally; otherwise do not
+                # substitute an intermediate parent for a worker-held grandchild (C24).
+                if task_manager.get_task_info(parent_id) is None:
+                    break
+                current_id = parent_id
+    return active_tid
 
 
 def _work_from_context(context: Any, *, conflict_checks: bool, root_task_id: str = "") -> VerifiedWork:
@@ -114,10 +165,11 @@ def verified_work(agent: Any) -> VerifiedWork:
 
     from custom_agents.access_runtime import verified_task_context
 
+    context = verified_task_context(agent)
     return _work_from_context(
-        verified_task_context(agent),
+        context,
         conflict_checks=bool(getattr(agent, "_request_conflict_checks", True)),
-        root_task_id=_active_root_task_id(agent),
+        root_task_id=resolve_coordination_root_task_id(agent, context=context),
     )
 
 
@@ -133,7 +185,7 @@ def verified_work_for_meta(agent: Any, meta: Any, *, root_task_id: str = "") -> 
     return _work_from_context(
         context,
         conflict_checks=bool(getattr(agent, "_request_conflict_checks", True)),
-        root_task_id=root_task_id or _active_root_task_id(agent),
+        root_task_id=root_task_id or resolve_coordination_root_task_id(agent, context=context),
     )
 
 
@@ -147,6 +199,7 @@ __all__ = [
     "VerifiedWork",
     "agent_change_writer",
     "coordination_identity",
+    "resolve_coordination_root_task_id",
     "verified_work",
     "verified_work_for_meta",
 ]

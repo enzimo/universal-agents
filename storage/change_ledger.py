@@ -801,8 +801,8 @@ def _lookup_request_title(
 
     Sources:
     - ``objective_work``: ``objectives.title`` by ``task.meta.objective_id``.
-    - ``scheduled_run``: ``scheduled_messages.schedule_name`` by verified ``schedule_id`` /
-      ``gateway_context.scheduled_job_id`` / ``gateway_context.heartbeat_source_id``.
+    - ``scheduled_run``: ``scheduled_messages.schedule_name`` by verified ``schedule_id`` or
+      ``gateway_context.scheduled_job_id``.
     - ``chat`` and ``parallel_thread``: ``GatewayContext`` carries no subject preview (only the
       opaque ``delivery_ref``), so the title comes from ``conversation_threads.subject_preview``
       by ``task.meta.conversation_id``.
@@ -855,14 +855,13 @@ def _derive_request_registry_metadata(
 
     meta = task.meta
     gateway = meta.gateway_context
-    schedule_id = (
-        verified_schedule_id
-        or (gateway.scheduled_job_id if gateway is not None else None)
-        or (gateway.heartbeat_source_id if gateway is not None else None)
-    )
+    # Note (C21): gateway.heartbeat_source_id identifies the gateway instance on every request
+    # (GatewayRequestContextService), never whether a request is a scheduled run. Heartbeat runs
+    # carry their schedule's gateway.scheduled_job_id or gateway.schedule_run.
+    schedule_id = verified_schedule_id or (gateway.scheduled_job_id if gateway is not None else None)
     if meta.objective_id or meta.objective_work_session_id:
         kind = "objective_work"
-    elif (gateway is not None and (gateway.schedule_run is not None or gateway.scheduled_job_id or gateway.heartbeat_source_id)) or verified_schedule_id:
+    elif (gateway is not None and (gateway.schedule_run is not None or gateway.scheduled_job_id)) or verified_schedule_id:
         kind = "scheduled_run"
     elif gateway is not None and gateway.parallel_thread:
         kind = "parallel_thread"
@@ -1642,9 +1641,6 @@ def prune(conn: Any, dialect: SqlDialect, *, team_id: str, before: datetime) -> 
                 f"WHERE team_id={p} AND updated_at_utc < {p} FOR UPDATE SKIP LOCKED)",
                 (team_id, before.isoformat()),
             )
-        from storage import coordination_repository as _coord
-
-        _coord.prune_coordination_records(conn, dialect, team_id=team_id, before=before)
         return
     conn.execute(f"DELETE FROM change_ledger WHERE team_id={p} AND changed_at_utc < {p}", (team_id, before.isoformat()))
     conn.execute(
@@ -1653,9 +1649,6 @@ def prune(conn: Any, dialect: SqlDialect, *, team_id: str, before: datetime) -> 
     )
     for table in (CHANGE_REVIEWS_TABLE, CHANGE_CASES_TABLE):
         conn.execute(f"DELETE FROM {table} WHERE team_id={p} AND updated_at_utc < {p}", (team_id, before.isoformat()))
-    from storage import coordination_repository as _coord
-
-    _coord.prune_coordination_records(conn, dialect, team_id=team_id, before=before)
 
 
 class ChangeRequestStore:
