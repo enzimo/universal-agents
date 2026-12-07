@@ -1268,31 +1268,27 @@ def test_late_work_retention_pruning_sqlite_and_postgres_sql(tmp_path: Path) -> 
     assert all("?" not in sql for sql, _ in executed)
 
 
-def test_c34_adopt_late_work_delivers_full_answer_closes_subtask_relays_and_ignores_displaced_cancelled(
+def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C34: adopting late work delivers the FULL (>500 char) answer once to deferred_inbox with parent_task_id,
-    closes delegated_repo + local subtask + relays, emits team_services task.result to lead, and ignores W2's cancelled ack."""
+    """C34 + C37: adopting late work uses team_services' durable signed task.result as the SINGLE
+    delivery path through the real build_agent_protocol1_work_bridge pipeline, preserving full
+    answer + assumptions + intent_version + steering_seen, firing on_admitted once, deduplicating
+    redelivery, closing relays, and ignoring W2's later cancelled task.result."""
 
     from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
-    from custom_agents.protocol1_late_work import deliver_adopted_late_result_to_requester
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import ProgressState
-    from storage.delegated_task_repository import (
-        DELEGATED_FINISHED,
-        DelegatedTaskRepository,
-    )
+    from storage.delegated_task_repository import DelegatedTaskRepository
     from storage.protocol1_replay_ledger import ReplayStatus
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)
-    rt_repo = create_runtime_state_repository(
-        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "c34_rt.sqlite3"))
-    )
+    storage_settings = env["custody_repo"].settings
+    rt_repo = create_runtime_state_repository(storage_settings)
     ledger = WorkLedger(repository=rt_repo, team_id=TEAM, owner_agent_id="lead_1")
-    delegated_repo = DelegatedTaskRepository(
-        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "c34_del.sqlite3"))
-    )
+    delegated_repo = DelegatedTaskRepository(storage_settings)
     deferred_inbox = DeferredMessageInbox(
         repository=rt_repo,
         owner=DeferredInboxOwner(
@@ -1309,7 +1305,7 @@ def test_c34_adopt_late_work_delivers_full_answer_closes_subtask_relays_and_igno
         setup = await _setup_reassigned_subtask(env, clock, root_task_id="root_c34", task_id="sub_c34")
         lead_auth = setup["lead_auth"]
 
-        # Seed open delegated record + open local subtask + WorkLedger root & S1.
+        # Seed open delegated record + WorkLedger root & S1.
         delegated_repo.record_published(
             team_id=TEAM,
             task_id="sub_c34",
@@ -1340,85 +1336,59 @@ def test_c34_adopt_late_work_delivers_full_answer_closes_subtask_relays_and_igno
             durable=True,
         )
 
-        # W1 submits a 1,200-char late task.result (proving full answer >500 chars is preserved!).
+        # W1 submits a 1,200-char late task.result with assumptions, intent_version, steering_seen.
         full_answer = "FULL_AUDIT_RESULT::" + ("X" * 1180) + "::END"
         assert len(full_answer) > 1000
         late_mid = new_message_id()
+        w1_assumptions = [
+            {
+                "assumption_id": "asmp_c37_1",
+                "text": "Used Q4 tax rate table",
+                "affects": ["Final tax column"],
+            }
+        ]
+        w1_body = {
+            "task_id": "sub_c34",
+            "sequence": 2,
+            "summary": "Completed full audit",
+            "intent_version": 2,
+            "steering_seen": "steer_prev_1",
+            "assumptions": w1_assumptions,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": full_answer},
+            },
+        }
         await env["work_inbox"].handle_delivery(
             _sign_team_work_copy(
                 env,
                 clock,
                 env["w1_id"],
                 kind="task.result",
-                body={
-                    "task_id": "sub_c34",
-                    "sequence": 2,
-                    "summary": "Completed full audit",
-                    "outcome": {
-                        "state": "completed",
-                        "custody_token": 1,
-                        "answer": {"form": "text", "text": full_answer},
-                    },
-                },
+                body=w1_body,
                 agent="worker_1",
                 session="s-w1",
                 causation_id=late_mid,
             )
         )
 
-        # Requester receives W1's primary late result (stand-in stores compact preview only).
-        primary_w1 = _sign_agent_primary(
-            env,
-            clock,
-            env["w1_id"],
-            kind="task.result",
-            body={
-                "task_id": "sub_c34",
-                "sequence": 2,
-                "summary": "Completed full audit",
-                "outcome": {
-                    "state": "completed",
-                    "custody_token": 1,
-                    "answer": {"form": "text", "text": full_answer},
-                },
-            },
-            sender_agent="worker_1",
-            sender_session="s-w1",
-            recipient_agent="lead_1",
-            recipient_runtime=env["lead_id"].runtime,
-            message_id=late_mid,
-        )
-        arr = handle_requester_late_work_arrival(
-            work_ledger=ledger,
-            team_custody_repo=env["custody_repo"],
-            team_id=TEAM,
-            task_id="sub_c34",
-            sender_agent_id="worker_1",
-            kind="task.result",
-            verified=primary_w1,
-            custody_token=1,
-            receiver_agent_id="lead_1",
-            receiver_is_lead=True,
-            now=clock.now,
-        )
-        assert arr.action == "recorded_late_work"
-
-        # Wire lead agent with real deferred_inbox, real delegated_repo, real custody_repo, relay spy, and TaskManager.
-        local_states: dict[str, ProgressState] = {"sub_c34": ProgressState.IN_PROGRESS}
+        # Build a REAL production AgentProtocol1WorkBridge via build_agent_protocol1_work_bridge
+        # with ZERO nonexistent production attributes stubbed on the agent.
         wakes: list[int] = []
         closed_relays: list[tuple[str, str]] = []
 
-        async def _fake_close_relays(*, bridge: Any, subtask_id: str, reason: str) -> int:
+        async def _spy_close_relays(*, bridge: Any, subtask_id: str, reason: str) -> int:
             _ = bridge
             closed_relays.append((subtask_id, reason))
             return 1
 
-        async def _fake_deliver_waits(**_kw: Any) -> int:
+        async def _spy_deliver_waits(**_kw: Any) -> int:
             return 0
 
-        monkeypatch.setattr("custom_agents.worker_mediation.close_open_relays_for_subtask", _fake_close_relays)
+        monkeypatch.setattr("custom_agents.worker_mediation.close_open_relays_for_subtask", _spy_close_relays)
         monkeypatch.setattr(
-            "custom_agents.worker_mediation.deliver_coordination_waits_for_subtask", _fake_deliver_waits
+            "custom_agents.worker_mediation.deliver_coordination_waits_for_subtask", _spy_deliver_waits
         )
 
         async def _routed_ask_team(
@@ -1451,36 +1421,86 @@ def test_c34_adopt_late_work_delivers_full_answer_closes_subtask_relays_and_igno
             "custom_agents.protocol1_late_work._resolve_root_task_authority", lambda _a, **_kw: lead_auth
         )
 
-        bridge_stub = SimpleNamespace(
-            team_custody_repo=env["custody_repo"],
-            delegated_repo=delegated_repo,
-            _work_ledger=lambda: ledger,
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
         )
         lead_agent = SimpleNamespace(
             id="lead_1",
-            agent_id="lead_1",
+            name="TeamLead",
             team_id=TEAM,
-            installation_id=INSTALLATION,
             is_team_lead=True,
+            named_agent_type="TeamArchitect",
             _work_ledger=ledger,
-            _protocol1_work_bridge=bridge_stub,
             deferred_inbox=deferred_inbox,
-            _on_deferred_inbox_admitted=lambda: wakes.append(1),
+            _logger=logging.getLogger("test.lead_1"),
+            _running_turns={},
+            _stop_reasons_by_task_id={},
+            _processed_task_steering_ids=set(),
+            _pending_proactive_task_steering={},
+            _consumed_task_steering_ids={},
+            _guidance_pass_on_failures={},
+            _interrupted_turn_sessions={},
+            _pending_interrupt_responses={},
+            paused=False,
+            _should_exit=asyncio.Event(),
+            main_lane_busy=False,
             task_manager=SimpleNamespace(
                 runtime_state_store=rt_repo,
+                storage_settings=storage_settings,
                 get_current_task_id=lambda: "root_c34",
                 get_task_info=lambda tid: SimpleNamespace(
                     task_id=tid,
                     root_task_id="root_c34",
-                    state=local_states.get(tid, ProgressState.IN_PROGRESS),
+                    state=ProgressState.IN_PROGRESS,
                     metadata={"protocol1_authority": lead_auth},
                 ),
-                is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
-                update_task_state=lambda tid, st: local_states.__setitem__(tid, st),
+                get_parent_task_id=lambda tid: "root_c34" if tid == "sub_c34" else None,
+                is_execution_cancelled=lambda _tid: False,
+                is_terminal_state=lambda st: st
+                in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.PARTIAL},
+                is_locally_executable_task=lambda tid: tid in {"root_c34", "sub_c34"},
             ),
         )
+        lead_bridge = build_agent_protocol1_work_bridge(
+            lead_agent,
+            lead_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: wakes.append(1),
+            emit_claim_on_admit=False,
+            clock=lambda: clock.now,
+        )
+        lead_agent._protocol1_work_bridge = lead_bridge
 
-        # Lead adopts W1's late result!
+        # First, W1's primary late result arrives on lead's real inbox bridge -> recorded as late work (not admitted).
+        primary_w1 = _sign_agent_primary(
+            env,
+            clock,
+            env["w1_id"],
+            kind="task.result",
+            body=w1_body,
+            sender_agent="worker_1",
+            sender_session="s-w1",
+            recipient_agent="lead_1",
+            recipient_runtime=env["lead_id"].runtime,
+            message_id=late_mid,
+        )
+        primary_w1_delivery = DurableDelivery(
+            verified=primary_w1,
+            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:lead_1", primary_w1, now=clock.now),
+            message=SimpleNamespace(is_acked=False),
+            stored_at=clock.now,
+            arrived_on=f"ua.v1.work.{TEAM}.p0.agent.lead_1.inbox",
+        )
+        await lead_bridge.handle_inbox_delivery(primary_w1_delivery)
+        assert len(deferred_inbox) == 0
+        assert wakes == []
+
+        # Lead adopts W1's late result via custody.decide(adopt_late_work).
+        # decide_late_work_control resolves the stand-in ONLY; team_services' signed task.result is the sole delivery.
         env["js"].published.clear()
         adopt_reply = await decide_late_work_control(
             lead_agent,
@@ -1492,49 +1512,72 @@ def test_c34_adopt_late_work_delivers_full_answer_closes_subtask_relays_and_igno
             authority=lead_auth,
         )
         assert adopt_reply == {"outcome": "ok", "custody_token": 3, "holder": "worker_1"}
+        assert len(deferred_inbox) == 0
+        assert wakes == []
 
-        # 1) team_services also emitted signed adopted task.result to lead_1!
-        published = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
-        ts_results = [
-            f for f in published if f["kind"] == "task.result" and f["audience"].get("id") == "lead_1"
+        # 1) Verify team_services emitted signed adopted task.result preserving full answer,
+        #    assumptions, intent_version, steering_seen, and updated custody_token=3.
+        ts_published = [
+            (subj, data, json.loads(data.decode("utf-8")))
+            for subj, data, _ in env["js"].published
+            if json.loads(data.decode("utf-8")).get("kind") == "task.result"
+            and json.loads(data.decode("utf-8")).get("audience", {}).get("id") == "lead_1"
         ]
-        assert len(ts_results) == 1
-        assert ts_results[0]["body"]["outcome"]["answer"]["text"] == full_answer
-        assert ts_results[0]["body"]["outcome"]["custody_token"] == 3
+        assert len(ts_published) == 1
+        ts_subj, ts_bytes, ts_dict = ts_published[0]
+        assert ts_dict["body"]["outcome"]["answer"]["text"] == full_answer
+        assert ts_dict["body"]["outcome"]["custody_token"] == 3
+        assert ts_dict["body"]["assumptions"] == w1_assumptions
+        assert ts_dict["body"]["intent_version"] == 2
+        assert ts_dict["body"]["steering_seen"] == "steer_prev_1"
 
-        # 2) Lead's deferred_inbox received the FULL 1,200-char answer ONCE with parent_task_id="root_c34"!
+        # 2) Feed the REAL team_services signed adopted task.result frame through lead_bridge.handle_inbox_delivery!
+        ts_verified = verify_frame(
+            ts_bytes,
+            arrived_on=ts_subj,
+            receiver=Receiver(
+                installation=INSTALLATION,
+                team=TEAM,
+                target="agent",
+                id="lead_1",
+                runtime=env["lead_id"].runtime,
+            ),
+            trust=env["store"],
+            now=clock.now,
+            replay=lambda _k: None,
+        )
+        ts_delivery = DurableDelivery(
+            verified=ts_verified,
+            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:lead_1", ts_verified, now=clock.now),
+            message=SimpleNamespace(is_acked=False),
+            stored_at=clock.now,
+            arrived_on=ts_subj,
+        )
+        first_status = await lead_bridge.handle_inbox_delivery(ts_delivery)
+        assert first_status is ReplayStatus.NEW
+
+        # Lead's deferred_inbox received the FULL 1,200-char answer ONCE with parent_task_id="root_c34"
+        # and adopted former holder identity, on_admitted fired ONCE, and open relays were closed!
         assert len(deferred_inbox) == 1
         admitted_env = deferred_inbox.messages[0]
         assert isinstance(admitted_env.msg_content, Task)
         assert admitted_env.msg_content.task_id == "sub_c34"
         assert admitted_env.msg_content.parent_task_id == "root_c34"
+        assert admitted_env.msg_header.from_agent_id == "worker_1"
         assert admitted_env.msg_content.answer is not None
         assert admitted_env.msg_content.answer.answer == full_answer
         assert wakes == [1]
-
-        # 3) Local delegated_repo, TaskManager subtask, and open relays are all closed!
-        del_row = delegated_repo.get(TEAM, "sub_c34")
-        assert del_row is not None and del_row.status == DELEGATED_FINISHED
-        assert local_states["sub_c34"] == ProgressState.COMPLETED
         assert closed_relays == [("sub_c34", "request_ended")]
 
-        # 4) Retrying delivery (e.g. after restart) is strictly idempotent and does NOT admit a second envelope.
-        retry_delivery = await deliver_adopted_late_result_to_requester(
-            lead_agent,
-            team_id=TEAM,
-            parent_task_id="root_c34",
-            subtask_id="sub_c34",
-            late_message_id=late_mid,
-            adopted_custody_token=3,
-            former_holder="worker_1",
-            now=clock.now,
-        )
-        assert retry_delivery.delivered is False
-        assert retry_delivery.replay_status is ReplayStatus.DUPLICATE
+        # 3) Redelivering the exact same team_services adopted task.result frame returns DUPLICATE!
+        dup_status = await lead_bridge.handle_inbox_delivery(ts_delivery)
+        assert dup_status is ReplayStatus.DUPLICATE
         assert len(deferred_inbox) == 1
+        assert wakes == [1]
 
-        # 5) W2 (displaced by adoption + task.stop) now sends a cancelled task.result:
-        #    neither team_services_late_work nor the stand-in adds a second late item!
+        # 4) W2 (displaced by adoption + task.stop) now sends a cancelled task.result:
+        #    neither team_services_late_work nor the stand-in adds a second late item,
+        #    and feeding W2's cancelled primary through lead_bridge admits nothing!
         w2_cancel_mid = new_message_id()
         await env["work_inbox"].handle_delivery(
             _sign_team_work_copy(
@@ -1570,20 +1613,16 @@ def test_c34_adopt_late_work_delivers_full_answer_closes_subtask_relays_and_igno
             recipient_runtime=env["lead_id"].runtime,
             message_id=w2_cancel_mid,
         )
-        dec_w2_cancel = handle_requester_late_work_arrival(
-            work_ledger=ledger,
-            team_custody_repo=env["custody_repo"],
-            team_id=TEAM,
-            task_id="sub_c34",
-            sender_agent_id="worker_2",
-            kind="task.result",
+        w2_cancel_delivery = DurableDelivery(
             verified=w2_cancel_primary,
-            custody_token=2,
-            receiver_agent_id="lead_1",
-            receiver_is_lead=True,
-            now=clock.now,
+            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:lead_1", w2_cancel_primary, now=clock.now),
+            message=SimpleNamespace(is_acked=False),
+            stored_at=clock.now,
+            arrived_on=f"ua.v1.work.{TEAM}.p0.agent.lead_1.inbox",
         )
-        assert dec_w2_cancel.action == "ignored_cancelled_displaced"
+        await lead_bridge.handle_inbox_delivery(w2_cancel_delivery)
+        assert len(deferred_inbox) == 1
+        assert wakes == [1]
         lbl_after = ledger.get_label_by_record_id(
             label_kind=LABEL_KIND_SUBTASK, record_id="sub_c34", task_id="root_c34"
         )

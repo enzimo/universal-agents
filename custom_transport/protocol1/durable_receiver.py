@@ -426,6 +426,41 @@ class Protocol1DurableReceiver:
         delivered_stream_seq = max(0, int(getattr(delivered, "stream_seq", 0) or 0))
         return num_pending, num_ack_pending, delivered_stream_seq
 
+    async def last_subject_stream_seq(self) -> Optional[int]:
+        """Return the highest JetStream stream sequence queued on this consumer's filter subject, or ``0`` if empty.
+
+        Returns ``None`` when the JetStream client does not support ``get_last_msg`` or the consumer
+        filters multiple subjects, letting callers fall back to ``consumer_watermark`` (C38).
+        """
+
+        get_last_msg = getattr(self._js, "get_last_msg", None)
+        if not callable(get_last_msg):
+            return None
+        info = await self._js.consumer_info(self.spec.stream, self.spec.consumer)
+        cfg = getattr(info, "config", None)
+        filter_subject = getattr(cfg, "filter_subject", None) if cfg is not None else None
+        if not isinstance(filter_subject, str) or not filter_subject.strip():
+            filter_subjects = getattr(cfg, "filter_subjects", None) if cfg is not None else None
+            if isinstance(filter_subjects, (list, tuple)) and len(filter_subjects) == 1:
+                candidate = filter_subjects[0]
+                if isinstance(candidate, str) and candidate.strip():
+                    filter_subject = candidate.strip()
+        if not isinstance(filter_subject, str) or not filter_subject.strip():
+            return None
+        try:
+            raw_msg = await get_last_msg(self.spec.stream, subject=filter_subject.strip())
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "code", None)
+            err_name = type(exc).__name__.lower()
+            err_text = str(exc).lower()
+            if code == 404 or "notfound" in err_name or "no message found" in err_text:
+                return 0
+            return None
+        seq = getattr(raw_msg, "seq", None)
+        if isinstance(seq, int) and seq >= 0:
+            return seq
+        return None
+
     def _is_stopping_or_closing(self) -> bool:
         return self._stop.is_set() or bool(self._is_closing())
 
@@ -606,11 +641,15 @@ class Protocol1DurableReceiver:
             raw_seq = getattr(seq_obj, "stream", None)
             if isinstance(raw_seq, int) and raw_seq > 0:
                 stream_seq = raw_seq
+        pause_before = self._pause_until
         try:
             await self._handle_message_body(message, msg_key=msg_key)
         finally:
             self._in_flight_count = max(0, self._in_flight_count - 1)
-            if stream_seq > self._last_completed_stream_seq:
+            # C38: Advance last_completed_stream_seq after every completed handler attempt
+            # (ack, duplicate, refusal, or DeferDelivery) except when paused for stale own revocations.
+            paused_for_revocations = self._pause_until > pause_before and self._pause_until > time.monotonic()
+            if not paused_for_revocations and stream_seq > self._last_completed_stream_seq:
                 self._last_completed_stream_seq = stream_seq
             self._notify_delivery_observers()
 

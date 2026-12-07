@@ -8492,8 +8492,13 @@ def build_agent_protocol1_work_bridge(
 
             release_tasks(agent, (tid,))
 
-    async def _on_custody_dropped(tid: str, _reason: str) -> None:
+    async def _on_custody_dropped(tid: str, reason: str) -> None:
         deferred_pool_root_tasks.discard(tid)
+        # Decision 51 / C39: Drop held outward actions on this holder's WorkLedger as soon as
+        # custody moves away so at most one outward effect can occur.
+        from custom_agents.pending_report_runtime import drop_held_actions_for_custody_loss
+
+        drop_held_actions_for_custody_loss(agent, tid, reason=reason)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
             should_exit = getattr(agent, "_should_exit", None)
@@ -9162,7 +9167,7 @@ def build_agent_protocol1_work_bridge(
             and not (isinstance(verified.frame.issuer.agent, str) and verified.frame.issuer.agent.strip())
         )
         try:
-            await asyncio.to_thread(
+            verified_holder = await asyncio.to_thread(
                 verify_requester_task_result_holder,
                 team_custody_repo,
                 delegated_repo,
@@ -9197,25 +9202,6 @@ def build_agent_protocol1_work_bridge(
             if late_decision.action == "refuse_not_holder":
                 raise
             return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
-        # C34: Deduplicate a team_services-emitted adopted task.result when decide_late_work_control
-        # already delivered the exact adopted late result synchronously into deferred_inbox.
-        if sender_is_ts and bridge_holder and team_custody_repo is not None:
-            ledger_for_dedupe = bridge_holder[0]._work_ledger()
-            if ledger_for_dedupe is not None:
-                from custom_agents.protocol1_late_work import adopted_late_work_event_id
-                from storage.team_late_work_sql import LATE_WORK_STATUS_ADOPTED
-
-                adopted_rows = await asyncio.to_thread(
-                    team_custody_repo.list_late_work,
-                    team_id,
-                    decoded.task_id,
-                    status=LATE_WORK_STATUS_ADOPTED,
-                )
-                for adopted_row in adopted_rows:
-                    marker_id = adopted_late_work_event_id(decoded.task_id, adopted_row.message_id)
-                    existing_marker = await asyncio.to_thread(ledger_for_dedupe.get_event_by_id, marker_id)
-                    if existing_marker is not None:
-                        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         # C16(2): requester closes its local delegated subtask on stop and treats any later
         # cancelled task.result as optional/idempotent without failing or dead-lettering.
         if is_cancelled_result:
@@ -9228,6 +9214,18 @@ def build_agent_protocol1_work_bridge(
             if local_info is None or local_cancelled or agent.task_manager.is_terminal_state(local_info.state):
                 return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
         envelope = decoded.envelope
+        if sender_is_ts and verified_holder and verified_holder != "team_services":
+            # C37: Preserve the adopted former holder's identity on the admitted response envelope.
+            env_updates: dict[str, Any] = {
+                "msg_header": envelope.msg_header.model_copy(
+                    update={"from_agent_id": verified_holder}
+                )
+            }
+            if envelope.msg_meta is not None:
+                env_updates["msg_meta"] = envelope.msg_meta.model_copy(
+                    update={"from_agent_name": verified_holder}
+                )
+            envelope = envelope.model_copy(update=env_updates)
         custody_rec = None
         parent_task_id: Optional[str] = (
             str(envelope.msg_content.parent_task_id)

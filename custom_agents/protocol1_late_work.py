@@ -1,4 +1,4 @@
-"""Requester late-work handling, >7-day abandonment set-aside, and TeamLead ``fn:custody`` controls (A3, C05, C08, C34, C36).
+"""Requester late-work handling, >7-day abandonment set-aside, and TeamLead ``fn:custody`` controls (A3, C05, C08, C34, C36, C37).
 
 Isolates Step 6 late-work arrival logic and ``custody.decide`` lead callers from
 ``custom_agents/protocol1_work.py``:
@@ -7,33 +7,22 @@ Isolates Step 6 late-work arrival logic and ``custody.decide`` lead callers from
   unrelated non-holders (A5), ignores benign ``cancelled`` acks from displaced former
   holders (C34), records late ``task.result`` (``adoptable=True``) and former-holder
   ``task.report`` (``adoptable=False``, C05) on the requester's subtask stand-in without
-  auto-adopting, and delegates the 7-day abandonment boundary to ``evaluate_standin_state``
+  auto-adopting, and delegates the 7-day abandonment boundary to ``derive_standin_state``
   so the arrival handler and digest share one rule (C36).
-- ``deliver_adopted_late_result_to_requester``: delivers an adopted former holder's FULL
-  durable ``LateWorkRecord.body`` (answer, ``text_file`` blob, artifacts, assumptions)
-  through the same requester completion pipeline as a current-holder result — registry
-  ledger effect, stand-in resolution, ``close_open_relays_for_subtask``,
-  ``deliver_coordination_waits_for_subtask``, ``delegated_repo.mark_closed``, local
-  ``TaskManager`` terminalization, and idempotent ``deferred_inbox.admit_with_replay``
-  carrying ``parent_task_id`` so the parent resumes with the full answer exactly once (C34).
 - ``reassign_subtask_custody_control``: TeamLead ``svc.team`` caller for
   ``custody.decide(type="reassign", ...)`` supporting short ``S<n>`` labels and
   optional ``from_checkpoint`` blob references.
 - ``decide_late_work_control``: TeamLead controller for adopting (via
-  ``custody.decide(type="adopt_late_work")`` + full local delivery), merging, or
-  dropping late work on a subtask stand-in, enforcing C05 guards.
+  ``custody.decide(type="adopt_late_work")``, with ``team_services``'s durable signed
+  ``task.result`` as the single delivery path to the requester's inbox per C37),
+  merging, or dropping late work on a subtask stand-in, enforcing C05 guards.
 """
 
 from __future__ import annotations
 
-import asyncio
-import hashlib
-import inspect
-import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
+from datetime import datetime, timezone
 from typing import Any, Literal, Mapping, Optional
 
 from custom_agents.agent_requests import ask_team
@@ -48,7 +37,6 @@ from custom_agents.lead_request_controls import (
     _require_matches_active_turn_root,
     _resolve_root_task_authority,
 )
-from custom_agents.protocol1_delegation import decode_task_result_body_to_envelope
 from custom_agents.work_ledger import (
     LABEL_KIND_SUBTASK,
     STANDIN_STATE_ABANDONED,
@@ -57,19 +45,10 @@ from custom_agents.work_ledger import (
     derive_standin_state,
     work_ledger_for_agent,
 )
-from custom_agents.work_ledger_effects import build_ledger_effect_changes
-from custom_messages.contracts.task_v1 import Task
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame
 from default_values import AGENT_DEFAULTS
 from id_generation import new_id
-from storage.delegated_task_repository import (
-    DELEGATED_CANCELLED,
-    DELEGATED_FAILED,
-    DELEGATED_FINISHED,
-    DelegatedTaskStatus,
-)
-from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import TeamCustodyRepository
 from storage.work_ledger_sql import (
     WorkLedgerChanges,
@@ -83,15 +62,6 @@ _LOGGER = logging.getLogger(__name__)
 CUSTODY_DECIDE_KIND = "custody.decide"
 ABANDONMENT_THRESHOLD_DAYS = 7
 VALID_LATE_WORK_ACTIONS = frozenset({"adopt", "merge", "drop"})
-ADOPTED_LATE_WORK_REPLAY_RETENTION_DAYS = 14
-
-_OUTCOME_TO_DELEGATED_STATUS: Mapping[str, DelegatedTaskStatus] = {
-    "completed": DELEGATED_FINISHED,
-    "partial": DELEGATED_FINISHED,
-    "failed": DELEGATED_FAILED,
-    "cancelled": DELEGATED_CANCELLED,
-    "rejected": DELEGATED_FAILED,
-}
 
 
 @dataclass(frozen=True)
@@ -110,57 +80,10 @@ class LateWorkArrivalDecision:
     reason: str
 
 
-@dataclass(frozen=True)
-class AdoptedLateWorkDeliveryResult:
-    """Result of delivering an adopted former-holder ``task.result`` into the requester runtime (C34)."""
-
-    delivered: bool
-    replay_status: ReplayStatus
-    subtask_id: str
-    parent_task_id: str
-    late_message_id: str
-    answer_length: int = 0
-    reason: str = ""
-
-
 def _utc(moment: datetime) -> datetime:
     if moment.tzinfo is None:
         return moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc)
-
-
-def adopted_late_work_event_id(subtask_id: str, late_message_id: str) -> str:
-    """Deterministic WorkLedger event ID recording idempotent local delivery of an adopted late result."""
-
-    return f"adopted_late_work_delivered:{subtask_id}:{late_message_id}"
-
-
-def build_adopted_late_work_replay_admission(
-    *,
-    agent_id: str,
-    subtask_id: str,
-    late_message_id: str,
-    body: Mapping[str, Any],
-    now: datetime,
-    installation: str = "local",
-) -> ReplayAdmission:
-    """Build deterministic ``ReplayAdmission`` for idempotent ``deferred_inbox.admit_with_replay`` (C34)."""
-
-    now_utc = _utc(now)
-    canonical = json.dumps(dict(body), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return ReplayAdmission(
-        receiver_scope=f"adopted_late_work~{agent_id}",
-        installation=installation or "local",
-        runtime="adopted_late_work",
-        membership_epoch=1,
-        message_id=f"adopted:{subtask_id}:{late_message_id}",
-        kind="task.result",
-        frame_digest=digest,
-        idempotency_key=f"adopted_late_work:{subtask_id}:{late_message_id}",
-        admitted_at_utc=now_utc,
-        keep_until_utc=now_utc + timedelta(days=ADOPTED_LATE_WORK_REPLAY_RETENTION_DAYS),
-    )
 
 
 def _extract_result_preview(body: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
@@ -536,331 +459,6 @@ def handle_requester_late_work_arrival(
     )
 
 
-# -- Full requester delivery after adoption (C34) --------------------------------
-
-
-def _resolve_agent_bridge(agent: Any) -> Any:
-    for attr in ("_protocol1_work_bridge", "protocol1_work_bridge", "_work_bridge"):
-        val = getattr(agent, attr, None)
-        if val is not None:
-            return val
-    return None
-
-
-def _resolve_team_custody_repo(agent: Any, bridge: Any) -> Optional[TeamCustodyRepository]:
-    for obj, attr in (
-        (bridge, "team_custody_repo"),
-        (bridge, "_team_custody_repo"),
-        (agent, "_team_custody_repo"),
-        (agent, "team_custody_repo"),
-        (getattr(agent, "_agent_host", None), "team_custody_repo"),
-    ):
-        if obj is not None:
-            repo = getattr(obj, attr, None)
-            if repo is not None:
-                return repo  # type: ignore[no-any-return]
-    return None
-
-
-def _resolve_delegated_repo(agent: Any, bridge: Any) -> Any:
-    for obj, attr in (
-        (bridge, "delegated_repo"),
-        (bridge, "_delegated_repo"),
-        (agent, "_delegated_task_repo"),
-        (agent, "delegated_task_repo"),
-        (getattr(agent, "task_manager", None), "delegated_task_repo"),
-    ):
-        if obj is not None:
-            repo = getattr(obj, attr, None)
-            if repo is not None:
-                return repo
-    return None
-
-
-async def _run_maybe_async(fn: Any, *args: Any, **kwargs: Any) -> Any:
-    res = fn(*args, **kwargs)
-    if inspect.isawaitable(res):
-        return await res
-    return res
-
-
-async def deliver_adopted_late_result_to_requester(
-    agent: Any,
-    *,
-    team_id: str,
-    parent_task_id: str,
-    subtask_id: str,
-    late_message_id: str,
-    adopted_custody_token: Optional[int] = None,
-    former_holder: Optional[str] = None,
-    late_work_body: Optional[Mapping[str, Any]] = None,
-    note: Optional[str] = None,
-    now: Optional[datetime] = None,
-    logger: logging.Logger = _LOGGER,
-) -> AdoptedLateWorkDeliveryResult:
-    """Deliver an adopted former holder's FULL ``task.result`` into the requester runtime idempotently (C34).
-
-    Runs the same requester completion pipeline as a current-holder ``task.result``:
-    1. Loads the full durable ``LateWorkRecord.body`` (decoding ``text_file`` from ``UA1_BLOBS`` if needed);
-    2. Applies the registry ``task.result`` ``WorkLedger`` effect + resolves the stand-in;
-    3. Closes open worker-mediation relays and delivers linked coordination waits;
-    4. Marks ``delegated_repo`` closed and updates any open local ``TaskManager`` subtask state;
-    5. Atomically admits the full ``MessageEnvelope(Task(RESPONSE, parent_task_id=...))`` to
-       ``agent.deferred_inbox.admit_with_replay`` under a deterministic replay key so retries,
-       restarts, or a concurrent ``team_services`` ``task.result`` delivery never admit twice.
-    """
-
-    moment = _utc(now or datetime.now(timezone.utc))
-    now_iso = format_timestamp(moment)
-    agent_id = str(getattr(agent, "id", None) or getattr(agent, "agent_id", None) or "").strip() or "lead"
-    bridge = _resolve_agent_bridge(agent)
-    custody_repo = _resolve_team_custody_repo(agent, bridge)
-    delegated_repo = _resolve_delegated_repo(agent, bridge)
-    ledger = work_ledger_for_agent(agent)
-
-    # 1. Load full durable body from team_services_late_work when not explicitly provided.
-    resolved_body: Optional[dict[str, Any]] = dict(late_work_body) if isinstance(late_work_body, Mapping) else None
-    resolved_holder = str(former_holder or "").strip() or None
-    if resolved_body is None and custody_repo is not None:
-        late_rec = await asyncio.to_thread(custody_repo.get_late_work, team_id, subtask_id, late_message_id)
-        if late_rec is not None:
-            resolved_body = late_rec.body
-            if not resolved_holder:
-                resolved_holder = late_rec.former_holder_agent_id
-
-    if resolved_body is None:
-        # Still resolve the stand-in cleanly; team_services' adopted task.result will deliver over JetStream.
-        if ledger is not None:
-            ledger.resolve_standin_late_work(
-                parent_task_id=parent_task_id,
-                subtask_id=subtask_id,
-                message_id=late_message_id,
-                resolution="adopted",
-                note=note,
-                resolve_standin=True,
-                now=moment,
-            )
-        return AdoptedLateWorkDeliveryResult(
-            delivered=False,
-            replay_status=ReplayStatus.NEW,
-            subtask_id=subtask_id,
-            parent_task_id=parent_task_id,
-            late_message_id=late_message_id,
-            reason="late_work_body_unavailable_awaiting_wire_delivery",
-        )
-
-    # Ensure adopted custody_token is reflected in the delivered body copy.
-    body_for_delivery = dict(resolved_body)
-    raw_outcome = body_for_delivery.get("outcome")
-    if isinstance(raw_outcome, Mapping):
-        outcome_copy = dict(raw_outcome)
-        if adopted_custody_token is not None and int(adopted_custody_token) >= 1:
-            outcome_copy["custody_token"] = int(adopted_custody_token)
-        body_for_delivery["outcome"] = outcome_copy
-    body_for_delivery.setdefault("task_id", subtask_id)
-
-    # Decode long text_file blob from UA1_BLOBS when present.
-    answer_text_override: Optional[str] = None
-    outcome_map = body_for_delivery.get("outcome") if isinstance(body_for_delivery.get("outcome"), Mapping) else {}
-    raw_answer = outcome_map.get("answer") if isinstance(outcome_map, Mapping) else None
-    raw_text_file = (
-        raw_answer.get("text_file")
-        if isinstance(raw_answer, Mapping) and raw_answer.get("form") == "file"
-        else None
-    )
-    if isinstance(raw_text_file, Mapping):
-        blob_store = getattr(bridge, "_blob_store", None) if bridge is not None else getattr(agent, "_blob_store", None)
-        if blob_store is not None:
-            from custom_transport.protocol1.work_blobs import decode_long_text_blob
-
-            answer_text_override = await decode_long_text_blob(blob_store, raw_text_file)
-
-    sender_agent = resolved_holder or "former_holder"
-    decoded = decode_task_result_body_to_envelope(
-        body_for_delivery,
-        message_id=late_message_id,
-        idempotency_key=f"adopted_late_work:{subtask_id}:{late_message_id}",
-        sender_agent_id=sender_agent,
-        sender_runtime_id=sender_agent,
-        receiver_agent_id=agent_id,
-        issued_at=now_iso,
-        answer_text_override=answer_text_override,
-    )
-    envelope = decoded.envelope
-    if isinstance(envelope.msg_content, Task) and not envelope.msg_content.parent_task_id:
-        envelope = envelope.model_copy(
-            update={
-                "msg_content": envelope.msg_content.model_copy(
-                    update={"parent_task_id": parent_task_id}
-                )
-            }
-        )
-
-    def _envelope_answer_length() -> int:
-        if not isinstance(envelope.msg_content, Task) or envelope.msg_content.answer is None:
-            return 0
-        ans_obj = envelope.msg_content.answer
-        if isinstance(ans_obj, str):
-            return len(ans_obj)
-        return len(ans_obj.answer)
-
-    # 2. Idempotency check via deterministic WorkLedger delivery marker + ReplayAdmission.
-    delivered_marker_id = adopted_late_work_event_id(subtask_id, late_message_id)
-    if ledger is not None and ledger.get_event_by_id(delivered_marker_id) is not None:
-        return AdoptedLateWorkDeliveryResult(
-            delivered=False,
-            replay_status=ReplayStatus.DUPLICATE,
-            subtask_id=subtask_id,
-            parent_task_id=parent_task_id,
-            late_message_id=late_message_id,
-            answer_length=_envelope_answer_length(),
-            reason="already_delivered",
-        )
-
-    # 3. Apply registry ledger effect + resolve stand-in + record delivery marker.
-    if ledger is not None:
-        effect_changes = build_ledger_effect_changes(
-            "task.result",
-            body_for_delivery,
-            event_id=f"task.result:{subtask_id}:{late_message_id}",
-            task_id=parent_task_id,
-            direction="inbound",
-            sender_agent_id=sender_agent,
-            message_id=late_message_id,
-            now=now_iso,
-        )
-        if not effect_changes.is_empty:
-            await asyncio.to_thread(ledger.apply_changes, effect_changes)
-        await asyncio.to_thread(
-            ledger.resolve_standin_late_work,
-            parent_task_id=parent_task_id,
-            subtask_id=subtask_id,
-            message_id=late_message_id,
-            resolution="adopted",
-            note=note,
-            resolve_standin=True,
-            now=moment,
-        )
-
-    # 4. Close open relays and deliver linked coordination waits (matching normal task.result path).
-    if bridge is not None:
-        from custom_agents.worker_mediation import (
-            close_open_relays_for_subtask,
-            deliver_coordination_waits_for_subtask,
-        )
-
-        await close_open_relays_for_subtask(
-            bridge=bridge,
-            subtask_id=subtask_id,
-            reason="request_ended",
-        )
-        synthetic_verified = SimpleNamespace(
-            raw={"body": body_for_delivery},
-            frame=SimpleNamespace(message_id=late_message_id),
-        )
-        await deliver_coordination_waits_for_subtask(
-            bridge=bridge,
-            subtask_id=subtask_id,
-            outcome_state=decoded.outcome_state,
-            verified=synthetic_verified,
-            custody_repo=custody_repo,
-        )
-
-    # 5. Mark delegated_repo closed and terminalize any open local TaskManager subtask row.
-    if delegated_repo is not None and hasattr(delegated_repo, "mark_closed"):
-        delegated_status = _OUTCOME_TO_DELEGATED_STATUS.get(decoded.outcome_state, DELEGATED_FINISHED)
-        await asyncio.to_thread(
-            delegated_repo.mark_closed,
-            team_id=team_id,
-            task_id=subtask_id,
-            status=delegated_status,
-        )
-
-    task_manager = getattr(agent, "task_manager", None)
-    if task_manager is not None and hasattr(task_manager, "get_task_info"):
-        local_sub = await _run_maybe_async(task_manager.get_task_info, subtask_id)
-        is_term_fn = getattr(task_manager, "is_terminal_state", None)
-        already_term = bool(is_term_fn(local_sub.state)) if (local_sub is not None and callable(is_term_fn)) else False
-        if local_sub is not None and not already_term:
-            update_fn = getattr(task_manager, "update_task_state", None)
-            if callable(update_fn):
-                await _run_maybe_async(update_fn, subtask_id, decoded.progress_state)
-
-    # 6. Admit the full Task(RESPONSE) envelope into deferred_inbox atomically with replay dedupe.
-    replay_status = ReplayStatus.NEW
-    deferred_inbox = getattr(agent, "deferred_inbox", None)
-    if deferred_inbox is not None and hasattr(deferred_inbox, "admit_with_replay"):
-        installation = str(getattr(agent, "installation_id", None) or "local").strip() or "local"
-        admission = build_adopted_late_work_replay_admission(
-            agent_id=agent_id,
-            subtask_id=subtask_id,
-            late_message_id=late_message_id,
-            body=body_for_delivery,
-            now=moment,
-            installation=installation,
-        )
-        replay_status = await deferred_inbox.admit_with_replay(
-            envelope,
-            replay_admission=admission,
-        )
-        if replay_status is ReplayStatus.NEW:
-            wake_cb = getattr(agent, "_on_deferred_inbox_admitted", None)
-            if callable(wake_cb):
-                await _run_maybe_async(wake_cb)
-            else:
-                schedule_fn = getattr(agent, "_schedule_pending_work", None)
-                if callable(schedule_fn):
-                    await _run_maybe_async(schedule_fn)
-
-    # Record durable delivery marker AFTER admission succeeds so a crash before admission retries cleanly.
-    if ledger is not None:
-        await asyncio.to_thread(
-            ledger.apply_changes,
-            WorkLedgerChanges(
-                events=(
-                    WorkLedgerEventAppend(
-                        event_id=delivered_marker_id,
-                        task_id=parent_task_id,
-                        root_task_id=parent_task_id,
-                        kind="task.result",
-                        effect="adopted_late_work_delivered",
-                        summary=f"Delivered adopted late result {late_message_id} for {subtask_id} to parent {parent_task_id}.",
-                        details={
-                            "child_task_id": subtask_id,
-                            "late_message_id": late_message_id,
-                            "former_holder": sender_agent,
-                            "outcome_state": decoded.outcome_state,
-                        },
-                        now=now_iso,
-                    ),
-                )
-            ),
-            durable=True,
-        )
-
-    ans_len = _envelope_answer_length()
-    logger.info(
-        "Delivered adopted late task.result to requester runtime. "
-        "event=requester_adopted_late_work_delivered team_id=%s parent_task_id=%s "
-        "subtask_id=%s late_message_id=%s replay_status=%s answer_length=%d",
-        team_id,
-        parent_task_id,
-        subtask_id,
-        late_message_id,
-        replay_status.value,
-        ans_len,
-    )
-    return AdoptedLateWorkDeliveryResult(
-        delivered=(replay_status is ReplayStatus.NEW),
-        replay_status=replay_status,
-        subtask_id=subtask_id,
-        parent_task_id=parent_task_id,
-        late_message_id=late_message_id,
-        answer_length=ans_len,
-        reason="delivered" if replay_status is ReplayStatus.NEW else "duplicate_replay",
-    )
-
-
 # -- TeamLead fn:custody controls -------------------------------------------------
 
 
@@ -1105,35 +703,26 @@ async def decide_late_work_control(
         timeout=timeout,
     )
     reply_dict = dict(reply) if isinstance(reply, Mapping) else {"outcome": "error", "raw": reply}
-    if reply_dict.get("outcome") == "ok":
-        team_id = str(getattr(agent, "team_id", None) or (ledger.team_id if ledger is not None else "")).strip()
-        adopted_holder = str(reply_dict.get("holder") or "").strip() or None
-        raw_new_tok = reply_dict.get("custody_token")
-        adopted_tok = int(raw_new_tok) if isinstance(raw_new_tok, int) and not isinstance(raw_new_tok, bool) else None
-        await deliver_adopted_late_result_to_requester(
-            agent,
-            team_id=team_id,
+    if reply_dict.get("outcome") == "ok" and ledger is not None:
+        # C37: team_services' durable signed task.result on inbox~<requester> is the single
+        # delivery path into deferred_inbox, relays, coordination waits, and on_admitted.
+        ledger.resolve_standin_late_work(
             parent_task_id=resolved_root,
             subtask_id=subtask_id,
-            late_message_id=cleaned_mid,
-            adopted_custody_token=adopted_tok,
-            former_holder=adopted_holder,
+            message_id=cleaned_mid,
+            resolution="adopted",
             note=note,
+            resolve_standin=True,
         )
     return reply_dict
 
 
 __all__ = [
     "ABANDONMENT_THRESHOLD_DAYS",
-    "ADOPTED_LATE_WORK_REPLAY_RETENTION_DAYS",
     "CUSTODY_DECIDE_KIND",
-    "AdoptedLateWorkDeliveryResult",
     "LateWorkArrivalDecision",
     "VALID_LATE_WORK_ACTIONS",
-    "adopted_late_work_event_id",
-    "build_adopted_late_work_replay_admission",
     "decide_late_work_control",
-    "deliver_adopted_late_result_to_requester",
     "handle_requester_late_work_arrival",
     "reassign_subtask_custody_control",
 ]

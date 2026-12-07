@@ -793,6 +793,70 @@ class PendingReportRuntime:
         )
         return reconciled
 
+    def drop_held_actions_on_custody_loss(
+        self,
+        task_id: str,
+        *,
+        reason: str = "custody_moved",
+        close_task: bool = True,
+        durable: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Drop never-sent ``held`` outward actions when ``custody.moved`` ends this holder's custody (Decision 51, C39).
+
+        Preserves ``sent``, ``completed``, and ``outcome_unknown`` entries so audit and crash-recovery
+        evidence is never lost, while removing every ``held`` outward action so it can never fire after
+        custody moved to another holder.
+        """
+
+        now_iso = format_timestamp(_utc(self._clock()))
+        dropped: list[dict[str, Any]] = []
+        with self._lock:
+            task = self._ledger.get_task(task_id)
+            if task is None:
+                return []
+            kept: list[dict[str, Any]] = []
+            for raw_item in task.held_actions:
+                if not isinstance(raw_item, Mapping):
+                    continue
+                item = dict(raw_item)
+                state = str(item.get("state") or "").strip().lower()
+                if state in {"held", "held_back", "blocked"} and not item.get("_in_flight"):
+                    dropped.append(item)
+                else:
+                    kept.append(item)
+            if dropped:
+                event = WorkLedgerEventAppend(
+                    event_id=f"custody_loss_drop_held:{task_id}:{uuid.uuid4().hex[:8]}",
+                    kind="held_actions_dropped_on_custody_loss",
+                    effect="held_actions_dropped",
+                    summary=f"Dropped {len(dropped)} held outward action(s) after custody loss ({reason}).",
+                    task_id=task.task_id,
+                    root_task_id=task.root_task_id,
+                    person_ref=task.person_ref,
+                    details={
+                        "reason": str(reason or "custody_moved"),
+                        "dropped_action_ids": [str(d.get("action_id") or "") for d in dropped],
+                    },
+                    now=now_iso,
+                )
+                self._persist_task_fields(task, held_actions=kept, event=event, durable=durable)
+            if close_task and task.state not in {"completed", "partial", "failed", "cancelled", "closed"}:
+                self._ledger.close_task(
+                    task_id=task.task_id,
+                    terminal_state="cancelled",
+                    durable=durable,
+                )
+        if dropped:
+            self._logger.info(
+                "Dropped held outward action(s) after custody loss so at most one outward effect occurs. "
+                "event=pending_report_held_actions_dropped_custody_loss task_id=%s reason=%s count=%d action_ids=%s",
+                task_id,
+                reason,
+                len(dropped),
+                ",".join(str(d.get("action_id") or "") for d in dropped),
+            )
+        return dropped
+
     def wire_assumptions(self, task_id: str) -> list[dict[str, Any]]:
         """Return contract-valid wire ``Assumption`` dicts for ``task_id``."""
 
@@ -1327,6 +1391,20 @@ def reconcile_task_in_flight_on_recovery(agent: Any, task_id: str) -> list[dict[
     if runtime is None or not task_id:
         return []
     return runtime.reconcile_in_flight_on_recovery(task_id)
+
+
+def drop_held_actions_for_custody_loss(
+    agent: Any,
+    task_id: str,
+    *,
+    reason: str = "custody_moved",
+) -> list[dict[str, Any]]:
+    """Drop never-sent Decision 51 held outward actions for ``task_id`` on ``custody.moved`` (C39)."""
+
+    runtime = get_pending_report_runtime(agent)
+    if runtime is None or not task_id:
+        return []
+    return runtime.drop_held_actions_on_custody_loss(task_id, reason=reason, close_task=True)
 
 
 def mark_steering_corrected_assumptions(

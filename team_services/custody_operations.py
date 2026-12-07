@@ -1245,6 +1245,15 @@ class CustodyOperations:
             }
             if isinstance(late_body.get("summary"), str) and late_body["summary"].strip():
                 result_body["summary"] = late_body["summary"]
+            if isinstance(late_body.get("assumptions"), list) and late_body["assumptions"]:
+                result_body["assumptions"] = list(late_body["assumptions"])
+            raw_intent_ver = late_body.get("intent_version")
+            if isinstance(raw_intent_ver, int) and not isinstance(raw_intent_ver, bool) and raw_intent_ver >= 0:
+                result_body["intent_version"] = raw_intent_ver
+            if isinstance(late_body.get("steering_seen"), str) and late_body["steering_seen"].strip():
+                result_body["steering_seen"] = late_body["steering_seen"].strip()
+            if isinstance(late_body.get("coordination"), list) and late_body["coordination"]:
+                result_body["coordination"] = list(late_body["coordination"])
             if updated_row.requester_target == "edge" and updated_row.delivery_ref:
                 result_body["delivery_ref"] = updated_row.delivery_ref
             if updated_row.conversation_id:

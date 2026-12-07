@@ -9585,3 +9585,64 @@ frames, and adds zero-turn fixed-message reminders:
   `tests/test_phase4_lead_steering_controls_and_context.py`,
   `tests/test_phase4_lead_steering_turn_and_intent.py` (A4), and
   `tests/test_live_phase4_step5_intent_steering.py` (A5, live operator-mode NATS 2.15.3).
+
+### Phase 4 Step 6: Cut-Off Work (11A.10, A5, B3)
+
+- **Waiting-rule settings & transfer (`runtime_settings`, `team_transfer.settings` v28, `assistant_gateway`):**
+  Three bounded team cut-off rules are configured per team (and transferred in `SettingsSection`
+  version 28): `unreachable_overdue_seconds` (default 86400s = 24h, capped at 604800s = 7d per
+  Decision 63), `checkpoint_interval_seconds` (default 300s = 5m, 15–3600s), and
+  `cutoff_deadline_action` (default `"partial_result"`, enum `"partial_result" | "continue" | "stop"`).
+- **Factual requester stand-ins & `Your Work` digest (`custom_agents.work_ledger`, `custom_agents.work_ledger_digest`, `custom_agents.subtask_watchdog_runtime`):**
+  Requester subtask stand-ins derive factual status from `UA1_TEAM_VIEW_<team>` / host liveness
+  (requiring `last_host_record_at` to be older than 30s before treating a host as cut off),
+  `task.progress`, `expected_offline_until`, and the team waiting rule via one shared rule
+  (`derive_standin_state`): `active`, `quiet`, `unreachable` (with `unreachable_since`),
+  `offline_as_expected`, `overdue`, `resolved`, `superseded`, and `abandoned` (past 7 days with
+  notice). `Your Work` renders stand-ins, latest checkpoint/progress, assumptions, pending
+  steering, and pending late-work items; `evaluate_subtask_standins` wakes the lead only when a
+  decision is needed (dependency, person query, overdue waiting rule, or 7-day abandonment) via
+  `wake_parent_for_decision`.
+- **Holder pending reports, Decision 51 outward-action guard, checkpoints, and deadline handling (`custom_agents.pending_report_runtime`, `custom_agents.worker_steering_hold`, `custom_agents.code_access`, `custom_tools.providers.assumptions`):**
+  `PendingReportRuntime` persists owed outputs, outbox depth, declared assumptions with
+  dependent rework markers (`record_task_assumption` in `fn:assumptions`), Decision 51 held
+  outward actions once a cut-off host's custody window expires (enforced BEFORE
+  `AccessDecisionHook` so one-time grants stay unspent, with shell/Python sandbox network
+  disabled while the window is expired, and never-sent held actions dropped on `custody.moved`
+  so at most one outward effect occurs), post-access durable in-flight outward markers that
+  reconcile to `outcome_unknown` across host crashes without eviction, content-addressed
+  `UA1_BLOBS` running checkpoints with coalesced periodic `task.progress` emissions
+  (`<= checkpoint_interval_seconds`), and cut-off deadline execution (`partial_result`,
+  `continue`, or `stop`) through `stop_task_execution` + `send_prepared_task_result`.
+- **Late-work storage, `custody.decide`, and lead controls (`storage.team_late_work_sql`, `storage.team_custody_repository`, `team_services.custody`, `team_services.custody_operations`, `custom_agents.protocol1_late_work`, `custom_tools.providers.custody`):**
+  Two durable SQLite/PostgreSQL tables (`team_services_former_holders` and
+  `team_services_late_work`, with `FOR UPDATE` and canonical lock order) track every displaced
+  holder and store late `task.result` / `task.report` frames keyed by primary `message_id`
+  without discarding or auto-adopting, atomically queueing `custody.moved` to the former holder
+  and `ledger.fact(late_work)` to the requester while keeping strict `delivery.refused(not_holder)`
+  for unrelated non-holders (A5) and suppressing benign `cancelled` acks from displaced holders.
+  `CustodyOperations` handles `custody.decide(adopt_late_work)` (advancing `custody_token`,
+  always queueing `custody.moved(adopted_elsewhere)` to a displaced claimed holder while
+  `stop_current` gates `task.stop`, and emitting `team_services`' single durable signed
+  `task.result` carrying the full adopted answer, assumptions, `intent_version`, `steering_seen`,
+  and `coordination` to either edge or agent requesters) and `custody.decide(reassign)` with
+  `from_checkpoint` propagation and `custody_window_open` enforcement (overridable only by an
+  authorized gateway command carrying `warning_shown="both_holders_may_act"`). TeamLead controls
+  `reassign_subtask_custody` and `decide_late_work` live in `fn:custody` using short `S<n>` labels.
+- **Reconnect control-queue ordering & 7-day boundaries (`custom_agents.protocol1_reconnect_barrier`, `custom_transport.protocol1.durable_receiver`, `custom_transport.nats_adapter`, `custom_agents.agent_host`):**
+  `ReconnectControlBarrier` observes the existing continuous `control~<agent>`
+  `Protocol1DurableReceiver` (no second consumer), arms on every unplanned NATS reconnect
+  (including renewal reconnects following an unplanned disconnect), blocks `BeforeModelCallEvent`
+  (order `-175.0`, ahead of `WorkerSteeringHoldPlugin` at `-150.0`) and
+  `AgentProtocol1WorkBridge._check_inbox_ready` / `_check_pool_ready` until every control frame
+  queued at arm time has completed at least one handler attempt (`in_flight == 0` and
+  `last_completed_stream_seq >= target_seq`, so deferred control frames leaving `num_ack_pending > 0`
+  never deadlock with the inbox gate), and keeps admissions blocked on timeout without repeating
+  full waits on later model calls. Late arrivals past 7 days are set aside with notice using the
+  same `derive_standin_state` abandonment rule; rapid re-claims within 60s use fresh `claim_id`s
+  advancing `custody_token` (B3).
+- **Verification:** `tests/test_phase4_cutoff_standins_and_settings.py` (A1),
+  `tests/test_phase4_pending_report_and_checkpoints.py` (A2),
+  `tests/test_phase4_late_work_and_custody_decide.py` (A3),
+  `tests/test_phase4_cutoff_scenarios.py` (A4, reconnect barrier + all 13 scenarios of 11A.10),
+  and `tests/test_live_phase4_step6_cut_off_work.py` (A5, live operator-mode NATS 2.15.3 + A5/B3).

@@ -69,7 +69,7 @@ from custom_transport.protocol1.durable_receiver import (
 )
 from custom_transport.protocol1.live import build_frame
 from storage.config import SqliteStorageSettings, StorageSettings
-from storage.delegated_task_repository import DELEGATED_FINISHED, DelegatedTaskRepository
+from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import (
     Protocol1DurableOutboxRepository,
     STATUS_PENDING_SIGN,
@@ -248,15 +248,7 @@ def test_c02_reconnect_barrier_blocks_model_call_and_inbox_while_inflight_steer_
         assert control_rx.in_flight_count == 1
         assert barrier.is_blocking_admissions is True
 
-        # Timeout while steer is STILL in-flight: logs structured warning AND keeps admissions blocked!
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            timed_out_ok = await barrier.wait_until_control_caught_up(timeout_seconds=0.05)
-        assert timed_out_ok is False
-        assert barrier.is_blocking_admissions is True
-        assert any("protocol1_reconnect_control_barrier_timeout" in r.getMessage() for r in caplog.records)
-
-        # Now start BeforeModelCallEvent via ReconnectControlBarrierPlugin while steer is still held;
+        # Start BeforeModelCallEvent via ReconnectControlBarrierPlugin while steer is still held;
         # it must wait until the in-flight steer finishes!
         agent_stub = SimpleNamespace(id="worker_1", _agent_host=SimpleNamespace(is_connected=True))
         attach_reconnect_barrier(agent_stub, barrier)
@@ -282,6 +274,25 @@ def test_c02_reconnect_barrier_blocks_model_call_and_inbox_while_inflight_steer_
         assert barrier.is_blocking_admissions is False
         assert control_rx.in_flight_count == 0
         assert control_rx.last_completed_stream_seq == 10
+
+        # Second arming where control backlog is stuck: timeout logs warning, keeps admissions blocked,
+        # AND a later before_model_call for that same timed-out generation proceeds immediately (C38).
+        wm_state["pending"] = 1
+        wm_state["delivered"] = 10
+        barrier.arm_on_reconnect(reason="second_disconnect", start_watcher=False)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            timed_out_ok = await barrier.wait_until_control_caught_up(timeout_seconds=0.05)
+        assert timed_out_ok is False
+        assert barrier.is_blocking_admissions is True
+        assert any("protocol1_reconnect_control_barrier_timeout" in r.getMessage() for r in caplog.records)
+
+        # Later before_model_call returns promptly without sleeping another full timeout (C38).
+        t0 = asyncio.get_running_loop().time()
+        await plugin.before_model_call(SimpleNamespace())  # type: ignore[arg-type]
+        elapsed = asyncio.get_running_loop().time() - t0
+        assert elapsed < 0.08
+        assert barrier.is_blocking_admissions is True
 
     asyncio.run(_run())
 
@@ -591,14 +602,6 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
         delegated_repo = DelegatedTaskRepository(
             StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "s5_del.sqlite3"))
         )
-        deferred_inbox = DeferredMessageInbox(
-            repository=rt_repo,
-            owner=DeferredInboxOwner(
-                agent_id="lead_1", agent_name="TeamLead", team_id=TEAM, named_agent_type="TeamArchitect"
-            ),
-            is_execution_cancelled=lambda _tid: False,
-            logger=logging.getLogger(__name__),
-        )
 
         setup = await _setup_reassigned_subtask(env, clock, root_task_id="root_s5", task_id="sub_s5")
         lead_auth = setup["lead_auth"]
@@ -693,37 +696,141 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
             "custom_agents.protocol1_late_work._resolve_root_task_authority", lambda _a, **_kw: lead_auth
         )
 
+        from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+        from custom_messages.enums import ProgressState
+
+        storage_settings = env["custody_repo"].settings
+        rt_repo_s5 = create_runtime_state_repository(storage_settings)
+        ledger_s5 = WorkLedger(repository=rt_repo_s5, team_id=TEAM, owner_agent_id="lead_1")
+        ledger_s5.register_task(task_id="root_s5", root_task_id="root_s5", durable=True)
+        ledger_s5.allocate_label(
+            task_id="root_s5",
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id="sub_s5",
+            summary="Subtask S5",
+            metadata={"holder": "worker_2", "custody_token": 2, "former_holders": ["worker_1"]},
+            durable=True,
+        )
+        # Copy the recorded pending late items onto the shared storage ledger.
+        for mid, text in [(m_drop, "Drop candidate"), (m_adopt, "Adopt full answer: " + ("Z" * 700))]:
+            ledger_s5.record_standin_late_work(
+                parent_task_id="root_s5",
+                subtask_id="sub_s5",
+                message_id=mid,
+                former_holder="worker_1",
+                kind="task.result",
+                summary="Late result",
+                outcome_state="completed",
+                answer_preview=text[:500],
+                adoptable=True,
+                now=clock.now,
+                durable=True,
+            )
+
+        deferred_inbox_s5 = DeferredMessageInbox(
+            repository=rt_repo_s5,
+            owner=DeferredInboxOwner(
+                agent_id="lead_1", agent_name="TeamLead", team_id=TEAM, named_agent_type="TeamArchitect"
+            ),
+            is_execution_cancelled=lambda _tid: False,
+            logger=logging.getLogger(__name__),
+        )
+        wakes_s5: list[int] = []
+        lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
+        lead_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["lead_id"].runtime),
+            js=env["js"],
+        )
         lead_agent = SimpleNamespace(
             id="lead_1",
-            agent_id="lead_1",
+            name="TeamLead",
             team_id=TEAM,
-            installation_id=INSTALLATION,
             is_team_lead=True,
-            _work_ledger=ledger,
-            _protocol1_work_bridge=SimpleNamespace(
-                team_custody_repo=env["custody_repo"],
-                delegated_repo=delegated_repo,
-                _work_ledger=lambda: ledger,
+            named_agent_type="TeamArchitect",
+            _work_ledger=ledger_s5,
+            deferred_inbox=deferred_inbox_s5,
+            _logger=logging.getLogger("test.s5.lead"),
+            _running_turns={},
+            _stop_reasons_by_task_id={},
+            _processed_task_steering_ids=set(),
+            _pending_proactive_task_steering={},
+            _consumed_task_steering_ids={},
+            _guidance_pass_on_failures={},
+            _interrupted_turn_sessions={},
+            _pending_interrupt_responses={},
+            paused=False,
+            _should_exit=asyncio.Event(),
+            main_lane_busy=False,
+            task_manager=SimpleNamespace(
+                runtime_state_store=rt_repo_s5,
+                storage_settings=storage_settings,
+                get_current_task_id=lambda: "root_s5",
+                get_task_info=lambda tid: SimpleNamespace(
+                    task_id=tid,
+                    root_task_id="root_s5",
+                    state=ProgressState.IN_PROGRESS,
+                    metadata={"protocol1_authority": lead_auth},
+                ),
+                get_parent_task_id=lambda tid: "root_s5" if tid == "sub_s5" else None,
+                is_execution_cancelled=lambda _tid: False,
+                is_terminal_state=lambda st: st
+                in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.PARTIAL},
+                is_locally_executable_task=lambda tid: tid in {"root_s5", "sub_s5"},
             ),
-            deferred_inbox=deferred_inbox,
-            task_manager=SimpleNamespace(runtime_state_store=rt_repo, get_current_task_id=lambda: "root_s5"),
         )
+        lead_bridge = build_agent_protocol1_work_bridge(
+            lead_agent,
+            lead_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: wakes_s5.append(1),
+            emit_claim_on_admit=False,
+            clock=lambda: clock.now,
+        )
+        lead_agent._protocol1_work_bridge = lead_bridge
 
-        # Drop M_drop locally, then adopt M_adopt!
+        # Drop M_drop locally, then adopt M_adopt -> team_services publishes single signed adopted task.result!
         r_drop = await decide_late_work_control(
             lead_agent, subtask_ref="S1", late_message_id=m_drop, action="drop", root_task_id="root_s5"
         )
         assert r_drop["outcome"] == "ok" and r_drop["status"] == "dropped"
+        env["js"].published.clear()
         r_adopt = await decide_late_work_control(
             lead_agent, subtask_ref="S1", late_message_id=m_adopt, action="adopt", stop_current=True, root_task_id="root_s5"
         )
         assert r_adopt == {"outcome": "ok", "custody_token": 3, "holder": "worker_1"}
-        assert len(deferred_inbox) == 1
-        assert isinstance(deferred_inbox.messages[0].msg_content, Task)
-        assert deferred_inbox.messages[0].msg_content.answer is not None
-        assert "Z" * 700 in deferred_inbox.messages[0].msg_content.answer.answer
-        del_row = delegated_repo.get(TEAM, "sub_s5")
-        assert del_row is not None and del_row.status == DELEGATED_FINISHED
+
+        # Feed team_services' durable signed adopted task.result frame through the real bridge (C37).
+        ts_frames = [
+            (subj, data)
+            for subj, data, _ in env["js"].published
+            if json.loads(data.decode("utf-8")).get("kind") == "task.result"
+            and json.loads(data.decode("utf-8")).get("audience", {}).get("id") == "lead_1"
+        ]
+        assert len(ts_frames) == 1
+        ts_subj, ts_bytes = ts_frames[0]
+        ts_verified = verify_frame(
+            ts_bytes,
+            arrived_on=ts_subj,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime),
+            trust=env["store"],
+            now=clock.now,
+            replay=lambda _k: None,
+        )
+        ts_delivery = DurableDelivery(
+            verified=ts_verified,
+            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:lead_1", ts_verified, now=clock.now),
+            message=SimpleNamespace(is_acked=False),
+            stored_at=clock.now,
+            arrived_on=ts_subj,
+        )
+        assert await lead_bridge.handle_inbox_delivery(ts_delivery) is ReplayStatus.NEW
+        assert len(deferred_inbox_s5) == 1
+        assert wakes_s5 == [1]
+        assert isinstance(deferred_inbox_s5.messages[0].msg_content, Task)
+        assert deferred_inbox_s5.messages[0].msg_content.answer is not None
+        assert "Z" * 700 in deferred_inbox_s5.messages[0].msg_content.answer.answer
 
     asyncio.run(_run())
 
@@ -911,12 +1018,21 @@ def test_scenario_08_silent_person_wait_is_factual_not_false_unreachable(tmp_pat
 
 
 def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path: Path) -> None:
-    """Scenario 9: Decision 51 holds W1's outward actions once custody window expires while W2 takes over
-    and acts; when custody.moved arrives (even with stop_current=False), W1 drops held outward actions
-    so at most one outward effect happens."""
+    """Scenario 9 (C39): Decision 51 holds W1's outward actions once custody window expires while W2
+    takes over and acts; when team_services' signed custody.moved arrives through W1's real
+    Protocol 1 control handler, production _on_custody_dropped drops W1's held outward action and
+    closes the task so at most one outward effect happens."""
+
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState
 
     clock = _FakeClock(NOW)
-    _, ledger = _make_ledger(tmp_path, name="s9.sqlite3", agent_id="worker_1")
+    env = _make_full_trust_env(tmp_path, clock)
+    storage_settings = env["custody_repo"].settings
+    rt_repo = create_runtime_state_repository(storage_settings)
+    ledger = WorkLedger(repository=rt_repo, team_id=TEAM, owner_agent_id="worker_1")
     ledger.register_task(task_id="sub_s9", root_task_id="root_s9", durable=True)
     rt = PendingReportRuntime(ledger, clock=lambda: clock.now)
 
@@ -933,12 +1049,134 @@ def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path
     assert len(rt.wire_held_actions("sub_s9")) == 1
     assert rt.wire_held_actions("sub_s9")[0]["state"] == "held"
 
-    # Custody moves to W2 (which performs the single outward effect) -> W1 receives custody.moved and closes its task
-    # without ever executing the held outward action (at most one outward effect happens).
-    ledger.close_task(task_id="sub_s9", terminal_state="cancelled", durable=True)
-    closed_row = ledger.get_task("sub_s9")
-    assert closed_row is not None and closed_row.state == "cancelled"
-    assert all(item["state"] != "sent" for item in rt.wire_held_actions("sub_s9"))
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        task_obj = Task(
+            task_id="sub_s9",
+            parent_task_id="root_s9",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Send PO",
+            task_state=[(ProgressState.IN_PROGRESS, clock.now.isoformat())],
+        )
+        task_info = SimpleNamespace(
+            task=task_obj,
+            state=ProgressState.IN_PROGRESS,
+            custody_token=1,
+            awaiting_custody=False,
+            protocol1_custody=True,
+            protocol1_root_task_id="root_s9",
+            custody_sequence=1,
+            header=MessageHeader(
+                from_agent_id="lead_1",
+                to_routing_path="worker_1",
+                response_routing_key="lead_1",
+                agent_signature="",
+            ),
+            meta=MessageMeta(conversation_id="conv_s9", to_named_agent_type="Researcher"),
+        )
+        tasks_map: dict[str, Any] = {"sub_s9": task_info}
+        task_queue: list[str] = []
+
+        def _drop_task(tid: str) -> None:
+            tasks_map.pop(tid, None)
+
+        tm = SimpleNamespace(
+            runtime_state_store=rt_repo,
+            storage_settings=storage_settings,
+            task_state=SimpleNamespace(tasks=tasks_map, task_queue=task_queue),
+            get_task_info=lambda tid: tasks_map.get(tid),
+            is_terminal_state=lambda st: st
+            in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.PARTIAL},
+            is_execution_cancelled=lambda _tid: False,
+            _persist_runtime_state=lambda: None,
+            _run_task_release_callbacks=lambda *_a, **_kw: None,
+            remove_task=lambda tid: tasks_map.pop(tid, None) is not None,
+            cancel_task=lambda tid, *_a, **_kw: _drop_task(tid) or True,
+        )
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+        w1_host = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=env["js"],
+        )
+        worker = SimpleNamespace(
+            id="worker_1",
+            name="Researcher-1",
+            team_id=TEAM,
+            is_team_lead=False,
+            named_agent_type="Researcher",
+            _work_ledger=ledger,
+            _pending_report_runtime=rt,
+            task_manager=tm,
+            deferred_inbox=SimpleNamespace(admit_with_replay=lambda *_a, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW)),
+            _logger=logging.getLogger("test.s9.worker"),
+            _running_turns={},
+            _stop_reasons_by_task_id={},
+            _processed_task_steering_ids=set(),
+            _pending_proactive_task_steering={},
+            _consumed_task_steering_ids={},
+            _guidance_pass_on_failures={},
+            _interrupted_turn_sessions={},
+            _pending_interrupt_responses={},
+            paused=False,
+            _should_exit=asyncio.Event(),
+            main_lane_busy=False,
+        )
+        worker_bridge = build_agent_protocol1_work_bridge(
+            worker,
+            w1_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            clock=lambda: clock.now,
+        )
+        worker._protocol1_work_bridge = worker_bridge
+
+        # Deliver a REAL signed custody.moved frame from team_services through worker_bridge.handle_control_delivery!
+        moved_subj = f"ua.v1.{TEAM}.{env['ts_id'].runtime}.work.control.worker_1"
+        moved_arrived = arrival_subject(moved_subj, count=env["store"].partition_count)
+        moved_frame = sign_frame(
+            build_frame(
+                "custody.moved",
+                {
+                    "task_id": "sub_s9",
+                    "custody_token": 2,
+                    "sequence": 2,
+                    "reason": "reassigned",
+                },
+                {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+                issuer=env["ts_id"].issuer(TEAM),
+                issued=clock.now,
+                subject=moved_subj,
+            ),
+            env["ts_id"].keys.application_key,
+        )
+        moved_verified = verify_frame(
+            json.dumps(moved_frame, separators=(",", ":")).encode("utf-8"),
+            arrived_on=moved_subj,
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "worker_1", env["w1_id"].runtime),
+            trust=env["store"],
+            now=clock.now,
+            replay=lambda _k: None,
+        )
+        moved_delivery = DurableDelivery(
+            verified=moved_verified,
+            admission=ReplayAdmission.from_verified("control~worker_1", moved_verified, now=clock.now),
+            message=SimpleNamespace(is_acked=False),
+            stored_at=clock.now,
+            arrived_on=moved_arrived,
+        )
+        await worker_bridge.handle_control_delivery(moved_delivery)
+
+        # Production _on_custody_dropped dropped the held outward action and cancelled the ledger task!
+        assert "sub_s9" not in tasks_map
+        assert rt.wire_held_actions("sub_s9") == []
+        closed_row = ledger.get_task("sub_s9")
+        assert closed_row is not None and closed_row.state == "cancelled"
+
+    asyncio.run(_run())
 
 
 def test_scenario_10_host_crash_records_outcome_unknown_without_phantom_refusals(tmp_path: Path) -> None:
@@ -1238,5 +1476,385 @@ def test_scenario_13_deadline_partial_result_and_past_7_day_abandonment(
         )
         assert lbl_after is not None and lbl_after.state == STANDIN_STATE_ABANDONED
         assert lbl_after.state != STANDIN_STATE_RESOLVED
+
+    asyncio.run(_run())
+
+
+def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation_reconnect(tmp_path: Path) -> None:
+    """C38: (1) a deferred control frame (DeferDelivery leaving num_ack_pending=1) still releases
+    the reconnect barrier once handled once so the inbox task.request can be admitted without
+    deadlock; (2) get_last_msg target seq releases despite steady new control traffic keeping
+    num_pending > 0; (3) NatsTransportAdapter fires reconnect callbacks on credential-rotation
+    reconnect when an unplanned disconnect occurred first (and skips pure planned rotation)."""
+
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.nats_adapter import (
+        NatsTransportAdapter,
+        NatsTransportConfig,
+        _ConnectionLifecycle,
+    )
+    from custom_transport.protocol1.durable_receiver import DeferDelivery
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+
+        # Part 1: Deferred control frame (num_ack_pending stays 1!) releases barrier -> unblocks inbox!
+        wm_state = {"pending": 1, "ack_pending": 0, "delivered": 9, "last_seq": 10}
+        filter_subj = arrival_subject(
+            f"ua.v1.{TEAM}.{env['ts_id'].runtime}.work.control.lead_1",
+            count=env["store"].partition_count,
+        )
+
+        class _FakeJsWithLastMsg:
+            async def consumer_info(self, _stream: str, _consumer: str) -> Any:
+                return SimpleNamespace(
+                    num_pending=wm_state["pending"],
+                    num_ack_pending=wm_state["ack_pending"],
+                    delivered=SimpleNamespace(stream_seq=wm_state["delivered"]),
+                    config=SimpleNamespace(filter_subject=filter_subj),
+                )
+
+            async def get_last_msg(self, _stream: str, *, subject: str) -> Any:
+                assert subject == filter_subj
+                return SimpleNamespace(seq=wm_state["last_seq"])
+
+        async def _defer_handler(_delivery: DurableDelivery) -> ReplayStatus:
+            raise DeferDelivery(delay_seconds=0.2, reason="person_steer_task_not_admitted")
+
+        replay_ledger = Protocol1ReplayLedger(
+            StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=tmp_path / "c38_replay.sqlite3")),
+            receiver_scope="control~lead_1",
+        )
+
+        async def _fake_verify(raw: bytes, **kw: Any) -> Any:
+            return verify_frame(raw, trust=env["store"], **kw)
+
+        control_rx = Protocol1DurableReceiver(
+            spec=DurableConsumerSpec(
+                name="p1:control:lead_1",
+                stream=f"UA1_WORK_{TEAM}",
+                consumer="control~lead_1",
+                max_deliver=5,
+                ack_wait_seconds=30.0,
+            ),
+            js=_FakeJsWithLastMsg(),
+            live=SimpleNamespace(trust=env["persistent"], clock=lambda: clock.now, verify=_fake_verify),  # type: ignore[arg-type]
+            receiver=Receiver(INSTALLATION, TEAM, "agent", "lead_1", env["lead_id"].runtime),
+            handler=_defer_handler,
+            replay_ledger=replay_ledger,
+            dead_letter_setter=SimpleNamespace(),  # type: ignore[arg-type]
+        )
+
+        barrier = ReconnectControlBarrier(
+            agent_id="lead_1",
+            timeout_seconds=1.0,
+            poll_interval_seconds=0.01,
+        )
+        barrier.attach_control_receiver(control_rx)
+        bridge = AgentProtocol1WorkBridge.__new__(AgentProtocol1WorkBridge)
+        bridge._reconnect_barrier = barrier
+        bridge._host_accepting_work = lambda: True
+        bridge._inbox_ready = None
+        bridge._pool_ready = None
+
+        barrier.arm_on_reconnect(reason="nats_reconnected", start_watcher=False)
+        assert barrier.is_blocking_admissions is True
+        assert await bridge._check_inbox_ready() is False
+
+        # Capture arm-time target (seq=10 via get_last_msg). Still not caught up before delivery!
+        assert await barrier.check_caught_up_once() is False
+        assert barrier._target_stream_seq == 10
+
+        # Deliver seq=10; handler raises DeferDelivery -> nak(delay=0.2) leaves num_ack_pending=1,
+        # AND simulate steady new control traffic arriving (num_pending=3)!
+        steer_subj = f"ua.v1.{TEAM}.{env['ts_id'].runtime}.work.control.lead_1"
+        steer_frame = sign_frame(
+            build_frame(
+                "task.steer",
+                {
+                    "steer_id": "st_c38_1",
+                    "task_id": "root_not_admitted_yet",
+                    "action": {"type": "guidance", "source": "person_as_is", "text": "Use EUR"},
+                },
+                {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_1"},
+                issuer=env["ts_id"].issuer(TEAM),
+                issued=clock.now,
+                subject=steer_subj,
+            ),
+            env["ts_id"].keys.application_key,
+        )
+        nacked: list[float] = []
+
+        class _DeferredMsg:
+            data = json.dumps(steer_frame, separators=(",", ":")).encode("utf-8")
+            subject = filter_subj
+            headers = {
+                HEADER_KIND: "task.steer",
+                HEADER_ID: str(steer_frame["message_id"]),
+                HEADER_MSG_ID: str(steer_frame["idempotency_key"]),
+            }
+            metadata = SimpleNamespace(
+                stream=f"UA1_WORK_{TEAM}",
+                sequence=SimpleNamespace(stream=10),
+                timestamp=clock.now,
+                num_delivered=1,
+            )
+
+            async def nak(self, delay: Optional[float] = None) -> None:
+                nacked.append(float(delay or 0.0))
+
+            async def in_progress(self) -> None:
+                return None
+
+        wm_state["pending"] = 3  # steady new control traffic after arming!
+        wm_state["ack_pending"] = 1  # deferred steer still ack-pending!
+        wm_state["delivered"] = 10
+        await control_rx._handle_message(_DeferredMsg())
+        assert len(nacked) == 1
+        assert control_rx.last_completed_stream_seq == 10
+        assert control_rx.in_flight_count == 0
+        # Barrier released even though num_ack_pending == 1 and num_pending == 3 -> inbox unblocks!
+        assert barrier.is_blocking_admissions is False
+        assert await bridge._check_inbox_ready() is True
+
+        # Part 2: NatsTransportAdapter reconnect callback on unplanned disconnect + rotation reconnect (A5).
+        adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"], name="test-c38"))
+        fired: list[int] = []
+        adapter.add_reconnect_callback(lambda: fired.append(1))
+        lifecycle = _ConnectionLifecycle()
+        adapter._lifecycle = lifecycle
+
+        # Pure planned rotation: disconnect(rotating=True) -> reconnect(rotating=True) does NOT fire!
+        lifecycle.credential_rotating = True
+        await adapter._handle_nats_disconnected(lifecycle)
+        await adapter._handle_nats_reconnected(lifecycle)
+        assert fired == []
+
+        # Unplanned link drop followed by renewal/rotation reconnect: MUST fire reconnect callbacks!
+        lifecycle.credential_rotating = False
+        await adapter._handle_nats_disconnected(lifecycle)
+        assert lifecycle.saw_unplanned_disconnect is True
+        lifecycle.credential_rotating = True  # renewal started while link was down!
+        await adapter._handle_nats_reconnected(lifecycle)
+        assert fired == [1]
+        assert lifecycle.saw_unplanned_disconnect is False
+
+    asyncio.run(_run())
+
+
+def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_call(tmp_path: Path) -> None:
+    """C39: integration test across production build_agent_protocol1_work_bridge, build_receivers,
+    NatsTransportAdapter._handle_nats_reconnected -> AgentProcessHost._arm_hosted_reconnect_barriers,
+    Strands HookRegistry + ReconnectControlBarrierPlugin, and a real signed task.stop frame proving
+    BeforeModelCallEvent waits and sees the task already cancelled when it proceeds."""
+
+    from strands.hooks import BeforeModelCallEvent, HookRegistry
+
+    from custom_agents.agent_host import AgentProcessHost
+    from custom_agents.control_runtime import register_protocol1_stop_executor_hook
+
+    register_protocol1_stop_executor_hook()
+    from custom_agents.protocol1_reconnect_barrier import get_reconnect_barrier
+    from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
+    from custom_messages.enums import ProgressState
+    from custom_transport.nats_adapter import (
+        NatsTransportAdapter,
+        NatsTransportConfig,
+        _ConnectionLifecycle,
+    )
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    storage_settings = env["custody_repo"].settings
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+
+        from tests.test_step7b_protocol1_stops_and_steering import _make_agent
+
+        # Build worker using the standard Step 7b agent test harness + real Strands HookRegistry.
+        rt_repo = create_runtime_state_repository(storage_settings)
+        worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
+        tm = worker.task_manager
+        tm.runtime_state_store = rt_repo
+        tm.add_task(
+            "sub_c39",
+            parent_task_id="root_c39",
+            root_task_id="root_c39",
+            state=ProgressState.IN_PROGRESS,
+            custody_token=1,
+            awaiting_custody=False,
+            from_agent_id="lead_1",
+            response_routing_key="lead_1",
+            to_routing_path="worker_1",
+        )
+        stop_handler_entered = asyncio.Event()
+        release_stop_handler = asyncio.Event()
+
+        w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
+        wm_state = {"pending": 1, "ack_pending": 0, "delivered": 0, "last_seq": 5}
+        stop_subject = f"ua.v1.{TEAM}.{env['lead_id'].runtime}.work.control.worker_1"
+        arrived_subject = arrival_subject(stop_subject, count=env["store"].partition_count)
+
+        class _JsForReceivers:
+            async def publish(self, subject: str, payload: bytes, headers: Optional[dict[str, str]] = None) -> Any:
+                return await env["js"].publish(subject, payload, headers=headers)
+
+            async def consumer_info(self, _stream: str, _consumer: str) -> Any:
+                return SimpleNamespace(
+                    num_pending=wm_state["pending"],
+                    num_ack_pending=wm_state["ack_pending"],
+                    delivered=SimpleNamespace(stream_seq=wm_state["delivered"]),
+                    config=SimpleNamespace(filter_subject=arrived_subject),
+                )
+
+            async def get_last_msg(self, _stream: str, *, subject: str) -> Any:
+                _ = subject
+                return SimpleNamespace(seq=wm_state["last_seq"])
+
+        js_rx = _JsForReceivers()
+        worker_host_stub = SimpleNamespace(
+            team=TEAM,
+            host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: js_rx), js=js_rx),
+            profile=SimpleNamespace(runtime=env["w1_id"].runtime),
+            js=js_rx,
+        )
+
+        # Build REAL bridge + REAL receivers via production build_agent_protocol1_work_bridge & build_receivers!
+        worker_bridge = build_agent_protocol1_work_bridge(
+            worker,
+            worker_host_stub,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
+            clock=lambda: clock.now,
+        )
+        worker_bridge._team_lead_id_provider = lambda: "lead_1"
+        worker._protocol1_work_bridge = worker_bridge
+
+        async def _fake_verify(raw: bytes, **kw: Any) -> Any:
+            return verify_frame(raw, trust=env["store"], **kw)
+
+        live_stub = SimpleNamespace(
+            trust=env["persistent"],
+            clock=lambda: clock.now,
+            verify=_fake_verify,
+        )
+        control_rx, _inbox_rx = worker_bridge.build_receivers(
+            js=js_rx,
+            live=live_stub,
+            dead_letter_setter=SimpleNamespace(),  # type: ignore[arg-type]
+            installation=INSTALLATION,
+            runtime_id=env["w1_id"].runtime,
+            partition_count=env["store"].partition_count,
+        )
+
+        # Verify production wiring: shared barrier on worker IS bridge._reconnect_barrier AND observes real control_rx!
+        barrier = get_reconnect_barrier(worker, create=False)
+        assert barrier is not None
+        assert barrier is worker_bridge._reconnect_barrier
+        assert barrier._control_rx is control_rx
+
+        # Wire real NatsTransportAdapter -> real AgentProcessHost._arm_hosted_reconnect_barriers!
+        host_real = AgentProcessHost.__new__(AgentProcessHost)
+        host_real.agents = {"worker_1": SimpleNamespace(agent=worker)}
+        adapter = NatsTransportAdapter(config=NatsTransportConfig(servers=["nats://127.0.0.1:4222"], name="c39-worker"))
+        adapter.add_reconnect_callback(host_real._arm_hosted_reconnect_barriers)
+        lifecycle = _ConnectionLifecycle()
+        adapter._lifecycle = lifecycle
+
+        # Fire real NATS disconnect -> reconnect!
+        await adapter._handle_nats_disconnected(lifecycle)
+        await adapter._handle_nats_reconnected(lifecycle)
+        assert barrier.is_blocking_admissions is True
+        assert await worker_bridge._check_inbox_ready() is False
+
+        # Wrap bridge.handle_control_delivery with a rendezvous gate so we deterministically hold
+        # the real task.stop mid-flight while BeforeModelCallEvent runs through HookRegistry.
+        orig_control_handler = control_rx._handler
+
+        async def _gated_control_handler(delivery: DurableDelivery) -> ReplayStatus:
+            stop_handler_entered.set()
+            await release_stop_handler.wait()
+            return await orig_control_handler(delivery)
+
+        control_rx._handler = _gated_control_handler
+
+        # Register ReconnectControlBarrierPlugin on a REAL Strands HookRegistry!
+        hook_registry = HookRegistry()
+        ReconnectControlBarrierPlugin(worker).register_hooks(hook_registry)
+
+        stop_frame = sign_frame(
+            build_frame(
+                "task.stop",
+                {
+                    "task_id": "sub_c39",
+                    "stop_id": "stop_c39_1",
+                    "reason": "Reassigned while cut off",
+                    "cascade_to_subtasks": True,
+                },
+                {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+                issuer={**env["lead_id"].issuer(TEAM), "agent": "lead_1", "session": "s-lead"},
+                issued=clock.now,
+                subject=stop_subject,
+            ),
+            env["lead_id"].keys.application_key,
+        )
+
+        class _StopMsg:
+            data = json.dumps(stop_frame, separators=(",", ":")).encode("utf-8")
+            subject = arrived_subject
+            headers = {
+                HEADER_KIND: "task.stop",
+                HEADER_ID: str(stop_frame["message_id"]),
+                HEADER_MSG_ID: str(stop_frame["idempotency_key"]),
+            }
+            metadata = SimpleNamespace(
+                stream=f"UA1_WORK_{TEAM}",
+                sequence=SimpleNamespace(stream=5),
+                timestamp=clock.now,
+                num_delivered=1,
+            )
+
+            async def ack(self) -> None:
+                wm_state["ack_pending"] = 0
+
+            async def in_progress(self) -> None:
+                return None
+
+        wm_state["pending"] = 0
+        wm_state["ack_pending"] = 1
+        wm_state["delivered"] = 5
+        stop_task = asyncio.create_task(control_rx._handle_message(_StopMsg()))
+        await asyncio.wait_for(stop_handler_entered.wait(), timeout=2.0)
+
+        seen_cancelled_at_model_call: list[bool] = []
+        model_event_done = asyncio.Event()
+
+        async def _invoke_model_hook() -> None:
+            await hook_registry.invoke_callbacks_async(BeforeModelCallEvent(agent=worker))  # type: ignore[arg-type]
+            seen_cancelled_at_model_call.append(tm.is_execution_cancelled("sub_c39"))
+            model_event_done.set()
+
+        model_task = asyncio.create_task(_invoke_model_hook())
+        await asyncio.sleep(0.03)
+        assert not model_event_done.is_set()
+
+        # Release the real signed task.stop -> real handler cancels sub_c39 -> barrier releases -> model hook returns!
+        release_stop_handler.set()
+        await stop_task
+        await asyncio.wait_for(model_task, timeout=2.0)
+        assert seen_cancelled_at_model_call == [True]
+        assert barrier.is_blocking_admissions is False
+        assert await worker_bridge._check_inbox_ready() is True
 
     asyncio.run(_run())

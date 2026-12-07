@@ -315,6 +315,7 @@ class _ConnectionLifecycle:
     connecting_client: Any = None
     reconnecting: bool = False
     disconnected_logged: bool = False
+    saw_unplanned_disconnect: bool = False
     aborting: bool = False
     credential_rotating: bool = False
     rotation_pending: bool = False
@@ -1063,6 +1064,7 @@ class NatsTransportAdapter:
                 server,
             )
             return
+        lifecycle.saw_unplanned_disconnect = True
         if lifecycle.disconnected_logged:
             # nats-py invokes disconnected_cb again inside _close(); keep logs clean.
             self._logger.debug(
@@ -1125,7 +1127,11 @@ class NatsTransportAdapter:
             )
         if lifecycle.reconnect_event is not None:
             lifecycle.reconnect_event.set()
-        if not lifecycle.credential_rotating:
+        # C38: Fire reconnect callbacks on any unplanned reconnect, including when credential
+        # renewal started while the link was already down (credential_rotating=True after disconnect).
+        should_fire_reconnect = (not lifecycle.credential_rotating) or lifecycle.saw_unplanned_disconnect
+        lifecycle.saw_unplanned_disconnect = False
+        if should_fire_reconnect:
             for cb in tuple(self._reconnect_callbacks):
                 try:
                     res = cb()

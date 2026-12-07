@@ -260,7 +260,7 @@ async def test_fixed_message_schedule_runner_delivers_zero_turn_person_notify(tm
 
     storage = _sqlite_settings(tmp_path, "runner.db")
     store = ScheduleStore(storage_settings=storage)
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
     past = (now - timedelta(minutes=1)).isoformat()
 
     # 1. Recurring fixed_message schedule
@@ -933,7 +933,7 @@ async def test_c34_fixed_message_runner_dedicated_loop_fires_promptly_via_schedu
 
     storage = _sqlite_settings(tmp_path, "c34_loop.db")
     store = ScheduleStore(storage_settings=storage)
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
     past = (now - timedelta(seconds=10)).isoformat()
 
     sched = ScheduledMessage(
@@ -1006,7 +1006,7 @@ async def test_c37_broken_fixed_message_row_does_not_starve_good_row_and_bad_att
     """C37: One broken fixed_message row (earlier due time, missing delivery_ref) never blocks later valid reminders."""
     storage = _sqlite_settings(tmp_path, "c37_iso.db")
     store = ScheduleStore(storage_settings=storage)
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
 
     # Broken row due EARLIER (missing delivery_ref)
     broken = ScheduledMessage(
@@ -1109,7 +1109,7 @@ async def test_c38_crash_before_update_after_fire_deduplicates_at_gateway_by_not
     """C38: Crash after outbox enqueue before update_after_fire yields a retry frame with same notice_id; gateway delivers ONCE."""
     storage = _sqlite_settings(tmp_path, "c38_dedupe.db")
     store = ScheduleStore(storage_settings=storage)
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
     past = (now - timedelta(minutes=1)).isoformat()
 
     sched = ScheduledMessage(

@@ -1822,3 +1822,37 @@ than recreating it to evade definition-change authorization.
 For bounded schedule and memory-review inspection, follow the paging procedure in
 [Scheduled-worker repair](references/scheduled-worker-repair.md). Default telemetry
 returns counts; use exact IDs for details rather than loading complete inventories.
+
+
+### Cut-off workers, checkpoints, reassignment, and late work
+
+When a delegated worker goes unreachable or offline, `Your Work` shows factual stand-in
+states (`active`, `quiet`, `unreachable`, `offline_as_expected`, `overdue`, `superseded`,
+`abandoned`) along with the worker's last progress, latest checkpoint, declared assumptions,
+and any late work that arrived after custody moved. Do not guess that a quiet or
+expected-offline worker has failed; act only when the stand-in becomes `overdue`, when the
+person asks, when another step depends on it, or when it passes the 7-day abandonment limit.
+
+Workers running while cut off keep doing local work, record assumptions that affect their
+output with `record_task_assumption` (`fn:assumptions`), save periodic checkpoints, and
+hold outward or irreversible actions once their custody window expires so two holders never
+take the same external action twice.
+
+To move an overdue or unreachable subtask to another worker or pool (optionally resuming
+from its latest saved checkpoint), load `fn:custody` and call `reassign_subtask_custody`
+with the subtask's short label (such as `S1`). Team services refuses reassignment while the
+current holder's custody window is still open unless a person explicitly overrides the
+dual-holder warning through the gateway.
+
+When a former holder reconnects after reassignment and sends a late result, it is kept on
+the subtask stand-in without replacing the current holder automatically. Load `fn:custody`
+and call `decide_late_work` with the subtask's short label and `late_message_id`:
+- `action="adopt"`: accepts the former holder's late result as the official outcome (stopping
+  the current holder when `stop_current=true` and delivering the full adopted result once).
+- `action="merge"`: records that you are combining details from the late item while keeping
+  the current holder's work open.
+- `action="drop"`: discards the late item locally without changing the current holder.
+
+Late status reports (`task.report`) from a former holder are informational only and cannot
+be adopted; use `merge` or `drop`. Late arrivals past the 7-day abandonment limit are set
+aside automatically with a notice.
