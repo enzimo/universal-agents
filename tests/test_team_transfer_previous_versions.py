@@ -52,8 +52,11 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # source fixture; versions 4 and 5 were exported by stable releases
         # (v0.9.6, and v0.9.7 to v0.9.8).
         allowed = {fixtures[name]["schema_version"]}
+        # Schedules versions 4..9 have real export/import cases (v4/v5 from stable
+        # releases v0.9.6-v0.9.8, v6/v7/v9 in test_team_transfer_schedules, and
+        # v3-v6 legacy context upgrades below).
         if name == "schedules":
-            allowed.update({4, 5, 6, 7, 8})
+            allowed.update({4, 5, 6, 7, 8, 9})
         # Settings versions 6 to 20 have real export/import cases in
         # test_team_transfer_settings, including keep-forever output retention, the
         # retired presence setting (8 and main's 9), version 8 keeping the skill
@@ -75,9 +78,9 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # and for 27 taking defaults for cut-off waiting rules (86400/300/partial_result).
         if name == "settings":
             allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27))
-        # Access version 4 has a real export/import case in test_team_transfer_access.
+        # Access versions 4 and 5 have real export/import cases in test_team_transfer_access.
         if name == "access":
-            allowed.add(4)
+            allowed.update({4, 5})
         assert version in allowed, f"the conversion step from {name} version {version} has no supported export case"
         assert target == sections[name].schema_version
     for name, raw in fixtures.items():

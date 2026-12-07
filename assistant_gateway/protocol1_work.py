@@ -2857,21 +2857,44 @@ class GatewayProtocol1WorkBridge:
                 scheduled_targets_only=scheduled_targets_only,
                 refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
             )
+            terminal_check_required = (
+                request_record is not None
+                and bool(task_id)
+                and outcome_state in _TERMINAL_RESULT_OUTCOME_STATES
+            )
+            # C13: Fast read-only check before staging blob attachments so a different-message
+            # duplicate for an already-answered root task leaves zero staged files behind.
+            if terminal_check_required:
+                existing_msg_id = await asyncio.to_thread(
+                    self._requests.get_terminal_result_message_id,
+                    active_task_id=task_id,
+                )
+                if existing_msg_id is not None and existing_msg_id != verified.frame.message_id:
+                    self._logger.info(
+                        "Gateway suppressed duplicate terminal protocol 1 task.result for an already-answered root task. "
+                        "event=gateway_edge_duplicate_terminal_result_suppressed task_id=%s message_id=%s "
+                        "answered_message_id=%s outcome_state=%s",
+                        task_id,
+                        verified.frame.message_id,
+                        existing_msg_id,
+                        outcome_state,
+                    )
+                    self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+                    return ReplayStatus.DUPLICATE
             answer_text_override, staged_artifacts = await self._resolve_result_blobs(
                 body,
                 person_id=resolved.owner_canonical_user_id,
                 task_id=task_id,
                 message_id=verified.frame.message_id,
             )
-            # C01: Atomically claim the one durable terminal task.result marker for this root task
-            # before handing the envelope to manager_client (never reusing status/run_state, which
-            # other flows overwrite). A crash between this claim and display loses at most the
-            # display, never delivering a second answer across >6s team_services outages or restarts.
-            if (
-                request_record is not None
-                and task_id
-                and outcome_state in _TERMINAL_RESULT_OUTCOME_STATES
-            ):
+            # C01/C13/C16: Atomically claim the one durable terminal task.result marker for this
+            # root task before handing the envelope to manager_client (never reusing status/run_state,
+            # which other flows overwrite). Claiming with the same message_id is idempotent so a
+            # failed handle_response or crash before _record_delivered_replay retries on JetStream
+            # redelivery without losing the answer (at worst re-rendering once if a crash occurs after
+            # display and before replay recording), while any different-message terminal result is
+            # always suppressed across >6s team_services outages or restarts.
+            if terminal_check_required:
                 claimed, existing_msg_id = await asyncio.to_thread(
                     self._requests.claim_terminal_result_delivery,
                     active_task_id=task_id,

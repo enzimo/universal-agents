@@ -471,6 +471,15 @@ class GatewayStateStore:
     def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
         return self._repository.get_request_by_task_id(active_task_id)
 
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]:
+        return self._repository.get_request_terminal_result_message_id(
+            active_task_id=active_task_id,
+        )
+
     def claim_request_terminal_result(
         self,
         *,

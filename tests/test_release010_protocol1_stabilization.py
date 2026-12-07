@@ -669,6 +669,77 @@ async def test_a1_2_gateway_durable_answer_marker_upgrade_and_single_delivery_ac
     )
     assert await restarted_bridge.handle_edge_delivery(del_c2) is ReplayStatus.DUPLICATE
     assert len(unsolicited) == 3
+
+    # 5. C13: A failed handle_response (or crash before replay recording) must let JetStream
+    # redeliver the SAME message_id and succeed once (never losing the answer), while a
+    # different-message second result returns DUPLICATE and stages zero blobs!
+    ref_d = _register_thread_request(
+        session_key="sess_retry_d",
+        conv_id="conv_d",
+        corr_id="corr_d",
+        task_id="root_retry_d",
+        run_state="running",
+        status="running",
+    )
+    del_d1 = _make_edge_result_delivery(
+        task_id="root_retry_d", delivery_ref=ref_d, conv_id="conv_d", answer_text="Answer D after retry", seq=1
+    )
+    orig_handle_response = restarted_bridge._manager_client.handle_response
+    fail_once = {"failed": False}
+
+    async def _flaky_handle_response(envelope: Any) -> Any:
+        if not fail_once["failed"]:
+            fail_once["failed"] = True
+            raise RuntimeError("transient chat delivery failure")
+        return await orig_handle_response(envelope)
+
+    restarted_bridge._manager_client.handle_response = _flaky_handle_response  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="transient chat delivery failure"):
+        await restarted_bridge.handle_edge_delivery(del_d1)
+    assert len(unsolicited) == 3
+
+    # Redeliver the exact same DurableDelivery (same message_id) -> succeeds with NEW!
+    assert await restarted_bridge.handle_edge_delivery(del_d1) is ReplayStatus.NEW
+    assert len(unsolicited) == 4
+    assert unsolicited[-1].msg_content.answer.answer == "Answer D after retry"
+    restarted_bridge._manager_client.handle_response = orig_handle_response  # type: ignore[method-assign]
+
+    # Different-message duplicate on root_retry_d must be suppressed BEFORE _resolve_result_blobs!
+    blob_calls: list[str] = []
+    orig_resolve_blobs = restarted_bridge._resolve_result_blobs
+
+    async def _spy_resolve_blobs(*args: Any, **kwargs: Any) -> Any:
+        blob_calls.append(str(kwargs.get("message_id") or ""))
+        return await orig_resolve_blobs(*args, **kwargs)
+
+    restarted_bridge._resolve_result_blobs = _spy_resolve_blobs  # type: ignore[method-assign]
+    del_d2 = _make_edge_result_delivery(
+        task_id="root_retry_d", delivery_ref=ref_d, conv_id="conv_d", answer_text="Duplicate D2", seq=2
+    )
+    assert await restarted_bridge.handle_edge_delivery(del_d2) is ReplayStatus.DUPLICATE
+    assert len(unsolicited) == 4
+    assert blob_calls == []
+    restarted_bridge._resolve_result_blobs = orig_resolve_blobs  # type: ignore[method-assign]
+
+    # 6. C16: A secondary gateway_requests row (e.g., guidance/control row with run_state=None
+    # and answered_message_id=NULL) sharing the same active_task_id created AFTER the first answer
+    # must NOT let a different-message terminal task.result slip through!
+    request_service.record(
+        correlation_id="corr_d_guidance_row",
+        session_key="sess_retry_d",
+        request_kind="interactive",
+        request_text="Follow-up guidance row",
+        conversation_id="conv_d",
+        followup_to_task_id=None,
+        active_task_id="root_retry_d",
+        run_state=None,
+        status="pending",
+    )
+    del_d3 = _make_edge_result_delivery(
+        task_id="root_retry_d", delivery_ref=ref_d, conv_id="conv_d", answer_text="Duplicate D3 after guidance row", seq=3
+    )
+    assert await restarted_bridge.handle_edge_delivery(del_d3) is ReplayStatus.DUPLICATE
+    assert len(unsolicited) == 4
     assert format_timestamp(clock())  # sanity: timestamp helper used cleanly
 
 
@@ -808,6 +879,128 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         )
     assert handled is True
     send_mock.assert_not_awaited()
+
+    # 4. C14: Remote lead without colocated team_custody_repo (team_custody_repo=None) falls back
+    # to task-scoped newest-first WorkLedger query and still suppresses duplicate outbound even
+    # when >200 unrelated ledger events exist on other tasks!
+    from custom_agents.work_ledger import (
+        LABEL_KIND_SUBTASK,
+        WorkLedger,
+        WorkLedgerChanges,
+        WorkLedgerEventAppend,
+        WorkLedgerLabelAllocation,
+        WorkLedgerTaskUpsert,
+    )
+    from custom_agents.work_ledger_effects import build_ledger_effect_changes
+    from storage.config import resolve_storage_settings
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    ledger_storage = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "a1_2_remote_ledger.db")}}
+    )
+    ledger_repo = create_runtime_state_repository(ledger_storage)
+    remote_ledger = WorkLedger(
+        repository=ledger_repo,
+        team_id=TEAM_EX,
+        owner_agent_id="lead_1",
+    )
+    remote_ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="root_outage_1",
+                    root_task_id="root_outage_1",
+                    parent_task_id=None,
+                    person_ref="usr_alice",
+                    intent_text="Root task",
+                    now=now.isoformat(),
+                ),
+                WorkLedgerTaskUpsert(
+                    task_id="root_other",
+                    root_task_id="root_other",
+                    parent_task_id=None,
+                    person_ref="usr_alice",
+                    intent_text="Busy unrelated task",
+                    now=now.isoformat(),
+                ),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root_outage_1",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub_outage_1",
+                    summary="Delegated subtask",
+                    metadata={
+                        "decisions_ahead": [
+                            {"decision_id": "da_outage_1", "kind": DECISION_FORWARD_RESULT}
+                        ]
+                    },
+                    now=now.isoformat(),
+                ),
+            ),
+        )
+    )
+    # Seed 225 unrelated events on another task so an unfiltered 200-event oldest-first scan misses root_outage_1.
+    unrelated_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"ev_noise_{i}",
+            task_id="root_other",
+            root_task_id="root_other",
+            person_ref="usr_alice",
+            kind="ledger.fact",
+            effect="record",
+            summary=f"Noise event {i}",
+            details={"fact_type": "note", "idx": i},
+            now=(now + timedelta(seconds=i)).isoformat(),
+        )
+        for i in range(225)
+    )
+    remote_ledger.apply_changes(WorkLedgerChanges(events=unrelated_events))
+    # Emit the real ledger.fact(decision_ahead_used) through build_ledger_effect_changes to verify exact schema match.
+    da_fact_changes = build_ledger_effect_changes(
+        "ledger.fact",
+        {
+            "task_id": "root_outage_1",
+            "fact_id": "fact_da_1",
+            "fact": {
+                "type": "decision_ahead_used",
+                "decision_id": "da_outage_1",
+                "produced_message_id": "msg_da_1",
+            },
+        },
+        event_id="ev_da_used_1",
+        task_id="root_outage_1",
+        root_task_id="root_outage_1",
+        person_ref="usr_alice",
+        now=(now + timedelta(seconds=230)).isoformat(),
+    )
+    remote_ledger.apply_changes(da_fact_changes)
+
+    remote_send_mock = AsyncMock()
+    remote_closed_ids: list[str] = []
+    remote_bridge = SimpleNamespace(
+        team_id=TEAM_EX,
+        team_custody_repo=None,
+        send_task_result=remote_send_mock,
+        custody_coordinator=SimpleNamespace(record_task_closed=lambda tid: remote_closed_ids.append(tid)),
+        _work_ledger=lambda: remote_ledger,
+    )
+    remote_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=TEAM_EX,
+        user_queue_postfix="user_queue",
+        _protocol1_work_bridge=remote_bridge,
+        _protocol1_custody_coordinator=remote_bridge.custody_coordinator,
+        _protocol1_default_edge="web",
+    )
+    handled_remote = await dispatch_gateway_protocol1_outbound(
+        remote_agent,
+        envelope=lead_response_env,
+        routing_key=f"{TEAM_EX}_user_queue",
+    )
+    assert handled_remote is True
+    remote_send_mock.assert_not_awaited()
+    assert remote_closed_ids == ["root_outage_1"]
     assert closed_ids == ["root_outage_1"]
     assert "event=protocol1_root_result_suppressed_by_decision_ahead" in caplog.text
 
@@ -1091,12 +1284,13 @@ async def test_a1_4_stop_before_custody_confirmed_sends_cancelled_result_once_an
 
 
 @pytest.mark.asyncio
-async def test_a1_4_stop_before_confirm_survives_restart_with_live_terminalization_and_forced_archive(
+async def test_a1_4_stop_before_confirm_survives_restart_with_live_terminalization_and_in_process_forced_archive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C05: Both restart with live persisted TaskTerminalizationRecord(CANCELLED, requester_notified=False)
-    and restart after forced awaiting-custody archive emit cancelled task.result once on custody.confirmed."""
+    """C05/C17: Case 1 verifies a true process restart while the persisted TaskTerminalizationRecord
+    (CANCELLED, requester_notified=False) is still live. Case 2 verifies the in-process (non-restart)
+    post-forced-archive recovery path via AwaitingCustodyArchiveMeta."""
 
     from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 

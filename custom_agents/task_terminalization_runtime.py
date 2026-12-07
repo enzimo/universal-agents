@@ -1321,7 +1321,13 @@ async def _archive_confirmed_terminal_task(
 
 
 async def finish_terminal_task_after_custody_confirmed(agent: Any, task_id: str) -> bool:
-    """Notify and archive an adopted terminal task once ``custody.confirmed`` grants a fresh token (C02)."""
+    """Notify and archive an adopted terminal task once ``custody.confirmed`` grants a fresh token (C02/C05/C17).
+
+    Durable across restarts while the task's persisted ``TaskTerminalizationRecord`` remains live
+    (throughout the ``MIN_FORCE_ARCHIVE_AGE_SECONDS`` awaiting-custody window). After a forced-archive
+    timeout, in-process late confirmations are handled via ``AwaitingCustodyArchiveMeta``; a process
+    restart after forced-archive timeout falls under Step 6 cut-off handling.
+    """
     manager = getattr(agent, "task_manager", None)
     if manager is None or not hasattr(manager, "operations_runtime"):
         return False

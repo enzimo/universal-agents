@@ -7084,17 +7084,26 @@ async def _root_already_forwarded_by_decision_ahead(
                         if did:
                             forward_decision_ids.add(did)
         if forward_decision_ids:
-            events = await asyncio.to_thread(ledger.list_events_since, after_seq=0, limit=200)
-            for ev in events:
+            # C14: Query task-scoped events newest-first so ledger growth across other tasks
+            # never pushes this root task's decision_ahead_used event out of the window.
+            page = await asyncio.to_thread(
+                ledger.query_events_since,
+                after_seq=0,
+                limit=50,
+                task_id=root_task_id,
+                newest_first=True,
+            )
+            for ev in page.events:
                 if getattr(ev, "task_id", None) != root_task_id:
                     continue
-                if getattr(ev, "event_type", None) != "decision_ahead_used":
-                    continue
                 ev_details = getattr(ev, "details", None)
-                if isinstance(ev_details, Mapping):
-                    did = str(ev_details.get("decision_id") or "").strip()
-                    if did in forward_decision_ids:
-                        return True
+                if not isinstance(ev_details, Mapping):
+                    continue
+                if ev_details.get("fact_type") != "decision_ahead_used":
+                    continue
+                did = str(ev_details.get("decision_id") or "").strip()
+                if did in forward_decision_ids:
+                    return True
     return False
 
 

@@ -488,6 +488,12 @@ class GatewayStateRepository(
 
     def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]: ...
 
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]: ...
+
     def claim_request_terminal_result(
         self,
         *,
@@ -3073,6 +3079,31 @@ class _RelationalGatewayStateRepository:
             return None
         return RequestRecord(**dict(row))
 
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]:
+        """Read-only lookup of the winning terminal ``task.result`` message_id for ``active_task_id`` (C13)."""
+
+        if not active_task_id:
+            return None
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+        if row is None or row["answered_message_id"] is None:
+            return None
+        return str(row["answered_message_id"])
+
     def claim_request_terminal_result(
         self,
         *,
@@ -3080,11 +3111,13 @@ class _RelationalGatewayStateRepository:
         message_id: str,
         answered_at: str,
     ) -> tuple[bool, Optional[str]]:
-        """Atomically record the first terminal ``task.result`` delivered for ``active_task_id`` (C01).
+        """Atomically record the first terminal ``task.result`` delivered for ``active_task_id`` (C01/C13/C16).
 
-        Returns ``(True, message_id)`` when this call claimed the root task's terminal answer,
-        or ``(False, existing_message_id)`` when a terminal answer was already recorded (even
-        across gateway restarts or later status/run_state rewrites).
+        Returns ``(True, message_id)`` when this call claimed the root task's terminal answer
+        OR when ``message_id`` already holds the claim (idempotent for JetStream redelivery of
+        the same frame after a handler error or crash before replay recording; C13).
+        Returns ``(False, existing_message_id)`` when a *different* terminal ``message_id`` already
+        claimed any row for ``active_task_id`` (C16).
         """
 
         if not active_task_id:
@@ -3092,9 +3125,23 @@ class _RelationalGatewayStateRepository:
         bind = self._dialect.bind
         with self._connect() as conn:
             if not isinstance(conn, _BorrowedConnection):
-                begin_write = getattr(conn, "begin_write", None)
-                if callable(begin_write):
-                    begin_write()
+                conn.begin_write()  # type: ignore[union-attr]
+            existing = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+            if existing is not None and existing["answered_message_id"] is not None:
+                existing_id = str(existing["answered_message_id"])
+                conn.commit()
+                if existing_id == message_id:
+                    return True, message_id
+                return False, existing_id
             cursor = conn.execute(
                 f"""
                 UPDATE gateway_requests
@@ -3102,28 +3149,37 @@ class _RelationalGatewayStateRepository:
                     answered_at = {bind}
                 WHERE active_task_id = {bind}
                   AND answered_message_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM gateway_requests
+                      WHERE active_task_id = {bind}
+                        AND answered_message_id IS NOT NULL
+                        AND answered_message_id != {bind}
+                  )
                 """,
-                (message_id, answered_at, active_task_id),
+                (message_id, answered_at, active_task_id, active_task_id, message_id),
             )
             if cursor.rowcount > 0:
                 conn.commit()
                 return True, message_id
-            existing = conn.execute(
+            existing_after = conn.execute(
                 f"""
                 SELECT answered_message_id
                 FROM gateway_requests
                 WHERE active_task_id = {bind}
-                ORDER BY created_at DESC
+                  AND answered_message_id IS NOT NULL
                 LIMIT 1
                 """,
                 (active_task_id,),
             ).fetchone()
             conn.commit()
-            if existing is None:
+            if existing_after is None or existing_after["answered_message_id"] is None:
                 # No request row exists for active_task_id; allow delivery normally.
                 return True, message_id
-            raw_existing = existing["answered_message_id"]
-            return False, (str(raw_existing) if raw_existing is not None else None)
+            existing_id = str(existing_after["answered_message_id"])
+            if existing_id == message_id:
+                return True, message_id
+            return False, existing_id
 
     def get_running_request(
         self,
@@ -3175,9 +3231,7 @@ class _RelationalGatewayStateRepository:
                 return None
         with self._connect() as conn:
             if not isinstance(conn, _BorrowedConnection):
-                begin_write = getattr(conn, "begin_write", None)
-                if callable(begin_write):
-                    begin_write()  # reads then writes: take the write lock first
+                conn.begin_write()  # reads then writes: take the write lock first
             session_key = record_request_agent(
                 conn, self._dialect, active_task_id=active_task_id, agent=agent,
                 logger=self._logger, now=utc_now_iso(),
@@ -5671,9 +5725,7 @@ class _RelationalGatewayStateRepository:
         deleted = GatewayHistoryDeleted()
         with self._connect() as conn:
             if not isinstance(conn, _BorrowedConnection):
-                begin_write = getattr(conn, "begin_write", None)
-                if callable(begin_write):
-                    begin_write()  # reads then writes: take the write lock first
+                conn.begin_write()  # reads then writes: take the write lock first
             if scope.order_id:
                 bind = self._dialect.bind
                 # The insert also serializes concurrent PostgreSQL callers
