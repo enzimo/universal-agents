@@ -35,6 +35,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence, get_args
 
+from id_generation import new_id
 from custom_messages.enums import ChangeRecordKind
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_ledger import (
@@ -384,17 +385,23 @@ def record_ref_to_resource_key(kind: ChangeRecordKind, key: str) -> Optional[tup
     return validated, ""
 
 
-def coordination_tables_present(conn: Any, dialect: SqlDialect) -> bool:
-    """Safe catalog check (never aborts a PostgreSQL transaction) for whether coordination tables exist."""
+def _table_present(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
+    """Safe catalog check (never aborts a PostgreSQL transaction) for whether ``table_name`` exists."""
 
     if dialect is POSTGRES:
-        row = conn.execute(f"SELECT to_regclass('{WORK_CLAIM_RESOURCES_TABLE}')").fetchone()
+        row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
         return row is not None and row[0] is not None
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (WORK_CLAIM_RESOURCES_TABLE,),
+        (table_name,),
     ).fetchone()
     return row is not None
+
+
+def coordination_tables_present(conn: Any, dialect: SqlDialect) -> bool:
+    """Safe catalog check (never aborts a PostgreSQL transaction) for whether coordination tables exist."""
+
+    return _table_present(conn, dialect, WORK_CLAIM_RESOURCES_TABLE)
 
 
 def coordination_table_statements(dialect: SqlDialect) -> list[str]:
@@ -1560,13 +1567,36 @@ def delete_person_coordination_records(
         deleted[WORK_CLAIMS_TABLE] = claims_deleted
 
     wait_rows = conn.execute(
-        f"SELECT team_id, wait_id, request_id FROM {WORK_WAITS_TABLE} WHERE person_id = {p} OR person_scope = {p}",
+        f"""
+        SELECT team_id, wait_id, request_id, state, target_type, resource_key, person_scope, ends_by_utc
+        FROM {WORK_WAITS_TABLE}
+        WHERE person_id = {p} OR person_scope = {p}
+        """,
         (target_person, target_person),
     ).fetchall()
     wait_pairs = [(str(r[0]), str(r[1])) for r in wait_rows]
     for r in wait_rows:
-        if r[0] and r[2]:
-            all_departed_reqs.setdefault(str(r[0]), set()).add(str(r[2]))
+        t_id, _w_id, w_req, w_state, w_ttype, w_rkey, w_scope, w_ends = (
+            str(r[0]),
+            str(r[1]),
+            str(r[2]),
+            str(r[3]),
+            str(r[4]),
+            str(r[5]),
+            str(r[6]),
+            str(r[7]),
+        )
+        if t_id and w_req:
+            all_departed_reqs.setdefault(t_id, set()).add(w_req)
+        if (
+            t_id
+            and w_state == WaitState.WAITING.value
+            and w_ttype == "resource"
+            and w_scope == ""
+            and w_rkey
+            and w_ends > now_iso
+        ):
+            freed_by_team.setdefault(t_id, []).append(w_rkey)
 
     pending_deleted = 0
     for team_id, wait_id in wait_pairs:
@@ -1644,17 +1674,756 @@ def delete_person_coordination_records(
 
     if freed_by_team:
         logger.info(
-            "Departed person's active team-resource claims were deleted; queued waiters may now be eligible. "
+            "Departed person's active team-resource claims were deleted; running FIFO granter in-transaction. "
             "event=shared_work_departure_freed person_id=%s teams=%s resource_count=%d",
             target_person,
             ",".join(sorted(freed_by_team)),
             sum(len(v) for v in freed_by_team.values()),
         )
-        if on_team_resources_freed is not None:
-            for team_id, keys in sorted(freed_by_team.items()):
-                on_team_resources_freed(conn, dialect, team_id=team_id, resource_keys=sorted(set(keys)), now=now_dt)
+        for team_id, keys in sorted(freed_by_team.items()):
+            unique_keys = sorted(set(keys))
+            lock_team_coordination(conn, dialect, team_id)
+            grant_eligible_waits_tx(
+                conn,
+                dialect,
+                team_id=team_id,
+                freed_resources=[(k, "") for k in unique_keys],
+                now=now_dt,
+            )
+            if on_team_resources_freed is not None:
+                on_team_resources_freed(conn, dialect, team_id=team_id, resource_keys=unique_keys, now=now_dt)
 
     return deleted
+
+
+def _clean_short_text(value: Any, *, max_len: int, fallback: str) -> str:
+    cleaned = " ".join(str(value or "").split()).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len]
+
+
+def record_exists_readonly(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    resource_key: str,
+    person_scope: str,
+    now: datetime,
+) -> bool:
+    """Read-only record-existence check under ``lock_team_coordination`` (C10, C19).
+
+    Never acquires any covered store write lock, preserving canonical lock order
+    (store locks first, ``lock_team_coordination`` last). Non-``record:`` keys always
+    return True; if a store table has not been initialized in this database, returns True.
+    """
+
+    if not resource_key.startswith("record:"):
+        return True
+    p = dialect.bind
+    now_iso = _utc_iso(now)
+
+    if resource_key.startswith("record:memory_fact:"):
+        if not _table_present(conn, dialect, "pinned_memory_facts_active"):
+            return True
+        parts = resource_key.split(":", 3)
+        if len(parts) != 4 or not parts[3].isdigit():
+            return False
+        bank = parts[2]
+        mem_id = int(parts[3])
+        if bank == "usermem":
+            row = conn.execute(
+                f"""
+                SELECT 1 FROM pinned_memory_facts_active
+                WHERE bank = {p} AND canonical_user_id = {p} AND memory_id = {p}
+                  AND (invalid_after_utc IS NULL OR invalid_after_utc = '' OR invalid_after_utc > {p})
+                LIMIT 1
+                """,
+                (bank, person_scope, mem_id, now_iso),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                f"""
+                SELECT 1 FROM pinned_memory_facts_active
+                WHERE bank = {p} AND team_id = {p} AND memory_id = {p}
+                  AND (invalid_after_utc IS NULL OR invalid_after_utc = '' OR invalid_after_utc > {p})
+                LIMIT 1
+                """,
+                (bank, team_id, mem_id, now_iso),
+            ).fetchone()
+        return row is not None
+
+    if resource_key.startswith("record:schedule:"):
+        if not _table_present(conn, dialect, "scheduled_messages"):
+            return True
+        sched_id = resource_key.removeprefix("record:schedule:")
+        row = conn.execute(
+            f"""
+            SELECT 1 FROM scheduled_messages
+            WHERE schedule_id = {p}
+              AND (expires_at_utc IS NULL OR expires_at_utc = '' OR expires_at_utc > {p})
+            LIMIT 1
+            """,
+            (sched_id, now_iso),
+        ).fetchone()
+        return row is not None
+
+    if resource_key.startswith("record:objective:"):
+        if not _table_present(conn, dialect, "objectives"):
+            return True
+        obj_id = resource_key.removeprefix("record:objective:")
+        row = conn.execute(
+            f"SELECT 1 FROM objectives WHERE objective_id = {p} LIMIT 1",
+            (obj_id,),
+        ).fetchone()
+        return row is not None
+
+    if resource_key.startswith("record:heartbeat_item:"):
+        if not _table_present(conn, dialect, "heartbeat_items"):
+            return True
+        hb_id = resource_key.removeprefix("record:heartbeat_item:")
+        row = conn.execute(
+            f"SELECT 1 FROM heartbeat_items WHERE heartbeat_item_id = {p} LIMIT 1",
+            (hb_id,),
+        ).fetchone()
+        return row is not None
+
+    if resource_key.startswith("record:knowledge_page:"):
+        if not _table_present(conn, dialect, "knowledge_pages"):
+            return True
+        parts = resource_key.split(":", 3)
+        if len(parts) != 4:
+            return False
+        space, slug = parts[2], parts[3]
+        if space == "personal":
+            row = conn.execute(
+                f"""
+                SELECT status FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND slug = {p}
+                LIMIT 1
+                """,
+                (team_id, space, person_scope, slug),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                f"""
+                SELECT status FROM knowledge_pages
+                WHERE team_id = {p} AND space = {p} AND slug = {p}
+                LIMIT 1
+                """,
+                (team_id, space, slug),
+            ).fetchone()
+        if row is not None:
+            return str(row[0]) == "active"
+        if _table_present(conn, dialect, "knowledge_redirects"):
+            if space == "personal":
+                redir = conn.execute(
+                    f"""
+                    SELECT 1 FROM knowledge_redirects
+                    WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND old_slug = {p}
+                    LIMIT 1
+                    """,
+                    (team_id, space, person_scope, slug),
+                ).fetchone()
+            else:
+                redir = conn.execute(
+                    f"""
+                    SELECT 1 FROM knowledge_redirects
+                    WHERE team_id = {p} AND space = {p} AND old_slug = {p}
+                    LIMIT 1
+                    """,
+                    (team_id, space, slug),
+                ).fetchone()
+            if redir is not None:
+                return False
+        return True
+
+    return True
+
+
+def _stage_pending_wait_end_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    wait_id: str,
+    root_task_id: str,
+    task_id: str,
+    agent_id: str,
+    ended: dict[str, Any],
+    now_iso: str,
+) -> None:
+    p = dialect.bind
+    payload = json.dumps(ended, sort_keys=True, separators=(",", ":"))
+    conn.execute(
+        f"""
+        INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
+            team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
+        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, '')
+        ON CONFLICT (team_id, wait_id) DO NOTHING
+        """,
+        (team_id, wait_id, root_task_id, task_id, agent_id, payload, now_iso),
+    )
+
+
+def _format_notes_for_waiter_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    waiter: WorkWaitRecord,
+    resource_key: str,
+    person_scope: str,
+    now: datetime,
+) -> tuple[list[dict[str, Any]], int]:
+    notes, total = list_resource_notes(
+        conn,
+        dialect,
+        team_id=team_id,
+        resource_key=resource_key,
+        person_scope=person_scope,
+        now=now,
+        limit=MAX_LIST_ITEMS,
+    )
+    same_person_reqs = sorted(
+        {
+            n.request_id
+            for n in notes
+            if waiter.person_id and n.person_id == waiter.person_id and n.request_id != waiter.request_id
+        }
+    )
+    titles: dict[str, str] = {}
+    if same_person_reqs:
+        p = dialect.bind
+        placeholders = ", ".join(p for _ in same_person_reqs)
+        trows = conn.execute(
+            f"SELECT request_id, {CHANGE_REQUESTS_TITLE_COLUMN} FROM {CHANGE_REQUESTS_TABLE} "
+            f"WHERE team_id = {p} AND request_id IN ({placeholders})",
+            (team_id, *same_person_reqs),
+        ).fetchall()
+        titles = {
+            str(r[0]): _clean_short_text(r[1], max_len=REQUEST_TITLE_MAX_CHARS, fallback="Request") for r in trows
+        }
+
+    formatted: list[dict[str, Any]] = []
+    for n in notes:
+        text = _clean_short_text(n.text, max_len=NOTE_MAX_CHARS, fallback="Note")
+        written_ts = format_wire_timestamp(parse_utc(n.written_at_utc))
+        if n.request_id == waiter.request_id:
+            formatted.append({"whose": "this_request", "note_id": n.note_id, "text": text, "written_at": written_ts})
+        elif not n.person_id:
+            formatted.append({"whose": "team_maintenance", "note_id": n.note_id, "text": text, "written_at": written_ts})
+        elif waiter.person_id and n.person_id == waiter.person_id:
+            formatted.append(
+                {
+                    "whose": "same_person",
+                    "note_id": n.note_id,
+                    "root_task_id": n.root_task_id,
+                    "title": titles.get(n.request_id, "Request"),
+                    "text": text,
+                    "written_at": written_ts,
+                }
+            )
+        else:
+            formatted.append({"whose": "another_member"})
+    return formatted, total
+
+
+def grant_eligible_waits_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    freed_resources: Sequence[tuple[str, str]],
+    now: datetime,
+) -> list[str]:
+    """Grant eligible queued resource waits in strict FIFO order inside an active team coordination lock.
+
+    Enforces Revision 5 + 2026-11-06 rules:
+    - Holds back a wait while ANY live overlapping claim exists (including a claim made by the
+      waiting request itself under its own pending wait: 2026-11-06 holdback rule).
+    - Preserves FIFO waiter place: skips any wait if another request holds an earlier overlapping wait.
+    - Checks read-only record existence (C10/C19): if a waited record was removed, ends the wait with
+      ``record_removed`` instead of granting.
+    - Grants a fresh 15-minute claim on ``wait.resource_key`` and ends the waiting request's other
+      overlapping waits on or under ``wait.resource_key`` with the same grant, staging one
+      ``wait.ended`` outbox row per ended wait.
+
+    Returns the list of granted ``claim_id`` values.
+    """
+
+    if not freed_resources or not coordination_tables_present(conn, dialect):
+        return []
+    now_dt = parse_utc(now)
+    now_iso = _utc_iso(now_dt)
+    p = dialect.bind
+
+    candidates_by_id: dict[str, WorkWaitRecord] = {}
+    unique_freed = sorted({(str(k), str(s)) for k, s in freed_resources if k})
+    for rkey, scope in unique_freed:
+        for w in find_overlapping_waits(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=rkey,
+            person_scope=scope,
+            now=now_dt,
+        ):
+            candidates_by_id[w.wait_id] = w
+
+    ordered = sorted(candidates_by_id.values(), key=lambda w: w.seq)
+    handled_wait_ids: set[str] = set()
+    granted_claim_ids: list[str] = []
+
+    for w in ordered:
+        if w.wait_id in handled_wait_ids:
+            continue
+        # Re-verify wait is still WAITING (in case an earlier sibling grant or record_removed ended it).
+        still_row = conn.execute(
+            f"SELECT state, ends_by_utc FROM {WORK_WAITS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+            (team_id, w.wait_id),
+        ).fetchone()
+        if still_row is None or str(still_row[0]) != WaitState.WAITING.value or str(still_row[1]) <= now_iso:
+            continue
+
+        # 2026-11-06 holdback: ANY live overlapping claim (including w.request_id's own claim) blocks grant.
+        live_claims = find_overlapping_claims(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=w.resource_key,
+            person_scope=w.person_scope,
+            now=now_dt,
+        )
+        if live_claims:
+            continue
+
+        # FIFO place protection: another request with an earlier overlapping wait keeps its place.
+        overlapping_waits = find_overlapping_waits(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=w.resource_key,
+            person_scope=w.person_scope,
+            now=now_dt,
+        )
+        if any(other.request_id != w.request_id and other.seq < w.seq for other in overlapping_waits):
+            continue
+
+        # C10/C19: never grant a claim on a removed record.
+        if not record_exists_readonly(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=w.resource_key,
+            person_scope=w.person_scope,
+            now=now_dt,
+        ):
+            conn.execute(
+                f"""
+                UPDATE {WORK_WAITS_TABLE}
+                SET state = {p}, ended_why = 'record_removed', ended_at_utc = {p}
+                WHERE team_id = {p} AND wait_id = {p}
+                """,
+                (WaitState.ENDED.value, now_iso, team_id, w.wait_id),
+            )
+            _stage_pending_wait_end_tx(
+                conn,
+                dialect,
+                team_id=team_id,
+                wait_id=w.wait_id,
+                root_task_id=w.root_task_id,
+                task_id=w.task_id,
+                agent_id=w.agent_id,
+                ended={"why": "record_removed"},
+                now_iso=now_iso,
+            )
+            handled_wait_ids.add(w.wait_id)
+            continue
+
+        claim_id = new_id("clm")
+        ends_at = now_dt + CLAIM_INITIAL_DURATION
+        reason = _clean_short_text(w.reason, max_len=500, fallback="Working on shared resource")
+        claim = insert_claim_tx(
+            conn,
+            dialect,
+            team_id=team_id,
+            claim_id=claim_id,
+            request_id=w.request_id,
+            root_task_id=w.root_task_id,
+            person_id=w.person_id,
+            agent_id=w.agent_id,
+            task_id=w.task_id,
+            reason=reason,
+            resources=[w.resource_key],
+            created_at=now_dt,
+            ends_at=ends_at,
+        )
+        claim_wire = {
+            "claim_id": claim.claim_id,
+            "resources": list(claim.resources),
+            "reason": reason,
+            "ends_at": format_wire_timestamp(ends_at),
+            "extensions_left": CLAIM_MAX_EXTENSIONS,
+        }
+
+        # End w AND every other waiting wait of w.request_id on or under w.resource_key with the same grant.
+        co_granted: list[WorkWaitRecord] = [w]
+        for other in overlapping_waits:
+            if other.wait_id == w.wait_id or other.request_id != w.request_id:
+                continue
+            if other.resource_key == w.resource_key or (
+                is_folder_key(w.resource_key) and other.resource_key.startswith(w.resource_key)
+            ):
+                co_granted.append(other)
+
+        for gw in co_granted:
+            conn.execute(
+                f"""
+                UPDATE {WORK_WAITS_TABLE}
+                SET state = {p}, ended_why = 'claim_granted', granted_claim_id = {p}, ended_at_utc = {p}
+                WHERE team_id = {p} AND wait_id = {p}
+                """,
+                (WaitState.GRANTED.value, claim_id, now_iso, team_id, gw.wait_id),
+            )
+            notes_wire, notes_total = _format_notes_for_waiter_tx(
+                conn,
+                dialect,
+                team_id=team_id,
+                waiter=gw,
+                resource_key=gw.resource_key,
+                person_scope=gw.person_scope,
+                now=now_dt,
+            )
+            _stage_pending_wait_end_tx(
+                conn,
+                dialect,
+                team_id=team_id,
+                wait_id=gw.wait_id,
+                root_task_id=gw.root_task_id,
+                task_id=gw.task_id,
+                agent_id=gw.agent_id,
+                ended={
+                    "why": "claim_granted",
+                    "claim": claim_wire,
+                    "notes": notes_wire,
+                    "notes_total": notes_total,
+                },
+                now_iso=now_iso,
+            )
+            handled_wait_ids.add(gw.wait_id)
+
+        granted_claim_ids.append(claim_id)
+
+    return granted_claim_ids
+
+
+def end_request_coordination_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    request_id: str = "",
+    root_task_id: str = "",
+    now: datetime,
+) -> dict[str, int]:
+    """End a finished/stopped request's claims, start its notes' 1-day TTL, end its waits, and wake waiters (C27, C01).
+
+    Runs in the same transaction as ``storage.change_ledger.close_request`` and terminal root-task
+    custody transitions under ``lock_team_coordination``.
+    """
+
+    if not team_id or (not request_id and not root_task_id) or not coordination_tables_present(conn, dialect):
+        return {
+            "claims_ended": 0,
+            "notes_timed": 0,
+            "waits_cancelled": 0,
+            "request_waiters_woken": 0,
+            "grants_made": 0,
+        }
+
+    now_dt = parse_utc(now)
+    now_iso = _utc_iso(now_dt)
+    note_expires_iso = _utc_iso(now_dt + NOTE_POST_REQUEST_TTL)
+    p = dialect.bind
+
+    lock_team_coordination(conn, dialect, team_id)
+
+    # Resolve both request_id and root_task_id from change_requests when one is omitted.
+    req_ids: set[str] = {request_id} if request_id else set()
+    root_ids: set[str] = {root_task_id} if root_task_id else set()
+    if request_id and not root_task_id:
+        rrow = conn.execute(
+            f"SELECT root_task_id FROM {CHANGE_REQUESTS_TABLE} WHERE team_id = {p} AND request_id = {p}",
+            (team_id, request_id),
+        ).fetchone()
+        if rrow is not None and rrow[0]:
+            root_ids.add(str(rrow[0]))
+    elif root_task_id and not request_id:
+        rrows = conn.execute(
+            f"SELECT request_id FROM {CHANGE_REQUESTS_TABLE} WHERE team_id = {p} AND root_task_id = {p}",
+            (team_id, root_task_id),
+        ).fetchall()
+        for rrow in rrows:
+            if rrow[0]:
+                req_ids.add(str(rrow[0]))
+    if root_task_id:
+        req_ids.add(root_task_id)
+    if request_id:
+        root_ids.add(request_id)
+
+    sorted_reqs = sorted(req_ids)
+    sorted_roots = sorted(root_ids)
+    req_ph = ", ".join(p for _ in sorted_reqs)
+    root_ph = ", ".join(p for _ in sorted_roots)
+
+    # 1. End all ACTIVE claims owned by this request and collect freed (resource_key, person_scope).
+    claim_rows = conn.execute(
+        f"""
+        SELECT claim_id, ends_at_utc FROM {WORK_CLAIMS_TABLE}
+        WHERE team_id = {p} AND state = {p}
+          AND (request_id IN ({req_ph}) OR root_task_id IN ({root_ph}))
+        """,
+        (team_id, ClaimState.ACTIVE.value, *sorted_reqs, *sorted_roots),
+    ).fetchall()
+    freed_resources: list[tuple[str, str]] = []
+    claims_ended = 0
+    for crow in claim_rows:
+        cid = str(crow[0])
+        rrows = conn.execute(
+            f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE team_id = {p} AND claim_id = {p}",
+            (team_id, cid),
+        ).fetchall()
+        for rr in rrows:
+            freed_resources.append((str(rr[0]), str(rr[1])))
+        conn.execute(
+            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p}",
+            (ClaimState.ENDED.value, now_iso, team_id, cid),
+        )
+        conn.execute(
+            f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} WHERE team_id = {p} AND claim_id = {p}",
+            (ClaimState.ENDED.value, team_id, cid),
+        )
+        claims_ended += 1
+
+    # 2. Start the 1-day post-request TTL on this request's active notes (expires_at_utc = now + 1d).
+    cur_notes = conn.execute(
+        f"""
+        UPDATE {RESOURCE_NOTES_TABLE}
+        SET expires_at_utc = {p}
+        WHERE team_id = {p} AND state = {p} AND expires_at_utc = ''
+          AND (request_id IN ({req_ph}) OR root_task_id IN ({root_ph}))
+        """,
+        (note_expires_iso, team_id, NoteState.ACTIVE.value, *sorted_reqs, *sorted_roots),
+    )
+    notes_timed = int(cur_notes.rowcount or 0)
+
+    # 3. End all WAITING waits owned BY this request silently (no wait.ended message), collecting freed resources.
+    own_waits = conn.execute(
+        f"""
+        SELECT wait_id, target_type, resource_key, person_scope FROM {WORK_WAITS_TABLE}
+        WHERE team_id = {p} AND state = {p}
+          AND (request_id IN ({req_ph}) OR root_task_id IN ({root_ph}))
+        """,
+        (team_id, WaitState.WAITING.value, *sorted_reqs, *sorted_roots),
+    ).fetchall()
+    waits_cancelled = 0
+    for wrow in own_waits:
+        wid, ttype, rkey, pscope = str(wrow[0]), str(wrow[1]), str(wrow[2]), str(wrow[3])
+        conn.execute(
+            f"""
+            UPDATE {WORK_WAITS_TABLE}
+            SET state = {p}, ended_why = 'cancelled', ended_at_utc = {p}
+            WHERE team_id = {p} AND wait_id = {p}
+            """,
+            (WaitState.ENDED.value, now_iso, team_id, wid),
+        )
+        if ttype == "resource" and rkey:
+            freed_resources.append((rkey, pscope))
+        waits_cancelled += 1
+
+    # Remove any unsent pending wait.ended rows targeting this ended request's own tasks.
+    conn.execute(
+        f"""
+        DELETE FROM {PENDING_WAIT_ENDS_TABLE}
+        WHERE team_id = {p} AND published_at_utc = ''
+          AND root_task_id IN ({root_ph})
+        """,
+        (team_id, *sorted_roots),
+    )
+
+    # 4. Wake other requests waiting specifically for THIS request (why='request_ended').
+    other_root_label = root_task_id or (sorted_roots[0] if sorted_roots else request_id)
+    req_waiters = conn.execute(
+        f"""
+        SELECT wait_id, root_task_id, task_id, agent_id, target_root_task_id
+        FROM {WORK_WAITS_TABLE}
+        WHERE team_id = {p} AND target_type = 'request' AND state = {p} AND ends_by_utc > {p}
+          AND (target_request_id IN ({req_ph}) OR target_root_task_id IN ({root_ph}))
+        """,
+        (team_id, WaitState.WAITING.value, now_iso, *sorted_reqs, *sorted_roots),
+    ).fetchall()
+    request_waiters_woken = 0
+    for rw in req_waiters:
+        w_id, w_root, w_task, w_agent, target_root = (
+            str(rw[0]),
+            str(rw[1]),
+            str(rw[2]),
+            str(rw[3]),
+            str(rw[4]),
+        )
+        conn.execute(
+            f"""
+            UPDATE {WORK_WAITS_TABLE}
+            SET state = {p}, ended_why = 'request_ended', ended_at_utc = {p}
+            WHERE team_id = {p} AND wait_id = {p}
+            """,
+            (WaitState.ENDED.value, now_iso, team_id, w_id),
+        )
+        _stage_pending_wait_end_tx(
+            conn,
+            dialect,
+            team_id=team_id,
+            wait_id=w_id,
+            root_task_id=w_root,
+            task_id=w_task,
+            agent_id=w_agent,
+            ended={"why": "request_ended", "other_root_task_id": target_root or other_root_label},
+            now_iso=now_iso,
+        )
+        request_waiters_woken += 1
+
+    # 5. Run FIFO claim granter for every freed resource in the same transaction.
+    grants = grant_eligible_waits_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        freed_resources=freed_resources,
+        now=now_dt,
+    )
+    return {
+        "claims_ended": claims_ended,
+        "notes_timed": notes_timed,
+        "waits_cancelled": waits_cancelled,
+        "request_waiters_woken": request_waiters_woken,
+        "grants_made": len(grants),
+    }
+
+
+def cancel_task_waits_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    task_id: str,
+    now: datetime,
+) -> dict[str, int]:
+    """Cancel pending waits for a task that stopped, ended, moved, or was handed back (C02, README 3175).
+
+    Also releases any un-delivered ``claim_granted`` wait whose ``wait.ended`` has not been
+    published yet, re-running the FIFO granter in the same transaction so no orphaned claim lingers.
+    """
+
+    if not team_id or not task_id or not coordination_tables_present(conn, dialect):
+        return {"waits_cancelled": 0, "unheld_grants_released": 0, "grants_made": 0}
+
+    now_dt = parse_utc(now)
+    now_iso = _utc_iso(now_dt)
+    p = dialect.bind
+
+    lock_team_coordination(conn, dialect, team_id)
+
+    freed_resources: list[tuple[str, str]] = []
+    waits = conn.execute(
+        f"""
+        SELECT wait_id, target_type, resource_key, person_scope
+        FROM {WORK_WAITS_TABLE}
+        WHERE team_id = {p} AND task_id = {p} AND state = {p}
+        """,
+        (team_id, task_id, WaitState.WAITING.value),
+    ).fetchall()
+    waits_cancelled = 0
+    for wrow in waits:
+        wid, ttype, rkey, pscope = str(wrow[0]), str(wrow[1]), str(wrow[2]), str(wrow[3])
+        conn.execute(
+            f"""
+            UPDATE {WORK_WAITS_TABLE}
+            SET state = {p}, ended_why = 'cancelled', ended_at_utc = {p}
+            WHERE team_id = {p} AND wait_id = {p}
+            """,
+            (WaitState.ENDED.value, now_iso, team_id, wid),
+        )
+        if ttype == "resource" and rkey:
+            freed_resources.append((rkey, pscope))
+        waits_cancelled += 1
+
+    # C02: if an unpublished claim_granted wait.ended sits for this task, release its claim immediately.
+    pending_rows = conn.execute(
+        f"""
+        SELECT wait_id, ended_json FROM {PENDING_WAIT_ENDS_TABLE}
+        WHERE team_id = {p} AND task_id = {p} AND published_at_utc = ''
+        """,
+        (team_id, task_id),
+    ).fetchall()
+    unheld_grants_released = 0
+    for prow in pending_rows:
+        wid, ended_raw = str(prow[0]), str(prow[1])
+        try:
+            ended_obj = json.loads(ended_raw)
+        except Exception:
+            ended_obj = {}
+        if isinstance(ended_obj, dict) and ended_obj.get("why") == "claim_granted":
+            claim_id = str((ended_obj.get("claim") or {}).get("claim_id") or "")
+            if claim_id:
+                crow = conn.execute(
+                    f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = {p} AND claim_id = {p}",
+                    (team_id, claim_id),
+                ).fetchone()
+                if crow is not None and str(crow[0]) == ClaimState.ACTIVE.value:
+                    rrows = conn.execute(
+                        f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} "
+                        f"WHERE team_id = {p} AND claim_id = {p}",
+                        (team_id, claim_id),
+                    ).fetchall()
+                    for rr in rrows:
+                        freed_resources.append((str(rr[0]), str(rr[1])))
+                    conn.execute(
+                        f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
+                        f"WHERE team_id = {p} AND claim_id = {p}",
+                        (ClaimState.ENDED.value, now_iso, team_id, claim_id),
+                    )
+                    conn.execute(
+                        f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
+                        f"WHERE team_id = {p} AND claim_id = {p}",
+                        (ClaimState.ENDED.value, team_id, claim_id),
+                    )
+                    unheld_grants_released += 1
+                    logger.info(
+                        "Released un-delivered shared-work claim because waiting task ended or moved. "
+                        "event=shared_work_grant_released_no_holder team=%s wait_id=%s task_id=%s claim_id=%s",
+                        team_id,
+                        wid,
+                        task_id,
+                        claim_id,
+                    )
+        conn.execute(
+            f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+            (team_id, wid),
+        )
+
+    grants = grant_eligible_waits_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        freed_resources=freed_resources,
+        now=now_dt,
+    )
+    return {
+        "waits_cancelled": waits_cancelled,
+        "unheld_grants_released": unheld_grants_released,
+        "grants_made": len(grants),
+    }
 
 
 def prune_coordination_batch(
@@ -1965,17 +2734,20 @@ __all__ = [
     "WaitState",
     "WorkWaitRecord",
     "ancestor_keys",
+    "cancel_task_waits_tx",
     "check_live_claim_conflict",
     "coordination_table_statements",
     "coordination_tables_present",
     "count_person_work",
     "create_coordination_repository",
     "delete_person_coordination_records",
+    "end_request_coordination_tx",
     "ensure_coordination_tables",
     "find_overlapping_claims",
     "find_overlapping_waits",
     "format_storage_utc",
     "format_wire_timestamp",
+    "grant_eligible_waits_tx",
     "insert_claim_tx",
     "insert_wait_tx",
     "is_file_key",
@@ -1991,6 +2763,7 @@ __all__ = [
     "prefix_upper_bound",
     "prune_coordination_batch",
     "prune_coordination_records",
+    "record_exists_readonly",
     "record_ref_to_resource_key",
     "resource_relation",
     "resources_overlap",

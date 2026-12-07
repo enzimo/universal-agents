@@ -694,11 +694,66 @@ class TeamCustodyService:
             Callable[[TeamTaskCustodyRecord, datetime], Awaitable[Optional[datetime]]]
         ] = None
         self._person_steering: Optional[Any] = None
+        self._shared_work: Optional[Any] = None
 
     def set_person_steering(self, service: Any) -> None:
         """Attach ``PersonSteeringService`` so ``task.account`` copies update active steering holds."""
 
         self._person_steering = service
+
+    def set_shared_work(self, service: Any) -> None:
+        """Attach ``SharedWorkOperations`` so terminal/handback/moved transitions end claims and waits (C01, C02, C27)."""
+
+        self._shared_work = service
+
+    async def notify_shared_work_task_transition(
+        self,
+        record: TeamTaskCustodyRecord,
+        *,
+        is_terminal: bool,
+    ) -> None:
+        """Best-effort coordination cleanup when a task ends, stops, or is handed back."""
+
+        sw = self._shared_work
+        if sw is None:
+            return
+        try:
+            if is_terminal and record.task_id == record.root_task_id:
+                await asyncio.to_thread(
+                    sw.on_request_ended,
+                    request_id=record.request_id,
+                    root_task_id=record.root_task_id,
+                )
+            else:
+                await asyncio.to_thread(sw.on_task_wait_ended, task_id=record.task_id)
+            await sw.flush_pending_wait_ends()
+        except Exception:
+            self._logger.warning(
+                "Shared-work coordination cleanup after custody transition failed. "
+                "event=team_custody_shared_work_cleanup_failed team=%s task_id=%s root_task_id=%s",
+                self._team_id,
+                record.task_id,
+                record.root_task_id,
+                exc_info=True,
+            )
+
+    async def notify_shared_work_task_moved(self, task_id: str) -> None:
+        """Best-effort wait cancellation when custody moves a task to another holder (C02)."""
+
+        sw = self._shared_work
+        if sw is None or not task_id:
+            return
+        try:
+            await asyncio.to_thread(sw.on_task_wait_ended, task_id=task_id)
+            await sw.flush_pending_wait_ends()
+        except Exception:
+            self._logger.warning(
+                "Shared-work wait cancellation after custody move failed. "
+                "event=team_custody_shared_work_move_cleanup_failed team=%s task_id=%s",
+                self._team_id,
+                task_id,
+                exc_info=True,
+            )
 
     def set_holder_window_checker(
         self,
@@ -996,6 +1051,7 @@ class TeamCustodyService:
                     sender_is_lead=False,
                     sender_is_team_services=True,
                 )
+            await self.notify_shared_work_task_transition(result.record, is_terminal=result.record.is_terminal)
             self._logger.warning(
                 "Closed open task custody after target refusal%s. "
                 "event=team_custody_request_refused_closed team=%s task_id=%s origin=%s "
@@ -1518,8 +1574,10 @@ class TeamCustodyService:
             )
         if result.applied and result.record is not None:
             await self._sync_view_best_effort(result.record, now)
+            await self.notify_shared_work_task_transition(result.record, is_terminal=result.record.is_terminal)
         for extra_rec in result.extra_records:
             await self._sync_view_best_effort(extra_rec, now)
+            await self.notify_shared_work_task_transition(extra_rec, is_terminal=extra_rec.is_terminal)
             if self._blobs is not None and extra_rec.task_id == extra_rec.root_task_id:
                 await self._blobs.mark_request_ended_for_task(
                     extra_rec.task_id,
@@ -1731,6 +1789,7 @@ class TeamCustodyService:
                     sender_is_lead=False,
                     sender_is_team_services=True,
                 )
+            await self.notify_shared_work_task_transition(result.record, is_terminal=result.record.is_terminal)
         return result.replay_status
 
     def build_forward_stop_entry(
@@ -1828,6 +1887,7 @@ class TeamCustodyService:
                     sender_is_lead=False,
                     sender_is_team_services=True,
                 )
+            await self.notify_shared_work_task_transition(result.record, is_terminal=True)
             self._logger.info(
                 "Withdrew unclaimed task on task.stop. event=team_custody_task_withdrawn "
                 "team=%s task_id=%s stop_id=%s target=%s:%s",
@@ -2222,6 +2282,7 @@ class TeamCustodyService:
                         exc_info=True,
                     )
             await self._sync_view_best_effort(record, moment)
+            await self.notify_shared_work_task_transition(record, is_terminal=True)
         return expired
 
     async def sync_pending_team_view(self, *, now: Optional[datetime] = None) -> None:

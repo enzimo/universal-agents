@@ -421,29 +421,31 @@ def resolve_root_task_caller(
     if token_person_ref is not None:
         now_person = people.person_by_ref(token_person_ref)
         if now_person is None:
-            reason = "The authority token names a person this team does not know."
-            logger.warning(
-                "Refused root_task call for unknown person. event=team_root_task_person_refused "
-                "kind=%s agent=%s reason=%s",
-                verified.frame.kind,
-                raw_agent,
-                reason,
-            )
-            return RootTaskCallerCheck(None, reason=reason, person_id=None)
-        person_id = now_person.person_id
-        if not allow_inactive_person and (not now_person.active or (not unvouched and not now_person.roles)):
-            reason = f"The person is {now_person.describe()} in this team."
-            logger.warning(
-                "Refused root_task call for inactive person. event=team_root_task_person_refused "
-                "kind=%s agent=%s person=%s reason=%s",
-                verified.frame.kind,
-                raw_agent,
-                person_id,
-                reason,
-            )
-            return RootTaskCallerCheck(None, reason=reason, person_id=person_id)
-        decision_roles = () if unvouched else tuple(now_person.roles)
-        person_cmd = CommandPerson(person_id, people.team_id, decision_roles)
+            if not allow_inactive_person:
+                reason = "The authority token names a person this team does not know."
+                logger.warning(
+                    "Refused root_task call for unknown person. event=team_root_task_person_refused "
+                    "kind=%s agent=%s reason=%s",
+                    verified.frame.kind,
+                    raw_agent,
+                    reason,
+                )
+                return RootTaskCallerCheck(None, reason=reason, person_id=None)
+        else:
+            person_id = now_person.person_id
+            if not allow_inactive_person and (not now_person.active or (not unvouched and not now_person.roles)):
+                reason = f"The person is {now_person.describe()} in this team."
+                logger.warning(
+                    "Refused root_task call for inactive person. event=team_root_task_person_refused "
+                    "kind=%s agent=%s person=%s reason=%s",
+                    verified.frame.kind,
+                    raw_agent,
+                    person_id,
+                    reason,
+                )
+                return RootTaskCallerCheck(None, reason=reason, person_id=person_id)
+            decision_roles = () if unvouched else tuple(now_person.roles)
+            person_cmd = CommandPerson(person_id, people.team_id, decision_roles)
 
     request_id = token_request_id or token_root_id
     return RootTaskCallerCheck(

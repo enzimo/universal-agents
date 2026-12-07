@@ -55,6 +55,7 @@ from release_version import release_version
 from runtime_settings.values import deep_merge_dicts
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
+from storage.coordination_repository import create_coordination_repository
 from runtime_settings.knowledge import knowledge_settings
 from custom_agents.schedule_store import ScheduleStore
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
@@ -93,6 +94,7 @@ from team_services.partitions import PartitionService
 from team_services.relays import Relays
 from team_services.scheduler import FixedMessageScheduleRunner, SCHEDULER_ADDRESS, SchedulerOperations
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
+from team_services.shared_work import SharedWorkOperations
 from team_services.person_standing import PersonStandingOperations
 from team_services.person_steering import PersonSteeringService
 from team_services.steering_decisions import SteeringDecisionService
@@ -767,6 +769,32 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        task_activity = TaskActivityReader(
+            team_id=team_id,
+            held_records=runtime_state_repo,
+            access_requests=access_repo,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        coordination_repo = create_coordination_repository(storage)
+
+        def _get_shared_work_access_service() -> Optional[AccessService]:
+            req_svc = _get_access_requests_service()
+            return req_svc.service if req_svc is not None else None
+
+        shared_work_operations = SharedWorkOperations(
+            coordination_repo,
+            people,
+            custody_repo,
+            access_service_fn=_get_shared_work_access_service,
+            activity=task_activity,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        custody_service.set_shared_work(shared_work_operations)
+        families.append(shared_work_operations.family())
         task_operations = TaskOperations(
             team_id=team_id,
             custody_repository=custody_repo,
@@ -775,13 +803,7 @@ def team_operations(
             people=people,
             schedule_store=schedule_store,
             plan_repository=plan_repository,
-            activity=TaskActivityReader(
-                team_id=team_id,
-                held_records=runtime_state_repo,
-                access_requests=access_repo,
-                clock=clock,
-                logger=_LOGGER,
-            ),
+            activity=task_activity,
             steering=person_steering,
             steering_decisions=steering_decisions,
             mid_turn_steering_for=mid_turn_steering_settings(config),

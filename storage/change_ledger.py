@@ -738,6 +738,16 @@ def close_request(
             RequestState.OPEN.value,
         ),
     )
+    from storage import coordination_repository as _coord
+
+    _coord.end_request_coordination_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        request_id=request_id,
+        root_task_id=root_task_id,
+        now=now,
+    )
 
 
 REQUEST_TERMINAL_STATES: frozenset[ProgressState] = frozenset(
@@ -940,7 +950,20 @@ def record_task_request_state(
     open a row.
     """
 
-    if not team_id or not task.owner_person_id:
+    if not team_id:
+        return
+    if not task.owner_person_id:
+        # C01 / C27: team-maintenance roots have no change_requests row, so end their claims/notes/waits directly.
+        if not task.task.parent_task_id and task.state in REQUEST_TERMINAL_STATES:
+            from storage import coordination_repository as _coord
+
+            _coord.end_request_coordination_tx(
+                conn,
+                dialect,
+                team_id=team_id,
+                root_task_id=task.task.task_id,
+                now=now,
+            )
         return
     owner_person_id = str(task.owner_person_id)
     gateway = task.meta.gateway_context

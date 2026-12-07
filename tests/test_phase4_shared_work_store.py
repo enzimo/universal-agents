@@ -1532,32 +1532,33 @@ def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -
     coord = create_coordination_repository(settings)
     dep = PersonDepartureRepository(settings)
     p = dialect.bind
+    live_now = datetime.now(timezone.utc)
 
     with coord.connect() as conn:
         conn.begin_write()
         lock_team_coordination(conn, dialect, TEAM)
-        # Alice: personal claim, team claim, wait + pending wait-end, personal note, team note.
+        # Alice: personal claim, team claim, wait + pending wait-end, personal note.
         insert_claim_tx(
             conn, dialect, team_id=TEAM, claim_id="clm_alice_personal", request_id="req_a1", root_task_id="root_a1",
             person_id=ALICE, agent_id="ag_a", task_id="task_a1", reason="alice personal",
-            resources=["record:knowledge_page:personal:diary"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+            resources=["record:knowledge_page:personal:diary"], created_at=live_now, ends_at=live_now + timedelta(minutes=15),
         )
         insert_claim_tx(
             conn, dialect, team_id=TEAM, claim_id="clm_alice_team", request_id="req_a2", root_task_id="root_a2",
             person_id=ALICE, agent_id="ag_a", task_id="task_a2", reason="alice team",
-            resources=["record:knowledge_page:team:roadmap"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+            resources=["record:knowledge_page:team:roadmap"], created_at=live_now, ends_at=live_now + timedelta(minutes=15),
         )
         insert_wait_tx(
             conn, dialect, team_id=TEAM, wait_id="wait_alice_1", request_id="req_a3", root_task_id="root_a3",
             task_id="task_a3", person_id=ALICE, agent_id="ag_a", target_type="resource",
-            resource_key="record:knowledge_page:team:spec", reason="alice waiting", created_at=NOW,
-            ends_by=NOW + timedelta(minutes=30),
+            resource_key="record:knowledge_page:team:spec", reason="alice waiting", created_at=live_now,
+            ends_by=live_now + timedelta(minutes=30),
         )
         conn.execute(
             f"INSERT INTO {PENDING_WAIT_ENDS_TABLE} "
             "(team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc) "
             f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
-            (TEAM, "wait_alice_1", "root_a3", "task_a3", "ag_a", '{"why":"expired"}', format_storage_utc(NOW), ""),
+            (TEAM, "wait_alice_1", "root_a3", "task_a3", "ag_a", '{"why":"expired"}', format_storage_utc(live_now), ""),
         )
         conn.execute(
             f"INSERT INTO {RESOURCE_NOTES_TABLE} "
@@ -1566,32 +1567,27 @@ def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -
             f"VALUES ({', '.join([p] * 13)})",
             (
                 TEAM, "note_alice_1", "record:knowledge_page:personal:diary", ALICE, "req_a1", "root_a1", ALICE,
-                "ag_a", "task_a1", "Alice note", format_storage_utc(NOW), "", NoteState.ACTIVE.value,
+                "ag_a", "task_a1", "Alice note", format_storage_utc(live_now), "", NoteState.ACTIVE.value,
             ),
         )
-        # Bob: personal claim, wait on shared team resource Alice held, wait targeting Alice's request (C22), note.
+        # Bob: personal claim, queued wait on shared team resource Alice held (C22 -> granted at departure!),
+        # wait targeting Alice's request (C22 -> request_ended!), and team note.
         insert_claim_tx(
             conn, dialect, team_id=TEAM, claim_id="clm_bob_personal", request_id="req_b1", root_task_id="root_b1",
             person_id=BOB, agent_id="ag_b", task_id="task_b1", reason="bob personal",
-            resources=["record:knowledge_page:personal:diary"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+            resources=["record:knowledge_page:personal:diary"], created_at=live_now, ends_at=live_now + timedelta(minutes=15),
         )
         insert_wait_tx(
             conn, dialect, team_id=TEAM, wait_id="wait_bob_team", request_id="req_b2", root_task_id="root_b2",
             task_id="task_b2", person_id=BOB, agent_id="ag_b", target_type="resource",
-            resource_key="record:knowledge_page:team:roadmap", reason="bob waiting for team roadmap", created_at=NOW,
-            ends_by=NOW + timedelta(minutes=30),
+            resource_key="record:knowledge_page:team:roadmap", reason="bob waiting for team roadmap", created_at=live_now,
+            ends_by=live_now + timedelta(minutes=30),
         )
         insert_wait_tx(
             conn, dialect, team_id=TEAM, wait_id="wait_bob_on_alice_req", request_id="req_b3", root_task_id="root_b3",
             task_id="task_b3", person_id=BOB, agent_id="ag_b", target_type="request",
             target_root_task_id="root_a1", target_request_id="req_a1", reason="waiting on alice request",
-            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
-        )
-        conn.execute(
-            f"INSERT INTO {PENDING_WAIT_ENDS_TABLE} "
-            "(team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc) "
-            f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
-            (TEAM, "wait_bob_team", "root_b2", "task_b2", "ag_b", '{"why":"claim_granted"}', format_storage_utc(NOW), ""),
+            created_at=live_now, ends_by=live_now + timedelta(minutes=30),
         )
         conn.execute(
             f"INSERT INTO {RESOURCE_NOTES_TABLE} "
@@ -1600,7 +1596,7 @@ def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -
             f"VALUES ({', '.join([p] * 13)})",
             (
                 TEAM, "note_bob_1", "record:knowledge_page:team:roadmap", "", "req_b1", "root_b1", BOB,
-                "ag_b", "task_b1", "Bob note", format_storage_utc(NOW), "", NoteState.ACTIVE.value,
+                "ag_b", "task_b1", "Bob note", format_storage_utc(live_now), "", NoteState.ACTIVE.value,
             ),
         )
         conn.commit()
@@ -1613,24 +1609,35 @@ def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -
     assert deleted[RESOURCE_NOTES_TABLE] == 1
 
     with coord.connect() as conn:
-        claims_left = [str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIMS_TABLE}").fetchall()]
-        res_left = [str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIM_RESOURCES_TABLE}").fetchall()]
-        waits_left = {
+        claims_left = {
             str(r[0]): (str(r[1]), str(r[2]))
-            for r in conn.execute(f"SELECT wait_id, state, ended_why FROM {WORK_WAITS_TABLE}").fetchall()
+            for r in conn.execute(f"SELECT claim_id, person_id, state FROM {WORK_CLAIMS_TABLE}").fetchall()
+        }
+        waits_left = {
+            str(r[0]): (str(r[1]), str(r[2]), str(r[3]))
+            for r in conn.execute(
+                f"SELECT wait_id, state, ended_why, granted_claim_id FROM {WORK_WAITS_TABLE}"
+            ).fetchall()
         }
         pwe_left = {
             str(r[0]): json.loads(str(r[1]))
             for r in conn.execute(f"SELECT wait_id, ended_json FROM {PENDING_WAIT_ENDS_TABLE}").fetchall()
         }
         notes_left = [str(r[0]) for r in conn.execute(f"SELECT note_id FROM {RESOURCE_NOTES_TABLE}").fetchall()]
-    assert claims_left == ["clm_bob_personal"]
-    assert res_left == ["clm_bob_personal"]
-    assert waits_left["wait_bob_team"] == (WaitState.WAITING.value, "")
+
+    # C22: Bob's queued wait_bob_team is granted in the same transaction with wait.ended(claim_granted) staged!
+    assert waits_left["wait_bob_team"][:2] == (WaitState.GRANTED.value, "claim_granted")
+    granted_id = waits_left["wait_bob_team"][2]
+    assert granted_id and granted_id in claims_left
+    assert set(claims_left) == {"clm_bob_personal", granted_id}
+    assert claims_left[granted_id] == (BOB, ClaimState.ACTIVE.value)
+    assert pwe_left["wait_bob_team"]["why"] == "claim_granted"
+    assert pwe_left["wait_bob_team"]["claim"]["claim_id"] == granted_id
+    assert pwe_left["wait_bob_team"]["claim"]["resources"] == ["record:knowledge_page:team:roadmap"]
+    assert pwe_left["wait_bob_team"]["notes_total"] == 1
     # C22: wait targeting Alice's request ends with request_ended and stages wait.ended.
-    assert waits_left["wait_bob_on_alice_req"] == (WaitState.ENDED.value, "request_ended")
+    assert waits_left["wait_bob_on_alice_req"][:2] == (WaitState.ENDED.value, "request_ended")
     assert pwe_left["wait_bob_on_alice_req"] == {"why": "request_ended", "other_root_task_id": "root_a1"}
-    assert "wait_bob_team" in pwe_left
     assert notes_left == ["note_bob_1"]
 
 

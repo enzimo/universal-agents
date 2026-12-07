@@ -20,6 +20,7 @@ Implements the protocol 1 ``shared_work.*`` family against ``storage.coordinatio
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections import deque
 from datetime import datetime, timezone
 import json
@@ -50,6 +51,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
+from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from id_generation import new_id
 from knowledge_base.sensitive_content import SensitiveContentRules
 from storage.change_ledger import CHANGE_REQUESTS_TABLE, RequestState
@@ -65,7 +67,9 @@ from storage.coordination_repository import (
     MAX_RESOURCES_PER_CALL,
     NOTE_MAX_CHARS,
     NOTE_MAX_PER_KEY_PER_REQUEST,
+    PENDING_WAIT_ENDS_TABLE,
     RESOURCE_NOTES_TABLE,
+    WAIT_MAX_DURATION,
     WORK_CLAIMS_TABLE,
     WORK_CLAIM_RESOURCES_TABLE,
     WORK_WAITS_TABLE,
@@ -78,23 +82,30 @@ from storage.coordination_repository import (
     ResourceNoteRecord,
     WaitState,
     WorkWaitRecord,
+    cancel_task_waits_tx,
     count_person_work,
+    end_request_coordination_tx,
     find_overlapping_claims,
     find_overlapping_waits,
     format_storage_utc,
+    grant_eligible_waits_tx,
     insert_claim_tx,
+    insert_wait_tx,
     is_file_key,
     is_person_space_key,
+    list_pending_wait_ends,
     list_resource_notes,
     lock_team_coordination,
     parse_utc,
     person_scope_for_key,
+    record_exists_readonly,
     resources_overlap,
     safe_validate_resource_key,
 )
 from storage.operation_outcomes import OutcomeKeyTaken
 from storage.sql_dialect import POSTGRES, SqlDialect
 from storage.team_custody_repository import (
+    STATE_CLAIMED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
     TeamCustodyRepository,
@@ -118,6 +129,7 @@ SHARED_WORK_WRITE_KINDS: tuple[str, ...] = (
     "shared_work.extend",
     "shared_work.release",
     "shared_work.note",
+    "shared_work.wait",
 )
 SHARED_WORK_KINDS: tuple[str, ...] = SHARED_WORK_READ_KINDS + SHARED_WORK_WRITE_KINDS
 SIDE_BY_SIDE_KINDS: frozenset[str] = frozenset(SHARED_WORK_KINDS)
@@ -127,6 +139,7 @@ _FALLBACK_TITLE = "Running request"
 _FALLBACK_REASON = "Working on resource"
 _RUNTIME_ERROR_TEXT = "Shared-work coordination request failed; try again in a moment."
 _OUTCOME_NOT_STORED_TEXT = "The shared-work change could not be recorded; try again in a moment."
+_WAIT_ENDED_KIND = "wait.ended"
 
 _COUNT_REPLY = body_model("shared_work.count.reply")[0]
 _LIST_REPLY = body_model("shared_work.list.reply")[0]
@@ -135,6 +148,8 @@ _CLAIM_REPLY = body_model("shared_work.claim.reply")[0]
 _EXTEND_REPLY = body_model("shared_work.extend.reply")[0]
 _RELEASE_REPLY = body_model("shared_work.release.reply")[0]
 _NOTE_REPLY = body_model("shared_work.note.reply")[0]
+_WAIT_REPLY = body_model("shared_work.wait.reply")[0]
+_WAIT_ENDED_BODY = body_model("wait.ended")[0]
 
 _REPLY_ADAPTERS: dict[str, Any] = {
     "shared_work.count": _COUNT_REPLY,
@@ -144,6 +159,7 @@ _REPLY_ADAPTERS: dict[str, Any] = {
     "shared_work.extend": _EXTEND_REPLY,
     "shared_work.release": _RELEASE_REPLY,
     "shared_work.note": _NOTE_REPLY,
+    "shared_work.wait": _WAIT_REPLY,
 }
 
 
@@ -385,9 +401,13 @@ class SharedWorkOperations:
         custody: TeamCustodyRepository,
         *,
         access_service: Optional[AccessService] = None,
+        access_service_fn: Optional[Callable[[], Optional[AccessService]]] = None,
         activity: Optional[TaskActivityReader] = None,
         sensitive_content: Optional[SensitiveContentRules] = None,
+        outbox_fn: Optional[Callable[[], Optional[Protocol1DurableOutbox]]] = None,
+        installation_fn: Optional[Callable[[], Optional[str]]] = None,
         on_claim_ended: Optional[Callable[..., None]] = None,
+        poll_interval_seconds: float = 5.0,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -396,23 +416,55 @@ class SharedWorkOperations:
         self._team_id = people.team_id
         self._custody = custody
         self._access_service = access_service
+        self._access_service_fn = access_service_fn
         self._activity = activity
         self._sensitive_content = sensitive_content or SensitiveContentRules()
+        self._outbox_fn = outbox_fn
+        self._installation_fn = installation_fn
         self._on_claim_ended = on_claim_ended
+        self._poll_interval_seconds = max(0.1, float(poll_interval_seconds))
         self._clock = clock
         self._logger = logger
+        self._wake_event: Optional[asyncio.Event] = None
+        self._wake_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _resolve_access_service(self) -> Optional[AccessService]:
+        if self._access_service is not None:
+            return self._access_service
+        if self._access_service_fn is not None:
+            return self._access_service_fn()
+        return None
+
+    def _signal_wake(self) -> None:
+        wake = self._wake_event
+        loop = self._wake_loop
+        if wake is None:
+            return
+        if loop is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(wake.set)
+                return
+        wake.set()
 
     def family(self) -> OperationFamily:
-        """Handlers at ``svc.team``, running side by side with DB lock serialization and outcome upkeep."""
+        """Handlers at ``svc.team``, startup reconciliation, wake loop, and periodic upkeep."""
 
         return OperationFamily(
             handlers={kind: self.handle for kind in SHARED_WORK_KINDS},
             side_by_side=SIDE_BY_SIDE_KINDS,
-            upkeep=self.purge_outcomes,
+            upkeep=self.maintain,
+            prepare=self.prepare,
+            run=self.run,
         )
 
     async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
-        return await asyncio.to_thread(self.answer, verified)
+        reply = await asyncio.to_thread(self.answer, verified)
+        if verified.frame.kind in ("shared_work.release", "shared_work.claim", "shared_work.extend", "shared_work.wait"):
+            self._signal_wake()
+        if verified.frame.kind == "shared_work.release" and reply.get("outcome") == "ok":
+            with contextlib.suppress(Exception):
+                await self.flush_pending_wait_ends()
+        return reply
 
     async def purge_outcomes(self) -> None:
         """Delete expired stored replies from ``operation_outcomes``."""
@@ -420,6 +472,78 @@ class SharedWorkOperations:
         purged = await asyncio.to_thread(self._repository.purge_command_outcomes, _utc(self._clock()))
         if purged:
             self._logger.info("Deleted old shared-work stored replies. event=team_shared_work_outcomes_purged count=%s", purged)
+
+    async def prepare(self) -> None:
+        """Startup reconciliation before serving ``svc.team``: sweep due timers, grant eligible waits, flush outbox."""
+
+        try:
+            await self.reconcile_and_flush(reconcile_on_startup=True)
+        except Exception:
+            self._logger.warning(
+                "Startup shared-work reconciliation failed; background scanner will retry. "
+                "event=team_shared_work_prepare_failed team=%s",
+                self._team_id,
+                exc_info=True,
+            )
+
+    async def maintain(self) -> None:
+        """Periodic upkeep: sweep due timers/outbox and purge expired stored command outcomes."""
+
+        await self.reconcile_and_flush(reconcile_on_startup=False)
+        await self.purge_outcomes()
+
+    async def run(self, stop: asyncio.Event) -> None:
+        """Earliest-deadline wake loop for expiring claims/waits and flushing ``wait.ended`` until ``stop``."""
+
+        wake = asyncio.Event()
+        self._wake_event = wake
+        self._wake_loop = asyncio.get_running_loop()
+        try:
+            while not stop.is_set():
+                wake.clear()
+                had_error = False
+                made_progress = False
+                try:
+                    stats = await self.reconcile_and_flush(reconcile_on_startup=False)
+                    made_progress = sum(stats.values()) > 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    had_error = True
+                    self._logger.warning(
+                        "Shared-work timer scanner pass failed; backing off before retry. "
+                        "event=team_shared_work_scanner_failed team=%s backoff_seconds=%.2f",
+                        self._team_id,
+                        self._poll_interval_seconds,
+                        exc_info=True,
+                    )
+                if wake.is_set() or stop.is_set():
+                    continue
+                timeout_seconds = (
+                    self._poll_interval_seconds
+                    if had_error
+                    else await asyncio.to_thread(self._next_sleep_seconds, made_progress)
+                )
+                stop_wait = asyncio.create_task(stop.wait())
+                wake_wait = asyncio.create_task(wake.wait())
+                try:
+                    done, pending = await asyncio.wait(
+                        (stop_wait, wake_wait),
+                        timeout=timeout_seconds,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await task
+                    _ = done
+                except asyncio.CancelledError:
+                    stop_wait.cancel()
+                    wake_wait.cancel()
+                    raise
+        finally:
+            self._wake_event = None
+            self._wake_loop = None
 
     def answer(self, verified: VerifiedFrame) -> dict[str, Any]:
         kind = verified.frame.kind
@@ -455,6 +579,8 @@ class SharedWorkOperations:
                 return self._handle_release(verified, caller, body)
             if kind == "shared_work.note":
                 return self._handle_note(verified, caller, body)
+            if kind == "shared_work.wait":
+                return self._handle_wait(verified, caller, body)
             return self._validated_error_reply(kind, _message_reply("runtime_error", f"Unsupported operation {kind!r}."))
         except (FrameRefused, AnswerUnknown):
             raise
@@ -499,9 +625,8 @@ class SharedWorkOperations:
         outcome_actor = caller.person_id or f"system:{caller.agent_id}"
         return self._once_for_actor(verified, actor_id=outcome_actor, kind=kind)
 
-    def _principals(self, caller: RootTaskCaller) -> tuple[AgentPrincipal, Optional[PersonPrincipal]]:
-        assert self._access_service is not None
-        role = self._access_service.agent_role_of(caller.agent_type)
+    def _principals(self, caller: RootTaskCaller, access_service: AccessService) -> tuple[AgentPrincipal, Optional[PersonPrincipal]]:
+        role = access_service.agent_role_of(caller.agent_type)
         job_schedule = (
             caller.schedule_id
             if (caller.person is not None and role == AGENT_ROLE_WORKER and caller.schedule_id)
@@ -586,19 +711,20 @@ class SharedWorkOperations:
         except FolderIdError:
             return _message_reply("invalid_request", f"Invalid folder resource key {resource_key!r}.")
 
+        access_service = self._resolve_access_service()
         if is_person_folder(target_id):
             if not caller.person_id:
                 return _message_reply("not_allowed", "Team maintenance cannot access a person's folder.")
             own_root = person_folder_id(caller.person_id)
             in_own_folder = target_id == own_root or target_id.startswith(own_root + "/")
-            if self._access_service is None:
+            if access_service is None:
                 if not in_own_folder:
                     return _message_reply("not_allowed", "You do not have access to another person's folder.")
                 return None
 
-        if self._access_service is not None:
-            agent_principal, person_principal = self._principals(caller)
-            decision = self._access_service.decide_folder(
+        if access_service is not None:
+            agent_principal, person_principal = self._principals(caller, access_service)
+            decision = access_service.decide_folder(
                 agent=agent_principal,
                 person=person_principal,
                 target_id=target_id,
@@ -667,15 +793,16 @@ class SharedWorkOperations:
         if len(parts) != 4:
             return _message_reply("invalid_request", f"Invalid account resource key {resource_key!r}.")
         tool_id = f"{parts[1]}:{parts[2]}"
-        if self._access_service is not None:
-            agent_principal, person_principal = self._principals(caller)
+        access_service = self._resolve_access_service()
+        if access_service is not None:
+            agent_principal, person_principal = self._principals(caller, access_service)
             resolution = OperationResolutionV1(
                 tool_id=tool_id,
                 operation="shared_work",
                 level=level,
                 source=ClassificationSource.TRUSTED,
             )
-            decision = self._access_service.decide(
+            decision = access_service.decide(
                 agent=agent_principal,
                 person=person_principal,
                 resolution=resolution,
@@ -778,7 +905,7 @@ class SharedWorkOperations:
         else:
             progress = custody_progress_state(root_row)
         if progress in ("waiting", "paused"):
-            has_open_children = any(r.task_id != root_task_id and r.is_open for r in tree.rows)
+            has_open_children = any(r.task_id != root_row.task_id and r.is_open for r in tree.rows)
             if has_open_children:
                 return "waiting_for_workers"
             return "waiting_for_person"
@@ -1234,6 +1361,21 @@ class SharedWorkOperations:
                 if self._caller_request_closed(conn, dialect, caller):
                     raise _CommandRefusal(_message_reply("request_closed", "This request has already ended."))
 
+                # C10/C19: read-only record existence check under lock_team_coordination (no store locks).
+                for key in validated_keys:
+                    scope = person_scope_for_key(key, caller.person_id)
+                    if not record_exists_readonly(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        resource_key=key,
+                        person_scope=scope,
+                        now=now,
+                    ):
+                        raise _CommandRefusal(
+                            _message_reply("invalid_request", f"Record {key} does not exist or has been removed.")
+                        )
+
                 # All-or-none check across every requested resource:
                 # - Revision 5 one-hold-at-a-time: own live overlapping claims also refuse.
                 # - Revision 5 waiter-place protection: another request's active overlapping waits refuse.
@@ -1513,6 +1655,7 @@ class SharedWorkOperations:
                 if claim.state is not ClaimState.ACTIVE:
                     released_ts = _wire_ts(claim.ended_at_utc or claim.ends_at_utc)
                 elif claim.ends_at_utc <= now_iso:
+                    freed = [(rk, person_scope_for_key(rk, claim.person_id)) for rk in claim.resources]
                     conn.execute(
                         f"""
                         UPDATE {WORK_CLAIMS_TABLE}
@@ -1529,10 +1672,12 @@ class SharedWorkOperations:
                         """,
                         (ClaimState.ENDED.value, self._team_id, claim_id),
                     )
+                    grant_eligible_waits_tx(conn, dialect, team_id=self._team_id, freed_resources=freed, now=now)
                     if self._on_claim_ended is not None:
                         self._on_claim_ended(conn, dialect, claim=claim, now=now)
                     released_ts = _wire_ts(claim.ends_at_utc)
                 else:
+                    freed = [(rk, person_scope_for_key(rk, claim.person_id)) for rk in claim.resources]
                     conn.execute(
                         f"""
                         UPDATE {WORK_CLAIMS_TABLE}
@@ -1549,6 +1694,7 @@ class SharedWorkOperations:
                         """,
                         (ClaimState.RELEASED.value, self._team_id, claim_id),
                     )
+                    grant_eligible_waits_tx(conn, dialect, team_id=self._team_id, freed_resources=freed, now=now)
                     if self._on_claim_ended is not None:
                         self._on_claim_ended(conn, dialect, claim=claim, now=now)
                     released_ts = _wire_ts(now)
@@ -1681,6 +1827,812 @@ class SharedWorkOperations:
                 return reply
 
         return once.run(attempt, lambda err: self._refusal_for(kind, err))
+
+    # -- shared_work.wait (CP6) --------------------------------------------------------
+
+    def _format_own_seen_claim(self, overlap: OverlappingClaim) -> dict[str, Any]:
+        claim = overlap.claim
+        return {
+            "claim_id": claim.claim_id,
+            "resource": overlap.resource_key,
+            "relation": overlap.relation,
+            "ends_at": _wire_ts(claim.ends_at_utc),
+            "holder": {
+                "whose": "this_request",
+                "agent": claim.agent_id,
+                "reason": _clean_reason(claim.reason),
+            },
+        }
+
+    def _is_request_waiting_for_person(
+        self,
+        conn: Any,
+        dialect: SqlDialect,
+        *,
+        request_id: str,
+        root_task_id: str,
+        now: datetime,
+    ) -> bool:
+        """Whether ``request_id`` is currently in derived ``waiting_for_person`` state."""
+
+        p = dialect.bind
+        now_iso = format_storage_utc(now)
+        waiting_row = conn.execute(
+            f"""
+            SELECT 1 FROM {WORK_WAITS_TABLE}
+            WHERE team_id = {p} AND request_id = {p} AND state = {p} AND ends_by_utc > {p}
+            LIMIT 1
+            """,
+            (self._team_id, request_id, WaitState.WAITING.value, now_iso),
+        ).fetchone()
+        waiting_req_ids = {request_id} if waiting_row is not None else set()
+
+        rid = root_task_id or request_id
+        custody_rows = self._custody.list_by_root_tasks(self._team_id, [rid], open_only=True)
+        trees_by_root: dict[str, RootTree] = {}
+        activities_by_root: dict[str, Any] = {}
+        if custody_rows:
+            root_row = next((r for r in custody_rows if r.task_id == rid), None)
+            if root_row is None:
+                root_row = max(custody_rows, key=lambda r: r.updated_at)
+            trees_by_root[rid] = RootTree(root_task_id=rid, root_row=root_row, rows=custody_rows)
+            if self._activity is not None:
+                activities_by_root = self._activity.read_roots([trees_by_root[rid]])
+
+        return (
+            self._derive_request_state(
+                request_id=request_id,
+                root_task_id=rid,
+                waiting_request_ids=waiting_req_ids,
+                trees_by_root=trees_by_root,
+                activities_by_root=activities_by_root,
+            )
+            == "waiting_for_person"
+        )
+
+    def _handle_wait(
+        self,
+        verified: VerifiedFrame,
+        caller: RootTaskCaller,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kind = "shared_work.wait"
+        once = self._once(verified, caller, kind=kind)
+        stored = once.stored_reply()
+        if stored is not None:
+            return stored
+
+        on_obj = body.get("on")
+        if not isinstance(on_obj, Mapping):
+            return once.final(_validate_reply(_WAIT_REPLY, _message_reply("invalid_request", "Missing wait target.")))
+        target_type = str(on_obj.get("type") or "")
+        if target_type == "resource":
+            return self._handle_wait_resource(once, caller, on_obj)
+        if target_type == "request":
+            return self._handle_wait_request(once, caller, on_obj)
+        return once.final(
+            _validate_reply(_WAIT_REPLY, _message_reply("invalid_request", f"Unknown wait target type {target_type!r}."))
+        )
+
+    def _handle_wait_resource(
+        self,
+        once: CommandOnce,
+        caller: RootTaskCaller,
+        on_obj: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kind = "shared_work.wait"
+        raw_resource = on_obj.get("resource")
+        resource_key = safe_validate_resource_key(raw_resource) if isinstance(raw_resource, str) else None
+        if resource_key is None:
+            return once.final(
+                _validate_reply(_WAIT_REPLY, _message_reply("invalid_request", f"Invalid resource key {raw_resource!r}."))
+            )
+        raw_reason_val = on_obj.get("reason")
+        reason = raw_reason_val.strip() if isinstance(raw_reason_val, str) else ""
+        if not reason or len(reason) > 500:
+            return once.final(
+                _validate_reply(_WAIT_REPLY, _message_reply("invalid_request", "reason must be 1 to 500 characters."))
+            )
+        scan = self._sensitive_content.scan(reason)
+        if scan.is_blocked:
+            return once.final(
+                _validate_reply(
+                    _WAIT_REPLY,
+                    _message_reply("sensitive_content", short_text(scan.blocked_message(), max_len=500)),
+                )
+            )
+
+        now = _utc(self._clock())
+        dialect = self._repository.dialect
+
+        def attempt() -> dict[str, Any]:
+            with self._repository.connect() as conn:
+                # Access first (outside write lock): waiting on a resource grants a WRITE claim.
+                refusal = self._check_resource_access(conn, dialect, caller, resource_key, level=AccessLevel.WRITE)
+                if refusal is not None:
+                    raise _CommandRefusal(refusal)
+
+                conn.begin_write()
+                lock_team_coordination(conn, dialect, self._team_id)
+                once.outcome.raise_if_stored(conn, dialect)
+
+                if self._caller_request_closed(conn, dialect, caller):
+                    raise _CommandRefusal(_message_reply("request_closed", "This request has already ended."))
+
+                scope = person_scope_for_key(resource_key, caller.person_id)
+                # C10/C19: read-only record existence check under lock_team_coordination (no store locks).
+                if not record_exists_readonly(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    resource_key=resource_key,
+                    person_scope=scope,
+                    now=now,
+                ):
+                    raise _CommandRefusal(
+                        _message_reply("not_found", f"Record {resource_key} does not exist or has been removed.")
+                    )
+
+                overlaps = find_overlapping_claims(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    resource_key=resource_key,
+                    person_scope=scope,
+                    now=now,
+                )
+                # Step 1 (Contract README): holds_claim when this request holds a live claim on/above/under it.
+                own_overlaps = [oc for oc in overlaps if oc.claim.request_id == caller.request_id]
+                if own_overlaps:
+                    raise _CommandRefusal(
+                        {
+                            "outcome": "holds_claim",
+                            "claims": [self._format_own_seen_claim(oc) for oc in own_overlaps[:MAX_LIST_ITEMS]],
+                            "claims_total": len(own_overlaps),
+                            "message": "This request already holds a live claim overlapping that resource; use, extend, or release it instead.",
+                        }
+                    )
+
+                other_claims = [oc for oc in overlaps if oc.claim.request_id != caller.request_id]
+                other_waits = [
+                    w
+                    for w in find_overlapping_waits(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        resource_key=resource_key,
+                        person_scope=scope,
+                        now=now,
+                    )
+                    if w.request_id != caller.request_id
+                ]
+                blockers = {oc.claim.request_id for oc in other_claims} | {w.request_id for w in other_waits}
+                if not blockers:
+                    raise _CommandRefusal(
+                        _message_reply("nothing_to_wait_for", "Nothing else currently holds or waits for that resource.")
+                    )
+
+                # Step 2 (Contract README): loop check across all blocking claims and earlier waits.
+                would_loop, held_keys = detect_wait_loop(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    waiting_request_id=caller.request_id,
+                    blockers=blockers,
+                    now=now,
+                )
+                if would_loop:
+                    raise _CommandRefusal(
+                        {
+                            "outcome": "would_loop",
+                            "reason": "loop",
+                            "holding": held_keys[:MAX_LIST_ITEMS],
+                            "holding_total": len(held_keys),
+                            "message": "Waiting here would form a loop because the blocking request waits for something you hold.",
+                        }
+                    )
+
+                wait_id = new_id("wait")
+                ends_by = now + WAIT_MAX_DURATION
+                insert_wait_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    wait_id=wait_id,
+                    request_id=caller.request_id,
+                    root_task_id=caller.root_task_id,
+                    task_id=caller.task_id,
+                    person_id=caller.person_id,
+                    agent_id=caller.agent_id,
+                    target_type="resource",
+                    resource_key=resource_key,
+                    reason=reason,
+                    created_at=now,
+                    ends_by=ends_by,
+                )
+
+                payload: dict[str, Any] = {
+                    "outcome": "ok",
+                    "wait_id": wait_id,
+                    "ends_by": _wire_ts(ends_by),
+                }
+                # Privacy rule: holder_waiting_for_person is sent ONLY when every blocking holder is the asking person's own request.
+                if (
+                    caller.person_id
+                    and other_claims
+                    and all(oc.claim.person_id == caller.person_id for oc in other_claims)
+                    and all(w.person_id == caller.person_id for w in other_waits)
+                ):
+                    seen_holders: set[tuple[str, str]] = {
+                        (oc.claim.request_id, oc.claim.root_task_id) for oc in other_claims
+                    }
+                    payload["holder_waiting_for_person"] = any(
+                        self._is_request_waiting_for_person(
+                            conn, dialect, request_id=h_req, root_task_id=h_root, now=now
+                        )
+                        for h_req, h_root in sorted(seen_holders)
+                    )
+
+                reply = _validate_reply(_WAIT_REPLY, payload)
+                once.outcome.save(conn, dialect, reply)
+                conn.commit()
+                return reply
+
+        return once.run(attempt, lambda err: self._refusal_for(kind, err))
+
+    def _handle_wait_request(
+        self,
+        once: CommandOnce,
+        caller: RootTaskCaller,
+        on_obj: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kind = "shared_work.wait"
+        if not caller.person_id:
+            return once.final(
+                _validate_reply(
+                    _WAIT_REPLY,
+                    _message_reply("not_allowed", "Team maintenance may wait for resources, not for requests."),
+                )
+            )
+        raw_root = on_obj.get("root_task_id")
+        target_root_id = raw_root.strip() if isinstance(raw_root, str) else ""
+        if not target_root_id:
+            return once.final(_validate_reply(_WAIT_REPLY, _message_reply("invalid_request", "Missing root_task_id.")))
+
+        now = _utc(self._clock())
+        dialect = self._repository.dialect
+        p = dialect.bind
+
+        def attempt() -> dict[str, Any]:
+            with self._repository.connect() as conn:
+                conn.begin_write()
+                lock_team_coordination(conn, dialect, self._team_id)
+                once.outcome.raise_if_stored(conn, dialect)
+
+                if self._caller_request_closed(conn, dialect, caller):
+                    raise _CommandRefusal(_message_reply("request_closed", "This request has already ended."))
+
+                if target_root_id in (caller.root_task_id, caller.request_id):
+                    raise _CommandRefusal(
+                        {
+                            "outcome": "would_loop",
+                            "reason": "own_request",
+                            "holding": [],
+                            "holding_total": 0,
+                            "message": "A request cannot wait for itself.",
+                        }
+                    )
+
+                row = conn.execute(
+                    f"""
+                    SELECT request_id, root_task_id, state
+                    FROM {CHANGE_REQUESTS_TABLE}
+                    WHERE team_id = {p} AND person_id = {p}
+                      AND (root_task_id = {p} OR request_id = {p})
+                    LIMIT 1
+                    """,
+                    (self._team_id, caller.person_id, target_root_id, target_root_id),
+                ).fetchone()
+                if row is None:
+                    raise _CommandRefusal(_message_reply("not_found", "No running request with that id was found for you."))
+                target_req_id = str(row[0])
+                resolved_root = str(row[1] or target_req_id)
+                target_state = str(row[2])
+
+                if target_req_id == caller.request_id:
+                    raise _CommandRefusal(
+                        {
+                            "outcome": "would_loop",
+                            "reason": "own_request",
+                            "holding": [],
+                            "holding_total": 0,
+                            "message": "A request cannot wait for itself.",
+                        }
+                    )
+                if target_state != RequestState.OPEN.value:
+                    raise _CommandRefusal(_message_reply("nothing_to_wait_for", "That request has already finished."))
+
+                would_loop, held_keys = detect_wait_loop(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    waiting_request_id=caller.request_id,
+                    blockers={target_req_id},
+                    now=now,
+                )
+                if would_loop:
+                    raise _CommandRefusal(
+                        {
+                            "outcome": "would_loop",
+                            "reason": "loop",
+                            "holding": held_keys[:MAX_LIST_ITEMS],
+                            "holding_total": len(held_keys),
+                            "message": "Waiting for that request would form a loop because it waits for something you hold.",
+                        }
+                    )
+
+                wait_id = new_id("wait")
+                ends_by = now + WAIT_MAX_DURATION
+                insert_wait_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    wait_id=wait_id,
+                    request_id=caller.request_id,
+                    root_task_id=caller.root_task_id,
+                    task_id=caller.task_id,
+                    person_id=caller.person_id,
+                    agent_id=caller.agent_id,
+                    target_type="request",
+                    target_root_task_id=resolved_root,
+                    target_request_id=target_req_id,
+                    created_at=now,
+                    ends_by=ends_by,
+                )
+
+                holder_waiting = self._is_request_waiting_for_person(
+                    conn, dialect, request_id=target_req_id, root_task_id=resolved_root, now=now
+                )
+                reply = _validate_reply(
+                    _WAIT_REPLY,
+                    {
+                        "outcome": "ok",
+                        "wait_id": wait_id,
+                        "ends_by": _wire_ts(ends_by),
+                        "holder_waiting_for_person": holder_waiting,
+                    },
+                )
+                once.outcome.save(conn, dialect, reply)
+                conn.commit()
+                return reply
+
+        return once.run(attempt, lambda err: self._refusal_for(kind, err))
+
+    # -- Custody lifecycle hooks (C01, C02, C27) ---------------------------------------
+
+    def on_request_ended(self, *, request_id: str = "", root_task_id: str = "") -> dict[str, int]:
+        """End all claims, start 1-day note TTL, cancel waits, and wake waiters when a root task ends (C01, C27)."""
+
+        now = _utc(self._clock())
+        with self._repository.connect() as conn:
+            conn.begin_write()
+            stats = end_request_coordination_tx(
+                conn,
+                self._repository.dialect,
+                team_id=self._team_id,
+                request_id=request_id,
+                root_task_id=root_task_id,
+                now=now,
+            )
+            conn.commit()
+        if stats.get("grants_made") or stats.get("request_waiters_woken"):
+            self._signal_wake()
+        return stats
+
+    def on_task_wait_ended(self, *, task_id: str) -> dict[str, int]:
+        """Cancel waits (and any un-delivered grants) when a task stops, ends, moves, or is handed back (C02)."""
+
+        now = _utc(self._clock())
+        with self._repository.connect() as conn:
+            conn.begin_write()
+            stats = cancel_task_waits_tx(
+                conn,
+                self._repository.dialect,
+                team_id=self._team_id,
+                task_id=task_id,
+                now=now,
+            )
+            conn.commit()
+        if stats.get("grants_made"):
+            self._signal_wake()
+        return stats
+
+    # -- Expiry sweep, startup reconciliation, and wait.ended outbox publisher ---------
+
+    def _sweep_due_sync(self, *, reconcile_on_startup: bool = False) -> dict[str, int]:
+        """Expire due claims/waits and run FIFO grants in one serialized transaction."""
+
+        now = _utc(self._clock())
+        now_iso = format_storage_utc(now)
+        dialect = self._repository.dialect
+        p = dialect.bind
+
+        claims_expired = 0
+        waits_expired = 0
+        request_waiters_reconciled = 0
+        freed_resources: list[tuple[str, str]] = []
+
+        with self._repository.connect() as conn:
+            conn.begin_write()
+            lock_team_coordination(conn, dialect, self._team_id)
+
+            # 1. Expire active claims whose ends_at_utc <= now.
+            exp_claims = conn.execute(
+                f"""
+                SELECT claim_id, ends_at_utc FROM {WORK_CLAIMS_TABLE}
+                WHERE team_id = {p} AND state = {p} AND ends_at_utc <= {p}
+                """,
+                (self._team_id, ClaimState.ACTIVE.value, now_iso),
+            ).fetchall()
+            for crow in exp_claims:
+                cid, ends_str = str(crow[0]), str(crow[1])
+                rrows = conn.execute(
+                    f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} "
+                    f"WHERE team_id = {p} AND claim_id = {p}",
+                    (self._team_id, cid),
+                ).fetchall()
+                for rr in rrows:
+                    freed_resources.append((str(rr[0]), str(rr[1])))
+                conn.execute(
+                    f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
+                    f"WHERE team_id = {p} AND claim_id = {p}",
+                    (ClaimState.ENDED.value, ends_str, self._team_id, cid),
+                )
+                conn.execute(
+                    f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
+                    f"WHERE team_id = {p} AND claim_id = {p}",
+                    (ClaimState.ENDED.value, self._team_id, cid),
+                )
+                claims_expired += 1
+
+            # 2. Expire waiting waits whose ends_by_utc <= now (why='limit_reached').
+            exp_waits = conn.execute(
+                f"""
+                SELECT wait_id, root_task_id, task_id, agent_id, target_type, resource_key,
+                       person_scope, target_root_task_id, target_request_id
+                FROM {WORK_WAITS_TABLE}
+                WHERE team_id = {p} AND state = {p} AND ends_by_utc <= {p}
+                ORDER BY seq ASC
+                """,
+                (self._team_id, WaitState.WAITING.value, now_iso),
+            ).fetchall()
+            for wrow in exp_waits:
+                wid, w_root, w_task, w_agent, ttype, rkey, pscope, t_root, t_req = (
+                    str(wrow[0]),
+                    str(wrow[1]),
+                    str(wrow[2]),
+                    str(wrow[3]),
+                    str(wrow[4]),
+                    str(wrow[5]),
+                    str(wrow[6]),
+                    str(wrow[7]),
+                    str(wrow[8]),
+                )
+                conn.execute(
+                    f"""
+                    UPDATE {WORK_WAITS_TABLE}
+                    SET state = {p}, ended_why = 'limit_reached', ended_at_utc = {p}
+                    WHERE team_id = {p} AND wait_id = {p}
+                    """,
+                    (WaitState.ENDED.value, now_iso, self._team_id, wid),
+                )
+                if ttype == "resource":
+                    if rkey:
+                        freed_resources.append((rkey, pscope))
+                    still_val = "claimed"
+                else:
+                    still_val = (
+                        "waiting_for_person"
+                        if self._is_request_waiting_for_person(
+                            conn, dialect, request_id=t_req or t_root, root_task_id=t_root or t_req, now=now
+                        )
+                        else "running"
+                    )
+                ended_payload = json.dumps(
+                    {"why": "limit_reached", "still": still_val},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                conn.execute(
+                    f"""
+                    INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
+                        team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
+                    ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, '')
+                    ON CONFLICT (team_id, wait_id) DO NOTHING
+                    """,
+                    (self._team_id, wid, w_root, w_task, w_agent, ended_payload, now_iso),
+                )
+                waits_expired += 1
+
+            # 3. Startup reconciliation: check ALL pending waits for already-closed target requests or eligible resources.
+            if reconcile_on_startup:
+                req_waits = conn.execute(
+                    f"""
+                    SELECT w.wait_id, w.root_task_id, w.task_id, w.agent_id, w.target_root_task_id, w.target_request_id
+                    FROM {WORK_WAITS_TABLE} w
+                    LEFT JOIN {CHANGE_REQUESTS_TABLE} cr
+                      ON cr.team_id = w.team_id AND cr.request_id = w.target_request_id
+                    WHERE w.team_id = {p} AND w.state = {p} AND w.target_type = 'request'
+                      AND (cr.state IS NULL OR cr.state <> {p})
+                    ORDER BY w.seq ASC
+                    """,
+                    (self._team_id, WaitState.WAITING.value, RequestState.OPEN.value),
+                ).fetchall()
+                for rw in req_waits:
+                    wid, w_root, w_task, w_agent, t_root, t_req = (
+                        str(rw[0]),
+                        str(rw[1]),
+                        str(rw[2]),
+                        str(rw[3]),
+                        str(rw[4]),
+                        str(rw[5]),
+                    )
+                    conn.execute(
+                        f"""
+                        UPDATE {WORK_WAITS_TABLE}
+                        SET state = {p}, ended_why = 'request_ended', ended_at_utc = {p}
+                        WHERE team_id = {p} AND wait_id = {p}
+                        """,
+                        (WaitState.ENDED.value, now_iso, self._team_id, wid),
+                    )
+                    ended_payload = json.dumps(
+                        {"why": "request_ended", "other_root_task_id": t_root or t_req},
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    )
+                    conn.execute(
+                        f"""
+                        INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
+                            team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
+                        ) VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, '')
+                        ON CONFLICT (team_id, wait_id) DO NOTHING
+                        """,
+                        (self._team_id, wid, w_root, w_task, w_agent, ended_payload, now_iso),
+                    )
+                    request_waiters_reconciled += 1
+
+                pending_res_rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT resource_key, person_scope FROM {WORK_WAITS_TABLE}
+                    WHERE team_id = {p} AND state = {p} AND target_type = 'resource' AND ends_by_utc > {p}
+                    """,
+                    (self._team_id, WaitState.WAITING.value, now_iso),
+                ).fetchall()
+                for pr in pending_res_rows:
+                    freed_resources.append((str(pr[0]), str(pr[1])))
+
+            grants = grant_eligible_waits_tx(
+                conn,
+                dialect,
+                team_id=self._team_id,
+                freed_resources=freed_resources,
+                now=now,
+            )
+            conn.commit()
+
+        return {
+            "claims_expired": claims_expired,
+            "waits_expired": waits_expired,
+            "request_waiters_reconciled": request_waiters_reconciled,
+            "grants_made": len(grants),
+        }
+
+    def _release_no_holder_pending_wait_sync(
+        self,
+        *,
+        wait_id: str,
+        task_id: str,
+        recorded_agent_id: str,
+        custody_state: str,
+        ended_obj: Mapping[str, Any],
+    ) -> int:
+        """C02: release a granted claim whose waiting task has no matching live holder and re-run FIFO granter."""
+
+        now = _utc(self._clock())
+        now_iso = format_storage_utc(now)
+        dialect = self._repository.dialect
+        p = dialect.bind
+
+        with self._repository.connect() as conn:
+            conn.begin_write()
+            lock_team_coordination(conn, dialect, self._team_id)
+
+            freed: list[tuple[str, str]] = []
+            if ended_obj.get("why") == "claim_granted":
+                claim_id = str((ended_obj.get("claim") or {}).get("claim_id") or "")
+                if claim_id:
+                    crow = conn.execute(
+                        f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = {p} AND claim_id = {p}",
+                        (self._team_id, claim_id),
+                    ).fetchone()
+                    if crow is not None and str(crow[0]) == ClaimState.ACTIVE.value:
+                        rrows = conn.execute(
+                            f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} "
+                            f"WHERE team_id = {p} AND claim_id = {p}",
+                            (self._team_id, claim_id),
+                        ).fetchall()
+                        for rr in rrows:
+                            freed.append((str(rr[0]), str(rr[1])))
+                        conn.execute(
+                            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
+                            f"WHERE team_id = {p} AND claim_id = {p}",
+                            (ClaimState.ENDED.value, now_iso, self._team_id, claim_id),
+                        )
+                        conn.execute(
+                            f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
+                            f"WHERE team_id = {p} AND claim_id = {p}",
+                            (ClaimState.ENDED.value, self._team_id, claim_id),
+                        )
+                        self._logger.info(
+                            "Released granted shared-work claim because waiting task has no matching live holder. "
+                            "event=shared_work_grant_released_no_holder team=%s wait_id=%s task_id=%s "
+                            "claim_id=%s recorded_agent=%s custody_state=%s",
+                            self._team_id,
+                            wait_id,
+                            task_id,
+                            claim_id,
+                            recorded_agent_id,
+                            custody_state,
+                        )
+
+            conn.execute(
+                f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+                (self._team_id, wait_id),
+            )
+            grants = grant_eligible_waits_tx(
+                conn,
+                dialect,
+                team_id=self._team_id,
+                freed_resources=freed,
+                now=now,
+            )
+            conn.commit()
+            return len(grants)
+
+    def _mark_pending_wait_published_sync(self, wait_id: str) -> None:
+        now_iso = format_storage_utc(_utc(self._clock()))
+        dialect = self._repository.dialect
+        p = dialect.bind
+        with self._repository.connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"UPDATE {PENDING_WAIT_ENDS_TABLE} SET published_at_utc = {p} "
+                f"WHERE team_id = {p} AND wait_id = {p} AND published_at_utc = ''",
+                (now_iso, self._team_id, wait_id),
+            )
+            conn.commit()
+
+    def _list_unpublished_wait_ends_sync(self) -> list[Any]:
+        with self._repository.connect() as conn:
+            return list_pending_wait_ends(conn, self._repository.dialect, team_id=self._team_id)
+
+    async def flush_pending_wait_ends(self) -> dict[str, int]:
+        """Publish staged ``wait.ended`` frames to each holder's ``work.control.<agent>`` via durable outbox (C02)."""
+
+        published = 0
+        released_no_holder = 0
+        outbox = self._outbox_fn() if self._outbox_fn is not None else None
+        installation = self._installation_fn() if self._installation_fn is not None else None
+
+        # Loop so that releasing an unheld grant (C02) immediately publishes the next waiter's grant in the same pass.
+        for _ in range(32):
+            pending = await asyncio.to_thread(self._list_unpublished_wait_ends_sync)
+            if not pending:
+                break
+            progressed = False
+            for entry in pending:
+                ended_obj = entry.ended if isinstance(entry.ended, dict) else {}
+                custody_row = await asyncio.to_thread(self._custody.get, self._team_id, entry.task_id)
+                has_matching_holder = False
+                custody_state = "untracked"
+                if custody_row is not None:
+                    custody_state = str(custody_row.state)
+                    has_matching_holder = (
+                        custody_row.state == STATE_CLAIMED
+                        and custody_row.holder_agent_id == entry.agent_id
+                    )
+                elif entry.task_id == entry.root_task_id and bool(entry.agent_id):
+                    has_matching_holder = True
+
+                if not has_matching_holder:
+                    await asyncio.to_thread(
+                        self._release_no_holder_pending_wait_sync,
+                        wait_id=entry.wait_id,
+                        task_id=entry.task_id,
+                        recorded_agent_id=entry.agent_id,
+                        custody_state=custody_state,
+                        ended_obj=ended_obj if isinstance(ended_obj, dict) else {},
+                    )
+                    released_no_holder += 1
+                    progressed = True
+                    continue
+
+                if outbox is None or not installation:
+                    continue
+
+                body = _validate_reply(
+                    _WAIT_ENDED_BODY,
+                    {
+                        "wait_id": entry.wait_id,
+                        "root_task_id": entry.root_task_id,
+                        "task_id": entry.task_id,
+                        "ended": ended_obj,
+                    },
+                )
+                await outbox.enqueue_and_publish(
+                    kind=_WAIT_ENDED_KIND,
+                    team=self._team_id,
+                    body=body,
+                    audience={
+                        "installation": installation,
+                        "team": self._team_id,
+                        "target": "agent",
+                        "id": entry.agent_id,
+                    },
+                    correlation={
+                        "wait_id": entry.wait_id,
+                        "task_id": entry.task_id,
+                        "root_task_id": entry.root_task_id,
+                        "holder": entry.agent_id,
+                    },
+                    deduplicate_unsent=True,
+                )
+                await asyncio.to_thread(self._mark_pending_wait_published_sync, entry.wait_id)
+                published += 1
+                progressed = True
+            if not progressed:
+                break
+
+        return {"published": published, "released_no_holder": released_no_holder}
+
+    async def reconcile_and_flush(self, *, reconcile_on_startup: bool = False) -> dict[str, int]:
+        """Run one sweep/reconciliation pass followed by durable ``wait.ended`` outbox publication."""
+
+        sweep_stats = await asyncio.to_thread(self._sweep_due_sync, reconcile_on_startup=reconcile_on_startup)
+        flush_stats = await self.flush_pending_wait_ends()
+        return {**sweep_stats, **flush_stats}
+
+    def _next_sleep_seconds(self, made_progress: bool) -> float:
+        now = _utc(self._clock())
+        dialect = self._repository.dialect
+        p = dialect.bind
+        deadlines: list[datetime] = []
+        with self._repository.connect() as conn:
+            crow = conn.execute(
+                f"SELECT MIN(ends_at_utc) FROM {WORK_CLAIMS_TABLE} WHERE team_id = {p} AND state = {p}",
+                (self._team_id, ClaimState.ACTIVE.value),
+            ).fetchone()
+            if crow is not None and crow[0]:
+                deadlines.append(parse_utc(str(crow[0])))
+            wrow = conn.execute(
+                f"SELECT MIN(ends_by_utc) FROM {WORK_WAITS_TABLE} WHERE team_id = {p} AND state = {p}",
+                (self._team_id, WaitState.WAITING.value),
+            ).fetchone()
+            if wrow is not None and wrow[0]:
+                deadlines.append(parse_utc(str(wrow[0])))
+            prow = conn.execute(
+                f"SELECT 1 FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND published_at_utc = '' LIMIT 1",
+                (self._team_id,),
+            ).fetchone()
+            if prow is not None:
+                return 0.05 if made_progress else self._poll_interval_seconds
+        if not deadlines:
+            return self._poll_interval_seconds
+        earliest = min(deadlines)
+        remaining = (earliest - now).total_seconds()
+        if remaining <= 0 and not made_progress:
+            return self._poll_interval_seconds
+        return min(self._poll_interval_seconds, max(0.05, remaining))
 
 
 __all__ = [

@@ -1340,10 +1340,21 @@ def test_cp5_claim_extend_release_note_rules_and_idempotency(tmp_path: Path) -> 
     )
     assert bob_claim["outcome"] == "ok"
 
-    # 10. Closed request refused with request_closed on claim, extend, and note.
+    # 10. Closing req_a via real close_request ends its claims (C27) and refuses later claim/extend/note/wait with request_closed.
+    from storage.change_ledger import RequestState, close_request
+
     with coord.connect() as conn:
         conn.begin_write()
-        conn.execute("UPDATE change_requests SET state = 'ended' WHERE team_id = ? AND request_id = ?", (TEAM, "req_a"))
+        close_request(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            request_id="req_a",
+            person_id=ALICE,
+            state=RequestState.ENDED,
+            now=NOW + timedelta(minutes=1),
+            root_task_id="root_a",
+        )
         conn.commit()
     assert (
         ops.answer(
@@ -1368,6 +1379,19 @@ def test_cp5_claim_extend_release_note_rules_and_idempotency(tmp_path: Path) -> 
             _make_verified(
                 kind="shared_work.note",
                 body={"request_id": "cmd_closed_n", "task_id": "task_a", "resource": "file:team/z.md", "text": "Late"},
+            )
+        )["outcome"]
+        == "request_closed"
+    )
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.wait",
+                body={
+                    "request_id": "cmd_closed_w",
+                    "task_id": "task_a",
+                    "on": {"type": "resource", "resource": "file:team/doc.md", "reason": "Late wait"},
+                },
             )
         )["outcome"]
         == "request_closed"
@@ -1596,3 +1620,946 @@ def test_cp4_cp5_handlers_on_postgres() -> None:
     assert note["outcome"] == "ok"
     rel = ops.answer(_make_verified(kind="shared_work.release", body={"request_id": "pg_rel_1", "task_id": "task_a", "claim_id": cid}))
     assert rel["outcome"] == "ok" and rel["claim_id"] == cid
+
+
+def test_cp6_unknown_person_release_answers_not_found_without_error_c28(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C28: shared_work.release from a person the team no longer knows answers ok/not_found, never runtime_error."""
+
+    settings = _settings(tmp_path, "cp6_c28.db")
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+    _claim_custody_task(
+        custody,
+        task_id="task_ghost",
+        root_task_id="root_ghost",
+        holder_agent_id="agent_lead_1",
+        person_ref="pref_unknown_person",
+    )
+    ops = SharedWorkOperations(coord, _people(), custody, clock=lambda: NOW)
+
+    caplog.clear()
+    res = ops.answer(
+        _make_verified(
+            kind="shared_work.release",
+            body={"request_id": "cmd_ghost_rel", "task_id": "task_ghost", "claim_id": "clm_gone"},
+            agent_id="agent_lead_1",
+            root_task_id="root_ghost",
+            request_id="req_ghost",
+            person_ref="pref_unknown_person",
+        )
+    )
+    assert res["outcome"] == "not_found"
+    assert not any("team_shared_work_error" in rec.getMessage() for rec in caplog.records)
+
+
+def _run_c27_close_request_lifecycle(settings: StorageSettings, dialect: Any) -> None:
+    """C27: close_request ends active claims, starts 1-day note TTL (+23h visible, +25h gone, +8d pruned), and wakes waiters."""
+
+    from storage.change_ledger import RequestState, close_request
+    from storage.coordination_repository import (
+        RESOURCE_NOTES_TABLE,
+        WORK_CLAIMS_TABLE,
+        WORK_WAITS_TABLE,
+        list_pending_wait_ends,
+        prune_coordination_records,
+    )
+
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+    _claim_custody_task(custody, task_id="task_a", root_task_id="root_a", holder_agent_id="agent_lead_1", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_a2", root_task_id="root_a2", holder_agent_id="agent_lead_2", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_b", root_task_id="root_b", holder_agent_id="agent_b1", person_ref=BOB_REF)
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, dialect, team_id=TEAM, request_id="req_a", person_id=ALICE, root_task_id="root_a", now=NOW)
+        open_request(conn, dialect, team_id=TEAM, request_id="req_a2", person_id=ALICE, root_task_id="root_a2", now=NOW)
+        open_request(conn, dialect, team_id=TEAM, request_id="req_b", person_id=BOB, root_task_id="root_b", now=NOW)
+        conn.commit()
+
+    clock_now = [NOW]
+    ops = SharedWorkOperations(coord, _people(), custody, clock=lambda: clock_now[0])
+
+    # req_a claims file:team/r/ and leaves a note on file:team/r/x.md.
+    clm_a = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "c27_clm_a",
+                "task_id": "task_a",
+                "resources": ["file:team/r/"],
+                "reason": "Reorganizing r",
+            },
+        )
+    )
+    assert clm_a["outcome"] == "ok"
+    note_a = ops.answer(
+        _make_verified(
+            kind="shared_work.note",
+            body={
+                "request_id": "c27_note_a",
+                "task_id": "task_a",
+                "resource": "file:team/r/x.md",
+                "text": "Half done migrating x.md",
+            },
+        )
+    )
+    assert note_a["outcome"] == "ok"
+
+    # req_a2 waits on req_a (request wait); req_b waits on file:team/r/y.md (resource wait).
+    w_req = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={
+                "request_id": "c27_wait_req",
+                "task_id": "task_a2",
+                "on": {"type": "request", "root_task_id": "root_a"},
+            },
+            agent_id="agent_lead_2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert w_req["outcome"] == "ok"
+    w_res = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={
+                "request_id": "c27_wait_res",
+                "task_id": "task_b",
+                "on": {"type": "resource", "resource": "file:team/r/y.md", "reason": "Edit y.md"},
+            },
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert w_res["outcome"] == "ok"
+
+    # Close req_a at minute +1 via real close_request (NOT a raw UPDATE).
+    close_at = NOW + timedelta(minutes=1)
+    clock_now[0] = close_at
+    with coord.connect() as conn:
+        conn.begin_write()
+        close_request(
+            conn,
+            dialect,
+            team_id=TEAM,
+            request_id="req_a",
+            person_id=ALICE,
+            state=RequestState.ENDED,
+            now=close_at,
+            root_task_id="root_a",
+        )
+        conn.commit()
+
+    # At minute +2: req_a's claim is ended, req_b's wait was granted on file:team/r/y.md, req_a2 can claim file:team/r/x.md!
+    clock_now[0] = NOW + timedelta(minutes=2)
+    clm_a2 = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "c27_clm_a2",
+                "task_id": "task_a2",
+                "resources": ["file:team/r/x.md"],
+                "reason": "Finishing x.md",
+            },
+            agent_id="agent_lead_2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert clm_a2["outcome"] == "ok"
+    assert clm_a2["notes"][0]["notes_total"] == 1
+    assert clm_a2["notes"][0]["notes"][0]["text"] == "Half done migrating x.md"
+
+    with coord.connect() as conn:
+        pwe = {row.wait_id: row.ended for row in list_pending_wait_ends(conn, dialect, team_id=TEAM)}
+        claim_state = conn.execute(
+            f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = {dialect.bind} AND claim_id = {dialect.bind}",
+            (TEAM, clm_a["claim"]["claim_id"]),
+        ).fetchone()
+        wait_states = {
+            str(r[0]): (str(r[1]), str(r[2]))
+            for r in conn.execute(
+                f"SELECT wait_id, state, ended_why FROM {WORK_WAITS_TABLE} WHERE team_id = {dialect.bind}",
+                (TEAM,),
+            ).fetchall()
+        }
+    assert claim_state is not None and str(claim_state[0]) == "ended"
+    assert wait_states[w_req["wait_id"]] == ("ended", "request_ended")
+    assert wait_states[w_res["wait_id"]] == ("granted", "claim_granted")
+    assert pwe[w_req["wait_id"]] == {"why": "request_ended", "other_root_task_id": "root_a"}
+    assert pwe[w_res["wait_id"]]["why"] == "claim_granted"
+
+    # Release req_a2's claim so check on x.md shows 0 claims.
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.release",
+                body={"request_id": "c27_rel_a2", "task_id": "task_a2", "claim_id": clm_a2["claim"]["claim_id"]},
+                agent_id="agent_lead_2",
+                root_task_id="root_a2",
+                request_id="req_a2",
+                person_ref=ALICE_REF,
+            )
+        )["outcome"]
+        == "ok"
+    )
+
+    # Note is visible at +23h and gone at +25h.
+    clock_now[0] = close_at + timedelta(hours=23)
+    chk_23h = ops.answer(
+        _make_verified(
+            kind="shared_work.check",
+            body={"task_id": "task_a2", "resources": ["file:team/r/x.md"]},
+            agent_id="agent_lead_2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert chk_23h["outcome"] == "ok"
+    assert chk_23h["resources"][0]["claims_total"] == 0
+    assert chk_23h["resources"][0]["notes_total"] == 1
+
+    clock_now[0] = close_at + timedelta(hours=25)
+    chk_25h = ops.answer(
+        _make_verified(
+            kind="shared_work.check",
+            body={"task_id": "task_a2", "resources": ["file:team/r/x.md"]},
+            agent_id="agent_lead_2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert chk_25h["outcome"] == "ok"
+    assert chk_25h["resources"][0]["notes_total"] == 0
+
+    # Retention pass past +8 days (7 days after the 1-day note TTL elapsed) deletes the expired note row.
+    with coord.connect() as conn:
+        conn.begin_write()
+        pruned = prune_coordination_records(
+            conn,
+            dialect,
+            team_id=TEAM,
+            before=close_at + timedelta(days=8, seconds=1) - timedelta(days=7),
+        )
+        conn.commit()
+        note_left = conn.execute(
+            f"SELECT COUNT(*) FROM {RESOURCE_NOTES_TABLE} WHERE team_id = {dialect.bind} AND note_id = {dialect.bind}",
+            (TEAM, note_a["note_id"]),
+        ).fetchone()
+    assert pruned.get(RESOURCE_NOTES_TABLE, 0) >= 1
+    assert note_left is not None and int(note_left[0]) == 0
+
+
+def test_cp6_close_request_ends_claims_starts_note_ttl_and_wakes_waiters_sqlite(tmp_path: Path) -> None:
+    _run_c27_close_request_lifecycle(_settings(tmp_path, "cp6_c27.db"), SQLITE)
+
+
+class _RecordingOutbox:
+    def __init__(self) -> None:
+        self.published: list[dict[str, Any]] = []
+
+    async def enqueue_and_publish(self, **kwargs: Any) -> None:
+        self.published.append(dict(kwargs))
+
+
+@pytest.mark.asyncio
+async def test_cp6_wait_rules_fifo_holdback_sibling_grant_c02_and_reconciliation(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """End-to-end CP6 service verification: wait rules, FIFO, sibling co-grant, 2026-11-06 holdback, C02, expiry, prepare(), run(), C01."""
+
+    import asyncio
+
+    settings = _settings(tmp_path, "cp6_wait_full.db")
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+    outbox = _RecordingOutbox()
+
+    _claim_custody_task(custody, task_id="task_a", root_task_id="root_a", holder_agent_id="agent_a1", person_ref=ALICE_REF, progress_state="waiting")
+    _claim_custody_task(custody, task_id="task_a2", root_task_id="root_a2", holder_agent_id="agent_a2", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_a2_w", root_task_id="root_a2", holder_agent_id="agent_a2_w", person_ref=ALICE_REF, parent_task_id="task_a2")
+    _claim_custody_task(custody, task_id="task_b", root_task_id="root_b", holder_agent_id="agent_b1", person_ref=BOB_REF)
+    _claim_custody_task(custody, task_id="task_c", root_task_id="root_c", holder_agent_id="agent_c1", person_ref=BOB_REF)
+    _claim_custody_task(custody, task_id="task_maint", root_task_id="root_maint", holder_agent_id="agent_sys_1", person_ref=None)
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, root_task_id="root_a", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a2", person_id=ALICE, root_task_id="root_a2", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=BOB, root_task_id="root_b", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_c", person_id=BOB, root_task_id="root_c", now=NOW)
+        conn.commit()
+
+    clock_now = [NOW]
+    ops = SharedWorkOperations(
+        coord,
+        _people(),
+        custody,
+        outbox_fn=lambda: outbox,  # type: ignore[arg-type,return-value]
+        installation_fn=lambda: "inst_1",
+        poll_interval_seconds=0.2,
+        clock=lambda: clock_now[0],
+    )
+
+    # 1. Wait refusals: nothing_to_wait_for, sensitive_content, own_request, team_maintenance request wait, other-person request not_found.
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.wait",
+                body={"request_id": "w_ntwf", "task_id": "task_a", "on": {"type": "resource", "resource": "file:team/free.md", "reason": "Waiting"}},
+                agent_id="agent_a1",
+            )
+        )["outcome"]
+        == "nothing_to_wait_for"
+    )
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.wait",
+                body={"request_id": "w_sens", "task_id": "task_a", "on": {"type": "resource", "resource": "file:team/free.md", "reason": "SSN 123-45-6789"}},
+                agent_id="agent_a1",
+            )
+        )["outcome"]
+        == "sensitive_content"
+    )
+    own_req_w = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_self", "task_id": "task_a", "on": {"type": "request", "root_task_id": "root_a"}},
+            agent_id="agent_a1",
+        )
+    )
+    assert own_req_w["outcome"] == "would_loop" and own_req_w["reason"] == "own_request"
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.wait",
+                body={"request_id": "w_maint_req", "task_id": "task_maint", "on": {"type": "request", "root_task_id": "root_a"}},
+                agent_id="agent_sys_1",
+                agent_type="SystemMaintenance",
+                root_task_id="root_maint",
+                request_id="req_maint",
+                person_ref=None,
+            )
+        )["outcome"]
+        == "not_allowed"
+    )
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.wait",
+                body={"request_id": "w_other_person_req", "task_id": "task_b", "on": {"type": "request", "root_task_id": "root_a"}},
+                agent_id="agent_b1",
+                root_task_id="root_b",
+                request_id="req_b",
+                person_ref=BOB_REF,
+            )
+        )["outcome"]
+        == "not_found"
+    )
+
+    # 2. req_a claims file:team/dir/. Check holds_claim for req_a itself, holder_waiting_for_person privacy,
+    # sibling co-grant (req_a2 waits on file:team/dir/ AND worker task_a2_w waits on file:team/dir/sub.md), and FIFO behind req_a2 (req_b).
+    clm_dir = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c_dir", "task_id": "task_a", "resources": ["file:team/dir/"], "reason": "Updating dir"},
+            agent_id="agent_a1",
+        )
+    )
+    assert clm_dir["outcome"] == "ok"
+
+    holds = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_holds", "task_id": "task_a", "on": {"type": "resource", "resource": "file:team/dir/sub.md", "reason": "Need sub"}},
+            agent_id="agent_a1",
+        )
+    )
+    assert holds["outcome"] == "holds_claim" and holds["claims_total"] == 1
+    assert holds["claims"][0]["holder"]["whose"] == "this_request"
+
+    # Same-person waiter sees holder_waiting_for_person=True (task_a progress_state='waiting' with no children).
+    w_a2_dir = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_a2_dir", "task_id": "task_a2", "on": {"type": "resource", "resource": "file:team/dir/", "reason": "Take dir"}},
+            agent_id="agent_a2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert w_a2_dir["outcome"] == "ok" and w_a2_dir["holder_waiting_for_person"] is True
+    # CommandOnce retry idempotency:
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.wait",
+                body={"request_id": "w_a2_dir", "task_id": "task_a2", "on": {"type": "resource", "resource": "file:team/dir/", "reason": "Take dir"}},
+                agent_id="agent_a2",
+                root_task_id="root_a2",
+                request_id="req_a2",
+                person_ref=ALICE_REF,
+            )
+        )
+        == w_a2_dir
+    )
+
+    # Same request's worker task waits on file:team/dir/sub.md (co-granted with w_a2_dir!).
+    w_a2_sub = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_a2_sub", "task_id": "task_a2_w", "on": {"type": "resource", "resource": "file:team/dir/sub.md", "reason": "Take sub"}},
+            agent_id="agent_a2_w",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert w_a2_sub["outcome"] == "ok"
+
+    # Different person (Bob) waits on file:team/dir/other.md -> holder_waiting_for_person MUST BE OMITTED!
+    w_b_other = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_b_other", "task_id": "task_b", "on": {"type": "resource", "resource": "file:team/dir/other.md", "reason": "Bob edit"}},
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert w_b_other["outcome"] == "ok"
+    assert "holder_waiting_for_person" not in w_b_other
+
+    # Loop detection: req_a2 claims file:team/r2.md, then req_a tries to wait on file:team/r2.md -> would_loop naming file:team/dir/!
+    clm_r2 = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c_r2", "task_id": "task_a2", "resources": ["file:team/r2.md"], "reason": "Holding r2"},
+            agent_id="agent_a2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert clm_r2["outcome"] == "ok"
+    loop_res = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_loop", "task_id": "task_a", "on": {"type": "resource", "resource": "file:team/r2.md", "reason": "Need r2"}},
+            agent_id="agent_a1",
+        )
+    )
+    assert loop_res["outcome"] == "would_loop" and loop_res["reason"] == "loop"
+    assert loop_res["holding"] == ["file:team/dir/"] and loop_res["holding_total"] == 1
+
+    # Release req_a's claim -> req_a2 gets ONE claim on file:team/dir/, BOTH w_a2_dir and w_a2_sub get wait.ended(claim_granted)
+    # with the SAME claim_id, and Bob's w_b_other stays waiting!
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.release",
+                body={"request_id": "rel_dir", "task_id": "task_a", "claim_id": clm_dir["claim"]["claim_id"]},
+                agent_id="agent_a1",
+            )
+        )["outcome"]
+        == "ok"
+    )
+    flush1 = await ops.flush_pending_wait_ends()
+    assert flush1 == {"published": 2, "released_no_holder": 0}
+    by_wid = {p["body"]["wait_id"]: p for p in outbox.published}
+    assert set(by_wid) == {w_a2_dir["wait_id"], w_a2_sub["wait_id"]}
+    granted_cid = by_wid[w_a2_dir["wait_id"]]["body"]["ended"]["claim"]["claim_id"]
+    assert by_wid[w_a2_sub["wait_id"]]["body"]["ended"]["claim"]["claim_id"] == granted_cid
+    assert by_wid[w_a2_dir["wait_id"]]["audience"]["id"] == "agent_a2"
+    assert by_wid[w_a2_sub["wait_id"]]["audience"]["id"] == "agent_a2_w"
+
+    # 3. C02 no-holder grant release: req_c waits behind req_b on file:team/dir/other.md.
+    # req_a2 releases its granted claim -> req_b is granted & staged in pending_wait_ends.
+    # Simulate crash window: task_b becomes terminal in custody BEFORE flush runs!
+    w_c_other = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_c_other", "task_id": "task_c", "on": {"type": "resource", "resource": "file:team/dir/other.md", "reason": "C edit"}},
+            agent_id="agent_c1",
+            root_task_id="root_c",
+            request_id="req_c",
+            person_ref=BOB_REF,
+        )
+    )
+    assert w_c_other["outcome"] == "ok"
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.release",
+                body={"request_id": "rel_a2_dir", "task_id": "task_a2", "claim_id": granted_cid},
+                agent_id="agent_a2",
+                root_task_id="root_a2",
+                request_id="req_a2",
+                person_ref=ALICE_REF,
+            )
+        )["outcome"]
+        == "ok"
+    )
+    # Mark task_b cancelled directly in custody table (simulating stop between grant and flush).
+    with coord.connect() as conn:
+        conn.begin_write()
+        conn.execute(
+            "UPDATE team_services_task_custody SET state = 'cancelled' WHERE team_id = ? AND task_id = ?",
+            (TEAM, "task_b"),
+        )
+        conn.commit()
+
+    outbox.published.clear()
+    caplog.clear()
+    caplog.set_level("INFO", logger="team_services.shared_work")
+    flush_c02 = await ops.flush_pending_wait_ends()
+    assert flush_c02 == {"published": 1, "released_no_holder": 1}
+    assert any("shared_work_grant_released_no_holder" in r.getMessage() for r in caplog.records)
+    assert len(outbox.published) == 1
+    assert outbox.published[0]["body"]["wait_id"] == w_c_other["wait_id"]
+    assert outbox.published[0]["body"]["ended"]["why"] == "claim_granted"
+    assert outbox.published[0]["audience"]["id"] == "agent_c1"
+
+    # 4. 2026-11-06 claim-under-own-wait holdback:
+    # req_a claims file:team/hold/a.md. req_a2 waits on file:team/hold/. req_a2 ALSO claims file:team/hold/b.md (allowed!).
+    # req_a releases file:team/hold/a.md -> req_a2's wait is HELD BACK until req_a2 releases file:team/hold/b.md!
+    clm_ha = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c_ha", "task_id": "task_a", "resources": ["file:team/hold/a.md"], "reason": "Edit a"},
+            agent_id="agent_a1",
+        )
+    )
+    assert clm_ha["outcome"] == "ok"
+    w_hold = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_hold", "task_id": "task_a2", "on": {"type": "resource", "resource": "file:team/hold/", "reason": "Take hold/"}},
+            agent_id="agent_a2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert w_hold["outcome"] == "ok"
+    clm_hb = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c_hb", "task_id": "task_a2", "resources": ["file:team/hold/b.md"], "reason": "Edit b under own wait"},
+            agent_id="agent_a2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert clm_hb["outcome"] == "ok"
+
+    outbox.published.clear()
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.release",
+                body={"request_id": "rel_ha", "task_id": "task_a", "claim_id": clm_ha["claim"]["claim_id"]},
+                agent_id="agent_a1",
+            )
+        )["outcome"]
+        == "ok"
+    )
+    assert (await ops.flush_pending_wait_ends())["published"] == 0  # Held back!
+
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.release",
+                body={"request_id": "rel_hb", "task_id": "task_a2", "claim_id": clm_hb["claim"]["claim_id"]},
+                agent_id="agent_a2",
+                root_task_id="root_a2",
+                request_id="req_a2",
+                person_ref=ALICE_REF,
+            )
+        )["outcome"]
+        == "ok"
+    )
+    assert (await ops.flush_pending_wait_ends())["published"] == 1  # Now granted!
+    assert outbox.published[0]["body"]["wait_id"] == w_hold["wait_id"]
+    assert outbox.published[0]["body"]["ended"]["why"] == "claim_granted"
+
+    # 5. C01 team-maintenance terminal root cleanup & task handback wait cancellation:
+    clm_m = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={"request_id": "c_maint", "task_id": "task_maint", "resources": ["file:team/maint.md"], "reason": "Maint"},
+            agent_id="agent_sys_1",
+            agent_type="SystemMaintenance",
+            root_task_id="root_maint",
+            request_id="req_maint",
+            person_ref=None,
+        )
+    )
+    assert clm_m["outcome"] == "ok"
+    w_m1 = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_m1", "task_id": "task_a2_w", "on": {"type": "resource", "resource": "file:team/maint.md", "reason": "W1"}},
+            agent_id="agent_a2_w",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert w_m1["outcome"] == "ok"
+    w_m2 = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_m2", "task_id": "task_c", "on": {"type": "resource", "resource": "file:team/maint.md", "reason": "W2"}},
+            agent_id="agent_c1",
+            root_task_id="root_c",
+            request_id="req_c",
+            person_ref=BOB_REF,
+        )
+    )
+    assert w_m2["outcome"] == "ok"
+
+    # Handback/move task_a2_w cancels w_m1 silently (no wait.ended), then C01 root_maint ends -> grants w_m2!
+    outbox.published.clear()
+    cancel_stats = ops.on_task_wait_ended(task_id="task_a2_w")
+    assert cancel_stats["waits_cancelled"] == 1
+    assert (await ops.flush_pending_wait_ends())["published"] == 0
+
+    end_maint = ops.on_request_ended(root_task_id="root_maint")
+    assert end_maint["claims_ended"] == 1 and end_maint["grants_made"] == 1
+    assert (await ops.flush_pending_wait_ends())["published"] == 1
+    assert outbox.published[0]["body"]["wait_id"] == w_m2["wait_id"]
+
+    # 6. Wait 35-minute limit_reached expiry via background run() wake loop + startup prepare():
+    w_req_timeout = ops.answer(
+        _make_verified(
+            kind="shared_work.wait",
+            body={"request_id": "w_req_to", "task_id": "task_a2", "on": {"type": "request", "root_task_id": "root_a"}},
+            agent_id="agent_a2",
+            root_task_id="root_a2",
+            request_id="req_a2",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert w_req_timeout["outcome"] == "ok" and w_req_timeout["holder_waiting_for_person"] is True
+
+    outbox.published.clear()
+    clock_now[0] = NOW + timedelta(minutes=36)
+    stop = asyncio.Event()
+    runner = asyncio.create_task(ops.run(stop))
+    await asyncio.sleep(0.15)
+    stop.set()
+    await runner
+
+    timeout_msgs = [p for p in outbox.published if p["body"]["wait_id"] == w_req_timeout["wait_id"]]
+    assert len(timeout_msgs) == 1
+    assert timeout_msgs[0]["body"]["ended"] == {"why": "limit_reached", "still": "waiting_for_person"}
+
+
+def test_cp6_postgres_close_request_and_concurrency_races_c10_c19_c27_c29() -> None:
+    """Real PostgreSQL 19: C27 close_request lifecycle + C29 20-iter claim race + C10/C19 20-iter delete vs claim/wait races."""
+
+    import os
+    import threading
+
+    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from storage.config import PostgresStorageSettings
+    from storage.coordination_repository import (
+        COORDINATION_LOCKS_TABLE,
+        PENDING_WAIT_ENDS_TABLE,
+        WORK_CLAIMS_TABLE,
+        WORK_CLAIM_RESOURCES_TABLE,
+        WORK_WAITS_TABLE,
+        list_pending_wait_ends,
+        resources_overlap,
+    )
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+    from storage.postgres_connection import connect_postgres
+    from storage.sql_dialect import POSTGRES
+
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is not set")
+    settings = StorageSettings(backend=STORAGE_BACKEND_POSTGRES, postgres=PostgresStorageSettings(dsn=dsn))
+
+    def _reset_pg_tables() -> None:
+        with connect_postgres(dsn) as conn:
+            conn.begin_write()
+            for tbl in (
+                PENDING_WAIT_ENDS_TABLE,
+                WORK_WAITS_TABLE,
+                RESOURCE_NOTES_TABLE,
+                WORK_CLAIM_RESOURCES_TABLE,
+                WORK_CLAIMS_TABLE,
+                COORDINATION_LOCKS_TABLE,
+                "change_requests",
+                "change_ledger",
+                "change_reviews",
+                "change_cases",
+                "change_ledger_positions",
+                "operation_outcomes",
+                "team_services_task_custody",
+                "pinned_memory_facts_active",
+                "pinned_memory_fact_events",
+            ):
+                conn.execute(f"DROP TABLE IF EXISTS {tbl} CASCADE")
+            conn.commit()
+
+    # Part A: C27 close_request lifecycle on PostgreSQL 19.
+    _reset_pg_tables()
+    _run_c27_close_request_lifecycle(settings, POSTGRES)
+
+    # Part B: C29 20-iteration Barrier(2) concurrent overlapping claims (file:team/x/ vs file:team/x/a.md).
+    _reset_pg_tables()
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+    mem_repo = create_pinned_memory_repository(settings)
+    _claim_custody_task(custody, task_id="task_a", root_task_id="root_a", holder_agent_id="agent_a1", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_b", root_task_id="root_b", holder_agent_id="agent_b1", person_ref=BOB_REF)
+    _claim_custody_task(custody, task_id="task_c", root_task_id="root_c", holder_agent_id="agent_c1", person_ref=ALICE_REF)
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, POSTGRES, team_id=TEAM, request_id="req_a", person_id=ALICE, root_task_id="root_a", now=NOW)
+        open_request(conn, POSTGRES, team_id=TEAM, request_id="req_b", person_id=BOB, root_task_id="root_b", now=NOW)
+        open_request(conn, POSTGRES, team_id=TEAM, request_id="req_c", person_id=ALICE, root_task_id="root_c", now=NOW)
+        conn.commit()
+
+    ops = SharedWorkOperations(coord, _people(), custody, clock=lambda: NOW)
+
+    for i in range(20):
+        barrier = threading.Barrier(2)
+        results: dict[str, dict[str, Any]] = {}
+        errors: list[Exception] = []
+
+        def _claim_worker(label: str, task_id: str, agent_id: str, root_id: str, req_id: str, pref: str, res_key: str) -> None:
+            try:
+                barrier.wait(timeout=10)
+                results[label] = ops.answer(
+                    _make_verified(
+                        kind="shared_work.claim",
+                        body={
+                            "request_id": f"c29_{i}_{label}",
+                            "task_id": task_id,
+                            "resources": [res_key],
+                            "reason": f"Concurrent claim {label} {i}",
+                        },
+                        agent_id=agent_id,
+                        root_task_id=root_id,
+                        request_id=req_id,
+                        person_ref=pref,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(
+            target=_claim_worker,
+            args=("a", "task_a", "agent_a1", "root_a", "req_a", ALICE_REF, f"file:team/x_{i}/"),
+        )
+        t2 = threading.Thread(
+            target=_claim_worker,
+            args=("b", "task_b", "agent_b1", "root_b", "req_b", BOB_REF, f"file:team/x_{i}/a.md"),
+        )
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+        assert not errors, f"C29 iteration {i} raised: {errors}"
+        outcomes = sorted([results["a"]["outcome"], results["b"]["outcome"]])
+        assert outcomes == ["claimed", "ok"], f"C29 iteration {i} unexpected outcomes: {results}"
+
+        # Assert active work_claim_resources rows NEVER overlap for this iteration's folder/file.
+        with coord.connect() as conn:
+            active_keys = [
+                str(r[0])
+                for r in conn.execute(
+                    f"""
+                    SELECT resource_key FROM {WORK_CLAIM_RESOURCES_TABLE}
+                    WHERE team_id = %s AND state = 'active' AND resource_key LIKE %s
+                    """,
+                    (TEAM, f"file:team/x_{i}/%"),
+                ).fetchall()
+            ]
+        for idx1 in range(len(active_keys)):
+            for idx2 in range(idx1 + 1, len(active_keys)):
+                assert not resources_overlap(active_keys[idx1], active_keys[idx2])
+
+    # Part C: C10/C19 20-iteration Barrier(2) races: real PinnedMemoryRepository delete vs shared_work.claim AND shared_work.wait!
+    from storage.change_ledger import ChangeWriter, ChangeWriterKind
+    from storage.pinned_memory_changes import MemoryWriter
+
+    live_now = datetime.now(timezone.utc)
+    ops_live = SharedWorkOperations(coord, _people(), custody, clock=lambda: live_now)
+    sys_writer = MemoryWriter(team_id=TEAM, writer=ChangeWriter(ChangeWriterKind.SYSTEM, checked=False))
+    alice_writer = MemoryWriter(
+        team_id=TEAM,
+        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_a", person_id=ALICE, checked=False),
+    )
+    bob_writer = MemoryWriter(
+        team_id=TEAM,
+        writer=ChangeWriter(ChangeWriterKind.REQUEST, request_id="req_b", person_id=BOB, checked=False),
+    )
+
+    for i in range(20):
+        created_claim = mem_repo.create_coremem(
+            team_id=TEAM,
+            fact_text=f"C19 claim race fact {i}",
+            capacity=100,
+            writer=sys_writer,
+        )
+        assert created_claim.fact is not None
+        claim_mem_id = created_claim.fact.memory_id
+        key_claim = f"record:memory_fact:coremem:{claim_mem_id}"
+        b1 = threading.Barrier(2)
+        res_claim: dict[str, Any] = {}
+        err_claim: list[Exception] = []
+
+        def _del_claim_fact() -> None:
+            try:
+                b1.wait(timeout=10)
+                mem_repo.delete_coremem(
+                    team_id=TEAM,
+                    memory_id=claim_mem_id,
+                    writer=alice_writer,
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_claim.append(exc)
+
+        def _do_claim_fact() -> None:
+            try:
+                b1.wait(timeout=10)
+                res_claim["reply"] = ops_live.answer(
+                    _make_verified(
+                        kind="shared_work.claim",
+                        body={
+                            "request_id": f"c19_clm_{i}",
+                            "task_id": "task_a",
+                            "resources": [key_claim],
+                            "reason": f"Claim fact {i}",
+                        },
+                        agent_id="agent_a1",
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_claim.append(exc)
+
+        td = threading.Thread(target=_del_claim_fact)
+        tc = threading.Thread(target=_do_claim_fact)
+        td.start()
+        tc.start()
+        td.join(timeout=15)
+        tc.join(timeout=15)
+        assert not err_claim, f"C19 claim race iteration {i} raised: {err_claim}"
+        reply_c = res_claim["reply"]
+        if reply_c["outcome"] == "ok":
+            # Claim committed before delete -> delete MUST have ended the claim!
+            with coord.connect() as conn:
+                crow = conn.execute(
+                    f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = %s AND claim_id = %s",
+                    (TEAM, reply_c["claim"]["claim_id"]),
+                ).fetchone()
+            assert crow is not None and str(crow[0]) == "ended"
+        else:
+            # Delete committed before claim -> read-only existence check MUST have refused with invalid_request!
+            assert reply_c["outcome"] == "invalid_request"
+
+        # Now test delete vs shared_work.wait (with a pre-existing claim on the fact so wait doesn't hit nothing_to_wait_for).
+        created_wait = mem_repo.create_coremem(
+            team_id=TEAM,
+            fact_text=f"C19 wait race fact {i}",
+            capacity=100,
+            writer=sys_writer,
+        )
+        assert created_wait.fact is not None
+        wait_mem_id = created_wait.fact.memory_id
+        key_wait = f"record:memory_fact:coremem:{wait_mem_id}"
+        pre_clm = ops_live.answer(
+            _make_verified(
+                kind="shared_work.claim",
+                body={
+                    "request_id": f"c19_pre_{i}",
+                    "task_id": "task_b",
+                    "resources": [key_wait],
+                    "reason": f"Pre-claim fact {i}",
+                },
+                agent_id="agent_b1",
+                root_task_id="root_b",
+                request_id="req_b",
+                person_ref=BOB_REF,
+            )
+        )
+        assert pre_clm["outcome"] == "ok"
+
+        b2 = threading.Barrier(2)
+        res_wait: dict[str, Any] = {}
+        err_wait: list[Exception] = []
+
+        def _del_wait_fact() -> None:
+            try:
+                b2.wait(timeout=10)
+                mem_repo.delete_coremem(
+                    team_id=TEAM,
+                    memory_id=wait_mem_id,
+                    writer=bob_writer,
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_wait.append(exc)
+
+        def _do_wait_fact() -> None:
+            try:
+                b2.wait(timeout=10)
+                res_wait["reply"] = ops_live.answer(
+                    _make_verified(
+                        kind="shared_work.wait",
+                        body={
+                            "request_id": f"c19_wait_{i}",
+                            "task_id": "task_c",
+                            "on": {"type": "resource", "resource": key_wait, "reason": f"Wait fact {i}"},
+                        },
+                        agent_id="agent_c1",
+                        root_task_id="root_c",
+                        request_id="req_c",
+                        person_ref=ALICE_REF,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_wait.append(exc)
+
+        td2 = threading.Thread(target=_del_wait_fact)
+        tw2 = threading.Thread(target=_do_wait_fact)
+        td2.start()
+        tw2.start()
+        td2.join(timeout=15)
+        tw2.join(timeout=15)
+        assert not err_wait, f"C19 wait race iteration {i} raised: {err_wait}"
+        reply_w = res_wait["reply"]
+        if reply_w["outcome"] == "ok":
+            # Wait committed before delete -> delete MUST have ended it with record_removed staged!
+            wid = reply_w["wait_id"]
+            with coord.connect() as conn:
+                wrow = conn.execute(
+                    f"SELECT state, ended_why FROM {WORK_WAITS_TABLE} WHERE team_id = %s AND wait_id = %s",
+                    (TEAM, wid),
+                ).fetchone()
+                pwe_map = {r.wait_id: r.ended for r in list_pending_wait_ends(conn, POSTGRES, team_id=TEAM)}
+            assert wrow is not None and (str(wrow[0]), str(wrow[1])) == ("ended", "record_removed")
+            assert pwe_map.get(wid) == {"why": "record_removed"}
+        else:
+            # Delete committed before wait -> read-only existence check MUST have refused with not_found!
+            assert reply_w["outcome"] == "not_found"
