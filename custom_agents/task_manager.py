@@ -1712,6 +1712,7 @@ class TaskManager(
         replay_admission: Any = None,
         task_id: Optional[str] = None,
         thread_changes: Any = None,
+        admission_intent_text: Optional[str] = None,
     ) -> Any:
         return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
@@ -1719,6 +1720,7 @@ class TaskManager(
             replay_admission=replay_admission,
             task_id=task_id,
             thread_changes=thread_changes,
+            admission_intent_text=admission_intent_text,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -2706,18 +2708,38 @@ class TaskManager(
         )
 
     def enqueue_task(self, task_id: str, *, front: bool = False) -> bool:
-        """Ensure a runnable locally executable task is present in the queue."""
+        """Ensure a runnable locally executable task is present in the queue.
+
+        When ``front=True`` and ``task_id`` is already queued behind other items,
+        moves it to index 0 atomically and persists the reordered queue (C34).
+        """
         from custom_agents.task_queue_safety import is_ready
 
         if not is_ready(self, task_id):
             return False
         if task_id in self.task_state.task_queue:
+            if not front or self.task_state.task_queue[0] == task_id:
+                return True
+            previous = deque(self.task_state.task_queue)
+            filtered = deque(item for item in previous if item != task_id)
+            filtered.appendleft(task_id)
+            self.task_state.task_queue = filtered
+            try:
+                self._persist_runtime_state(task_id=task_id)
+            except Exception:
+                self.task_state.task_queue = previous
+                raise
             return True
+        previous = deque(self.task_state.task_queue)
         if front:
             self.task_state.task_queue.appendleft(task_id)
         else:
             self.task_state.task_queue.append(task_id)
-        self._persist_runtime_state(task_id=task_id)
+        try:
+            self._persist_runtime_state(task_id=task_id)
+        except Exception:
+            self.task_state.task_queue = previous
+            raise
         return True
 
     def is_waiting_on_task_query(self, parent_task_id: str) -> bool:
@@ -2980,6 +3002,7 @@ class TaskManager(
         custody_window: Optional[Mapping[str, Any]] = None,
         thread_record: Any = None,
         received_request_attachments: Any = None,
+        request_intent_text: Optional[str] = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -3056,6 +3079,7 @@ class TaskManager(
                 replay_admission=replay_admission,
                 task_id=task.task_id,
                 thread_changes=admission_thread_changes,
+                admission_intent_text=request_intent_text,
             )
             if _replay_status_out is not None:
                 _replay_status_out.append(replay_status)
@@ -4601,6 +4625,7 @@ def admit_task_with_replay(
     custody_window: Optional[Mapping[str, Any]] = None,
     thread_record: Any = None,
     received_request_attachments: Any = None,
+    request_intent_text: Optional[str] = None,
 ) -> tuple[bool, Any]:
     """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
 
@@ -4625,5 +4650,6 @@ def admit_task_with_replay(
         custody_window=custody_window,
         thread_record=thread_record,
         received_request_attachments=received_request_attachments,
+        request_intent_text=request_intent_text,
     )
     return admitted, (box[-1] if box else None)

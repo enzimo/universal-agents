@@ -369,8 +369,13 @@ def _noop_steering_hold_timed_out(_task_id: Optional[str]) -> bool:
     return False
 
 
-def _noop_lead_steering_context(_task_id: Optional[str]) -> Optional[str]:
+async def _noop_async_optional_context(task_id: Optional[str]) -> Optional[str]:
+    _ = task_id
     return None
+
+
+class BuildTurnContextOperation(Protocol):
+    async def __call__(self, task_id: Optional[str]) -> Optional[str]: ...
 
 
 async def _noop_wait_for_steering_hold(
@@ -435,8 +440,11 @@ class TurnRuntimeEffects:
     wait_for_steering_hold_before_commit: WaitForSteeringHoldBeforeCommitOperation = (
         _noop_wait_for_steering_hold
     )
-    build_lead_steering_context: Callable[[Optional[str]], Optional[str]] = (
-        _noop_lead_steering_context
+    build_lead_steering_context: BuildTurnContextOperation = (
+        _noop_async_optional_context
+    )
+    build_worker_intent_context: BuildTurnContextOperation = (
+        _noop_async_optional_context
     )
 
 

@@ -1527,7 +1527,7 @@ async def apply_protocol1_task_steer(
         if bool(getattr(agent, "is_team_lead", False)) and decoded.person_steering_id:
             from custom_agents.lead_steering_runtime import request_priority_steering_turn
 
-            request_priority_steering_turn(
+            await request_priority_steering_turn(
                 agent,
                 task_id,
                 reason="team_services_lead_wake",
@@ -1921,54 +1921,65 @@ class Protocol1ControlCoordinator:
                 )
                 from custom_agents.worker_steering_hold import get_worker_hold_registry
 
+                # C33: Record the stop reason BEFORE waking any steering-hold commit wait so a
+                # self-cancelled turn entering handle_interrupted_turn observes the real reason
+                # and suppresses duplicate replies (send_response=stop_reason is None).
+                stop_reasons = getattr(agent, "_stop_reasons_by_task_id", None)
+                if isinstance(stop_reasons, dict):
+                    stop_reasons[decoded.task_id] = reason
+
                 # C09: Wake any safe-point steering hold wait immediately before stopping the task.
                 get_worker_hold_registry(agent).mark_stopped(decoded.task_id)
 
-                if awaiting_custody:
-                    reply_target, reply_id = _reply_target_for_unconfirmed_stop(coordinator, task_info, row)
-                    info_seq = int(getattr(task_info, "custody_sequence", 0) or 0)
-                    info_token = int(getattr(task_info, "custody_token", 0) or 0)
-                    if coordinator is not None:
-                        coordinator.record_unconfirmed_stop(
-                            decoded.task_id,
-                            reply_target=reply_target,
-                            reply_id=reply_id,
-                            sequence=info_seq if info_seq > 0 else None,
-                            custody_token=info_token,
+                try:
+                    if awaiting_custody:
+                        reply_target, reply_id = _reply_target_for_unconfirmed_stop(coordinator, task_info, row)
+                        info_seq = int(getattr(task_info, "custody_sequence", 0) or 0)
+                        info_token = int(getattr(task_info, "custody_token", 0) or 0)
+                        if coordinator is not None:
+                            coordinator.record_unconfirmed_stop(
+                                decoded.task_id,
+                                reply_target=reply_target,
+                                reply_id=reply_id,
+                                sequence=info_seq if info_seq > 0 else None,
+                                custody_token=info_token,
+                            )
+                        await stop_task_execution(
+                            agent,
+                            task_info=task_info,
+                            reason=reason,
+                            cascade_to_subtasks=decoded.cascade_to_subtasks,
+                            command_id=decoded.stop_id,
+                            send_response=False,
                         )
+                        sent = False
+                        if row_confirmed_to_self:
+                            sent = await send_compensating_cancelled_result(
+                                agent,
+                                row=row,
+                                task_id=decoded.task_id,
+                                reason=reason,
+                                agent_id=self._agent_id,
+                                logger=self._logger,
+                            )
+                        self.record_task_stopped(decoded.task_id, response_sent=sent)
+                        return "stopped_unconfirmed"
+
+                    if coordinator is not None:
+                        coordinator.record_task_closed(decoded.task_id)
                     await stop_task_execution(
                         agent,
                         task_info=task_info,
                         reason=reason,
                         cascade_to_subtasks=decoded.cascade_to_subtasks,
                         command_id=decoded.stop_id,
-                        send_response=False,
+                        send_response=True,
                     )
-                    sent = False
-                    if row_confirmed_to_self:
-                        sent = await send_compensating_cancelled_result(
-                            agent,
-                            row=row,
-                            task_id=decoded.task_id,
-                            reason=reason,
-                            agent_id=self._agent_id,
-                            logger=self._logger,
-                        )
-                    self.record_task_stopped(decoded.task_id, response_sent=sent)
-                    return "stopped_unconfirmed"
-
-                if coordinator is not None:
-                    coordinator.record_task_closed(decoded.task_id)
-                await stop_task_execution(
-                    agent,
-                    task_info=task_info,
-                    reason=reason,
-                    cascade_to_subtasks=decoded.cascade_to_subtasks,
-                    command_id=decoded.stop_id,
-                    send_response=True,
-                )
-                self.record_task_stopped(decoded.task_id, response_sent=True)
-                return "stopped"
+                    self.record_task_stopped(decoded.task_id, response_sent=True)
+                    return "stopped"
+                finally:
+                    if isinstance(stop_reasons, dict):
+                        stop_reasons.pop(decoded.task_id, None)
 
             archived = await _run_tm_op(
                 agent.task_manager,
@@ -2265,22 +2276,24 @@ class Protocol1ControlCoordinator:
         resolved_owner_tid: Optional[str] = decoded.task_id
         resolved_root_tid: Optional[str] = None
         resolved_person_ref: Optional[str] = None
-        if decoded.task_id and hasattr(repo, "get_work_ledger_task"):
+        work_ledger: Optional[WorkLedger] = None
+        if hasattr(repo, "get_work_ledger_task"):
             work_ledger = WorkLedger(
                 repository=repo,
                 team_id=team_id,
                 owner_agent_id=self._agent_id,
                 logger=self._logger,
             )
-            resolved_owner_tid = await asyncio.to_thread(
-                work_ledger.resolve_owner_task_id,
-                decoded.task_id,
-            )
-            if resolved_owner_tid:
-                owner_row = await asyncio.to_thread(work_ledger.get_task, resolved_owner_tid)
-                if owner_row is not None:
-                    resolved_root_tid = owner_row.root_task_id
-                    resolved_person_ref = owner_row.person_ref
+            if decoded.task_id:
+                resolved_owner_tid = await asyncio.to_thread(
+                    work_ledger.resolve_owner_task_id,
+                    decoded.task_id,
+                )
+                if resolved_owner_tid:
+                    owner_row = await asyncio.to_thread(work_ledger.get_task, resolved_owner_tid)
+                    if owner_row is not None:
+                        resolved_root_tid = owner_row.root_task_id
+                        resolved_person_ref = owner_row.person_ref
         changes = build_ledger_effect_changes(
             "ledger.fact",
             decoded.body,
@@ -2289,12 +2302,63 @@ class Protocol1ControlCoordinator:
             root_task_id=resolved_root_tid,
             person_ref=resolved_person_ref,
         )
+        thread_changes_for_fact: Any = None
+        if decoded.fact_type == "intent_changed":
+            # C06: Update BOTH WorkLedger (every local task belonging to root_task_id — root
+            # on lead and subtasks on workers) AND ThreadRecordStore.intent_version in the
+            # same replay transaction.
+            from dataclasses import replace as dc_replace
+            from storage.thread_record_sql import ThreadIntentVersionUpdate, ThreadRecordChanges
+            from storage.work_ledger_sql import WorkLedgerTaskUpsert
+
+            raw_fact = decoded.body.get("fact") if isinstance(decoded.body, Mapping) else None
+            fact_map = raw_fact if isinstance(raw_fact, Mapping) else {}
+            intent_root_tid = (
+                str(fact_map.get("root_task_id") or resolved_root_tid or decoded.task_id or "").strip()
+            )
+            intent_ver = max(0, int(fact_map.get("version") or 0))
+            intent_txt = str(fact_map.get("text") or "").strip()[:2000] or None
+            if intent_root_tid:
+                thread_changes_for_fact = ThreadRecordChanges(
+                    intent_version_updates=(
+                        ThreadIntentVersionUpdate(
+                            root_task_id=intent_root_tid,
+                            intent_version=intent_ver,
+                        ),
+                    )
+                )
+                if work_ledger is not None:
+                    local_tasks = await asyncio.to_thread(work_ledger.list_tasks, open_only=False)
+                    existing_upsert_ids = {u.task_id for u in changes.task_upserts}
+                    extra_upserts = list(changes.task_upserts)
+                    for t_row in local_tasks:
+                        if (
+                            t_row.task_id == intent_root_tid or t_row.root_task_id == intent_root_tid
+                        ) and t_row.task_id not in existing_upsert_ids:
+                            extra_upserts.append(
+                                WorkLedgerTaskUpsert(
+                                    task_id=t_row.task_id,
+                                    root_task_id=t_row.root_task_id,
+                                    person_ref=t_row.person_ref,
+                                    state=None,
+                                    intent_version=intent_ver,
+                                    intent_text=intent_txt,
+                                )
+                            )
+                            existing_upsert_ids.add(t_row.task_id)
+                    if len(extra_upserts) != len(changes.task_upserts):
+                        changes = dc_replace(changes, task_upserts=tuple(extra_upserts))
+        commit_kwargs: dict[str, Any] = {
+            "team_id": team_id,
+            "owner_agent_id": self._agent_id,
+            "replay_admission": replay_admission,
+            "work_ledger_changes": changes,
+        }
+        if thread_changes_for_fact is not None:
+            commit_kwargs["thread_changes"] = thread_changes_for_fact
         status = await asyncio.to_thread(
             repo.commit_protocol1_replay_with_thread_changes,
-            team_id=team_id,
-            owner_agent_id=self._agent_id,
-            replay_admission=replay_admission,
-            work_ledger_changes=changes,
+            **commit_kwargs,
         )
         self._logger.debug(
             "Recorded ledger.fact into WorkLedger without waking model. "

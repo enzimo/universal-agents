@@ -844,11 +844,21 @@ class ThreadAuthorityUpdate:
 
 
 @dataclass(frozen=True)
+class ThreadIntentVersionUpdate:
+    """Monotonic ``intent_version`` bump for all local thread records belonging to ``root_task_id`` (C06)."""
+
+    root_task_id: str
+    intent_version: int
+    updated_at: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class ThreadRecordChanges:
     """Batched thread-record mutations applied atomically inside a snapshot or replay transaction (C12)."""
 
     upsert_records: tuple[TaskThreadRecordRow, ...] = ()
     authority_updates: tuple[ThreadAuthorityUpdate, ...] = ()
+    intent_version_updates: tuple[ThreadIntentVersionUpdate, ...] = ()
     upsert_delegations: tuple[TaskThreadDelegationRow, ...] = ()
     holder_updates: tuple[ThreadDelegationHolderUpdate, ...] = ()
     close_delegations: tuple[tuple[str, Optional[str]], ...] = ()
@@ -861,6 +871,7 @@ class ThreadRecordChanges:
         return not (
             self.upsert_records
             or self.authority_updates
+            or self.intent_version_updates
             or self.upsert_delegations
             or self.holder_updates
             or self.close_delegations
@@ -869,6 +880,43 @@ class ThreadRecordChanges:
             or self.close_records
             or self.delete_task_ids
         )
+
+
+def update_thread_record_intent_version_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    update: ThreadIntentVersionUpdate,
+) -> int:
+    """Monotonically advance ``intent_version`` on all local thread records for ``root_task_id`` (C06)."""
+
+    b = dialect.bind
+    ts = _utc_now_iso(update.updated_at)
+    new_ver = max(0, int(update.intent_version))
+    cursor = conn.execute(
+        f"""
+        UPDATE agent_task_thread_records
+        SET intent_version = CASE
+                WHEN {b} > intent_version THEN {b}
+                ELSE intent_version
+            END,
+            updated_at = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b}
+          AND (task_id = {b} OR root_task_id = {b})
+        """,
+        (
+            new_ver,
+            new_ver,
+            ts,
+            team_id,
+            owner_agent_id,
+            update.root_task_id,
+            update.root_task_id,
+        ),
+    )
+    return int(getattr(cursor, "rowcount", 0) or 0)
 
 
 def update_thread_record_authority_on_conn(
@@ -994,6 +1042,14 @@ def apply_thread_record_changes_on_conn(
                 team_id=team_id,
                 owner_agent_id=owner_agent_id,
                 update=auth_update,
+            )
+        for iv_update in changes.intent_version_updates:
+            update_thread_record_intent_version_on_conn(
+                conn,
+                dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                update=iv_update,
             )
     for delegation in changes.upsert_delegations:
         upsert_thread_delegation_on_conn(conn, dialect, delegation)

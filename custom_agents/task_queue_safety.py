@@ -52,7 +52,12 @@ def remove_queue_entry(manager: Any, task_id: str) -> None:
 
 
 def enqueue_priority_task(manager: Any, task_id: str) -> bool:
-    """Place ``task_id`` at the front of ``task_queue`` without duplicating it (Phase 4 Step 5)."""
+    """Place ``task_id`` at the front of ``task_queue`` without duplicating it (Phase 4 Step 5, C34).
+
+    Delegates to ``TaskManager.enqueue_task(..., front=True)`` when available on a real
+    ``TaskManager`` (preserving its persistence boundary), and performs an atomic deque
+    front-promotion with rollback for lightweight task-manager fakes.
+    """
 
     if not is_ready(manager, task_id):
         return False
@@ -62,7 +67,12 @@ def enqueue_priority_task(manager: Any, task_id: str) -> bool:
     filtered.appendleft(task_id)
     manager.task_state.task_queue = filtered
     try:
-        manager._persist_runtime_state()
+        persist = getattr(manager, "_persist_runtime_state", None)
+        if callable(persist):
+            try:
+                persist(task_id=task_id)
+            except TypeError:
+                persist()
     except Exception:
         manager.task_state.task_queue = previous
         raise

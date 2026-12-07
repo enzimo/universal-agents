@@ -1225,6 +1225,15 @@ def upsert_ledger_task_on_conn(
             if spec.intent_version is not None
             else existing.intent_version
         )
+        # Never regress intent_text if an out-of-order older intent_version arrives.
+        effective_intent_text = (
+            None
+            if (
+                spec.intent_version is not None
+                and int(spec.intent_version) < existing.intent_version
+            )
+            else spec.intent_text
+        )
         reopening_closed_task = (
             not existing.is_open
             and spec.state is not None
@@ -1262,7 +1271,7 @@ def upsert_ledger_task_on_conn(
                 spec.person_ref,
                 spec.state,
                 intent_version,
-                spec.intent_text,
+                effective_intent_text,
                 spec.deadline_at,
                 spec.deadline_rule,
                 _json_dumps(dict(spec.plan_ref)) if spec.plan_ref is not None else None,

@@ -5376,6 +5376,7 @@ class UniversalAgent(BaseModel):
                     is_steering_hold_timed_out_locally=self._is_steering_hold_timed_out_locally,
                     wait_for_steering_hold_before_commit=self._wait_for_steering_hold_before_commit,
                     build_lead_steering_context=self._build_lead_steering_context,
+                    build_worker_intent_context=self._build_worker_intent_context,
                 ),
             )
         return self._llm_turn_executor
@@ -5393,17 +5394,20 @@ class UniversalAgent(BaseModel):
         from custom_agents.worker_steering_hold import mark_turn_ended_and_flush_safe_point
 
         mark_turn_ended_and_flush_safe_point(self, task_id)
-        if self.is_team_lead:
-            from custom_agents.lead_steering_runtime import handle_post_steering_turn_check
 
-            handle_post_steering_turn_check(self, task_id)
-
-    def _build_lead_steering_context(self, task_id: Optional[str]) -> Optional[str]:
+    async def _build_lead_steering_context(self, task_id: Optional[str]) -> Optional[str]:
         if not task_id or not self.is_team_lead:
             return None
         from custom_agents.lead_steering_runtime import build_turn_steering_instruction
 
-        return build_turn_steering_instruction(self, task_id)
+        return await build_turn_steering_instruction(self, task_id)
+
+    async def _build_worker_intent_context(self, task_id: Optional[str]) -> Optional[str]:
+        if not task_id or self.is_team_lead:
+            return None
+        from custom_agents.lead_steering_runtime import build_turn_worker_intent_instruction
+
+        return await build_turn_worker_intent_instruction(self, task_id)
 
     def _is_steering_hold_timed_out_locally(self, task_id: Optional[str]) -> bool:
         if not task_id:

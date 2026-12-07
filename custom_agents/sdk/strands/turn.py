@@ -2571,11 +2571,16 @@ class LLMTurnExecutor:
             turn.runtime_instruction_parts.append(
                 f"Runtime steering hold notice: {HOLD_ENDED_WITHOUT_WORD_NOTE}"
             )
-        lead_steering_context = self.effects.build_lead_steering_context(
+        lead_steering_context = await self.effects.build_lead_steering_context(
             turn.active_task_id
         )
         if lead_steering_context:
             turn.runtime_instruction_parts.append(lead_steering_context)
+        worker_intent_context = await self.effects.build_worker_intent_context(
+            turn.active_task_id
+        )
+        if worker_intent_context:
+            turn.runtime_instruction_parts.append(worker_intent_context)
         if turn.partial_finalization_requested:
             turn.runtime_instruction_parts.append(
                 "Runtime partial-result instruction: the requester asked for the best partial result(s) now. Use existing evidence and task history; avoid broad new research or exploratory tool use. Return the clearest useful partial answer you can."

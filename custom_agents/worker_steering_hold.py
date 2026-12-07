@@ -325,8 +325,21 @@ class WorkerHoldRegistry:
         self._progress_sequences: dict[str, int] = {}
         self._last_steering_seen: dict[str, str] = {}
         self._deadline_handles: dict[str, list[asyncio.TimerHandle]] = {}
+        self._background_tasks: set[asyncio.Task[Any]] = set()
         self._sync_waiters: dict[str, set[threading.Event]] = {}
         self._async_waiters: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+
+    def track_background_task(self, task: asyncio.Task[Any]) -> None:
+        """Hold a strong reference to a fire-and-forget hold task until it completes (C37)."""
+
+        with self._lock:
+            self._background_tasks.add(task)
+
+        def _discard(done_task: asyncio.Task[Any]) -> None:
+            with self._lock:
+                self._background_tasks.discard(done_task)
+
+        task.add_done_callback(_discard)
 
     def _cancel_deadline_handles_locked(self, task_id: str) -> None:
         handles = self._deadline_handles.pop(task_id, None)
@@ -1166,6 +1179,9 @@ def attach_hold_registry_to_task_manager(agent: Any) -> WorkerHoldRegistry:
 
             def _on_task_terminal(task_id: str, _state: Any, _timestamp: str) -> None:
                 registry.clear_all_for_task(task_id)
+                lead_coord = getattr(agent, "_lead_steering_coordinator", None)
+                if lead_coord is not None and callable(getattr(lead_coord, "clear_for_root", None)):
+                    lead_coord.clear_for_root(task_id)
 
             with contextlib.suppress(Exception):
                 setattr(manager, "_worker_hold_terminal_callback", _on_task_terminal)
@@ -1287,25 +1303,35 @@ def mark_turn_ended_and_flush_safe_point(
         return
 
     async def _flush() -> None:
-        manager = getattr(agent, "task_manager", None)
-        task_info = (
-            await _run_tm_op(manager, manager.get_task_info, task_id)
-            if manager is not None and callable(getattr(manager, "get_task_info", None))
-            else None
-        )
-        if task_info is None:
-            return
-        for session in registry.sessions_needing_safe_point_account(task_id):
-            await send_worker_task_account_best_effort(
-                agent,
-                task_info=task_info,
-                session=session,
-                stage_type="safe_point",
-                note="Turn finished committing; paused at safe point until steering or release arrives.",
-                logger=logger,
+        try:
+            manager = getattr(agent, "task_manager", None)
+            task_info = (
+                await _run_tm_op(manager, manager.get_task_info, task_id)
+                if manager is not None and callable(getattr(manager, "get_task_info", None))
+                else None
+            )
+            if task_info is None:
+                return
+            for session in registry.sessions_needing_safe_point_account(task_id):
+                await send_worker_task_account_best_effort(
+                    agent,
+                    task_info=task_info,
+                    session=session,
+                    stage_type="safe_point",
+                    note="Turn finished committing; paused at safe point until steering or release arrives.",
+                    logger=logger,
+                )
+        except Exception:  # noqa: BLE001 - best-effort trailing safe-point account
+            logger.warning(
+                "Could not flush trailing safe_point task.account after turn ended (C37). "
+                "event=steering_safe_point_flush_failed agent_id=%s task_id=%s",
+                getattr(agent, "id", "-"),
+                task_id,
+                exc_info=True,
             )
 
-    loop.create_task(_flush())
+    flush_task = loop.create_task(_flush())
+    registry.track_background_task(flush_task)
 
 
 class WorkerSteeringHoldPlugin:

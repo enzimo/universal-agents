@@ -28,7 +28,6 @@ from custom_agents.protocol1_control_work import (
     build_task_stop_body,
     decode_task_steer,
     decode_task_stop,
-    deterministic_steer_id,
     deterministic_stop_id,
 )
 from custom_agents.protocol1_custody_runtime import verify_requester_task_result_holder
@@ -1178,8 +1177,9 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
 def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operational_works(
     tmp_path: Path,
 ) -> None:
-    """A2: _forward_proactive_guidance_to_pending_subtasks sends signed task.steer (zero legacy TaskSteering
-    to workers), while gateway->lead .operational TaskSteering + STATUS reply stays intact."""
+    """Phase 4 Step 5 (A6): apply_person_task_steer saves guidance on the lead's root task
+    and sends ZERO direct worker auto-forwards (workers are held by team_services and
+    steered only via the lead's decide_steering decision)."""
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)
@@ -1250,20 +1250,12 @@ def test_forward_proactive_guidance_uses_protocol1_task_steer_and_step8_operatio
         # (1) Zero legacy team_comms sends (status replies no longer go over legacy team_comms).
         assert lead.team_comms.send_message.await_count == 0
 
-        # (2) Lead->worker forwarding went EXCLUSIVELY as signed protocol 1 task.steer on work.control.worker_1!
-        assert len(env["js"].published) == 1
-        subj, raw, _hdrs = env["js"].published[0]
-        assert subj.endswith(".work.control.worker_1") or ".work.control.worker_1." in subj
-        frame = json.loads(raw.decode("utf-8"))
-        assert frame["kind"] == "task.steer"
-        assert frame["body"]["task_id"] == "sub_1"
-        assert frame["body"]["steer_id"] == deterministic_steer_id("gw_key_1", task_id="sub_1")
-        assert frame["body"]["action"] == {
-            "type": "guidance",
-            "source": "person_as_is",
-            "text": "Switch to metric units",
-        }
-        assert frame["body"]["person_steering_id"] == "gw_key_1"
+        # (2) Phase 4 Step 5 A6: the 0.9.5 blind auto-forward bypass is deleted — zero direct
+        # task.steer frames are published by the lead during apply_person_task_steer.
+        assert env["js"].published == []
+        assert [item.guidance_text for item in lead._pending_proactive_task_steering["root_1"]] == [
+            "Switch to metric units"
+        ]
 
     asyncio.run(_run())
 

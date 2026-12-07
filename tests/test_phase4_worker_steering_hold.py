@@ -36,6 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from strands.hooks import (
@@ -410,7 +411,8 @@ async def test_a3_hold_during_active_model_call_emits_only_immediate_then_pauses
         wait_for_steering_hold_before_commit=lambda tid, **kw: wait_for_steering_hold_before_commit(
             worker, tid, poll_stop=kw.get("poll_stop")
         ),
-        build_lead_steering_context=lambda _tid: None,
+        build_lead_steering_context=AsyncMock(return_value=None),
+        build_worker_intent_context=AsyncMock(return_value=None),
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
@@ -1529,7 +1531,8 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
             wait_for_steering_hold_before_commit=lambda tid, **kw: wait_for_steering_hold_before_commit(
                 worker, tid, poll_stop=kw.get("poll_stop")
             ),
-            build_lead_steering_context=lambda _tid: None,
+            build_lead_steering_context=AsyncMock(return_value=None),
+            build_worker_intent_context=AsyncMock(return_value=None),
         )
         tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
         tasks_ops.update(
@@ -1712,3 +1715,280 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
         await asyncio.sleep(0.02)
     assert [a["stage_type"] for a in bridge2.accounts] == ["immediate", "safe_point"]
     assert "Turn finished committing" in bridge2.accounts[1]["note"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("awaiting_custody", [False, True], ids=["confirmed", "awaiting_custody"])
+async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_commit_held_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    awaiting_custody: bool,
+) -> None:
+    """C33: Real handle_task_stop -> stop_task_execution + handle_interrupted_turn -> cancel_task_tree_locally
+    on a turn waiting at the steering-hold commit barrier preserves the stop's own reason, never duplicates
+    replies (and sends zero premature replies on awaiting_custody), executes zero outbox commits, and leaves
+    no unconsumed entry in agent._stop_reasons_by_task_id."""
+
+    from custom_agents.control_runtime import cancel_task_tree_locally, handle_interrupted_turn
+    from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor
+    from custom_agents.sdk.strands.turn_ports import (
+        TurnRuntimeEffects,
+        TurnRuntimeSettings,
+        TurnTaskOperations,
+    )
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.worker_steering_hold import (
+        attach_hold_registry_to_task_manager,
+        mark_turn_ended_and_flush_safe_point,
+        wait_for_steering_hold_before_commit,
+    )
+    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_ROLE
+    from dataclasses import fields
+
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    clock = _MutableClock(now)
+    bridge = _SpyBridge(clock=clock)
+    tm = TaskManager(
+        storage_settings=StorageSettings(
+            backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / f"c33_{awaiting_custody}.db"))
+        )
+    )
+    tm.set_owner_identity("worker_1", "Researcher-1", TEAM, "Researcher")
+    assert tm.add_task(
+        Task(
+            task_id="sub_c33",
+            parent_task_id="root_c33",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Do research",
+        ),
+        MessageHeader(from_agent_id="lead_1", to_agent_id="worker_1"),
+        MessageMeta(msg_correlation_id="corr_c33", root_task_id="root_c33"),
+        owner_person_id="person_1",
+        protocol1_custody=True,
+        awaiting_custody=awaiting_custody,
+        protocol1_root_task_id="root_c33",
+        protocol1_origin="delegation",
+    )
+    tm.update_main_task_state("sub_c33", ProgressState.IN_PROGRESS, format_timestamp(now))
+    sub_info = tm.get_task_info("sub_c33")
+    assert sub_info is not None
+
+    cancel_replies: list[dict[str, Any]] = []
+    cancel_invocations: list[dict[str, Any]] = []
+
+    async def _record_cancel_reply(_agent: Any, task: Any, _hdr: Any, _meta: Any, reason: str, **_kw: Any) -> None:
+        cancel_replies.append({"task_id": task.task_id, "reason": reason})
+
+    monkeypatch.setattr("custom_agents.control_runtime.send_task_cancel_response", _record_cancel_reply)
+
+    worker = SimpleNamespace(
+        id="worker_1",
+        name="Researcher-1",
+        team_id=TEAM,
+        is_team_lead=False,
+        mid_turn_steering={"enabled": True},
+        task_manager=tm,
+        _protocol1_work_bridge=bridge,
+        _pending_proactive_task_steering={},
+        _processed_task_steering_ids=set(),
+        _interrupted_turn_sessions={},
+        _pending_interrupt_responses={},
+        _stop_reasons_by_task_id={},
+        _active_task_works={},
+        _running_turns={},
+        _logger=logging.getLogger("test.c33"),
+    )
+
+    def _consume_stop_reason(tid: str) -> Optional[str]:
+        return worker._stop_reasons_by_task_id.pop(tid, None)
+
+    async def _cancel_tree_locally(**kwargs: Any) -> Any:
+        cancel_invocations.append(
+            {
+                "reason": kwargs["reason"],
+                "send_response": kwargs.get("send_response", True),
+            }
+        )
+        return await cancel_task_tree_locally(worker, **kwargs)
+
+    worker._consume_stop_reason = _consume_stop_reason
+    worker._cancel_task_tree_locally = _cancel_tree_locally
+    worker._finalize_conversation_turn = AsyncMock(return_value=None)
+    worker._discard_task_steering_memory = lambda **_kw: False
+    worker._refresh_self_agent_state = AsyncMock(return_value=None)
+
+    registry = attach_hold_registry_to_task_manager(worker)
+    registry.apply_hold(
+        task_id="sub_c33",
+        steer_id="hold:ps_c33:sub_c33",
+        person_steering_id="ps_c33",
+        issued_at=now,
+        expires_at=now + timedelta(seconds=60),
+    )
+
+    outbox_calls: list[Any] = []
+    entered_commit_wait = asyncio.Event()
+
+    async def _wait_hook(tid: Optional[str], **kw: Any) -> str:
+        entered_commit_wait.set()
+        return await wait_for_steering_hold_before_commit(worker, tid, poll_stop=kw.get("poll_stop"))
+
+    from custom_agents.context_engine import AssembledContext
+
+    _bind_async = getattr(_turn_boundary_helpers, "bind_async_operations")
+    decision_c33 = StructuredAgentTurnDecision(
+        actions=[
+            TaskResponseAction(
+                task=StructuredTaskPayload(
+                    task_type=MessageMetaType.RESPONSE,
+                    answer="Should not commit",
+                )
+            )
+        ]
+    )
+
+    async def _invoke(_prompt: Any, **_kw: Any) -> Any:
+        return SimpleNamespace(structured_output=decision_c33, message={"content": [{"text": "done"}]})
+
+    async def _publish_outbox(**_kw: Any) -> Task:
+        outbox_calls.append(True)
+        return Task(task_id="sub_c33", task_type=MessageMetaType.RESPONSE, answer="should_not_commit")
+
+    def _unexpected(name: str):
+        def _fail(*_a: Any, **_kw: Any) -> Any:
+            raise AssertionError(f"Unexpected call to {name}")
+        return _fail
+
+    effects: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnRuntimeEffects)}
+    effects.update(
+        refresh_runtime_llm_selection=lambda: None,
+        history_task_id_for_content=lambda c: getattr(c, "task_id", None),
+        set_active_execution_context=lambda tid: ToolStop(agent_id="worker_1", task_id=tid),
+        create_context_engine=lambda: None,
+        select_turn_model=lambda _tid: None,
+        clear_active_execution_context=lambda: None,
+        ensure_fresh_strands_agent_for_new_turn=lambda **_kw: False,
+        reset_llm_conversation=lambda: None,
+        refresh_skills_plugins=lambda: None,
+        resolved_max_tool_calls_per_task=lambda: None,
+        consume_pending_proactive_guidance_message=AsyncMock(return_value=None),
+        raise_if_stop_requested=lambda tid: UniversalAgent._raise_if_stop_requested(worker, tid),
+        transform_result=lambda _c, res: res,
+        record_tool_result_budget_events=lambda **_kw: None,
+        record_model_invocation_success=lambda **_kw: None,
+        turn_decision_from_structured_output=lambda output: output,
+        execute_turn_decision_outbox=_publish_outbox,
+        emit_activity_event=lambda **_kw: None,
+        mark_steering_turn_active=lambda tid: registry.mark_turn_active(tid) if tid else None,
+        mark_steering_turn_ended=lambda tid: mark_turn_ended_and_flush_safe_point(worker, tid),
+        is_steering_hold_timed_out_locally=lambda tid: registry.is_timed_out_locally(tid) if tid else False,
+        wait_for_steering_hold_before_commit=_wait_hook,
+        build_lead_steering_context=AsyncMock(return_value=None),
+        build_worker_intent_context=AsyncMock(return_value=None),
+    )
+    tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
+    tasks_ops.update(
+        runtime=tm.operations_runtime,
+        objective_work_coordinator=None,
+        is_isolated_recovery_task=lambda _tid: False,
+        is_plan_step_task=lambda _tid: False,
+        read_runtime_resume_directive=lambda _tid: None,
+        read_partial_tool_call_limit=lambda _tid: None,
+    )
+    settings = TurnRuntimeSettings(
+        id="worker_1",
+        name="Researcher-1",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        model_provider="openai",
+        model_id="test",
+        system_prompt="",
+        context_engine={"strands_state_snapshots": {"enabled": False}},
+        debug={},
+        inner_loop_context={},
+        instance_config_path=None,
+        workspace_dir=None,
+        instance_root=None,
+        is_team_lead=False,
+        llm_override_path=None,
+        litellm_api_base=None,
+        litellm_api_mode="chat_completions",
+        reasoning_effort=None,
+        reasoning_summary=None,
+        stream=False,
+        supports_image_input=False,
+        otel_enabled=False,
+        otel_enable_traces=False,
+    )
+    context_c33 = SimpleNamespace(
+        assemble=lambda request: AssembledContext(
+            sections=[],
+            prompt=request.incoming_message_json,
+            char_count=len(request.incoming_message_json),
+            estimated_tokens=10,
+            source_lengths=[],
+        ),
+        estimate_tokens=lambda text: len(text) // 4,
+        post_invocation=lambda **_kw: None,
+    )
+    executor = LLMTurnExecutor(
+        settings=lambda: settings,
+        model=lambda: cast(Any, SimpleNamespace(invoke_async=_invoke, messages=[])),
+        context=lambda: cast(Any, context_c33),
+        debug_dump=lambda: None,
+        logger=worker._logger,
+        tasks=TurnTaskOperations(**tasks_ops),
+        effects=TurnRuntimeEffects(**_bind_async(TurnRuntimeEffects, effects)),
+    )
+
+    async def _run_turn_host() -> None:
+        try:
+            await executor.process_llm_interaction(sub_info.task, sub_info.header, sub_info.meta)
+        except asyncio.CancelledError:
+            await handle_interrupted_turn(worker, task_id="sub_c33", task_info=sub_info)
+
+    turn_host_task = asyncio.create_task(_run_turn_host())
+    await asyncio.wait_for(entered_commit_wait.wait(), timeout=2.0)
+
+    coord = Protocol1ControlCoordinator(agent_id="worker_1", logger=worker._logger)
+    decoded_stop = DecodedTaskStop(
+        task_id="sub_c33",
+        stop_id="stop_c33",
+        reason="Lead pivoted away from this subtask.",
+        cascade_to_subtasks=True,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=now + timedelta(minutes=5),
+    )
+    verified_stop = SimpleNamespace(
+        frame=SimpleNamespace(issuer=SimpleNamespace(runtime="team-services-1", agent=None)),
+        certificate=SimpleNamespace(roles=(TEAM_SERVICES_ROLE,)),
+        authority=None,
+        session=None,
+    )
+    stop_outcome = await coord.handle_task_stop(
+        decoded_stop,
+        verified_stop,  # type: ignore[arg-type]
+        agent=worker,
+        team_custody_repo=None,
+        team_id=TEAM,
+    )
+    await asyncio.wait_for(turn_host_task, timeout=2.0)
+
+    assert outbox_calls == [], "Stopped turn must NEVER commit its turn decision outbox"
+    assert stop_outcome == ("stopped_unconfirmed" if awaiting_custody else "stopped")
+    # Every cancellation path carried the stop's real reason (never generic fallback).
+    assert cancel_invocations, "Expected handle_interrupted_turn to cancel locally"
+    assert all(c["reason"] == "Lead pivoted away from this subtask." for c in cancel_invocations)
+    assert all(c["send_response"] is False for c in cancel_invocations), (
+        "handle_interrupted_turn must suppress its own reply because stop_reason was pre-recorded"
+    )
+    if awaiting_custody:
+        assert cancel_replies == [], "awaiting_custody stop must never emit a premature reply"
+    else:
+        assert cancel_replies == [{"task_id": "sub_c33", "reason": "Lead pivoted away from this subtask."}]
+    assert "sub_c33" not in worker._stop_reasons_by_task_id

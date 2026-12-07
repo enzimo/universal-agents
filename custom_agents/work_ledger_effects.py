@@ -83,6 +83,7 @@ class LedgerEffectContext:
     sender_agent_id: Optional[str] = None
     message_id: Optional[str] = None
     asking_custody_token: Optional[int] = None
+    current_request_intent_version: Optional[int] = None
 
 
 EffectHandler = Callable[[LedgerEffectContext], WorkLedgerChanges]
@@ -640,12 +641,40 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     outcome: Mapping[str, Any] = raw_outcome if isinstance(raw_outcome, Mapping) else {}
     outcome_state = _str_opt(outcome.get("state")) or "resolved"
     label_state = "resolved" if outcome_state in ("completed", "partial") else outcome_state
+    raw_result_iv = ctx.body.get("intent_version")
+    result_intent_version = (
+        int(raw_result_iv)
+        if isinstance(raw_result_iv, int)
+        and not isinstance(raw_result_iv, bool)
+        and raw_result_iv >= 0
+        else None
+    )
+    steering_seen = _str_opt(ctx.body.get("steering_seen"))
+    current_req_iv = (
+        int(ctx.current_request_intent_version)
+        if isinstance(ctx.current_request_intent_version, int)
+        and not isinstance(ctx.current_request_intent_version, bool)
+        and ctx.current_request_intent_version >= 0
+        else None
+    )
+    is_stale_intent = bool(
+        result_intent_version is not None
+        and current_req_iv is not None
+        and result_intent_version < current_req_iv
+    )
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if child_task_id:
         metadata_patch: dict[str, Any] = {"outcome_state": outcome_state}
         if ctx.message_id:
             metadata_patch["result_message_id"] = ctx.message_id
+        if result_intent_version is not None:
+            metadata_patch["result_intent_version"] = result_intent_version
+        if steering_seen is not None:
+            metadata_patch["steering_seen"] = steering_seen
+        if is_stale_intent:
+            metadata_patch["stale_intent"] = True
+            metadata_patch["request_intent_version"] = current_req_iv
         raw_answer = outcome.get("answer")
         if isinstance(raw_answer, Mapping):
             metadata_patch["result_answer"] = dict(raw_answer)
@@ -686,6 +715,19 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         now=ctx.now,
         source=f"subtask:{child_task_id}" if child_task_id else "subtask",
     )
+    event_details: dict[str, Any] = {"child_task_id": child_task_id, "outcome_state": outcome_state}
+    if result_intent_version is not None:
+        event_details["result_intent_version"] = result_intent_version
+    if steering_seen is not None:
+        event_details["steering_seen"] = steering_seen
+    event_summary = f"Delegated task finished ({outcome_state})"
+    if is_stale_intent:
+        event_details["stale_intent"] = True
+        event_details["request_intent_version"] = current_req_iv
+        event_summary = (
+            f"Delegated task finished ({outcome_state}) "
+            f"[STALE INTENT v{result_intent_version} < current v{current_req_iv}]"
+        )
     return WorkLedgerChanges(
         label_allocations=artifact_allocs,
         label_updates=label_updates,
@@ -694,8 +736,8 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             _event(
                 ctx,
                 task_id=parent_task_id or child_task_id,
-                summary=f"Delegated task finished ({outcome_state})",
-                details={"child_task_id": child_task_id, "outcome_state": outcome_state},
+                summary=event_summary,
+                details=event_details,
             ),
         ),
     )
@@ -823,6 +865,7 @@ def build_ledger_effect_changes(
     sender_agent_id: Optional[str] = None,
     message_id: Optional[str] = None,
     asking_custody_token: Optional[int] = None,
+    current_request_intent_version: Optional[int] = None,
 ) -> WorkLedgerChanges:
     """Build ``WorkLedgerChanges`` for any Protocol 1 kind via ``KINDS[kind].ledger``."""
 
@@ -847,6 +890,7 @@ def build_ledger_effect_changes(
         sender_agent_id=sender_agent_id,
         message_id=message_id,
         asking_custody_token=asking_custody_token,
+        current_request_intent_version=current_request_intent_version,
     )
     return handler(ctx)
 

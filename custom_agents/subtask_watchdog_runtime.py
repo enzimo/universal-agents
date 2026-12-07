@@ -106,6 +106,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
             f"[{self.id}] Failed to set parent task {parent_task_id} back to IN_PROGRESS."
         )
 
+    shutdown_cancelled = False
     try:
         await self._refresh_self_agent_state()
         result = await self.process_llm_interaction(
@@ -183,6 +184,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
     except asyncio.CancelledError:
         # Runtime shutdown cancels this owner; a user stop cancels its child turn.
         if (owner := asyncio.current_task()) is not None and owner.cancelling():
+            shutdown_cancelled = True
             raise
         await handle_interrupted_turn(
             self, task_id=parent_task_id, task_info=parent_task_info
@@ -194,6 +196,10 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
         # failed the task itself, so a failover hand-off was failed too.
         await settle_failed_turn(self, parent_task_id, parent_task_info, e)
     finally:
+        if not shutdown_cancelled:
+            from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+            await maybe_run_post_steering_turn_check(self, parent_task_id)
         await self._refresh_self_agent_state()
 
 

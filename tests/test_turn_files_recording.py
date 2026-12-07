@@ -410,11 +410,10 @@ def _seed_worker_custody_and_steer_bridge(lead: Any, db_path: str, *, task_id: s
 async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
     lead, layout: InstanceLayout, tmp_path: Path, restarted: bool
 ) -> None:
-    """F12 (CONC-3): the gateway's resend carries every file the person sent, refused ones too.
+    """F12 (CONC-3) + Phase 4 Step 5 (A6): redelivering guidance keeps only the files the lead
+    kept on the root task (even after restart) and sends ZERO blind worker auto-forwards."""
 
-    The copy the lead passes on again names only the files it kept, as the first copy does. With
-    ``restarted`` the lead forgot the keys it saw, so the task's history finds the repeat.
-    """
+    from custom_agents.task_steering_runtime import kept_message_files
 
     lead.task_manager.add_subtask(
         TASK,
@@ -440,10 +439,9 @@ async def test_guidance_sent_again_counts_only_the_files_the_lead_kept(
         lead._processed_task_steering_ids.clear()
     await _send(lead, guidance)
 
-    assert [copy["guidance_text"] for copy in copies] == [
-        "Use it.\n\n1 file(s) came with this guidance; the team lead has them."
-    ] * 2
-    assert [list(copy["attachments"]) for copy in copies] == [[], []]
+    assert copies == []
+    kept = kept_message_files(lead.task_manager.get_task_info(TASK).task, "guide_twice")
+    assert [att.attachment_id for att in kept] == [page_two.attachment_id]
 
 
 # --- Answers -----------------------------------------------------------------------------------

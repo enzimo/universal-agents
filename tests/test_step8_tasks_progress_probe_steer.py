@@ -23,10 +23,9 @@ Holder (the lead):
   or becomes recovery guidance after a restart, with mid-turn steering off too; refused as
   stale when the restart fallback is off. A local wait (access request) is not answered by it.
 - Proactive guidance: files verified in ``UA1_BLOBS`` are recorded on the request's
-  conversation turn and the task's history; guidance passes on to delegated subtasks with
-  ``FORWARDED_GUIDANCE_FILES_LINE``; a duplicate passes it on again; a failed copy takes the
-  delivery again (``DeferDelivery``) until ``GUIDANCE_PASS_ON_ATTEMPTS``; mid-turn steering
-  off refuses it (``DeliveryRefused``, which the team services turn into the person notice).
+  conversation turn and the task's history; duplicates are idempotent with zero direct
+  auto-forwarding to delegated subtasks (Phase 4 Step 5 A6); mid-turn steering off
+  refuses it (``DeliveryRefused``, which the team services turn into the person notice).
 """
 
 from __future__ import annotations
@@ -49,8 +48,6 @@ from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAI
 from custom_agents.task_steering_runtime import (
     ANSWER_TAKEN_LIVE,
     ANSWER_TAKEN_RECOVERY,
-    FORWARDED_GUIDANCE_FILES_LINE,
-    GUIDANCE_PASS_ON_ATTEMPTS,
     INTERRUPT_RESPONSE_RECOVERY_EVENT,
 )
 from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
@@ -61,7 +58,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.blobs import BlobOwner
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
 from storage.access_repository import AccessRepository
@@ -753,27 +750,23 @@ def test_person_guidance_with_files_records_turn_and_is_not_an_answer_to_a_local
     asyncio.run(_run())
 
 
-def test_person_guidance_passes_on_to_subtasks_again_on_duplicates_and_retries_failed_copies(
+def test_person_guidance_saves_on_lead_without_blind_subtask_forwarding_and_dedupes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The lead passes a person's guidance on via Step 7b task.steer, with the files line, and retries failures."""
+    """Phase 4 Step 5 (A6): person guidance is recorded on the lead's root task with its files,
+    deduplicates idempotently, and never blindly auto-forwards to delegated subtasks."""
 
-    import custom_agents.delegated_work_runtime as delegated_work_runtime
     import custom_agents.task_steering_runtime as task_steering_runtime
 
     lead = _lead(tmp_path)
     info = lead.task_manager.add_task("root_f", to_named_agent_type=None)
     lead.task_manager.add_task("sub_f", parent_task_id="root_f", to_named_agent_type="Researcher")
     sent: list[dict[str, Any]] = []
-    failing = {"on": False}
 
     async def _send(_agent: Any, **kwargs: Any) -> None:
-        if failing["on"]:
-            raise RuntimeError("simulated NATS outage")
         sent.append(kwargs)
 
     monkeypatch.setattr(task_steering_runtime, "send_task_steer", _send)
-    monkeypatch.setattr(delegated_work_runtime, "current_holders", lambda _agent, _root, ids: {i: "worker_1" for i in ids})
     files = (
         {"attachment_id": "att_1", "kind": "document",
          "blob": {"sha256": "C" * 43, "size": 1, "media_type": "text/plain"}},
@@ -789,30 +782,17 @@ def test_person_guidance_passes_on_to_subtasks_again_on_duplicates_and_retries_f
             lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric.", files), keep_files=_keep
         )
         assert outcome == "guidance_applied"
-        assert len(sent) == 1
-        assert sent[0]["holder_agent_id"] == "worker_1" and sent[0]["task_id"] == "sub_f"
-        assert sent[0]["guidance_source"] == "person_as_is"
-        assert sent[0]["person_steering_id"] == "steer_f"
-        assert sent[0]["guidance_text"] == "Switch to metric.\n\n" + FORWARDED_GUIDANCE_FILES_LINE.format(count=1)
-        assert sent[0]["attachments"] == ()
+        assert sent == []
+        assert [item.guidance_text for item in lead._pending_proactive_task_steering["root_f"]] == [
+            "Switch to metric."
+        ]
 
-        # The guidance is saved in the task's history now: a duplicate only passes it on again.
+        # The guidance is saved in the task's history now: a duplicate is idempotent and sends nothing to workers.
         again = await task_steering_runtime.apply_person_task_steer(
             lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric.", files), keep_files=_keep
         )
-        assert again == "duplicate_guidance" and len(sent) == 2
-
-        # A copy that does not go out takes the delivery again, until the lead gives up.
-        failing["on"] = True
-        for _attempt in range(GUIDANCE_PASS_ON_ATTEMPTS - 1):
-            with pytest.raises(DeferDelivery):
-                await task_steering_runtime.apply_person_task_steer(
-                    lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric."),
-                    keep_files=_keep,
-                )
-        assert await task_steering_runtime.apply_person_task_steer(
-            lead, task_info=info, decoded=_person_steer("root_f", "steer_f", "Switch to metric."), keep_files=_keep
-        ) == "duplicate_guidance"
+        assert again == "duplicate_guidance"
+        assert sent == []
 
     asyncio.run(_run())
 
@@ -859,7 +839,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
         assert out1 == "guidance_applied"
         assert "root_s1" not in lead1._pending_interrupt_responses
         assert [item.steering_id for item in lead1._pending_proactive_task_steering["root_s1"]] == ["steer_s2"]
-        assert len(forwarded) == 1 and forwarded[0]["person_steering_id"] == "steer_s2"
+        assert forwarded == []
 
         # Sequence 2: Second message while an answer s1 is queued in _pending_interrupt_responses.
         lead2 = _lead(tmp_path / "s2")
@@ -1045,18 +1025,18 @@ def test_c15_deferred_pass_on_redelivery_after_root_completes_acks_cleanly(
         decoded = _person_steer("root_c15", "steer_c15", "Prioritize Europe.")
 
         async def _run() -> None:
-            # First delivery records guidance on root_c15, then defers due to failed worker pass-on.
-            with pytest.raises(DeferDelivery):
-                await coord.handle_task_steer(
-                    decoded,
-                    verified,  # type: ignore[arg-type]
-                    agent=lead,
-                    team_custody_repo=repo,
-                    team_id=TEAM,
-                    blob_store=None,
-                )
+            # First delivery records guidance on root_c15 cleanly.
+            first_outcome = await coord.handle_task_steer(
+                decoded,
+                verified,  # type: ignore[arg-type]
+                agent=lead,
+                team_custody_repo=repo,
+                team_id=TEAM,
+                blob_store=None,
+            )
+            assert first_outcome == "guidance_applied"
 
-            # During the 15s retry window, root_c15 finishes in custody AND transitions to COMPLETED.
+            # Later, root_c15 finishes in custody AND transitions to COMPLETED.
             info.state = ProgressState.COMPLETED
             done = repo.record_task_result_copy(
                 team_id=TEAM,

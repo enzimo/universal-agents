@@ -44,15 +44,28 @@ async def _resume_task_with_directive(self: Any, parent_task_info: TaskInfo, dir
             ProgressState.IN_PROGRESS,
             datetime.now(timezone.utc).isoformat(),
         )
+    shutdown_cancelled = False
     try:
         result = await self.process_llm_interaction(
             msg_content=parent_task_info.task,
             msg_header=parent_task_info.header,
             msg_meta=parent_task_info.meta,
         )
+        if isinstance(result, Task) and result.answer:
+            run = self.task_manager.operations_runtime.run
+            if (
+                not await run(self.task_manager.is_final_review_pending, parent_task_id)
+                and await run(self.task_manager.get_task_info, parent_task_id) is not None
+                and not await run(self.task_manager.has_pending_subtasks, parent_task_id)
+            ):
+                await self._complete_task_and_schedule_aar_review(
+                    parent_task_id, datetime.now(timezone.utc).isoformat()
+                )
+                self._logger.info("[%s] Task %s is now marked as COMPLETED", self.id, parent_task_id)
     except asyncio.CancelledError:
         # Runtime shutdown cancels this owner; a user stop cancels its child turn.
         if (owner := asyncio.current_task()) is not None and owner.cancelling():
+            shutdown_cancelled = True
             raise
         await handle_interrupted_turn(self, task_id=parent_task_id, task_info=parent_task_info)
         return
@@ -60,18 +73,11 @@ async def _resume_task_with_directive(self: Any, parent_task_info: TaskInfo, dir
         # The task holds the execution slot (IN_PROGRESS above); release it.
         await settle_failed_turn(self, parent_task_id, parent_task_info, exc)
         return
-    if not (isinstance(result, Task) and result.answer):
-        return
-    run = self.task_manager.operations_runtime.run
-    if (
-        not await run(self.task_manager.is_final_review_pending, parent_task_id)
-        and await run(self.task_manager.get_task_info, parent_task_id) is not None
-        and not await run(self.task_manager.has_pending_subtasks, parent_task_id)
-    ):
-        await self._complete_task_and_schedule_aar_review(
-            parent_task_id, datetime.now(timezone.utc).isoformat()
-        )
-        self._logger.info("[%s] Task %s is now marked as COMPLETED", self.id, parent_task_id)
+    finally:
+        if not shutdown_cancelled:
+            from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+            await maybe_run_post_steering_turn_check(self, parent_task_id)
 
 
 __all__ = ["resume_task_with_directive"]

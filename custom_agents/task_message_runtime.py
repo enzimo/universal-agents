@@ -1448,15 +1448,36 @@ async def _handle_task_query_for_parent(
                 now_ts,
             )
 
+        shutdown_cancelled = False
         try:
             result = await self.process_llm_interaction(
                 msg_content=parent_task_info.task,
                 msg_header=parent_task_info.header,
                 msg_meta=parent_task_info.meta,
             )
+            if (
+                isinstance(result, Task)
+                and result.answer
+                and not await self.task_manager.operations_runtime.run(
+                    self.task_manager.is_final_review_pending, parent_task_id
+                )
+            ):
+                if await self.task_manager.operations_runtime.run(
+                    self.task_manager.get_task_info, parent_task_id
+                ) is not None and not await self.task_manager.operations_runtime.run(
+                    self.task_manager.has_pending_subtasks, parent_task_id
+                ):
+                    now_ts = datetime.now(timezone.utc).isoformat()
+                    await self._complete_task_and_schedule_aar_review(
+                        parent_task_id, now_ts
+                    )
+                    self._logger.info(
+                        f"[{self.id}] Task: {parent_task_id} is now marked as COMPLETED"
+                    )
         except asyncio.CancelledError:
             # Runtime shutdown cancels this owner; a user stop cancels its child turn.
             if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                shutdown_cancelled = True
                 raise
             await handle_interrupted_turn(
                 self, task_id=parent_task_id, task_info=parent_task_info
@@ -1466,26 +1487,11 @@ async def _handle_task_query_for_parent(
             # The parent holds the execution slot (IN_PROGRESS above); release it.
             await settle_failed_turn(self, parent_task_id, parent_task_info, exc)
             return
+        finally:
+            if not shutdown_cancelled:
+                from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
 
-        if (
-            isinstance(result, Task)
-            and result.answer
-            and not await self.task_manager.operations_runtime.run(
-                self.task_manager.is_final_review_pending, parent_task_id
-            )
-        ):
-            if await self.task_manager.operations_runtime.run(
-                self.task_manager.get_task_info, parent_task_id
-            ) is not None and not await self.task_manager.operations_runtime.run(
-                self.task_manager.has_pending_subtasks, parent_task_id
-            ):
-                now_ts = datetime.now(timezone.utc).isoformat()
-                await self._complete_task_and_schedule_aar_review(
-                    parent_task_id, now_ts
-                )
-                self._logger.info(
-                    f"[{self.id}] Task: {parent_task_id} is now marked as COMPLETED"
-                )
+                await maybe_run_post_steering_turn_check(self, parent_task_id)
     else:
         self._logger.warning(
             f"[{self.id}] Received TaskQuery with unknown query_type: {task_query_msg.query_type}"
@@ -1802,6 +1808,7 @@ async def _handle_task_request(
     protocol1_origin: Optional[str] = None,
     from_pool: bool = False,
     thread_record: Any = None,
+    request_intent_text: Optional[str] = None,
 ) -> Any:
     """
     Handles a new incoming task request using the TaskManager.
@@ -1995,6 +2002,7 @@ async def _handle_task_request(
                 protocol1_origin=protocol1_origin if protocol1_custody else None,
                 thread_record=thread_record,
                 received_request_attachments=received_request_attachments,
+                request_intent_text=request_intent_text,
             )
             replay_status_box.append(status)
             return bool(added)
@@ -2013,6 +2021,7 @@ async def _handle_task_request(
             protocol1_origin=protocol1_origin if protocol1_custody else None,
             thread_record=thread_record,
             received_request_attachments=received_request_attachments,
+            request_intent_text=request_intent_text,
         )
 
     admitted = await _admit_with_custody(
@@ -2261,6 +2270,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         ):
             return False
 
+        shutdown_cancelled = False
         try:
             lanes = getattr(self, "_execution_lanes", None)
             mark_announced = getattr(lanes, "mark_announced", None)
@@ -2281,6 +2291,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         except asyncio.CancelledError:
             # Runtime shutdown cancels this owner; a user stop cancels its child turn.
             if (owner := asyncio.current_task()) is not None and owner.cancelling():
+                shutdown_cancelled = True
                 raise
             await handle_interrupted_turn(
                 self, task_id=next_task_id, task_info=task_info
@@ -2302,6 +2313,10 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
         except Exception as e:
             await fail_task_after_turn_error(self, next_task_id, task_info, e)
         finally:
+            if not shutdown_cancelled:
+                from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+                await maybe_run_post_steering_turn_check(self, next_task_id)
             await self._refresh_self_agent_state()
 
     return True

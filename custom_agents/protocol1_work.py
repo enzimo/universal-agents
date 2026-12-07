@@ -2957,6 +2957,39 @@ class AgentProtocol1WorkBridge:
                             and (not sender_agent_id or not s_holder or s_holder == sender_agent_id)
                         ):
                             asking_custody_token = int(raw_tok)
+        current_request_intent_version: Optional[int] = None
+        if kind == "task.result":
+            # A4: Compare the worker's reported intent_version against the root request's
+            # current intent_version so WorkLedger and Your Work flag stale-intent results.
+            owner_row = (
+                await asyncio.to_thread(work_ledger.get_task, resolved_tid)
+                if resolved_tid
+                else None
+            )
+            root_tid_for_intent = (
+                (owner_row.root_task_id if owner_row is not None else None)
+                or resolved_tid
+                or str(body_map.get("task_id") or "").strip()
+            )
+            custody_repo = getattr(self, "team_custody_repo", None)
+            if custody_repo is not None and root_tid_for_intent and hasattr(custody_repo, "get_request_intent"):
+                try:
+                    intent_rec = await asyncio.to_thread(
+                        custody_repo.get_request_intent,
+                        self.team_id,
+                        root_tid_for_intent,
+                    )
+                    if intent_rec is not None:
+                        current_request_intent_version = max(0, int(intent_rec.version))
+                except Exception:  # noqa: BLE001
+                    pass
+            if owner_row is not None:
+                ledger_iv = max(0, int(owner_row.intent_version or 0))
+                if (
+                    current_request_intent_version is None
+                    or ledger_iv > current_request_intent_version
+                ):
+                    current_request_intent_version = ledger_iv
         changes = build_ledger_effect_changes(
             kind,
             body_map,
@@ -2966,6 +2999,7 @@ class AgentProtocol1WorkBridge:
             sender_agent_id=sender_agent_id,
             message_id=getattr(getattr(verified, "frame", None), "message_id", None),
             asking_custody_token=asking_custody_token,
+            current_request_intent_version=current_request_intent_version,
         )
         if not changes.is_empty:
             await asyncio.to_thread(work_ledger.apply_changes, changes)
@@ -7533,6 +7567,59 @@ async def dispatch_agent_protocol1_outbound(
             or getattr(agent, "named_agent_type", None) == "TeamArchitect"
         ):
             raise RuntimeError("Only the team lead may attach decisions_ahead to a delegated task.request.")
+        # A4: Propagate the root request's current shared intent (version, text) on delegation.
+        propagated_intent_version: Optional[int] = None
+        propagated_intent_text: Optional[str] = None
+        if root_task_id:
+            from custom_messages.contracts.routing_v1 import normalize_intent_text
+
+            bridge_team_id_for_intent = str(
+                getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""
+            ).strip()
+            custody_repo_for_intent = getattr(bridge, "team_custody_repo", None) or getattr(
+                agent, "_team_custody_repository", None
+            )
+            if (
+                custody_repo_for_intent is not None
+                and bridge_team_id_for_intent
+                and hasattr(custody_repo_for_intent, "get_request_intent")
+            ):
+                try:
+                    intent_rec = await asyncio.to_thread(
+                        custody_repo_for_intent.get_request_intent,
+                        bridge_team_id_for_intent,
+                        root_task_id,
+                    )
+                    if intent_rec is not None:
+                        propagated_intent_version = max(0, int(intent_rec.version))
+                        propagated_intent_text = normalize_intent_text(intent_rec.text)
+                except Exception:  # noqa: BLE001
+                    pass
+            if propagated_intent_text is None:
+                work_ledger_for_intent = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+                if work_ledger_for_intent is not None:
+                    try:
+                        ledger_root = await asyncio.to_thread(
+                            work_ledger_for_intent.get_task, root_task_id
+                        )
+                        if ledger_root is not None:
+                            if propagated_intent_version is None or int(ledger_root.intent_version or 0) > propagated_intent_version:
+                                propagated_intent_version = max(0, int(ledger_root.intent_version or 0))
+                            if ledger_root.intent_text:
+                                propagated_intent_text = normalize_intent_text(ledger_root.intent_text)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if propagated_intent_text is None:
+                tm_for_intent = getattr(agent, "task_manager", None)
+                root_info_for_intent = (
+                    tm_for_intent.get_task_info(root_task_id)
+                    if tm_for_intent is not None and callable(getattr(tm_for_intent, "get_task_info", None))
+                    else None
+                )
+                root_stmt = getattr(getattr(root_info_for_intent, "task", None), "problem_statement", None)
+                if isinstance(root_stmt, str) and root_stmt.strip():
+                    propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
+                    propagated_intent_text = normalize_intent_text(root_stmt)
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -7552,6 +7639,8 @@ async def dispatch_agent_protocol1_outbound(
             reassignment_notice=getattr(meta, "redispatch_notice", None),
             root_request_blob_ref=propagated_root_blob,
             decisions_ahead=raw_decisions_ahead or (),
+            intent_version=propagated_intent_version,
+            intent_text=propagated_intent_text,
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,
@@ -7615,6 +7704,55 @@ async def dispatch_agent_protocol1_outbound(
             header=header,
             fallback_task_id=content.task_id,
         )
+        # A4: Tag delegated task.result with the worker's latest intent_version and steering_seen.
+        result_intent_version: Optional[int] = None
+        work_ledger_for_result = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+        if work_ledger_for_result is not None:
+            try:
+                worker_ledger_row = await asyncio.to_thread(
+                    work_ledger_for_result.get_task, content.task_id
+                )
+                if worker_ledger_row is not None:
+                    result_intent_version = max(0, int(worker_ledger_row.intent_version or 0))
+            except Exception:  # noqa: BLE001
+                pass
+        if result_intent_version is None:
+            thread_store_for_result = getattr(bridge, "thread_record_store", None)
+            if thread_store_for_result is not None and callable(
+                getattr(thread_store_for_result, "get_record", None)
+            ):
+                try:
+                    t_rec = await asyncio.to_thread(
+                        thread_store_for_result.get_record, content.task_id
+                    )
+                    if t_rec is not None:
+                        result_intent_version = max(0, int(getattr(t_rec, "intent_version", 0) or 0))
+                except Exception:  # noqa: BLE001
+                    pass
+        from custom_agents.worker_steering_hold import get_worker_hold_registry
+
+        result_steering_seen = get_worker_hold_registry(agent).last_steering_seen(content.task_id)
+        if not result_steering_seen:
+            history_source = (
+                getattr(getattr(task_info, "task", None), "execution_history", None)
+                or getattr(content, "execution_history", None)
+                or ()
+            )
+            for entry in reversed(list(history_source)):
+                details = getattr(entry, "details", None) or {}
+                ev_name = str(details.get("event") or "")
+                if ev_name in {
+                    "task_steering_guidance_applied",
+                    "task_steering_guidance_queued",
+                    "task_steering_hold_released",
+                    "steering_hold_released",
+                }:
+                    candidate_sid = str(
+                        details.get("steering_id") or details.get("steer_id") or ""
+                    ).strip()
+                    if candidate_sid:
+                        result_steering_seen = candidate_sid
+                        break
         await bridge.send_delegated_task_result(
             task=content,
             requester_agent_id=requester_agent_id,
@@ -7623,6 +7761,8 @@ async def dispatch_agent_protocol1_outbound(
             authority=authority,
             schedule_run=schedule_run,
             person_id=person_id,
+            intent_version=result_intent_version,
+            steering_seen=result_steering_seen,
         )
         coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
             bridge, "custody_coordinator", None
@@ -8293,6 +8433,8 @@ def build_agent_protocol1_work_bridge(
                 )
             if (accepts_var_kw or "thread_record" in param_names) and decoded.thread_record is not None:
                 req_kwargs["thread_record"] = decoded.thread_record
+            if (accepts_var_kw or "request_intent_text" in param_names) and decoded.intent_text:
+                req_kwargs["request_intent_text"] = decoded.intent_text
             status = await handle_req(**req_kwargs)
             refresh = getattr(agent, "_refresh_self_agent_state", None)
             if callable(refresh):
