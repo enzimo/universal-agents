@@ -318,7 +318,9 @@ each. They run in parallel on as many workers as the team allows:
   `awaiting_custody` until `team_services` confirms or resolves custody
   (bounded strictly from `awaiting_custody_since` with its own attempt counter
   and recording a drop watermark + reply metadata so a late `custody.confirmed`
-  emits a closing result instead of buffering forever): takeover preparation
+  emits a closing result — including a cancelled `task.result` rather than
+  `task.handback(not_started)` when `task.stop` arrived before custody
+  confirmation — instead of buffering forever): takeover preparation
   (`runtime_recovery.py`), startup rearm and confirmation timeouts
   (`protocol1_custody_runtime.py`, reusing `can_drop_protocol1_task`'s sequence,
   token, and confirmation guards so stale `custody.moved` frames or late
@@ -9490,7 +9492,21 @@ frames, and adds zero-turn fixed-message reminders:
   `forward_result_to_person` / `forward_progress_to_person` forwards directly to the root
   request's gateway edge and emits `ledger.fact(decision_ahead_used)` to the lead (never
   duplicating edge-replying `schedule_run` frames, and clearing `decisions_ahead` on worker job
-  runs).
+  runs). To prevent double-answer races across >6s `team_services` outages,
+  `team_services_task_custody` persists an atomic `answered_message_id` single-answer claim
+  (`claim_request_terminal_result`, idempotent for the winning message and refusing late
+  non-winning messages), the lead consults both its paged `WorkLedger` (`decision_ahead_used`
+  facts) and durable root custody state before replying, and the gateway records a durable
+  per-root answer marker (`assistant_gateway.protocol1_work`) so at most one terminal answer is
+  delivered to the person across restarts or concurrent deliveries.
+- **Bounded post-rotation grace on idempotent session RPCs (`custom_transport.protocol1.live`, `custom_agents.agent_host`):**
+  When operator-mode NATS credential rotation (`rotate_credentials`) reconnects the client socket
+  in place, `MessageHost._notify_credential_change` calls `LiveHost.notify_connection_rotated()`.
+  Only idempotent session RPCs (`sessions.open`, `sessions.close`, `sessions.renew` via
+  `AgentProcessHost._request`) opt into `SESSION_RPC_POST_ROTATION_GRACE_SECONDS` (1.0 s) so a
+  core-NATS reply dropped during reconnect retries promptly with the same `request_id` instead of
+  stalling for the full 30 s kind expiry, while non-idempotent or slow host/gateway RPCs keep
+  their normal expiry window.
 - **Wire `access.request`, `access.review`, `access.resolved`, `access.decision`, and `access.withdraw`:**
   Agents submit access requests over signed protocol 1 `access.request` frames to `work.team`
   (`AgentProtocol1WorkBridge.send_access_request` / `custom_tools.providers.access`, with

@@ -3125,7 +3125,7 @@ class _RelationalGatewayStateRepository:
         bind = self._dialect.bind
         with self._connect() as conn:
             if not isinstance(conn, _BorrowedConnection):
-                conn.begin_write()  # type: ignore[union-attr]
+                conn.begin_write()  # type: ignore[attr-defined]
             existing = conn.execute(
                 f"""
                 SELECT answered_message_id

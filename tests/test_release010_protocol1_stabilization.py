@@ -1624,42 +1624,102 @@ async def test_a1_4_compensating_send_clears_unconfirmed_stop_reply_so_late_conf
 
 @pytest.mark.asyncio
 async def test_live_host_notify_connection_rotated_bounds_inflight_request_wait() -> None:
-    """When credential rotation reconnects NATS while an idempotent session RPC is in flight,
-    notify_connection_rotated bounds the remaining wait instead of stalling for the full 30s expiry."""
+    """C27: Verify all three post-rotation request paths on LiveHost:
+    (1) opt-in request with no reply after rotation fails fast after grace;
+    (2) opt-in request whose reply arrives inside the grace window succeeds;
+    (3) non-opt-in request is NOT cut short by notify_connection_rotated()."""
 
     from custom_transport.protocol1.live import LiveHost, ServiceUnavailable
 
-    gate = asyncio.Event()
+    audience = {"installation": INSTALL_ID, "team": TEAM_ID, "target": "team_services", "id": TEAM_ID}
+    verified_sentinel = SimpleNamespace(raw={"body": {"outcome": "ok"}})
 
-    class _SlowNc:
-        def new_inbox(self) -> str:
-            return "_INBOX.host-1.abc"
+    def _make_live(gate: asyncio.Event, *, reply_bytes: bytes = b"{}") -> LiveHost:
+        class _ControlledNc:
+            def new_inbox(self) -> str:
+                return "_INBOX.host-1.abc"
 
-        async def request(self, subject: str, data: bytes, *, timeout: float, headers: dict[str, str]) -> Any:
-            await gate.wait()
-            return SimpleNamespace(data=b"", subject=subject, headers={})
+            async def request(
+                self, subject: str, data: bytes, *, timeout: float, headers: dict[str, str]
+            ) -> Any:
+                await gate.wait()
+                return SimpleNamespace(data=reply_bytes, subject="_INBOX.host-1.reply", headers={})
 
-    live = LiveHost(
-        nc=_SlowNc(),
-        identity=SimpleNamespace(runtime="host-1"),  # type: ignore[arg-type]
-        trust=SimpleNamespace(),  # type: ignore[arg-type]
-    )
-    live.sign = lambda *a, **kw: {"subject": "ua.v1.t.svc.team"}  # type: ignore[method-assign]
-    live.encode = lambda frame: (b"{}", {})
+        live = LiveHost(
+            nc=_ControlledNc(),
+            identity=SimpleNamespace(runtime="host-1"),  # type: ignore[arg-type]
+            trust=SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        live.sign = lambda *a, **kw: {"subject": "ua.v1.t.svc.team"}  # type: ignore[method-assign]
+        live.encode = lambda frame: (b"{}", {})
+        live.reply_receiver = lambda _req: SimpleNamespace()  # type: ignore[method-assign]
+        live.verify = AsyncMock(return_value=verified_sentinel)  # type: ignore[method-assign]
+        live.replay = SimpleNamespace(lookup=lambda *_a, **_kw: None, admit=lambda *_a, **_kw: None)  # type: ignore[assignment]
+        return live
 
-    req_task = asyncio.create_task(
-        live.request(
+    # 1. Opt-in request whose reply was lost across rotation raises ServiceUnavailable after grace.
+    gate1 = asyncio.Event()
+    live1 = _make_live(gate1)
+    req1 = asyncio.create_task(
+        live1.request(
             "sessions.open",
             {"request_id": "open-1"},
-            {"installation": INSTALL_ID, "team": TEAM_ID, "target": "team_services", "id": TEAM_ID},
+            audience,
             team=TEAM_ID,
             post_rotation_grace_seconds=0.05,
         )
     )
     await asyncio.sleep(0.02)
-    live.notify_connection_rotated()
+    live1.notify_connection_rotated()
     with pytest.raises(ServiceUnavailable):
-        await asyncio.wait_for(req_task, timeout=2.0)
+        await asyncio.wait_for(req1, timeout=2.0)
+
+    # 2. Opt-in request whose reply arrives INSIDE the post-rotation grace window returns normally.
+    gate2 = asyncio.Event()
+    live2 = _make_live(gate2)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("custom_transport.protocol1.live.Frame.model_validate", lambda f: f)
+        mp.setattr("custom_transport.protocol1.live.raise_if_refused", lambda *_a, **_kw: None)
+        mp.setattr("custom_transport.protocol1.live.answer_headers", lambda _m: {})
+        req2 = asyncio.create_task(
+            live2.request(
+                "sessions.open",
+                {"request_id": "open-2"},
+                audience,
+                team=TEAM_ID,
+                post_rotation_grace_seconds=0.5,
+            )
+        )
+        await asyncio.sleep(0.02)
+        live2.notify_connection_rotated()
+        await asyncio.sleep(0.03)
+        gate2.set()
+        res2 = await asyncio.wait_for(req2, timeout=2.0)
+        assert res2 is verified_sentinel
+
+    # 3. Request WITHOUT post_rotation_grace_seconds keeps its normal wait after notify_connection_rotated().
+    gate3 = asyncio.Event()
+    live3 = _make_live(gate3)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("custom_transport.protocol1.live.Frame.model_validate", lambda f: f)
+        mp.setattr("custom_transport.protocol1.live.raise_if_refused", lambda *_a, **_kw: None)
+        mp.setattr("custom_transport.protocol1.live.answer_headers", lambda _m: {})
+        req3 = asyncio.create_task(
+            live3.request(
+                "sessions.open",
+                {"request_id": "open-3"},
+                audience,
+                team=TEAM_ID,
+                post_rotation_grace_seconds=None,
+            )
+        )
+        await asyncio.sleep(0.02)
+        live3.notify_connection_rotated()
+        await asyncio.sleep(0.12)
+        assert not req3.done(), "Non-opt-in request must not be cut short by credential rotation"
+        gate3.set()
+        res3 = await asyncio.wait_for(req3, timeout=2.0)
+        assert res3 is verified_sentinel
 
 
 @pytest.mark.integration
@@ -1689,7 +1749,6 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
     from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
-    from nats.js.api import ConsumerConfig
     from runtime_settings.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
@@ -1826,7 +1885,7 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
         assert lead_host.host.identity.session_records[lead_id].agent_role == "lead"
         assert lead_host.host.identity.session_records[worker_id].agent_role == "worker"
 
-        # Wait until InstallationAuthority.follow_placements created control~<worker_id>.
+        # Wait until InstallationAuthority.follow_placements creates control~<worker_id> (C26: fail if absent).
         tr = contract_transport()
         worker_ctrl = next(
             c
@@ -1836,17 +1895,17 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
         lead_js = jetstream_for_host(lead_host.host.live)
         assert cluster.auth_adapter.nats_connection is not None
         auth_js = cluster.auth_adapter.nats_connection.jetstream()
-        await _until(
-            lambda: True,  # check via async poll below
-        )
-        for _ in range(100):
+        for _ in range(200):
             try:
                 await auth_js.consumer_info(worker_ctrl.stream, worker_ctrl.config["durable_name"])
                 break
             except Exception:
                 await asyncio.sleep(0.05)
         else:
-            await auth_js.add_consumer(worker_ctrl.stream, config=ConsumerConfig(**worker_ctrl.config))
+            pytest.fail(
+                "InstallationAuthority.follow_placements did not create consumer "
+                f"{worker_ctrl.config['durable_name']!r} on stream {worker_ctrl.stream!r}"
+            )
 
         sender_outbox = Protocol1DurableOutbox(
             Protocol1DurableOutboxRepository(_sqlite_settings(tmp_path, "live_a11_sender.db")),
@@ -1961,21 +2020,21 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         startup_agent_host_profile,
     )
     from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
+    from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers, team_consumers
     from custom_transport.protocol1.contract_files import transport as contract_transport
     from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
-    from nats.js.api import ConsumerConfig
+    from runtime_settings.agents import ScheduleWorkersConfig
     from runtime_settings.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-    from storage.protocol1_replay_ledger import Protocol1ReplayLedger
     from team_services.process import team_services_profile
     from tests.operator_nats_support import operator_nats_installation
 
     register_protocol1_stop_executor_hook()
+    register_confirmation_timeout_handback_hook()
     team_id = new_id("team_a14")[:20]
     layout = InstanceLayout.at(tmp_path / "instance")
     lead_profile = lead_host_profile(team_id, ("TeamArchitect",), 2)
@@ -2040,22 +2099,26 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         assert worker_host.host is not None and worker_host.host.live is not None
         assert ts_host.live is not None
 
+        # Wait for InstallationAuthority.follow_placements to create every agent consumer (C26: fail if absent).
         tr = contract_transport()
         assert cluster.auth_adapter.nats_connection is not None
         auth_js = cluster.auth_adapter.nats_connection.jetstream()
         for aid in (lead_id, worker_id):
             for c in agent_consumers(tr, team_id, aid, DEFAULT_PARTITION_COUNT):
-                for _ in range(100):
+                for _ in range(200):
                     try:
                         await auth_js.consumer_info(c.stream, c.config["durable_name"])
                         break
                     except Exception:
                         await asyncio.sleep(0.05)
                 else:
-                    await auth_js.add_consumer(c.stream, config=ConsumerConfig(**c.config))
+                    pytest.fail(
+                        "InstallationAuthority.follow_placements did not create consumer "
+                        f"{c.config['durable_name']!r} on stream {c.stream!r}"
+                    )
 
-        # Build worker TaskManager + real Protocol1CustodyCoordinator + Protocol1ControlCoordinator
-        # + real AgentProtocol1WorkBridge backed by live operator-mode JetStream!
+        # Build worker TaskManager + production build_agent_protocol1_work_bridge (C25) so the real
+        # production coordinator, stop/confirm handlers, and _on_late_terminal_custody_confirmed run!
         worker_storage = _sqlite_settings(tmp_path, "live_a14_worker.db")
         worker_tm = TaskManager(
             db_path=str(tmp_path / "live_a14_worker.db"),
@@ -2102,17 +2165,7 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             async def lookup_roster_agent(self, aid: str, *, refresh: bool = False) -> Any:
                 return snap.roster.get(aid)
 
-        worker_js = jetstream_for_host(worker_host.host.live)
-        worker_replay = Protocol1ReplayLedger(worker_storage, receiver_scope=f"agent:{team_id}:{worker_id}")
-        worker_outbox_repo = Protocol1DurableOutboxRepository(worker_storage)
-
-        stop_handled = asyncio.Event()
-        confirmed_handled = asyncio.Event()
-        shared_locks = PerTaskLockRegistry()
-        worker_control = Protocol1ControlCoordinator(
-            agent_id=worker_id,
-            task_lock_registry=shared_locks,
-        )
+        worker_host.team_view_reader = _StaticTeamView()
         worker_agent_stub = SimpleNamespace(
             id=worker_id,
             name="Researcher",
@@ -2120,11 +2173,12 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             named_agent_type="Researcher",
             is_team_lead=False,
             task_manager=worker_tm,
-            _protocol1_control_coordinator=worker_control,
-            _protocol1_custody_coordinator=None,
-            _protocol1_work_bridge=None,
-            team_comms=None,
-            deferred_inbox=None,
+            deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
+            _protocol1_host=worker_host,
+            team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
+            schedule_workers=ScheduleWorkersConfig(),
+            _runtime_loop=loop,
+            _team_custody_repository=None,
             _active_turn_registry=None,
             _refresh_self_agent_state=AsyncMock(),
             _notify_context_after_turn=AsyncMock(),
@@ -2142,91 +2196,16 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             _owned_tasks=set(),
             _logger=logging.getLogger("test.live_a14.worker"),
         )
-
-        async def _on_confirmed_live(tid: str) -> None:
-            from custom_agents.task_terminalization_runtime import (
-                finish_terminal_task_after_custody_confirmed,
-            )
-
-            await finish_terminal_task_after_custody_confirmed(worker_agent_stub, tid)
-
-        async def _on_late_terminal_live(
-            task: Any,
-            header: Any,
-            meta: Any,
-            reason: str,
-            terminal_state: Any,
-            custody_token: int,
-        ) -> None:
-            if terminal_state == ProgressState.CANCELLED:
-                from custom_agents.control_runtime import send_task_cancel_response
-                from custom_agents.task_terminalization_runtime import mark_requester_notified_best_effort
-
-                await send_task_cancel_response(
-                    worker_agent_stub, task, header, meta, reason, custody_token=custody_token
-                )
-                worker_control.record_task_stopped(task.task_id, response_sent=True)
-                await mark_requester_notified_best_effort(
-                    worker_agent_stub,
-                    worker_tm,
-                    task.task_id,
-                    finish_archive=True,
-                    clear_awaiting_custody=True,
-                )
-
-        async def _send_handback(*_a: Any, **_kw: Any) -> None:
-            raise AssertionError("task.handback must not be called when stopped before custody.confirmed")
-
-        worker_coord = Protocol1CustodyCoordinator(
-            agent_id=worker_id,
-            task_manager=worker_tm,
-            on_timeout_handback=_send_handback,
-            on_compensating_handback=_send_handback,
-            on_confirmed=_on_confirmed_live,
-            on_late_terminal_custody_confirmed=_on_late_terminal_live,
-            is_task_stopped=worker_control.is_task_stopped,
-            task_lock_registry=shared_locks,
-            ack_wait_seconds=30.0,
-        )
-        worker_agent_stub._protocol1_custody_coordinator = worker_coord
-
-        async def _on_task_stop(decoded: Any, verified: Any, adm: ReplayAdmission) -> ReplayStatus:
-            outcome = await worker_control.handle_task_stop(
-                decoded,
-                verified,
-                agent=worker_agent_stub,
-                team_custody_repo=None,
-                team_id=team_id,
-            )
-            assert outcome == "stopped_unconfirmed"
-            stop_handled.set()
-            return worker_replay.record_standalone(adm)
-
-        async def _on_custody_confirmed(decoded: Any, verified: Any, adm: ReplayAdmission) -> ReplayStatus:
-            await worker_coord.handle_custody_confirmed(
-                decoded,
-                verified,
-                host_connection_class="connected",
-            )
-            confirmed_handled.set()
-            return worker_replay.record_standalone(adm)
-
-        worker_bridge = create_agent_protocol1_work_bridge(
-            team_id=team_id,
-            agent_id=worker_id,
-            outbox_repository=worker_outbox_repo,
-            replay_ledger=worker_replay,
-            js=worker_js,
-            owner_scope=f"host:{team_id}:{worker_runtime}",
-            identity_provider=lambda: worker_host.host.identity,  # type: ignore[union-attr]
-            on_task_request=lambda _d, adm: asyncio.sleep(0, result=worker_replay.record_standalone(adm)),
-            on_task_stop=_on_task_stop,
-            on_custody_confirmed=_on_custody_confirmed,
-            agent_role="worker",
-            custody_coordinator=worker_coord,
-            team_view_reader=_StaticTeamView(),
+        worker_bridge = build_agent_protocol1_work_bridge(
+            worker_agent_stub,
+            worker_host,
+            inbox_ready=lambda: True,
+            on_admitted=lambda: None,
         )
         worker_agent_stub._protocol1_work_bridge = worker_bridge
+        worker_coord = worker_agent_stub._protocol1_custody_coordinator
+        worker_control = worker_agent_stub._protocol1_control_coordinator
+        assert worker_coord is not None and worker_control is not None
 
         bridge_stop = asyncio.Event()
         bridge_task = asyncio.create_task(worker_bridge.run(worker_host.host, bridge_stop))
@@ -2269,7 +2248,7 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             agent=lead_id,
         )
         assert stop_pub.published is True
-        await asyncio.wait_for(stop_handled.wait(), timeout=15.0)
+        await _until(lambda: worker_control.is_task_stopped(task_id), timeout=15.0)
 
         # 2. team_services publishes real signed custody.confirmed over operator-mode JetStream!
         ts_outbox = Protocol1DurableOutbox(
@@ -2298,7 +2277,6 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             },
         )
         assert confirm_pub.published is True
-        await asyncio.wait_for(confirmed_handled.wait(), timeout=15.0)
 
         # 3. Verify lead's real JetStream consumer agent~<lead_id> receives a signed cancelled task.result
         #    with custody_token=1, and UA1_TEAM_WORK_<team> received ZERO task.handback frames!
@@ -2328,7 +2306,7 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         assert result_frame is not None, "Expected signed cancelled task.result on lead's agent~ consumer"
         assert result_frame["body"]["outcome"]["state"] == "cancelled"
         assert result_frame["body"]["outcome"]["custody_token"] == 1
-        assert worker_tm.get_task_info(task_id) is None
+        await _until(lambda: worker_tm.get_task_info(task_id) is None, timeout=5.0)
 
         # Verify ZERO task.handback frames were published to team_services stream.
         ts_cons = next(

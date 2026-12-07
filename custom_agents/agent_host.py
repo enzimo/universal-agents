@@ -145,6 +145,9 @@ AGENT_ADDRESS = "ctl.agent.{agent}"
 SKILLS_EVENT_ADDRESS = "evt.skills_changed"
 # How long a retry waits while the authority or the team services are not answering yet.
 RETRY_SECONDS = (0.5, 1.0, 2.0, 5.0, 10.0)
+# Bounded reply grace for idempotent session RPCs (sessions.open/close/renew) after an
+# operator-mode NATS credential rotation reconnects the socket mid-flight.
+SESSION_RPC_POST_ROTATION_GRACE_SECONDS = 1.0
 # How long a refused session waits before it is asked for again: the first, doubling up to the last.
 REFUSED_RETRY_SECONDS = (5.0, 300.0)
 # Why an agent has no session, as its component's code in the host record says (module docstring).
@@ -1277,7 +1280,7 @@ class AgentProcessHost:
             body,
             self._audience(),
             team=self.team,
-            post_rotation_grace_seconds=1.0,
+            post_rotation_grace_seconds=SESSION_RPC_POST_ROTATION_GRACE_SECONDS,
         )
         return dict(reply.raw["body"])
 

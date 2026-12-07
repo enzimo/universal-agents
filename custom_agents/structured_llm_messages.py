@@ -903,14 +903,14 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
 class ModelWorkerTaskQueryPayload(ModelTaskQueryPayload):
     """TaskQuery payload."""
 
-    message: str = Field(  # type: ignore[assignment]
+    message: str = Field(
         min_length=1,
         description="Query or response text.",
     )
-    relay_question_label: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    target_question_label: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    answer_from_subtask: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    wait_for_subtask: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    relay_question_label: SkipJsonSchema[None] = None
+    target_question_label: SkipJsonSchema[None] = None
+    answer_from_subtask: SkipJsonSchema[None] = None
+    wait_for_subtask: SkipJsonSchema[None] = None
 
 
 # It has no schedule id, so the action can only create. Before 2026-10-20 it
@@ -1043,7 +1043,7 @@ class ModelWorkerScheduledMessagePayload(ModelScheduledMessagePayload):
         default=None,
         description="Reminder text for 0-turn fixed_message.",
     )
-    decisions_ahead: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    decisions_ahead: SkipJsonSchema[None] = None
 
 
 # Which files a delegated task gets (``conversation_attachments.delegated_files``):
@@ -1203,9 +1203,9 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
         description="Worker escalation metadata for TeamArchitect.",
     )
     decisions_ahead: SkipJsonSchema[None] = None
-    deadline_at: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    deadline_rule: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    expected_offline_until: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    deadline_at: SkipJsonSchema[None] = None
+    deadline_rule: SkipJsonSchema[None] = None
+    expected_offline_until: SkipJsonSchema[None] = None
     forward_subtask: SkipJsonSchema[None] = None
     note: SkipJsonSchema[None] = None
 
@@ -1340,9 +1340,9 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
 class ModelWorkerTaskResponseAction(ModelTaskResponseAction):
     """Return final task answer."""
 
-    task: ModelTaskResponsePayload = Field(description="Task response payload.")  # type: ignore[assignment]
-    forward_subtask: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    note: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    task: ModelTaskResponsePayload = Field(description="Task response payload.")
+    forward_subtask: SkipJsonSchema[None] = None
+    note: SkipJsonSchema[None] = None
 
 
 class ModelTaskQueryAction(_ModelTurnSchemaBase):
@@ -1862,18 +1862,18 @@ CompatibleWorkerTurnActionType = Literal[
 class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     """One runtime action for specialists."""
 
-    action_type: CompatibleWorkerTurnActionType = Field(  # type: ignore[assignment]
+    action_type: CompatibleWorkerTurnActionType = Field(
         description="Action type."
     )
     manager_escalation: Optional[Dict[str, Any]] = Field(
         default=None, description="Worker escalation metadata for TeamArchitect."
     )
-    secure_credential_collection_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    signup_automation_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    secure_credential_collection_request: SkipJsonSchema[None] = None
+    signup_automation_request: SkipJsonSchema[None] = None
     decisions_ahead: SkipJsonSchema[None] = None
-    deadline_at: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    deadline_rule: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    expected_offline_until: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    deadline_at: SkipJsonSchema[None] = None
+    deadline_rule: SkipJsonSchema[None] = None
+    expected_offline_until: SkipJsonSchema[None] = None
     forward_subtask: SkipJsonSchema[None] = None
     note: SkipJsonSchema[None] = None
 

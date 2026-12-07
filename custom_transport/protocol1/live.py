@@ -280,7 +280,10 @@ class LiveHost:
 
         Core NATS request-reply inboxes are at-most-once across TCP reconnects; if a reply
         was sent while ``rotate_credentials()`` reconnected the socket, waiting out the full
-        30-60s kind expiry stalls idempotent session RPCs unnecessarily.
+        30-60s kind expiry stalls idempotent session RPCs unnecessarily. Only idempotent
+        session RPCs (``sessions.open``, ``sessions.close``, ``sessions.renew`` via
+        ``AgentProcessHost._request``) opt in, because non-idempotent or legitimately slow
+        host/gateway RPCs must not be cut short or blindly retried on credential rotation.
         """
 
         for waiter in list(self._rotation_waiters):
