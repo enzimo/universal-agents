@@ -889,6 +889,18 @@ def create_strands_agent(config: dict):
             "subtask_status_probe_timeout_seconds",
             AGENT_DEFAULTS.subtask_status_probe_timeout_seconds.value,
         ),
+        "unreachable_overdue_seconds": config.get(
+            "unreachable_overdue_seconds",
+            AGENT_DEFAULTS.unreachable_overdue_seconds.value,
+        ),
+        "checkpoint_interval_seconds": config.get(
+            "checkpoint_interval_seconds",
+            AGENT_DEFAULTS.checkpoint_interval_seconds.value,
+        ),
+        "cutoff_deadline_action": config.get(
+            "cutoff_deadline_action",
+            AGENT_DEFAULTS.cutoff_deadline_action.value,
+        ),
         "restart_executing_task_grace_seconds": config.get(
             "restart_executing_task_grace_seconds",
             AGENT_DEFAULTS.restart_executing_task_grace_seconds.value,

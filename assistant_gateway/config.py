@@ -666,6 +666,18 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
         "Extra margin seconds added to steering_hold_seconds for a held worker's local fallback "
         "deadline (default 30, 1 to 600). Only the operator changes it."
     ),
+    "agent.unreachable_overdue_seconds": (
+        "Seconds to wait for unreachable delegated work with no task deadline before marking it "
+        "overdue (default 86400 = 24h, 5 to 604800 = 7d cap). Only the operator changes it."
+    ),
+    "agent.checkpoint_interval_seconds": (
+        "Maximum seconds between periodic task.progress checkpoints sent by holders (default 300 "
+        "= 5m, 5 to 300). Only the operator changes it."
+    ),
+    "agent.cutoff_deadline_action": (
+        "Default rule a cut-off holder follows when a task deadline expires ('partial_result', "
+        "'continue', or 'stop'; default 'partial_result'). Only the operator changes it."
+    ),
     "agent.max_tool_calls_per_task": "Cumulative tool calls across one ordinary local task-processing invocation, not per model turn. Accepted Objective work profiles use their own session total. Set null or <=0 to disable.",
     "agent.max_wait_minutes_without_approval": "Minutes one task may pause itself in total with the wait tool, without anyone's approval (all its waits together). Only the operator changes it.",
     "agent.max_wait_minutes_with_approval": "Minutes one task may pause itself in total once a person approved the long_wait tool for it (or for its scheduled job); at least the value above, at most 1440 (24 hours). Only the operator changes it.",

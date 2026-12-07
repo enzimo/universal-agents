@@ -2046,6 +2046,17 @@ async def _scheduler_pass(
             "Could not send progress notes on delegated work. event=delegation_progress_failed agent_id=%s",
             agent.id,
         )
+    # Periodic holder task.progress checkpoints (<=5m) and cut-off deadline execution (11A.10, C23).
+    try:
+        from custom_agents.pending_report_runtime import run_holder_cutoff_pass
+
+        await run_holder_cutoff_pass(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not run holder checkpoint and cut-off deadline pass. "
+            "event=holder_cutoff_pass_failed agent_id=%s",
+            agent.id,
+        )
     # Tell people about stuck schedules, failing scheduled jobs and stuck tasks,
     # and when they work again.
     await report_stuck_schedules(agent)

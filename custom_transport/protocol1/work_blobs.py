@@ -52,6 +52,7 @@ APPLICATION_JSON_MEDIA_TYPE = "application/json"
 DEFAULT_MEDIA_TYPE = "application/octet-stream"
 
 MAX_ROOT_REQUEST_BLOB_BYTES = 4 * 1024 * 1024
+MAX_CHECKPOINT_BLOB_BYTES = 4 * 1024 * 1024
 MAX_ANSWER_TEXT_BLOB_BYTES = 4 * 1024 * 1024
 MAX_TEMPLATE_VARIANT_BLOB_BYTES = 256 * 1024
 MAX_TEMPLATE_VARIANT_JSON_DEPTH = 32
@@ -763,6 +764,62 @@ def encode_protocol1_notify_attachment(
     return item
 
 
+async def store_checkpoint_blob(
+    blobs: Optional[BlobStore],
+    *,
+    owner: BlobOwner,
+    payload: Mapping[str, Any],
+    name: str = "checkpoint.json",
+) -> dict[str, Any]:
+    """Store a running task checkpoint JSON payload in ``UA1_BLOBS`` and return its verified ``blob_ref`` (11A.10)."""
+
+    if blobs is None:
+        raise RuntimeError(
+            "Storing a task checkpoint requires UA1_BLOBS, which is not configured on this host."
+        )
+    if not isinstance(payload, Mapping):
+        raise ValueError("Checkpoint payload must be a mapping.")
+    encoded_bytes = json.dumps(
+        dict(payload), sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    if len(encoded_bytes) > MAX_CHECKPOINT_BLOB_BYTES:
+        raise BlobTooLarge(
+            f"Checkpoint payload ({len(encoded_bytes):,} bytes) exceeds {MAX_CHECKPOINT_BLOB_BYTES:,} bytes."
+        )
+    ref = await blobs.put(
+        encoded_bytes,
+        media_type=APPLICATION_JSON_MEDIA_TYPE,
+        owner=owner,
+        name=normalize_blob_name(name, fallback="checkpoint.json"),
+    )
+    return dict(ref)
+
+
+async def fetch_checkpoint_blob(
+    blobs: Optional[BlobStore],
+    ref: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Fetch, digest-verify, and decode a running task checkpoint JSON payload from ``UA1_BLOBS`` (11A.10)."""
+
+    if blobs is None:
+        raise RuntimeError(
+            "Reading a task checkpoint requires UA1_BLOBS, which is not configured on this host."
+        )
+    raw_bytes = await fetch_verified_blob(
+        blobs,
+        ref,
+        max_bytes=MAX_CHECKPOINT_BLOB_BYTES,
+        expected_media_type=APPLICATION_JSON_MEDIA_TYPE,
+    )
+    try:
+        decoded = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise BlobCorrupted(f"Checkpoint blob is not valid UTF-8 JSON: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise BlobCorrupted("Checkpoint blob JSON root must be an object.")
+    return decoded
+
+
 __all__ = [
     "APPLICATION_JSON_MEDIA_TYPE",
     "DEFAULT_MEDIA_TYPE",
@@ -770,6 +827,7 @@ __all__ = [
     "INLINE_ROOT_REQUEST_MAX_JSON_BYTES",
     "INLINE_TEXT_MAX_CHARS",
     "MAX_ANSWER_TEXT_BLOB_BYTES",
+    "MAX_CHECKPOINT_BLOB_BYTES",
     "MAX_OUTGOING_BLOB_BYTES",
     "MAX_ROOT_REQUEST_BLOB_BYTES",
     "MAX_TASK_ATTACHMENT_BYTES",
@@ -790,6 +848,7 @@ __all__ = [
     "encode_protocol1_notify_attachment",
     "encode_root_request_text",
     "encode_template_variant_blob",
+    "fetch_checkpoint_blob",
     "fetch_verified_blob",
     "needs_answer_text_blob",
     "needs_root_request_blob",
@@ -799,6 +858,7 @@ __all__ = [
     "normalize_sha256_for_vouch",
     "sha256_b64url_from_hex",
     "sha256_hex_from_b64url",
+    "store_checkpoint_blob",
     "store_root_request_blob",
     "validate_protocol1_media_type",
 ]

@@ -40,6 +40,7 @@ import logging
 from typing import Any, Mapping, Optional, Sequence
 
 from storage.sql_dialect import POSTGRES, SqlDialect
+from storage.table_columns import ensure_column
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,7 +82,19 @@ TASK_CLOSED_STATES = frozenset(
 )
 LABEL_OPEN_STATES = frozenset({"open", "standin", "waiting"})
 LABEL_CLOSED_STATES = frozenset(
-    {"resolved", "answered", "closed", "cancelled", "late_work", "refused", "handed_back", "failed", "expired"}
+    {
+        "resolved",
+        "answered",
+        "closed",
+        "cancelled",
+        "late_work",
+        "refused",
+        "handed_back",
+        "failed",
+        "expired",
+        "superseded",
+        "abandoned",
+    }
 )
 WAIT_OPEN_STATES = frozenset({"open"})
 
@@ -168,6 +181,9 @@ class WorkLedgerTaskRow:
     created_at: str
     updated_at: str
     last_event_seq: int
+    progress_sequence: int = 0
+    progress_custody_token: int = 0
+    last_progress_at: Optional[str] = None
 
     @property
     def label(self) -> str:
@@ -298,6 +314,9 @@ class WorkLedgerLabelStateUpdate:
     summary: Optional[str] = None
     metadata_patch: Optional[Mapping[str, Any]] = None
     monotonic_int_field: Optional[str] = None
+    monotonic_tuple_fields: Optional[tuple[str, ...]] = None
+    list_merge_patches: Optional[Mapping[str, tuple[Optional[str], Sequence[Any]]]] = None
+    list_merge_only_when_pending: frozenset[str] = frozenset()
     now: Optional[str] = None
 
 
@@ -466,10 +485,16 @@ def ensure_work_ledger_schema(conn: Any) -> None:
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             last_event_seq INTEGER NOT NULL DEFAULT 0,
+            progress_sequence INTEGER NOT NULL DEFAULT 0,
+            progress_custody_token INTEGER NOT NULL DEFAULT 0,
+            last_progress_at TEXT,
             PRIMARY KEY (team_id, owner_agent_id, task_id)
         )
         """
     )
+    ensure_column(conn, "agent_work_ledger_tasks", "progress_sequence", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, "agent_work_ledger_tasks", "progress_custody_token", "INTEGER NOT NULL DEFAULT 0")
+    ensure_column(conn, "agent_work_ledger_tasks", "last_progress_at", "TEXT")
     conn.execute(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS uq_agent_work_ledger_tasks_number
@@ -601,7 +626,7 @@ _TASK_COLS = (
     "intent_text, deadline_at, deadline_rule, plan_ref_json, checkpoint_ref_json, "
     "history_summary, subtask_counter, question_counter, attachment_counter, report_counter, "
     "assumptions_json, held_actions_json, decisions_ahead_json, digest_cursor_seq, "
-    "created_at, updated_at, last_event_seq"
+    "created_at, updated_at, last_event_seq, progress_sequence, progress_custody_token, last_progress_at"
 )
 
 _LABEL_COLS = (
@@ -651,6 +676,9 @@ def _row_to_task(raw: Sequence[Any]) -> WorkLedgerTaskRow:
         created_at=str(raw[26]),
         updated_at=str(raw[27]),
         last_event_seq=int(raw[28]),
+        progress_sequence=int(raw[29] or 0) if len(raw) > 29 else 0,
+        progress_custody_token=int(raw[30] or 0) if len(raw) > 30 else 0,
+        last_progress_at=None if (len(raw) <= 31 or raw[31] is None) else str(raw[31]),
     )
 
 
@@ -982,6 +1010,7 @@ def list_ledger_labels_on_conn(
     task_id: Optional[str] = None,
     label_kind: Optional[str] = None,
     open_only: bool = False,
+    include_closed_with_pending_wakes: bool = False,
 ) -> list[WorkLedgerLabelRow]:
     b = dialect.bind
     clauses = [f"team_id = {b}", f"owner_agent_id = {b}"]
@@ -993,7 +1022,17 @@ def list_ledger_labels_on_conn(
         clauses.append(f"label_kind = {b}")
         params.append(label_kind)
     if open_only:
-        clauses.append(f"state IN {_LABEL_OPEN_STATES_SQL}")
+        if include_closed_with_pending_wakes:
+            # C15: Scan open labels plus only those closed labels that still owe a wake or have
+            # pending late work, avoiding full-history scans on every 15s watchdog tick.
+            clauses.append(
+                f"(state IN {_LABEL_OPEN_STATES_SQL} "
+                f"OR metadata_json LIKE {b} "
+                f"OR metadata_json LIKE {b})"
+            )
+            params.extend(['%"wake_owed_reason":"%', '%"status":"pending"%'])
+        else:
+            clauses.append(f"state IN {_LABEL_OPEN_STATES_SQL}")
     rows = conn.execute(
         f"""
         SELECT {_LABEL_COLS}
@@ -1193,7 +1232,7 @@ def upsert_ledger_task_on_conn(
         task_number = _bump_task_number(
             conn, dialect, team_id=team_id, owner_agent_id=owner_agent_id, ts=ts
         )
-        placeholders = ", ".join(b for _ in range(29))
+        placeholders = ", ".join(b for _ in range(32))
         conn.execute(
             f"""
             INSERT INTO agent_work_ledger_tasks ({_TASK_COLS})
@@ -1229,6 +1268,9 @@ def upsert_ledger_task_on_conn(
                 ts,
                 ts,
                 initial_cursor_seq,
+                0,
+                0,
+                None,
             ),
         )
     else:
@@ -1602,6 +1644,63 @@ def update_ledger_label_state_on_conn(
                 existing.record_id,
             )
             return existing
+    if spec.monotonic_tuple_fields and spec.metadata_patch:
+        inc_tuple: list[int] = []
+        stored_tuple: list[int] = []
+        comparable = True
+        for field_name in spec.monotonic_tuple_fields:
+            inc_v = spec.metadata_patch.get(field_name)
+            cur_v = existing.metadata.get(field_name)
+            if (
+                isinstance(inc_v, int)
+                and not isinstance(inc_v, bool)
+                and isinstance(cur_v, int)
+                and not isinstance(cur_v, bool)
+            ):
+                inc_tuple.append(inc_v)
+                stored_tuple.append(cur_v)
+            else:
+                comparable = False
+                break
+        if comparable and tuple(inc_tuple) < tuple(stored_tuple):
+            _LOGGER.warning(
+                "Ignored stale WorkLedger label update with older %s (%s < %s). "
+                "event=work_ledger_stale_label_update_ignored team_id=%s owner_agent_id=%s "
+                "task_id=%s label=%s record_id=%s",
+                spec.monotonic_tuple_fields,
+                tuple(inc_tuple),
+                tuple(stored_tuple),
+                team_id,
+                owner_agent_id,
+                existing.task_id,
+                existing.label,
+                existing.record_id,
+            )
+            return existing
+        # C18: Under equal custody_token, ignore progress from a sender other than the stored holder
+        # so a former holder cannot overwrite a newly claimed holder before custody_confirmed arrives.
+        if (
+            spec.monotonic_tuple_fields == ("custody_token", "progress_sequence")
+            and isinstance(spec.metadata_patch.get("custody_token"), int)
+            and spec.metadata_patch.get("custody_token") == existing.metadata.get("custody_token")
+        ):
+            stored_holder = str(existing.metadata.get("holder") or "").strip()
+            inc_holder = str(spec.metadata_patch.get("holder") or "").strip()
+            if stored_holder and inc_holder and inc_holder != stored_holder:
+                _LOGGER.warning(
+                    "Ignored WorkLedger progress update from non-holder %s under equal custody_token %s (holder=%s). "
+                    "event=work_ledger_non_holder_progress_ignored team_id=%s owner_agent_id=%s "
+                    "task_id=%s label=%s record_id=%s",
+                    inc_holder,
+                    existing.metadata.get("custody_token"),
+                    stored_holder,
+                    team_id,
+                    owner_agent_id,
+                    existing.task_id,
+                    existing.label,
+                    existing.record_id,
+                )
+                return existing
     target_state = existing.state
     if spec.state is not None and spec.state != existing.state:
         # C23: Never transition a label out of LABEL_CLOSED_STATES (answered, resolved, closed,
@@ -1624,7 +1723,63 @@ def update_ledger_label_state_on_conn(
     ts = _utc_now_iso(spec.now)
     merged_meta = dict(existing.metadata)
     if spec.metadata_patch:
+        old_token = existing.metadata.get("custody_token")
+        new_token = spec.metadata_patch.get("custody_token")
+        token_advanced = (
+            isinstance(new_token, int)
+            and not isinstance(new_token, bool)
+            and (
+                not isinstance(old_token, int)
+                or isinstance(old_token, bool)
+                or new_token > old_token
+            )
+        )
         merged_meta.update(spec.metadata_patch)
+        # C13 / C18: Whenever custody_token strictly advances, reset progress_sequence to 0
+        # (unless explicitly set) so the new holder's seq=1 is accepted while older tokens stay rejected.
+        # Do not reset on holder change alone without a token advance.
+        if token_advanced and "progress_sequence" not in spec.metadata_patch:
+            merged_meta["progress_sequence"] = 0
+    if spec.list_merge_patches:
+        for list_field, (key_field, incoming_items) in spec.list_merge_patches.items():
+            raw_cur = merged_meta.get(list_field)
+            cur_list: list[Any] = list(raw_cur) if isinstance(raw_cur, list) else []
+            only_when_pending = list_field in spec.list_merge_only_when_pending
+            for inc_item in incoming_items:
+                if key_field and isinstance(inc_item, Mapping):
+                    inc_key = inc_item.get(key_field)
+                    matched_idx = next(
+                        (
+                            idx
+                            for idx, cur_el in enumerate(cur_list)
+                            if isinstance(cur_el, Mapping) and cur_el.get(key_field) == inc_key
+                        ),
+                        None,
+                    )
+                    if matched_idx is not None:
+                        existing_el = cur_list[matched_idx]
+                        if only_when_pending:
+                            cur_status = str(existing_el.get("status") or "pending").strip().lower()
+                            if cur_status != "pending":
+                                # C12: Already-decided entries (adopted/merged/dropped) must never revert to pending.
+                                continue
+                            updated_el = dict(existing_el)
+                            for k, v in inc_item.items():
+                                if k == "status":
+                                    continue
+                                if k == "received_at" and updated_el.get("received_at"):
+                                    continue
+                                updated_el[k] = v
+                            cur_list[matched_idx] = updated_el
+                        else:
+                            updated_el = dict(existing_el)
+                            updated_el.update(dict(inc_item))
+                            cur_list[matched_idx] = updated_el
+                    else:
+                        cur_list.append(dict(inc_item))
+                elif inc_item not in cur_list:
+                    cur_list.append(inc_item)
+            merged_meta[list_field] = cur_list
     summary = existing.summary if spec.summary is None else spec.summary
     if target_state == existing.state and summary == existing.summary and merged_meta == existing.metadata:
         return existing
@@ -2642,6 +2797,87 @@ def apply_work_ledger_changes_on_conn(
     )
 
 
+def get_ledger_event_by_id_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    event_id: str,
+) -> Optional[WorkLedgerEventRow]:
+    """Indexed O(1) lookup of one ``WorkLedger`` event by ``event_id`` (C31)."""
+
+    b = dialect.bind
+    row = conn.execute(
+        f"""
+        SELECT {_EVENT_COLS}
+        FROM agent_work_ledger_events
+        WHERE team_id = {b} AND owner_agent_id = {b} AND event_id = {b}
+        """,
+        (team_id, owner_agent_id, event_id),
+    ).fetchone()
+    return None if row is None else _row_to_event(row)
+
+
+def allocate_work_ledger_progress_sequence_on_conn(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    owner_agent_id: str,
+    task_id: str,
+    custody_token: int,
+    emitted_at: Optional[str] = None,
+    bump_sequence: bool = True,
+) -> int:
+    """Atomically allocate the single durable holder message sequence for ``task_id`` (C25, C29).
+
+    When ``bump_sequence=True``, resets to 1 when ``custody_token`` advances past
+    ``progress_custody_token`` and otherwise increments ``progress_sequence`` monotonically.
+    When ``bump_sequence=False``, refreshes ``last_progress_at`` without consuming a new
+    sequence (used when coalescing periodic progress while an unsent frame is already queued).
+    Uses ``FOR UPDATE`` on PostgreSQL.
+    """
+
+    b = dialect.bind
+    lock_clause = " FOR UPDATE" if dialect == POSTGRES else ""
+    row = conn.execute(
+        f"""
+        SELECT progress_sequence, progress_custody_token, last_progress_at
+        FROM agent_work_ledger_tasks
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}{lock_clause}
+        """,
+        (team_id, owner_agent_id, task_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Task {task_id!r} not found in agent_work_ledger_tasks.")
+    cur_seq = int(row[0] or 0)
+    cur_token = int(row[1] or 0)
+    token = max(1, int(custody_token))
+    if not bump_sequence:
+        next_seq = cur_seq
+        next_token = max(cur_token, token)
+    elif token > cur_token:
+        next_seq = 1
+        next_token = token
+    else:
+        next_seq = cur_seq + 1
+        next_token = max(cur_token, token)
+    now_iso = emitted_at or _utc_now_iso()
+    conn.execute(
+        f"""
+        UPDATE agent_work_ledger_tasks
+        SET progress_sequence = {b},
+            progress_custody_token = {b},
+            last_progress_at = COALESCE({b}, last_progress_at),
+            updated_at = {b}
+        WHERE team_id = {b} AND owner_agent_id = {b} AND task_id = {b}
+        """,
+        (next_seq, next_token, emitted_at, now_iso, team_id, owner_agent_id, task_id),
+    )
+    return next_seq
+
+
 __all__ = [
     "CLOSED_TASK_PRUNE_KEEP",
     "LABEL_CLOSED_STATES",
@@ -2674,6 +2910,7 @@ __all__ = [
     "WorkLedgerWaitUpsert",
     "advance_digest_cursor_on_conn",
     "allocate_ledger_label_on_conn",
+    "allocate_work_ledger_progress_sequence_on_conn",
     "append_ledger_event_on_conn",
     "apply_work_ledger_changes_on_conn",
     "close_ledger_wait_on_conn",
@@ -2682,6 +2919,7 @@ __all__ = [
     "ensure_work_ledger_schema",
     "format_short_label",
     "format_task_label",
+    "get_ledger_event_by_id_on_conn",
     "get_ledger_label_by_idempotency_on_conn",
     "get_ledger_label_by_record_id_on_conn",
     "get_ledger_label_on_conn",

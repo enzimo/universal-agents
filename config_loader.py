@@ -58,6 +58,7 @@ from runtime_settings.environment import _apply_env_overrides
 from runtime_settings.governance import refuse_removed_access_settings
 from runtime_settings.agents import (
     refuse_per_type_allowed_topologies,
+    refuse_per_type_cutoff_waiting_settings,
     refuse_per_type_team_steering_settings,
 )
 from runtime_settings.timed_waits import refuse_per_type_wait_limits
@@ -1159,6 +1160,7 @@ def resolve_agent_type_settings(
         refuse_per_type_wait_limits(agent_override, str(type_name))
         refuse_per_type_allowed_topologies(agent_override, str(type_name))
         refuse_per_type_team_steering_settings(agent_override, str(type_name))
+        refuse_per_type_cutoff_waiting_settings(agent_override, str(type_name))
     validate_memory_configurations(raw_config)
     if agent_type:
         agent_overrides = _mapping_or_empty(

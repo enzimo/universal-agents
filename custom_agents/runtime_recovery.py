@@ -1835,6 +1835,11 @@ async def _transition_recovered_tasks(
             steering_hold_seconds=hold_seconds,
             steering_hold_margin_seconds=hold_margin_seconds,
         )
+        # C23 + C06: Reconcile any lingering post-access in-flight outward markers from a crash
+        # before the task resumes so ambiguous external side effects are reported as outcome_unknown.
+        from custom_agents.pending_report_runtime import reconcile_task_in_flight_on_recovery
+
+        reconcile_task_in_flight_on_recovery(agent, task_id)
         for active_hold in hold_registry.active_sessions(task_id):
             schedule_hold_deadline_wakeup(
                 agent,

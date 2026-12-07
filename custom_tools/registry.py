@@ -31,6 +31,7 @@ from custom_tools.providers.capabilities import TEAM_SKILL_PLANS_PROVIDER
 from custom_tools.providers.changes import PROVIDER as CHANGES_PROVIDER
 from custom_tools.providers.communication import PROVIDER as COMMUNICATION_PROVIDER
 from custom_tools.providers.context_memory import CONVERSATIONS_PROVIDER, OWN_CONTEXT_PROVIDER
+from custom_tools.providers.custody import PROVIDER as CUSTODY_PROVIDER
 from custom_tools.providers.memory import PROVIDER as MEMORY_PROVIDER
 from custom_tools.providers.memory_read import PROVIDER as MEMORY_READ_PROVIDER
 from custom_tools.providers.diagnostics import PROVIDER as DIAGNOSTICS_PROVIDER
@@ -130,6 +131,7 @@ TOOL_PROVIDERS = (
     SCHEDULE_RUNS_PROVIDER,
     SOLUTION_VARIATIONS_PROVIDER,
     STEERING_PROVIDER,
+    CUSTODY_PROVIDER,
     WORKER_POOLS_PROVIDER,
     FILES_PROVIDER,
     CALCULATOR_PROVIDER,

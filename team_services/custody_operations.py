@@ -43,11 +43,13 @@ from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.team_custody_repository import (
     CustodyDecideRefused,
     CustodySequenceChanged,
+    LateWorkRecord,
     STATE_CLAIMED,
     TeamTaskCustodyRecord,
 )
 from team_services.custody import (
     TeamCustodyService,
+    build_reassignment_checkpoint_steer_outbox,
     custody_window_for_host,
     custody_window_open_until,
     holder_host_retired,
@@ -491,6 +493,15 @@ class CustodyOperations:
         if decision.get("type") == "adopt_late_work":
             if not sender.is_lead:
                 return _message("not_allowed", "Only the team lead or gateway may adopt late work.")
+            if row is None:
+                return _message("not_found", f"Task {verified.raw['body']['task_id']} was not found.")
+            if verified.authority is not None:
+                bound_id = getattr(verified.authority.token.bound_to, "id", None)
+                if bound_id != row.root_task_id:
+                    return _message(
+                        "not_own_request",
+                        "Authority token does not match this task's root_task_id.",
+                    )
             return None
 
         if not (sender.is_lead or sender.is_worker):
@@ -841,11 +852,17 @@ class CustodyOperations:
         if auth_refusal is not None:
             return await self._store_and_return_refusal(outcome, auth_refusal)
 
-        # 3. Phase 4 adopt_late_work is not implemented in this release.
+        # 3. Phase 4 Step 6: adopt late work from a former holder (A3, C05).
         if decision.get("type") == "adopt_late_work":
-            return await self._store_and_return_refusal(
-                outcome,
-                _message("late_work_not_found", "No adoptable late work was found for this task."),
+            return await self._handle_adopt_late_work(
+                verified=verified,
+                sender=sender,
+                row=row,
+                task_id=task_id,
+                seen_custody_token=seen_custody_token,
+                decision=decision,
+                outcome=outcome,
+                now=now,
             )
 
         if row is None:
@@ -1026,6 +1043,26 @@ class CustodyOperations:
                 )
 
             # 6. Commit custody transfer + outbox frames + stored CommandOutcome atomically.
+            raw_from_checkpoint = decision.get("from_checkpoint")
+            from_checkpoint = (
+                dict(raw_from_checkpoint) if isinstance(raw_from_checkpoint, Mapping) else None
+            )
+
+            def _build_checkpoint_steer(
+                updated: TeamTaskCustodyRecord,
+            ) -> Optional[NewDurableOutboxEntry]:
+                if from_checkpoint is None:
+                    return None
+                return build_reassignment_checkpoint_steer_outbox(
+                    outbox,
+                    installation=installation,
+                    team_id=self._team_id,
+                    rec=updated,
+                    recipient_agent_id=target_id,
+                    checkpoint_ref=from_checkpoint,
+                    now=now,
+                )
+
             expected_seq = (
                 int(row.custody_sequence) if (override is None and row.state == STATE_CLAIMED) else None
             )
@@ -1043,11 +1080,17 @@ class CustodyOperations:
                     new_custody_window=new_window,
                     now=now,
                     command_outcome=outcome,
+                    from_checkpoint=from_checkpoint,
                     require_claimed_state=sender.is_worker,
                     expected_holder_agent_type=sender.agent_type if sender.is_worker else None,
                     expected_custody_sequence=expected_seq,
                     build_moved_outbox=_build_moved,
                     build_confirmed_outbox=_build_confirmed if target_kind == "agent" else None,
+                    build_checkpoint_steer_outbox=(
+                        _build_checkpoint_steer
+                        if target_kind == "agent" and from_checkpoint is not None
+                        else None
+                    ),
                 )
                 break
             except CustodySequenceChanged:
@@ -1091,6 +1134,226 @@ class CustodyOperations:
             result.record.custody_token,
             moved_reason,
             override is not None,
+        )
+        return result.reply
+
+    async def _handle_adopt_late_work(
+        self,
+        *,
+        verified: VerifiedFrame,
+        sender: _SenderContext,
+        row: Optional[TeamTaskCustodyRecord],
+        task_id: str,
+        seen_custody_token: int,
+        decision: Mapping[str, Any],
+        outcome: CommandOutcome,
+        now: datetime,
+    ) -> dict[str, Any]:
+        """Atomically adopt a pending former-holder ``task.result`` and optionally stop the current holder."""
+
+        if row is None:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message("not_found", f"Task {task_id} was not found."),
+            )
+        if row.is_terminal or row.stop_requested:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message(
+                    "request_closed",
+                    f"Task {task_id} is already closed or stopping (state={row.state}).",
+                ),
+            )
+        if row.custody_token < 1:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message("not_allowed", f"Task {task_id} has not been claimed yet."),
+            )
+        if seen_custody_token != row.custody_token:
+            return await self._store_and_return_refusal(
+                outcome,
+                _message(
+                    "stale_custody",
+                    f"Seen custody_token {seen_custody_token} does not match current {row.custody_token}.",
+                    current_custody_token=int(row.custody_token),
+                ),
+            )
+        if row.person_ref and self._people is not None:
+            owner_person = await asyncio.to_thread(self._people.person_by_ref, row.person_ref)
+            if owner_person is not None and not owner_person.active:
+                self._logger.warning(
+                    "Refused custody.decide(adopt_late_work) because task owner is inactive or departed. "
+                    "event=custody_decide_owner_inactive team_id=%s task_id=%s person_ref=%s",
+                    self._team_id,
+                    task_id,
+                    row.person_ref,
+                )
+                return await self._store_and_return_refusal(
+                    outcome,
+                    _message(
+                        "request_closed",
+                        f"Task {task_id} belongs to an inactive or departed person.",
+                    ),
+                )
+
+        outbox = self._custody._outbox_fn()
+        installation = self._custody._installation_fn()
+        if outbox is None or not installation:
+            raise RuntimeError("team_services outbox or installation identity is not ready for custody.decide")
+
+        late_message_id = str(decision.get("late_message_id") or "").strip()
+        stop_current = bool(decision.get("stop_current", False))
+        decided_by = (
+            str(verified.authority.token.person)
+            if sender.is_gateway and verified.authority is not None and verified.authority.token.person
+            else (sender.agent_id or "lead")
+        )
+
+        def _build_stop_current(old_row: TeamTaskCustodyRecord, _old_holder: str) -> NewDurableOutboxEntry:
+            return self._custody.build_forward_stop_entry(
+                old_row,
+                stop_id=f"adopt_late:{task_id}:{late_message_id}",
+                cascade=True,
+                reason="Adopted late work from former holder.",
+            )
+
+        def _build_moved_current(
+            _old_row: TeamTaskCustodyRecord,
+            old_holder: str,
+            old_token: int,
+            moved_seq: int,
+        ) -> NewDurableOutboxEntry:
+            return outbox.prepare_entry(
+                kind="custody.moved",
+                team=self._team_id,
+                body={
+                    "task_id": task_id,
+                    "custody_token": max(1, int(old_token)),
+                    "sequence": int(moved_seq),
+                    "reason": "adopted_elsewhere",
+                },
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "agent",
+                    "id": old_holder,
+                },
+                correlation={
+                    "task_id": task_id,
+                    "former_holder": old_holder,
+                    "late_message_id": late_message_id,
+                    "reason": "adopted_elsewhere",
+                },
+            )
+
+        def _build_requester_result(
+            updated_row: TeamTaskCustodyRecord,
+            late_rec: LateWorkRecord,
+        ) -> Optional[NewDurableOutboxEntry]:
+            if updated_row.requester_target not in {"edge", "agent"} or not updated_row.requester_id:
+                return None
+            if updated_row.requester_target == "edge" and not updated_row.delivery_ref:
+                return None
+            late_body = late_rec.body
+            raw_outcome = late_body.get("outcome")
+            if not isinstance(raw_outcome, Mapping):
+                return None
+            outcome_copy = dict(raw_outcome)
+            outcome_copy["custody_token"] = max(1, int(updated_row.custody_token))
+            result_body: dict[str, Any] = {
+                "task_id": updated_row.task_id,
+                "sequence": max(1, int(updated_row.custody_sequence)),
+                "outcome": outcome_copy,
+            }
+            if isinstance(late_body.get("summary"), str) and late_body["summary"].strip():
+                result_body["summary"] = late_body["summary"]
+            if isinstance(late_body.get("assumptions"), list) and late_body["assumptions"]:
+                result_body["assumptions"] = list(late_body["assumptions"])
+            raw_intent_ver = late_body.get("intent_version")
+            if isinstance(raw_intent_ver, int) and not isinstance(raw_intent_ver, bool) and raw_intent_ver >= 0:
+                result_body["intent_version"] = raw_intent_ver
+            if isinstance(late_body.get("steering_seen"), str) and late_body["steering_seen"].strip():
+                result_body["steering_seen"] = late_body["steering_seen"].strip()
+            if isinstance(late_body.get("coordination"), list) and late_body["coordination"]:
+                result_body["coordination"] = list(late_body["coordination"])
+            if updated_row.requester_target == "edge" and updated_row.delivery_ref:
+                result_body["delivery_ref"] = updated_row.delivery_ref
+            if updated_row.conversation_id:
+                result_body["conversation_id"] = updated_row.conversation_id
+            return outbox.prepare_entry(
+                kind="task.result",
+                team=self._team_id,
+                body=result_body,
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": updated_row.requester_target,
+                    "id": updated_row.requester_id,
+                },
+                correlation={
+                    "task_id": updated_row.task_id,
+                    "adopted_late_message_id": late_rec.message_id,
+                    "adopted_former_holder": late_rec.former_holder_agent_id,
+                },
+            )
+
+        try:
+            result = await asyncio.to_thread(
+                self._repository.decide_adopt_late_work,
+                team_id=self._team_id,
+                task_id=task_id,
+                seen_custody_token=seen_custody_token,
+                late_message_id=late_message_id,
+                stop_current=stop_current,
+                decided_by=decided_by,
+                now=now,
+                command_outcome=outcome,
+                build_stop_current_outbox=_build_stop_current,
+                build_moved_current_outbox=_build_moved_current,
+                build_requester_result_outbox=_build_requester_result,
+            )
+        except OutcomeAlreadyStored as already:
+            return already.reply
+        except OutcomeKeyTaken as taken:
+            return _message("not_allowed", str(taken))
+        except CustodyDecideRefused as refused:
+            stored_after = await asyncio.to_thread(self._repository.stored_command_outcome, outcome)
+            if stored_after is not None:
+                try:
+                    return outcome.answer_from(stored_after)
+                except OutcomeKeyTaken as taken:
+                    return _message("not_allowed", str(taken))
+            extra: dict[str, Any] = {}
+            if refused.current_custody_token is not None:
+                extra["current_custody_token"] = max(1, int(refused.current_custody_token))
+            return await self._store_and_return_refusal(
+                outcome,
+                _message(refused.outcome, refused.message, **extra),
+            )
+
+        await self._custody._sync_view_best_effort(result.record, now)
+        for entry in result.outbox_entries:
+            await self._custody._publish_entry_best_effort(entry)
+        if (
+            self._custody._blobs is not None
+            and result.record.task_id == result.record.root_task_id
+        ):
+            await self._custody._blobs.mark_request_ended_for_task(
+                result.record.task_id,
+                ended_at=now,
+                sender_is_lead=False,
+                sender_is_team_services=True,
+            )
+
+        self._logger.info(
+            "Adopted late work via custody.decide. event=team_custody_late_work_adopted "
+            "team=%s task_id=%s late_message_id=%s holder=%s custody_token=%d stop_current=%s",
+            self._team_id,
+            task_id,
+            late_message_id,
+            result.record.holder_agent_id or "-",
+            result.record.custody_token,
+            stop_current,
         )
         return result.reply
 

@@ -52,10 +52,10 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Optional
 
 from custom_messages.wire.refusals import FrameRefused
-from custom_messages.wire.trust import RETENTION, SKEW, TrustStore, VerifiedRecord
+from custom_messages.wire.trust import RETENTION, SKEW, AgentSession, TrustStore, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.bootstrap import BootstrapBundle
 from custom_transport.protocol1.private_files import (
@@ -166,6 +166,12 @@ class PersistentTrustStore:
 
         with self.lock:
             return self.store.forget(now)
+
+    def agent_session(self, installation: str, team: str, session: str) -> Optional[AgentSession]:
+        """Look up a live agent session under the store lock (``TrustStore.agent_session``)."""
+
+        with self.lock:
+            return self.store.agent_session(installation, team, session)
 
     def kept_revocations(self, installation: str) -> list[Record]:
         """The revocations records this store verified and keeps for ``installation``, oldest first.

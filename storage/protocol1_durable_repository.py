@@ -47,14 +47,21 @@ from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import ensure_column
 
-OutboxStatus = Literal["pending", "retry_scheduled", "published", "expired"]
+OutboxStatus = Literal["pending", "pending_sign", "retry_scheduled", "published", "expired"]
 
 STATUS_PENDING: OutboxStatus = "pending"
+STATUS_PENDING_SIGN: OutboxStatus = "pending_sign"
 STATUS_RETRY_SCHEDULED: OutboxStatus = "retry_scheduled"
 STATUS_PUBLISHED: OutboxStatus = "published"
 STATUS_EXPIRED: OutboxStatus = "expired"
 
-_ACTIVE_STATUSES = (STATUS_PENDING, STATUS_RETRY_SCHEDULED)
+_SIGNED_ACTIVE_STATUSES = (STATUS_PENDING, STATUS_RETRY_SCHEDULED)
+_ACTIVE_STATUSES = (STATUS_PENDING, STATUS_PENDING_SIGN, STATUS_RETRY_SCHEDULED)
+
+
+def _in_placeholders(bind: str, count: int) -> str:
+    return ", ".join([bind] * count)
+
 
 _SELECT_COLUMNS = """
     message_id,
@@ -75,6 +82,7 @@ _SELECT_COLUMNS = """
     copy_frame_text,
     copy_idempotency_key,
     copy_published_at_utc,
+    pending_sign_payload_json,
     status,
     attempt_count,
     next_attempt_at_utc,
@@ -140,6 +148,49 @@ class DurableOutboxEntry:
     report_attempt_count: int
     next_report_at_utc: Optional[datetime]
     updated_at_utc: datetime
+    pending_sign_payload: Optional[Mapping[str, Any]] = None
+
+    @property
+    def is_pending_sign(self) -> bool:
+        return self.status == STATUS_PENDING_SIGN
+
+    def body_dict(self) -> Optional[Mapping[str, Any]]:
+        """Return the protocol 1 message body whether the entry was signed or expired while ``pending_sign`` (C20)."""
+
+        if self.primary_frame_text:
+            try:
+                parsed = json.loads(self.primary_frame_text)
+            except ValueError:
+                return None
+            if isinstance(parsed, Mapping):
+                body = parsed.get("body")
+                if isinstance(body, Mapping):
+                    return body
+            return None
+        if isinstance(self.pending_sign_payload, Mapping):
+            body = self.pending_sign_payload.get("body")
+            if isinstance(body, Mapping):
+                return body
+        return None
+
+    def authority_dict(self) -> Optional[Mapping[str, Any]]:
+        """Return the protocol 1 authority block whether the entry was signed or expired while ``pending_sign`` (C20)."""
+
+        if self.primary_frame_text:
+            try:
+                parsed = json.loads(self.primary_frame_text)
+            except ValueError:
+                return None
+            if isinstance(parsed, Mapping):
+                authority = parsed.get("authority")
+                if isinstance(authority, Mapping):
+                    return authority
+            return None
+        if isinstance(self.pending_sign_payload, Mapping):
+            authority = self.pending_sign_payload.get("authority")
+            if isinstance(authority, Mapping):
+                return authority
+        return None
 
     @property
     def primary_frame_bytes(self) -> bytes:
@@ -162,7 +213,7 @@ class DurableOutboxEntry:
 
 @dataclass(frozen=True)
 class NewDurableOutboxEntry:
-    """Input payload for persisting a newly signed durable outbox entry before publication."""
+    """Input payload for persisting a newly signed (or pending-sign) durable outbox entry before publication."""
 
     message_id: str
     owner_scope: str
@@ -185,6 +236,8 @@ class NewDurableOutboxEntry:
     copy_frame_text: Optional[str] = None
     copy_idempotency_key: Optional[str] = None
     next_attempt_at_utc: Optional[datetime] = None
+    status: OutboxStatus = STATUS_PENDING
+    pending_sign_payload: Optional[Mapping[str, Any]] = None
 
 
 def _iso_utc(moment: datetime) -> str:
@@ -213,6 +266,7 @@ def _decode_str_dict(raw: Any) -> dict[str, str]:
 
 def _row_to_entry(row: Any) -> DurableOutboxEntry:
     copy_headers_raw = row["copy_headers_json"]
+    pending_sign_raw = row["pending_sign_payload_json"]
     return DurableOutboxEntry(
         message_id=str(row["message_id"]),
         owner_scope=str(row["owner_scope"]),
@@ -248,6 +302,7 @@ def _row_to_entry(row: Any) -> DurableOutboxEntry:
         report_attempt_count=int(row["report_attempt_count"] or 0),
         next_report_at_utc=_opt_parse_utc(row["next_report_at_utc"]),
         updated_at_utc=_parse_utc(row["updated_at_utc"]),
+        pending_sign_payload=None if pending_sign_raw is None else json.loads(str(pending_sign_raw)),
     )
 
 
@@ -276,6 +331,7 @@ def ensure_outbox_table(conn: Any, dialect: SqlDialect) -> None:
         copy_frame_text TEXT,
         copy_idempotency_key TEXT,
         copy_published_at_utc TEXT,
+        pending_sign_payload_json TEXT,
         status TEXT NOT NULL,
         attempt_count INTEGER NOT NULL DEFAULT 0,
         next_attempt_at_utc TEXT NOT NULL,
@@ -294,6 +350,7 @@ def ensure_outbox_table(conn: Any, dialect: SqlDialect) -> None:
         updated_at_utc TEXT NOT NULL
     )"""
     )
+    ensure_column(conn, "protocol1_durable_outbox", "pending_sign_payload_json", "TEXT")
     ensure_column(conn, "protocol1_durable_outbox", "last_logged_at_utc", "TEXT")
     ensure_column(conn, "protocol1_durable_outbox", "report_attempt_count", "INTEGER NOT NULL DEFAULT 0")
     ensure_column(conn, "protocol1_durable_outbox", "next_report_at_utc", "TEXT")
@@ -322,6 +379,10 @@ def ensure_outbox_table(conn: Any, dialect: SqlDialect) -> None:
         """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_idem
         ON protocol1_durable_outbox(owner_scope, primary_idempotency_key, status)"""
     )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_task
+        ON protocol1_durable_outbox(owner_scope, task_id, status)"""
+    )
 
 
 def insert_outbox_entry_in_tx(
@@ -331,15 +392,19 @@ def insert_outbox_entry_in_tx(
 ) -> DurableOutboxEntry:
     """Insert ``entry`` into ``protocol1_durable_outbox`` on ``conn`` inside the caller's write transaction."""
 
-    copy_fields = (
-        entry.copy_message_id,
-        entry.copy_subject,
-        entry.copy_headers,
-        entry.copy_frame_text,
-        entry.copy_idempotency_key,
-    )
-    if any(field is not None for field in copy_fields) and not all(field is not None for field in copy_fields):
-        raise ValueError("Copy frame fields must all be provided together or all omitted.")
+    if entry.status == STATUS_PENDING_SIGN:
+        if entry.pending_sign_payload is None:
+            raise ValueError("Pending-sign outbox entries require pending_sign_payload.")
+    else:
+        copy_fields = (
+            entry.copy_message_id,
+            entry.copy_subject,
+            entry.copy_headers,
+            entry.copy_frame_text,
+            entry.copy_idempotency_key,
+        )
+        if any(field is not None for field in copy_fields) and not all(field is not None for field in copy_fields):
+            raise ValueError("Copy frame fields must all be provided together or all omitted.")
 
     p = dialect.bind
     created_text = _iso_utc(entry.created_at_utc)
@@ -354,6 +419,11 @@ def insert_outbox_entry_in_tx(
         None
         if entry.copy_headers is None
         else json.dumps(dict(entry.copy_headers), sort_keys=True, separators=(",", ":"))
+    )
+    pending_sign_payload_json = (
+        None
+        if entry.pending_sign_payload is None
+        else json.dumps(dict(entry.pending_sign_payload), sort_keys=True, separators=(",", ":"))
     )
 
     conn.execute(
@@ -376,6 +446,7 @@ def insert_outbox_entry_in_tx(
             copy_frame_text,
             copy_idempotency_key,
             copy_published_at_utc,
+            pending_sign_payload_json,
             status,
             attempt_count,
             next_attempt_at_utc,
@@ -393,7 +464,7 @@ def insert_outbox_entry_in_tx(
             next_report_at_utc,
             updated_at_utc
         ) VALUES (
-            {", ".join([p] * 34)}
+            {", ".join([p] * 35)}
         )""",
         (
             entry.message_id,
@@ -414,7 +485,8 @@ def insert_outbox_entry_in_tx(
             entry.copy_frame_text,
             entry.copy_idempotency_key,
             None,
-            STATUS_PENDING,
+            pending_sign_payload_json,
+            entry.status,
             0,
             next_attempt_text,
             created_text,
@@ -494,13 +566,14 @@ class Protocol1DurableOutboxRepository:
         with self._connect() as conn:
             conn.begin_write()
             if deduplicate_unsent or deduplicate_published:
+                active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
                 if deduplicate_published:
                     existing = conn.execute(
                         f"""SELECT {_SELECT_COLUMNS}
                             FROM protocol1_durable_outbox
                             WHERE owner_scope = {p}
                               AND primary_idempotency_key = {p}
-                              AND status IN ({p}, {p}, {p})
+                              AND status IN ({p}, {active_in})
                               AND kind = {p}
                             ORDER BY CASE WHEN status = {p} THEN 0 ELSE 1 END ASC,
                                      created_at_utc ASC,
@@ -510,8 +583,7 @@ class Protocol1DurableOutboxRepository:
                             entry.owner_scope,
                             entry.primary_idempotency_key,
                             STATUS_PUBLISHED,
-                            _ACTIVE_STATUSES[0],
-                            _ACTIVE_STATUSES[1],
+                            *_ACTIVE_STATUSES,
                             entry.kind,
                             STATUS_PUBLISHED,
                         ),
@@ -522,14 +594,13 @@ class Protocol1DurableOutboxRepository:
                             FROM protocol1_durable_outbox
                             WHERE owner_scope = {p}
                               AND primary_idempotency_key = {p}
-                              AND status IN ({p}, {p})
+                              AND status IN ({active_in})
                             ORDER BY created_at_utc ASC, message_id ASC
                             LIMIT 1""",
                         (
                             entry.owner_scope,
                             entry.primary_idempotency_key,
-                            _ACTIVE_STATUSES[0],
-                            _ACTIVE_STATUSES[1],
+                            *_ACTIVE_STATUSES,
                         ),
                     ).fetchone()
                 if existing is not None:
@@ -550,6 +621,7 @@ class Protocol1DurableOutboxRepository:
         if not entries:
             return []
         p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
         stored: list[DurableOutboxEntry] = []
         with self._connect() as conn:
             conn.begin_write()
@@ -560,7 +632,7 @@ class Protocol1DurableOutboxRepository:
                             FROM protocol1_durable_outbox
                             WHERE owner_scope = {p} AND team_id = {p} AND kind = {p}
                               AND primary_idempotency_key = {p}
-                              AND status IN ({p}, {p})
+                              AND status IN ({active_in})
                             ORDER BY created_at_utc ASC, message_id ASC
                             LIMIT 1""",
                         (
@@ -568,8 +640,7 @@ class Protocol1DurableOutboxRepository:
                             item.team_id,
                             item.kind,
                             item.primary_idempotency_key,
-                            _ACTIVE_STATUSES[0],
-                            _ACTIVE_STATUSES[1],
+                            *_ACTIVE_STATUSES,
                         ),
                     ).fetchone()
                     if existing is not None:
@@ -628,13 +699,14 @@ class Protocol1DurableOutboxRepository:
         """Return a published or unsent (``pending``/``retry_scheduled``) entry in one query, preferring published."""
 
         p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
         with self._connect() as conn:
             row = conn.execute(
                 f"""SELECT {_SELECT_COLUMNS}
                     FROM protocol1_durable_outbox
                     WHERE owner_scope = {p}
                       AND primary_idempotency_key = {p}
-                      AND status IN ({p}, {p}, {p})
+                      AND status IN ({p}, {active_in})
                       AND kind = {p}
                     ORDER BY CASE WHEN status = {p} THEN 0 ELSE 1 END ASC,
                              created_at_utc ASC,
@@ -644,8 +716,7 @@ class Protocol1DurableOutboxRepository:
                     owner_scope,
                     idempotency_key,
                     STATUS_PUBLISHED,
-                    _ACTIVE_STATUSES[0],
-                    _ACTIVE_STATUSES[1],
+                    *_ACTIVE_STATUSES,
                     kind,
                     STATUS_PUBLISHED,
                 ),
@@ -683,20 +754,21 @@ class Protocol1DurableOutboxRepository:
         kind: str,
         idempotency_key: str,
     ) -> Optional[DurableOutboxEntry]:
-        """Return an unsent (``pending`` or ``retry_scheduled``) entry matching ``(owner_scope, kind, idempotency_key)``."""
+        """Return an unsent (``pending``, ``pending_sign``, or ``retry_scheduled``) entry matching ``(owner_scope, kind, idempotency_key)``."""
 
         p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
         with self._connect() as conn:
             row = conn.execute(
                 f"""SELECT {_SELECT_COLUMNS}
                     FROM protocol1_durable_outbox
                     WHERE owner_scope = {p}
                       AND primary_idempotency_key = {p}
-                      AND status IN ({p}, {p})
+                      AND status IN ({active_in})
                       AND kind = {p}
                     ORDER BY created_at_utc ASC, message_id ASC
                     LIMIT 1""",
-                (owner_scope, idempotency_key, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1], kind),
+                (owner_scope, idempotency_key, *_ACTIVE_STATUSES, kind),
             ).fetchone()
         return None if row is None else _row_to_entry(row)
 
@@ -706,21 +778,28 @@ class Protocol1DurableOutboxRepository:
         *,
         now_utc: datetime,
         limit: int = 100,
+        include_pending_sign: bool = True,
     ) -> list[DurableOutboxEntry]:
-        """Return unsent entries for ``owner_scope`` due at or before ``now_utc``, ordered by retry deadline first."""
+        """Return unsent entries for ``owner_scope`` due at or before ``now_utc``, ordered by retry deadline first.
+
+        Drain-only drainers (``identity_provider=None``) pass ``include_pending_sign=False`` so
+        unsigned pending-sign entries are skipped cleanly until a host with signing identity runs.
+        """
 
         p = self.dialect.bind
+        statuses = _ACTIVE_STATUSES if include_pending_sign else _SIGNED_ACTIVE_STATUSES
+        status_in = _in_placeholders(p, len(statuses))
         now_text = _iso_utc(now_utc)
         with self._connect() as conn:
             rows = conn.execute(
                 f"""SELECT {_SELECT_COLUMNS}
                     FROM protocol1_durable_outbox
                     WHERE owner_scope = {p}
-                      AND status IN ({p}, {p})
+                      AND status IN ({status_in})
                       AND next_attempt_at_utc <= {p}
                     ORDER BY next_attempt_at_utc ASC, created_at_utc ASC, message_id ASC
                     LIMIT {p}""",
-                (owner_scope, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1], now_text, max(1, int(limit))),
+                (owner_scope, *statuses, now_text, max(1, int(limit))),
             ).fetchall()
         return [_row_to_entry(row) for row in rows]
 
@@ -767,12 +846,13 @@ class Protocol1DurableOutboxRepository:
         """Count unsent entries and the oldest unsent ``created_at_utc`` for ``owner_scope`` (C16)."""
 
         p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
         with self._connect() as conn:
             row = conn.execute(
                 f"""SELECT COUNT(*) AS cnt, MIN(created_at_utc) AS oldest_created_at_utc
                     FROM protocol1_durable_outbox
-                    WHERE owner_scope = {p} AND status IN ({p}, {p})""",
-                (owner_scope, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+                    WHERE owner_scope = {p} AND status IN ({active_in})""",
+                (owner_scope, *_ACTIVE_STATUSES),
             ).fetchone()
         if row is None:
             return OutboxBacklog(pending_count=0, oldest_created_at_utc=None)
@@ -781,10 +861,140 @@ class Protocol1DurableOutboxRepository:
             oldest_created_at_utc=_opt_parse_utc(row["oldest_created_at_utc"]),
         )
 
+    def list_active_for_task(
+        self,
+        owner_scope: str,
+        task_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[DurableOutboxEntry]:
+        """Return active unsent outbox entries (``pending`` and ``pending_sign``) for ``task_id``."""
+
+        p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND task_id = {p}
+                      AND status IN ({active_in})
+                    ORDER BY created_at_utc ASC
+                    LIMIT {p}""",
+                (owner_scope, task_id, *_ACTIVE_STATUSES, max(1, int(limit))),
+            ).fetchall()
+        return [_row_to_entry(row) for row in rows]
+
+    def finalize_pending_sign(
+        self,
+        message_id: str,
+        *,
+        primary_subject: str,
+        primary_headers: Mapping[str, str],
+        primary_frame_text: str,
+        primary_idempotency_key: str,
+        expires_at_utc: datetime,
+        effective_expires_at_utc: datetime,
+        signed_at_utc: datetime,
+        copy_message_id: Optional[str] = None,
+        copy_subject: Optional[str] = None,
+        copy_headers: Optional[Mapping[str, str]] = None,
+        copy_frame_text: Optional[str] = None,
+        copy_idempotency_key: Optional[str] = None,
+    ) -> Optional[DurableOutboxEntry]:
+        """Atomically persist signed primary + optional copy frames for a ``pending_sign`` row (Lead ruling C01).
+
+        Transitions ``status`` from ``pending_sign`` to ``pending`` and clears
+        ``pending_sign_payload_json`` inside one write transaction BEFORE any publish attempt.
+        Because ``WHERE status = 'pending_sign'`` guards the update, an already-signed entry is
+        never overwritten or re-signed.
+        """
+
+        copy_fields = (copy_message_id, copy_subject, copy_headers, copy_frame_text, copy_idempotency_key)
+        if any(field is not None for field in copy_fields) and not all(field is not None for field in copy_fields):
+            raise ValueError("Copy frame fields must all be provided together or all omitted.")
+
+        p = self.dialect.bind
+        ts = _iso_utc(signed_at_utc)
+        primary_headers_json = json.dumps(dict(primary_headers), sort_keys=True, separators=(",", ":"))
+        copy_headers_json = (
+            None
+            if copy_headers is None
+            else json.dumps(dict(copy_headers), sort_keys=True, separators=(",", ":"))
+        )
+        with self._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET primary_subject = {p},
+                        primary_headers_json = {p},
+                        primary_frame_text = {p},
+                        primary_idempotency_key = {p},
+                        copy_message_id = {p},
+                        copy_subject = {p},
+                        copy_headers_json = {p},
+                        copy_frame_text = {p},
+                        copy_idempotency_key = {p},
+                        pending_sign_payload_json = NULL,
+                        status = {p},
+                        expires_at_utc = {p},
+                        effective_expires_at_utc = {p},
+                        next_attempt_at_utc = {p},
+                        last_error_code = NULL,
+                        last_error = NULL,
+                        updated_at_utc = {p}
+                    WHERE message_id = {p}
+                      AND status = {p}""",
+                (
+                    primary_subject,
+                    primary_headers_json,
+                    primary_frame_text,
+                    primary_idempotency_key,
+                    copy_message_id,
+                    copy_subject,
+                    copy_headers_json,
+                    copy_frame_text,
+                    copy_idempotency_key,
+                    STATUS_PENDING,
+                    _iso_utc(expires_at_utc),
+                    _iso_utc(effective_expires_at_utc),
+                    ts,
+                    ts,
+                    message_id,
+                    STATUS_PENDING_SIGN,
+                ),
+            )
+            row = conn.execute(
+                f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
+                (message_id,),
+            ).fetchone()
+            conn.commit()
+        return None if row is None else _row_to_entry(row)
+
+    def wake_pending_sign(self, owner_scope: str, *, now_utc: datetime) -> int:
+        """Make all ``pending_sign`` rows for ``owner_scope`` immediately due after cert/session renewal."""
+
+        p = self.dialect.bind
+        ts = _iso_utc(now_utc)
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""UPDATE protocol1_durable_outbox
+                    SET next_attempt_at_utc = {p},
+                        updated_at_utc = {p}
+                    WHERE owner_scope = {p}
+                      AND status = {p}
+                      AND next_attempt_at_utc > {p}""",
+                (ts, ts, owner_scope, STATUS_PENDING_SIGN, ts),
+            )
+            conn.commit()
+        return int(cursor.rowcount or 0)
+
     def mark_copy_published(self, message_id: str, *, published_at_utc: datetime) -> Optional[DurableOutboxEntry]:
         """Record that the durable copy frame was acknowledged by JetStream (before primary publish)."""
 
         p = self.dialect.bind
+        signed_in = _in_placeholders(p, len(_SIGNED_ACTIVE_STATUSES))
         ts = _iso_utc(published_at_utc)
         with self._connect() as conn:
             conn.begin_write()
@@ -794,8 +1004,8 @@ class Protocol1DurableOutboxRepository:
                         updated_at_utc = {p}
                     WHERE message_id = {p}
                       AND copy_message_id IS NOT NULL
-                      AND status IN ({p}, {p})""",
-                (ts, ts, message_id, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+                      AND status IN ({signed_in})""",
+                (ts, ts, message_id, *_SIGNED_ACTIVE_STATUSES),
             )
             row = conn.execute(
                 f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
@@ -808,6 +1018,7 @@ class Protocol1DurableOutboxRepository:
         """Record that the primary frame was acknowledged by JetStream."""
 
         p = self.dialect.bind
+        signed_in = _in_placeholders(p, len(_SIGNED_ACTIVE_STATUSES))
         ts = _iso_utc(published_at_utc)
         with self._connect() as conn:
             conn.begin_write()
@@ -819,8 +1030,8 @@ class Protocol1DurableOutboxRepository:
                         last_error = NULL,
                         updated_at_utc = {p}
                     WHERE message_id = {p}
-                      AND status IN ({p}, {p})""",
-                (ts, STATUS_PUBLISHED, ts, message_id, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+                      AND status IN ({signed_in})""",
+                (ts, STATUS_PUBLISHED, ts, message_id, *_SIGNED_ACTIVE_STATUSES),
             )
             row = conn.execute(
                 f"SELECT {_SELECT_COLUMNS} FROM protocol1_durable_outbox WHERE message_id = {p}",
@@ -840,10 +1051,16 @@ class Protocol1DurableOutboxRepository:
         logged_reason: Optional[str],
         updated_at_utc: datetime,
         last_logged_at_utc: Optional[datetime] = None,
+        keep_pending_sign: bool = False,
     ) -> Optional[DurableOutboxEntry]:
-        """Mark an active entry ``retry_scheduled`` with the next backoff deadline."""
+        """Mark an active entry ``retry_scheduled`` (or keep ``pending_sign``) with the next backoff deadline."""
 
         p = self.dialect.bind
+        target_status = STATUS_PENDING_SIGN if keep_pending_sign else STATUS_RETRY_SCHEDULED
+        match_statuses: tuple[OutboxStatus, ...] = (
+            (STATUS_PENDING_SIGN,) if keep_pending_sign else _SIGNED_ACTIVE_STATUSES
+        )
+        match_in = _in_placeholders(p, len(match_statuses))
         with self._connect() as conn:
             conn.begin_write()
             conn.execute(
@@ -857,9 +1074,9 @@ class Protocol1DurableOutboxRepository:
                         last_logged_at_utc = {p},
                         updated_at_utc = {p}
                     WHERE message_id = {p}
-                      AND status IN ({p}, {p})""",
+                      AND status IN ({match_in})""",
                 (
-                    STATUS_RETRY_SCHEDULED,
+                    target_status,
                     int(attempt_count),
                     _iso_utc(next_attempt_at_utc),
                     error_code,
@@ -868,8 +1085,7 @@ class Protocol1DurableOutboxRepository:
                     _opt_iso(last_logged_at_utc),
                     _iso_utc(updated_at_utc),
                     message_id,
-                    _ACTIVE_STATUSES[0],
-                    _ACTIVE_STATUSES[1],
+                    *match_statuses,
                 ),
             )
             row = conn.execute(
@@ -928,6 +1144,7 @@ class Protocol1DurableOutboxRepository:
         """Mark an active entry ``expired`` without re-signing; caller reports failure afterwards."""
 
         p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
         ts = _iso_utc(expired_at_utc)
         with self._connect() as conn:
             conn.begin_write()
@@ -939,7 +1156,7 @@ class Protocol1DurableOutboxRepository:
                         expired_at_utc = {p},
                         updated_at_utc = {p}
                     WHERE message_id = {p}
-                      AND status IN ({p}, {p})""",
+                      AND status IN ({active_in})""",
                 (
                     STATUS_EXPIRED,
                     "expired",
@@ -947,8 +1164,7 @@ class Protocol1DurableOutboxRepository:
                     ts,
                     ts,
                     message_id,
-                    _ACTIVE_STATUSES[0],
-                    _ACTIVE_STATUSES[1],
+                    *_ACTIVE_STATUSES,
                 ),
             )
             row = conn.execute(
@@ -985,10 +1201,18 @@ class Protocol1DurableOutboxRepository:
             conn.commit()
         return None if row is None else _row_to_entry(row)
 
-    def list_pending_owner_scopes(self, scope_prefix: str, *, limit: int = 100) -> list[str]:
+    def list_pending_owner_scopes(
+        self,
+        scope_prefix: str,
+        *,
+        limit: int = 100,
+        include_pending_sign: bool = True,
+    ) -> list[str]:
         """Return distinct ``owner_scope`` values starting with ``scope_prefix`` that still have unsent or unreported-expired entries."""
 
         p = self.dialect.bind
+        statuses = _ACTIVE_STATUSES if include_pending_sign else _SIGNED_ACTIVE_STATUSES
+        status_in = _in_placeholders(p, len(statuses))
         escaped = scope_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         pattern = f"{escaped}%"
         with self._connect() as conn:
@@ -997,12 +1221,12 @@ class Protocol1DurableOutboxRepository:
                     FROM protocol1_durable_outbox
                     WHERE owner_scope LIKE {p} ESCAPE '\\'
                       AND (
-                          status IN ({p}, {p})
+                          status IN ({status_in})
                           OR (status = {p} AND failure_reported_at_utc IS NULL)
                       )
                     ORDER BY owner_scope ASC
                     LIMIT {p}""",
-                (pattern, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1], STATUS_EXPIRED, max(1, int(limit))),
+                (pattern, *statuses, STATUS_EXPIRED, max(1, int(limit))),
             ).fetchall()
         return [str(row["owner_scope"]) for row in rows]
 
@@ -1021,6 +1245,7 @@ class Protocol1DurableOutboxRepository:
         """
 
         p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
         with self._connect() as conn:
             conn.begin_write()
             cursor = conn.execute(
@@ -1029,8 +1254,8 @@ class Protocol1DurableOutboxRepository:
                       AND team_id = {p}
                       AND kind = {p}
                       AND task_id = {p}
-                      AND status IN ({p}, {p})""",
-                (owner_scope, team_id, kind, task_id, _ACTIVE_STATUSES[0], _ACTIVE_STATUSES[1]),
+                      AND status IN ({active_in})""",
+                (owner_scope, team_id, kind, task_id, *_ACTIVE_STATUSES),
             )
             conn.commit()
         return int(cursor.rowcount or 0)
@@ -1126,6 +1351,7 @@ __all__ = [
     "Protocol1DurableOutboxRepository",
     "STATUS_EXPIRED",
     "STATUS_PENDING",
+    "STATUS_PENDING_SIGN",
     "STATUS_PUBLISHED",
     "STATUS_RETRY_SCHEDULED",
 ]

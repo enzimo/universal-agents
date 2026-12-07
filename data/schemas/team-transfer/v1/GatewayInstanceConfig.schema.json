@@ -338,6 +338,11 @@
           "title": "Blob Retention Days",
           "type": "integer"
         },
+        "checkpoint_interval_seconds": {
+          "default": 300,
+          "title": "Checkpoint Interval Seconds",
+          "type": "integer"
+        },
         "context_engine": {
           "additionalProperties": true,
           "title": "Context Engine",
@@ -351,6 +356,16 @@
         "conversation_summary_generator_type": {
           "default": "heuristic",
           "title": "Conversation Summary Generator Type",
+          "type": "string"
+        },
+        "cutoff_deadline_action": {
+          "default": "partial_result",
+          "enum": [
+            "partial_result",
+            "stop",
+            "continue"
+          ],
+          "title": "Cutoff Deadline Action",
           "type": "string"
         },
         "debug": {
@@ -599,6 +614,11 @@
           "additionalProperties": true,
           "title": "Turn Action Outbox",
           "type": "object"
+        },
+        "unreachable_overdue_seconds": {
+          "default": 86400,
+          "title": "Unreachable Overdue Seconds",
+          "type": "integer"
         },
         "worker_pools": {
           "$ref": "#/$defs/WorkerPoolsConfig"

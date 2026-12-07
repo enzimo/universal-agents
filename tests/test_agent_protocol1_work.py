@@ -3245,6 +3245,7 @@ async def test_f7_f8_host_outbox_scope_survives_restart_and_lead_replay_scope_de
         inbox_ready=lambda: True,
         on_admitted=lambda: None,
     )
+    bridge1._outbox._clock = clock
     # F7: stable host outbox scope; F8: durable lead:<team> replay scope.
     assert bridge1._outbox.owner_scope == f"host:{TEAM}:lead"
     assert bridge1._owns_outbox_drainer is False
@@ -3337,7 +3338,7 @@ async def test_f7_f8_host_outbox_scope_survives_restart_and_lead_replay_scope_de
 
     # F7: NATS recovers -> lead-2's outbox drains lead-1's unsent frame!
     fail_pub["fail"] = False
-    bridge2._outbox._clock = lambda: datetime.now(timezone.utc) + timedelta(seconds=5)
+    bridge2._outbox._clock = lambda: clock.now + timedelta(seconds=5)
     assert await bridge2._outbox.drain_once() == 1
     assert any(p[2].get(HEADER_KIND) == "task.result" for p in js.published)
 

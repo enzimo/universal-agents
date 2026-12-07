@@ -50,12 +50,6 @@ FUTURE_STEP_EFFECT_OWNERS: Mapping[str, str] = {
     "setup_wait_closed": "Phase 4 Step 4",
     "access_wait_open": "Phase 4 Step 5",
     "steering_received": "Phase 4 Step 5",
-    "standin_holder": "Phase 4 Step 6",
-    "standin_progress": "Phase 4 Step 6",
-    "standin_returned": "Phase 4 Step 6",
-    "custody_confirmed": "Phase 4 Step 6",
-    "custody_lost": "Phase 4 Step 6",
-    "hold_account": "Phase 4 Step 6",
     "coordination_wait_open": "Phase 4 Step 8",
     "coordination_wait_closed": "Phase 4 Step 8",
 }
@@ -292,6 +286,33 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
         msg_id = _str_opt(fact.get("message_id")) or ""
         details.update({"former_holder": former_holder, "message_id": msg_id})
         summary = f"Late work arrived from former holder {former_holder}"
+        subtask_record_id = body_task_id or task_id
+        if subtask_record_id and msg_id:
+            late_item: dict[str, Any] = {
+                "message_id": msg_id,
+                "former_holder": former_holder,
+                "kind": "task.result",
+                "status": "pending",
+                "adoptable": True,
+            }
+            if ctx.now:
+                late_item["received_at"] = ctx.now
+            list_patches: dict[str, tuple[Optional[str], tuple[Any, ...]]] = {
+                "late_work": ("message_id", (late_item,)),
+            }
+            if former_holder:
+                list_patches["former_holders"] = (None, (former_holder,))
+            label_updates.append(
+                WorkLedgerLabelStateUpdate(
+                    task_id=task_id if (task_id and task_id != subtask_record_id) else None,
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=subtask_record_id,
+                    state=None,
+                    list_merge_patches=list_patches,
+                    list_merge_only_when_pending=frozenset({"late_work"}),
+                    now=ctx.now,
+                )
+            )
     elif fact_type == "intent_changed":
         root_tid = _str_opt(fact.get("root_task_id")) or task_id
         version = int(fact.get("version") or 0)
@@ -664,7 +685,10 @@ def _handle_delegated_resolved(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
     if child_task_id:
-        metadata_patch: dict[str, Any] = {"outcome_state": outcome_state}
+        metadata_patch: dict[str, Any] = {
+            "outcome_state": outcome_state,
+            "standin_state": "resolved",
+        }
         if ctx.message_id:
             metadata_patch["result_message_id"] = ctx.message_id
         if result_intent_version is not None:
@@ -777,6 +801,276 @@ def _handle_report_received(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     )
 
 
+def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Update requester stand-in holder and liveness on ``task.claimed`` (11A.10, C18).
+
+    ``TaskClaimedBody`` carries ``claim_id``, ``task_id``, ``parent_task_id``, and ``recovered``;
+    the claiming worker identity comes from ``ctx.sender_agent_id`` (verified frame issuer).
+    Authoritative ``custody_token`` advancement arrives via ``ledger.fact(custody_confirmed)``.
+    """
+
+    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
+    parent_task_id = ctx.task_id if (ctx.task_id and ctx.task_id != child_task_id) else None
+    holder = ctx.sender_agent_id or _str_opt(ctx.body.get("holder")) or ""
+    claim_id = _str_opt(ctx.body.get("claim_id")) or ""
+    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    if child_task_id and holder:
+        patch: dict[str, Any] = {
+            "holder": holder,
+            "standin_state": "active",
+            "unreachable_since": None,
+        }
+        if ctx.now:
+            patch["last_heard_at"] = ctx.now
+        if claim_id:
+            patch["last_claim_id"] = claim_id
+        label_updates = (
+            WorkLedgerLabelStateUpdate(
+                task_id=parent_task_id,
+                label_kind=LABEL_KIND_SUBTASK,
+                record_id=child_task_id,
+                state=None,
+                metadata_patch=patch,
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_updates=label_updates,
+        events=(
+            _event(
+                ctx,
+                task_id=parent_task_id or child_task_id,
+                summary=f"Subtask claimed by {holder or 'worker'}",
+                details={"child_task_id": child_task_id, "holder": holder, "claim_id": claim_id},
+            ),
+        ),
+    )
+
+
+def _handle_standin_progress(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Update requester stand-in progress monotonically on ``task.progress`` (11A.10)."""
+
+    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
+    parent_task_id = ctx.task_id if (ctx.task_id and ctx.task_id != child_task_id) else None
+    status_text = _str_opt(ctx.body.get("status")) or ""
+    prog_state = _str_opt(ctx.body.get("state")) or "working"
+    raw_seq = ctx.body.get("sequence")
+    seq = int(raw_seq) if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 1 else 1
+    raw_tok = ctx.body.get("custody_token")
+    token = int(raw_tok) if isinstance(raw_tok, int) and not isinstance(raw_tok, bool) and raw_tok >= 1 else 1
+    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    if child_task_id:
+        patch: dict[str, Any] = {
+            "custody_token": token,
+            "progress_sequence": seq,
+            "last_progress_status": status_text[:500],
+            "last_progress_state": prog_state,
+            "standin_state": "active",
+            "unreachable_since": None,
+        }
+        if ctx.now:
+            patch["last_heard_at"] = ctx.now
+        if ctx.sender_agent_id:
+            patch["holder"] = ctx.sender_agent_id
+        raw_cp = ctx.body.get("checkpoint")
+        if isinstance(raw_cp, Mapping):
+            patch["checkpoint_ref"] = dict(raw_cp)
+        raw_asm = ctx.body.get("assumptions")
+        if isinstance(raw_asm, list):
+            patch["assumptions"] = [dict(a) for a in raw_asm if isinstance(a, Mapping)][:20]
+        raw_held = ctx.body.get("held_actions")
+        if isinstance(raw_held, list):
+            patch["held_actions"] = [dict(h) for h in raw_held if isinstance(h, Mapping)][:50]
+        expected_finish = _str_opt(ctx.body.get("expected_finish"))
+        if expected_finish:
+            patch["expected_finish"] = expected_finish
+        steering_seen = _str_opt(ctx.body.get("steering_seen"))
+        if steering_seen:
+            patch["steering_seen"] = steering_seen
+        label_updates = (
+            WorkLedgerLabelStateUpdate(
+                task_id=parent_task_id,
+                label_kind=LABEL_KIND_SUBTASK,
+                record_id=child_task_id,
+                state=None,
+                metadata_patch=patch,
+                monotonic_tuple_fields=("custody_token", "progress_sequence"),
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_updates=label_updates,
+        events=(
+            _event(
+                ctx,
+                task_id=parent_task_id or child_task_id,
+                summary=f"Progress ({prog_state}): {status_text or 'updated'}"[:500],
+                details={
+                    "child_task_id": child_task_id,
+                    "sequence": seq,
+                    "custody_token": token,
+                    "state": prog_state,
+                },
+            ),
+        ),
+    )
+
+
+def _handle_standin_returned(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Update requester stand-in when a worker hands back a subtask (``task.handback``, 11A.10)."""
+
+    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
+    parent_task_id = ctx.task_id if (ctx.task_id and ctx.task_id != child_task_id) else None
+    reason = _str_opt(ctx.body.get("reason")) or "handed_back"
+    handback_id = _str_opt(ctx.body.get("handback_id")) or ""
+    former = ctx.sender_agent_id or ""
+    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    if child_task_id:
+        patch: dict[str, Any] = {
+            "holder": None,
+            "standin_state": "quiet",
+            "unreachable_since": None,
+            "last_handback_reason": reason,
+        }
+        if handback_id:
+            patch["last_handback_id"] = handback_id
+        if ctx.now:
+            patch["last_heard_at"] = ctx.now
+        list_patches: Optional[dict[str, tuple[Optional[str], tuple[Any, ...]]]] = (
+            {"former_holders": (None, (former,))} if former else None
+        )
+        label_updates = (
+            WorkLedgerLabelStateUpdate(
+                task_id=parent_task_id,
+                label_kind=LABEL_KIND_SUBTASK,
+                record_id=child_task_id,
+                state=None,
+                metadata_patch=patch,
+                list_merge_patches=list_patches,
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_updates=label_updates,
+        events=(
+            _event(
+                ctx,
+                task_id=parent_task_id or child_task_id,
+                summary=f"Subtask handed back by {former or 'holder'} ({reason})",
+                details={
+                    "child_task_id": child_task_id,
+                    "former_holder": former,
+                    "reason": reason,
+                    "handback_id": handback_id,
+                },
+            ),
+        ),
+    )
+
+
+def _handle_custody_confirmed_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Record confirmed custody window/token in holder's WorkLedger (``custody.confirmed``, 11A.14)."""
+
+    task_id = _resolve_task_id(ctx)
+    token = ctx.body.get("custody_token")
+    seq = ctx.body.get("sequence")
+    reason = _str_opt(ctx.body.get("reason")) or "claimed"
+    window = ctx.body.get("custody_window")
+    details: dict[str, Any] = {
+        "custody_token": token,
+        "sequence": seq,
+        "reason": reason,
+    }
+    if isinstance(window, Mapping):
+        details["custody_window"] = dict(window)
+    return WorkLedgerChanges(
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Custody confirmed ({reason}, token {token})",
+                details=details,
+            ),
+        )
+    )
+
+
+def _handle_custody_lost_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Record custody move/loss event in former holder's WorkLedger (``custody.moved``, 11A.10)."""
+
+    task_id = _resolve_task_id(ctx)
+    token = ctx.body.get("custody_token")
+    seq = ctx.body.get("sequence")
+    reason = _str_opt(ctx.body.get("reason")) or "reassigned"
+    return WorkLedgerChanges(
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Custody moved away ({reason}, token {token})",
+                details={"custody_token": token, "sequence": seq, "reason": reason},
+            ),
+        )
+    )
+
+
+def _handle_hold_account_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Update requester stand-in with worker's ``task.account`` checkpoint, assumptions, and held actions."""
+
+    child_task_id = _str_opt(ctx.body.get("task_id")) or ""
+    parent_task_id = ctx.task_id if (ctx.task_id and ctx.task_id != child_task_id) else None
+    raw_stage = ctx.body.get("stage")
+    stage: Mapping[str, Any] = raw_stage if isinstance(raw_stage, Mapping) else {}
+    stage_type = _str_opt(stage.get("type")) or "immediate"
+    label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
+    if child_task_id:
+        patch: dict[str, Any] = {
+            "standin_state": "active",
+            "unreachable_since": None,
+            "last_account_stage": stage_type,
+        }
+        if ctx.now:
+            patch["last_heard_at"] = ctx.now
+        if stage_type == "immediate":
+            step = _str_opt(stage.get("current_step"))
+            if step:
+                patch["last_progress_status"] = step
+            raw_cp = stage.get("checkpoint")
+            if isinstance(raw_cp, Mapping):
+                patch["checkpoint_ref"] = dict(raw_cp)
+            raw_asm = stage.get("assumptions")
+            if isinstance(raw_asm, list):
+                patch["assumptions"] = [dict(a) for a in raw_asm if isinstance(a, Mapping)][:20]
+            raw_held = stage.get("held_actions")
+            if isinstance(raw_held, list):
+                patch["held_actions"] = [dict(h) for h in raw_held if isinstance(h, Mapping)][:50]
+        else:
+            note = _str_opt(stage.get("note"))
+            if note:
+                patch["last_progress_status"] = note[:500]
+        label_updates = (
+            WorkLedgerLabelStateUpdate(
+                task_id=parent_task_id,
+                label_kind=LABEL_KIND_SUBTASK,
+                record_id=child_task_id,
+                state=None,
+                metadata_patch=patch,
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        label_updates=label_updates,
+        events=(
+            _event(
+                ctx,
+                task_id=parent_task_id or child_task_id,
+                summary=f"Worker steering account received ({stage_type})",
+                details={"child_task_id": child_task_id, "stage_type": stage_type},
+            ),
+        ),
+    )
+
+
 def _record_event_only_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     """Shared event-only handler for Step 4–8 and lifecycle-owned effects (C08, C10, C24)."""
 
@@ -811,6 +1105,13 @@ LEDGER_EFFECT_HANDLERS: Mapping[str, EffectHandler] = {
     "task_stopped": _record_event_only_effect,
     "person_notified": _record_event_only_effect,
     "send_refused": _record_event_only_effect,
+    # Step 6 production-wired concrete handlers (11A.10, 11A.14)
+    "standin_holder": _handle_standin_holder,
+    "standin_progress": _handle_standin_progress,
+    "standin_returned": _handle_standin_returned,
+    "custody_confirmed": _handle_custody_confirmed_effect,
+    "custody_lost": _handle_custody_lost_effect,
+    "hold_account": _handle_hold_account_effect,
     # Step 4-8-owned effects mapped to shared event-only handler naming owning step (C10, C24)
     "access_wait_closed": _record_event_only_effect,
     "form_wait_open": _record_event_only_effect,
@@ -819,12 +1120,6 @@ LEDGER_EFFECT_HANDLERS: Mapping[str, EffectHandler] = {
     "setup_wait_closed": _record_event_only_effect,
     "access_wait_open": _record_event_only_effect,
     "steering_received": _record_event_only_effect,
-    "standin_holder": _record_event_only_effect,
-    "standin_progress": _record_event_only_effect,
-    "standin_returned": _record_event_only_effect,
-    "custody_confirmed": _record_event_only_effect,
-    "custody_lost": _record_event_only_effect,
-    "hold_account": _record_event_only_effect,
     "coordination_wait_open": _record_event_only_effect,
     "coordination_wait_closed": _record_event_only_effect,
 }

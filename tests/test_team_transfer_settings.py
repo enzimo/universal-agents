@@ -872,3 +872,48 @@ def test_version_25_export_upgrades_with_allowed_topologies_default_and_v26_carr
     assert not plan2.by_outcome(RecordOutcome.REFUSED)
     imported_v26 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
     assert imported_v26.agent.allowed_topologies == ["hub_and_spoke", "same_type_peers"]
+
+
+def test_version_27_export_upgrades_with_cutoff_waiting_defaults_and_v28_carries_choice(
+    tmp_path: Path,
+) -> None:
+    """Settings v28 adds cut-off waiting rules (unreachable_overdue_seconds, checkpoint_interval_seconds, cutoff_deadline_action)."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV27(SettingsSection):
+        schema_version = 27
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v27")
+    target = tmp_path / "from-v27"
+    plan = _import(_export(tmp_path / "src-v27", path, ExportedAsV27()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported_v27 = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported_v27.heartbeat.enabled is False
+    assert imported_v27.agent.unreachable_overdue_seconds == 86_400
+    assert imported_v27.agent.checkpoint_interval_seconds == 300
+    assert imported_v27.agent.cutoff_deadline_action == "partial_result"
+
+    def set_cutoff_rules(config: Any) -> None:
+        config.agent.unreachable_overdue_seconds = 7_200
+        config.agent.checkpoint_interval_seconds = 120
+        config.agent.cutoff_deadline_action = "stop"
+
+    path2, _config2 = _old_instance(tmp_path / "src-v28", set_cutoff_rules)
+    out2 = _export(tmp_path / "src-v28", path2)
+    carried = {record.dotted: record.value for record in _records(out2)}
+    assert carried["agent.unreachable_overdue_seconds"] == 7_200
+    assert carried["agent.checkpoint_interval_seconds"] == 120
+    assert carried["agent.cutoff_deadline_action"] == "stop"
+
+    target2 = tmp_path / "to-v28"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    imported_v28 = GatewayInstanceConfig.load(target2 / "instance_config.yaml")
+    assert imported_v28.agent.unreachable_overdue_seconds == 7_200
+    assert imported_v28.agent.checkpoint_interval_seconds == 120
+    assert imported_v28.agent.cutoff_deadline_action == "stop"

@@ -315,6 +315,7 @@ class _ConnectionLifecycle:
     connecting_client: Any = None
     reconnecting: bool = False
     disconnected_logged: bool = False
+    saw_unplanned_disconnect: bool = False
     aborting: bool = False
     credential_rotating: bool = False
     rotation_pending: bool = False
@@ -573,6 +574,7 @@ class NatsTransportAdapter:
         # thread reads status_findings (C02).
         self._stopped_receivers_lock = threading.Lock()
         self._stopped_receivers: dict[str, StoppedReceiver] = {}
+        self._reconnect_callbacks: list[Callable[[], Any]] = []
 
     def set_unexpected_close_handler(
         self, handler: Optional[UnexpectedCloseHandler]
@@ -1062,6 +1064,7 @@ class NatsTransportAdapter:
                 server,
             )
             return
+        lifecycle.saw_unplanned_disconnect = True
         if lifecycle.disconnected_logged:
             # nats-py invokes disconnected_cb again inside _close(); keep logs clean.
             self._logger.debug(
@@ -1124,6 +1127,34 @@ class NatsTransportAdapter:
             )
         if lifecycle.reconnect_event is not None:
             lifecycle.reconnect_event.set()
+        # C38: Fire reconnect callbacks on any unplanned reconnect, including when credential
+        # renewal started while the link was already down (credential_rotating=True after disconnect).
+        should_fire_reconnect = (not lifecycle.credential_rotating) or lifecycle.saw_unplanned_disconnect
+        lifecycle.saw_unplanned_disconnect = False
+        if should_fire_reconnect:
+            for cb in tuple(self._reconnect_callbacks):
+                try:
+                    res = cb()
+                    if asyncio.iscoroutine(res) or hasattr(res, "__await__"):
+                        await res
+                except Exception:  # noqa: BLE001
+                    self._logger.warning(
+                        "NATS reconnect callback failed. event=nats_reconnect_callback_failed client_name=%s",
+                        self.config.name or "",
+                        exc_info=True,
+                    )
+
+    def add_reconnect_callback(self, callback: Callable[[], Any]) -> None:
+        """Register a listener invoked when the NATS client restores a non-rotation connection (C02)."""
+
+        if callback not in self._reconnect_callbacks:
+            self._reconnect_callbacks.append(callback)
+
+    def remove_reconnect_callback(self, callback: Callable[[], Any]) -> None:
+        """Unregister a reconnect listener."""
+
+        with contextlib.suppress(ValueError):
+            self._reconnect_callbacks.remove(callback)
 
     async def _handle_nats_closed(self, lifecycle: _ConnectionLifecycle) -> None:
         lifecycle.reconnecting = False

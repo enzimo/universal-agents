@@ -5,6 +5,7 @@ Structured payload contracts used for Strands structured output.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
@@ -34,7 +35,27 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage, new_schedule
 from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskAnswer, TaskQueryChoiceOption, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from custom_messages.wire.encoding import format_timestamp
+from runtime_settings.agents import CutoffDeadlineAction
 from storage.turn_attachments import INVENTORY_LIMIT
+
+
+def _normalize_optional_utc_timestamp(value: Optional[str], *, field_name: str) -> Optional[str]:
+    """Validate an optional ISO-8601 timestamp with timezone and normalize to UTC wire RFC3339."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp with timezone (e.g. 2026-12-02T18:00:00Z).")
+    cleaned = value.strip()
+    iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    try:
+        parsed = datetime.fromisoformat(iso_candidate)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a valid ISO-8601 timestamp with timezone: {value!r}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field_name} must include a timezone offset or trailing 'Z': {value!r}")
+    return format_timestamp(parsed.astimezone(timezone.utc))
 
 
 SCHEDULE_REQUIRES_CONTINUATION = (
@@ -1078,6 +1099,18 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         max_length=8,
         description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
     )
+    deadline_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC deadline for this delegated task (work.deadline.at).",
+    )
+    deadline_rule: Optional[CutoffDeadlineAction] = Field(
+        default=None,
+        description="Optional action at deadline_at when cut off ('partial_result', 'stop', or 'continue'); defaults to team setting.",
+    )
+    expected_offline_until: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC timestamp until which the target host is expected to be offline.",
+    )
 
     @model_validator(mode="after")
     def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
@@ -1090,6 +1123,13 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             )
         if self.decisions_ahead is not None and len(set(self.decisions_ahead)) != len(self.decisions_ahead):
             raise ValueError("decisions_ahead must not contain duplicate kinds.")
+        if self.deadline_rule is not None and not self.deadline_at:
+            raise ValueError("deadline_rule requires deadline_at to be set.")
+        self.deadline_at = _normalize_optional_utc_timestamp(self.deadline_at, field_name="deadline_at")
+        self.expected_offline_until = _normalize_optional_utc_timestamp(
+            self.expected_offline_until,
+            field_name="expected_offline_until",
+        )
         if self.manager_escalation is not None:
             _validate_model_escalation_payload(self.manager_escalation, str(self.task.problem_statement or ""))
         return self
@@ -1113,6 +1153,9 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             manager_escalation=self.manager_escalation,
             attachment_ids=self.attachment_ids,
             decisions_ahead=normalized_decisions,
+            deadline_at=self.deadline_at,
+            deadline_rule=self.deadline_rule,
+            expected_offline_until=self.expected_offline_until,
         )
 
 
@@ -1129,6 +1172,9 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
         description="Worker escalation metadata for TeamArchitect.",
     )
     decisions_ahead: SkipJsonSchema[None] = None
+    deadline_at: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    deadline_rule: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    expected_offline_until: SkipJsonSchema[None] = None  # type: ignore[assignment]
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -1576,6 +1622,18 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         max_length=8,
         description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION + " Only for delegate_task.",
     )
+    deadline_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC deadline (delegate_task only).",
+    )
+    deadline_rule: Optional[CutoffDeadlineAction] = Field(
+        default=None,
+        description="Optional action at deadline_at when cut off (delegate_task only).",
+    )
+    expected_offline_until: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC expected offline end time (delegate_task only).",
+    )
     forward_subtask: Optional[str] = Field(
         default=None,
         description="Completed subtask label (e.g. S1) to forward verbatim (task_response only).",
@@ -1590,6 +1648,21 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
     def validate_action_payload(self) -> "FireworksModelTurnAction":
         if self.attachment_ids is not None and self.action_type != "delegate_task":
             raise ValueError("attachment_ids may only be set when action_type is delegate_task.")
+        if (
+            self.deadline_at is not None
+            or self.deadline_rule is not None
+            or self.expected_offline_until is not None
+        ) and self.action_type != "delegate_task":
+            raise ValueError("deadline_at, deadline_rule, and expected_offline_until may only be set when action_type is delegate_task.")
+        if self.deadline_rule is not None and not self.deadline_at:
+            raise ValueError("deadline_rule requires deadline_at to be set.")
+        if self.deadline_at is not None:
+            self.deadline_at = _normalize_optional_utc_timestamp(self.deadline_at, field_name="deadline_at")
+        if self.expected_offline_until is not None:
+            self.expected_offline_until = _normalize_optional_utc_timestamp(
+                self.expected_offline_until,
+                field_name="expected_offline_until",
+            )
         if self.decisions_ahead is not None:
             if self.action_type != "delegate_task":
                 raise ValueError("decisions_ahead may only be set when action_type is delegate_task.")
@@ -1745,6 +1818,9 @@ class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     secure_credential_collection_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
     signup_automation_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
     decisions_ahead: SkipJsonSchema[None] = None
+    deadline_at: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    deadline_rule: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    expected_offline_until: SkipJsonSchema[None] = None  # type: ignore[assignment]
 
 
 class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
@@ -1785,6 +1861,18 @@ class DelegateTaskAction(BaseModel):
         default=None,
         description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
     )
+    deadline_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC deadline for this delegated task (work.deadline.at).",
+    )
+    deadline_rule: Optional[CutoffDeadlineAction] = Field(
+        default=None,
+        description="Optional action at deadline_at when cut off ('partial_result', 'stop', or 'continue').",
+    )
+    expected_offline_until: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC timestamp until which the target host is expected to be offline.",
+    )
 
     @model_validator(mode="after")
     def validate_delegate_task(self) -> "DelegateTaskAction":
@@ -1797,6 +1885,13 @@ class DelegateTaskAction(BaseModel):
 
             normalized = normalize_model_decisions_ahead(self.decisions_ahead)
             self.decisions_ahead = normalized or None
+        if self.deadline_rule is not None and not self.deadline_at:
+            raise ValueError("deadline_rule requires deadline_at to be set.")
+        self.deadline_at = _normalize_optional_utc_timestamp(self.deadline_at, field_name="deadline_at")
+        self.expected_offline_until = _normalize_optional_utc_timestamp(
+            self.expected_offline_until,
+            field_name="expected_offline_until",
+        )
         return self
 
 
