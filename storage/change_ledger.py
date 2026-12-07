@@ -710,6 +710,17 @@ def close_request(
     )
 
 
+REQUEST_TERMINAL_STATES: frozenset[ProgressState] = frozenset(
+    {
+        ProgressState.COMPLETED,
+        ProgressState.FAILED,
+        ProgressState.CANCELLED,
+        ProgressState.ABANDONED,
+    }
+)
+REQUEST_TERMINAL_STATE_VALUES: frozenset[str] = frozenset(state.value for state in REQUEST_TERMINAL_STATES)
+
+
 def schedule_run_token_digest(context_id: str, permit: AuthorityTokenRecord) -> str:
     """Canonical digest stored in ``change_requests.token_digest`` for a permit-backed scheduled run (C40)."""
 
@@ -753,9 +764,7 @@ def record_task_request_state(
     if is_child and schedule_run is None:
         return
 
-    terminal = task.state in {
-        ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.ABANDONED,
-    }
+    terminal = task.state in REQUEST_TERMINAL_STATES
 
     def _reuse_admitted(request_id: str, token_digest: str) -> bool:
         existing = conn.execute(

@@ -2745,9 +2745,20 @@ def test_09_postgres_first_start_conversion_end_to_end(tmp_path: Path) -> None:
         assert rescan.counts.converted_schedule_runs == 0
         assert _snapshot_pg_rows() == after_first
 
-        # 10. C40: Re-saving the converted PostgreSQL snapshot (including in-flight scheduled run
-        #     task_pg_sched_run) with NO process verifier bound MUST succeed using the admitted
-        #     change_requests.token_digest opened during upgrade!
+        # 10. C40 + C43: Converted PostgreSQL scheduled run row has exact state='open', root_task_id,
+        #     and token_digest; re-saving the snapshot with verifier=None MUST succeed!
+        from storage.change_ledger import schedule_run_token_digest
+
+        with connect_postgres(isolated_dsn) as conn:
+            sr_req = conn.execute(
+                "SELECT state, root_task_id, token_digest FROM change_requests WHERE team_id = %s AND request_id = 'schedule_run_pg_run1'",
+                (pg_team,),
+            ).fetchone()
+        assert sr_req is not None
+        assert sr_req[0] == "open"
+        assert sr_req[1] == "task_pg_sched_run"
+        assert sr_req[2] == schedule_run_token_digest("schedule_run_pg_run1", sr_rec.meta.gateway_context.schedule_run.permit)
+
         set_process_verifier(None)
         pg_runtime_repo = create_runtime_state_repository(
             storage_settings=config.resolve_manager_storage_settings(env={"POSTGRES_DSN": isolated_dsn})
@@ -3033,3 +3044,187 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
         assert run_bundle_module.main() == 2
     finally:
         _stop_proc(nats_proc)
+
+
+def test_c43_c44_upgrade_schedule_run_partial_stays_open_terminal_closes_and_owner_mismatch_skipped(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C43 + C44: During 0.9->0.10 upgrade, PARTIAL scheduled runs stay open, COMPLETED/CANCELLED close as ended/stopped,
+    and a scheduled run whose permit person differs from task.owner_person_id logs a warning and opens no row."""
+
+    from storage.change_ledger import schedule_run_token_digest
+
+    forget_task_context_keys()
+    try:
+        config = _make_config(tmp_path)
+        gw_signer = _Legacy09Signer("gateway", "gateway-c43")
+        sched_signer = _Legacy09Signer("scheduler", "scheduler-c43")
+        old_env = {
+            "ACCESS_CONTEXT_VERIFY_KEYS": json.dumps([gw_signer.verify_entry, sched_signer.verify_entry]),
+        }
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        past = now - timedelta(hours=1)
+        end_3d = now + timedelta(days=3)
+
+        ada_permit = sched_signer.sign_permit(
+            permit_id="permit_c43_ada", team_id=TEAM, schedule_id="sched_c43",
+            person_id="ada", issued_at=past, expires_at=end_3d,
+        )
+        bo_permit = sched_signer.sign_permit(
+            permit_id="permit_c43_bo", team_id=TEAM, schedule_id="sched_c43_bo",
+            person_id="bo", issued_at=past, expires_at=end_3d,
+        )
+
+        def _sr(cid: str, permit: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "permit": permit,
+                "context_id": cid,
+                "conversation_id": "conv_c43",
+                "started_at_utc": past.isoformat(),
+            }
+
+        manager_db = config.layout.task_database_path
+        manager_db.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(manager_db)) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE active_task_runtime (
+                    owner_agent_id TEXT PRIMARY KEY,
+                    owner_agent_name TEXT,
+                    team_id TEXT,
+                    owner_named_agent_type TEXT,
+                    runtime_state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE active_task_runtime_records (
+                    owner_agent_id TEXT NOT NULL,
+                    section TEXT NOT NULL,
+                    record_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    payload_digest TEXT NOT NULL,
+                    PRIMARY KEY (owner_agent_id, section, record_id)
+                );
+                """
+            )
+            header = canonical_json(
+                {
+                    "layout_version": 1,
+                    "task_order": ["task_sr_partial", "task_sr_completed", "task_sr_cancelled", "task_sr_mismatch"],
+                    "header": {"schema_version": 3, "task_queue": []},
+                }
+            )
+            conn.execute(
+                "INSERT INTO active_task_runtime VALUES (?, ?, ?, ?, ?, ?)",
+                ("lead_1", "Lead", TEAM, "TeamArchitect", header, past.isoformat()),
+            )
+            records = (
+                ("task_sr_partial", _task_record_dict(
+                    task_id="task_sr_partial", owner_person_id="ada",
+                    schedule_run=_sr("schedule_run_c43_partial", ada_permit), state="partial",
+                )),
+                ("task_sr_completed", _task_record_dict(
+                    task_id="task_sr_completed", owner_person_id="ada",
+                    schedule_run=_sr("schedule_run_c43_completed", ada_permit), state="completed",
+                )),
+                ("task_sr_cancelled", _task_record_dict(
+                    task_id="task_sr_cancelled", owner_person_id="ada",
+                    schedule_run=_sr("schedule_run_c43_cancelled", ada_permit), state="cancelled",
+                )),
+                ("task_sr_mismatch", _task_record_dict(
+                    task_id="task_sr_mismatch", owner_person_id="ada",
+                    schedule_run=_sr("schedule_run_c44_mismatch", bo_permit), state="in_progress",
+                )),
+            )
+            for rid, rdoc in records:
+                pjson = canonical_json(rdoc)
+                conn.execute(
+                    "INSERT INTO active_task_runtime_records VALUES (?, ?, ?, ?, ?)",
+                    ("lead_1", "tasks", rid, pjson, payload_digest(pjson)),
+                )
+            conn.commit()
+
+        AccessRepository(config.manager_storage_settings).replace_people(
+            TEAM,
+            [
+                TeamPersonV1(
+                    person_ref=new_person_ref(),
+                    team_id=TEAM,
+                    person_id="ada",
+                    standing=PersonStanding.ACTIVE,
+                    roles=("owner",),
+                    changed_at_utc=past,
+                ),
+                TeamPersonV1(
+                    person_ref=new_person_ref(),
+                    team_id=TEAM,
+                    person_id="bo",
+                    standing=PersonStanding.ACTIVE,
+                    roles=("member",),
+                    changed_at_utc=past,
+                ),
+            ],
+            at=past,
+        )
+        identities = SigningIdentities(
+            gateway=broker_gateway_identity(TEAM),
+            scheduler=broker_scheduler_identity(TEAM),
+        )
+        with caplog.at_level(logging.WARNING):
+            upgrade_authority_tokens(config, env=old_env, identities=identities, now=now)
+
+        assert "event=authority_upgrade_schedule_run_owner_mismatch" in caplog.text
+
+        runtime_repo = create_runtime_state_repository(storage_settings=config.manager_storage_settings)
+        snap_rows = runtime_repo.load_task_runtime_by_owner("lead_1")
+        snap = RuntimeSnapshotV3.model_validate_json(snap_rows[0].runtime_state_json)
+        by_tid = {t.task_id: t for t in snap.tasks}
+
+        with sqlite3.connect(str(manager_db)) as conn:
+            req_rows = {
+                str(r[0]): (str(r[1]), str(r[2]), str(r[3]), str(r[4]))
+                for r in conn.execute(
+                    "SELECT request_id, person_id, state, root_task_id, token_digest FROM change_requests WHERE team_id = ?",
+                    (TEAM,),
+                ).fetchall()
+            }
+
+        # C43: PARTIAL stays OPEN with exact root_task_id & token_digest; COMPLETED is ENDED; CANCELLED is STOPPED.
+        for cid, tid, expected_state in (
+            ("schedule_run_c43_partial", "task_sr_partial", "open"),
+            ("schedule_run_c43_completed", "task_sr_completed", "ended"),
+            ("schedule_run_c43_cancelled", "task_sr_cancelled", "stopped"),
+        ):
+            assert cid in req_rows
+            person_id, state, root_tid, digest = req_rows[cid]
+            assert person_id == "ada"
+            assert state == expected_state
+            assert root_tid == tid
+            converted_sr = by_tid[tid].meta.gateway_context.schedule_run
+            assert converted_sr is not None
+            assert digest == schedule_run_token_digest(cid, converted_sr.permit)
+
+        # C44: Mismatched permit owner (bo permit on ada task) opens NO change_requests row!
+        assert "schedule_run_c44_mismatch" not in req_rows
+
+        # Re-saving the PARTIAL task (without the mismatched task) with verifier=None succeeds and keeps row open!
+        set_process_verifier(None)
+        clean_snap = snap.model_copy(
+            update={"tasks": [t for t in snap.tasks if t.task_id != "task_sr_mismatch"]}
+        )
+        runtime_repo.save_task_runtime(
+            owner_agent_id="lead_1",
+            owner_agent_name="Lead",
+            team_id=TEAM,
+            owner_named_agent_type="TeamArchitect",
+            runtime_state_json=clean_snap.model_dump_json(),
+            expect_existing=True,
+        )
+        with sqlite3.connect(str(manager_db)) as conn:
+            partial_state = conn.execute(
+                "SELECT state FROM change_requests WHERE team_id = ? AND request_id = 'schedule_run_c43_partial'",
+                (TEAM,),
+            ).fetchone()[0]
+        assert partial_state == "open"
+    finally:
+        forget_task_context_keys()
