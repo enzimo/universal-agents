@@ -2,20 +2,25 @@
 
 Implements the protocol 1 ``shared_work.*`` family against ``storage.coordination_repository``:
 - CP4 (read operations): ``shared_work.count``, ``shared_work.list``, ``shared_work.check``,
-  with strict sender/session/authority/custody verification, resource-key validation,
+  with strict sender/session/authority/custody verification via the shared
+  ``team_services.people.resolve_root_task_caller`` (C25), resource-key validation,
   per-resource privacy and access enforcement (Revision 5, §7.3 & §7.7), derived request
   states (C04, keeping ``change_requests.state`` strictly ``open|stopped|ended``), and
   exact wait-graph loop detection for ``can_wait``.
-- CP5-CP6 add the mutating operations (``claim``, ``extend``, ``release``, ``note``, ``wait``),
-  the FIFO claim granter, durable ``wait.ended`` delivery, startup reconciliation, and the
-  earliest-deadline wake loop on the same module.
+- CP5 (mutating operations): ``shared_work.claim``, ``shared_work.extend``,
+  ``shared_work.release``, and ``shared_work.note``, using ``CommandOnce`` (C05) for
+  idempotent retries, ``SensitiveContentRules`` for model-written reasons/notes,
+  15+10+10=35m claim timers, Revision 5 waiter-place protection, one-hold-at-a-time,
+  2026-11-06 own-wait exemption on ``claim``, all-or-none multi-resource claims, and
+  per-request per-key note caps (3).
+- CP6 adds ``shared_work.wait``, the FIFO claim granter, durable ``wait.ended`` delivery,
+  startup reconciliation, and the earliest-deadline wake loop on the same module.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
@@ -36,24 +41,30 @@ from access_control.ownership import (
     RESOURCE_SCHEDULE,
     private_access,
 )
-from access_control.people_directory import PeopleDirectory, PersonNow
+from access_control.people_directory import PeopleDirectory
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     ClassificationSource,
     OperationResolutionV1,
 )
-from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
-from custom_messages.wire.ids import AGENT_ID
+from custom_messages.wire.refusals import FrameRefused
+from id_generation import new_id
+from knowledge_base.sensitive_content import SensitiveContentRules
 from storage.change_ledger import CHANGE_REQUESTS_TABLE, RequestState
 from storage.coordination_repository import (
     CHANGE_REQUESTS_KIND_COLUMN,
     CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,
     CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN,
     CHANGE_REQUESTS_TITLE_COLUMN,
+    CLAIM_EXTENSION_DURATION,
+    CLAIM_INITIAL_DURATION,
+    CLAIM_MAX_EXTENSIONS,
     MAX_LIST_ITEMS,
     MAX_RESOURCES_PER_CALL,
+    NOTE_MAX_CHARS,
+    NOTE_MAX_PER_KEY_PER_REQUEST,
     RESOURCE_NOTES_TABLE,
     WORK_CLAIMS_TABLE,
     WORK_CLAIM_RESOURCES_TABLE,
@@ -71,23 +82,26 @@ from storage.coordination_repository import (
     find_overlapping_claims,
     find_overlapping_waits,
     format_storage_utc,
+    insert_claim_tx,
     is_file_key,
     is_person_space_key,
     list_resource_notes,
+    lock_team_coordination,
     parse_utc,
     person_scope_for_key,
     resources_overlap,
     safe_validate_resource_key,
 )
+from storage.operation_outcomes import OutcomeKeyTaken
 from storage.sql_dialect import POSTGRES, SqlDialect
 from storage.team_custody_repository import (
-    STATE_CLAIMED,
     STATE_HANDED_BACK,
     STATE_QUEUED,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
 )
-from team_services.people import CommandPerson
+from team_services.outcomes import AnswerUnknown, CommandOnce
+from team_services.people import RootTaskCaller, resolve_root_task_caller
 from team_services.service import OperationFamily
 from team_services.task_activity import RootTree, TaskActivityReader, custody_progress_state
 from team_services.wire_helpers import message_reply as _message_reply, short_text, utc as _utc
@@ -99,32 +113,46 @@ SHARED_WORK_READ_KINDS: tuple[str, ...] = (
     "shared_work.list",
     "shared_work.check",
 )
-SHARED_WORK_KINDS: tuple[str, ...] = SHARED_WORK_READ_KINDS
-SIDE_BY_SIDE_KINDS: frozenset[str] = frozenset(SHARED_WORK_READ_KINDS)
+SHARED_WORK_WRITE_KINDS: tuple[str, ...] = (
+    "shared_work.claim",
+    "shared_work.extend",
+    "shared_work.release",
+    "shared_work.note",
+)
+SHARED_WORK_KINDS: tuple[str, ...] = SHARED_WORK_READ_KINDS + SHARED_WORK_WRITE_KINDS
+SIDE_BY_SIDE_KINDS: frozenset[str] = frozenset(SHARED_WORK_KINDS)
 
-_AGENT_HOST_ROLES = frozenset({"lead_host", "worker_host"})
 _VALID_REQUEST_KINDS = frozenset(k.value for k in RequestKind)
 _FALLBACK_TITLE = "Running request"
 _FALLBACK_REASON = "Working on resource"
 _RUNTIME_ERROR_TEXT = "Shared-work coordination request failed; try again in a moment."
+_OUTCOME_NOT_STORED_TEXT = "The shared-work change could not be recorded; try again in a moment."
 
 _COUNT_REPLY = body_model("shared_work.count.reply")[0]
 _LIST_REPLY = body_model("shared_work.list.reply")[0]
 _CHECK_REPLY = body_model("shared_work.check.reply")[0]
+_CLAIM_REPLY = body_model("shared_work.claim.reply")[0]
+_EXTEND_REPLY = body_model("shared_work.extend.reply")[0]
+_RELEASE_REPLY = body_model("shared_work.release.reply")[0]
+_NOTE_REPLY = body_model("shared_work.note.reply")[0]
+
+_REPLY_ADAPTERS: dict[str, Any] = {
+    "shared_work.count": _COUNT_REPLY,
+    "shared_work.list": _LIST_REPLY,
+    "shared_work.check": _CHECK_REPLY,
+    "shared_work.claim": _CLAIM_REPLY,
+    "shared_work.extend": _EXTEND_REPLY,
+    "shared_work.release": _RELEASE_REPLY,
+    "shared_work.note": _NOTE_REPLY,
+}
 
 
-@dataclass(frozen=True)
-class _Caller:
-    """Verified caller identity extracted from a protocol 1 frame + custody check."""
+class _CommandRefusal(Exception):
+    """Internal typed refusal raised inside ``CommandOnce.run`` so the refusal is stored atomically."""
 
-    agent_id: str
-    agent_type: str
-    task_id: str
-    root_task_id: str
-    request_id: str
-    person_id: str  # empty for team maintenance
-    person: Optional[CommandPerson]
-    schedule_id: Optional[str]
+    def __init__(self, reply: dict[str, Any]) -> None:
+        super().__init__(str(reply.get("message") or reply.get("outcome") or "refused"))
+        self.reply = reply
 
 
 def _validate_reply(adapter: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -242,7 +270,7 @@ def _note_wire(note: ResourceNoteRecord) -> dict[str, Any]:
     return {
         "note_id": note.note_id,
         "resource": note.resource_key,
-        "text": short_text(note.text, max_len=500, fallback="Note"),
+        "text": short_text(note.text, max_len=NOTE_MAX_CHARS, fallback="Note"),
         "written_at": _wire_ts(note.written_at_utc),
     }
 
@@ -297,12 +325,10 @@ def detect_wait_loop(
         """,
         (team_id, ClaimState.ACTIVE.value, now_iso),
     ).fetchall()
-    # (resource_key, person_scope, request_id) newest first
     claim_entries: list[tuple[str, str, str]] = [
         (str(r[0]), str(r[1] or ""), str(r[2])) for r in active_claim_res_rows
     ]
 
-    # Build adjacency: req -> set of requests it currently waits on.
     adj: dict[str, set[str]] = {}
     resource_waits_by_scope: dict[str, list[WorkWaitRecord]] = {}
     for w in active_waits:
@@ -319,18 +345,15 @@ def detect_wait_loop(
             for rk, holder_req in scope_claims:
                 if holder_req != w.request_id and resources_overlap(w.resource_key, rk):
                     targets.add(holder_req)
-            # Revision 5: earlier active waiters on overlapping resources block later waiters.
             for earlier in scope_waits[:idx]:
                 if earlier.request_id != w.request_id and resources_overlap(w.resource_key, earlier.resource_key):
                     targets.add(earlier.request_id)
 
-    # BFS from blockers to see if waiting_request_id is reachable.
     visited: set[str] = set()
     queue: deque[str] = deque(blockers)
     while queue:
         node = queue.popleft()
         if node == waiting_request_id:
-            # Collect resources held by waiting_request_id that any visited blocker/waiter waits on (newest first).
             holding: list[str] = []
             seen_keys: set[str] = set()
             own_claims = [(rk, sc) for rk, sc, req in claim_entries if req == waiting_request_id]
@@ -359,10 +382,12 @@ class SharedWorkOperations:
         self,
         repository: CoordinationRepository,
         people: PeopleDirectory,
+        custody: TeamCustodyRepository,
         *,
-        custody: Optional[TeamCustodyRepository] = None,
         access_service: Optional[AccessService] = None,
         activity: Optional[TaskActivityReader] = None,
+        sensitive_content: Optional[SensitiveContentRules] = None,
+        on_claim_ended: Optional[Callable[..., None]] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -372,35 +397,67 @@ class SharedWorkOperations:
         self._custody = custody
         self._access_service = access_service
         self._activity = activity
+        self._sensitive_content = sensitive_content or SensitiveContentRules()
+        self._on_claim_ended = on_claim_ended
         self._clock = clock
         self._logger = logger
 
     def family(self) -> OperationFamily:
-        """Handlers at ``svc.team``; read operations run side by side."""
+        """Handlers at ``svc.team``, running side by side with DB lock serialization and outcome upkeep."""
 
         return OperationFamily(
             handlers={kind: self.handle for kind in SHARED_WORK_KINDS},
             side_by_side=SIDE_BY_SIDE_KINDS,
+            upkeep=self.purge_outcomes,
         )
 
     async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
         return await asyncio.to_thread(self.answer, verified)
 
+    async def purge_outcomes(self) -> None:
+        """Delete expired stored replies from ``operation_outcomes``."""
+
+        purged = await asyncio.to_thread(self._repository.purge_command_outcomes, _utc(self._clock()))
+        if purged:
+            self._logger.info("Deleted old shared-work stored replies. event=team_shared_work_outcomes_purged count=%s", purged)
+
     def answer(self, verified: VerifiedFrame) -> dict[str, Any]:
         kind = verified.frame.kind
         body = verified.raw.get("body") or {}
         try:
-            caller_or_refusal = self._authorize_caller(verified, body)
-            if isinstance(caller_or_refusal, dict):
-                return self._validated_error_reply(kind, caller_or_refusal)
-            caller = caller_or_refusal
+            check = resolve_root_task_caller(
+                verified,
+                task_id=str(body.get("task_id") or ""),
+                people=self._people,
+                custody=self._custody,
+                logger=self._logger,
+                allow_inactive_person=(kind == "shared_work.release"),
+            )
+            if check.caller is None:
+                refusal = self._validated_error_reply(kind, _message_reply("not_allowed", check.reason))
+                if kind in SHARED_WORK_WRITE_KINDS and check.person_id:
+                    once = self._once_for_actor(verified, actor_id=check.person_id, kind=kind)
+                    stored = once.stored_reply()
+                    return stored if stored is not None else once.final(refusal)
+                return refusal
+            caller = check.caller
             if kind == "shared_work.count":
                 return self._handle_count(caller)
             if kind == "shared_work.list":
                 return self._handle_list(caller, body)
             if kind == "shared_work.check":
                 return self._handle_check(caller, body)
+            if kind == "shared_work.claim":
+                return self._handle_claim(verified, caller, body)
+            if kind == "shared_work.extend":
+                return self._handle_extend(verified, caller, body)
+            if kind == "shared_work.release":
+                return self._handle_release(verified, caller, body)
+            if kind == "shared_work.note":
+                return self._handle_note(verified, caller, body)
             return self._validated_error_reply(kind, _message_reply("runtime_error", f"Unsupported operation {kind!r}."))
+        except (FrameRefused, AnswerUnknown):
+            raise
         except Exception:  # noqa: BLE001 - every unhandled error becomes a typed runtime_error reply
             self._logger.warning(
                 "Unhandled error answering shared_work request. event=team_shared_work_error team=%s kind=%s",
@@ -410,90 +467,39 @@ class SharedWorkOperations:
             )
             return self._validated_error_reply(kind, _message_reply("runtime_error", _RUNTIME_ERROR_TEXT))
 
-    # -- authorization, custody, and resource access -----------------------------------
+    # -- idempotency, principals, and resource access ----------------------------------
 
     def _validated_error_reply(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-        adapter = {
-            "shared_work.count": _COUNT_REPLY,
-            "shared_work.list": _LIST_REPLY,
-            "shared_work.check": _CHECK_REPLY,
-        }.get(kind)
+        adapter = _REPLY_ADAPTERS.get(kind)
         if adapter is None:
             return payload
         return _validate_reply(adapter, payload)
 
-    def _authorize_caller(self, verified: VerifiedFrame, body: Mapping[str, Any]) -> _Caller | dict[str, Any]:
-        cert = verified.certificate
-        if cert is None or not (_AGENT_HOST_ROLES & set(cert.roles)):
-            return _message_reply("not_allowed", "Only a lead or worker host may call shared_work operations.")
-        session = verified.session
-        if session is None:
-            return _message_reply("not_allowed", "shared_work requires a verified agent session.")
-        raw_agent = session.agent
-        raw_type = session.agent_type
-        if (
-            not isinstance(raw_agent, str)
-            or not AGENT_ID.fits(raw_agent)
-            or not isinstance(raw_type, str)
-            or not raw_type.strip()
-        ):
-            return _message_reply("not_allowed", "shared_work requires a valid agent identity.")
+    def _once_for_actor(self, verified: VerifiedFrame, *, actor_id: str, kind: str) -> CommandOnce:
+        adapter = _REPLY_ADAPTERS[kind]
 
-        authority = verified.authority
-        if authority is None or authority.token.bound_to.type != "root_task":
-            return _message_reply("not_allowed", "shared_work requires a root_task authority token.")
-        bound = authority.token.bound_to
-        token_root_id = str(bound.id or "").strip()
-        token_request_id = str(bound.request_id or "").strip()
-        if not token_root_id or is_schedule_permit_binding(token_root_id) or is_schedule_permit_binding(token_request_id):
-            return _message_reply("not_allowed", "shared_work requires a root_task authority token, not a schedule permit.")
+        def _key_taken(error: OutcomeKeyTaken) -> dict[str, Any]:
+            outcome = "runtime_error" if kind == "shared_work.release" else "not_allowed"
+            return _validate_reply(adapter, _message_reply(outcome, str(error)))
 
-        task_id = str(body.get("task_id") or "").strip()
-        if not task_id:
-            return _message_reply("not_allowed", "shared_work requires a valid task_id.")
-
-        schedule_id = authority.token.schedule_id if isinstance(authority.token.schedule_id, str) else None
-        person_ref = authority.token.person if isinstance(authority.token.person, str) else None
-        person_cmd: Optional[CommandPerson] = None
-        person_id = ""
-        if person_ref is not None:
-            now_person: Optional[PersonNow] = self._people.person_by_ref(person_ref)
-            if now_person is None:
-                return _message_reply("not_allowed", "The authority token names a person this team does not know.")
-            if not now_person.active or not now_person.roles:
-                return _message_reply("not_allowed", f"The person is {now_person.describe()} in this team.")
-            person_cmd = CommandPerson(now_person.person_id, self._team_id, now_person.roles)
-            person_id = now_person.person_id
-
-        # Verify the sending agent currently holds task_id and that it belongs to token_root_id.
-        if self._custody is not None:
-            row = self._custody.get(self._team_id, task_id)
-            if (
-                row is None
-                or row.state != STATE_CLAIMED
-                or row.holder_agent_id != raw_agent
-                or row.root_task_id != token_root_id
-            ):
-                return _message_reply(
-                    "not_allowed",
-                    "The agent does not currently hold this task under the authority token's root task.",
-                )
-
-        # Canonical coordination request identity (C18): signed request_id (== AgentPrincipal.work_id),
-        # falling back to root_task_id when no distinct request_id is carried.
-        request_id = token_request_id or token_root_id
-        return _Caller(
-            agent_id=raw_agent,
-            agent_type=raw_type,
-            task_id=task_id,
-            root_task_id=token_root_id,
-            request_id=request_id,
-            person_id=person_id,
-            person=person_cmd,
-            schedule_id=schedule_id,
+        return CommandOnce.for_frame(
+            self._repository,
+            verified,
+            team_id=self._team_id,
+            person_id=actor_id,
+            clock=lambda: _utc(self._clock()),
+            key_taken=_key_taken,
+            not_stored=_validate_reply(adapter, _message_reply("runtime_error", _OUTCOME_NOT_STORED_TEXT)),
+            logger=self._logger,
+            reply_for=lambda payload: _validate_reply(adapter, payload),
+            reply_from_receipt=lambda payload: _validate_reply(adapter, payload),
         )
 
-    def _principals(self, caller: _Caller) -> tuple[AgentPrincipal, Optional[PersonPrincipal]]:
+    def _once(self, verified: VerifiedFrame, caller: RootTaskCaller, *, kind: str) -> CommandOnce:
+        outcome_actor = caller.person_id or f"system:{caller.agent_id}"
+        return self._once_for_actor(verified, actor_id=outcome_actor, kind=kind)
+
+    def _principals(self, caller: RootTaskCaller) -> tuple[AgentPrincipal, Optional[PersonPrincipal]]:
         assert self._access_service is not None
         role = self._access_service.agent_role_of(caller.agent_type)
         job_schedule = (
@@ -509,8 +515,9 @@ class SharedWorkOperations:
             schedule_id=job_schedule,
             work_id=caller.request_id,
         )
+        # C25: always feed caller.decision_roles (() for unvouched runs) into PersonPrincipal.
         person_principal = (
-            PersonPrincipal(caller.person.person_id, caller.person.team_id, caller.person.roles)
+            PersonPrincipal(caller.person.person_id, caller.person.team_id, caller.decision_roles)
             if caller.person is not None
             else None
         )
@@ -520,14 +527,13 @@ class SharedWorkOperations:
         self,
         conn: Any,
         dialect: SqlDialect,
-        caller: _Caller,
+        caller: RootTaskCaller,
         resource_key: str,
         *,
         level: AccessLevel,
     ) -> Optional[dict[str, Any]]:
         """Enforce Revision 5 resource-key access and privacy checks BEFORE any coordination read or write."""
 
-        # Team maintenance (no person) never reaches a person's private space (§7.7).
         if not caller.person_id and (is_person_space_key(resource_key) or resource_key.startswith("file:users/")):
             return _message_reply("not_allowed", "Team maintenance cannot access a person's private space.")
 
@@ -565,13 +571,11 @@ class SharedWorkOperations:
         if resource_key.startswith("account:"):
             return self._check_account_key_access(caller, resource_key, level=level)
 
-        # Knowledge pages (team/personal), memory facts (coremem/usermem), and heartbeat items:
-        # personal space was already gated above for team maintenance and is scoped to caller.person_id.
         return None
 
     def _check_folder_key_access(
         self,
-        caller: _Caller,
+        caller: RootTaskCaller,
         resource_key: str,
         *,
         level: AccessLevel,
@@ -612,7 +616,7 @@ class SharedWorkOperations:
         self,
         conn: Any,
         dialect: SqlDialect,
-        caller: _Caller,
+        caller: RootTaskCaller,
         *,
         table: str,
         id_col: str,
@@ -646,7 +650,7 @@ class SharedWorkOperations:
             resource_id=record_id,
             action=action,
             team_id=self._team_id,
-            roles=caller.person.roles,
+            roles=caller.decision_roles,
         )
         if not decision.allowed:
             return _message_reply("not_allowed", decision.reason)
@@ -654,12 +658,11 @@ class SharedWorkOperations:
 
     def _check_account_key_access(
         self,
-        caller: _Caller,
+        caller: RootTaskCaller,
         resource_key: str,
         *,
         level: AccessLevel,
     ) -> Optional[dict[str, Any]]:
-        # Grammar: account:<kind>:<name>:<team|person>
         parts = resource_key.split(":")
         if len(parts) != 4:
             return _message_reply("invalid_request", f"Invalid account resource key {resource_key!r}.")
@@ -684,9 +687,29 @@ class SharedWorkOperations:
                 return _message_reply("not_allowed", decision.reason or "Access to that account tool is not allowed.")
         return None
 
+    def _validate_resource_list(self, raw_resources: Any) -> tuple[Optional[list[str]], Optional[dict[str, Any]]]:
+        if not isinstance(raw_resources, list) or not (1 <= len(raw_resources) <= MAX_RESOURCES_PER_CALL):
+            return None, _message_reply(
+                "invalid_request",
+                f"resources must contain 1 to {MAX_RESOURCES_PER_CALL} resource keys.",
+            )
+        validated: list[str] = []
+        seen: set[str] = set()
+        for raw_key in raw_resources:
+            if not isinstance(raw_key, str):
+                return None, _message_reply("invalid_request", "Resource keys must be strings.")
+            key = safe_validate_resource_key(raw_key)
+            if key is None:
+                return None, _message_reply("invalid_request", f"Invalid resource key {raw_key!r}.")
+            if key in seen:
+                return None, _message_reply("invalid_request", f"Duplicate resource key {key!r}.")
+            seen.add(key)
+            validated.append(key)
+        return validated, None
+
     # -- shared_work.count -------------------------------------------------------------
 
-    def _handle_count(self, caller: _Caller) -> dict[str, Any]:
+    def _handle_count(self, caller: RootTaskCaller) -> dict[str, Any]:
         now = _utc(self._clock())
         with self._repository.connect() as conn:
             counts = count_person_work(
@@ -761,7 +784,7 @@ class SharedWorkOperations:
             return "waiting_for_person"
         return "running"
 
-    def _handle_list(self, caller: _Caller, body: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_list(self, caller: RootTaskCaller, body: Mapping[str, Any]) -> dict[str, Any]:
         now = _utc(self._clock())
         now_iso = format_storage_utc(now)
         dialect = self._repository.dialect
@@ -770,7 +793,6 @@ class SharedWorkOperations:
         limit = max(1, min(64, int(body.get("limit", 16))))
 
         with self._repository.connect() as conn:
-            # 1. this_request: own live claims & active waits across all tasks of this request.
             own_claim_rows = conn.execute(
                 f"""
                 SELECT team_id, claim_id, request_id, root_task_id, person_id, agent_id, task_id,
@@ -827,7 +849,6 @@ class SharedWorkOperations:
                 "waits_total": len(own_waits),
             }
 
-            # 2. Other open requests of the same person (empty for team maintenance, §7.7).
             if not caller.person_id:
                 return _validate_reply(
                     _LIST_REPLY,
@@ -909,11 +930,10 @@ class SharedWorkOperations:
                     nrec = _row_to_note(nrow)
                     notes_by_req.setdefault(nrec.request_id, []).append(nrec)
 
-        # Batch-load custody trees and held activity outside the coordination read connection (C04).
         trees_by_root: dict[str, RootTree] = {}
         activities_by_root: dict[str, Any] = {}
         root_ids = [str(r[1] or r[0]) for r in page_rows]
-        if self._custody is not None and root_ids:
+        if root_ids:
             custody_rows = self._custody.list_by_root_tasks(self._team_id, root_ids, open_only=True)
             grouped: dict[str, list[TeamTaskCustodyRecord]] = {}
             for row in custody_rows:
@@ -984,7 +1004,7 @@ class SharedWorkOperations:
 
     def _format_seen_claim(
         self,
-        caller: _Caller,
+        caller: RootTaskCaller,
         overlap: OverlappingClaim,
         titles: Mapping[str, str],
     ) -> dict[str, Any]:
@@ -1008,7 +1028,6 @@ class SharedWorkOperations:
                 "reason": _clean_reason(claim.reason),
             }
         else:
-            # §7.7: another team member's request reveals ONLY whose='another_member'.
             holder = {"whose": "another_member"}
         return {
             "claim_id": claim.claim_id,
@@ -1020,11 +1039,11 @@ class SharedWorkOperations:
 
     def _format_seen_note(
         self,
-        caller: _Caller,
+        caller: RootTaskCaller,
         note: ResourceNoteRecord,
         titles: Mapping[str, str],
     ) -> dict[str, Any]:
-        text = short_text(note.text, max_len=500, fallback="Note")
+        text = short_text(note.text, max_len=NOTE_MAX_CHARS, fallback="Note")
         if note.request_id == caller.request_id:
             return {
                 "whose": "this_request",
@@ -1048,12 +1067,9 @@ class SharedWorkOperations:
                 "text": text,
                 "written_at": _wire_ts(note.written_at_utc),
             }
-        # §7.7: another team member's note reveals ONLY that one exists, never text or metadata.
         return {"whose": "another_member"}
 
-    def _caller_request_closed(self, conn: Any, dialect: SqlDialect, caller: _Caller) -> bool:
-        if not caller.person_id:
-            return False
+    def _caller_request_closed(self, conn: Any, dialect: SqlDialect, caller: RootTaskCaller) -> bool:
         p = dialect.bind
         row = conn.execute(
             f"SELECT state FROM {CHANGE_REQUESTS_TABLE} WHERE team_id = {p} AND request_id = {p}",
@@ -1061,36 +1077,14 @@ class SharedWorkOperations:
         ).fetchone()
         return row is not None and str(row[0]) != RequestState.OPEN.value
 
-    def _handle_check(self, caller: _Caller, body: Mapping[str, Any]) -> dict[str, Any]:
-        raw_resources = body.get("resources")
-        if not isinstance(raw_resources, list) or not (1 <= len(raw_resources) <= MAX_RESOURCES_PER_CALL):
-            return _validate_reply(
-                _CHECK_REPLY,
-                _message_reply("invalid_request", f"resources must contain 1 to {MAX_RESOURCES_PER_CALL} resource keys."),
-            )
-        validated_keys: list[str] = []
-        seen_keys: set[str] = set()
-        for raw_key in raw_resources:
-            if not isinstance(raw_key, str):
-                return _validate_reply(_CHECK_REPLY, _message_reply("invalid_request", "Resource keys must be strings."))
-            key = safe_validate_resource_key(raw_key)
-            if key is None:
-                return _validate_reply(
-                    _CHECK_REPLY,
-                    _message_reply("invalid_request", f"Invalid resource key {raw_key!r}."),
-                )
-            if key in seen_keys:
-                return _validate_reply(
-                    _CHECK_REPLY,
-                    _message_reply("invalid_request", f"Duplicate resource key {key!r}."),
-                )
-            seen_keys.add(key)
-            validated_keys.append(key)
+    def _handle_check(self, caller: RootTaskCaller, body: Mapping[str, Any]) -> dict[str, Any]:
+        validated_keys, invalid_reply = self._validate_resource_list(body.get("resources"))
+        if invalid_reply is not None or validated_keys is None:
+            return _validate_reply(_CHECK_REPLY, invalid_reply or _message_reply("invalid_request", "Invalid resources."))
 
         now = _utc(self._clock())
         dialect = self._repository.dialect
         with self._repository.connect() as conn:
-            # Access first (Revision 5, §7.3): check ALL keys BEFORE reading any claim or note.
             for key in validated_keys:
                 refusal = self._check_resource_access(conn, dialect, caller, key, level=AccessLevel.READ)
                 if refusal is not None:
@@ -1176,10 +1170,523 @@ class SharedWorkOperations:
             },
         )
 
+    # -- shared_work.claim (CP5) -------------------------------------------------------
+
+    def _refusal_for(self, kind: str, error: Exception) -> dict[str, Any]:
+        if isinstance(error, _CommandRefusal):
+            return _validate_reply(_REPLY_ADAPTERS[kind], error.reply)
+        self._logger.warning(
+            "Error executing shared_work mutation. event=team_shared_work_mutation_error team=%s kind=%s",
+            self._team_id,
+            kind,
+            exc_info=True,
+        )
+        return _validate_reply(_REPLY_ADAPTERS[kind], _message_reply("runtime_error", _RUNTIME_ERROR_TEXT))
+
+    def _handle_claim(
+        self,
+        verified: VerifiedFrame,
+        caller: RootTaskCaller,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kind = "shared_work.claim"
+        once = self._once(verified, caller, kind=kind)
+        stored = once.stored_reply()
+        if stored is not None:
+            return stored
+
+        validated_keys, invalid_reply = self._validate_resource_list(body.get("resources"))
+        if invalid_reply is not None or validated_keys is None:
+            return once.final(
+                _validate_reply(_CLAIM_REPLY, invalid_reply or _message_reply("invalid_request", "Invalid resources."))
+            )
+
+        raw_reason_val = body.get("reason")
+        raw_reason = raw_reason_val.strip() if isinstance(raw_reason_val, str) else ""
+        if not raw_reason or len(raw_reason) > 500:
+            return once.final(
+                _validate_reply(_CLAIM_REPLY, _message_reply("invalid_request", "reason must be 1 to 500 characters."))
+            )
+        scan = self._sensitive_content.scan(raw_reason)
+        if scan.is_blocked:
+            return once.final(
+                _validate_reply(
+                    _CLAIM_REPLY,
+                    _message_reply("sensitive_content", short_text(scan.blocked_message(), max_len=500)),
+                )
+            )
+
+        now = _utc(self._clock())
+        dialect = self._repository.dialect
+
+        def attempt() -> dict[str, Any]:
+            with self._repository.connect() as conn:
+                # Access first (Revision 5, §7.3): check WRITE access on ALL keys before taking the lock.
+                for key in validated_keys:
+                    refusal = self._check_resource_access(conn, dialect, caller, key, level=AccessLevel.WRITE)
+                    if refusal is not None:
+                        raise _CommandRefusal(refusal)
+
+                conn.begin_write()
+                lock_team_coordination(conn, dialect, self._team_id)
+                once.outcome.raise_if_stored(conn, dialect)
+
+                if self._caller_request_closed(conn, dialect, caller):
+                    raise _CommandRefusal(_message_reply("request_closed", "This request has already ended."))
+
+                # All-or-none check across every requested resource:
+                # - Revision 5 one-hold-at-a-time: own live overlapping claims also refuse.
+                # - Revision 5 waiter-place protection: another request's active overlapping waits refuse.
+                # - 2026-11-06 rule: this request's own active waits NEVER refuse its own claims.
+                conflicts_raw: list[tuple[str, list[OverlappingClaim], int]] = []
+                same_person_req_ids: set[str] = set()
+                for key in validated_keys:
+                    scope = person_scope_for_key(key, caller.person_id)
+                    overlaps = find_overlapping_claims(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        resource_key=key,
+                        person_scope=scope,
+                        now=now,
+                    )
+                    other_waits = [
+                        w
+                        for w in find_overlapping_waits(
+                            conn,
+                            dialect,
+                            team_id=self._team_id,
+                            resource_key=key,
+                            person_scope=scope,
+                            now=now,
+                        )
+                        if w.request_id != caller.request_id
+                    ]
+                    waiting_requests = len({w.request_id for w in other_waits})
+                    if overlaps or waiting_requests > 0:
+                        conflicts_raw.append((key, overlaps, waiting_requests))
+                        for oc in overlaps[:MAX_LIST_ITEMS]:
+                            if (
+                                caller.person_id
+                                and oc.claim.person_id == caller.person_id
+                                and oc.claim.request_id != caller.request_id
+                            ):
+                                same_person_req_ids.add(oc.claim.request_id)
+
+                if conflicts_raw:
+                    titles = self._request_titles(conn, dialect, sorted(same_person_req_ids))
+                    conflicts_wire = [
+                        {
+                            "resource": key,
+                            "claims": [self._format_seen_claim(caller, oc, titles) for oc in overlaps[:MAX_LIST_ITEMS]],
+                            "claims_total": len(overlaps),
+                            "waiting_requests": waiting_requests,
+                        }
+                        for key, overlaps, waiting_requests in conflicts_raw
+                    ]
+                    raise _CommandRefusal(
+                        {
+                            "outcome": "claimed",
+                            "conflicts": conflicts_wire,
+                            "message": "One or more requested resources are already claimed or have waiting requests ahead.",
+                        }
+                    )
+
+                claim_id = new_id("clm")
+                ends_at = now + CLAIM_INITIAL_DURATION
+                claim = insert_claim_tx(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    claim_id=claim_id,
+                    request_id=caller.request_id,
+                    root_task_id=caller.root_task_id,
+                    person_id=caller.person_id,
+                    agent_id=caller.agent_id,
+                    task_id=caller.task_id,
+                    reason=raw_reason,
+                    resources=validated_keys,
+                    created_at=now,
+                    ends_at=ends_at,
+                )
+
+                # Collect existing active notes on each claimed resource that has any (§7.5).
+                raw_notes_per_key: list[tuple[str, list[ResourceNoteRecord], int]] = []
+                note_req_ids: set[str] = set()
+                for key in validated_keys:
+                    scope = person_scope_for_key(key, caller.person_id)
+                    notes, notes_total = list_resource_notes(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        resource_key=key,
+                        person_scope=scope,
+                        now=now,
+                        limit=MAX_LIST_ITEMS,
+                    )
+                    if notes_total > 0:
+                        raw_notes_per_key.append((key, notes, notes_total))
+                        for n in notes:
+                            if caller.person_id and n.person_id == caller.person_id and n.request_id != caller.request_id:
+                                note_req_ids.add(n.request_id)
+                note_titles = self._request_titles(conn, dialect, sorted(note_req_ids))
+                resource_notes_wire = [
+                    {
+                        "resource": key,
+                        "notes": [self._format_seen_note(caller, n, note_titles) for n in notes],
+                        "notes_total": notes_total,
+                    }
+                    for key, notes, notes_total in raw_notes_per_key
+                ]
+
+                reply = _validate_reply(
+                    _CLAIM_REPLY,
+                    {
+                        "outcome": "ok",
+                        "claim": _claim_wire(claim),
+                        "notes": resource_notes_wire,
+                    },
+                )
+                once.outcome.save(conn, dialect, reply)
+                conn.commit()
+                return reply
+
+        return once.run(attempt, lambda err: self._refusal_for(kind, err))
+
+    # -- shared_work.extend (CP5) ------------------------------------------------------
+
+    def _load_claim_for_update(self, conn: Any, dialect: SqlDialect, claim_id: str) -> Optional[ClaimRecord]:
+        p = dialect.bind
+        row = conn.execute(
+            f"""
+            SELECT team_id, claim_id, request_id, root_task_id, person_id, agent_id, task_id,
+                   reason, resources_json, created_at_utc, ends_at_utc, extensions_used, state, ended_at_utc
+            FROM {WORK_CLAIMS_TABLE}
+            WHERE team_id = {p} AND claim_id = {p}
+            """,
+            (self._team_id, claim_id),
+        ).fetchone()
+        return _row_to_claim(row) if row is not None else None
+
+    def _handle_extend(
+        self,
+        verified: VerifiedFrame,
+        caller: RootTaskCaller,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kind = "shared_work.extend"
+        once = self._once(verified, caller, kind=kind)
+        stored = once.stored_reply()
+        if stored is not None:
+            return stored
+
+        claim_id = str(body.get("claim_id") or "").strip()
+        if not claim_id:
+            return once.final(_validate_reply(_EXTEND_REPLY, _message_reply("not_found", "Claim not found.")))
+
+        now = _utc(self._clock())
+        now_iso = format_storage_utc(now)
+        dialect = self._repository.dialect
+        p = dialect.bind
+
+        def attempt() -> dict[str, Any]:
+            with self._repository.connect() as conn:
+                # Contract README: "A claim that has ended answers not_found, and a claim on a
+                # resource the task may no longer reach answers not_allowed." Check WRITE access
+                # outside the DB write lock so Cedar IPC never blocks concurrent writers.
+                preview_claim = self._load_claim_for_update(conn, dialect, claim_id)
+                if (
+                    preview_claim is not None
+                    and preview_claim.request_id == caller.request_id
+                    and preview_claim.state is ClaimState.ACTIVE
+                    and preview_claim.ends_at_utc > now_iso
+                ):
+                    for key in preview_claim.resources:
+                        refusal = self._check_resource_access(conn, dialect, caller, key, level=AccessLevel.WRITE)
+                        if refusal is not None:
+                            raise _CommandRefusal(refusal)
+
+                conn.begin_write()
+                lock_team_coordination(conn, dialect, self._team_id)
+                once.outcome.raise_if_stored(conn, dialect)
+
+                if self._caller_request_closed(conn, dialect, caller):
+                    raise _CommandRefusal(_message_reply("request_closed", "This request has already ended."))
+
+                claim = self._load_claim_for_update(conn, dialect, claim_id)
+                if (
+                    claim is None
+                    or claim.request_id != caller.request_id
+                    or claim.state is not ClaimState.ACTIVE
+                    or claim.ends_at_utc <= now_iso
+                ):
+                    raise _CommandRefusal(_message_reply("not_found", "No active claim with that id belongs to this request."))
+
+                if claim.extensions_used >= CLAIM_MAX_EXTENSIONS:
+                    raise _CommandRefusal(
+                        _message_reply(
+                            "limit_reached",
+                            f"This claim has already been extended the maximum {CLAIM_MAX_EXTENSIONS} times (35 minutes total).",
+                        )
+                    )
+
+                new_ends_at = parse_utc(claim.ends_at_utc) + CLAIM_EXTENSION_DURATION
+                new_ends_iso = format_storage_utc(new_ends_at)
+                new_extensions = claim.extensions_used + 1
+
+                conn.execute(
+                    f"""
+                    UPDATE {WORK_CLAIMS_TABLE}
+                    SET ends_at_utc = {p}, extensions_used = {p}
+                    WHERE team_id = {p} AND claim_id = {p}
+                    """,
+                    (new_ends_iso, new_extensions, self._team_id, claim_id),
+                )
+                conn.execute(
+                    f"""
+                    UPDATE {WORK_CLAIM_RESOURCES_TABLE}
+                    SET ends_at_utc = {p}
+                    WHERE team_id = {p} AND claim_id = {p}
+                    """,
+                    (new_ends_iso, self._team_id, claim_id),
+                )
+
+                updated = ClaimRecord(
+                    team_id=claim.team_id,
+                    claim_id=claim.claim_id,
+                    request_id=claim.request_id,
+                    root_task_id=claim.root_task_id,
+                    person_id=claim.person_id,
+                    agent_id=claim.agent_id,
+                    task_id=claim.task_id,
+                    reason=claim.reason,
+                    resources=claim.resources,
+                    created_at_utc=claim.created_at_utc,
+                    ends_at_utc=new_ends_iso,
+                    extensions_used=new_extensions,
+                    state=ClaimState.ACTIVE,
+                    ended_at_utc="",
+                )
+                reply = _validate_reply(_EXTEND_REPLY, {"outcome": "ok", "claim": _claim_wire(updated)})
+                once.outcome.save(conn, dialect, reply)
+                conn.commit()
+                return reply
+
+        return once.run(attempt, lambda err: self._refusal_for(kind, err))
+
+    # -- shared_work.release (CP5) -----------------------------------------------------
+
+    def _handle_release(
+        self,
+        verified: VerifiedFrame,
+        caller: RootTaskCaller,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kind = "shared_work.release"
+        once = self._once(verified, caller, kind=kind)
+        stored = once.stored_reply()
+        if stored is not None:
+            return stored
+
+        claim_id = str(body.get("claim_id") or "").strip()
+        if not claim_id:
+            return once.final(_validate_reply(_RELEASE_REPLY, _message_reply("not_found", "Claim not found.")))
+
+        now = _utc(self._clock())
+        now_iso = format_storage_utc(now)
+        dialect = self._repository.dialect
+        p = dialect.bind
+
+        def attempt() -> dict[str, Any]:
+            with self._repository.connect() as conn:
+                conn.begin_write()
+                lock_team_coordination(conn, dialect, self._team_id)
+                once.outcome.raise_if_stored(conn, dialect)
+
+                claim = self._load_claim_for_update(conn, dialect, claim_id)
+                if claim is None or claim.request_id != caller.request_id:
+                    raise _CommandRefusal(_message_reply("not_found", "No claim with that id belongs to this request."))
+
+                # Contract README: "Giving a claim up is never refused: a claim of this request
+                # that has already ended answers ok with the time it ended, and only a claim id
+                # that is not this request's answers not_found."
+                if claim.state is not ClaimState.ACTIVE:
+                    released_ts = _wire_ts(claim.ended_at_utc or claim.ends_at_utc)
+                elif claim.ends_at_utc <= now_iso:
+                    conn.execute(
+                        f"""
+                        UPDATE {WORK_CLAIMS_TABLE}
+                        SET state = {p}, ended_at_utc = {p}
+                        WHERE team_id = {p} AND claim_id = {p}
+                        """,
+                        (ClaimState.ENDED.value, claim.ends_at_utc, self._team_id, claim_id),
+                    )
+                    conn.execute(
+                        f"""
+                        UPDATE {WORK_CLAIM_RESOURCES_TABLE}
+                        SET state = {p}
+                        WHERE team_id = {p} AND claim_id = {p}
+                        """,
+                        (ClaimState.ENDED.value, self._team_id, claim_id),
+                    )
+                    if self._on_claim_ended is not None:
+                        self._on_claim_ended(conn, dialect, claim=claim, now=now)
+                    released_ts = _wire_ts(claim.ends_at_utc)
+                else:
+                    conn.execute(
+                        f"""
+                        UPDATE {WORK_CLAIMS_TABLE}
+                        SET state = {p}, ended_at_utc = {p}
+                        WHERE team_id = {p} AND claim_id = {p}
+                        """,
+                        (ClaimState.RELEASED.value, now_iso, self._team_id, claim_id),
+                    )
+                    conn.execute(
+                        f"""
+                        UPDATE {WORK_CLAIM_RESOURCES_TABLE}
+                        SET state = {p}
+                        WHERE team_id = {p} AND claim_id = {p}
+                        """,
+                        (ClaimState.RELEASED.value, self._team_id, claim_id),
+                    )
+                    if self._on_claim_ended is not None:
+                        self._on_claim_ended(conn, dialect, claim=claim, now=now)
+                    released_ts = _wire_ts(now)
+
+                reply = _validate_reply(
+                    _RELEASE_REPLY,
+                    {
+                        "outcome": "ok",
+                        "claim_id": claim_id,
+                        "released_at": released_ts,
+                    },
+                )
+                once.outcome.save(conn, dialect, reply)
+                conn.commit()
+                return reply
+
+        return once.run(attempt, lambda err: self._refusal_for(kind, err))
+
+    # -- shared_work.note (CP5) --------------------------------------------------------
+
+    def _handle_note(
+        self,
+        verified: VerifiedFrame,
+        caller: RootTaskCaller,
+        body: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        kind = "shared_work.note"
+        once = self._once(verified, caller, kind=kind)
+        stored = once.stored_reply()
+        if stored is not None:
+            return stored
+
+        raw_resource = body.get("resource")
+        resource_key = safe_validate_resource_key(raw_resource) if isinstance(raw_resource, str) else None
+        if resource_key is None:
+            return once.final(
+                _validate_reply(_NOTE_REPLY, _message_reply("invalid_request", f"Invalid resource key {raw_resource!r}."))
+            )
+
+        raw_text_val = body.get("text")
+        raw_text = raw_text_val.strip() if isinstance(raw_text_val, str) else ""
+        if not raw_text or len(raw_text) > NOTE_MAX_CHARS:
+            return once.final(
+                _validate_reply(
+                    _NOTE_REPLY,
+                    _message_reply("invalid_request", f"text must be 1 to {NOTE_MAX_CHARS} characters."),
+                )
+            )
+        scan = self._sensitive_content.scan(raw_text)
+        if scan.is_blocked:
+            return once.final(
+                _validate_reply(
+                    _NOTE_REPLY,
+                    _message_reply("sensitive_content", short_text(scan.blocked_message(), max_len=500)),
+                )
+            )
+
+        now = _utc(self._clock())
+        now_iso = format_storage_utc(now)
+        dialect = self._repository.dialect
+        p = dialect.bind
+
+        def attempt() -> dict[str, Any]:
+            with self._repository.connect() as conn:
+                refusal = self._check_resource_access(conn, dialect, caller, resource_key, level=AccessLevel.READ)
+                if refusal is not None:
+                    raise _CommandRefusal(refusal)
+
+                conn.begin_write()
+                lock_team_coordination(conn, dialect, self._team_id)
+                once.outcome.raise_if_stored(conn, dialect)
+
+                if self._caller_request_closed(conn, dialect, caller):
+                    raise _CommandRefusal(_message_reply("request_closed", "This request has already ended."))
+
+                scope = person_scope_for_key(resource_key, caller.person_id)
+                count_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM {RESOURCE_NOTES_TABLE}
+                    WHERE team_id = {p} AND request_id = {p} AND resource_key = {p}
+                      AND person_scope = {p} AND state = {p}
+                      AND (expires_at_utc = '' OR expires_at_utc > {p})
+                    """,
+                    (self._team_id, caller.request_id, resource_key, scope, NoteState.ACTIVE.value, now_iso),
+                ).fetchone()
+                existing_count = int(count_row[0]) if count_row is not None else 0
+                if existing_count >= NOTE_MAX_PER_KEY_PER_REQUEST:
+                    raise _CommandRefusal(
+                        _message_reply(
+                            "limit_reached",
+                            f"This request already left the maximum {NOTE_MAX_PER_KEY_PER_REQUEST} notes on {resource_key}.",
+                        )
+                    )
+
+                note_id = new_id("note")
+                conn.execute(
+                    f"""
+                    INSERT INTO {RESOURCE_NOTES_TABLE} (
+                        team_id, note_id, resource_key, person_scope, request_id, root_task_id, person_id,
+                        agent_id, task_id, text, written_at_utc, expires_at_utc, state
+                    ) VALUES ({', '.join(p for _ in range(13))})
+                    """,
+                    (
+                        self._team_id,
+                        note_id,
+                        resource_key,
+                        scope,
+                        caller.request_id,
+                        caller.root_task_id,
+                        caller.person_id,
+                        caller.agent_id,
+                        caller.task_id,
+                        raw_text,
+                        now_iso,
+                        "",
+                        NoteState.ACTIVE.value,
+                    ),
+                )
+
+                reply = _validate_reply(
+                    _NOTE_REPLY,
+                    {
+                        "outcome": "ok",
+                        "note_id": note_id,
+                        "written_at": _wire_ts(now),
+                    },
+                )
+                once.outcome.save(conn, dialect, reply)
+                conn.commit()
+                return reply
+
+        return once.run(attempt, lambda err: self._refusal_for(kind, err))
+
 
 __all__ = [
     "SHARED_WORK_KINDS",
     "SHARED_WORK_READ_KINDS",
+    "SHARED_WORK_WRITE_KINDS",
     "SIDE_BY_SIDE_KINDS",
     "SharedWorkOperations",
     "detect_wait_loop",

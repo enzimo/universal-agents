@@ -116,26 +116,6 @@ def resolve_coordination_root_task_id(
             resolved = resolver(active_tid)
             if isinstance(resolved, str) and resolved.strip():
                 return resolved.strip()
-        if hasattr(task_manager, "get_task_info"):
-            seen: set[str] = set()
-            current_id = active_tid
-            while current_id and current_id not in seen:
-                seen.add(current_id)
-                cur_info = task_manager.get_task_info(current_id)
-                if cur_info is None:
-                    break
-                cur_p1 = str(getattr(cur_info, "protocol1_root_task_id", "") or "").strip()
-                if cur_p1:
-                    return cur_p1
-                task_obj = getattr(cur_info, "task", None)
-                parent_id = str(getattr(task_obj, "parent_task_id", "") or "").strip() if task_obj is not None else ""
-                if not parent_id:
-                    return current_id
-                # Only step up if the parent is actually present locally; otherwise do not
-                # substitute an intermediate parent for a worker-held grandchild (C24).
-                if task_manager.get_task_info(parent_id) is None:
-                    break
-                current_id = parent_id
     return active_tid
 
 

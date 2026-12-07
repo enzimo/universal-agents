@@ -47,6 +47,7 @@ from storage.operation_outcomes import (
     CommandOutcome,
     StoredOutcome,
     ensure_outcome_table,
+    purge_expired,
     save_refusal,
     stored_outcome,
 )
@@ -1347,6 +1348,13 @@ class CoordinationRepository:
             existing = save_refusal(conn, self.dialect, command_outcome, reply)
             conn.commit()
             return existing
+
+    def purge_command_outcomes(self, now: datetime) -> int:
+        with self.connect() as conn:
+            conn.begin_write()
+            purged = purge_expired(conn, self.dialect, now)
+            conn.commit()
+            return purged
 
     # -- Direct helpers used by storage tests & service layers -------------------------
 

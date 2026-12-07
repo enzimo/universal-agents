@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -12,14 +13,14 @@ from custom_agents.change_writers import agent_change_writer, verified_work
 from storage.change_ledger import ChangeWriter, ChangeWriterKind
 
 
-def _agent(context, *, checks: bool = True) -> SimpleNamespace:
+def _agent(context: Any, *, checks: bool = True) -> SimpleNamespace:
     agent = SimpleNamespace(_request_conflict_checks=checks)
     agent.context = context
     return agent
 
 
 @pytest.fixture(autouse=True)
-def _verified(monkeypatch):
+def _verified(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(access_runtime, "verified_task_context", lambda agent: agent.context)
 
 
@@ -126,7 +127,7 @@ def test_c24_worker_held_grandchild_never_substitutes_missing_parent_for_root() 
     with task_work("task_grandchild_2"):
         assert resolve_coordination_root_task_id(agent2) == "task_true_root_2"
 
-    # 3. Without any root metadata or resolver, never return the missing intermediate parent id.
+    # 3. Without any root metadata or resolver (C26), returns the active task id directly.
     mgr_no_resolver = SimpleNamespace(
         get_task_info=lambda tid: {"task_grandchild_2": grandchild_plain}.get(tid)
     )

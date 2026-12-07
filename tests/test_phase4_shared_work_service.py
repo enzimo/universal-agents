@@ -45,8 +45,14 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.access_v2 import GrantV1
 from custom_messages.enums import ObjectiveStatus
 from custom_messages.records.objectives import ObjectiveRecord
-from custom_messages.wire.authority_bindings import schedule_permit_binding_id
-from custom_messages.wire.frame import VerifiedFrame
+from hashlib import sha256
+import json
+from custom_messages.wire.authority_bindings import (
+    UNVOUCHED_RUN_CONTEXT_PREFIX,
+    schedule_permit_binding_id,
+)
+from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+from custom_messages.wire.refusals import FrameRefused
 from storage.access_repository import AccessRepository
 from storage.backends import STORAGE_BACKEND_SQLITE
 from storage.change_ledger import RequestState, open_request
@@ -69,13 +75,15 @@ from storage.team_custody_repository import (
     NewTaskCustodyRequest,
     TeamCustodyRepository,
 )
-from team_services.shared_work import SHARED_WORK_READ_KINDS, SharedWorkOperations
+from team_services.shared_work import SHARED_WORK_KINDS, SharedWorkOperations
 
 TEAM = "team_sw_cp4"
 ALICE = "person_alice"
 BOB = "person_bob"
+ADMIN = "person_admin"
 ALICE_REF = new_person_ref()
 BOB_REF = new_person_ref()
+ADMIN_REF = new_person_ref()
 DISABLED_REF = new_person_ref()
 NOW = datetime(2026, 12, 7, 19, 0, 0, tzinfo=timezone.utc)
 
@@ -105,6 +113,12 @@ def _people() -> _FakePeople:
                 person_id=BOB,
                 person_ref=BOB_REF,
                 roles=("member",),
+                standing=PersonStanding.ACTIVE,
+            ),
+            ADMIN_REF: PersonNow(
+                person_id=ADMIN,
+                person_ref=ADMIN_REF,
+                roles=("admin", "member"),
                 standing=PersonStanding.ACTIVE,
             ),
             DISABLED_REF: PersonNow(
@@ -149,11 +163,19 @@ def _make_verified(
                 schedule_id=schedule_id,
             )
         )
+    body_digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    idem_suffix = str(body.get("request_id") or "019a0000-0000-7000-8000-000000000001")
+    idem_key = f"{kind}:{idem_suffix}"
     return VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
         body=body,
-        raw={"kind": kind, "body": body},
-        replay_key=f"{kind}:019a0000-0000-7000-8000-000000000001",
+        raw={"kind": kind, "body": body, "idempotency_key": idem_key, "body_digest": body_digest},
+        replay_key=ReplayKey(
+            installation="inst_1",
+            runtime="rt_1",
+            membership_epoch=1,
+            message_id=idem_key,
+        ),
         frame_digest="0" * 64,
         certificate=cert,  # type: ignore[arg-type]
         authority=authority,  # type: ignore[arg-type]
@@ -268,36 +290,62 @@ def test_cp4_authorization_and_custody_holder_checks(tmp_path: Path) -> None:
     custody = TeamCustodyRepository(settings)
     _claim_custody_task(custody, task_id="task_a", root_task_id="root_a", holder_agent_id="agent_lead_1")
 
-    ops = SharedWorkOperations(coord, _people(), custody=custody, clock=lambda: NOW)
-    assert set(ops.family().handlers) == set(SHARED_WORK_READ_KINDS)
+    ops = SharedWorkOperations(coord, _people(), custody, clock=lambda: NOW)
+    assert set(ops.family().handlers) == set(SHARED_WORK_KINDS)
 
-    # 1. Gateway sender refused.
-    res = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, cert_roles=("gateway",)))
-    assert res["outcome"] == "not_allowed"
+    # 1. Gateway sender -> FrameRefused('wrong_sender') (C25).
+    with pytest.raises(FrameRefused) as err_sender:
+        ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, cert_roles=("gateway",)))
+    assert err_sender.value.code == "wrong_sender"
 
-    # 2. Missing session refused.
-    res = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, has_session=False))
-    assert res["outcome"] == "not_allowed"
-
-    # 3. Missing authority or schedule permit token refused.
-    res = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, has_authority=False))
-    assert res["outcome"] == "not_allowed"
+    # 2. Missing session, missing authority, or schedule permit -> FrameRefused('bad_authority') (C25).
+    with pytest.raises(FrameRefused) as err_sess:
+        ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, has_session=False))
+    assert err_sess.value.code == "bad_authority"
+    with pytest.raises(FrameRefused) as err_auth:
+        ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, has_authority=False))
+    assert err_auth.value.code == "bad_authority"
     permit_id = schedule_permit_binding_id("sched_1")
+    with pytest.raises(FrameRefused) as err_perm:
+        ops.answer(
+            _make_verified(kind="shared_work.count", body={"task_id": "task_a"}, root_task_id=permit_id, request_id=permit_id)
+        )
+    assert err_perm.value.code == "bad_authority"
+
+    # 3. Custody holder mismatch, root_task mismatch, person_ref mismatch, and untracked child -> bad_authority (C25).
+    with pytest.raises(FrameRefused) as err_holder:
+        ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, agent_id="agent_other_2"))
+    assert err_holder.value.code == "bad_authority"
+    with pytest.raises(FrameRefused) as err_root:
+        ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, root_task_id="root_wrong"))
+    assert err_root.value.code == "bad_authority"
+    with pytest.raises(FrameRefused) as err_person_ref:
+        ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, person_ref=BOB_REF))
+    assert err_person_ref.value.code == "bad_authority"
+    with pytest.raises(FrameRefused) as err_untracked_child:
+        ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "child_untracked"}, root_task_id="root_a"))
+    assert err_untracked_child.value.code == "bad_authority"
+
+    # 4. Untracked legacy root where token_root_id == task_id succeeds (sibling C30 rule).
+    untracked_root = ops.answer(
+        _make_verified(kind="shared_work.count", body={"task_id": "legacy_root_1"}, root_task_id="legacy_root_1")
+    )
+    assert untracked_root["outcome"] == "ok"
+
+    # 5. Unknown or disabled person -> not_allowed (custody matches person_ref).
+    _claim_custody_task(
+        custody, task_id="task_unk", root_task_id="root_unk", holder_agent_id="agent_lead_1", person_ref="unknown_ref"
+    )
     res = ops.answer(
-        _make_verified(kind="shared_work.count", body={"task_id": "task_a"}, root_task_id=permit_id, request_id=permit_id)
+        _make_verified(kind="shared_work.count", body={"task_id": "task_unk"}, root_task_id="root_unk", person_ref="unknown_ref")
     )
     assert res["outcome"] == "not_allowed"
-
-    # 4. Unknown or disabled person refused.
-    res = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, person_ref="unknown_ref"))
-    assert res["outcome"] == "not_allowed"
-    res = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, person_ref=DISABLED_REF))
-    assert res["outcome"] == "not_allowed"
-
-    # 5. Custody holder mismatch (wrong agent or wrong root_task_id) refused.
-    res = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, agent_id="agent_other_2"))
-    assert res["outcome"] == "not_allowed"
-    res = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}, root_task_id="root_wrong"))
+    _claim_custody_task(
+        custody, task_id="task_dis", root_task_id="root_dis", holder_agent_id="agent_lead_1", person_ref=DISABLED_REF
+    )
+    res = ops.answer(
+        _make_verified(kind="shared_work.count", body={"task_id": "task_dis"}, root_task_id="root_dis", person_ref=DISABLED_REF)
+    )
     assert res["outcome"] == "not_allowed"
 
     # 6. Valid holder + authority succeeds.
@@ -742,7 +790,7 @@ def test_cp4_check_access_first_and_real_cedar_folder_and_private_record_denials
         _claim_custody_task(
             custody, task_id="task_maint", root_task_id="root_maint", holder_agent_id="agent_sys_1", person_ref=None
         )
-        ops = SharedWorkOperations(coord, _people(), custody=custody, access_service=access_service, clock=lambda: NOW)
+        ops = SharedWorkOperations(coord, _people(), custody, access_service=access_service, clock=lambda: NOW)
 
         # 1. Invalid and duplicate resource keys -> invalid_request.
         bad = ops.answer(_make_verified(kind="shared_work.check", body={"task_id": "task_a", "resources": ["bad_key"]}))
@@ -893,11 +941,556 @@ def test_cp4_check_access_first_and_real_cedar_folder_and_private_record_denials
         assert ok_acct["outcome"] == "ok"
         assert ok_acct["resources"][0]["claims_total"] == 1
         assert ok_acct["resources"][0]["can_wait"] is False
+
+        # 7. C25: Unvouched administrator run gets decision_roles=() -> refused on admin-only folder
+        #    that the SAME administrator's vouched run reaches, while shared_work.count still succeeds.
+        access_repo.record_person(
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=ADMIN,
+                person_ref=ADMIN_REF,
+                display_name="Admin",
+                roles=("admin", "member"),
+                standing=PersonStanding.ACTIVE,
+                changed_at_utc=NOW,
+            )
+        )
+        access_repo.create(
+            GrantV1(
+                grant_id="grant_admin_vault_agent",
+                team_id=TEAM,
+                kind=GrantKind.ACCESS,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/admin_vault"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN),
+                created_at_utc=NOW,
+                for_person_id=ADMIN,
+            )
+        )
+        access_repo.create(
+            GrantV1(
+                grant_id="grant_admin_vault_role",
+                team_id=TEAM,
+                kind=GrantKind.ACCESS,
+                subject=SubjectRefV1(kind=SubjectKind.ROLE, id=f"{TEAM}/admin"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/admin_vault"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN),
+                created_at_utc=NOW,
+            )
+        )
+        _claim_custody_task(
+            custody, task_id="task_admin_v", root_task_id="root_admin_v", holder_agent_id="agent_lead_1", person_ref=ADMIN_REF
+        )
+        _claim_custody_task(
+            custody, task_id="task_admin_u", root_task_id="root_admin_u", holder_agent_id="agent_lead_1", person_ref=ADMIN_REF
+        )
+        vouched_admin = ops.answer(
+            _make_verified(
+                kind="shared_work.check",
+                body={"task_id": "task_admin_v", "resources": ["file:data/admin_vault/keys.md"]},
+                root_task_id="root_admin_v",
+                request_id="req_admin_vouched",
+                person_ref=ADMIN_REF,
+            )
+        )
+        assert vouched_admin["outcome"] == "ok"
+
+        unvouched_req = f"{UNVOUCHED_RUN_CONTEXT_PREFIX}admin_1"
+        unvouched_count = ops.answer(
+            _make_verified(
+                kind="shared_work.count",
+                body={"task_id": "task_admin_u"},
+                root_task_id="root_admin_u",
+                request_id=unvouched_req,
+                person_ref=ADMIN_REF,
+            )
+        )
+        assert unvouched_count["outcome"] == "ok"
+        unvouched_admin = ops.answer(
+            _make_verified(
+                kind="shared_work.check",
+                body={"task_id": "task_admin_u", "resources": ["file:data/admin_vault/keys.md"]},
+                root_task_id="root_admin_u",
+                request_id=unvouched_req,
+                person_ref=ADMIN_REF,
+            )
+        )
+        assert unvouched_admin["outcome"] == "not_allowed"
     finally:
         cedar.close()
 
 
-def test_cp4_read_handlers_on_postgres() -> None:
+def test_cp5_claim_extend_release_note_rules_and_idempotency(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "cp5_mutations.db")
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+    _claim_custody_task(custody, task_id="task_a", root_task_id="root_a", holder_agent_id="agent_lead_1", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_a2", root_task_id="root_a2", holder_agent_id="agent_w1", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_b", root_task_id="root_b", holder_agent_id="agent_b1", person_ref=BOB_REF)
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, root_task_id="root_a", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a2", person_id=ALICE, root_task_id="root_a2", now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=BOB, root_task_id="root_b", now=NOW)
+        update_request_registry_metadata(conn, SQLITE, team_id=TEAM, request_id="req_a2", title="Second Alice thread", last_activity_at=NOW)
+        _insert_note(
+            conn, note_id="note_pre_a2", resource_key="file:team/doc.md", person_scope="",
+            request_id="req_a2", root_task_id="root_a2", person_id=ALICE, agent_id="agent_w1",
+            task_id="task_a2", text="Q1 already updated", written_at=NOW,
+        )
+        _insert_note(
+            conn, note_id="note_pre_bob", resource_key="file:team/doc.md", person_scope="",
+            request_id="req_b", root_task_id="root_b", person_id=BOB, agent_id="agent_b1",
+            task_id="task_b", text="Bob private note", written_at=NOW + timedelta(seconds=1),
+        )
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_bob_q", request_id="req_b", root_task_id="root_b",
+            task_id="task_b", person_id=BOB, agent_id="agent_b1", target_type="resource",
+            resource_key="file:team/queued/", reason="Waiting for folder", created_at=NOW,
+            ends_by=NOW + timedelta(minutes=30),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_alice_own", request_id="req_a", root_task_id="root_a",
+            task_id="task_a_sub", person_id=ALICE, agent_id="agent_w2", target_type="resource",
+            resource_key="file:team/own_wait_dir/", reason="Waiting for dir", created_at=NOW,
+            ends_by=NOW + timedelta(minutes=30),
+        )
+        conn.commit()
+
+    released_hooks: list[str] = []
+    ops = SharedWorkOperations(
+        coord,
+        _people(),
+        custody,
+        on_claim_ended=lambda _c, _d, *, claim, now: released_hooks.append(claim.claim_id),
+        clock=lambda: NOW,
+    )
+
+    # 1. Sensitive content in claim reason -> sensitive_content (never echoes secret).
+    sens_claim = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_claim_sens",
+                "task_id": "task_a",
+                "resources": ["file:team/doc.md"],
+                "reason": "Using api_key=sk_live_SUPERSECRET1234567890 to edit",
+            },
+        )
+    )
+    assert sens_claim["outcome"] == "sensitive_content"
+    assert "SUPERSECRET" not in sens_claim["message"]
+
+    # 2. Successful multi-resource claim returns 15-min timer, extensions_left=2, and privacy-filtered notes.
+    c1 = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_claim_1",
+                "task_id": "task_a",
+                "resources": ["file:team/doc.md", "file:team/aux.md"],
+                "reason": "Updating Q2 report",
+            },
+        )
+    )
+    assert c1["outcome"] == "ok"
+    claim_id = c1["claim"]["claim_id"]
+    assert c1["claim"]["resources"] == ["file:team/doc.md", "file:team/aux.md"]
+    assert c1["claim"]["extensions_left"] == 2
+    assert c1["claim"]["ends_at"] == "2026-12-07T19:15:00.000Z"
+    assert len(c1["notes"]) == 1
+    assert c1["notes"][0]["resource"] == "file:team/doc.md"
+    assert c1["notes"][0]["notes_total"] == 2
+    assert c1["notes"][0]["notes"][0] == {"whose": "another_member"}
+    assert c1["notes"][0]["notes"][1]["whose"] == "same_person"
+    assert c1["notes"][0]["notes"][1]["text"] == "Q1 already updated"
+
+    # 3. C05 idempotency: retrying cmd_claim_1 returns the EXACT stored reply (never refuses as own conflict).
+    c1_retry = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_claim_1",
+                "task_id": "task_a",
+                "resources": ["file:team/doc.md", "file:team/aux.md"],
+                "reason": "Updating Q2 report",
+            },
+        )
+    )
+    assert c1_retry == c1
+
+    # Different person reusing cmd_claim_1 -> OutcomeKeyTaken -> not_allowed.
+    c1_stolen = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_claim_1",
+                "task_id": "task_b",
+                "resources": ["file:team/doc.md", "file:team/aux.md"],
+                "reason": "Updating Q2 report",
+            },
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert c1_stolen["outcome"] == "not_allowed"
+
+    # 4. Revision 5 one-hold-at-a-time: own overlap refuses 'claimed' naming own claim, and all-or-none inserts nothing.
+    own_dup = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_claim_own_overlap",
+                "task_id": "task_a",
+                "resources": ["file:team/free_new.md", "file:team/doc.md"],
+                "reason": "Another claim",
+            },
+        )
+    )
+    assert own_dup["outcome"] == "claimed"
+    assert len(own_dup["conflicts"]) == 1
+    assert own_dup["conflicts"][0]["resource"] == "file:team/doc.md"
+    assert own_dup["conflicts"][0]["claims"][0]["holder"]["whose"] == "this_request"
+    chk_free = ops.answer(_make_verified(kind="shared_work.check", body={"task_id": "task_a", "resources": ["file:team/free_new.md"]}))
+    assert chk_free["resources"][0]["claims_total"] == 0
+
+    # 5. Revision 5 waiter-place protection: Bob waits on file:team/queued/ -> Alice claiming file:team/queued/a.md refused!
+    waiter_blocked = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_claim_waiter",
+                "task_id": "task_a",
+                "resources": ["file:team/queued/a.md"],
+                "reason": "Trying to jump queue",
+            },
+        )
+    )
+    assert waiter_blocked["outcome"] == "claimed"
+    assert waiter_blocked["conflicts"][0]["claims"] == []
+    assert waiter_blocked["conflicts"][0]["claims_total"] == 0
+    assert waiter_blocked["conflicts"][0]["waiting_requests"] == 1
+
+    # 6. 2026-11-06 rule: Alice's OWN wait on file:team/own_wait_dir/ does NOT refuse Alice's own claim inside it!
+    own_wait_ok = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_claim_own_wait",
+                "task_id": "task_a",
+                "resources": ["file:team/own_wait_dir/sub.md"],
+                "reason": "Own subtask claiming under own wait",
+            },
+        )
+    )
+    assert own_wait_ok["outcome"] == "ok"
+
+    # 7. Extend: 15 -> 25 -> 35m max, retry idempotent, 3rd -> limit_reached, other request -> not_found.
+    ext1 = ops.answer(
+        _make_verified(kind="shared_work.extend", body={"request_id": "cmd_ext_1", "task_id": "task_a", "claim_id": claim_id})
+    )
+    assert ext1["outcome"] == "ok"
+    assert ext1["claim"]["ends_at"] == "2026-12-07T19:25:00.000Z"
+    assert ext1["claim"]["extensions_left"] == 1
+    assert (
+        ops.answer(
+            _make_verified(kind="shared_work.extend", body={"request_id": "cmd_ext_1", "task_id": "task_a", "claim_id": claim_id})
+        )
+        == ext1
+    )
+
+    ext2 = ops.answer(
+        _make_verified(kind="shared_work.extend", body={"request_id": "cmd_ext_2", "task_id": "task_a", "claim_id": claim_id})
+    )
+    assert ext2["outcome"] == "ok"
+    assert ext2["claim"]["ends_at"] == "2026-12-07T19:35:00.000Z"
+    assert ext2["claim"]["extensions_left"] == 0
+
+    ext3 = ops.answer(
+        _make_verified(kind="shared_work.extend", body={"request_id": "cmd_ext_3", "task_id": "task_a", "claim_id": claim_id})
+    )
+    assert ext3["outcome"] == "limit_reached"
+
+    ext_bob = ops.answer(
+        _make_verified(
+            kind="shared_work.extend",
+            body={"request_id": "cmd_ext_bob", "task_id": "task_b", "claim_id": claim_id},
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert ext_bob["outcome"] == "not_found"
+
+    # 8. Notes: 3 allowed per key per request, retry of 3rd returns stored ok, 4th -> limit_reached, secret -> sensitive_content.
+    sens_note = ops.answer(
+        _make_verified(
+            kind="shared_work.note",
+            body={
+                "request_id": "cmd_note_sens",
+                "task_id": "task_a",
+                "resource": "file:team/aux.md",
+                "text": "My SSN is 123-45-6789",
+            },
+        )
+    )
+    assert sens_note["outcome"] == "sensitive_content"
+    assert "123-45-6789" not in sens_note["message"]
+
+    note3_reply = None
+    for idx in (1, 2, 3):
+        nres = ops.answer(
+            _make_verified(
+                kind="shared_work.note",
+                body={
+                    "request_id": f"cmd_note_{idx}",
+                    "task_id": "task_a",
+                    "resource": "file:team/aux.md",
+                    "text": f"Progress step {idx}",
+                },
+            )
+        )
+        assert nres["outcome"] == "ok"
+        note3_reply = nres
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.note",
+                body={
+                    "request_id": "cmd_note_3",
+                    "task_id": "task_a",
+                    "resource": "file:team/aux.md",
+                    "text": "Progress step 3",
+                },
+            )
+        )
+        == note3_reply
+    )
+    note4 = ops.answer(
+        _make_verified(
+            kind="shared_work.note",
+            body={
+                "request_id": "cmd_note_4",
+                "task_id": "task_a",
+                "resource": "file:team/aux.md",
+                "text": "Fourth note",
+            },
+        )
+    )
+    assert note4["outcome"] == "limit_reached"
+
+    # 9. Release: ends claim, fires on_claim_ended hook, idempotent on retry, already-ended
+    # claim of this request still answers ok with the time it ended (contract README), while
+    # another request's claim id answers not_found.
+    rel1 = ops.answer(
+        _make_verified(kind="shared_work.release", body={"request_id": "cmd_rel_1", "task_id": "task_a", "claim_id": claim_id})
+    )
+    assert rel1["outcome"] == "ok"
+    assert rel1["claim_id"] == claim_id
+    assert released_hooks == [claim_id]
+    assert (
+        ops.answer(
+            _make_verified(kind="shared_work.release", body={"request_id": "cmd_rel_1", "task_id": "task_a", "claim_id": claim_id})
+        )
+        == rel1
+    )
+    assert released_hooks == [claim_id]
+
+    rel_again = ops.answer(
+        _make_verified(kind="shared_work.release", body={"request_id": "cmd_rel_2", "task_id": "task_a", "claim_id": claim_id})
+    )
+    assert rel_again == rel1
+    assert released_hooks == [claim_id]
+
+    rel_bob = ops.answer(
+        _make_verified(
+            kind="shared_work.release",
+            body={"request_id": "cmd_rel_bob", "task_id": "task_b", "claim_id": claim_id},
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert rel_bob["outcome"] == "not_found"
+
+    bob_claim = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "cmd_bob_claim_doc",
+                "task_id": "task_b",
+                "resources": ["file:team/doc.md"],
+                "reason": "Bob taking over doc",
+            },
+            agent_id="agent_b1",
+            root_task_id="root_b",
+            request_id="req_b",
+            person_ref=BOB_REF,
+        )
+    )
+    assert bob_claim["outcome"] == "ok"
+
+    # 10. Closed request refused with request_closed on claim, extend, and note.
+    with coord.connect() as conn:
+        conn.begin_write()
+        conn.execute("UPDATE change_requests SET state = 'ended' WHERE team_id = ? AND request_id = ?", (TEAM, "req_a"))
+        conn.commit()
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.claim",
+                body={"request_id": "cmd_closed_c", "task_id": "task_a", "resources": ["file:team/z.md"], "reason": "Late"},
+            )
+        )["outcome"]
+        == "request_closed"
+    )
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.extend",
+                body={"request_id": "cmd_closed_e", "task_id": "task_a", "claim_id": own_wait_ok["claim"]["claim_id"]},
+            )
+        )["outcome"]
+        == "request_closed"
+    )
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.note",
+                body={"request_id": "cmd_closed_n", "task_id": "task_a", "resource": "file:team/z.md", "text": "Late"},
+            )
+        )["outcome"]
+        == "request_closed"
+    )
+
+
+def test_cp5_extend_checks_live_access_and_release_handles_expired_claim(tmp_path: Path) -> None:
+    """Contract README: extend checks live WRITE access (not_allowed if lost); release of expired own claim returns ok at ends_at."""
+
+    settings = _settings(tmp_path, "cp5_extend_access.db")
+    coord = create_coordination_repository(settings)
+    custody = TeamCustodyRepository(settings)
+    _claim_custody_task(custody, task_id="task_a", root_task_id="root_a", holder_agent_id="agent_lead_1")
+
+    access_repo = AccessRepository(_settings(tmp_path, "access_ext.db"))
+    instance_root = tmp_path / "inst_ext"
+    (instance_root / "control" / "access" / "tools").mkdir(parents=True)
+    catalog = load_catalog(instance_root)
+    binary = Path(__file__).resolve().parents[1] / "target" / "debug" / "ua-cedar-authorizer"
+    cedar = CedarAccessClient(binary=str(binary))
+    try:
+        access_svc = AccessService(store=access_repo, catalog=catalog, cedar=cedar, team_id=TEAM, clock=lambda: NOW)
+        access_repo.record_person(
+            TeamPersonV1(
+                team_id=TEAM,
+                person_id=ALICE,
+                person_ref=ALICE_REF,
+                display_name="Alice",
+                roles=("member",),
+                standing=PersonStanding.ACTIVE,
+                changed_at_utc=NOW,
+            )
+        )
+        access_repo.create(
+            GrantV1(
+                grant_id="gr_ext_person",
+                team_id=TEAM,
+                kind=GrantKind.ACCESS,
+                subject=SubjectRefV1(kind=SubjectKind.USER, id=ALICE),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/vault_ext"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id="admin_1"),
+                created_at_utc=NOW,
+            )
+        )
+        access_repo.create(
+            GrantV1(
+                grant_id="gr_ext_agent",
+                team_id=TEAM,
+                kind=GrantKind.ACCESS,
+                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/TeamArchitect"),
+                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/vault_ext"),
+                level=AccessLevel.WRITE,
+                lifetime=GrantLifetime.UNTIL_REVOKED,
+                for_person_id=ALICE,
+                granted_by=SubjectRefV1(kind=SubjectKind.USER, id="admin_1"),
+                created_at_utc=NOW,
+            )
+        )
+
+        clock_now = [NOW]
+        released_hooks: list[str] = []
+        ops = SharedWorkOperations(
+            coord,
+            _people(),
+            custody,
+            access_service=access_svc,
+            clock=lambda: clock_now[0],
+            on_claim_ended=lambda _c, _d, *, claim, now: released_hooks.append(claim.claim_id),
+        )
+
+        clm = ops.answer(
+            _make_verified(
+                kind="shared_work.claim",
+                body={
+                    "request_id": "cmd_ext_acc_clm",
+                    "task_id": "task_a",
+                    "resources": ["file:data/vault_ext/spec.md"],
+                    "reason": "Editing vault spec",
+                },
+            )
+        )
+        assert clm["outcome"] == "ok"
+        cid = clm["claim"]["claim_id"]
+
+        # Revoke the agent's WRITE grant -> extend MUST answer not_allowed (never extend without access).
+        access_repo.revoke("gr_ext_agent", actor=SubjectRefV1(kind=SubjectKind.USER, id="admin_1"), at=NOW)
+        ext_denied = ops.answer(
+            _make_verified(
+                kind="shared_work.extend",
+                body={"request_id": "cmd_ext_acc_denied", "task_id": "task_a", "claim_id": cid},
+            )
+        )
+        assert ext_denied["outcome"] == "not_allowed"
+
+        # Advance past the 15-minute expiry -> extend answers not_found, release answers ok with original ends_at.
+        clock_now[0] = NOW + timedelta(minutes=20)
+        ext_expired = ops.answer(
+            _make_verified(
+                kind="shared_work.extend",
+                body={"request_id": "cmd_ext_acc_exp", "task_id": "task_a", "claim_id": cid},
+            )
+        )
+        assert ext_expired["outcome"] == "not_found"
+
+        rel_expired = ops.answer(
+            _make_verified(
+                kind="shared_work.release",
+                body={"request_id": "cmd_rel_acc_exp", "task_id": "task_a", "claim_id": cid},
+            )
+        )
+        assert rel_expired == {
+            "outcome": "ok",
+            "claim_id": cid,
+            "released_at": "2026-12-07T19:15:00.000Z",
+        }
+        assert released_hooks == [cid]
+    finally:
+        cedar.close()
+
+
+def test_cp4_cp5_handlers_on_postgres() -> None:
     import os
 
     from storage.backends import STORAGE_BACKEND_POSTGRES
@@ -954,7 +1547,7 @@ def test_cp4_read_handlers_on_postgres() -> None:
         )
         conn.commit()
 
-    ops = SharedWorkOperations(coord, _people(), custody=custody, clock=lambda: NOW)
+    ops = SharedWorkOperations(coord, _people(), custody, clock=lambda: NOW)
     cnt = ops.answer(_make_verified(kind="shared_work.count", body={"task_id": "task_a"}))
     assert cnt == {"outcome": "ok", "other_requests": 1, "scheduled_runs": 1, "holding_claims": 1, "waiting_in_this_request": 0}
     lst = ops.answer(_make_verified(kind="shared_work.list", body={"task_id": "task_a", "offset": 0, "limit": 10}))
@@ -963,3 +1556,43 @@ def test_cp4_read_handlers_on_postgres() -> None:
     assert chk["outcome"] == "ok"
     assert chk["resources"][0]["claims"][0]["relation"] == "above"
     assert chk["resources"][0]["can_wait"] is True
+
+    # CP5 mutations + CommandOnce idempotency on real PostgreSQL 19.
+    clm = ops.answer(
+        _make_verified(
+            kind="shared_work.claim",
+            body={
+                "request_id": "pg_clm_1",
+                "task_id": "task_a",
+                "resources": ["file:team/pg_owned.md"],
+                "reason": "PG write",
+            },
+        )
+    )
+    assert clm["outcome"] == "ok"
+    assert (
+        ops.answer(
+            _make_verified(
+                kind="shared_work.claim",
+                body={
+                    "request_id": "pg_clm_1",
+                    "task_id": "task_a",
+                    "resources": ["file:team/pg_owned.md"],
+                    "reason": "PG write",
+                },
+            )
+        )
+        == clm
+    )
+    cid = clm["claim"]["claim_id"]
+    ext = ops.answer(_make_verified(kind="shared_work.extend", body={"request_id": "pg_ext_1", "task_id": "task_a", "claim_id": cid}))
+    assert ext["outcome"] == "ok" and ext["claim"]["extensions_left"] == 1
+    note = ops.answer(
+        _make_verified(
+            kind="shared_work.note",
+            body={"request_id": "pg_note_1", "task_id": "task_a", "resource": "file:team/pg_owned.md", "text": "PG note"},
+        )
+    )
+    assert note["outcome"] == "ok"
+    rel = ops.answer(_make_verified(kind="shared_work.release", body={"request_id": "pg_rel_1", "task_id": "task_a", "claim_id": cid}))
+    assert rel["outcome"] == "ok" and rel["claim_id"] == cid
