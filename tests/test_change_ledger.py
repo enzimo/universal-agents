@@ -49,13 +49,13 @@ PAGE = "personal/trip"
 def request_actor(request_id: str, actor_id: str = "agent_1", who: str = ALICE) -> KnowledgeActor:
     """An agent working on one of the person's requests (a gateway-signed context)."""
 
-    return replace(agent(actor_id, person=who, work_id=request_id), request_id=request_id)
+    return agent(actor_id, person=who, work_id=request_id, request_id=request_id, conflict_checks=True)
 
 
-def scheduled_actor(who: str = ALICE) -> KnowledgeActor:
-    """An agent doing scheduled work for the person (scheduler-signed: no request id)."""
+def scheduled_actor(who: str = ALICE, *, run_id: str = "schedule_run_1") -> KnowledgeActor:
+    """An agent doing checked R3 scheduled work for the person."""
 
-    return agent("agent_sched", person=who, work_id="schedule_run_1")
+    return agent("agent_sched", person=who, work_id=run_id, request_id=run_id, is_scheduled=True, conflict_checks=True)
 
 
 def service(settings: StorageSettings, *, now: datetime = NOW) -> KnowledgeService:
@@ -175,7 +175,7 @@ def test_scheduled_work_and_peoples_edits_count_against_a_request_and_scheduled_
     assert sched_refused.code == ChangeRefusal.CHANGE_CONFLICT
     # A new scheduled run starting after those changes writes cleanly.
     requests.open(team_id=TEAM, request_id="schedule_run_2", person_id=ALICE, now=NOW)
-    assert edit(svc, replace(scheduled_actor(), work_id="schedule_run_2"), "Scheduled again.", base=4) == 5
+    assert edit(svc, scheduled_actor(run_id="schedule_run_2"), "Scheduled again.", base=4) == 5
     kinds = [row[1] for row in ledger_rows(storage)]
     assert kinds == ["person", "scheduled", "person", "request", "scheduled"]
 

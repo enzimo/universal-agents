@@ -289,6 +289,7 @@ class _RelationalScheduleRepository:
     """Shared record operations for scheduled-message persistence."""
 
     _dialect: SqlDialect
+    _logger: logging.Logger
 
     def _connect(self) -> Any:
         raise NotImplementedError

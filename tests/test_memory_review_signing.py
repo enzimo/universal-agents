@@ -30,7 +30,7 @@ from custom_messages.enums import MessageMetaType
 from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX, person_system_schedule_name
 from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from storage.access_repository import AccessRepository
-from storage.change_ledger import ChangeRequestStore, ChangeWriterKind, RequestState, work_writer
+from storage.change_ledger import ChangeRequestStore, ChangeWriterKind, RequestState
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from tests.broker_access_support import broker_person_ref, forget_task_context_keys, signed_task_token
@@ -140,9 +140,43 @@ async def test_a_review_after_a_turn_works_for_the_persons_review_schedule_so_it
     assert envelope.msg_meta.conversation_id == "conversation_trip"
     assert "event=memory_review_signed_for_schedule" in caplog.text
 
-    # As one of the person's scheduled jobs, its memory changes are not refused for the ended request.
-    writer = work_writer(person_id=context.person_id, request_id="", checked=True)
+    # R3 + C01(b): Admit the permit-backed MemReviewAgent task snapshot so record_task_request_state
+    # opens its change_requests row, then derive its writer through verified_work() (checked SCHEDULED).
+    from custom_agents import access_runtime
+    from custom_agents.change_writers import agent_change_writer
+    from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+    from custom_messages.enums import ProgressState
+    from storage.runtime_state_repository import create_runtime_state_repository
+
+    review_task = envelope.msg_content
+    review_snapshot = TaskSnapshotRecord(
+        task_id=review_task.task_id,
+        state=ProgressState.ACCEPTED,
+        task=review_task,
+        header=envelope.msg_header,
+        meta=envelope.msg_meta,
+        owner_person_id=context.person_id,
+    )
+    rt_repo = create_runtime_state_repository(world.tasks.storage_settings)
+    rt_repo.save_task_runtime(
+        owner_agent_id="agent_mem_review",
+        owner_agent_name="MemReviewAgent",
+        team_id=TEAM,
+        owner_named_agent_type="MemReviewAgent",
+        runtime_state_json=RuntimeSnapshotV3(
+            schema_version=3, tasks=[review_snapshot], task_queue=[review_task.task_id]
+        ).model_dump_json(),
+        expect_existing=False,
+    )
+    orig_vtc = access_runtime.verified_task_context
+    access_runtime.verified_task_context = lambda _ag: context  # type: ignore[assignment]
+    try:
+        writer = agent_change_writer(SimpleNamespace(_request_conflict_checks=True))
+    finally:
+        access_runtime.verified_task_context = orig_vtc  # type: ignore[assignment]
     assert writer.kind is ChangeWriterKind.SCHEDULED
+    assert writer.request_id == context.context_id
+    assert writer.checked is True
     store = create_pinned_memory_repository(world.tasks.storage_settings)
     store.create_usermem(canonical_user_id=PERSON, fact_text="Prefers trains.", capacity=10, writer=MemoryWriter(TEAM, writer))
     assert [row.fact_text for row in store.list_usermem(canonical_user_id=PERSON)] == ["Prefers trains."]

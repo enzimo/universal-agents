@@ -79,7 +79,11 @@ def agent(
     agent_type: str = "Researcher",
     work_id: str = "",
     task_id: str = "task_1",
+    request_id: str = "",
+    is_scheduled: bool = False,
+    conflict_checks: bool | None = None,
 ) -> KnowledgeActor:
+    checked = conflict_checks if conflict_checks is not None else bool(request_id)
     return KnowledgeActor(
         kind=ActorKind.AGENT,
         actor_id=actor_id,
@@ -88,6 +92,9 @@ def agent(
         work_person_id=person,
         task_id=task_id,
         work_id=work_id or (f"ctx_{person}" if person else ""),
+        request_id=request_id,
+        is_scheduled=is_scheduled,
+        conflict_checks=checked,
     )
 
 

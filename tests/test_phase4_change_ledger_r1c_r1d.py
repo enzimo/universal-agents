@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -75,7 +74,7 @@ def _knowledge_service(settings: StorageSettings, *, now: datetime = NOW) -> Kno
 
 
 def _req_actor(request_id: str, actor_id: str = "agent_1", who: str = ALICE):
-    return replace(agent(actor_id, person=who, work_id=request_id), request_id=request_id)
+    return agent(actor_id, person=who, work_id=request_id, request_id=request_id, conflict_checks=True)
 
 
 def _req_writer(request_id: str, person_id: str = ALICE) -> ChangeWriter:

@@ -123,7 +123,13 @@ when creating recurring specialist work or repairing an orphaned occurrence.
   `resume_scheduled_job`, `disable_scheduled_job`, or `remove_scheduled_job`.
   `changed_since_read` means someone changed it after you read it, often another
   of the person's requests: read it again, decide again from what it says now,
-  and tell the person when their request no longer fits. The `schedule_message`
+  and tell the person when their request no longer fits. If an edit (or a write
+  during a person's scheduled run) is refused with `change_conflict`, read the
+  returned brief to see which fields changed (disjoint fields can still be
+  saved); if refused with `needs_person_decision`, call
+  `ask_about_change(case_id, question)` so the person can decide whether to keep
+  the current version, use your planned change, or stop the request (pausing or
+  disabling a schedule never waits for a change review). The `schedule_message`
   action only creates new schedules; it never changes an existing one.
 - Memory-review timers target `MemReviewAgent` directly and use the local
   scheduler. Do not forward these scheduled payloads over NATS. Old timers

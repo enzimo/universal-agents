@@ -50,12 +50,6 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 )
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from custom_messages.wire.authority_bindings import (
-    AuthorityTokenAudienceRecord,
-    AuthorityTokenBoundToRootTaskRecord,
-    AuthorityTokenIssuerRecord,
-    AuthorityTokenRecord,
-)
 from custom_messages.wire.encoding import format_timestamp
 from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
 from default_values import AGENT_DEFAULTS
@@ -922,41 +916,33 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
     assert rec.row.authority_token_id is None
 
     # 3. custody.confirmed enriches the thread record's authority binding atomically with the snapshot!
-    confirmed_tok_id = "0194f0a0-0000-7000-8000-000000000002"
-    token_record = AuthorityTokenRecord(
-        token_id=confirmed_tok_id,
-        issuer=AuthorityTokenIssuerRecord(
-            installation="inst-1",
-            runtime="gateway-1",
-            membership_epoch=1,
-            key_id="key-1",
-        ),
-        audience=AuthorityTokenAudienceRecord(installation="inst-1", team="team-1"),
-        person="pref-alice",
-        bound_to=AuthorityTokenBoundToRootTaskRecord(
-            type="root_task", id="task-live-1", request_id="task-live-1"
-        ),
+    from access_control.authority_verifier import use_process_verifier
+    from tests.broker_access_support import broker_authority_verifier, signed_scheduler_token
+
+    token_record = signed_scheduler_token(
+        "usr_alice",
+        team_id="team-1",
+        root_task_id="task-live-1",
+        request_id="task-live-1",
         schedule_id="sched-7",
-        issued_at=format_timestamp(datetime.now(timezone.utc)),
-        expires_at=format_timestamp(datetime.now(timezone.utc)),
-        algorithm="ed25519",
-        signature="A" * 86,
     )
-    assert confirm_protocol1_custody(
-        tm,
-        task_id="task-live-1",
-        custody_token=1,
-        sequence=1,
-        custody_window={"expires_at": "2026-12-06T03:00:00Z"},
-        task_context=token_record,
-        owner_person_id="usr_alice",
-    )
+    confirmed_tok_id = token_record.token_id
+    with use_process_verifier(broker_authority_verifier()):
+        assert confirm_protocol1_custody(
+            tm,
+            task_id="task-live-1",
+            custody_token=1,
+            sequence=1,
+            custody_window={"expires_at": "2026-12-06T03:00:00Z"},
+            task_context=token_record,
+            owner_person_id="usr_alice",
+        )
     enriched = threads.require("task-live-1")
     assert enriched.row.authority_token_id == confirmed_tok_id
     assert enriched.row.authority_bound_type == "root_task"
     assert enriched.row.authority_bound_id == "task-live-1"
     assert enriched.row.authority_schedule_id == "sched-7"
-    assert enriched.person_ref == "pref-alice"
+    assert enriched.person_ref == token_record.person
 
     # 4. TaskManager.add_subtask atomically persists the open delegation row in the snapshot transaction!
     sub = Task(

@@ -468,3 +468,185 @@ async def test_r3_gateway_routes_scheduled_review_to_delivery_chat_or_inbox_only
     alice_reviews = (await inbox.inbox("user-alice"))["reviews"]
     assert {r["request_id"] for r in alice_reviews} == {"cr_sched_chat", "cr_sched_inbox_only"}
     assert (await inbox.inbox("user-admin"))["reviews"] == []
+
+
+def test_c30_child_owner_permit_review_task_admits_row_and_updates_schedule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C30: A lead child review task carrying a fresh owner-permit ScheduleRunIdentityV1 admits its row and saves changes."""
+
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.enums import RequesterType, ScheduleManagementClass
+    from storage.schedule_changes import ScheduleWriter
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c30.db")}})
+    rt_repo = create_runtime_state_repository(storage)
+    sched_store = ScheduleStore(storage_settings=storage)
+
+    # Create a real user schedule owned by admin
+    sched = ScheduledMessage(
+        schedule_id="sched_repair_1",
+        schedule_name="Repairable check",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t_payload", task_type=MessageMetaType.REQUEST, problem_statement="Check status"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="admin-1"),
+        ),
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+    )
+    sched_store.add(sched)
+
+    # 1. A child review task (parent_task_id set, fresh ScheduleRunIdentityV1 via owner permit) admits its own row!
+    owner_permit = signed_schedule_permit(
+        "sched_maint", person_id="admin-1", team_id=TEAM, roles=("admin",), owner_permit=True
+    )
+    fresh_run_id = f"{SCHEDULE_RUN_ID_PREFIX}_maint_review_1"
+    review_run = ScheduleRunIdentityV1(permit=owner_permit, context_id=fresh_run_id, started_at_utc=NOW)
+    child_review_task = TaskSnapshotRecord(
+        task_id="task_review_child_1",
+        state=ProgressState.ACCEPTED,
+        task=Task(
+            task_id="task_review_child_1",
+            parent_task_id="task_ownerless_worker_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Review stuck ownerless worker and repair schedule",
+        ),
+        header=MessageHeader(message_id="msg-c30", timestamp=NOW.isoformat()),
+        meta=MessageMeta(gateway_context=GatewayContext(source="scheduler", schedule_run=review_run)),
+        owner_person_id="admin-1",
+    )
+    _save_snapshot(rt_repo, child_review_task, agent_id="agent-lead-c30")
+    assert _request_rows(storage)[fresh_run_id] == ("open", "task_review_child_1")
+
+    # 2. The lead review task updates the schedule using its verified_work() writer -> succeeds and records in ledger!
+    review_ctx = SimpleNamespace(
+        issuer="scheduler",
+        issuer_roles=("scheduler",),
+        schedule_id="sched_maint",
+        person_id="admin-1",
+        context_id=fresh_run_id,
+    )
+    monkeypatch.setattr(access_runtime, "verified_task_context", lambda _ag: review_ctx)
+    writer = agent_change_writer(SimpleNamespace(_request_conflict_checks=True))
+    assert writer == ChangeWriter(ChangeWriterKind.SCHEDULED, request_id=fresh_run_id, person_id="admin-1", checked=True)
+
+    updated = sched.model_copy(
+        deep=True, update={"interval_ms": 7_200_000, "next_fire_at": (NOW + timedelta(hours=2)).isoformat()}
+    )
+    sched_store.update(updated, base=sched, change_writer=ScheduleWriter(TEAM, writer))
+    row_after = sched_store.get_row("sched_repair_1")
+    assert row_after is not None and row_after["interval_ms"] == 7_200_000
+
+    # Verify the change was recorded in change_ledger under fresh_run_id
+    with connect_sqlite(storage.sqlite_path) as conn:
+        led_rows = conn.execute(
+            "SELECT writer_kind, request_id, person_id FROM change_ledger WHERE record_key = ?",
+            ("sched_repair_1",),
+        ).fetchall()
+    assert ("scheduled", fresh_run_id, "admin-1") in [(str(r[0]), str(r[1]), str(r[2])) for r in led_rows]
+
+    # 3. Completing a normal delegated child sharing an already-admitted root's schedule_run does NOT close root's row!
+    delegated_child = TaskSnapshotRecord(
+        task_id="task_delegated_sub_1",
+        state=ProgressState.COMPLETED,
+        task=Task(
+            task_id="task_delegated_sub_1",
+            parent_task_id="task_review_child_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Subtask",
+        ),
+        header=MessageHeader(message_id="msg-sub", timestamp=NOW.isoformat()),
+        meta=MessageMeta(gateway_context=GatewayContext(source="scheduler", schedule_run=review_run)),
+        owner_person_id="admin-1",
+    )
+    _save_snapshot(rt_repo, delegated_child, agent_id="agent-sub-c30")
+    assert _request_rows(storage)[fresh_run_id] == ("open", "task_review_child_1")
+
+    # 4. Completing task_review_child_1 itself closes its row cleanly.
+    _save_snapshot(
+        rt_repo, child_review_task.model_copy(update={"state": ProgressState.COMPLETED}), agent_id="agent-lead-c30", existing=True
+    )
+    assert _request_rows(storage)[fresh_run_id] == ("ended", "task_review_child_1")
+
+
+def test_c31_production_schedule_aware_expiry_uses_real_schedule_store_and_logs_fallbacks(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C31: Production schedule_aware_expiry(schedule_store) handles interval, cron, missing, and logged errors."""
+
+    import logging
+
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.enums import RequesterType, ScheduleManagementClass
+    from team_services.change_reviews import schedule_aware_expiry
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c31.db")}})
+    sched_store = ScheduleStore(storage_settings=storage)
+
+    # 1. Interval schedule firing in 6 hours (< 2 days)
+    interval_sched = ScheduledMessage(
+        schedule_id="sched_interval_6h",
+        schedule_name="Six-hour job",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t1", task_type=MessageMetaType.REQUEST, problem_statement="Run 6h"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="alice"),
+        ),
+        interval_ms=6 * 3_600_000,
+        next_fire_at=(NOW + timedelta(hours=6)).isoformat(),
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+    )
+    sched_store.add(interval_sched)
+
+    # 2. Cron schedule firing in 5 days (> 2 days -> capped at 2 days)
+    cron_sched = ScheduledMessage(
+        schedule_id="sched_cron_5d",
+        schedule_name="Weekly cron",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t2", task_type=MessageMetaType.REQUEST, problem_statement="Run weekly"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id="alice"),
+        ),
+        cron_expression="0 9 * * 1",
+        cron_timezone="UTC",
+        next_fire_at=(NOW + timedelta(days=5)).isoformat(),
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+    )
+    sched_store.add(cron_sched)
+
+    expiry_fn = schedule_aware_expiry(sched_store)
+    dummy_case: Any = SimpleNamespace(case_id="case_c31")
+
+    assert expiry_fn(dummy_case, "sched_interval_6h", NOW) == NOW + timedelta(hours=6)
+    assert expiry_fn(dummy_case, "sched_cron_5d", NOW) == NOW + CHANGE_REVIEW_EXPIRY
+    assert expiry_fn(dummy_case, "sched_missing", NOW) == NOW + CHANGE_REVIEW_EXPIRY
+    assert expiry_fn(dummy_case, None, NOW) == NOW + CHANGE_REVIEW_EXPIRY
+
+    # 3. Storage error falls back to 2 days AND emits structured warning log
+    class _BrokenStore:
+        def get_row(self, _sid: str) -> Any:
+            raise RuntimeError("sqlite locked")
+
+    broken_fn = schedule_aware_expiry(_BrokenStore())
+    with caplog.at_level(logging.WARNING, logger="team_services.change_reviews"):
+        assert broken_fn(dummy_case, "sched_broken", NOW) == NOW + CHANGE_REVIEW_EXPIRY
+    assert "event=change_review_expiry_schedule_lookup_failed" in caplog.text
+    assert "schedule_id=sched_broken" in caplog.text
+
+    # 4. Unparseable next_fire_at falls back to 2 days AND logs structured warning
+    caplog.clear()
+    bad_fn = schedule_aware_expiry(SimpleNamespace(get_row=lambda _sid: {"next_fire_at": "not-a-timestamp"}))
+    with caplog.at_level(logging.WARNING, logger="team_services.change_reviews"):
+        assert bad_fn(dummy_case, "sched_bad_ts", NOW) == NOW + CHANGE_REVIEW_EXPIRY
+    assert "event=change_review_expiry_schedule_lookup_failed" in caplog.text
+    assert "schedule_id=sched_bad_ts" in caplog.text

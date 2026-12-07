@@ -244,7 +244,7 @@ class _RelationalHeartbeatRepository(ABC):
     _logger: logging.Logger
 
     @abstractmethod
-    def _connect(self) -> sqlite3.Connection | PostgresConnection:
+    def _connect(self) -> Any:
         """Open the backend's connection for the shared record operations."""
         raise NotImplementedError
 
@@ -654,7 +654,7 @@ class _RelationalHeartbeatRepository(ABC):
                     now=now,
                 )
                 conn.commit()
-            return cursor.rowcount > 0
+            return bool(cursor.rowcount > 0)
         except ChangeRefused as refused:
             self._save_review(refused)
             raise
@@ -670,7 +670,7 @@ class _RelationalHeartbeatRepository(ABC):
                 (conversation_id, updated_at, heartbeat_item_id),
             )
             conn.commit()
-        return cursor.rowcount > 0
+        return bool(cursor.rowcount > 0)
 
     def remove_item(
         self,
@@ -701,7 +701,7 @@ class _RelationalHeartbeatRepository(ABC):
                     now=now,
                 )
                 conn.commit()
-            return cursor.rowcount > 0
+            return bool(cursor.rowcount > 0)
         except ChangeRefused as refused:
             self._save_review(refused)
             raise

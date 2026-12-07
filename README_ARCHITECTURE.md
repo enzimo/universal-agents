@@ -1650,37 +1650,83 @@ knowledge base), plus task history:
   `tests/knowledge_privacy_checks.py`. Rationale and the storage benchmark:
   architecture repository, memory and context architecture.
 
-The change ledger (`storage/change_ledger.py`) records which of a person's
-requests changed which record, in one order shared by every store that uses
-it: personal knowledge pages and memory facts (both banks). A person can run several
-separate requests at once, and two of them may change the same page. A
-revision check stops only stale writes, so a request that read the newest
-revision could still overwrite what another writer had just changed without
-noticing. The store therefore refuses a request's change to a page that
-another writer changed after the request started, until the request has seen
-that change (`change_conflict`). The refusal carries a case id and a brief
-written by code: who changed which fields and when, the page's current values
-and the request's planned ones. Seeing it lets the request decide whether to
-adapt; neither the newer change nor the request's older instruction wins on
-its own (coordination plan 7.10, accepted 2026-10-30).
+The change ledger (`storage/change_ledger.py` and `storage/change_cases.py`) records
+which of a person's requests or scheduled runs changed which record, in one order shared
+by every covered store and tool: personal knowledge pages, memory facts (both banks),
+schedules (`storage/schedule_changes.py`), objectives (`storage/objective_changes.py`),
+heartbeat items (`storage/heartbeat_changes.py`), Python environment requirements
+(`storage/python_env_changes.py`), and workspace files changed through the agent file
+tools (`custom_tools/file_change_ledger.py`: `write_file`, `edit_file`, `delete_file`,
+`move_file`, `copy_file` under `team/`, `agents/`, `users/<person>/`, and `data/<name>/`).
+Writes made directly by sandboxed shell or Python commands do not pass through the agent
+file tools and are outside ledger tracking. A person can run several separate requests or
+scheduled jobs at once, and two of them may change the same record. A revision check stops
+only stale writes, so a request that read the newest revision could still overwrite what
+another writer had just changed without noticing. The store therefore refuses a request's
+change to a record that another writer changed after the request started, until the
+request has seen that change (`change_conflict`). The refusal carries a `case_id` and a
+brief written by code: who changed which fields and when, the record's current values, and
+the request's planned ones. Seeing it lets the request decide whether to adapt; neither
+the newer change nor the request's older instruction wins on its own (coordination plan
+7.10, accepted 2026-10-30).
 
-- **Writers.** Who wrote comes from the verified context only: a person's
-  request is a context the gateway signed for that person. Changes by another
-  request, by scheduled work and by people on the Knowledge page count
-  against a request; system upkeep and the request's own tasks never do. The
-  revision check applies to everyone. Scheduled work itself is not stopped by
-  this rule yet (coordination plan phase R3).
-- **Seen changes.** The ledger records the names of the fields each change
-  set, never their values. After the brief, the store saves how far the
-  request has seen (`change_reviews`, in a transaction of its own, because
-  the refused one rolled back) and its case (`change_cases`). Each newly shown
-  ledger position has a distinct case, even for the same request and page;
-  concurrent retries share its deterministic id and count only once. The request may
-  then save fields those changes did not set. A change that sets one of them,
-  or archives the page, is refused with `needs_person_decision`: the person
-  decides which to keep. A later change shows a new brief. If the review
-  cannot be saved, the store logs `event=knowledge_ledger_review_failed` and
-  the request is shown the same change again.
+- **Writers and scheduled runs (R3).** Who wrote comes from the verified context only: a
+  person's request is a context the gateway signed for that person, and a person's
+  scheduled run carries either a scheduler-signed `task_context` or a permit-backed
+  `ScheduleRunIdentityV1` (including child escalation/review tasks carrying a fresh
+  owner-permit `ScheduleRunIdentityV1`). Changes by another request, by a person's
+  scheduled run, and by people in the UI count against a request; system upkeep, system
+  schedules without a person, and the request's own tasks never do. The revision check
+  applies to everyone. Checked scheduled runs for a person admit and close their own
+  `change_requests` row, write as `ChangeWriterKind.SCHEDULED` with their verified run id
+  as `request_id`, and are subject to the same conflict rule (rule (b)); a checked
+  scheduled writer without a verified `request_id` is refused fail-closed.
+- **Seen changes and single-use `use_change`.** The ledger records the names of the fields
+  each change set, never their values. After the brief, the store saves how far the
+  request has seen (`change_reviews`, in a transaction of its own, because the refused one
+  rolled back) and its case (`change_cases`, including `version_shown` and
+  `planned_values_digest`). Each newly shown ledger position has a distinct case, even for
+  the same request and record; concurrent retries share its deterministic id and count
+  only once. The request may then save fields those changes did not set. A change that
+  sets one of them, or archives/deletes the record, is refused with
+  `needs_person_decision`: the person decides which to keep. When the person approves
+  `use_change`, the approval is single-use and bound to both `version_shown` and
+  `planned_values_digest`: `check_change` consumes it once (`used_at_utc`) inside the
+  matching write transaction, rejects stale versions or altered planned values without
+  consuming it, and refuses a second write. Pausing or disabling a schedule never waits
+  for a change review. A later change shows a new brief. If a review cannot be saved, the
+  store logs `event=<store>_ledger_review_failed` and the request is shown the same change
+  again.
+- **Turn-start changed-record context line (R1d).** At the start of each model turn
+  (`custom_agents/context_engine/default.py`), if another writer changed any record the
+  request had previously touched since the last turn, the runtime injects one short
+  value-free line naming the changed records and fields and advances `noticed_position`
+  in `change_requests` so each change is surfaced once.
+- **Change reviews over Protocol 1 (R2/R3).** When a write is refused with
+  `change_conflict` or `needs_person_decision`, the task holder calls
+  `ask_about_change(case_id, question)` (`custom_tools/providers/change_review.py`,
+  `fn:change_reviews`). It sends a signed Protocol 1 `access.request`
+  (`what.type='change_review'`) to `team_services` and pauses the task with a local
+  interrupt (`CHANGE_REVIEW_INTERRUPT_KIND`, `custom_agents/change_review_runtime.py`).
+  `TeamChangeReviewService` (`team_services/change_reviews.py`) stores the redacted brief
+  JSON in `OBJ_UA1_BLOBS`, enforces strict person-only authority (administrators, team
+  leads, and other members are refused with `not_the_decider`), emits
+  `access.review(open/decided/closed/refused)` and
+  `access.decision(waiting/change_decided/change_not_decided/withdrawn/refused)`, invokes
+  `TeamTaskStopper.stop_root_tree` when the person chooses `stop_request`, caps scheduled
+  review expiry via `schedule_aware_expiry(schedule_store)` at
+  `min(now + 2 days, schedule.next_fire_at)`, and sweeps expired reviews periodically.
+  `GatewayAccessInbox` (`assistant_gateway/access_inbox.py`) lists open change reviews
+  strictly for the owning person (never administrators), works regardless of whether Cedar
+  authorization is enabled, announces each review once in Web Chat, Telegram, or Discord
+  when a delivery reference is present (or keeps it Inbox-only for scheduled runs without
+  a delivery reference), and withdraws open reviews (`withdrawn_by_message`) when the
+  person sends a new message in that conversation thread (including during `tasks.steer`).
+  The gateway reads/claims `change_cases` locally for Inbox listing and single-announcement
+  coordination while `team_services/change_reviews.py` owns all authoritative state
+  transitions and wire decisions. After restarts or lost notices,
+  `resume_decided_change_reviews` rebinds open reviews and resumes decided waits from the
+  persisted case record with the same deterministic directive as live delivery.
 - **Briefs.** Values come from the page the request is about to change, so
   its person may read them; anything that looks like a credential or an
   identity number is hidden, and each value is cut to 1,000 characters.

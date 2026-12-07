@@ -728,7 +728,7 @@ def record_task_request_state(
     open a row.
     """
 
-    if not team_id or task.task.parent_task_id or not task.owner_person_id:
+    if not team_id or not task.owner_person_id:
         return
     owner_person_id = str(task.owner_person_id)
     gateway = task.meta.gateway_context
@@ -738,6 +738,13 @@ def record_task_request_state(
         raise IdentityRejected("A task cannot carry both an authority token and a scheduled run identity.")
     if signed is None and schedule_run is None:
         return
+    is_child = bool(task.task.parent_task_id)
+    # Normal delegated child tasks share their root's request_id and never own its lifecycle.
+    # Child tasks that receive a fresh permit-backed ScheduleRunIdentityV1 (e.g. attach_owner_permit
+    # in worker_interruption_escalation / sign_system_escalation, C30) admit and close their own row
+    # when no other root task already owns that context_id.
+    if is_child and schedule_run is None:
+        return
 
     terminal = task.state in {
         ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.ABANDONED,
@@ -745,12 +752,17 @@ def record_task_request_state(
 
     def _reuse_admitted(request_id: str, token_digest: str) -> bool:
         existing = conn.execute(
-            f"SELECT person_id, token_digest FROM change_requests WHERE team_id={dialect.bind} AND request_id={dialect.bind}",
+            f"SELECT person_id, token_digest, root_task_id FROM change_requests WHERE team_id={dialect.bind} AND request_id={dialect.bind}",
             (team_id, request_id),
         ).fetchone()
+        if existing is None:
+            return False
+        existing_root = str(existing[2] or "")
+        # Delegated child sharing an already-admitted root's schedule_run: never mutate or close root's row.
+        if is_child and existing_root and existing_root != task.task_id:
+            return True
         if (
-            existing is not None
-            and str(existing[0]) == owner_person_id
+            str(existing[0]) == owner_person_id
             and str(existing[1] or "") == token_digest
         ):
             logger.debug(

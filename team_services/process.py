@@ -30,7 +30,7 @@ import asyncio
 import contextlib
 import logging
 import signal
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Callable, Optional, Sequence
 
 from nats.errors import BadSubscriptionError, ConnectionClosedError, ConnectionDrainingError
@@ -680,31 +680,7 @@ def team_operations(
             logger=_LOGGER,
         )
         from storage.change_cases import ChangeCaseStore
-        from team_services.change_reviews import CHANGE_REVIEW_EXPIRY, TeamChangeReviewService
-
-        def _expiry_for_change_review(_case: Any, schedule_id: Optional[str], now: datetime) -> datetime:
-            default_deadline = now + CHANGE_REVIEW_EXPIRY
-            if not schedule_id:
-                return default_deadline
-            try:
-                row = schedule_store.get_row(schedule_id)
-            except Exception:  # noqa: BLE001 - fall back to default 2-day deadline
-                return default_deadline
-            raw_fire = row.get("next_fire_at") if isinstance(row, dict) else None
-            if not raw_fire:
-                return default_deadline
-            if isinstance(raw_fire, datetime):
-                next_fire = raw_fire
-            else:
-                try:
-                    next_fire = datetime.fromisoformat(str(raw_fire))
-                except ValueError:
-                    return default_deadline
-            if next_fire.tzinfo is None:
-                next_fire = next_fire.replace(tzinfo=timezone.utc)
-            if now < next_fire < default_deadline:
-                return next_fire
-            return default_deadline
+        from team_services.change_reviews import TeamChangeReviewService, schedule_aware_expiry
 
         change_case_store = ChangeCaseStore(storage)
         change_reviews = TeamChangeReviewService(
@@ -718,7 +694,7 @@ def team_operations(
             blobs=blob_service,
             stopper=task_stopper,
             edges_fn=_gateway_edges,
-            expiry_for_case=_expiry_for_change_review,
+            expiry_for_case=schedule_aware_expiry(schedule_store, logger=_LOGGER),
             clock=clock,
             logger=_LOGGER,
         )

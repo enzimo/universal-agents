@@ -188,6 +188,58 @@ def _edge_id_from_rows(
     return str(edges[0]) if edges else None
 
 
+def schedule_aware_expiry(
+    schedule_store: Any,
+    *,
+    logger: logging.Logger = _LOGGER,
+) -> Callable[[ChangeCaseRecord, Optional[str], datetime], datetime]:
+    """Build the R3 expiry callback capping scheduled change reviews at ``min(now + 2d, next_fire_at)`` (C31).
+
+    Falls back to ``now + CHANGE_REVIEW_EXPIRY`` when the schedule is absent, has no
+    future ``next_fire_at``, or cannot be read/parsed (logging structured fallback context).
+    """
+
+    def _resolve(_case: ChangeCaseRecord, schedule_id: Optional[str], now: datetime) -> datetime:
+        default_deadline = now + CHANGE_REVIEW_EXPIRY
+        if not schedule_id:
+            return default_deadline
+        try:
+            row = schedule_store.get_row(schedule_id)
+        except Exception as exc:  # noqa: BLE001 - fall back to 2-day deadline and log
+            logger.warning(
+                "Could not read schedule for change-review expiry; using default 2-day deadline. "
+                "event=change_review_expiry_schedule_lookup_failed schedule_id=%s error_type=%s error=%s",
+                schedule_id,
+                type(exc).__name__,
+                exc,
+            )
+            return default_deadline
+        raw_fire = row.get("next_fire_at") if isinstance(row, Mapping) else None
+        if not raw_fire:
+            return default_deadline
+        if isinstance(raw_fire, datetime):
+            next_fire = raw_fire
+        else:
+            try:
+                next_fire = datetime.fromisoformat(str(raw_fire))
+            except ValueError as exc:
+                logger.warning(
+                    "Could not parse schedule next_fire_at for change-review expiry; using default 2-day deadline. "
+                    "event=change_review_expiry_schedule_lookup_failed schedule_id=%s raw_next_fire_at=%r error=%s",
+                    schedule_id,
+                    raw_fire,
+                    exc,
+                )
+                return default_deadline
+        if next_fire.tzinfo is None:
+            next_fire = next_fire.replace(tzinfo=timezone.utc)
+        if now < next_fire < default_deadline:
+            return next_fire
+        return default_deadline
+
+    return _resolve
+
+
 class TeamChangeReviewService:
     """Authoritative ``team_services`` coordinator for R2 change reviews."""
 
@@ -1227,4 +1279,5 @@ __all__ = [
     "build_change_review_brief_bytes",
     "build_change_review_decision_body",
     "build_change_review_open_body",
+    "schedule_aware_expiry",
 ]
