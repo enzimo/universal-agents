@@ -230,12 +230,27 @@ def _format_holder_pending_report_lines(task: Optional[WorkLedgerTaskRow]) -> li
         if cp_name:
             lines.append(f"- Running checkpoint: {cp_name}")
     if task.assumptions:
-        rework_count = sum(1 for a in task.assumptions if a.get("needs_rework") or a.get("status") == "corrected")
+        rework_count = sum(
+            1
+            for a in task.assumptions
+            if bool(a.get("_rework_required"))
+            or bool(a.get("needs_rework"))
+            or str(a.get("status") or "") == "corrected"
+        )
         suffix = f" ({rework_count} marked for rework)" if rework_count else ""
         lines.append(f"- Recorded assumptions: {len(task.assumptions)}{suffix}")
         for asm in task.assumptions[:3]:
             text = _sanitize_inline(asm.get("text"), max_len=80)
-            status_tag = f" [{asm.get('status')}]" if asm.get("status") else ""
+            is_rework = (
+                bool(asm.get("_rework_required"))
+                or bool(asm.get("needs_rework"))
+                or str(asm.get("status") or "") == "corrected"
+            )
+            status_tag = (
+                " [rework]"
+                if is_rework
+                else (f" [{asm.get('status')}]" if asm.get("status") else "")
+            )
             if text:
                 lines.append(f"  - {asm.get('assumption_id', 'asm')}{status_tag}: {text}")
     if task.held_actions:
@@ -518,7 +533,7 @@ def build_work_ledger_digest(
             )
 
     if late_work_lines:
-        lines.append("Late work awaiting decision (adopt_late_work / resolve_late_work):")
+        lines.append("Late work awaiting decision (decide_late_work in fn:custody):")
         lines.extend(late_work_lines)
 
     if pending_report_lines:

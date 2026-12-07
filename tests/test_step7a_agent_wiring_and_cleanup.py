@@ -517,6 +517,7 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         worker_host,
         inbox_ready=lambda: True,
         on_admitted=lambda: worker_admitted.append(1),
+        clock=lambda: clock.now,
     )
     assert worker_bridge._pool_agent_type == pool_type
     assert worker_bridge._emit_claim_on_admit is True

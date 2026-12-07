@@ -577,6 +577,79 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
     )
 
 
+def build_reassignment_checkpoint_steer_outbox(
+    outbox: Any,
+    *,
+    installation: str,
+    team_id: str,
+    rec: TeamTaskCustodyRecord,
+    recipient_agent_id: str,
+    checkpoint_ref: Mapping[str, Any],
+    now: datetime,
+) -> Optional[NewDurableOutboxEntry]:
+    """Build a contract-valid ``task.steer(guidance)`` frame delivering ``from_checkpoint`` to the new holder.
+
+    Uses the existing ``task.steer`` guidance attachment schema (``kind="document"`` with
+    ``attachment_id="checkpoint_resume_<custody_token>"``) so taking-over workers receive the
+    verified ``UA1_BLOBS`` checkpoint reference without any wire contract changes.
+    """
+
+    sha = str(checkpoint_ref.get("sha256") or "").strip()
+    media_type = str(checkpoint_ref.get("media_type") or "").strip()
+    size = checkpoint_ref.get("size")
+    if not sha or not media_type or not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        return None
+    clean_blob: dict[str, Any] = {
+        "sha256": sha,
+        "size": int(size),
+        "media_type": media_type,
+    }
+    raw_name = checkpoint_ref.get("name")
+    cp_name = str(raw_name).strip()[:255] if isinstance(raw_name, str) and raw_name.strip() else ""
+    if cp_name:
+        clean_blob["name"] = cp_name
+    label = cp_name or sha[:12]
+    token = max(1, int(rec.custody_token))
+    steer_id = f"reassign_cp_{rec.task_id}_{token}"[:128]
+    entry: NewDurableOutboxEntry = outbox.prepare_entry(
+        kind="task.steer",
+        team=team_id,
+        body={
+            "task_id": rec.task_id,
+            "steer_id": steer_id,
+            "action": {
+                "type": "guidance",
+                "source": "lead",
+                "text": (
+                    f"Reassigned task {rec.task_id}: resume from checkpoint {label} "
+                    f"(sha256={sha})."
+                ),
+                "attachments": [
+                    {
+                        "attachment_id": f"checkpoint_resume_{token}",
+                        "blob": clean_blob,
+                        "kind": "document",
+                        "caption": f"Resume checkpoint from prior holder ({label})"[:1000],
+                    }
+                ],
+            },
+        },
+        audience={
+            "installation": installation,
+            "team": team_id,
+            "target": "agent",
+            "id": recipient_agent_id,
+        },
+        authority=live_authority_token(rec.authority_token, now),
+        correlation={
+            "task_id": rec.task_id,
+            "holder": recipient_agent_id,
+            "reason": "reassignment_checkpoint",
+        },
+    )
+    return entry
+
+
 class TeamCustodyService:
     """Authoritative custody and team-view coordinator inside ``team_services``."""
 
@@ -982,6 +1055,7 @@ class TeamCustodyService:
             # C07 / A2: Commit ledger.fact(custody_confirmed) for the delegating agent in the
             # exact same DB transaction as process_claim so the requester's WorkLedger learns
             # the confirmed holder without waking its model.
+            extras: list[NewDurableOutboxEntry] = []
             if (
                 rec.requester_target == "agent"
                 and rec.requester_id
@@ -1005,8 +1079,20 @@ class TeamCustodyService:
                     ),
                 )
                 if fact_entry is not None:
-                    return (fact_entry,)
-            return ()
+                    extras.append(fact_entry)
+            if rec.from_checkpoint is not None:
+                cp_entry = build_reassignment_checkpoint_steer_outbox(
+                    outbox,
+                    installation=installation,
+                    team_id=self._team_id,
+                    rec=rec,
+                    recipient_agent_id=claimant_agent_id,
+                    checkpoint_ref=rec.from_checkpoint,
+                    now=now,
+                )
+                if cp_entry is not None:
+                    extras.append(cp_entry)
+            return tuple(extras)
 
         def _build_pending_withdrawals(
             rec: TeamTaskCustodyRecord,
@@ -1298,6 +1384,7 @@ class TeamCustodyService:
         def _build_former_holder_moved(
             rec: TeamTaskCustodyRecord,
             former_holder: str,
+            former_token: int,
             moved_seq: int,
         ) -> NewDurableOutboxEntry:
             outbox, installation = self._require_outbox_and_installation()
@@ -1311,7 +1398,7 @@ class TeamCustodyService:
                 team=self._team_id,
                 body={
                     "task_id": rec.task_id,
-                    "custody_token": max(1, int(rec.custody_token)),
+                    "custody_token": max(1, int(former_token)),
                     "sequence": int(moved_seq),
                     "reason": reason,
                 },

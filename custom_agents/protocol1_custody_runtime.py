@@ -3052,6 +3052,19 @@ def verify_requester_task_result_holder(
 
     if delegated_repo is not None:
         record = delegated_repo.get(team_id, task_id)
+        if record is not None and sender_is_team_services:
+            if receiver_agent_id is not None and not receiver_is_lead and record.requester_agent_id != receiver_agent_id:
+                logger.warning(
+                    "Non-requester agent refused team_services adopted task.result against delegated record. "
+                    "event=requester_task_result_wrong_recipient team_id=%s task_id=%s "
+                    "receiver=%s expected_requester=%s",
+                    team_id,
+                    task_id,
+                    receiver_agent_id,
+                    record.requester_agent_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=task_id)
+            return record.holder_agent_id or "team_services"
         if record is not None and sender_agent_id and record.holder_agent_id == sender_agent_id:
             if receiver_agent_id is not None and not receiver_is_lead and record.requester_agent_id != receiver_agent_id:
                 logger.warning(

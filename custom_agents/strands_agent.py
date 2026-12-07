@@ -830,6 +830,27 @@ class UniversalAgent(BaseModel):
         default=AGENT_DEFAULTS.subtask_status_probe_timeout_seconds.value,
         description="Seconds to wait for a protocol 1 task.probe response before failing an overdue subtask.",
     )
+    unreachable_overdue_seconds: int = Field(
+        default=AGENT_DEFAULTS.unreachable_overdue_seconds.value,
+        description=(
+            "Seconds a delegated subtask holder may remain unreachable (without an explicit task "
+            "deadline) before its stand-in is marked overdue; capped at 7 days (Decision 45 / 63)."
+        ),
+    )
+    checkpoint_interval_seconds: int = Field(
+        default=AGENT_DEFAULTS.checkpoint_interval_seconds.value,
+        description=(
+            "Maximum seconds between periodic task.progress checkpoints on held tasks "
+            "(5 to 300 seconds; Decision 63)."
+        ),
+    )
+    cutoff_deadline_action: str = Field(
+        default=AGENT_DEFAULTS.cutoff_deadline_action.value,
+        description=(
+            "Default action when a held task passes its deadline while cut off: "
+            "partial_result, continue, or stop."
+        ),
+    )
     restart_executing_task_grace_seconds: Optional[float] = Field(
         default=AGENT_DEFAULTS.restart_executing_task_grace_seconds.value,
         description=(

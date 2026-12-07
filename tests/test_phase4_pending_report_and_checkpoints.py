@@ -1762,3 +1762,148 @@ async def test_steering_rework_storage_failure_does_not_abort_hold_release_or_st
         json.loads(p.decode("utf-8")).get("body", {}).get("steering_seen") == "steer_c30_ok"
         for _, p, _ in js.published
     )
+
+
+@pytest.mark.asyncio
+async def test_r2_5_r2_7_r2_9_r2_10_digest_rework_action_id_cutoff_isolation_and_openshell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers R2 #5 (digest [rework] + decide_late_work), R2 #7 (deterministic action_id normalization),
+    R2 #9 (run_holder_cutoff_pass pre-alloc delivery_ref check + per-task isolation), and R2 #10
+    (parse_bool_arg for unconfined + OpenShell mode custody-window hold)."""
+
+    from custom_agents.pending_report_runtime import (
+        PendingReportRuntime,
+        normalize_action_id,
+        run_holder_cutoff_pass,
+    )
+    from custom_agents.work_ledger import LABEL_KIND_SUBTASK, LedgerVisibilityScope
+    from custom_agents.work_ledger_digest import build_work_ledger_digest
+    from custom_agents.worker_steering_hold import is_custody_window_held_tool
+    from custom_tools import non_interactive_shell as shell_mod
+    from runtime_settings.security import SECURITY_LAYER_MODE_BROKER, SECURITY_LAYER_MODE_OPENSHELL
+
+    clock = _MutableClock()
+    _store, ledger = _make_ledger(tmp_path, "r2_batch.db")
+    ledger.register_task(
+        task_id="root_r2",
+        root_task_id="root_r2",
+        person_ref="alice",
+        durable=True,
+    )
+    ledger.register_task(
+        task_id="sub_r2",
+        root_task_id="root_r2",
+        parent_task_id="root_r2",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        durable=True,
+    )
+    ledger.allocate_label(
+        task_id="root_r2",
+        label_kind=LABEL_KIND_SUBTASK,
+        record_id="sub_late",
+        summary="Late subtask",
+        metadata={"holder": "worker_2", "custody_token": 2},
+        durable=True,
+    )
+    ledger.record_standin_late_work(
+        parent_task_id="root_r2",
+        subtask_id="sub_late",
+        message_id="msg_late_r2",
+        former_holder="worker_1",
+        kind="task.result",
+        adoptable=True,
+        summary="Late answer",
+        now=clock.now,
+        durable=True,
+    )
+    rt = PendingReportRuntime(ledger, clock=clock)
+
+    # R2 #5: mark_assumption_rework -> digest displays "(1 marked for rework)", "[rework]", and "decide_late_work".
+    rt.record_assumption("sub_r2", assumption_id="asm_q1", text="Use Q1 revenue", affects=["S1"])
+    rt.mark_assumption_rework("sub_r2", assumption_id="asm_q1", correction_text="Steered to Q2")
+    digest_sub = build_work_ledger_digest(
+        ledger,
+        scope=LedgerVisibilityScope(verified_person_ref="alice", current_task_id="sub_r2"),
+        execution_task_id="sub_r2",
+    ).text
+    assert "(1 marked for rework)" in digest_sub
+    assert "asm_q1 [rework]: Use Q1 revenue" in digest_sub
+    digest_root = build_work_ledger_digest(
+        ledger,
+        scope=LedgerVisibilityScope(verified_person_ref="alice", current_task_id="root_r2"),
+        execution_task_id="root_r2",
+    ).text
+    assert "decide_late_work" in digest_root
+    assert "adopt_late_work / resolve_late_work" not in digest_root
+
+    # R2 #7: Non-alphanumeric and >128-char toolUseIds normalize deterministically and clear cleanly!
+    weird_id = "toolu/call!@#$" + ("x" * 150)
+    assert normalize_action_id(weird_id) == normalize_action_id(weird_id)
+    rt.begin_in_flight_outward_action(
+        "sub_r2",
+        action_id=weird_id,
+        action_type="http_request",
+        summary="POST external",
+    )
+    assert len(ledger.get_task("sub_r2").held_actions) == 1
+    assert rt.finish_in_flight_outward_action("sub_r2", action_id=weird_id, outcome="completed") is True
+    assert list(ledger.get_task("sub_r2").held_actions) == []
+
+    # R2 #9: Edge task missing delivery_ref does NOT burn progress_sequence and does NOT block healthy task!
+    dl = BASE_TIME + timedelta(minutes=1)
+    ledger.register_task(
+        task_id="edge_no_ref",
+        root_task_id="edge_no_ref",
+        parent_task_id=None,
+        requester_target="edge",
+        requester_id="web",
+        requester_role="edge",
+        person_ref="alice",
+        deadline_at=format_timestamp(dl),
+        deadline_rule="partial_result",
+        durable=True,
+    )
+    ledger.register_task(
+        task_id="sub_healthy",
+        root_task_id="root_r2",
+        parent_task_id="root_r2",
+        requester_target="agent",
+        requester_id="lead",
+        requester_role="lead",
+        person_ref="alice",
+        durable=True,
+    )
+    emitted_for: list[str] = []
+
+    async def _fake_send_progress(*, task_id: str, **_kw: Any) -> Any:
+        emitted_for.append(task_id)
+        return SimpleNamespace(published_primary=True)
+
+    agent = SimpleNamespace(
+        id="researcher-r2",
+        team_id=TEAM,
+        _clock=clock,
+        _pending_report_runtime=rt,
+        _agent_host=SimpleNamespace(is_connected=False, last_host_record_at=BASE_TIME - timedelta(minutes=10)),
+        _protocol1_work_bridge=SimpleNamespace(send_task_progress=_fake_send_progress, _blob_store=None),
+        task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
+        checkpoint_interval_seconds=30,
+    )
+    clock.advance(120)
+    res = await run_holder_cutoff_pass(agent, now=clock.now)
+    # edge_no_ref skipped deadline without burning progress_sequence for deadline; sub_healthy still emitted!
+    assert res["deadline_actions"] == []
+    assert "sub_healthy" in emitted_for
+
+    # R2 #10: unconfined="false" is NOT held in broker mode; code:shell IS held in OpenShell mode!
+    monkeypatch.setattr(shell_mod, "_security_layer_mode", lambda: SECURITY_LAYER_MODE_BROKER)
+    assert is_custody_window_held_tool(agent, "shell", {"command": "ls", "unconfined": "false"}) is False
+    assert is_custody_window_held_tool(agent, "shell", {"command": "ls", "unconfined": "true"}) is True
+    monkeypatch.setattr(shell_mod, "_security_layer_mode", lambda: SECURITY_LAYER_MODE_OPENSHELL)
+    assert is_custody_window_held_tool(agent, "shell", {"command": "ls", "unconfined": "false"}) is True
+

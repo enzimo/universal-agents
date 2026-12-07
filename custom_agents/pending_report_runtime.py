@@ -28,6 +28,7 @@ Implements Phase 4 Section 11A.10 holder-side invariants on top of ``WorkLedger`
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -62,7 +63,9 @@ from custom_transport.protocol1.work_blobs import store_checkpoint_blob
 from default_values import (
     AGENT_DEFAULTS,
     MAX_CHECKPOINT_INTERVAL_SECONDS,
+    MAX_UNREACHABLE_OVERDUE_SECONDS,
     MIN_CHECKPOINT_INTERVAL_SECONDS,
+    MIN_UNREACHABLE_OVERDUE_SECONDS,
     VALID_CUTOFF_DEADLINE_ACTIONS,
 )
 from storage.work_ledger_sql import (
@@ -110,6 +113,24 @@ def _sanitize_record_id(raw: Optional[str], *, prefix: str) -> str:
     if cleaned and _RECORD_ID_RE.fullmatch(cleaned):
         return cleaned
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+def normalize_action_id(raw: Optional[str]) -> str:
+    """Deterministically normalize a tool-call or action id to a valid ``action_id`` (C24).
+
+    Valid ids matching ``_RECORD_ID_RE`` are returned unchanged; any non-empty id containing
+    provider-specific characters or exceeding 128 chars hashes deterministically to
+    ``act_<sha256[:16]>`` so ``begin_in_flight_outward_action`` and
+    ``finish_in_flight_outward_action`` always match the same entry.
+    """
+
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return f"act_{uuid.uuid4().hex[:12]}"
+    if _RECORD_ID_RE.fullmatch(cleaned):
+        return cleaned
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+    return f"act_{digest}"
 
 
 def _sanitize_affects(raw: Sequence[str]) -> list[str]:
@@ -164,30 +185,57 @@ def _upsert_held_action_preserving_protected(
     return items
 
 
-def resolve_checkpoint_interval_seconds(agent: Any, override: Optional[int] = None) -> int:
-    """Resolve ``checkpoint_interval_seconds`` clamped to ``[MIN, MAX_CHECKPOINT_INTERVAL_SECONDS]`` (<= 5m)."""
+def resolve_cutoff_waiting_settings(agent: Any) -> tuple[int, int, str]:
+    """Resolve ``(unreachable_overdue_seconds, checkpoint_interval_seconds, cutoff_deadline_action)`` from ``agent``.
 
-    raw: Any = override
-    if raw is None and agent is not None:
-        for source in (
+    Single canonical resolver used by both ``subtask_watchdog_runtime`` and
+    ``pending_report_runtime`` so ``UniversalAgent`` fields and config/settings dicts agree.
+    """
+
+    overdue: Optional[int] = None
+    checkpoint: Optional[int] = None
+    action: Optional[str] = None
+    if agent is not None:
+        sources = (
             agent,
+            getattr(agent, "config", None),
+            getattr(agent, "agent_settings", None),
             getattr(agent, "team_settings", None),
             getattr(agent, "team_config", None),
             getattr(agent, "runtime_settings", None),
-        ):
+        )
+        for source in sources:
             if source is None:
                 continue
-            cand = (
-                source.get("checkpoint_interval_seconds")
-                if isinstance(source, Mapping)
-                else getattr(source, "checkpoint_interval_seconds", None)
-            )
-            if isinstance(cand, int) and not isinstance(cand, bool):
-                raw = cand
+            if isinstance(source, Mapping):
+                raw_o = source.get("unreachable_overdue_seconds")
+                raw_c = source.get("checkpoint_interval_seconds")
+                raw_a = source.get("cutoff_deadline_action")
+            else:
+                raw_o = getattr(source, "unreachable_overdue_seconds", None)
+                raw_c = getattr(source, "checkpoint_interval_seconds", None)
+                raw_a = getattr(source, "cutoff_deadline_action", None)
+            if overdue is None and isinstance(raw_o, int) and not isinstance(raw_o, bool) and raw_o > 0:
+                overdue = max(MIN_UNREACHABLE_OVERDUE_SECONDS, min(int(raw_o), MAX_UNREACHABLE_OVERDUE_SECONDS))
+            if checkpoint is None and isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c > 0:
+                checkpoint = max(MIN_CHECKPOINT_INTERVAL_SECONDS, min(int(raw_c), MAX_CHECKPOINT_INTERVAL_SECONDS))
+            if action is None and isinstance(raw_a, str) and raw_a.strip() in VALID_CUTOFF_DEADLINE_ACTIONS:
+                action = raw_a.strip()
+            if overdue is not None and checkpoint is not None and action is not None:
                 break
-    if not isinstance(raw, int) or isinstance(raw, bool):
-        raw = AGENT_DEFAULTS.checkpoint_interval_seconds.value
-    return max(MIN_CHECKPOINT_INTERVAL_SECONDS, min(MAX_CHECKPOINT_INTERVAL_SECONDS, int(raw)))
+    return (
+        overdue if overdue is not None else int(AGENT_DEFAULTS.unreachable_overdue_seconds.value),
+        checkpoint if checkpoint is not None else int(AGENT_DEFAULTS.checkpoint_interval_seconds.value),
+        action if action is not None else str(AGENT_DEFAULTS.cutoff_deadline_action.value),
+    )
+
+
+def resolve_checkpoint_interval_seconds(agent: Any, override: Optional[int] = None) -> int:
+    """Resolve ``checkpoint_interval_seconds`` clamped to ``[MIN, MAX_CHECKPOINT_INTERVAL_SECONDS]`` (<= 5m)."""
+
+    if isinstance(override, int) and not isinstance(override, bool):
+        return max(MIN_CHECKPOINT_INTERVAL_SECONDS, min(MAX_CHECKPOINT_INTERVAL_SECONDS, int(override)))
+    return resolve_cutoff_waiting_settings(agent)[1]
 
 
 def resolve_cutoff_deadline_action(agent: Any, override: Optional[str] = None) -> str:
@@ -195,23 +243,7 @@ def resolve_cutoff_deadline_action(agent: Any, override: Optional[str] = None) -
 
     if isinstance(override, str) and override.strip() in VALID_CUTOFF_DEADLINE_ACTIONS:
         return override.strip()
-    if agent is not None:
-        for source in (
-            agent,
-            getattr(agent, "team_settings", None),
-            getattr(agent, "team_config", None),
-            getattr(agent, "runtime_settings", None),
-        ):
-            if source is None:
-                continue
-            cand = (
-                source.get("cutoff_deadline_action")
-                if isinstance(source, Mapping)
-                else getattr(source, "cutoff_deadline_action", None)
-            )
-            if isinstance(cand, str) and cand.strip() in VALID_CUTOFF_DEADLINE_ACTIONS:
-                return cand.strip()
-    return str(AGENT_DEFAULTS.cutoff_deadline_action.value)
+    return resolve_cutoff_waiting_settings(agent)[2]
 
 
 def is_custody_window_expired(
@@ -676,7 +708,7 @@ class PendingReportRuntime:
     ) -> dict[str, Any]:
         """Write the single durable post-access in-flight outward action marker (C06, C24)."""
 
-        aid = _sanitize_record_id(action_id, prefix="act")
+        aid = normalize_action_id(action_id)
         now_iso = format_timestamp(_utc(self._clock()))
         entry: dict[str, Any] = {
             "action_id": aid,
@@ -705,9 +737,9 @@ class PendingReportRuntime:
     ) -> bool:
         """Clear a post-access in-flight outward marker on completion/cancellation or finalize ``outcome_unknown`` (C06, C24)."""
 
-        aid = str(action_id or "").strip()
-        if not aid:
+        if not str(action_id or "").strip():
             return False
+        aid = normalize_action_id(action_id)
         with self._lock:
             task = self._ledger.get_task(task_id)
             if task is None:
@@ -981,6 +1013,50 @@ class PendingReportRuntime:
                 durable=durable,
             )
             return dict(effective_ref) if isinstance(effective_ref, Mapping) else None
+
+    def record_checkpoint_ref(
+        self,
+        task_id: str,
+        *,
+        checkpoint_ref: Mapping[str, Any],
+        summary: Optional[str] = None,
+        durable: bool = True,
+    ) -> dict[str, Any]:
+        """Persist a verified external ``UA1_BLOBS`` checkpoint ref (e.g. reassignment ``from_checkpoint``)."""
+
+        ref_dict = dict(checkpoint_ref)
+        sha = str(ref_dict.get("sha256") or "").strip()
+        now_iso = format_timestamp(_utc(self._clock()))
+        with self._lock:
+            task = self._require_task(task_id)
+            resolved_summary = (
+                str(summary or "").strip()
+                or task.history_summary
+                or f"Resuming from checkpoint {ref_dict.get('name') or sha[:12]}"
+            )[:_NOTE_TEXT_MAX]
+            event = WorkLedgerEventAppend(
+                event_id=f"ckpt_ref:{task_id}:{sha[:12] or uuid.uuid4().hex[:8]}",
+                kind=EVENT_CHECKPOINT_RECORDED,
+                effect="checkpoint_recorded",
+                summary=f"Checkpoint received: {resolved_summary[:120]}",
+                task_id=task.task_id,
+                root_task_id=task.root_task_id,
+                person_ref=task.person_ref,
+                details={
+                    "uploaded": True,
+                    "sha256": sha or None,
+                    "source": "reassignment",
+                },
+                now=now_iso,
+            )
+            self._persist_task_fields(
+                task,
+                checkpoint_ref=ref_dict,
+                history_summary=resolved_summary,
+                event=event,
+                durable=durable,
+            )
+        return ref_dict
 
     async def maybe_emit_periodic_progress(
         self,
@@ -1487,115 +1563,137 @@ async def run_holder_cutoff_pass(
     open_tasks = runtime.ledger.list_tasks(open_only=True)
 
     for task in open_tasks:
-        req_target = str(task.requester_target or "").strip()
-        req_id = str(task.requester_id or "").strip()
-        if req_target not in {"agent", "edge"} or not req_id:
-            continue
-        task_info = _task_info_best_effort(agent, task.task_id)
-        if task_info is not None and bool(getattr(task_info, "awaiting_custody", False)):
-            continue
-        custody_token = int(getattr(task_info, "custody_token", 0) or 0)
-        if custody_token < 1:
-            custody_token = max(1, int(task.progress_custody_token or 1))
-        gw = getattr(getattr(task_info, "meta", None), "gateway_context", None) if task_info is not None else None
-        delivery_ref = getattr(gw, "delivery_ref", None) if gw is not None else None
-        conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None) if task_info is not None else None
-        raw_token = getattr(gw, "task_context", None) if gw is not None else None
-        authority = (
-            raw_token.model_dump(mode="json", exclude_none=True)
-            if isinstance(raw_token, AuthorityTokenRecord)
-            else None
-        )
-        schedule_run = getattr(gw, "schedule_run", None) if gw is not None else None
-        steering_seen: Optional[str] = None
-        if task_info is not None and getattr(getattr(task_info, "task", None), "execution_history", None):
-            for entry in reversed(task_info.task.execution_history):
-                details = getattr(entry, "details", None)
-                if isinstance(details, Mapping):
-                    sid = str(details.get("steering_id") or details.get("steer_id") or "").strip()
-                    if sid:
-                        steering_seen = sid
-                        break
-
-        cut_off = is_agent_host_cut_off(agent, task_id=task.task_id, now=moment)
-        # 1. Check cut-off deadline first (only triggers when actually cut off).
-        if task.deadline_at and cut_off:
-            deadline_dt = parse_utc_opt(task.deadline_at)
-            if deadline_dt is not None and moment >= deadline_dt:
-                resolved_rule = (task.deadline_rule or resolve_cutoff_deadline_action(agent)).strip()
-                if resolved_rule not in VALID_CUTOFF_DEADLINE_ACTIONS:
-                    resolved_rule = resolve_cutoff_deadline_action(agent)
-                # C31: Indexed O(1) lookup by deterministic event_id so crash-retry dedupe
-                # never misses even after >50 unrelated ledger events.
-                prior_seq: Optional[int] = None
-                if resolved_rule in {"partial_result", "stop"}:
-                    trigger_event_id = (
-                        f"deadline_partial:{task.task_id}:{task.deadline_at}"
-                        if resolved_rule == "partial_result"
-                        else f"deadline_stop:{task.task_id}:{task.deadline_at}"
-                    )
-                    prior_ev = runtime.ledger.get_event_by_id(trigger_event_id)
-                    if prior_ev is not None and isinstance(prior_ev.details.get("sequence"), int):
-                        prior_seq = int(prior_ev.details["sequence"])
-                if prior_seq is not None:
-                    next_result_seq = prior_seq
-                elif resolved_rule in {"partial_result", "stop"}:
-                    next_result_seq = runtime.ledger.allocate_progress_sequence(
-                        task.task_id,
-                        custody_token=custody_token,
-                        emitted_at=format_timestamp(moment),
-                        durable=True,
-                    )
-                else:
-                    next_result_seq = max(1, task.progress_sequence)
-                dl_res = runtime.evaluate_cutoff_deadline(
-                    task.task_id,
-                    now=moment,
-                    is_cut_off=True,
-                    agent=agent,
-                    custody_token=custody_token,
-                    sequence=next_result_seq,
-                    delivery_ref=delivery_ref,
-                    conversation_id=conversation_id,
-                    require_delivery_ref=(req_target == "edge"),
-                    steering_seen=steering_seen,
-                )
-                if dl_res.action != "none":
-                    summary["deadline_actions"].append({"task_id": task.task_id, "action": dl_res.action})
-                if dl_res.should_stop_work and dl_res.task_result_body is not None:
-                    await _finalize_cutoff_deadline_stop(
-                        agent,
-                        bridge=bridge,
-                        runtime=runtime,
-                        task=task,
-                        task_info=task_info,
-                        dl_res=dl_res,
-                        reply_target=req_target,
-                        reply_id=req_id,
-                        authority=authority,
-                        schedule_run=schedule_run,
-                    )
-                    continue
-
-        # 2. Emit periodic task.progress checkpoint when interval has elapsed.
-        if callable(getattr(bridge, "send_task_progress", None)):
-            emitted_seq = await runtime.maybe_emit_periodic_progress(
-                task.task_id,
-                send_progress=bridge.send_task_progress,
-                custody_token=custody_token,
-                reply_target=req_target,
-                reply_id=req_id,
-                status=task.history_summary or "Working on task",
-                state=_progress_state_name_for_task(task_info),
-                agent=agent,
-                steering_seen=steering_seen,
-                checkpoint_interval_seconds=interval,
-                blobs=blobs,
-                owner=_blob_owner_for_task(agent, task),
-                now=moment,
+        try:
+            req_target = str(task.requester_target or "").strip()
+            req_id = str(task.requester_id or "").strip()
+            if req_target not in {"agent", "edge"} or not req_id:
+                continue
+            task_info = _task_info_best_effort(agent, task.task_id)
+            if task_info is not None and bool(getattr(task_info, "awaiting_custody", False)):
+                continue
+            custody_token = int(getattr(task_info, "custody_token", 0) or 0)
+            if custody_token < 1:
+                custody_token = max(1, int(task.progress_custody_token or 1))
+            gw = getattr(getattr(task_info, "meta", None), "gateway_context", None) if task_info is not None else None
+            delivery_ref = getattr(gw, "delivery_ref", None) if gw is not None else None
+            conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None) if task_info is not None else None
+            raw_token = getattr(gw, "task_context", None) if gw is not None else None
+            authority = (
+                raw_token.model_dump(mode="json", exclude_none=True)
+                if isinstance(raw_token, AuthorityTokenRecord)
+                else None
             )
-            if emitted_seq is not None:
-                summary["checkpoints_emitted"] += 1
+            schedule_run = getattr(gw, "schedule_run", None) if gw is not None else None
+            steering_seen: Optional[str] = None
+            if task_info is not None and getattr(getattr(task_info, "task", None), "execution_history", None):
+                for entry in reversed(task_info.task.execution_history):
+                    details = getattr(entry, "details", None)
+                    if isinstance(details, Mapping):
+                        sid = str(details.get("steering_id") or details.get("steer_id") or "").strip()
+                        if sid:
+                            steering_seen = sid
+                            break
+
+            cut_off = is_agent_host_cut_off(agent, task_id=task.task_id, now=moment)
+            # 1. Check cut-off deadline first (only triggers when actually cut off).
+            if task.deadline_at and cut_off:
+                deadline_dt = parse_utc_opt(task.deadline_at)
+                if deadline_dt is not None and moment >= deadline_dt:
+                    resolved_rule = (task.deadline_rule or resolve_cutoff_deadline_action(agent)).strip()
+                    if resolved_rule not in VALID_CUTOFF_DEADLINE_ACTIONS:
+                        resolved_rule = resolve_cutoff_deadline_action(agent)
+                    if (
+                        resolved_rule in {"partial_result", "stop"}
+                        and req_target == "edge"
+                        and not (isinstance(delivery_ref, str) and delivery_ref.strip())
+                    ):
+                        _LOGGER.warning(
+                            "Skipping cut-off deadline %s for edge task without delivery_ref before "
+                            "allocating progress_sequence. event=holder_cutoff_deadline_missing_delivery_ref "
+                            "task_id=%s rule=%s",
+                            resolved_rule,
+                            task.task_id,
+                            resolved_rule,
+                        )
+                    else:
+                        # C31: Indexed O(1) lookup by deterministic event_id so crash-retry dedupe
+                        # never misses even after >50 unrelated ledger events.
+                        prior_seq: Optional[int] = None
+                        if resolved_rule in {"partial_result", "stop"}:
+                            trigger_event_id = (
+                                f"deadline_partial:{task.task_id}:{task.deadline_at}"
+                                if resolved_rule == "partial_result"
+                                else f"deadline_stop:{task.task_id}:{task.deadline_at}"
+                            )
+                            prior_ev = runtime.ledger.get_event_by_id(trigger_event_id)
+                            if prior_ev is not None and isinstance(prior_ev.details.get("sequence"), int):
+                                prior_seq = int(prior_ev.details["sequence"])
+                        if prior_seq is not None:
+                            next_result_seq = prior_seq
+                        elif resolved_rule in {"partial_result", "stop"}:
+                            next_result_seq = runtime.ledger.allocate_progress_sequence(
+                                task.task_id,
+                                custody_token=custody_token,
+                                emitted_at=format_timestamp(moment),
+                                durable=True,
+                            )
+                        else:
+                            next_result_seq = max(1, task.progress_sequence)
+                        dl_res = runtime.evaluate_cutoff_deadline(
+                            task.task_id,
+                            now=moment,
+                            is_cut_off=True,
+                            agent=agent,
+                            custody_token=custody_token,
+                            sequence=next_result_seq,
+                            delivery_ref=delivery_ref,
+                            conversation_id=conversation_id,
+                            require_delivery_ref=(req_target == "edge"),
+                            steering_seen=steering_seen,
+                        )
+                        if dl_res.action != "none":
+                            summary["deadline_actions"].append({"task_id": task.task_id, "action": dl_res.action})
+                        if dl_res.should_stop_work and dl_res.task_result_body is not None:
+                            await _finalize_cutoff_deadline_stop(
+                                agent,
+                                bridge=bridge,
+                                runtime=runtime,
+                                task=task,
+                                task_info=task_info,
+                                dl_res=dl_res,
+                                reply_target=req_target,
+                                reply_id=req_id,
+                                authority=authority,
+                                schedule_run=schedule_run,
+                            )
+                            continue
+
+            # 2. Emit periodic task.progress checkpoint when interval has elapsed.
+            if callable(getattr(bridge, "send_task_progress", None)):
+                emitted_seq = await runtime.maybe_emit_periodic_progress(
+                    task.task_id,
+                    send_progress=bridge.send_task_progress,
+                    custody_token=custody_token,
+                    reply_target=req_target,
+                    reply_id=req_id,
+                    status=task.history_summary or "Working on task",
+                    state=_progress_state_name_for_task(task_info),
+                    agent=agent,
+                    steering_seen=steering_seen,
+                    checkpoint_interval_seconds=interval,
+                    blobs=blobs,
+                    owner=_blob_owner_for_task(agent, task),
+                    now=moment,
+                )
+                if emitted_seq is not None:
+                    summary["checkpoints_emitted"] += 1
+        except Exception:  # noqa: BLE001
+            _LOGGER.warning(
+                "Holder cut-off pass failed for task; isolating failure and continuing remaining tasks. "
+                "event=holder_cutoff_pass_task_failed task_id=%s",
+                task.task_id,
+                exc_info=True,
+            )
 
     return summary
 
@@ -1698,7 +1796,9 @@ __all__ = [
     "is_task_custody_window_expired",
     "mark_steering_corrected_assumptions",
     "reconcile_task_in_flight_on_recovery",
+    "normalize_action_id",
     "resolve_checkpoint_interval_seconds",
     "resolve_cutoff_deadline_action",
+    "resolve_cutoff_waiting_settings",
     "run_holder_cutoff_pass",
 ]

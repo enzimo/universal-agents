@@ -1266,6 +1266,18 @@ def test_late_work_retention_pruning_sqlite_and_postgres_sql(tmp_path: Path) -> 
     purge_expired_late_work_in_tx(pg_conn, POSTGRES, team_id=TEAM, now=NOW)
     assert any("FOR UPDATE" in sql and "%s" in sql for sql, _ in executed[:2])
     assert all("?" not in sql for sql, _ in executed)
+    # R1 #4: retention delete order is #2 (team_services_task_former_holders) before #3 (team_services_late_work).
+    delete_sqls = [sql for sql, _ in executed if "DELETE FROM" in sql]
+    assert len(delete_sqls) == 2
+    assert "team_services_task_former_holders" in delete_sqls[0]
+    assert "team_services_late_work" in delete_sqls[1]
+    # Verify idx_team_services_late_work_retention indexes (team_id, received_at).
+    with env["custody_repo"]._connect() as conn:
+        idx_cols = [
+            row[2]
+            for row in conn.execute("PRAGMA index_info(idx_team_services_late_work_retention)").fetchall()
+        ]
+    assert idx_cols == ["team_id", "received_at"]
 
 
 def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
@@ -1813,4 +1825,328 @@ def test_c36_abandonment_uses_shared_evaluate_standin_state_rule(tmp_path: Path)
         assert dec_b.action == "abandoned_set_aside"
 
     asyncio.run(_run())
+
+
+def test_r1_1_reassigned_back_former_holder_late_work_emits_old_custody_token(tmp_path: Path) -> None:
+    """R1 #1: W1(token 1) -> W2(token 2) -> W1(token 3) followed by W1's delayed token-1 task.result
+    must emit custody.moved with custody_token=1 (NOT current token 3), so W1's active token-3 task is preserved."""
+
+    from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+    from custom_agents.protocol1_delegation import decode_custody_moved
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    async def _run() -> None:
+        # Step 1: W1(token 1) -> W2(token 2)
+        setup = await _setup_reassigned_subtask(env, clock, root_task_id="root_r11", task_id="sub_r11")
+        row2 = env["custody_repo"].get(TEAM, "sub_r11")
+        assert row2 is not None and row2.holder_agent_id == "worker_2" and row2.custody_token == 2
+
+        # Step 2: Advance past W2's custody window and reassign back to W1(token 3).
+        clock.advance(400)
+        await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+        reply_back = await env["custody_ops"].handle(
+            env["verify_svc_team_frame"](
+                env["lead_id"],
+                kind="custody.decide",
+                body={
+                    "request_id": "req_back_to_w1",
+                    "task_id": "sub_r11",
+                    "seen_custody_token": 2,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_1"}},
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=setup["lead_auth"],
+            )
+        )
+        assert reply_back["outcome"] == "ok"
+        assert reply_back["custody_token"] == 3
+        assert reply_back["holder"] == "worker_1"
+
+        # Step 3: Delayed token-1 task.result from W1 arrives at team_services.
+        env["js"].published.clear()
+        late_mid = new_message_id()
+        await env["work_inbox"].handle_delivery(
+            _sign_team_work_copy(
+                env,
+                clock,
+                env["w1_id"],
+                kind="task.result",
+                body={
+                    "task_id": "sub_r11",
+                    "sequence": 1,
+                    "outcome": {
+                        "state": "completed",
+                        "custody_token": 1,
+                        "answer": {"form": "text", "text": "Delayed token-1 result"},
+                    },
+                },
+                agent="worker_1",
+                session="s-w1",
+                causation_id=late_mid,
+            )
+        )
+        moved_pubs = [
+            (subj, payload, headers)
+            for subj, payload, headers in env["js"].published
+            if ".work.control.worker_1" in subj
+            and json.loads(payload.decode("utf-8")).get("kind") == "custody.moved"
+        ]
+        assert len(moved_pubs) == 1
+        moved_subj, moved_payload, moved_headers = moved_pubs[0]
+        moved_body = json.loads(moved_payload.decode("utf-8"))["body"]
+        assert moved_body["task_id"] == "sub_r11"
+        assert moved_body["custody_token"] == 1  # MUST be the displaced token 1, NOT active token 3!
+
+        # Step 4: Verify signature and feed that custody.moved frame into W1's live Protocol1CustodyCoordinator holding token 3.
+        from custom_messages.wire.frame import Receiver, verify_frame
+
+        verified_moved = verify_frame(
+            moved_payload,
+            trust=env["store"],
+            receiver=Receiver(
+                env["w1_id"].installation, TEAM, "agent", "worker_1", env["w1_id"].runtime, agent_role="worker"
+            ),
+            arrived_on=moved_subj,
+            now=clock.now,
+            replay=lambda _k: None,
+            headers=moved_headers,
+        )
+        w1_tm = TaskManager(db_path=str(tmp_path / "w1_r11.db"))
+        w1_tm.set_owner_identity("worker_1", "worker_1", TEAM, "Researcher")
+        w1_tm.add_task(
+            Task(task_id="sub_r11", parent_task_id="root_r11", task_type=MessageMetaType.REQUEST, problem_statement="work"),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1", response_routing_key="lead_1"),
+            MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+            owner_person_id="usr_alice",
+        )
+        info = w1_tm.get_task_info("sub_r11")
+        assert info is not None
+        info.protocol1_custody = True
+        info.awaiting_custody = False
+        info.custody_token = 3
+        info.state = ProgressState.IN_PROGRESS
+
+        dropped: list[tuple[str, str]] = []
+
+        async def _noop_hb(*_a: Any, **_k: Any) -> None:
+            return None
+
+        coord = Protocol1CustodyCoordinator(
+            agent_id="worker_1",
+            task_manager=w1_tm,
+            on_timeout_handback=_noop_hb,
+            on_dropped=lambda tid, reason: dropped.append((tid, reason)),
+        )
+        decoded_moved = decode_custody_moved(verified_moved)
+        assert await coord.handle_custody_moved(decoded_moved) == "stale"
+        assert dropped == []
+        still_active = w1_tm.get_task_info("sub_r11")
+        assert still_active is not None and still_active.custody_token == 3
+
+    asyncio.run(_run())
+
+
+def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worker(tmp_path: Path) -> None:
+    """R2 #6: custody.decide(reassign, from_checkpoint=blob_ref) delivers a contract-valid signed
+    task.steer(guidance) carrying the checkpoint blob_ref to the taking-over worker, which verifies
+    it against UA1_BLOBS, persists WorkLedger.checkpoint_ref, and renders it in Your Work."""
+
+    from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+
+    register_protocol1_steering_hooks()
+    from custom_agents.pending_report_runtime import PendingReportRuntime
+    from custom_agents.protocol1_control_work import apply_protocol1_task_steer, decode_task_steer
+    from custom_agents.task_manager import TaskManager
+    from custom_agents.work_ledger import LedgerVisibilityScope
+    from custom_agents.work_ledger_digest import build_work_ledger_digest
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from custom_messages.wire.frame import Receiver, verify_frame
+    from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
+    from custom_transport.protocol1.knowledge_blobs import BlobStore
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+
+    class _MemBlobStore(BlobStore):
+        def __init__(self) -> None:
+            self._data: dict[str, bytes] = {}
+
+        async def put(self, data: bytes, *, owner: BlobOwner, media_type: str = "application/octet-stream", name: Optional[str] = None) -> Any:
+            _ = (owner, media_type, name)
+            digest = sha256_unpadded(data)
+            self._data[digest] = bytes(data)
+            return SimpleNamespace(sha256=digest, size=len(data))
+
+        async def get(self, ref: Any, *, max_bytes: Optional[int] = None) -> bytes:
+            _ = max_bytes
+            sha = ref if isinstance(ref, str) else getattr(ref, "sha256", ref["sha256"])
+            return self._data[sha]
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env["place_and_open_session"](
+            "worker_2", host_identity=env["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        await env["write_host_record"](env["w1_id"], issued_at=clock.now)
+        await env["write_host_record"](env["w2_id"], issued_at=clock.now)
+
+        lead_auth = root_task_token(
+            env["gw_id"],
+            team=TEAM,
+            root_task_id="root_cp1",
+            request_id="req_cp1",
+            person_ref=env["alice_ref"],
+            issued=clock.now,
+            lifetime_seconds=3600,
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_cp1",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_cp1",
+                        "parent_task_id": "root_cp1",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "Collect quarterly metrics",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=lead_auth,
+            )
+        )
+        await env["work_inbox"].handle_delivery(
+            env["verify_to_team_work"](
+                env["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_cp1", "task_id": "sub_cp1", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+
+        # Store real checkpoint JSON in UA1_BLOBS and reassign to worker_2 with from_checkpoint.
+        blobs = _MemBlobStore()
+        cp_payload = json.dumps({"step": "2/5", "collected": ["Q1", "Q2"]}).encode("utf-8")
+        cp_digest = sha256_unpadded(cp_payload)
+        await blobs.put(cp_payload, owner=BlobOwner(request_id="req_cp1", person_ref=env["alice_ref"]))
+        cp_ref = {
+            "sha256": cp_digest,
+            "size": len(cp_payload),
+            "media_type": "application/json",
+            "name": "checkpoint_step2.json",
+        }
+
+        clock.advance(400)
+        await env["write_host_record"](env["w2_id"], issued_at=clock.now)
+        env["js"].published.clear()
+        reply = await env["custody_ops"].handle(
+            env["verify_svc_team_frame"](
+                env["lead_id"],
+                kind="custody.decide",
+                body={
+                    "request_id": "req_reassign_cp1",
+                    "task_id": "sub_cp1",
+                    "seen_custody_token": 1,
+                    "decision": {
+                        "type": "reassign",
+                        "to": {"target": "agent", "agent": "worker_2"},
+                        "from_checkpoint": cp_ref,
+                    },
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=lead_auth,
+            )
+        )
+        assert reply["outcome"] == "ok"
+
+        # team_services published a contract-valid signed task.steer(guidance) to worker_2's control subject!
+        steer_pubs = [
+            (subj, payload, headers)
+            for subj, payload, headers in env["js"].published
+            if ".work.control.worker_2" in subj
+            and json.loads(payload.decode("utf-8")).get("kind") == "task.steer"
+        ]
+        assert len(steer_pubs) == 1
+        steer_subj, steer_payload, steer_headers = steer_pubs[0]
+        verified_steer = verify_frame(
+            steer_payload,
+            trust=env["store"],
+            receiver=Receiver(
+                env["w2_id"].installation, TEAM, "agent", "worker_2", env["w2_id"].runtime, agent_role="worker"
+            ),
+            arrived_on=steer_subj,
+            now=clock.now,
+            replay=lambda _k: None,
+            headers=steer_headers,
+        )
+        decoded_steer = decode_task_steer(verified_steer)
+        assert decoded_steer.action_type == "guidance"
+        assert decoded_steer.steer_id == "reassign_cp_sub_cp1_2"
+        assert len(decoded_steer.attachments) == 1
+        assert decoded_steer.attachments[0]["blob"]["sha256"] == cp_digest
+
+        # Feed into worker_2's real apply_protocol1_task_steer -> WorkLedger + Your Work + blob fetch!
+        w2_ledger = _make_work_ledger(tmp_path / "w2_cp", agent_id="worker_2")
+        w2_tm = TaskManager(db_path=str(tmp_path / "w2_tm.db"))
+        w2_tm.set_owner_identity("worker_2", "worker_2", TEAM, "Researcher")
+        w2_tm.add_task(
+            Task(task_id="sub_cp1", parent_task_id="root_cp1", task_type=MessageMetaType.REQUEST, problem_statement="Collect quarterly metrics"),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_2", response_routing_key="lead_1"),
+            MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
+            owner_person_id="usr_alice",
+        )
+        w2_agent = SimpleNamespace(
+            id="worker_2",
+            team_id=TEAM,
+            task_manager=w2_tm,
+            _work_ledger=w2_ledger,
+            _pending_report_runtime=PendingReportRuntime(w2_ledger, clock=lambda: clock.now),
+            _clock=lambda: clock.now,
+            mid_turn_task_steering_enabled=False,  # Even with mid-turn steering off, reassignment checkpoint still applies!
+            paused=True,
+        )
+
+        outcome = await apply_protocol1_task_steer(
+            w2_agent,
+            task_info=w2_tm.get_task_info("sub_cp1"),
+            decoded=decoded_steer,
+            blob_store=blobs,
+        )
+        assert outcome == "guidance_applied"
+        w2_task = w2_ledger.get_task("sub_cp1")
+        assert w2_task is not None and w2_task.checkpoint_ref is not None
+        assert w2_task.checkpoint_ref["sha256"] == cp_digest
+        assert w2_task.checkpoint_ref["name"] == "checkpoint_step2.json"
+        digest = build_work_ledger_digest(
+            w2_ledger,
+            scope=LedgerVisibilityScope(verified_person_ref=None, current_task_id="sub_cp1"),
+            execution_task_id="sub_cp1",
+        ).text
+        assert "checkpoint_step2.json" in digest
+        fetched = json.loads((await blobs.get(w2_task.checkpoint_ref["sha256"])).decode("utf-8"))
+        assert fetched == {"step": "2/5", "collected": ["Q1", "Q2"]}
+
+    asyncio.run(_run())
+
 

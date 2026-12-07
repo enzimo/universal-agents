@@ -13,9 +13,12 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, List, Mapping, Optional, Sequence
 
-from default_values import AGENT_DEFAULTS, MAX_UNREACHABLE_OVERDUE_SECONDS
+from default_values import MAX_UNREACHABLE_OVERDUE_SECONDS
 
 from custom_agents.control_runtime import handle_interrupted_turn
+from custom_agents.pending_report_runtime import (
+    resolve_cutoff_waiting_settings as resolve_cutoff_waiting_settings,
+)
 from custom_agents.turn_failure_runtime import settle_failed_turn
 from custom_agents.conversation_runtime import finalize_conversation_turn
 from custom_agents.pending_work_runtime import schedule_pending_work
@@ -54,37 +57,6 @@ class StandInWatchdogResult:
     woken_parent_task_ids: tuple[str, ...] = ()
     overdue_subtask_ids: tuple[str, ...] = ()
     abandoned_subtask_ids: tuple[str, ...] = ()
-
-
-def resolve_cutoff_waiting_settings(agent: Any) -> tuple[int, int, str]:
-    """Read ``(unreachable_overdue_seconds, checkpoint_interval_seconds, cutoff_deadline_action)`` from ``agent``."""
-
-    overdue = AGENT_DEFAULTS.unreachable_overdue_seconds.value
-    checkpoint = AGENT_DEFAULTS.checkpoint_interval_seconds.value
-    action = AGENT_DEFAULTS.cutoff_deadline_action.value
-    sources = (
-        getattr(agent, "config", None),
-        agent,
-        getattr(agent, "agent_settings", None),
-    )
-    for source in sources:
-        if source is None:
-            continue
-        if isinstance(source, Mapping):
-            raw_o = source.get("unreachable_overdue_seconds")
-            raw_c = source.get("checkpoint_interval_seconds")
-            raw_a = source.get("cutoff_deadline_action")
-        else:
-            raw_o = getattr(source, "unreachable_overdue_seconds", None)
-            raw_c = getattr(source, "checkpoint_interval_seconds", None)
-            raw_a = getattr(source, "cutoff_deadline_action", None)
-        if isinstance(raw_o, int) and not isinstance(raw_o, bool) and raw_o > 0:
-            overdue = min(int(raw_o), MAX_UNREACHABLE_OVERDUE_SECONDS)
-        if isinstance(raw_c, int) and not isinstance(raw_c, bool) and raw_c > 0:
-            checkpoint = int(raw_c)
-        if isinstance(raw_a, str) and raw_a.strip():
-            action = raw_a.strip()
-    return overdue, checkpoint, action
 
 
 _MISSING_ROSTER_REFRESH_INTERVAL_SECONDS = 60.0

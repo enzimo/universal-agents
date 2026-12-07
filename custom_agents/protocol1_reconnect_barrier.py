@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import threading
 import time
 import weakref
 from typing import Any, Awaitable, Callable, Optional
@@ -53,6 +54,7 @@ class ReconnectControlBarrier:
         poll_interval_seconds: float = DEFAULT_RECONNECT_POLL_INTERVAL_SECONDS,
         monotonic_fn: Callable[[], float] = time.monotonic,
         watermark_fn: Optional[Callable[[], Awaitable[tuple[int, int, int]]]] = None,
+        run_on_js_loop: Optional[Callable[[Awaitable[Any]], Awaitable[Any]]] = None,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         self.agent_id = str(agent_id or "").strip() or "agent"
@@ -60,8 +62,10 @@ class ReconnectControlBarrier:
         self._poll_interval_seconds = max(0.005, float(poll_interval_seconds))
         self._monotonic = monotonic_fn
         self._watermark_fn = watermark_fn
+        self._run_on_js_loop = run_on_js_loop
         self._logger = logger
 
+        self._lock = threading.Lock()
         self._control_rx: Any = None
         self._armed: bool = False
         self._arm_reason: str = ""
@@ -72,9 +76,17 @@ class ReconnectControlBarrier:
         self._last_connected: Optional[bool] = None
         self._target_stream_seq: int = 0
         self._target_captured: bool = False
-        self._progress_event: Optional[asyncio.Event] = None
-        self._progress_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
         self._drain_watcher_task: Optional[asyncio.Task[None]] = None
+
+    def set_js_loop_runner(
+        self,
+        run_on_js_loop: Optional[Callable[[Awaitable[Any]], Awaitable[Any]]],
+    ) -> None:
+        """Bind the async marshaler onto the host JetStream event loop (for cross-loop agent turns)."""
+
+        with self._lock:
+            self._run_on_js_loop = run_on_js_loop
 
     @property
     def is_armed(self) -> bool:
@@ -111,84 +123,113 @@ class ReconnectControlBarrier:
         if control_rx is not None and hasattr(control_rx, "add_delivery_observer"):
             control_rx.add_delivery_observer(self._on_control_delivery_progress)
 
-    def _on_control_delivery_progress(self, in_flight: int, completed_seq: int) -> None:
-        # C38: If the captured arm-time target has now been handled at least once and no
-        # control handler is in flight, release immediately so inbox admissions unblock
-        # even when no model turn is actively waiting (or a deferred frame keeps ack_pending > 0).
-        if (
-            self._armed
-            and self._target_captured
-            and in_flight == 0
-            and (self._target_stream_seq == 0 or completed_seq >= self._target_stream_seq)
-        ):
-            self.release(reason="target_handled_once")
-        ev = self._progress_event
-        loop = self._progress_loop
-        if ev is None:
+    def _notify_waiters(self) -> None:
+        """Wake every registered waiter on its own event loop safely across threads."""
+
+        with self._lock:
+            waiters = tuple(self._waiters)
+        if not waiters:
             return
         try:
             running = asyncio.get_running_loop()
         except RuntimeError:
             running = None
-        if loop is None or running is loop:
-            ev.set()
-        elif not loop.is_closed():
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(ev.set)
+        for loop, ev in waiters:
+            if loop is running:
+                ev.set()
+            elif not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(ev.set)
+
+    def _on_control_delivery_progress(self, in_flight: int, completed_seq: int) -> None:
+        # C38: If the captured arm-time target has now been handled at least once and no
+        # control handler is in flight, release immediately so inbox admissions unblock
+        # even when no model turn is actively waiting (or a deferred frame keeps ack_pending > 0).
+        should_release = False
+        with self._lock:
+            if (
+                self._armed
+                and self._target_captured
+                and in_flight == 0
+                and (self._target_stream_seq == 0 or completed_seq >= self._target_stream_seq)
+            ):
+                should_release = True
+        if should_release:
+            self.release(reason="target_handled_once")
+        self._notify_waiters()
 
     def note_disconnected(self) -> None:
         """Record that the host disconnected so the next reconnect arms the barrier."""
 
-        self._saw_disconnect = True
-        self._last_connected = False
+        with self._lock:
+            self._saw_disconnect = True
+            self._last_connected = False
 
     def observe_connection_state(self, is_connected: bool) -> bool:
         """Track connection transitions; returns True when a disconnect->reconnect armed the barrier."""
 
         connected = bool(is_connected)
-        if not connected:
-            self._saw_disconnect = True
-            self._last_connected = False
-            return False
-        if self._saw_disconnect or self._last_connected is False:
-            self._saw_disconnect = False
-            self._last_connected = True
+        should_arm = False
+        with self._lock:
+            if not connected:
+                self._saw_disconnect = True
+                self._last_connected = False
+                return False
+            if self._saw_disconnect or self._last_connected is False:
+                self._saw_disconnect = False
+                self._last_connected = True
+                should_arm = True
+            else:
+                self._last_connected = True
+        if should_arm:
             self.arm_on_reconnect(reason="connection_restored")
             return True
-        self._last_connected = True
         return False
 
     def arm_on_reconnect(self, *, reason: str = "reconnected", start_watcher: bool = True) -> None:
         """Arm the barrier so inbox/pool admissions and model calls wait for ``control~<agent>``."""
 
-        self._arm_generation += 1
-        self._armed = True
-        self._arm_reason = str(reason or "reconnected").strip() or "reconnected"
-        self._armed_at = self._monotonic()
-        self._timed_out_generation = None
-        self._target_captured = False
-        self._target_stream_seq = 0
+        with self._lock:
+            self._arm_generation += 1
+            generation = self._arm_generation
+            self._armed = True
+            self._arm_reason = str(reason or "reconnected").strip() or "reconnected"
+            self._armed_at = self._monotonic()
+            self._timed_out_generation = None
+            self._saw_disconnect = False
+            self._last_connected = True
+            self._target_captured = False
+            self._target_stream_seq = 0
+            arm_reason = self._arm_reason
+            has_source = self._control_rx is not None or self._watermark_fn is not None
         self._logger.info(
             "Armed reconnect control-queue barrier; holding inbox/pool admissions and model calls "
             "until control~<agent> catches up. event=protocol1_reconnect_control_barrier_armed "
             "agent_id=%s reason=%s generation=%d",
             self.agent_id,
-            self._arm_reason,
-            self._arm_generation,
+            arm_reason,
+            generation,
         )
-        if start_watcher and (self._control_rx is not None or self._watermark_fn is not None):
-            self._ensure_drain_watcher(self._arm_generation)
+        if start_watcher and has_source:
+            self._ensure_drain_watcher(generation)
 
     def _ensure_drain_watcher(self, generation: int) -> None:
         """Start a lightweight background watcher so idle agents release the barrier once control drains."""
 
-        existing = self._drain_watcher_task
-        if existing is not None and not existing.done():
-            existing.cancel()
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+
+        with self._lock:
+            existing = self._drain_watcher_task
+        if existing is not None and not existing.done():
+            existing_loop = existing.get_loop()
+            if existing_loop is loop:
+                existing.cancel()
+            elif not existing_loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    existing_loop.call_soon_threadsafe(existing.cancel)
 
         async def _watch() -> None:
             try:
@@ -201,23 +242,24 @@ class ReconnectControlBarrier:
             except asyncio.CancelledError:
                 return
 
-        self._drain_watcher_task = loop.create_task(
+        task = loop.create_task(
             _watch(),
             name=f"reconnect_barrier_{self.agent_id}_{generation}",
         )
+        with self._lock:
+            self._drain_watcher_task = task
 
     def release(self, *, reason: str = "caught_up") -> None:
         """Release the barrier once ``control~<agent>`` has caught up through its arm-time backlog."""
 
-        if not self._armed:
-            return
-        self._armed = False
-        self._timed_out_generation = None
-        self._target_captured = False
-        self._target_stream_seq = 0
-        ev = self._progress_event
-        if ev is not None:
-            ev.set()
+        with self._lock:
+            if not self._armed:
+                return
+            self._armed = False
+            self._timed_out_generation = None
+            self._target_captured = False
+            self._target_stream_seq = 0
+        self._notify_waiters()
         self._logger.info(
             "Released reconnect control-queue barrier after control~<agent> caught up. "
             "event=protocol1_reconnect_control_barrier_released agent_id=%s reason=%s",
@@ -226,11 +268,22 @@ class ReconnectControlBarrier:
         )
 
     async def _query_watermark(self) -> Optional[tuple[int, int, int]]:
-        if self._watermark_fn is not None:
-            res = self._watermark_fn()
-            return await res if inspect.isawaitable(res) else res
-        if self._control_rx is not None and hasattr(self._control_rx, "consumer_watermark"):
-            return await self._control_rx.consumer_watermark()  # type: ignore[no-any-return]
+        with self._lock:
+            watermark_fn = self._watermark_fn
+            control_rx = self._control_rx
+            run_on_js_loop = self._run_on_js_loop
+        if watermark_fn is not None:
+            res = watermark_fn()
+            if inspect.isawaitable(res):
+                if run_on_js_loop is not None:
+                    return await run_on_js_loop(res)  # type: ignore[no-any-return]
+                return await res
+            return res
+        if control_rx is not None and hasattr(control_rx, "consumer_watermark"):
+            coro = control_rx.consumer_watermark()
+            if run_on_js_loop is not None:
+                return await run_on_js_loop(coro)  # type: ignore[no-any-return]
+            return await coro  # type: ignore[no-any-return]
         return None
 
     async def check_caught_up_once(self) -> bool:
@@ -243,15 +296,20 @@ class ReconnectControlBarrier:
         control frame leaving ``num_ack_pending > 0`` never deadlocks with the inbox gate.
         """
 
-        if not self._armed:
-            return True
-        if self._control_rx is None and self._watermark_fn is None:
+        with self._lock:
+            if not self._armed:
+                return True
+            generation = self._arm_generation
+            has_source = self._control_rx is not None or self._watermark_fn is not None
+            target_captured = self._target_captured
+            target_stream_seq = self._target_stream_seq
+        if not has_source:
             # No control receiver is wired in this standalone runtime; release cleanly.
             self.release(reason="no_control_receiver")
             return True
 
         watermark: Optional[tuple[int, int, int]] = None
-        if not self._target_captured:
+        if not target_captured:
             watermark = await self._query_watermark()
             if watermark is None:
                 if self.control_in_flight == 0:
@@ -262,15 +320,23 @@ class ReconnectControlBarrier:
             if int(num_pending) > 0:
                 # Backlog queued at arm time has not yet been delivered to the receiver.
                 return False
-            self._target_stream_seq = max(0, int(delivered_stream_seq))
-            self._target_captured = True
+            captured_seq = max(0, int(delivered_stream_seq))
+            with self._lock:
+                if not self._armed:
+                    return True
+                if self._arm_generation != generation:
+                    return False
+                if not self._target_captured:
+                    self._target_stream_seq = captured_seq
+                    self._target_captured = True
+                target_stream_seq = self._target_stream_seq
 
         in_flight = self.control_in_flight
         if in_flight > 0:
             return False
 
         completed_seq = self.last_completed_stream_seq
-        if self._target_stream_seq == 0 or completed_seq >= self._target_stream_seq:
+        if target_stream_seq == 0 or completed_seq >= target_stream_seq:
             self.release(reason="target_handled_once")
             return True
 
@@ -283,7 +349,7 @@ class ReconnectControlBarrier:
             if (
                 int(num_pending) == 0
                 and int(num_ack_pending) == 0
-                and int(delivered_stream_seq) >= self._target_stream_seq
+                and int(delivered_stream_seq) >= target_stream_seq
             ):
                 self.release(reason="watermark_already_acked")
                 return True
@@ -301,10 +367,12 @@ class ReconnectControlBarrier:
         and lets later ``before_model_call`` checks return without waiting another full timeout (C38).
         """
 
-        if not self._armed:
-            return True
-        generation = self._arm_generation
-        if self._timed_out_generation == generation:
+        with self._lock:
+            if not self._armed:
+                return True
+            generation = self._arm_generation
+            already_timed_out = self._timed_out_generation == generation
+        if already_timed_out:
             # C38: Already timed out once for this arming; do one fast non-blocking check so
             # model calls do not stall another 15 s while still releasing immediately if caught up.
             with contextlib.suppress(Exception):
@@ -314,50 +382,61 @@ class ReconnectControlBarrier:
 
         limit = self._timeout_seconds if timeout_seconds is None else max(0.01, float(timeout_seconds))
         deadline = self._monotonic() + limit
-        try:
-            self._progress_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._progress_loop = None
-        self._progress_event = asyncio.Event()
+        waiter_loop = asyncio.get_running_loop()
+        waiter_event = asyncio.Event()
+        waiter_entry = (waiter_loop, waiter_event)
+        with self._lock:
+            self._waiters.add(waiter_entry)
 
         last_watermark: Optional[tuple[int, int, int]] = None
         last_error: Optional[str] = None
-        while self._armed and self._arm_generation == generation:
-            self._progress_event.clear()
-            try:
-                if await self.check_caught_up_once():
-                    return True
-                last_error = None
-            except Exception as exc:  # noqa: BLE001
-                last_error = str(exc)
+        try:
+            while True:
+                with self._lock:
+                    if not self._armed or self._arm_generation != generation:
+                        return not self._armed
+                waiter_event.clear()
+                try:
+                    if await self.check_caught_up_once():
+                        return True
+                    last_error = None
+                except Exception as exc:  # noqa: BLE001
+                    last_error = str(exc)
 
-            remaining = deadline - self._monotonic()
-            if remaining <= 0:
-                self._timed_out_generation = generation
-                with contextlib.suppress(Exception):
-                    last_watermark = await self._query_watermark()
-                self._logger.warning(
-                    "Timed out waiting for control~<agent> reconnect barrier; keeping inbox/pool "
-                    "admissions blocked until control catches up. "
-                    "event=protocol1_reconnect_control_barrier_timeout agent_id=%s reason=%s "
-                    "generation=%d timeout_seconds=%.2f target_seq=%d in_flight=%d completed_seq=%d "
-                    "watermark=%s error=%s",
-                    self.agent_id,
-                    self._arm_reason or "-",
-                    generation,
-                    limit,
-                    self._target_stream_seq,
-                    self.control_in_flight,
-                    self.last_completed_stream_seq,
-                    last_watermark,
-                    last_error or "-",
-                )
-                return False
+                remaining = deadline - self._monotonic()
+                if remaining <= 0:
+                    with self._lock:
+                        should_log = self._timed_out_generation != generation
+                        self._timed_out_generation = generation
+                        arm_reason = self._arm_reason or "-"
+                        target_seq = self._target_stream_seq
+                    if should_log:
+                        with contextlib.suppress(Exception):
+                            last_watermark = await self._query_watermark()
+                        self._logger.warning(
+                            "Timed out waiting for control~<agent> reconnect barrier; keeping inbox/pool "
+                            "admissions blocked until control catches up. "
+                            "event=protocol1_reconnect_control_barrier_timeout agent_id=%s reason=%s "
+                            "generation=%d timeout_seconds=%.2f target_seq=%d in_flight=%d completed_seq=%d "
+                            "watermark=%s error=%s",
+                            self.agent_id,
+                            arm_reason,
+                            generation,
+                            limit,
+                            target_seq,
+                            self.control_in_flight,
+                            self.last_completed_stream_seq,
+                            last_watermark,
+                            last_error or "-",
+                        )
+                    return False
 
-            wait_slice = min(self._poll_interval_seconds, remaining)
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._progress_event.wait(), timeout=wait_slice)
-        return not self._armed
+                wait_slice = min(self._poll_interval_seconds, remaining)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(waiter_event.wait(), timeout=wait_slice)
+        finally:
+            with self._lock:
+                self._waiters.discard(waiter_entry)
 
 
 _BARRIERS: "weakref.WeakKeyDictionary[Any, ReconnectControlBarrier]" = weakref.WeakKeyDictionary()

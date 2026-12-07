@@ -1528,6 +1528,15 @@ class Protocol1DurableOutbox:
                 f"Pending-sign primary idempotency key mismatch for {entry.message_id}: "
                 f"{primary.idempotency_key!r} != {entry.primary_idempotency_key!r}"
             )
+        if (
+            copy_frame is not None
+            and entry.copy_idempotency_key is not None
+            and copy_frame.idempotency_key != entry.copy_idempotency_key
+        ):
+            raise DurableOutboxError(
+                f"Pending-sign copy idempotency key mismatch for {entry.message_id}: "
+                f"{copy_frame.idempotency_key!r} != {entry.copy_idempotency_key!r}"
+            )
         effective_expiry, _ = _effective_expiry(primary, copy_frame)
         finalized = self._repo.finalize_pending_sign(
             entry.message_id,

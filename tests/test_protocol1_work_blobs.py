@@ -1146,6 +1146,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
             host_stub,
             inbox_ready=lambda: None,
             on_admitted=lambda: None,
+            clock=h["clock"],
         )
         bridge._on_task_request = _on_req_two_loop
         bridge._clock = h["clock"]

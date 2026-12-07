@@ -76,12 +76,14 @@ from storage.team_late_work_sql import (
     TEAM_LATE_WORK_TABLE,
     ensure_team_late_work_schema,
     former_holder_lost_reason_in_tx,
+    former_holder_match_in_tx,
     insert_late_work_in_tx,
     is_former_holder_in_tx,
     list_former_holders_in_tx,
     list_late_work_for_task_in_tx,
     mark_late_work_status_in_tx,
-    purge_expired_late_work_in_tx,
+    purge_expired_former_holders_in_tx,
+    purge_expired_late_work_rows_in_tx,
     record_former_holder_in_tx,
     select_late_work_in_tx,
 )
@@ -2487,7 +2489,7 @@ class TeamCustodyRepository:
         copy_message_id: Optional[str] = None,
         result_body: Optional[Mapping[str, Any]] = None,
         build_former_holder_moved_outbox: Optional[
-            Callable[[TeamTaskCustodyRecord, str, int], NewDurableOutboxEntry]
+            Callable[[TeamTaskCustodyRecord, str, int, int], NewDurableOutboxEntry]
         ] = None,
         build_late_work_fact_outbox: Optional[
             Callable[[TeamTaskCustodyRecord, LateWorkRecord], Sequence[NewDurableOutboxEntry]]
@@ -2507,6 +2509,36 @@ class TeamCustodyRepository:
         now_utc = _utc(now)
         now_text = _iso_utc(now_utc)
 
+        def _lookup_former_holder(
+            conn: Any,
+            row: TeamTaskCustodyRecord,
+        ) -> Optional[tuple[Optional[str], int]]:
+            if not sender_agent_id:
+                return None
+            # Canonical lock order (C05): team_services_task_custody -> team_services_task_former_holders
+            # -> team_services_late_work -> replay/outbox.
+            matched = former_holder_match_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                task_id=task_id,
+                agent_id=sender_agent_id,
+                outcome_custody_token=outcome_custody_token,
+                for_update=True,
+            )
+            if matched is not None:
+                return matched[0], matched[1]
+            # Backstop for rows where prior_holder_agent_id predates the former-holder table:
+            # accept only when sender matches prior_holder_agent_id and carries an older token.
+            if (
+                row.prior_holder_agent_id == sender_agent_id
+                and outcome_custody_token is not None
+                and int(outcome_custody_token) >= 1
+                and int(outcome_custody_token) < int(row.custody_token)
+            ):
+                return None, int(outcome_custody_token)
+            return None
+
         def _try_record_former_holder_late_work(
             conn: Any,
             row: TeamTaskCustodyRecord,
@@ -2524,29 +2556,15 @@ class TeamCustodyRepository:
                 )
             ):
                 return None
-            # Canonical lock order (C05): team_services_task_custody -> team_services_task_former_holders
-            # -> team_services_late_work -> replay/outbox.
-            lost_reason = former_holder_lost_reason_in_tx(
-                conn,
-                self.dialect,
-                team_id=team_id,
-                task_id=task_id,
-                agent_id=sender_agent_id,
-                outcome_custody_token=outcome_custody_token,
-                for_update=True,
-            )
-            known_former = lost_reason is not None
-            if not known_former:
-                # Backstop for rows where prior_holder_agent_id predates the former-holder table:
-                # accept only when sender matches prior_holder_agent_id and carries an older token.
-                known_former = bool(
-                    row.prior_holder_agent_id == sender_agent_id
-                    and outcome_custody_token is not None
-                    and int(outcome_custody_token) >= 1
-                    and int(outcome_custody_token) < int(row.custody_token)
-                )
-            if not known_former:
+            former_match = _lookup_former_holder(conn, row)
+            if former_match is None:
                 return None
+            lost_reason, matched_token = former_match
+            former_token = (
+                int(outcome_custody_token)
+                if outcome_custody_token is not None and int(outcome_custody_token) >= 1
+                else int(matched_token)
+            )
 
             status = (
                 record_replay(conn, self.dialect, replay_admission)
@@ -2573,7 +2591,7 @@ class TeamCustodyRepository:
                 message_id=primary_message_id,
                 copy_message_id=copy_message_id,
                 former_holder_agent_id=sender_agent_id,
-                former_custody_token=outcome_custody_token,
+                former_custody_token=former_token,
                 outcome_state=outcome_state,
                 body=result_body,
                 received_at=now_utc,
@@ -2592,7 +2610,7 @@ class TeamCustodyRepository:
                 insert_outbox_entry_in_tx(
                     conn,
                     self.dialect,
-                    build_former_holder_moved_outbox(updated_row, sender_agent_id, moved_seq),
+                    build_former_holder_moved_outbox(updated_row, sender_agent_id, former_token, moved_seq),
                 )
                 if build_former_holder_moved_outbox is not None
                 else None
@@ -2657,7 +2675,9 @@ class TeamCustodyRepository:
                             or (outcome_custody_token is not None and int(outcome_custody_token) == row.custody_token)
                         )
                     )
-                    if matching_cancelled_holder:
+                    if matching_cancelled_holder or (
+                        outcome_state == "cancelled" and _lookup_former_holder(conn, row) is not None
+                    ):
                         status = (
                             record_replay(conn, self.dialect, replay_admission)
                             if replay_admission is not None
@@ -2665,9 +2685,6 @@ class TeamCustodyRepository:
                         )
                         conn.commit()
                         return CustodyTransitionResult(False, row, None, status)
-                    late_outcome = _try_record_former_holder_late_work(conn, row)
-                    if late_outcome is not None:
-                        return late_outcome
                     conn.rollback()
                     return CustodyTransitionResult(
                         False,
@@ -4272,6 +4289,9 @@ class TeamCustodyRepository:
             Callable[[TeamTaskCustodyRecord, str, int, int], NewDurableOutboxEntry]
         ] = None,
         build_confirmed_outbox: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]] = None,
+        build_checkpoint_steer_outbox: Optional[
+            Callable[[TeamTaskCustodyRecord], Optional[NewDurableOutboxEntry]]
+        ] = None,
     ) -> CustodyDecideResult:
         """Atomically apply a ``custody.decide`` reassignment with outbox + ``CommandOutcome`` commit."""
 
@@ -4399,6 +4419,16 @@ class TeamCustodyRepository:
                             build_confirmed_outbox(updated),
                         )
                     )
+                if updated.from_checkpoint is not None and build_checkpoint_steer_outbox is not None:
+                    cp_spec = build_checkpoint_steer_outbox(updated)
+                    if cp_spec is not None:
+                        outbox_entries.append(
+                            insert_outbox_entry_in_tx(
+                                conn,
+                                self.dialect,
+                                cp_spec,
+                            )
+                        )
                 reply = command_outcome.save(
                     conn,
                     self.dialect,
@@ -5740,6 +5770,40 @@ class TeamCustodyRepository:
                     current_custody_token=int(row.custody_token),
                 )
 
+            # Non-locking existence check while #1 (team_services_task_custody) is held FOR UPDATE
+            # so we mutate #2 (team_services_task_former_holders) BEFORE locking #3 (team_services_late_work),
+            # strictly preserving canonical lock order #1 -> #2 -> #3 across all transactions.
+            late_preview = select_late_work_in_tx(
+                conn,
+                self.dialect,
+                team_id=team_id,
+                task_id=task_id,
+                message_id=cleaned_mid,
+                for_update=False,
+            )
+            if late_preview is None or late_preview.status != LATE_WORK_STATUS_PENDING:
+                conn.rollback()
+                raise CustodyDecideRefused(
+                    "late_work_not_found",
+                    f"No pending adoptable late work {cleaned_mid!r} was found for task {task_id}.",
+                )
+
+            old_holder = row.holder_agent_id
+            old_token = int(row.custody_token)
+            new_token = old_token + 1
+            moved_seq = int(row.custody_sequence) + 1
+            if old_holder and old_holder != late_preview.former_holder_agent_id and old_token >= 1:
+                record_former_holder_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    task_id=task_id,
+                    holder_agent_id=old_holder,
+                    custody_token=old_token,
+                    lost_reason="adopted_elsewhere",
+                    lost_at=now_utc,
+                )
+
             late = select_late_work_in_tx(
                 conn,
                 self.dialect,
@@ -5753,22 +5817,6 @@ class TeamCustodyRepository:
                 raise CustodyDecideRefused(
                     "late_work_not_found",
                     f"No pending adoptable late work {cleaned_mid!r} was found for task {task_id}.",
-                )
-
-            old_holder = row.holder_agent_id
-            old_token = int(row.custody_token)
-            new_token = old_token + 1
-            moved_seq = int(row.custody_sequence) + 1
-            if old_holder and old_holder != late.former_holder_agent_id and old_token >= 1:
-                record_former_holder_in_tx(
-                    conn,
-                    self.dialect,
-                    team_id=team_id,
-                    task_id=task_id,
-                    holder_agent_id=old_holder,
-                    custody_token=old_token,
-                    lost_reason="adopted_elsewhere",
-                    lost_at=now_utc,
                 )
 
             mark_late_work_status_in_tx(
@@ -5953,24 +6001,40 @@ class TeamCustodyRepository:
         late_work_retention_days: int = DEFAULT_LATE_WORK_RETENTION_DAYS,
         former_holder_retention_days: int = DEFAULT_FORMER_HOLDER_RETENTION_DAYS,
     ) -> tuple[int, int]:
-        """Prune expired late-work and former-holder rows past retention (C05)."""
+        """Prune expired late-work and former-holder rows past retention in separate short transactions (C05)."""
 
+        # Delete each table in its own short write transaction so retention never holds locks across
+        # #2 (team_services_task_former_holders) and #3 (team_services_late_work) simultaneously.
         with self._connect() as conn:
             conn.begin_write()
             try:
-                counts = purge_expired_late_work_in_tx(
+                former_pruned = purge_expired_former_holders_in_tx(
                     conn,
                     self.dialect,
                     team_id=team_id,
                     now=now,
-                    late_work_retention_days=late_work_retention_days,
                     former_holder_retention_days=former_holder_retention_days,
                 )
             except BaseException:
                 conn.rollback()
                 raise
             conn.commit()
-            return counts
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                late_pruned = purge_expired_late_work_rows_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    now=now,
+                    late_work_retention_days=late_work_retention_days,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+        return late_pruned, former_pruned
 
 
 __all__ = [

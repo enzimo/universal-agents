@@ -1834,7 +1834,7 @@ expected-offline worker has failed; act only when the stand-in becomes `overdue`
 person asks, when another step depends on it, or when it passes the 7-day abandonment limit.
 
 Workers running while cut off keep doing local work, record assumptions that affect their
-output with `record_task_assumption` (`fn:assumptions`), save periodic checkpoints, and
+output with `record_task_assumption` (`fn:work_ledger`), save periodic checkpoints, and
 hold outward or irreversible actions once their custody window expires so two holders never
 take the same external action twice.
 

@@ -180,7 +180,7 @@ def ensure_team_late_work_schema(conn: Any, dialect: SqlDialect) -> None:
     )
     conn.execute(
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_LATE_WORK_TABLE}_retention "
-        f"ON {TEAM_LATE_WORK_TABLE}(team_id, status, received_at)"
+        f"ON {TEAM_LATE_WORK_TABLE}(team_id, received_at)"
     )
 
 
@@ -218,6 +218,46 @@ def record_former_holder_in_tx(
     return int(cursor.rowcount or 0) == 1
 
 
+def former_holder_match_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    task_id: str,
+    agent_id: str,
+    outcome_custody_token: Optional[int] = None,
+    for_update: bool = False,
+) -> Optional[tuple[str, int]]:
+    """Return ``(lost_reason, custody_token)`` iff ``agent_id`` previously held confirmed custody, else None."""
+
+    cleaned_agent = str(agent_id or "").strip()
+    if not cleaned_agent:
+        return None
+    p = dialect.bind
+    suffix = " FOR UPDATE" if for_update and dialect == POSTGRES else ""
+    if outcome_custody_token is not None:
+        row = conn.execute(
+            f"""SELECT lost_reason, custody_token FROM {TEAM_FORMER_HOLDERS_TABLE}
+                WHERE team_id = {p}
+                  AND task_id = {p}
+                  AND holder_agent_id = {p}
+                  AND custody_token = {p}
+                LIMIT 1{suffix}""",
+            (team_id, task_id, cleaned_agent, int(outcome_custody_token)),
+        ).fetchone()
+        return None if row is None else (str(row[0]), int(row[1]))
+    row = conn.execute(
+        f"""SELECT lost_reason, custody_token FROM {TEAM_FORMER_HOLDERS_TABLE}
+            WHERE team_id = {p}
+              AND task_id = {p}
+              AND holder_agent_id = {p}
+            ORDER BY custody_token DESC
+            LIMIT 1{suffix}""",
+        (team_id, task_id, cleaned_agent),
+    ).fetchone()
+    return None if row is None else (str(row[0]), int(row[1]))
+
+
 def former_holder_lost_reason_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -230,32 +270,16 @@ def former_holder_lost_reason_in_tx(
 ) -> Optional[str]:
     """Return the recorded ``lost_reason`` iff ``agent_id`` previously held confirmed custody, else None."""
 
-    cleaned_agent = str(agent_id or "").strip()
-    if not cleaned_agent:
-        return None
-    p = dialect.bind
-    suffix = " FOR UPDATE" if for_update and dialect == POSTGRES else ""
-    if outcome_custody_token is not None:
-        row = conn.execute(
-            f"""SELECT lost_reason FROM {TEAM_FORMER_HOLDERS_TABLE}
-                WHERE team_id = {p}
-                  AND task_id = {p}
-                  AND holder_agent_id = {p}
-                  AND custody_token = {p}
-                LIMIT 1{suffix}""",
-            (team_id, task_id, cleaned_agent, int(outcome_custody_token)),
-        ).fetchone()
-        return None if row is None else str(row[0])
-    row = conn.execute(
-        f"""SELECT lost_reason FROM {TEAM_FORMER_HOLDERS_TABLE}
-            WHERE team_id = {p}
-              AND task_id = {p}
-              AND holder_agent_id = {p}
-            ORDER BY custody_token DESC
-            LIMIT 1{suffix}""",
-        (team_id, task_id, cleaned_agent),
-    ).fetchone()
-    return None if row is None else str(row[0])
+    matched = former_holder_match_in_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        task_id=task_id,
+        agent_id=agent_id,
+        outcome_custody_token=outcome_custody_token,
+        for_update=for_update,
+    )
+    return None if matched is None else matched[0]
 
 
 def is_former_holder_in_tx(
@@ -444,6 +468,50 @@ def mark_late_work_status_in_tx(
     return select_late_work_in_tx(conn, dialect, team_id=team_id, task_id=task_id, message_id=cleaned_mid)
 
 
+def purge_expired_former_holders_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    now: datetime,
+    former_holder_retention_days: int = DEFAULT_FORMER_HOLDER_RETENTION_DAYS,
+) -> int:
+    """Delete expired former-holder rows past retention (C05)."""
+
+    p = dialect.bind
+    now_utc = _utc(now)
+    former_cutoff = _iso_utc(now_utc - timedelta(days=max(1, int(former_holder_retention_days))))
+    former_cursor = conn.execute(
+        f"""DELETE FROM {TEAM_FORMER_HOLDERS_TABLE}
+            WHERE team_id = {p}
+              AND lost_at < {p}""",
+        (team_id, former_cutoff),
+    )
+    return int(former_cursor.rowcount or 0)
+
+
+def purge_expired_late_work_rows_in_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    now: datetime,
+    late_work_retention_days: int = DEFAULT_LATE_WORK_RETENTION_DAYS,
+) -> int:
+    """Delete expired late-work rows past retention (C05)."""
+
+    p = dialect.bind
+    now_utc = _utc(now)
+    late_cutoff = _iso_utc(now_utc - timedelta(days=max(1, int(late_work_retention_days))))
+    late_cursor = conn.execute(
+        f"""DELETE FROM {TEAM_LATE_WORK_TABLE}
+            WHERE team_id = {p}
+              AND received_at < {p}""",
+        (team_id, late_cutoff),
+    )
+    return int(late_cursor.rowcount or 0)
+
+
 def purge_expired_late_work_in_tx(
     conn: Any,
     dialect: SqlDialect,
@@ -453,25 +521,23 @@ def purge_expired_late_work_in_tx(
     late_work_retention_days: int = DEFAULT_LATE_WORK_RETENTION_DAYS,
     former_holder_retention_days: int = DEFAULT_FORMER_HOLDER_RETENTION_DAYS,
 ) -> tuple[int, int]:
-    """Delete expired late-work and former-holder rows past retention (C05)."""
+    """Delete expired former-holder and late-work rows past retention in canonical #2 -> #3 order (C05)."""
 
-    p = dialect.bind
-    now_utc = _utc(now)
-    late_cutoff = _iso_utc(now_utc - timedelta(days=max(1, int(late_work_retention_days))))
-    former_cutoff = _iso_utc(now_utc - timedelta(days=max(1, int(former_holder_retention_days))))
-    late_cursor = conn.execute(
-        f"""DELETE FROM {TEAM_LATE_WORK_TABLE}
-            WHERE team_id = {p}
-              AND received_at < {p}""",
-        (team_id, late_cutoff),
+    former_deleted = purge_expired_former_holders_in_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        now=now,
+        former_holder_retention_days=former_holder_retention_days,
     )
-    former_cursor = conn.execute(
-        f"""DELETE FROM {TEAM_FORMER_HOLDERS_TABLE}
-            WHERE team_id = {p}
-              AND lost_at < {p}""",
-        (team_id, former_cutoff),
+    late_deleted = purge_expired_late_work_rows_in_tx(
+        conn,
+        dialect,
+        team_id=team_id,
+        now=now,
+        late_work_retention_days=late_work_retention_days,
     )
-    return int(late_cursor.rowcount or 0), int(former_cursor.rowcount or 0)
+    return late_deleted, former_deleted
 
 
 __all__ = [
@@ -487,12 +553,15 @@ __all__ = [
     "TEAM_LATE_WORK_TABLE",
     "ensure_team_late_work_schema",
     "former_holder_lost_reason_in_tx",
+    "former_holder_match_in_tx",
     "insert_late_work_in_tx",
     "is_former_holder_in_tx",
     "list_former_holders_in_tx",
     "list_late_work_for_task_in_tx",
     "mark_late_work_status_in_tx",
+    "purge_expired_former_holders_in_tx",
     "purge_expired_late_work_in_tx",
+    "purge_expired_late_work_rows_in_tx",
     "record_former_holder_in_tx",
     "select_late_work_in_tx",
 ]

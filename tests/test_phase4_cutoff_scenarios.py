@@ -1872,3 +1872,256 @@ def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_
         assert await worker_bridge._check_inbox_ready() is True
 
     asyncio.run(_run())
+
+
+def test_r1_2_r2_2_reconnect_barrier_cross_loop_marshaling_and_concurrent_waiters() -> None:
+    """R1 #2 & R2 #2: control receiver runs on host_loop (thread A) while BeforeModelCallEvent
+    awaits ReconnectControlBarrier on agent_loop (thread B) concurrently with the host_loop drain watcher.
+    Verifies cross-loop consumer_watermark marshaling and thread-safe multi-waiter release without stalling."""
+
+    import threading
+    import time
+    from strands.hooks import BeforeModelCallEvent, HookRegistry
+
+    from custom_agents.protocol1_reconnect_barrier import (
+        ReconnectControlBarrier,
+        ReconnectControlBarrierPlugin,
+        attach_reconnect_barrier,
+    )
+
+    host_loop = asyncio.new_event_loop()
+    host_thread = threading.Thread(target=host_loop.run_forever, daemon=True)
+    host_thread.start()
+
+    watermark_loops: list[asyncio.AbstractEventLoop] = []
+    wm_state = {"pending": 1, "ack_pending": 0, "delivered": 0}
+
+    class _CrossLoopControlRx:
+        def __init__(self) -> None:
+            self.in_flight_count = 0
+            self.last_completed_stream_seq = 0
+            self._observers: list[Any] = []
+
+        def add_delivery_observer(self, cb: Any) -> None:
+            self._observers.append(cb)
+
+        def remove_delivery_observer(self, cb: Any) -> None:
+            if cb in self._observers:
+                self._observers.remove(cb)
+
+        async def consumer_watermark(self) -> tuple[int, int, int]:
+            running = asyncio.get_running_loop()
+            watermark_loops.append(running)
+            if running is not host_loop:
+                raise RuntimeError("consumer_watermark called off host_loop!")
+            return (wm_state["pending"], wm_state["ack_pending"], wm_state["delivered"])
+
+        def finish_delivery_on_host_loop(self, seq: int) -> None:
+            wm_state["pending"] = 0
+            wm_state["delivered"] = seq
+            self.in_flight_count = 0
+            self.last_completed_stream_seq = seq
+            for cb in tuple(self._observers):
+                cb(self.in_flight_count, self.last_completed_stream_seq)
+
+    async def _run_on_host_loop(coro: Any) -> Any:
+        if asyncio.get_running_loop() is host_loop:
+            return await coro
+        return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, host_loop))
+
+    rx = _CrossLoopControlRx()
+    barrier = ReconnectControlBarrier(
+        agent_id="worker_cross_loop",
+        timeout_seconds=5.0,
+        poll_interval_seconds=0.02,
+        run_on_js_loop=_run_on_host_loop,
+    )
+    barrier.attach_control_receiver(rx)
+    agent = SimpleNamespace(
+        id="worker_cross_loop",
+        _agent_host=SimpleNamespace(is_connected=True),
+    )
+    attach_reconnect_barrier(agent, barrier)
+    registry = HookRegistry()
+    ReconnectControlBarrierPlugin(agent).register_hooks(registry)
+
+    try:
+        # Arm from host_loop WITH start_watcher=True so a concurrent watcher runs on host_loop!
+        async def _arm_on_host() -> None:
+            barrier.note_disconnected()
+            barrier.arm_on_reconnect(reason="unplanned_reconnect", start_watcher=True)
+
+        asyncio.run_coroutine_threadsafe(_arm_on_host(), host_loop).result(timeout=2.0)
+
+        async def _run_agent_turn() -> float:
+            t0 = time.monotonic()
+
+            async def _release_later() -> None:
+                await asyncio.sleep(0.08)
+                host_loop.call_soon_threadsafe(rx.finish_delivery_on_host_loop, 7)
+
+            releaser = asyncio.create_task(_release_later())
+            await registry.invoke_callbacks_async(BeforeModelCallEvent(agent=agent))
+            await releaser
+            return time.monotonic() - t0
+
+        elapsed = asyncio.run(_run_agent_turn())
+        assert elapsed < 2.0, f"Cross-loop barrier stalled for {elapsed:.2f}s"
+        assert barrier.is_armed is False
+        assert watermark_loops and all(lp is host_loop for lp in watermark_loops)
+
+        # R1 #5: Calling observe_connection_state(True) after arm_on_reconnect()+release() must NOT double-arm!
+        assert barrier.observe_connection_state(True) is False
+        assert barrier.is_armed is False
+    finally:
+        host_loop.call_soon_threadsafe(host_loop.stop)
+        host_thread.join(timeout=2.0)
+        host_loop.close()
+
+
+def test_r1_3_receiver_transient_error_and_nak_delay_do_not_advance_completed_seq(tmp_path: Path) -> None:
+    """R1 #3: Protocol1DurableReceiver._handle_message must NOT advance last_completed_stream_seq
+    on unexpected handler errors or NAK_DELAY (peer revocations stale), so ReconnectControlBarrier
+    never releases before the control frame is actually handled."""
+
+    from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrier
+    from custom_messages.wire.frame import Receiver
+    from custom_messages.wire.refusals import FrameRefused
+    from custom_transport.protocol1.dead_letters import DeadLetterSetter
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from custom_transport.protocol1.durable_receiver import (
+        DurableConsumerSpec,
+        Protocol1DurableReceiver,
+    )
+
+    clock = _FakeClock(NOW)
+    env = _make_full_trust_env(tmp_path, clock)
+    w1_id = env["w1_id"].with_session("worker_1", "s-w1")
+
+    async def _run() -> None:
+        await env["place_and_open_session"](
+            "lead_1", host_identity=env["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env["place_and_open_session"](
+            "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        attempts = {"count": 0}
+
+        async def _flaky_handler(_delivery: DurableDelivery) -> ReplayStatus:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("transient sqlite lock")
+            if attempts["count"] == 2:
+                raise FrameRefused("revocations_stale", "peer revocations stale", at="/issuer")
+            return ReplayStatus.NEW
+
+        spec = DurableConsumerSpec(
+            name="p1:control:r1_3",
+            stream="UA1_WORK_P0",
+            consumer="control~worker_1",
+            max_deliver=5,
+            ack_wait_seconds=30.0,
+        )
+        fake_js = SimpleNamespace(
+            consumer_info=lambda _s, _c: _async_val(
+                SimpleNamespace(num_pending=0, num_ack_pending=1, delivered=SimpleNamespace(stream_seq=11))
+            )
+        )
+        live = SimpleNamespace(
+            trust=SimpleNamespace(store=env["store"]),
+            clock=lambda: clock.now,
+            verify=lambda raw, **kw: _async_val(
+                verify_frame(
+                    raw,
+                    trust=env["store"],
+                    receiver=kw["receiver"],
+                    arrived_on=kw["arrived_on"],
+                    now=kw["now"],
+                    stored_at=kw["stored_at"],
+                    replay=kw["replay"],
+                    headers=kw["headers"],
+                )
+            ),
+        )
+        from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+
+        rx = Protocol1DurableReceiver(
+            spec=spec,
+            js=fake_js,
+            live=live,
+            receiver=Receiver(w1_id.installation, TEAM, "agent", "worker_1", w1_id.runtime, agent_role="worker"),
+            handler=_flaky_handler,
+            replay_ledger=Protocol1ReplayLedger(
+                env["custody_repo"].settings, receiver_scope=f"agent:{TEAM}:worker_1"
+            ),
+            dead_letter_setter=DeadLetterSetter(live),
+        )
+        barrier = ReconnectControlBarrier(agent_id="worker_1", timeout_seconds=1.0, poll_interval_seconds=0.01)
+        barrier.attach_control_receiver(rx)
+        barrier.arm_on_reconnect(reason="test", start_watcher=False)
+
+        signed = sign_durable_frame(
+            identity=env["lead_id"].with_session("lead_1", "s-lead"),
+            kind="task.stop",
+            team=TEAM,
+            body={"stop_id": "stop_r13", "task_id": "sub_r13", "reason": "cancelled", "cascade_to_subtasks": True},
+            audience={"installation": w1_id.installation, "team": TEAM, "target": "agent", "id": "worker_1"},
+            agent="lead_1",
+            issued_at=clock.now,
+        )
+        arrived = arrival_subject(signed.subject, count=env["store"].partition_count)
+
+        class _Msg:
+            def __init__(self, seq: int) -> None:
+                self.data = signed.frame_text.encode("utf-8")
+                self.subject = arrived
+                self.headers = dict(signed.headers)
+                self.metadata = SimpleNamespace(sequence=SimpleNamespace(stream=seq), timestamp=clock.now)
+                self.acked = False
+                self.naked = False
+
+            async def ack(self) -> None:
+                self.acked = True
+
+            async def nak(self, delay: Optional[float] = None) -> None:
+                _ = delay
+                self.naked = True
+
+            async def in_progress(self) -> None:
+                pass
+
+        # Attempt 1: unexpected RuntimeError -> MUST NOT advance last_completed_stream_seq or release barrier!
+        with pytest.raises(RuntimeError, match="transient sqlite lock"):
+            await rx._handle_message(_Msg(11))
+        assert rx.last_completed_stream_seq == 0
+        assert await barrier.check_caught_up_once() is False
+        assert barrier.is_armed is True
+
+        # Attempt 2: NAK_DELAY (peer revocations stale) -> MUST NOT advance or release barrier!
+        from custom_transport.protocol1 import durable_receiver as dr_mod
+
+        orig_classify = dr_mod.classify_durable_refusal
+        dr_mod.classify_durable_refusal = lambda *_a, **_k: dr_mod.DurableRefusalAction.NAK_DELAY  # type: ignore[assignment]
+        try:
+            msg2 = _Msg(11)
+            await rx._handle_message(msg2)
+            assert msg2.naked is True
+        finally:
+            dr_mod.classify_durable_refusal = orig_classify
+        assert rx.last_completed_stream_seq == 0
+        assert await barrier.check_caught_up_once() is False
+        assert barrier.is_armed is True
+
+        # Attempt 3: clean ReplayStatus.NEW -> advances last_completed_stream_seq to 11 and releases barrier!
+        msg3 = _Msg(11)
+        await rx._handle_message(msg3)
+        assert msg3.acked is True
+        assert rx.last_completed_stream_seq == 11
+        assert barrier.is_armed is False
+
+    asyncio.run(_run())
+
+
+async def _async_val(value: Any) -> Any:
+    return value
+

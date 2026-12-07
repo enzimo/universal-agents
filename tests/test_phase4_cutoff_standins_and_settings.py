@@ -1989,3 +1989,70 @@ async def test_unreachability_stays_sticky_after_heartbeat_pruned_and_wakes_over
     assert "sub-pruned" in res3.overdue_subtask_ids
     assert len(resumed) == 1
     assert "S1" in resumed[0][1]
+
+
+def test_r2_1_universal_agent_and_strands_team_wire_cutoff_waiting_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 #1: UniversalAgent declares and strands_team.create_strands_agent forwards
+    unreachable_overdue_seconds, checkpoint_interval_seconds, and cutoff_deadline_action
+    so both runtimes read configured values."""
+
+    from custom_agents import strands_agent as strands_agent_mod
+    from custom_agents import strands_team
+    from custom_agents.pending_report_runtime import (
+        resolve_checkpoint_interval_seconds,
+        resolve_cutoff_deadline_action,
+        resolve_cutoff_waiting_settings,
+    )
+    from custom_agents.strands_agent import UniversalAgent
+    from custom_agents.subtask_watchdog_runtime import (
+        resolve_cutoff_waiting_settings as watchdog_resolve_settings,
+    )
+
+    assert "unreachable_overdue_seconds" in UniversalAgent.model_fields
+    assert "checkpoint_interval_seconds" in UniversalAgent.model_fields
+    assert "cutoff_deadline_action" in UniversalAgent.model_fields
+    assert watchdog_resolve_settings is resolve_cutoff_waiting_settings
+
+    cfg = GatewayInstanceConfig.create(
+        instance_name="cutoff-r21",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_r21",
+        timezone="UTC",
+    )
+    raw_cfg = cfg.model_dump(mode="python")
+    raw_cfg["agent"]["unreachable_overdue_seconds"] = 7_200
+    raw_cfg["agent"]["checkpoint_interval_seconds"] = 90
+    raw_cfg["agent"]["cutoff_deadline_action"] = "stop"
+    projected = resolve_agent_type_settings(
+        cast(Any, SimpleNamespace(to_dict=lambda: raw_cfg)),
+        "TeamArchitect",
+    )
+    projected["id"] = "worker_r21"
+    projected["name"] = "Worker R21"
+    projected["named_agent_type"] = "TeamArchitect"
+    projected["team_id"] = "team_r21"
+    projected["workspace_dir"] = str(tmp_path)
+    projected["instance_root"] = str(tmp_path)
+    projected["task_history_db_path"] = str(tmp_path / "task_history.db")
+    projected["storage_sqlite_path"] = str(tmp_path / "state.db")
+    projected["agent_type_config"] = {"prompt_template": "Test"}
+
+    captured_kwargs: dict[str, Any] = {}
+
+    def _fake_universal_agent(**kwargs: Any) -> Any:
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(strands_agent_mod, "UniversalAgent", _fake_universal_agent)
+    created = strands_team.create_strands_agent(projected)
+    assert captured_kwargs["unreachable_overdue_seconds"] == 7_200
+    assert captured_kwargs["checkpoint_interval_seconds"] == 90
+    assert captured_kwargs["cutoff_deadline_action"] == "stop"
+
+    assert resolve_cutoff_waiting_settings(created) == (7_200, 90, "stop")
+    assert resolve_checkpoint_interval_seconds(created) == 90
+    assert resolve_cutoff_deadline_action(created) == "stop"
+

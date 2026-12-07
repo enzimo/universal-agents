@@ -395,7 +395,15 @@ def is_custody_window_held_tool(
             return action not in _CUSTODY_WINDOW_ALLOWED_TASK_QUEUE_ACTIONS
         return True
     if resolution.tool_id in _CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS:
-        if bool(args_dict.get("unconfined")):
+        from custom_tools.call_arg_rules import parse_bool_arg
+        from custom_tools.non_interactive_shell import _security_layer_mode
+        from runtime_settings.security import SECURITY_LAYER_MODE_OPENSHELL
+
+        if parse_bool_arg(args_dict.get("unconfined"), default=False):
+            return True
+        # OpenShell sandboxes do not take per-call grants.network=False, so hold sandboxed code
+        # tools in OpenShell mode while the custody window is expired to prevent outward network access.
+        if _security_layer_mode() == SECURITY_LAYER_MODE_OPENSHELL:
             return True
         if resolution.tool_id == "code:python":
             action = str(args_dict.get("action") or "").strip().lower()

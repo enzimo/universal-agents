@@ -1857,11 +1857,15 @@ class AgentProtocol1WorkBridge:
         team_lead_id_provider: Optional[Callable[[], Optional[str]]] = None,
         task_info_lookup: Optional[Callable[[str], Any]] = None,
         handlers_apply_ledger_effects: bool = False,
+        run_on_js_loop: Optional[Callable[[Awaitable[Any]], Awaitable[Any]]] = None,
         clock: Callable[[], datetime] = utc_now,
         logger: logging.Logger = _LOGGER,
     ) -> None:
         self.team_id = team_id
         self.agent_id = agent_id
+        self._run_on_js_loop = (
+            run_on_js_loop if run_on_js_loop is not None else getattr(outbox, "_run_on_js_loop", None)
+        )
         self._on_stopped = on_stopped
         self._on_started = on_started
         self._is_closing = is_closing
@@ -4970,7 +4974,8 @@ class AgentProtocol1WorkBridge:
                 f"got {reply_target!r}:{reply_id!r}"
             )
         task_id = str(body.get("task_id") or "").strip()
-        outcome = body.get("outcome") if isinstance(body.get("outcome"), Mapping) else {}
+        raw_outcome = body.get("outcome")
+        outcome: Mapping[str, Any] = raw_outcome if isinstance(raw_outcome, Mapping) else {}
         custody_token = max(1, int(outcome.get("custody_token") or 1))
         seq = max(1, int(body.get("sequence") or 1))
         idem_key = idempotency_key("task.result", task_id, self.agent_id, custody_token, seq)
@@ -5327,8 +5332,14 @@ class AgentProtocol1WorkBridge:
 
             barrier = getattr(self, "_reconnect_barrier", None)
             if barrier is None:
-                barrier = ReconnectControlBarrier(agent_id=self.agent_id, logger=self._logger)
+                barrier = ReconnectControlBarrier(
+                    agent_id=self.agent_id,
+                    run_on_js_loop=self._run_on_js_loop,
+                    logger=self._logger,
+                )
                 self._reconnect_barrier = barrier
+            else:
+                barrier.set_js_loop_runner(self._run_on_js_loop)
             barrier.attach_control_receiver(control_rx)
         return control_rx, inbox_rx
 
@@ -6874,6 +6885,7 @@ def create_agent_protocol1_work_bridge(
         team_id=team_id,
         agent_id=agent_id,
         outbox=resolved_outbox,
+        run_on_js_loop=run_on_js_loop,
         replay_ledger=replay_ledger,
         identity_provider=identity_provider,
         on_task_request=on_task_request,
@@ -9182,6 +9194,7 @@ def build_agent_protocol1_work_bridge(
                 logger=agent_logger,
             )
         except DeliveryRefused:
+            from custom_agents.pending_report_runtime import resolve_cutoff_waiting_settings
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -9197,6 +9210,7 @@ def build_agent_protocol1_work_bridge(
                 receiver_agent_id=agent_id,
                 receiver_is_lead=is_lead,
                 now=clock(),
+                unreachable_overdue_seconds=resolve_cutoff_waiting_settings(agent)[0],
                 logger=agent_logger,
             )
             if late_decision.action == "refuse_not_holder":
@@ -9615,6 +9629,7 @@ def build_agent_protocol1_work_bridge(
         except DeliveryRefused:
             if require_lead and not is_lead:
                 raise
+            from custom_agents.pending_report_runtime import resolve_cutoff_waiting_settings
             from custom_agents.protocol1_late_work import handle_requester_late_work_arrival
 
             late_decision = await asyncio.to_thread(
@@ -9629,6 +9644,7 @@ def build_agent_protocol1_work_bridge(
                 receiver_agent_id=agent_id,
                 receiver_is_lead=is_lead,
                 now=clock(),
+                unreachable_overdue_seconds=resolve_cutoff_waiting_settings(agent)[0],
                 logger=agent_logger,
             )
             if late_decision.action == "refuse_not_holder":
@@ -10471,6 +10487,7 @@ def build_agent_protocol1_work_bridge(
 
     shared_barrier = get_reconnect_barrier(agent, create=True)
     if shared_barrier is not None:
+        shared_barrier.set_js_loop_runner(host_loop_runner(host))
         attach_reconnect_barrier(agent, shared_barrier)
         bridge._reconnect_barrier = shared_barrier
     if not outbox_holder:
