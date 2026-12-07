@@ -1003,11 +1003,12 @@ that leads to it (owner's request 2026-10-12).
   height), and a message line for results and errors. Anchor buttons
   (`a.button`) set `text-decoration: none` so link buttons never show
   underlines. Render all server and agent text as text, never as HTML.
-- There are four kinds of request card: access requests, proposals, delivery
-  requests, and staged changes. The badge reads **Needs your decision** when this
-  person can decide, or **Waiting for <who>** naming the person or role who can,
-  such as **Waiting for an administrator**. A card waiting for someone else has
-  no buttons.
+- There are four current kinds of request card: access requests, proposals,
+  delivery requests, and staged changes (plus planned **host join** and **team
+  link** cards for remote hosts and cross-team federation, below). The badge
+  reads **Needs your decision** when this person can decide, or **Waiting for
+  <who>** naming the person or role who can, such as **Waiting for an
+  administrator**. A card waiting for someone else has no buttons.
 - Dark Inbox and Access cards use the same Deep Ocean hierarchy as other
   controls. Details and reason blocks use blue-black fills, grant rows use the
   raised control color, Ember marks impact and selection, and **Deny** keeps the
@@ -1139,6 +1140,67 @@ that leads to it (owner's request 2026-10-12).
 - Chat announcements and the Web Chat card lead with the change's one-line
   summary instead of the title (see Access Requests in Chat Channels); the
   Inbox card keeps the title and the full list.
+
+### Host Join and Team Link Cards (Planned: Phases 5 and 6)
+
+- Remote worker host joins (Phase 5) and cross-team links (Phase 6) reuse the
+  compact Settings → **Inbox** request card layout. Approval, narrowing,
+  decline, and revocation are **administrators only** and happen only in the
+  gateway UI or admin CLI, never through an agent. Non-administrators never
+  see action buttons on these cards.
+- **Host Join Cards (Phase 5):**
+  - Title: `Machine <runtime> wants to join your team as a worker host`.
+  - Warning chips (amber, always with text): **New host**, **Runs worker
+    agents**, plus a neutral transport badge (`host.join`).
+  - Metadata strip: **Runtime name**, **Requested agents**, **App key**
+    (fingerprint), **NATS NKey**, **Version** (with contract match status), and
+    **Asked**.
+  - **Verification code box:** displays the short matching code derived from
+    both keys and the exact request digest, with plain-language instructions to
+    confirm it matches the code shown by `ua runtime join` before approving.
+  - **Suggestion from TeamLead (optional):** clearly labeled as TeamLead's
+    words, stating TeamLead's recommendation (approve, narrow to specific agent
+    types, or decline) and reason. TeamLead text never changes keys, requested
+    identities, buttons, or effect text.
+  - Decision area: optional note, compact (~30px) **Approve host** (primary),
+    optional narrowed approval button when scoping to fewer agent types
+    (secondary), and **Decline** (danger), followed by the gateway-authored
+    **What each choice does** list.
+- **Team Link Cards (Phase 6):**
+  - Title names the peer and transport in plain words: `Team <peer-team> at
+    installation <peer-id> wants to link with your team` (UA-to-UA NATS leaf
+    node over TLS) or `TeamLead proposes linking an outside team: <name>
+    (A2A 1.0)` (external A2A 1.0 adapter; later optional ACP adapter follows
+    the same pattern).
+  - Warning chips: **New installation** or **External team (non-UA)**, **New
+    host**, **Can delegate tasks**, plus a neutral transport chip (`UA NATS
+    leaf node (TLS)` or `A2A 1.0 over HTTPS`).
+  - Metadata strip: peer address or pinned Agent Card URL
+    (`/.well-known/agent-card.json`), authority key fingerprint or external
+    auth method, contract digest match or declared skills, outside principal
+    note (confirming outside teams receive no local person rights or authority
+    tokens), and **Asked**.
+  - **Verification code box:** shown for matching-code pairing and for
+    confirmation cards opened by an unpinned administrator invite.
+  - **Agreement limits:** inline controls letting the administrator review or
+    narrow **Direction** (two-way, outbound only, inbound only), **Local
+    team**, **Quota**, and **Expires** before clicking **Approve link** or
+    **Approve adapter**.
+  - Optional **Suggestion from TeamLead** / **Why (from TeamLead)** block,
+    optional note, compact (~30px) **Approve link** / **Approve adapter**
+    (primary) and **Decline** (danger), and the gateway-authored **What each
+    choice does** list. When an external adapter needs credentials, approval
+    uses the same post-approval **Choose the credential** broker link flow as
+    Proposal Cards.
+- **Create Administrator Invite (Settings → Team, admin-only):**
+  - Lets an administrator generate a short-lived, single-use invite for a
+    remote worker machine, another UA team, or an outside A2A team, with an
+    expiry picker and optional **Peer public-key fingerprint** field.
+  - Shows a plain-language security-mode note beside the form: leaving the
+    fingerprint blank creates an **unpinned invite** whose redemption opens a
+    pre-filled confirmation card in the Inbox (never auto-admits); entering an
+    exact fingerprint creates a **key-pinned invite** that admits automatically
+    once that key proves possession.
 
 ### Decisions, Links, and Notices
 
