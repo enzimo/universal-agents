@@ -1618,26 +1618,42 @@ async def _execute_turn_action_record(
                     )
             else:
                 # The model names the subtask's files by id or short A<n> label (``delegated_files``, C32).
+                # Preserve explicit empty lists ``[]`` (send no attachments) and resolve short
+                # labels / forbidden raw transport IDs through WorkLedger while letting raw
+                # attachment IDs pass through to ``_create_subtask_request`` / ``delegated_files``.
                 resolved_delegated_attachments: Optional[list[str]] = None
-                if isinstance(action, DelegateTaskAction) and action.attachment_ids:
-                    from custom_agents.label_intent import resolve_target_reference
-                    from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+                if isinstance(action, DelegateTaskAction) and action.attachment_ids is not None:
+                    from custom_agents.label_intent import (
+                        is_forbidden_raw_transport_id,
+                        resolve_target_reference,
+                    )
+                    from custom_agents.work_ledger import (
+                        LABEL_KIND_ATTACHMENT,
+                        parse_label_ref,
+                    )
 
                     current_tid = (
                         getattr(incoming_content, "task_id", None)
                         or getattr(incoming_content, "parent_task_id", None)
                     )
-                    resolved_delegated_attachments = [
-                        resolve_target_reference(
-                            self,
-                            att_ref,
-                            expected_kind=LABEL_KIND_ATTACHMENT,
-                            current_task_id=current_tid,
-                            require_open=False,
-                            require_own_request=True,
-                        )
-                        for att_ref in action.attachment_ids
-                    ]
+                    resolved_delegated_attachments = []
+                    for att_ref in action.attachment_ids:
+                        cleaned_ref = str(att_ref or "").strip()
+                        if parse_label_ref(cleaned_ref) is not None or is_forbidden_raw_transport_id(
+                            cleaned_ref
+                        ):
+                            resolved_delegated_attachments.append(
+                                resolve_target_reference(
+                                    self,
+                                    cleaned_ref,
+                                    expected_kind=LABEL_KIND_ATTACHMENT,
+                                    current_task_id=current_tid,
+                                    require_open=False,
+                                    require_own_request=True,
+                                )
+                            )
+                        else:
+                            resolved_delegated_attachments.append(cleaned_ref)
                 task_info = await self._create_subtask_request(
                     comms_message,
                     attachment_ids=resolved_delegated_attachments,

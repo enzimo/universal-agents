@@ -740,6 +740,61 @@ async def test_a1_2_gateway_durable_answer_marker_upgrade_and_single_delivery_ac
     )
     assert await restarted_bridge.handle_edge_delivery(del_d3) is ReplayStatus.DUPLICATE
     assert len(unsolicited) == 4
+    # 7. C18: Direct repository-level coverage of claim_request_terminal_result (bypassing
+    # bridge pre-check): (a) two rows sharing active_task_id where row 1 holds m1 refuses m2
+    # and leaves row 2 NULL; (b) repeated claim with m1 returns (True, m1); (c) unknown task_id
+    # with no rows returns (True, m_none).
+    request_service.record(
+        correlation_id="corr_repo_direct_1",
+        session_key="sess_retry_d",
+        request_kind="interactive",
+        request_text="Direct repo primary row",
+        conversation_id="conv_repo_direct",
+        followup_to_task_id=None,
+        active_task_id="root_repo_direct",
+        run_state="running",
+        status="running",
+    )
+    assert upgraded_repo.claim_request_terminal_result(
+        active_task_id="root_repo_direct",
+        message_id="msg_direct_1",
+        answered_at=format_timestamp(clock()),
+    ) == (True, "msg_direct_1")
+    # Insert a second row sharing active_task_id with answered_message_id=NULL (guidance/control row).
+    request_service.record(
+        correlation_id="corr_repo_direct_2",
+        session_key="sess_retry_d",
+        request_kind="interactive",
+        request_text="Direct repo secondary guidance row",
+        conversation_id="conv_repo_direct",
+        followup_to_task_id=None,
+        active_task_id="root_repo_direct",
+        run_state=None,
+        status="pending",
+    )
+    assert upgraded_repo.claim_request_terminal_result(
+        active_task_id="root_repo_direct",
+        message_id="msg_direct_2",
+        answered_at=format_timestamp(clock()),
+    ) == (False, "msg_direct_1")
+    with sqlite3.connect(gw_db) as conn:
+        row2_marker = conn.execute(
+            "SELECT answered_message_id FROM gateway_requests WHERE correlation_id = ?",
+            ("corr_repo_direct_2",),
+        ).fetchone()
+    assert row2_marker is not None and row2_marker[0] is None
+    # Repeated claim with the winning message_id is idempotent.
+    assert upgraded_repo.claim_request_terminal_result(
+        active_task_id="root_repo_direct",
+        message_id="msg_direct_1",
+        answered_at=format_timestamp(clock()),
+    ) == (True, "msg_direct_1")
+    # Task with no gateway_requests rows returns (True, message_id).
+    assert upgraded_repo.claim_request_terminal_result(
+        active_task_id="root_repo_no_rows",
+        message_id="msg_no_rows",
+        answered_at=format_timestamp(clock()),
+    ) == (True, "msg_no_rows")
     assert format_timestamp(clock())  # sanity: timestamp helper used cleanly
 
 
@@ -975,6 +1030,23 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         now=(now + timedelta(seconds=230)).isoformat(),
     )
     remote_ledger.apply_changes(da_fact_changes)
+    # C19: Also append 65 post-fact events on root_outage_1 itself so a fixed newest-50 window
+    # would miss decision_ahead_used, confirming paged task-scoped lookup still finds it.
+    post_fact_root_events = tuple(
+        WorkLedgerEventAppend(
+            event_id=f"ev_root_after_{i}",
+            task_id="root_outage_1",
+            root_task_id="root_outage_1",
+            person_ref="usr_alice",
+            kind="ledger.fact",
+            effect="record",
+            summary=f"Post-fact root event {i}",
+            details={"fact_type": "note", "idx": i},
+            now=(now + timedelta(seconds=240 + i)).isoformat(),
+        )
+        for i in range(65)
+    )
+    remote_ledger.apply_changes(WorkLedgerChanges(events=post_fact_root_events))
 
     remote_send_mock = AsyncMock()
     remote_closed_ids: list[str] = []

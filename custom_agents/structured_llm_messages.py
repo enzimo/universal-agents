@@ -369,7 +369,7 @@ _CONTRACT_SCHEMA_DESCRIPTIONS: Mapping[
         },
     ),
     ManagerEscalationContext: (
-        None,
+        "Escalation metadata.",
         {
             "escalation_type": "Escalation reason.",
             "source_task_id": "Source task id.",
@@ -377,10 +377,16 @@ _CONTRACT_SCHEMA_DESCRIPTIONS: Mapping[
             "source_agent_name": "Worker name.",
             "source_named_agent_type": "Worker agent type.",
             "original_requester": "Work origin class.",
-            "target_specialist_type": "Target specialist for needs_specialist_support.",
+            "target_specialist_type": "Specialist for needs_specialist_support.",
             "choice_mode": "Choice mode for needs_user_input.",
             "choices": "Choice options for needs_user_input.",
-            "proposed_config_changes": "Non-secret proposed config changes.",
+            "proposed_config_changes": "Non-secret config changes.",
+            "can_answer": "Who can answer ('lead' or 'person').",
+            "allow_free_text": "Allow free-text with choices.",
+            "question_purpose_type": "Purpose (input, setup, scope, budget, coordination, help, outside_help).",
+            "question_purpose_details": "Purpose/deadline/assumption fields.",
+            "for_person": "Notify person now (worker report).",
+            "notice_urgency": "Urgency ('normal' or 'urgent').",
         },
     ),
     TaskQueryChoiceOption: (
@@ -893,6 +899,49 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
         return TaskQuery(**query_kwargs)
 
 
+class ModelWorkerTaskQueryPayload(_ModelTurnSchemaBase):
+    """TaskQuery payload."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    query_type: MessageMetaType = Field(description="`request` or `response`.")
+    message: str = Field(
+        min_length=1,
+        description="Query or response text.",
+    )
+    query_reason: Optional[TaskQueryReason] = Field(
+        default=None,
+        description="Query reason.",
+    )
+    allowed_decisions: Optional[List[TaskQueryDecision]] = Field(
+        default=None,
+        description="Allowed pause decisions.",
+    )
+    recoverable_pause_trigger: Optional[RecoverablePauseTrigger] = Field(
+        default=None,
+        description="Recoverable pause trigger.",
+    )
+    choice_mode: Optional[Literal["single", "multiple"]] = Field(
+        default=None,
+        description="Choice mode.",
+    )
+    choices: Optional[List[TaskQueryChoiceOption]] = Field(
+        default=None,
+        description="Choice options.",
+    )
+    allow_free_text: Optional[bool] = Field(
+        default=None,
+        description="Allow free-text replies with choices.",
+    )
+    selected_choice_ids: Optional[List[str]] = Field(
+        default=None,
+        description="Selected option ids (for responses).",
+    )
+
+    def to_task_query(self) -> TaskQuery:
+        return TaskQuery(**self.model_dump(exclude_none=True))
+
+
 # It has no schedule id, so the action can only create. Before 2026-10-20 it
 # took one and the store saved over the schedule with that id, owner included,
 # so one person's request could replace another person's schedule. Existing
@@ -905,18 +954,15 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
 
     payload: Optional[ModelTaskRequestPayload] = Field(
         default=None,
-        description="Task to run when fired (required when action_type='task'; omit for plain fixed_message reminders).",
+        description="Task to run (required for 'task'; omit for fixed_message).",
     )
     action_type: Optional[Literal["task", "fixed_message"]] = Field(
         default=None,
-        description=(
-            "Use 'fixed_message' for plain reminders that need no model turn (default when "
-            "fixed_message_text is provided without payload); use 'task' when an agent turn must run."
-        ),
+        description="'fixed_message' for 0-turn reminders (default if fixed_message_text without payload); 'task' for agent turns.",
     )
     fixed_message_text: Optional[str] = Field(
         default=None,
-        description="Plain reminder text delivered directly with 0 model turns when action_type='fixed_message'.",
+        description="Reminder text delivered with 0 model turns when action_type='fixed_message'.",
     )
     interval_ms: Optional[int] = Field(
         default=None,
@@ -1012,6 +1058,104 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
             created_at=self.created_at,
             enabled=self.enabled,
             decisions_ahead=normalized_decisions or None,
+        )
+
+
+class ModelWorkerScheduledMessagePayload(_ModelTurnSchemaBase):
+    """Create a new schedule; use schedule tools to edit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    payload: Optional[ModelTaskRequestPayload] = Field(
+        default=None,
+        description="Task to run (required for 'task'; omit for fixed_message).",
+    )
+    action_type: Optional[Literal["task", "fixed_message"]] = Field(
+        default=None,
+        description="'fixed_message' (0-turn reminder; default if text without payload) or 'task'.",
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Reminder text for 0-turn fixed_message.",
+    )
+    interval_ms: Optional[int] = Field(
+        default=None,
+        description="Repeat interval in ms.",
+    )
+    cron_expression: Optional[str] = Field(
+        default=None,
+        description="Cron expression.",
+    )
+    repeat_count: Optional[int] = Field(default=1, description="Repeat count (`null` = infinite).")
+    next_fire_at: Optional[str] = Field(
+        default=None,
+        description="ISO-8601 UTC next or one-time fire time.",
+    )
+    created_at: SkipJsonSchema[Optional[str]] = Field(
+        default=None, description="Optional created-at timestamp."
+    )
+    enabled: Optional[bool] = Field(default=True, description="Enabled flag.")
+
+    @model_validator(mode="after")
+    def _validate_schedule_action(self) -> "ModelWorkerScheduledMessagePayload":
+        resolved_type = self._resolved_action_type()
+        if resolved_type == "fixed_message":
+            text = (self.fixed_message_text or "").strip() or (
+                self.payload.problem_statement.strip() if self.payload is not None else ""
+            )
+            if not text:
+                raise ValueError("fixed_message schedules require non-empty fixed_message_text.")
+        elif self.payload is None:
+            raise ValueError("task schedules require payload (or provide fixed_message_text for a plain reminder).")
+        return self
+
+    def _resolved_action_type(self) -> Literal["task", "fixed_message"]:
+        if self.action_type is not None:
+            return self.action_type
+        if (self.fixed_message_text or "").strip() and self.payload is None:
+            return "fixed_message"
+        return "task"
+
+    def to_structured_scheduled_message_payload(self) -> StructuredScheduledMessagePayload:
+        resolved_type = self._resolved_action_type()
+        if resolved_type == "fixed_message":
+            reminder_text = (self.fixed_message_text or "").strip() or (
+                self.payload.problem_statement.strip() if self.payload is not None else ""
+            )
+            task_payload = (
+                self.payload.to_structured_task_payload()
+                if self.payload is not None
+                else StructuredTaskPayload(
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement=reminder_text,
+                )
+            )
+            return StructuredScheduledMessagePayload(
+                schedule_id=new_schedule_id(),
+                payload=task_payload,
+                action_type="fixed_message",
+                fixed_message_text=reminder_text,
+                interval_ms=self.interval_ms,
+                cron_expression=self.cron_expression,
+                repeat_count=self.repeat_count,
+                next_fire_at=self.next_fire_at,
+                created_at=self.created_at,
+                enabled=self.enabled,
+                decisions_ahead=None,
+            )
+        assert self.payload is not None
+        return StructuredScheduledMessagePayload(
+            schedule_id=new_schedule_id(),
+            payload=self.payload.to_structured_task_payload(),
+            action_type="task",
+            fixed_message_text=None,
+            interval_ms=self.interval_ms,
+            cron_expression=self.cron_expression,
+            repeat_count=self.repeat_count,
+            next_fire_at=self.next_fire_at,
+            created_at=self.created_at,
+            enabled=self.enabled,
+            decisions_ahead=None,
         )
 
 
@@ -1175,6 +1319,8 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
     deadline_at: SkipJsonSchema[None] = None  # type: ignore[assignment]
     deadline_rule: SkipJsonSchema[None] = None  # type: ignore[assignment]
     expected_offline_until: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    forward_subtask: SkipJsonSchema[None] = None
+    note: SkipJsonSchema[None] = None
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -1209,6 +1355,33 @@ class ModelManagerEscalationAction(_ModelTurnSchemaBase):
         )
 
 
+def _normalize_flat_response_payload(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+
+    task_value = value.get("task")
+    if isinstance(task_value, dict):
+        return value
+    if task_value is not None and not isinstance(task_value, str):
+        return value
+
+    normalized = dict(value)
+    task_payload: dict[str, Any] = {}
+    if isinstance(task_value, str):
+        task_payload["answer"] = task_value
+        normalized.pop("task", None)
+    elif "task" in normalized:
+        normalized.pop("task", None)
+
+    for field_name in ("answer", "errors", "task_plan", "thoughts_info"):
+        if field_name in normalized:
+            task_payload[field_name] = normalized.pop(field_name)
+
+    if task_payload:
+        normalized["task"] = task_payload
+    return normalized
+
+
 class ModelTaskResponseAction(_ModelTurnSchemaBase):
     """Return final task answer."""
 
@@ -1240,30 +1413,7 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
     @model_validator(mode="before")
     @classmethod
     def normalize_flat_response_payload(cls, value: Any) -> Any:
-        if not isinstance(value, dict):
-            return value
-
-        task_value = value.get("task")
-        if isinstance(task_value, dict):
-            return value
-        if task_value is not None and not isinstance(task_value, str):
-            return value
-
-        normalized = dict(value)
-        task_payload: dict[str, Any] = {}
-        if isinstance(task_value, str):
-            task_payload["answer"] = task_value
-            normalized.pop("task", None)
-        elif "task" in normalized:
-            normalized.pop("task", None)
-
-        for field_name in ("answer", "errors", "task_plan", "thoughts_info"):
-            if field_name in normalized:
-                task_payload[field_name] = normalized.pop(field_name)
-
-        if task_payload:
-            normalized["task"] = task_payload
-        return normalized
+        return _normalize_flat_response_payload(value)
 
     @model_validator(mode="after")
     def validate_task_or_forward(self) -> "ModelTaskResponseAction":
@@ -1304,6 +1454,37 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
         )
 
 
+class ModelWorkerTaskResponseAction(_ModelTurnSchemaBase):
+    """Return final task answer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action_type: Literal["task_response"] = "task_response"
+    task: ModelTaskResponsePayload = Field(description="Task response payload.")
+    suppress_outbound_dispatch: bool = Field(
+        default=False,
+        description=(
+            "True only for silent top-level timer/scheduled checks; "
+            "never for subtasks, direct user requests, or follow-ups."
+        ),
+    )
+    after_action_report: Optional[AfterActionReport] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_flat_response_payload(cls, value: Any) -> Any:
+        return _normalize_flat_response_payload(value)
+
+    def to_runtime_action(self) -> "TaskResponseAction":
+        return TaskResponseAction(
+            task=self.task.to_structured_task_payload(),
+            forward_subtask=None,
+            note=None,
+            suppress_outbound_dispatch=self.suppress_outbound_dispatch,
+            after_action_report=self.after_action_report,
+        )
+
+
 class ModelTaskQueryAction(_ModelTurnSchemaBase):
     """Send or answer a TaskQuery."""
 
@@ -1316,6 +1497,18 @@ class ModelTaskQueryAction(_ModelTurnSchemaBase):
         return TaskQueryAction(task_query=self.task_query.to_task_query())
 
 
+class ModelWorkerTaskQueryAction(_ModelTurnSchemaBase):
+    """Send or answer a TaskQuery."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action_type: Literal["task_query"] = "task_query"
+    task_query: ModelWorkerTaskQueryPayload
+
+    def to_runtime_action(self) -> "TaskQueryAction":
+        return TaskQueryAction(task_query=self.task_query.to_task_query())
+
+
 class ModelScheduleMessageAction(_ModelTurnSchemaBase):
     """Create a new schedule."""
 
@@ -1323,6 +1516,20 @@ class ModelScheduleMessageAction(_ModelTurnSchemaBase):
 
     action_type: Literal["schedule_message"] = "schedule_message"
     scheduled_message: ModelScheduledMessagePayload
+
+    def to_runtime_action(self) -> "ScheduleMessageAction":
+        return ScheduleMessageAction(
+            scheduled_message=self.scheduled_message.to_structured_scheduled_message_payload()
+        )
+
+
+class ModelWorkerScheduleMessageAction(_ModelTurnSchemaBase):
+    """Create a new schedule."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    action_type: Literal["schedule_message"] = "schedule_message"
+    scheduled_message: ModelWorkerScheduledMessagePayload
 
     def to_runtime_action(self) -> "ScheduleMessageAction":
         return ScheduleMessageAction(
@@ -1415,7 +1622,7 @@ class ModelAgentTurnDecision(_ModelTurnSchemaBase):
         _validate_action_batch_end(self.actions)
         terminal_response_indexes = [
             index for index, action in enumerate(self.actions)
-            if isinstance(action, ModelTaskResponseAction)
+            if isinstance(action, (ModelTaskResponseAction, ModelWorkerTaskResponseAction))
         ]
         if terminal_response_indexes and terminal_response_indexes[-1] != len(self.actions) - 1:
             raise ValueError("task_response must be the final action in the ordered batch.")
@@ -1445,9 +1652,9 @@ ModelWorkerTurnAction = Annotated[
     Union[
         ModelWorkerDelegateTaskAction,
         ModelManagerEscalationAction,
-        ModelTaskResponseAction,
-        ModelTaskQueryAction,
-        ModelScheduleMessageAction,
+        ModelWorkerTaskResponseAction,
+        ModelWorkerTaskQueryAction,
+        ModelWorkerScheduleMessageAction,
         ModelNoOpAction,
     ],
     Field(discriminator="action_type"),
@@ -1821,6 +2028,8 @@ class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     deadline_at: SkipJsonSchema[None] = None  # type: ignore[assignment]
     deadline_rule: SkipJsonSchema[None] = None  # type: ignore[assignment]
     expected_offline_until: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    forward_subtask: SkipJsonSchema[None] = None
+    note: SkipJsonSchema[None] = None
 
 
 class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):

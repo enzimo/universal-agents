@@ -7084,26 +7084,35 @@ async def _root_already_forwarded_by_decision_ahead(
                         if did:
                             forward_decision_ids.add(did)
         if forward_decision_ids:
-            # C14: Query task-scoped events newest-first so ledger growth across other tasks
-            # never pushes this root task's decision_ahead_used event out of the window.
-            page = await asyncio.to_thread(
-                ledger.query_events_since,
-                after_seq=0,
-                limit=50,
-                task_id=root_task_id,
-                newest_first=True,
-            )
-            for ev in page.events:
-                if getattr(ev, "task_id", None) != root_task_id:
-                    continue
-                ev_details = getattr(ev, "details", None)
-                if not isinstance(ev_details, Mapping):
-                    continue
-                if ev_details.get("fact_type") != "decision_ahead_used":
-                    continue
-                did = str(ev_details.get("decision_id") or "").strip()
-                if did in forward_decision_ids:
-                    return True
+            # C14/C19: Page task-scoped events in ascending event_seq order so neither
+            # unrelated-task ledger growth nor >50 post-fact events on a busy root task
+            # can push this root task's decision_ahead_used fact out of reach.
+            cursor = 0
+            for _ in range(20):
+                page = await asyncio.to_thread(
+                    ledger.query_events_since,
+                    after_seq=cursor,
+                    limit=200,
+                    task_id=root_task_id,
+                    newest_first=False,
+                )
+                if not page.events:
+                    break
+                for ev in page.events:
+                    if getattr(ev, "task_id", None) != root_task_id:
+                        continue
+                    ev_details = getattr(ev, "details", None)
+                    if not isinstance(ev_details, Mapping):
+                        continue
+                    if ev_details.get("fact_type") != "decision_ahead_used":
+                        continue
+                    did = str(ev_details.get("decision_id") or "").strip()
+                    if did in forward_decision_ids:
+                        return True
+                next_cursor = max((int(getattr(ev, "event_seq", 0) or 0) for ev in page.events), default=cursor)
+                if len(page.events) < 200 or next_cursor <= cursor:
+                    break
+                cursor = next_cursor
     return False
 
 

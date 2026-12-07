@@ -335,3 +335,18 @@ tools:
       - has the person linked an account for this tool
       - did the person sign in to the tools the request needs
       - tool setup status
+  fn:work_ledger:
+    queries:
+      - inspect my work ledger open subtasks and questions by short label
+      - check recent changes and waits in the work ledger
+      - record a working assumption on the current task
+  fn:steering:
+    queries:
+      - decide how held workers respond to mid-flight person steering
+      - release or guide a held worker after steering arrives
+      - update the shared request intent record
+  fn:custody:
+    queries:
+      - reassign a cut-off or overdue subtask to another agent from its checkpoint
+      - adopt merge or drop late work from a former holder
+      - decide what to do with late work after task custody moved
