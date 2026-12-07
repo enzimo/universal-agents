@@ -525,12 +525,13 @@ def _make_outbox_harness(
             return SimpleNamespace(stream="UA1_TEST", seq=len(published))
 
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         repository=outbox_repo,
         js=_CaptureJS(),
         identity_provider=lambda: ts_identity,
         owner_scope=f"team_services:{TEAM_EX}",
-        clock=lambda: now,
+        clock=lambda: cert_now,
     )
     svc = TeamCustodyService(
         team_id=TEAM_EX,
@@ -1555,12 +1556,13 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
             return SimpleNamespace(stream="UA1", seq=len(published))
 
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         _FakeJS(),
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
-        clock=lambda: now,
+        clock=lambda: cert_now,
     )
     custody_svc = TeamCustodyService(
         team_id=TEAM_EX,

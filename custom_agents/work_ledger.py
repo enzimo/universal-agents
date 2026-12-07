@@ -110,7 +110,9 @@ DEFAULT_QUIET_AFTER_SECONDS = 300
 OFFLINE_ROSTER_AVAILABILITIES = UNREACHABLE_ROSTER_AVAILABILITIES
 
 
-def _parse_utc_opt(raw: Any) -> Optional[datetime]:
+def parse_utc_opt(raw: Any) -> Optional[datetime]:
+    """Parse an optional ISO-8601 timestamp or datetime into timezone-aware UTC."""
+
     if isinstance(raw, datetime):
         return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
     if not isinstance(raw, str) or not raw.strip():
@@ -123,6 +125,94 @@ def _parse_utc_opt(raw: Any) -> Optional[datetime]:
     except ValueError:
         return None
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+_parse_utc_opt = parse_utc_opt
+
+
+def resolve_delegation_deadline(
+    ledger: Optional["WorkLedger"],
+    *,
+    parent_task_id: Optional[str],
+    subtask_id: Optional[str] = None,
+    deadline_at: Optional[datetime | str] = None,
+    deadline_rule: Optional[str] = None,
+    expected_offline_until: Optional[datetime | str] = None,
+    default_deadline_rule: Optional[str] = None,
+    read_existing_standin: bool = False,
+    logger: Optional[logging.Logger] = None,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Single source of truth for delegation deadline inheritance, clamping, and rule resolution (C03, C11, C17).
+
+    Returns normalized ``(deadline_at, deadline_rule, expected_offline_until)`` UTC strings:
+    - Optionally fills unset values from an existing ``S<n>`` stand-in label (for outbox retries).
+    - Inherits ``deadline_at`` (and ``deadline_rule`` when unset) from the parent ``WorkLedger`` task row,
+      and clamps any child deadline later than its parent's deadline so a subtask never outlives its parent.
+    - Fills ``deadline_rule`` from ``default_deadline_rule`` (or ``AGENT_DEFAULTS.cutoff_deadline_action``)
+      whenever ``deadline_at`` is set.
+    """
+
+    log = logger or _LOGGER
+    resolved_dl_dt = parse_utc_opt(deadline_at)
+    resolved_dl: Optional[str] = format_timestamp(resolved_dl_dt) if resolved_dl_dt is not None else None
+    resolved_rule: Optional[str] = (
+        deadline_rule.strip() if isinstance(deadline_rule, str) and deadline_rule.strip() else None
+    )
+    resolved_off_dt = parse_utc_opt(expected_offline_until)
+    resolved_off: Optional[str] = format_timestamp(resolved_off_dt) if resolved_off_dt is not None else None
+
+    if ledger is not None and parent_task_id:
+        try:
+            if read_existing_standin and subtask_id and (
+                resolved_dl is None or resolved_rule is None or resolved_off is None
+            ):
+                existing_sub = ledger.get_label_by_record_id(
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=subtask_id,
+                    task_id=parent_task_id,
+                )
+                if existing_sub is not None:
+                    s_meta = existing_sub.metadata or {}
+                    if resolved_dl is None and s_meta.get("deadline_at"):
+                        parsed_sub_dl = parse_utc_opt(s_meta["deadline_at"])
+                        if parsed_sub_dl is not None:
+                            resolved_dl_dt = parsed_sub_dl
+                            resolved_dl = format_timestamp(parsed_sub_dl)
+                    if resolved_rule is None and isinstance(s_meta.get("deadline_rule"), str) and s_meta["deadline_rule"].strip():
+                        resolved_rule = s_meta["deadline_rule"].strip()
+                    if resolved_off is None and s_meta.get("expected_offline_until"):
+                        parsed_sub_off = parse_utc_opt(s_meta["expected_offline_until"])
+                        if parsed_sub_off is not None:
+                            resolved_off = format_timestamp(parsed_sub_off)
+            parent_row = ledger.get_task(parent_task_id)
+            if parent_row is not None and parent_row.deadline_at:
+                parent_dl_dt = parse_utc_opt(parent_row.deadline_at)
+                if parent_dl_dt is not None:
+                    parent_dl_iso = format_timestamp(parent_dl_dt)
+                    if resolved_dl_dt is None:
+                        resolved_dl_dt = parent_dl_dt
+                        resolved_dl = parent_dl_iso
+                        if resolved_rule is None and parent_row.deadline_rule:
+                            resolved_rule = parent_row.deadline_rule
+                    elif resolved_dl_dt > parent_dl_dt:
+                        resolved_dl_dt = parent_dl_dt
+                        resolved_dl = parent_dl_iso
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "Failed to resolve delegation deadline from WorkLedger. "
+                "event=delegation_deadline_lookup_failed task_id=%s subtask_id=%s error=%s",
+                parent_task_id,
+                subtask_id or "-",
+                exc,
+            )
+
+    if resolved_dl is not None and not resolved_rule:
+        resolved_rule = (
+            default_deadline_rule.strip()
+            if isinstance(default_deadline_rule, str) and default_deadline_rule.strip()
+            else AGENT_DEFAULTS.cutoff_deadline_action.value
+        )
+    return resolved_dl, resolved_rule, resolved_off
 
 
 @dataclass(frozen=True)
@@ -684,6 +774,7 @@ class WorkLedger:
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> list[WorkLedgerLabelRow]:
         return list(
             self._repository.list_work_ledger_labels(
@@ -692,6 +783,7 @@ class WorkLedger:
                 task_id=task_id,
                 label_kind=label_kind,
                 open_only=open_only,
+                include_closed_with_pending_wakes=include_closed_with_pending_wakes,
             )
         )
 
@@ -1203,6 +1295,7 @@ class WorkLedger:
         task_id: Optional[str] = None,
         scope: Optional[LedgerVisibilityScope] = None,
         open_only: bool = True,
+        include_closed_with_pending_wakes: bool = False,
     ) -> list[WorkLedgerLabelRow]:
         """Return subtask stand-in label rows, optionally filtered by ``task_id`` and ``scope``."""
 
@@ -1210,6 +1303,7 @@ class WorkLedger:
             task_id=task_id,
             label_kind=LABEL_KIND_SUBTASK,
             open_only=open_only,
+            include_closed_with_pending_wakes=include_closed_with_pending_wakes,
         )
         if scope is None:
             return rows
@@ -1491,7 +1585,6 @@ class WorkLedger:
         }
         if new_holder is not None:
             meta_patch["holder"] = new_holder
-            meta_patch["progress_sequence"] = 0
         if new_custody_token is not None:
             meta_patch["custody_token"] = int(new_custody_token)
             meta_patch["progress_sequence"] = 0

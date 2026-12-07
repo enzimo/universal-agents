@@ -1654,10 +1654,9 @@ async def _execute_turn_action_record(
                 meta, "to_named_agent_type", None
             )
             delegated_child_task_id = content.task_id
-            # C03 / C11: Resolve work.deadline + expected_offline_until from DelegateTaskAction,
-            # inheriting/clamping against the parent task's WorkLedger deadline and team setting.
+            # C03 / C11 / C17: Resolve work.deadline + expected_offline_until via single shared helper.
             from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
-            from custom_agents.work_ledger import _parse_utc_opt, work_ledger_for_agent
+            from custom_agents.work_ledger import resolve_delegation_deadline, work_ledger_for_agent
 
             if isinstance(action, DelegateTaskAction):
                 if delegated_deadline_at is None and action.deadline_at:
@@ -1666,34 +1665,23 @@ async def _execute_turn_action_record(
                     delegated_deadline_rule = action.deadline_rule
                 if delegated_expected_offline_until is None and action.expected_offline_until:
                     delegated_expected_offline_until = action.expected_offline_until
-            if content.parent_task_id:
-                parent_ledger = work_ledger_for_agent(self)
-                if parent_ledger is not None:
-                    try:
-                        parent_row = await self.task_manager.operations_runtime.run(
-                            parent_ledger.get_task, content.parent_task_id
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        self._logger.warning(
-                            "[%s] Failed to read parent WorkLedger task row for deadline inheritance. "
-                            "event=delegation_parent_deadline_lookup_failed task_id=%s subtask_id=%s error=%s",
-                            self.id,
-                            content.parent_task_id,
-                            content.task_id,
-                            exc,
-                        )
-                        parent_row = None
-                    if parent_row is not None and parent_row.deadline_at:
-                        parent_dl_dt = _parse_utc_opt(parent_row.deadline_at)
-                        child_dl_dt = _parse_utc_opt(delegated_deadline_at)
-                        if delegated_deadline_at is None:
-                            delegated_deadline_at = parent_row.deadline_at
-                            if delegated_deadline_rule is None and parent_row.deadline_rule:
-                                delegated_deadline_rule = parent_row.deadline_rule
-                        elif parent_dl_dt is not None and child_dl_dt is not None and child_dl_dt > parent_dl_dt:
-                            delegated_deadline_at = parent_row.deadline_at
-            if delegated_deadline_at is not None and not delegated_deadline_rule:
-                _, _, delegated_deadline_rule = resolve_cutoff_waiting_settings(self)
+            _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(self)
+            delegated_deadline_at, delegated_deadline_rule, delegated_expected_offline_until = (
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        resolve_delegation_deadline,
+                        work_ledger_for_agent(self),
+                        parent_task_id=content.parent_task_id,
+                        subtask_id=content.task_id,
+                        deadline_at=delegated_deadline_at,
+                        deadline_rule=delegated_deadline_rule,
+                        expected_offline_until=delegated_expected_offline_until,
+                        default_deadline_rule=default_cutoff_rule,
+                        read_existing_standin=False,
+                        logger=self._logger,
+                    )
+                )
+            )
 
             local_side_effects: Dict[str, Any] = {
                 "delegated_task_id": content.task_id,

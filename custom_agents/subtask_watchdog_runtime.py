@@ -87,35 +87,56 @@ def resolve_cutoff_waiting_settings(agent: Any) -> tuple[int, int, str]:
     return overdue, checkpoint, action
 
 
+_MISSING_ROSTER_REFRESH_INTERVAL_SECONDS = 60.0
+
+
+def _resolve_team_agents(agent: Any, team_view_reader: Any, explicit: Any = None) -> Any:
+    if explicit is not None:
+        return explicit
+    for candidate in (
+        getattr(agent, "_team_agents", None),
+        getattr(getattr(agent, "_agent_host", None), "team_agents", None),
+        getattr(getattr(team_view_reader, "_host", None), "team_agents", None),
+    ):
+        if candidate is not None:
+            return candidate
+    return None
+
+
 async def _resolve_holder_reachability(
     agent: Any,
     team_view_reader: Any,
     holder_agent_id: Optional[str],
     *,
     now: datetime,
-) -> Optional[bool]:
-    """Infer factual holder reachability from ``TeamViewReader`` or local heartbeats (``None`` if unknown, C14).
+    team_agents: Any = None,
+) -> tuple[Optional[bool], Optional[datetime]]:
+    """Infer ``(holder_reachable, departed_at_utc)`` from ``TeamViewReader``, ``TeamAgents``, and heartbeats (C14, C15, C16).
 
-    Never treats a missing roster entry or an uncaught-up ``TeamViewReader`` as unreachable:
-    remote teams in other installations and newly started workers can be absent from the local
-    team roster without being unreachable.
+    - Never treats an uncaught-up ``TeamViewReader`` (``cache_age_seconds() is None``) or a truly
+      never-seen remote-installation holder as unreachable.
+    - Rate-limits direct KV refresh lookups for missing holders to at most once per
+      ``_MISSING_ROSTER_REFRESH_INTERVAL_SECONDS`` per holder (C15).
+    - Distinguishes holders deleted from the roster because they left for good
+      (``TeamAgents.left_for_good``) or have stale/exiting local heartbeats (``_agent_state_store``)
+      from remote holders never seen on this team (C16).
     """
 
-    from custom_agents.work_ledger import _parse_utc_opt
+    from custom_agents.work_ledger import parse_utc_opt
     from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
 
     cleaned = str(holder_agent_id or "").strip()
     if not cleaned:
-        return None
+        return None, None
     if team_view_reader is not None:
         cache_age_fn = getattr(team_view_reader, "cache_age_seconds", None)
         if callable(cache_age_fn):
             try:
                 if cache_age_fn(now=now) is None:
-                    return None
+                    return None, None
             except TypeError:
                 if cache_age_fn() is None:
-                    return None
+                    return None, None
         entry: Any = None
         roster_fn = getattr(team_view_reader, "roster_agent", None)
         if callable(roster_fn):
@@ -123,27 +144,60 @@ async def _resolve_holder_reachability(
         if entry is None:
             lookup_fn = getattr(team_view_reader, "lookup_roster_agent", None)
             if callable(lookup_fn):
-                try:
-                    entry = await lookup_fn(cleaned, refresh=True)
-                except Exception as exc:  # noqa: BLE001
-                    agent_logger = getattr(agent, "_logger", None)
-                    if agent_logger is not None:
-                        agent_logger.warning(
-                            "Failed to refresh TeamViewReader roster entry for stand-in reachability check. "
-                            "event=standin_roster_refresh_failed agent_id=%s holder=%s error=%s",
-                            getattr(agent, "id", "-"),
-                            cleaned,
-                            exc,
-                        )
-                    entry = None
-        if entry is None:
-            return None
-        avail = str(getattr(entry, "availability", "") or "").strip().lower()
-        if not avail:
-            return None
-        return avail not in UNREACHABLE_ROSTER_AVAILABILITIES
+                refresh_cache: Optional[dict[str, datetime]] = getattr(
+                    agent, "_standin_missing_roster_refresh_at", None
+                )
+                if not isinstance(refresh_cache, dict):
+                    refresh_cache = {}
+                    try:
+                        setattr(agent, "_standin_missing_roster_refresh_at", refresh_cache)
+                    except Exception:  # noqa: BLE001
+                        refresh_cache = None
+                last_refresh = refresh_cache.get(cleaned) if refresh_cache is not None else None
+                due_refresh = (
+                    last_refresh is None
+                    or (now - last_refresh).total_seconds() >= _MISSING_ROSTER_REFRESH_INTERVAL_SECONDS
+                )
+                if due_refresh:
+                    if refresh_cache is not None:
+                        refresh_cache[cleaned] = now
+                    try:
+                        entry = await lookup_fn(cleaned, refresh=True)
+                    except Exception as exc:  # noqa: BLE001
+                        agent_logger = getattr(agent, "_logger", None)
+                        if agent_logger is not None:
+                            agent_logger.warning(
+                                "Failed to refresh TeamViewReader roster entry for stand-in reachability check. "
+                                "event=standin_roster_refresh_failed agent_id=%s holder=%s error=%s",
+                                getattr(agent, "id", "-"),
+                                cleaned,
+                                exc,
+                            )
+                        entry = None
+        if entry is not None:
+            avail = str(getattr(entry, "availability", "") or "").strip().lower()
+            if not avail:
+                return None, None
+            return (avail not in UNREACHABLE_ROSTER_AVAILABILITIES), None
 
-    # Secondary factual signal when no TeamViewReader is attached: local AgentStateStore heartbeats.
+    # C16: Entry missing from roster (or no TeamViewReader). Distinguish a holder that left for good
+    # (roster entry deleted by sync_roster_changes) from a remote holder never seen on this team.
+    resolved_agents = _resolve_team_agents(agent, team_view_reader, team_agents)
+    if resolved_agents is not None:
+        left_fn = getattr(resolved_agents, "left_for_good", None)
+        if callable(left_fn) and left_fn(cleaned):
+            departed_at: Optional[datetime] = None
+            departed_fn = getattr(resolved_agents, "departed_agent", None)
+            if callable(departed_fn):
+                dep = departed_fn(cleaned)
+                if dep is not None:
+                    departed_at = parse_utc_opt(
+                        getattr(dep, "departed_at", None) or getattr(dep, "at", None)
+                    )
+            return False, departed_at
+
+    # Secondary factual signal even when TeamViewReader is present but missed the entry:
+    # local AgentStateStore heartbeats (C16).
     state_store = getattr(agent, "_agent_state_store", None)
     get_by_id = getattr(state_store, "get_by_id", None)
     if callable(get_by_id):
@@ -159,19 +213,21 @@ async def _resolve_holder_reachability(
                     cleaned,
                     exc,
                 )
-            return None
+            return None, None
         if status is None:
-            return None
+            return None, None
+        last_seen = parse_utc_opt(getattr(status, "last_seen_at", None))
         if bool(getattr(status, "is_exiting", False)):
-            return False
-        last_seen = _parse_utc_opt(getattr(status, "last_seen_at", None))
+            return False, last_seen
         if last_seen is None:
-            return None
+            return None, None
         from custom_agents.agent_liveness import owner_gone_after
 
-        return (now - last_seen) < owner_gone_after(agent)
+        if (now - last_seen) >= owner_gone_after(agent):
+            return False, last_seen
+        return True, None
 
-    return None
+    return None, None
 
 
 def _unnotified_pending_late_work_ids(metadata: Mapping[str, Any]) -> tuple[str, ...]:
@@ -224,6 +280,7 @@ async def evaluate_subtask_standins(
     *,
     now: Optional[datetime] = None,
     team_view_reader: Optional[Any] = None,
+    team_agents: Optional[Any] = None,
     person_asked_subtasks: frozenset[str] = frozenset(),
     blocking_dependency_subtasks: frozenset[str] = frozenset(),
     unreachable_overdue_seconds: Optional[int] = None,
@@ -285,11 +342,18 @@ async def evaluate_subtask_standins(
                     )
                 reader = None
 
-    all_standins = await asyncio.to_thread(ledger.list_subtask_standins, open_only=False)
+    # C15: Bound SQL scan to open stand-ins plus only closed stand-ins that still owe a wake
+    # or carry pending late work (never rescan full closed history on every 15s tick).
+    all_standins = await asyncio.to_thread(
+        ledger.list_subtask_standins,
+        open_only=True,
+        include_closed_with_pending_wakes=True,
+    )
     if not all_standins:
         return StandInWatchdogResult()
 
     evaluated_ids: set[str] = set()
+    evaluated_holders: set[str] = set()
     woken_parents: list[str] = []
     overdue_ids: list[str] = []
     abandoned_ids: list[str] = []
@@ -335,7 +399,19 @@ async def evaluate_subtask_standins(
 
         evaluated_ids.add(subtask_id)
         holder = str(meta.get("holder") or "").strip() or None
-        reachable = await _resolve_holder_reachability(agent, reader, holder, now=now_utc)
+        if holder:
+            evaluated_holders.add(holder)
+        reachable, departed_at = await _resolve_holder_reachability(
+            agent,
+            reader,
+            holder,
+            now=now_utc,
+            team_agents=team_agents,
+        )
+        if reachable is False and departed_at is not None and not meta.get("unreachable_since"):
+            from custom_messages.wire.encoding import format_timestamp
+
+            meta["unreachable_since"] = format_timestamp(departed_at)
         effective_overdue_secs = resolved_overdue_secs
         raw_agreement_secs = meta.get("agreement_overdue_seconds")
         if isinstance(raw_agreement_secs, int) and not isinstance(raw_agreement_secs, bool) and raw_agreement_secs > 0:
@@ -455,13 +531,30 @@ async def evaluate_subtask_standins(
             ):
                 clear_owed = True
         if clear_owed:
+            from custom_messages.wire.encoding import format_timestamp
+
+            now_iso = format_timestamp(now_utc)
             updates: list[WorkLedgerLabelStateUpdate] = []
             for _, subtask_id, _, _, _, late_ids in items:
-                list_patches = (
-                    {"late_work_notified_ids": (None, late_ids)}
-                    if (woke and late_ids)
-                    else None
-                )
+                list_patches: dict[str, tuple[Optional[str], Sequence[Any]]] = {}
+                if late_ids:
+                    # C15: Always mark late_work_notified_ids when clearing owed wakes; when the
+                    # parent is already finished/gone (not woke), also set aside pending late work
+                    # so future 15s watchdog passes neither scan nor rewrite this row.
+                    list_patches["late_work_notified_ids"] = (None, late_ids)
+                    if not woke:
+                        list_patches["late_work"] = (
+                            "message_id",
+                            tuple(
+                                {
+                                    "message_id": mid,
+                                    "status": "set_aside",
+                                    "resolved_at": now_iso,
+                                    "resolution_note": "parent task already finished",
+                                }
+                                for mid in late_ids
+                            ),
+                        )
                 updates.append(
                     WorkLedgerLabelStateUpdate(
                         task_id=parent_task_id,
@@ -469,7 +562,7 @@ async def evaluate_subtask_standins(
                         record_id=subtask_id,
                         state=None,
                         metadata_patch={"wake_owed_reason": None},
-                        list_merge_patches=list_patches,
+                        list_merge_patches=list_patches or None,
                     )
                 )
             await asyncio.to_thread(
@@ -479,6 +572,12 @@ async def evaluate_subtask_standins(
             )
             if woke:
                 woken_parents.append(parent_task_id)
+
+    # C15: Prune per-holder missing-roster refresh timestamps to live evaluated holders.
+    refresh_cache_obj = getattr(agent, "_standin_missing_roster_refresh_at", None)
+    if isinstance(refresh_cache_obj, dict):
+        for stale_holder in [h for h in refresh_cache_obj if h not in evaluated_holders]:
+            refresh_cache_obj.pop(stale_holder, None)
 
     return StandInWatchdogResult(
         evaluated_subtask_ids=frozenset(evaluated_ids),

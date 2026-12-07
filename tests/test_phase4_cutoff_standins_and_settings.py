@@ -53,6 +53,7 @@ from custom_agents.work_ledger import (
     WorkLedgerTaskUpsert,
     build_admission_work_ledger_changes,
     derive_standin_state,
+    resolve_delegation_deadline,
 )
 from custom_agents.work_ledger_digest import build_work_ledger_digest
 from custom_agents.work_ledger_effects import (
@@ -1212,16 +1213,59 @@ def test_reassign_and_claim_reset_progress_sequence_c13(tmp_path: Path) -> None:
     assert lbl_new.metadata["progress_sequence"] == 1
     assert lbl_new.metadata["last_progress_status"] == "2/1 resumed"
 
-    # Another holder claim via task.claimed advancing custody_token=3 also allows (3, 1).
+    # C18: Real TaskClaimedBody (claim_id, task_id, parent_task_id, recovered) arrives BEFORE
+    # ledger.fact(custody_confirmed). Holder switches to worker-3, progress_sequence stays at 1
+    # (not reset without token advance), and former holder's (2, 2) is ignored as non-holder noise.
+    from custom_messages.wire.models import TaskClaimedBody
+
+    real_claim = TaskClaimedBody(
+        claim_id="clm-3",
+        task_id="sub-c13",
+        parent_task_id="root-c13",
+        recovered=False,
+    ).model_dump(mode="json", exclude_none=True)
     ledger.apply_changes(
         build_ledger_effect_changes(
             "task.claimed",
-            {"task_id": "sub-c13", "holder": "worker-3", "claim_id": "clm-3", "custody_token": 3},
+            real_claim,
             event_id="claim-3",
             task_id="root-c13",
             root_task_id="root-c13",
             sender_agent_id="worker-3",
             now=format_timestamp(t0 + timedelta(minutes=8)),
+        ),
+        durable=True,
+    )
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.progress",
+            build_task_progress_body(task_id="sub-c13", sequence=2, custody_token=2, status="stale 2/2", state="working"),
+            event_id="p-2-2-former",
+            task_id="root-c13",
+            root_task_id="root-c13",
+            sender_agent_id="worker-2",
+            now=format_timestamp(t0 + timedelta(minutes=8, seconds=10)),
+        ),
+        durable=True,
+    )
+    lbl_pre_confirm = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-c13", task_id="root-c13")
+    assert lbl_pre_confirm is not None
+    assert lbl_pre_confirm.metadata["holder"] == "worker-3"
+    assert lbl_pre_confirm.metadata["last_progress_status"] == "2/1 resumed"
+
+    # Now ledger.fact(custody_confirmed) advances custody_token=3 -> resets progress_sequence=0 -> (3, 1) applies!
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "ledger.fact",
+            {
+                "fact_id": "fact-cc-3",
+                "task_id": "sub-c13",
+                "fact": {"type": "custody_confirmed", "holder": "worker-3", "custody_token": 3},
+            },
+            event_id="fact-cc-3",
+            task_id="root-c13",
+            root_task_id="root-c13",
+            now=format_timestamp(t0 + timedelta(minutes=8, seconds=30)),
         ),
         durable=True,
     )
@@ -1242,6 +1286,58 @@ def test_reassign_and_claim_reset_progress_sequence_c13(tmp_path: Path) -> None:
     assert lbl_third.metadata["custody_token"] == 3
     assert lbl_third.metadata["progress_sequence"] == 1
     assert lbl_third.metadata["last_progress_status"] == "3/1 fresh"
+
+    # Reverse arrival order: ledger.fact(custody_confirmed, token=4) arrives BEFORE task.claimed -> (4, 1) applies!
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "ledger.fact",
+            {
+                "fact_id": "fact-cc-4",
+                "task_id": "sub-c13",
+                "fact": {"type": "custody_confirmed", "holder": "worker-4", "custody_token": 4},
+            },
+            event_id="fact-cc-4",
+            task_id="root-c13",
+            root_task_id="root-c13",
+            now=format_timestamp(t0 + timedelta(minutes=10)),
+        ),
+        durable=True,
+    )
+    real_claim_4 = TaskClaimedBody(
+        claim_id="clm-4",
+        task_id="sub-c13",
+        parent_task_id="root-c13",
+        recovered=False,
+    ).model_dump(mode="json", exclude_none=True)
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.claimed",
+            real_claim_4,
+            event_id="claim-4",
+            task_id="root-c13",
+            root_task_id="root-c13",
+            sender_agent_id="worker-4",
+            now=format_timestamp(t0 + timedelta(minutes=10, seconds=5)),
+        ),
+        durable=True,
+    )
+    ledger.apply_changes(
+        build_ledger_effect_changes(
+            "task.progress",
+            build_task_progress_body(task_id="sub-c13", sequence=1, custody_token=4, status="4/1 reverse", state="working"),
+            event_id="p-4-1",
+            task_id="root-c13",
+            root_task_id="root-c13",
+            sender_agent_id="worker-4",
+            now=format_timestamp(t0 + timedelta(minutes=10, seconds=10)),
+        ),
+        durable=True,
+    )
+    lbl_fourth = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-c13", task_id="root-c13")
+    assert lbl_fourth is not None
+    assert lbl_fourth.metadata["custody_token"] == 4
+    assert lbl_fourth.metadata["progress_sequence"] == 1
+    assert lbl_fourth.metadata["last_progress_status"] == "4/1 reverse"
 
 
 @pytest.mark.asyncio
@@ -1334,7 +1430,7 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
     lbl3 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-c14", task_id="root-c14")
     assert lbl3 is not None
     assert lbl3.metadata["standin_state"] == STANDIN_STATE_UNREACHABLE
-    assert lbl3.metadata.get("unreachable_since") == format_timestamp(t0 + timedelta(hours=1))
+    assert lbl3.metadata.get("unreachable_since") == format_timestamp(t0)
 
 
 @pytest.mark.asyncio
@@ -1490,3 +1586,287 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
     assert by_summary["Inherit parent deadline"]["deadline_at"] == parent_deadline
     assert by_summary["Inherit parent deadline"]["deadline_rule"] == "stop"
     assert by_summary["Clamp late deadline to parent"]["deadline_at"] == parent_deadline
+
+
+@pytest.mark.asyncio
+async def test_finished_parent_late_work_zero_churn_and_rate_limited_refresh_c15(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C15: Late work under a COMPLETED parent settles once with zero writes on subsequent passes, and missing-holder refresh is rate-limited."""
+
+    manager = TaskManager(db_path=str(tmp_path / "c15.db"))
+    manager.set_owner_identity("lead-c15", "lead-c15", "team-c15", "TeamArchitect")
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    manager.add_task(
+        Task(task_id="root-done", task_type=MessageMetaType.REQUEST, problem_statement="Finished parent"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway_reply"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="alice",
+    )
+    manager.update_main_task_state("root-done", ProgressState.IN_PROGRESS, format_timestamp(t0))
+    manager.update_main_task_state("root-done", ProgressState.COMPLETED, format_timestamp(t0 + timedelta(minutes=1)))
+
+    ledger = WorkLedger(repository=manager.runtime_state_store, team_id="team-c15", owner_agent_id="lead-c15")
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="root-done", root_task_id="root-done", person_ref="alice", state="completed"),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root-done",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-done-1",
+                    state="resolved",
+                    summary="Closed subtask",
+                    metadata={"holder": "worker-1", "standin_state": STANDIN_STATE_RESOLVED},
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    ledger.record_standin_late_work(
+        parent_task_id="root-done",
+        subtask_id="sub-done-1",
+        message_id="0193a2b4-5c6d-7e8f-9a0b-1c2d3e4f5d01",
+        former_holder="worker-1",
+        summary="Late work after parent completed",
+        now=t0 + timedelta(minutes=2),
+    )
+
+    lanes = AgentExecutionLanes()
+
+    @contextlib.asynccontextmanager
+    async def _scope(lane: str = MAIN_LANE) -> AsyncIterator[None]:
+        async with lanes.hold(lane):
+            yield
+
+    agent = TurnHost(
+        id="lead-c15",
+        name="lead-c15",
+        team_id="team-c15",
+        is_team_lead=True,
+        task_manager=manager,
+        agent_settings={"unreachable_overdue_seconds": 86_400},
+        _logger=logging.getLogger("c15-test"),
+    )
+    agent._execution_lanes = lanes
+    agent._execution_scope = _scope
+
+    write_calls: list[Any] = []
+    orig_apply = manager.runtime_state_store.apply_work_ledger_changes
+
+    def _counting_apply(*args: Any, **kwargs: Any) -> Any:
+        write_calls.append((args, kwargs))
+        return orig_apply(*args, **kwargs)
+
+    monkeypatch.setattr(manager.runtime_state_store, "apply_work_ledger_changes", _counting_apply)
+
+    # Pass 1 settles pending late work under the COMPLETED parent as set_aside + notified.
+    await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=5))
+    writes_after_pass1 = len(write_calls)
+    assert writes_after_pass1 >= 1
+    settled = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-done-1", task_id="root-done")
+    assert settled is not None
+    assert settled.metadata.get("wake_owed_reason") is None
+    assert settled.metadata["late_work"][0]["status"] == "set_aside"
+    assert "0193a2b4-5c6d-7e8f-9a0b-1c2d3e4f5d01" in (settled.metadata.get("late_work_notified_ids") or [])
+
+    # Passes 2, 3, 4 must perform ZERO writes and SQL must not even scan the settled closed row!
+    assert ledger.list_subtask_standins(open_only=True, include_closed_with_pending_wakes=True) == []
+    for step in (1, 2, 3):
+        await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=5, seconds=15 * step))
+    assert len(write_calls) == writes_after_pass1
+
+    # Also verify missing-holder KV refresh rate limiting on an open stand-in.
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="root-open", root_task_id="root-open", person_ref="alice", state="open"),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root-open",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-remote",
+                    summary="Remote team task",
+                    metadata={"holder": "remote-team-agent", "last_heard_at": format_timestamp(t0)},
+                ),
+            ),
+        ),
+        durable=True,
+    )
+    refresh_count = 0
+
+    class _CountingMissingReader:
+        def cache_age_seconds(self, *, now: Optional[datetime] = None) -> float:
+            _ = now
+            return 1.0
+
+        def roster_agent(self, _aid: str) -> Any:
+            return None
+
+        async def lookup_roster_agent(self, _aid: str, *, refresh: bool = False) -> Any:
+            nonlocal refresh_count
+            if refresh:
+                refresh_count += 1
+            return None
+
+    reader = _CountingMissingReader()
+    await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=10), team_view_reader=reader)
+    await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=10, seconds=15), team_view_reader=reader)
+    await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=10, seconds=30), team_view_reader=reader)
+    assert refresh_count == 1
+    await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=11, seconds=5), team_view_reader=reader)
+    assert refresh_count == 2
+
+
+@pytest.mark.asyncio
+async def test_holder_deleted_after_left_for_good_becomes_unreachable_overdue_and_wakes_c16(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C16: A holder deleted from the roster after left_for_good becomes unreachable at departure, then overdue and wakes lead."""
+
+    manager = TaskManager(db_path=str(tmp_path / "c16.db"))
+    manager.set_owner_identity("lead-c16", "lead-c16", "team-c16", "TeamArchitect")
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    departed_at = t0 + timedelta(minutes=30)
+    manager.add_task(
+        Task(task_id="root-c16", task_type=MessageMetaType.REQUEST, problem_statement="Parent"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway_reply"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="alice",
+    )
+    manager.update_main_task_state("root-c16", ProgressState.IN_PROGRESS, format_timestamp(t0))
+    manager.add_subtask(
+        "root-c16",
+        Task(task_id="sub-left", parent_task_id="root-c16", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
+        MessageHeader(from_agent_id="lead-c16", to_routing_path="team-c16_Worker"),
+        MessageMeta(to_named_agent_type="Worker"),
+    )
+    manager.update_main_task_state("root-c16", ProgressState.WAITING, format_timestamp(t0))
+
+    ledger = WorkLedger(repository=manager.runtime_state_store, team_id="team-c16", owner_agent_id="lead-c16")
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="root-c16", root_task_id="root-c16", person_ref="alice", state="open"),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root-c16",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-left",
+                    summary="Worker left for good",
+                    metadata={"holder": "worker-exited", "last_heard_at": format_timestamp(t0)},
+                ),
+            ),
+        ),
+        durable=True,
+    )
+
+    lanes = AgentExecutionLanes()
+
+    @contextlib.asynccontextmanager
+    async def _scope(lane: str = MAIN_LANE) -> AsyncIterator[None]:
+        async with lanes.hold(lane):
+            yield
+
+    resumed: list[tuple[str, str]] = []
+
+    async def _fake_resume(_agent: Any, parent: Any, directive: str) -> None:
+        resumed.append((parent.task.task_id, directive))
+
+    monkeypatch.setattr("custom_agents.task_resume_runtime.resume_task_with_directive", _fake_resume)
+
+    class _DeletedRosterReader:
+        def cache_age_seconds(self, *, now: Optional[datetime] = None) -> float:
+            _ = now
+            return 1.0
+
+        def roster_agent(self, _aid: str) -> Any:
+            return None
+
+    class _FakeTeamAgents:
+        def left_for_good(self, agent_id: str) -> bool:
+            return agent_id == "worker-exited"
+
+        def departed_agent(self, agent_id: str) -> Any:
+            if agent_id == "worker-exited":
+                return SimpleNamespace(departed_at=departed_at)
+            return None
+
+    agent = TurnHost(
+        id="lead-c16",
+        name="lead-c16",
+        team_id="team-c16",
+        is_team_lead=True,
+        task_manager=manager,
+        agent_settings={"unreachable_overdue_seconds": 3600},
+        _logger=logging.getLogger("c16-test"),
+    )
+    agent._execution_lanes = lanes
+    agent._execution_scope = _scope
+
+    # At +40m (10m after departure): becomes unreachable anchored at departed_at (not quiet!).
+    res1 = await evaluate_subtask_standins(
+        agent,
+        now=t0 + timedelta(minutes=40),
+        team_view_reader=_DeletedRosterReader(),
+        team_agents=_FakeTeamAgents(),
+    )
+    assert res1.woken_parent_task_ids == ()
+    lbl1 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-left", task_id="root-c16")
+    assert lbl1 is not None
+    assert lbl1.metadata["standin_state"] == STANDIN_STATE_UNREACHABLE
+    assert lbl1.metadata["unreachable_since"] == format_timestamp(departed_at)
+
+    # At +95m (>1h after departed_at): becomes overdue and wakes lead via wake_parent_for_decision!
+    res2 = await evaluate_subtask_standins(
+        agent,
+        now=t0 + timedelta(minutes=95),
+        team_view_reader=_DeletedRosterReader(),
+        team_agents=_FakeTeamAgents(),
+    )
+    assert res2.woken_parent_task_ids == ("root-c16",)
+    assert "sub-left" in res2.overdue_subtask_ids
+    assert len(resumed) == 1
+    assert "S1" in resumed[0][1]
+
+
+def test_resolve_delegation_deadline_shared_helper_c17(tmp_path: Path) -> None:
+    """C17: Single shared helper resolves explicit, inherited, clamped, and default-rule delegation deadlines."""
+
+    ledger = _make_ledger(tmp_path)
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(
+                    task_id="parent-c17",
+                    root_task_id="parent-c17",
+                    person_ref="alice",
+                    state="open",
+                    deadline_at="2026-12-03T12:00:00.000Z",
+                    deadline_rule="stop",
+                ),
+            )
+        ),
+        durable=True,
+    )
+    # Inherits parent deadline & rule when unset.
+    dl1, rule1, off1 = resolve_delegation_deadline(
+        ledger, parent_task_id="parent-c17", default_deadline_rule="partial_result"
+    )
+    assert (dl1, rule1, off1) == ("2026-12-03T12:00:00.000Z", "stop", None)
+
+    # Clamps later child deadline to parent's deadline.
+    dl2, rule2, off2 = resolve_delegation_deadline(
+        ledger,
+        parent_task_id="parent-c17",
+        deadline_at="2026-12-09T00:00:00Z",
+        expected_offline_until="2026-12-02T00:00:00Z",
+        default_deadline_rule="partial_result",
+    )
+    assert (dl2, rule2, off2) == ("2026-12-03T12:00:00.000Z", "partial_result", "2026-12-02T00:00:00.000Z")

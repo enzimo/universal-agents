@@ -50,6 +50,7 @@ from custom_transport.protocol1.durable_outbox import (
     OUTBOX_BACKOFF_SECONDS,
     PERIODIC_WARNING_INTERVAL_SECONDS,
     REASON_EXPIRED,
+    REASON_PENDING_SIGN,
     REASON_STREAM_FULL,
     REASON_TRANSPORT_ERROR,
     REASON_UNEXPECTED_ERROR,
@@ -64,11 +65,13 @@ from custom_transport.protocol1.identity import HostIdentity
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import (
     STATUS_EXPIRED,
+    STATUS_PENDING_SIGN,
     STATUS_PUBLISHED,
     STATUS_RETRY_SCHEDULED,
     DurableOutboxEntry,
     Protocol1DurableOutboxRepository,
 )
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from tests import message_contract_support as fixtures
 from tests.test_protocol1_trust_kernel import example_identity
 
@@ -1263,3 +1266,296 @@ def test_protocol1_durable_outbox_repository_postgres() -> None:
     finally:
         with psycopg.connect(base_dsn, autocommit=True) as admin:
             admin.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_and_verifies(
+    tmp_path: Path,
+) -> None:
+    """Lead ruling C01: Entry created after cert/session expiry stays pending_sign, is skipped by
+    for_draining, is signed once atomically (copy + primary) with fixed message_id and
+    idempotency_key after renewal, and passes real verify_frame on both copy and primary."""
+
+    repo = _sqlite_repo(tmp_path, "c01_pending_sign.db")
+    store = fixtures.trust_store()
+    old_cert = store.host_certificate(INSTALLATION, "lead-host-1", 3)
+    assert old_cert is not None
+    old_session = store.agent_session(INSTALLATION, TEAM, "s-lead-1")
+    assert old_session is not None
+    lead_keys = HostKeys(
+        runtime="lead-host-1",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
+    )
+    # Start clock AFTER old_cert and old_session have both expired (simulated multi-day cut-off).
+    expired_now = max(old_cert.expires_at, old_session.ends_at) + timedelta(hours=2)
+    clock = FakeClock(expired_now)
+    js = FaultyJetStream()
+
+    current_identity = {
+        "id": HostIdentity(
+            lead_keys,
+            old_cert,
+            sessions={"lead": old_session.session},
+            session_records={"lead": old_session},
+        )
+    }
+    scope = f"host:{TEAM}:lead-host-1"
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=scope,
+        identity_provider=lambda: current_identity["id"],
+        clock=clock,
+    )
+
+    body = _load_example_body("task.result", "completed.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    res_pending = asyncio.run(
+        outbox.enqueue_and_publish(
+            kind="task.result",
+            team=TEAM,
+            body=body,
+            audience=audience,
+            agent="lead",
+        )
+    )
+    assert res_pending.published is False
+    assert res_pending.status == STATUS_PENDING_SIGN
+    assert res_pending.reason == REASON_PENDING_SIGN
+    assert js.stored == []
+    fixed_msg_id = res_pending.entry.message_id
+    fixed_copy_id = res_pending.entry.copy_message_id
+    fixed_idem = res_pending.entry.primary_idempotency_key
+    assert fixed_copy_id is not None
+    assert res_pending.entry.primary_frame_text == ""
+    assert res_pending.entry.pending_sign_payload is not None
+    assert repo.count_pending(scope) == 1
+
+    # Drain-only outbox (for_draining, identity_provider=None) MUST skip pending_sign entries without failing.
+    drainer = Protocol1DurableOutbox.for_draining(repo, js, owner_scope=scope, clock=clock)
+    clock.advance(0.5)
+    assert asyncio.run(drainer.drain_once()) == 0
+    direct_drainer_res = asyncio.run(drainer.publish_entry(fixed_msg_id))
+    assert direct_drainer_res.status == STATUS_PENDING_SIGN
+    assert direct_drainer_res.published is False
+    assert js.stored == []
+
+    # Renew host certificate (membership_epoch=4) AND open a renewed agent session covering clock.now.
+    lead_cert_path = VALID_EXAMPLES.parent / "trust" / "certificates" / "lead-host-1.json"
+    base_cert_doc = json.loads(lead_cert_path.read_text(encoding="utf-8"))
+    renewed_cert_body = {
+        **base_cert_doc["body"],
+        "certificate_id": "cert_lead_host_4",
+        "membership_epoch": 4,
+        "replaces": base_cert_doc["body"]["certificate_id"],
+        "issued_at": format_timestamp(clock.now),
+        "expires_at": format_timestamp(clock.now + timedelta(days=7)),
+    }
+    signed_renewed_cert = sign_state(
+        {
+            "record": "certificate",
+            "protocol": "1.0-pre",
+            "key": f"host.{INSTALLATION}.lead-host-1.4",
+            "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
+            "sequence": 4,
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(days=7)),
+            "body": renewed_cert_body,
+        },
+        fixtures.private_key("test-authority-key-1"),
+    )
+    store.add(json.dumps(signed_renewed_cert).encode("utf-8"), now=clock.now)
+    renewed_cert = store.host_certificate(INSTALLATION, "lead-host-1", 4)
+    assert renewed_cert is not None
+
+    # Renew team_services cert to membership_epoch=3 so it can sign the new agent session state record at clock.now.
+    ts_cert_path = VALID_EXAMPLES.parent / "trust" / "certificates" / "team-services-1.json"
+    base_ts_doc = json.loads(ts_cert_path.read_text(encoding="utf-8"))
+    renewed_ts_body = {
+        **base_ts_doc["body"],
+        "certificate_id": "cert_ts_3",
+        "membership_epoch": 3,
+        "replaces": base_ts_doc["body"]["certificate_id"],
+        "issued_at": format_timestamp(clock.now),
+        "expires_at": format_timestamp(clock.now + timedelta(days=7)),
+    }
+    signed_ts_cert = sign_state(
+        {
+            "record": "certificate",
+            "protocol": "1.0-pre",
+            "key": f"host.{INSTALLATION}.team-services-1.3",
+            "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
+            "sequence": 3,
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(days=7)),
+            "body": renewed_ts_body,
+        },
+        fixtures.private_key("test-authority-key-1"),
+    )
+    store.add(json.dumps(signed_ts_cert).encode("utf-8"), now=clock.now)
+
+    lead_sess_path = VALID_EXAMPLES.parent / "trust" / "sessions" / "lead.json"
+    base_sess_doc = json.loads(lead_sess_path.read_text(encoding="utf-8"))
+    renewed_sess_body = {
+        **base_sess_doc["body"],
+        "session": "s-lead-2",
+        "placement_revision": 2,
+        "started_at": format_timestamp(clock.now),
+        "ends_at": format_timestamp(clock.now + timedelta(days=1)),
+    }
+    signed_renewed_sess = sign_state(
+        {
+            "record": base_sess_doc["record"],
+            "protocol": "1.0-pre",
+            "key": base_sess_doc["key"].replace("s-lead-1", "s-lead-2"),
+            "writer": {
+                "type": "host",
+                "installation": INSTALLATION,
+                "runtime": "team-services-1",
+                "membership_epoch": 3,
+                "key_id": "test-services-key-1",
+            },
+            "sequence": 2,
+            "issued_at": format_timestamp(clock.now),
+            "expires_at": format_timestamp(clock.now + timedelta(days=1)),
+            "body": renewed_sess_body,
+        },
+        fixtures.private_key("test-services-key-1"),
+    )
+    store.add(json.dumps(signed_renewed_sess).encode("utf-8"), now=clock.now)
+    renewed_sess = store.agent_session(INSTALLATION, TEAM, "s-lead-2")
+    assert renewed_sess is not None
+
+    # Refresh revocations state record at clock.now so verify_frame accepts traffic after renewal.
+    signed_revocations = sign_state(
+        {
+            "record": "revocations",
+            "protocol": "1.0-pre",
+            "key": f"revocations.{INSTALLATION}",
+            "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
+            "sequence": 2,
+            "issued_at": format_timestamp(clock.now),
+            "body": {
+                "installation": INSTALLATION,
+                "revocation_epoch": 1,
+                "entries": [],
+                "expires_at": format_timestamp(clock.now + timedelta(days=1)),
+            },
+        },
+        fixtures.private_key("test-authority-key-1"),
+    )
+    store.add(json.dumps(signed_revocations).encode("utf-8"), now=clock.now)
+
+    current_identity["id"] = current_identity["id"].with_certificate(renewed_cert).with_session(
+        "lead",
+        renewed_sess.session,
+        record=renewed_sess,
+    )
+
+    # Notify renewal -> immediately makes pending_sign due -> drain signs once atomically and publishes copy then primary!
+    assert outbox.notify_identity_renewed() == 1
+    assert asyncio.run(outbox.drain_once()) == 1
+    assert len(js.stored) == 2
+
+    copy_subj, copy_bytes, copy_hdrs = js.stored[0]
+    prim_subj, prim_bytes, prim_hdrs = js.stored[1]
+    assert copy_subj == f"ua.v1.{TEAM}.lead-host-1.work.team"
+    assert prim_subj == f"ua.v1.{TEAM}.lead-host-1.work.edge.gateway"
+    copy_doc = json.loads(copy_bytes.decode("utf-8"))
+    prim_doc = json.loads(prim_bytes.decode("utf-8"))
+    assert prim_doc["message_id"] == fixed_msg_id
+    assert prim_doc["idempotency_key"] == fixed_idem
+    assert copy_doc["message_id"] == fixed_copy_id
+    assert copy_doc["causation_id"] == fixed_msg_id
+
+    # Real verify_frame verifies BOTH copy and primary against the renewed TrustStore!
+    ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, "team-services-1")
+    edge_receiver = Receiver(INSTALLATION, TEAM, "edge", "gateway", "gateway-1")
+    verified_copy = verify_frame(
+        copy_bytes,
+        receiver=ts_receiver,
+        trust=store,
+        now=clock.now + timedelta(seconds=1),
+        stored_at=clock.now + timedelta(seconds=1),
+        arrived_on=copy_subj,
+        headers=copy_hdrs,
+        replay=lambda _key: None,
+    )
+    verified_prim = verify_frame(
+        prim_bytes,
+        receiver=edge_receiver,
+        trust=store,
+        now=clock.now + timedelta(seconds=1),
+        stored_at=clock.now + timedelta(seconds=1),
+        arrived_on=prim_subj,
+        headers=prim_hdrs,
+        replay=lambda _key: None,
+    )
+    assert verified_copy.frame.causation_id == fixed_msg_id
+    assert verified_prim.frame.message_id == fixed_msg_id
+
+    # Finalized row has cleared pending_sign_payload and cannot be overwritten by finalize_pending_sign.
+    stored_row = repo.get(fixed_msg_id)
+    assert stored_row is not None
+    assert stored_row.status == STATUS_PUBLISHED
+    assert stored_row.pending_sign_payload is None
+    saved_bytes_before = stored_row.primary_frame_text
+    repo.finalize_pending_sign(
+        fixed_msg_id,
+        primary_subject=stored_row.primary_subject,
+        primary_headers=stored_row.primary_headers,
+        primary_frame_text='{"tampered":true}',
+        primary_idempotency_key=fixed_idem,
+        expires_at_utc=stored_row.expires_at_utc,
+        effective_expires_at_utc=stored_row.effective_expires_at_utc,
+        signed_at_utc=clock.now,
+    )
+    stored_after = repo.get(fixed_msg_id)
+    assert stored_after is not None and stored_after.primary_frame_text == saved_bytes_before
+
+
+def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_conflicts(tmp_path: Path) -> None:
+    """Lead ruling C01: Already-signed entry retries unchanged and deduplicates; tampered content under
+    the same ReplayKey still returns ReplayStatus.CONFLICT ('replayed')."""
+
+    ledger = Protocol1ReplayLedger(
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "replay.db"))),
+        receiver_scope="edge:gateway",
+    )
+    now = BASE_TIME
+    rk = ReplayKey(
+        installation=INSTALLATION,
+        runtime="lead-host-1",
+        membership_epoch=3,
+        message_id="01928f3a-7b2c-7213-8000-000000000999",
+    )
+    admission_1 = ReplayAdmission(
+        receiver_scope="edge:gateway",
+        installation=rk.installation,
+        runtime=rk.runtime,
+        membership_epoch=rk.membership_epoch,
+        message_id=rk.message_id,
+        kind="task.result",
+        frame_digest="digest_original_abc",
+        idempotency_key="task.result:idem_c01",
+        admitted_at_utc=now,
+        keep_until_utc=now + timedelta(days=7),
+    )
+    assert ledger.record_standalone(admission_1) is ReplayStatus.NEW
+    # Exact unchanged retry -> DUPLICATE.
+    assert ledger.record_standalone(admission_1) is ReplayStatus.DUPLICATE
+    # Different content (tampered digest) under same ReplayKey -> CONFLICT ('replayed').
+    tampered = ReplayAdmission(
+        receiver_scope="edge:gateway",
+        installation=rk.installation,
+        runtime=rk.runtime,
+        membership_epoch=rk.membership_epoch,
+        message_id=rk.message_id,
+        kind="task.result",
+        frame_digest="digest_tampered_xyz",
+        idempotency_key="task.result:idem_c01",
+        admitted_at_utc=now + timedelta(seconds=5),
+        keep_until_utc=now + timedelta(days=7),
+    )
+    assert ledger.record_standalone(tampered) is ReplayStatus.CONFLICT

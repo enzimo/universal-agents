@@ -187,7 +187,7 @@ def serving_subject(address: str, team: str, receiver_id: str) -> str:
 def build_frame(kind: str, body: Mapping[str, Any], audience: Mapping[str, Any], *, issuer: Mapping[str, Any],
                 issued: datetime, subject: str, authority: Optional[Mapping[str, Any]] = None,
                 answering: Optional[Frame] = None, causation_id: Optional[str] = None,
-                lifetime_seconds: Optional[int] = None) -> dict[str, Any]:
+                lifetime_seconds: Optional[int] = None, message_id: Optional[str] = None) -> dict[str, Any]:
     """An unsigned frame of ``kind`` from ``issuer``, its body checked against the kind's schema first.
 
     A sender's mistake is caught here rather than refused by the receiver. The caller
@@ -202,7 +202,7 @@ def build_frame(kind: str, body: Mapping[str, Any], audience: Mapping[str, Any],
     frame: dict[str, Any] = {
         "protocol": PROTOCOL,
         "kind": kind,
-        "message_id": new_message_id(int(issued.timestamp() * 1000)),
+        "message_id": message_id or new_message_id(int(issued.timestamp() * 1000)),
         "issuer": dict(issuer),
         "audience": dict(audience),
         "subject": subject,

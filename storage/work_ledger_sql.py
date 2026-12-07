@@ -997,6 +997,7 @@ def list_ledger_labels_on_conn(
     task_id: Optional[str] = None,
     label_kind: Optional[str] = None,
     open_only: bool = False,
+    include_closed_with_pending_wakes: bool = False,
 ) -> list[WorkLedgerLabelRow]:
     b = dialect.bind
     clauses = [f"team_id = {b}", f"owner_agent_id = {b}"]
@@ -1008,7 +1009,17 @@ def list_ledger_labels_on_conn(
         clauses.append(f"label_kind = {b}")
         params.append(label_kind)
     if open_only:
-        clauses.append(f"state IN {_LABEL_OPEN_STATES_SQL}")
+        if include_closed_with_pending_wakes:
+            # C15: Scan open labels plus only those closed labels that still owe a wake or have
+            # pending late work, avoiding full-history scans on every 15s watchdog tick.
+            clauses.append(
+                f"(state IN {_LABEL_OPEN_STATES_SQL} "
+                f"OR metadata_json LIKE {b} "
+                f"OR metadata_json LIKE {b})"
+            )
+            params.extend(['%"wake_owed_reason":"%', '%"status":"pending"%'])
+        else:
+            clauses.append(f"state IN {_LABEL_OPEN_STATES_SQL}")
     rows = conn.execute(
         f"""
         SELECT {_LABEL_COLS}
@@ -1650,6 +1661,30 @@ def update_ledger_label_state_on_conn(
                 existing.record_id,
             )
             return existing
+        # C18: Under equal custody_token, ignore progress from a sender other than the stored holder
+        # so a former holder cannot overwrite a newly claimed holder before custody_confirmed arrives.
+        if (
+            spec.monotonic_tuple_fields == ("custody_token", "progress_sequence")
+            and isinstance(spec.metadata_patch.get("custody_token"), int)
+            and spec.metadata_patch.get("custody_token") == existing.metadata.get("custody_token")
+        ):
+            stored_holder = str(existing.metadata.get("holder") or "").strip()
+            inc_holder = str(spec.metadata_patch.get("holder") or "").strip()
+            if stored_holder and inc_holder and inc_holder != stored_holder:
+                _LOGGER.warning(
+                    "Ignored WorkLedger progress update from non-holder %s under equal custody_token %s (holder=%s). "
+                    "event=work_ledger_non_holder_progress_ignored team_id=%s owner_agent_id=%s "
+                    "task_id=%s label=%s record_id=%s",
+                    inc_holder,
+                    existing.metadata.get("custody_token"),
+                    stored_holder,
+                    team_id,
+                    owner_agent_id,
+                    existing.task_id,
+                    existing.label,
+                    existing.record_id,
+                )
+                return existing
     target_state = existing.state
     if spec.state is not None and spec.state != existing.state:
         # C23: Never transition a label out of LABEL_CLOSED_STATES (answered, resolved, closed,
@@ -1674,9 +1709,6 @@ def update_ledger_label_state_on_conn(
     if spec.metadata_patch:
         old_token = existing.metadata.get("custody_token")
         new_token = spec.metadata_patch.get("custody_token")
-        old_holder = str(existing.metadata.get("holder") or "").strip()
-        new_holder_val = spec.metadata_patch.get("holder")
-        new_holder = str(new_holder_val or "").strip() if new_holder_val is not None else ""
         token_advanced = (
             isinstance(new_token, int)
             and not isinstance(new_token, bool)
@@ -1686,12 +1718,11 @@ def update_ledger_label_state_on_conn(
                 or new_token > old_token
             )
         )
-        holder_changed = bool(new_holder and old_holder and new_holder != old_holder)
         merged_meta.update(spec.metadata_patch)
-        # C13: Whenever custody_token advances or a different holder takes over, reset
-        # progress_sequence to 0 (unless explicitly set) so the new holder's seq=1 is
-        # accepted while older custody_token progress stays rejected as stale.
-        if (token_advanced or holder_changed) and "progress_sequence" not in spec.metadata_patch:
+        # C13 / C18: Whenever custody_token strictly advances, reset progress_sequence to 0
+        # (unless explicitly set) so the new holder's seq=1 is accepted while older tokens stay rejected.
+        # Do not reset on holder change alone without a token advance.
+        if token_advanced and "progress_sequence" not in spec.metadata_patch:
             merged_meta["progress_sequence"] = 0
     if spec.list_merge_patches:
         for list_field, (key_field, incoming_items) in spec.list_merge_patches.items():

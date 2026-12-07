@@ -677,6 +677,7 @@ class RuntimeStateStore:
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> List[WorkLedgerLabelRow]:
         return self._repository.list_work_ledger_labels(
             team_id=team_id,
@@ -684,6 +685,7 @@ class RuntimeStateStore:
             task_id=task_id,
             label_kind=label_kind,
             open_only=open_only,
+            include_closed_with_pending_wakes=include_closed_with_pending_wakes,
         )
 
     def list_work_ledger_waits(

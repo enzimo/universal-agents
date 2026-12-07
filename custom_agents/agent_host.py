@@ -1407,7 +1407,22 @@ class AgentProcessHost:
         agent_id = str(hosted.agent.id)
         self.host.live.trust.add(json.dumps(session).encode(), now=self.host.clock())
         hosted.session = str(session["body"]["session"])
-        self.host.live.identity = self.host.live.identity.with_session(agent_id, hosted.session)
+        session_record = self.host.live.trust.agent_session(
+            self.host.live.identity.installation,
+            self.team,
+            hosted.session,
+        )
+        self.host.live.identity = self.host.live.identity.with_session(
+            agent_id,
+            hosted.session,
+            record=session_record,
+        )
+        bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+        outbox = getattr(bridge, "_outbox", None)
+        if outbox is not None and callable(getattr(outbox, "notify_identity_renewed", None)):
+            outbox.notify_identity_renewed()
+        elif outbox is not None and callable(getattr(outbox, "signal_wakeup", None)):
+            outbox.signal_wakeup()
         if hosted.refusal is not None:
             hosted.refusal = None
             self._components_changed()

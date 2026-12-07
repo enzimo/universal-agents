@@ -802,14 +802,17 @@ def _handle_report_received(ctx: LedgerEffectContext) -> WorkLedgerChanges:
 
 
 def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
-    """Update requester stand-in holder and liveness on ``task.claimed`` (11A.10)."""
+    """Update requester stand-in holder and liveness on ``task.claimed`` (11A.10, C18).
+
+    ``TaskClaimedBody`` carries ``claim_id``, ``task_id``, ``parent_task_id``, and ``recovered``;
+    the claiming worker identity comes from ``ctx.sender_agent_id`` (verified frame issuer).
+    Authoritative ``custody_token`` advancement arrives via ``ledger.fact(custody_confirmed)``.
+    """
 
     child_task_id = _str_opt(ctx.body.get("task_id")) or ""
     parent_task_id = ctx.task_id if (ctx.task_id and ctx.task_id != child_task_id) else None
-    holder = _str_opt(ctx.body.get("holder")) or ctx.sender_agent_id or ""
+    holder = ctx.sender_agent_id or _str_opt(ctx.body.get("holder")) or ""
     claim_id = _str_opt(ctx.body.get("claim_id")) or ""
-    raw_tok = ctx.body.get("custody_token")
-    token = int(raw_tok) if isinstance(raw_tok, int) and not isinstance(raw_tok, bool) and raw_tok >= 1 else None
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     if child_task_id and holder:
         patch: dict[str, Any] = {
@@ -817,8 +820,6 @@ def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             "standin_state": "active",
             "unreachable_since": None,
         }
-        if token is not None:
-            patch["custody_token"] = token
         if ctx.now:
             patch["last_heard_at"] = ctx.now
         if claim_id:
@@ -830,7 +831,6 @@ def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 record_id=child_task_id,
                 state=None,
                 metadata_patch=patch,
-                monotonic_int_field="custody_token" if token is not None else None,
                 now=ctx.now,
             ),
         )

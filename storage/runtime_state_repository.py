@@ -414,6 +414,7 @@ class RuntimeStateRepository(Protocol):
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> list[WorkLedgerLabelRow]: ...
 
     def list_work_ledger_waits(
@@ -3404,6 +3405,7 @@ class _RelationalRuntimeStateRepository:
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> list[WorkLedgerLabelRow]:
         with self._connect() as conn:
             return list_ledger_labels_on_conn(
@@ -3414,6 +3416,7 @@ class _RelationalRuntimeStateRepository:
                 task_id=task_id,
                 label_kind=label_kind,
                 open_only=open_only,
+                include_closed_with_pending_wakes=include_closed_with_pending_wakes,
             )
 
     def list_work_ledger_waits(

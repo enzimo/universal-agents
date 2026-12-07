@@ -7688,61 +7688,23 @@ async def dispatch_agent_protocol1_outbound(
                 if isinstance(root_stmt, str) and root_stmt.strip():
                     propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
                     propagated_intent_text = normalize_intent_text(root_stmt)
-        resolved_deadline_at: Optional[datetime | str] = deadline_at
-        resolved_deadline_rule: Optional[str] = deadline_rule
-        resolved_expected_offline: Optional[datetime | str] = expected_offline_until
-        if content.parent_task_id:
-            standin_ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
-            if standin_ledger is not None:
-                try:
-                    if (
-                        resolved_deadline_at is None
-                        or resolved_deadline_rule is None
-                        or resolved_expected_offline is None
-                    ):
-                        existing_sub = await asyncio.to_thread(
-                            standin_ledger.get_label_by_record_id,
-                            label_kind="subtask",
-                            record_id=content.task_id,
-                            task_id=content.parent_task_id,
-                        )
-                        if existing_sub is not None:
-                            s_meta = existing_sub.metadata or {}
-                            if resolved_deadline_at is None and s_meta.get("deadline_at"):
-                                resolved_deadline_at = str(s_meta["deadline_at"])
-                            if resolved_deadline_rule is None and s_meta.get("deadline_rule"):
-                                resolved_deadline_rule = str(s_meta["deadline_rule"])
-                            if resolved_expected_offline is None and s_meta.get("expected_offline_until"):
-                                resolved_expected_offline = str(s_meta["expected_offline_until"])
-                    # C11: Inherit or clamp against parent task's WorkLedger deadline so a subtask
-                    # never outlives its parent's deadline even when sent outside the turn-action outbox.
-                    parent_row = await asyncio.to_thread(
-                        standin_ledger.get_task, content.parent_task_id
-                    )
-                    if parent_row is not None and parent_row.deadline_at:
-                        from custom_agents.work_ledger import _parse_utc_opt
+        from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
+        from custom_agents.work_ledger import resolve_delegation_deadline
 
-                        parent_dl_dt = _parse_utc_opt(parent_row.deadline_at)
-                        child_dl_dt = _parse_utc_opt(resolved_deadline_at)
-                        if resolved_deadline_at is None:
-                            resolved_deadline_at = parent_row.deadline_at
-                            if resolved_deadline_rule is None and parent_row.deadline_rule:
-                                resolved_deadline_rule = parent_row.deadline_rule
-                        elif parent_dl_dt is not None and child_dl_dt is not None and child_dl_dt > parent_dl_dt:
-                            resolved_deadline_at = parent_row.deadline_at
-                except Exception as exc:  # noqa: BLE001
-                    _LOGGER.warning(
-                        "[%s] Failed to read stand-in or parent deadline metadata before delegation send. "
-                        "event=standin_deadline_lookup_failed task_id=%s subtask_id=%s error=%s",
-                        getattr(agent, "id", "-"),
-                        content.parent_task_id,
-                        content.task_id,
-                        exc,
-                    )
-        if resolved_deadline_at is not None and not resolved_deadline_rule:
-            from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
-
-            _, _, resolved_deadline_rule = resolve_cutoff_waiting_settings(agent)
+        _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(agent)
+        standin_ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+        resolved_deadline_at, resolved_deadline_rule, resolved_expected_offline = await asyncio.to_thread(
+            resolve_delegation_deadline,
+            standin_ledger,
+            parent_task_id=content.parent_task_id,
+            subtask_id=content.task_id,
+            deadline_at=deadline_at,
+            deadline_rule=deadline_rule,
+            expected_offline_until=expected_offline_until,
+            default_deadline_rule=default_cutoff_rule,
+            read_existing_standin=True,
+            logger=_LOGGER,
+        )
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
