@@ -8977,27 +8977,23 @@ guidance (including live Strands interrupt answers) now travel exclusively as si
 `svc.team` commands (`tasks.progress`, `tasks.probe`, `tasks.steer`) handled by
 `team_services` (`team_services.tasks`, `team_services.person_steering`); clarifying-question
 answers travel over `task.answer`, while `tasks.probe` checks whether the question's parent
-task is still open. For `tasks.steer`,
-`team_services` authorizes the person, checks mid-turn steering and `UA1_BLOBS` attachment
-ownership, durably stores the guidance before replying `accepted`, and queues a signed
-protocol 1 `task.steer` frame to the lead's control queue (`work.control.<lead>`). The lead
-either routes a waiting live Strands interrupt answer to its interrupted turn or applies the
-guidance and forwards signed protocol 1 `task.steer` frames (`action.type='guidance'`,
-`source='person_as_is'`) to each active delegated subtask holder on `work.control.<holder>`
-(Phase 3 Step 7b); a subtask no worker has taken yet gets none. The holder of each subtask
-comes from team-wide task custody first, then the parent's delegated-task records looked up
-by team and parent, then, for a subtask asked of an agent by name, the team's directory
-(`delegated_work_runtime.current_holders`): custody names the worker before its claim reaches
-the lead and after a takeover whose claim is not recorded yet, and records looked up by parent
-are found after the lead restarted with a new id. Each forwarded copy's `steer_id` is
-deterministic (`deterministic_steer_id(...)`), so redeliveries are idempotent: NATS drops a
-repeat within its duplicate window and the worker ignores a key it saved in its protocol 1
-replay ledger. When forwarding to a subtask holder fails, the lead logs the failure
-(`event=task_steering_forward_failed`, `event=delegated_task_holders_unreadable`) without
-stopping the others and defers the control-queue delivery (`DeferDelivery`) up to
-`GUIDANCE_PASS_ON_ATTEMPTS` (4) attempts before logging
-`event=task_steering_forward_abandoned`; its own task applies the guidance either way. The
-skill hint is no longer a message type.
+task is still open. For `tasks.steer`, `team_services` (`team_services.person_steering`) authorizes the person,
+checks mid-turn steering and `UA1_BLOBS` attachment ownership, durably persists a
+`team_services_steering_sessions` row before replying `accepted`, and enforces intent-driven
+steering (Phase 4 Step 5, 11A.4, A6): instead of blindly auto-forwarding raw person text from
+the lead to every worker (the 0.9.5 `_forward_proactive_guidance_to_pending_subtasks` bypass
+is deleted), `team_services` sends signed `task.steer(action.type="hold")` frames to reachable
+active subtask holders (unless a subtask has the standing `forward_steering_to_holders` rule,
+which forwards directly as `person_as_is`), marks offline/cut-off holders unreachable,
+collects worker `task.account` (`immediate` and `safe_point`) reports during
+`steering_account_wait_seconds` (15s default), and then wakes the lead with a priority
+steering turn. The lead reviews the code-built fenced context, optionally updates the shared
+request intent via `set_intent` (`intent.set`), and decides per held subtask via
+`decide_steering` (`steering.decide`: tailored `guidance`, `person_as_is`, `release`, `stop`,
+or one `extend_hold` per session). If the hold expires (`steering_hold_seconds`, 300s default)
+before the lead decides, `team_services` delivers `task.steer(guidance, source="person_after_timeout")`
+to still-held workers, emits `ledger.fact(hold_timed_out)` to the lead, and reports `timed_out`
+in `tasks.progress.reply.steering`. The skill hint is no longer a message type.
 
 Agents now find each other only through the records, which only an agent holding a session
 has, so a run with several agents needs the launcher (`docker/launch_headless.py`, which
@@ -9483,8 +9479,7 @@ frames, and adds zero-turn fixed-message reminders:
 - **Bounded `decisions_ahead` standing delegation rules (`team_services.decisions_ahead`, `team_services.custody`):**
   On delegation, the TeamLead may attach at most 8 bounded standing rules (`MAX_DECISIONS_AHEAD`)
   drawn from `VALID_DECISION_AHEAD_KINDS` (`forward_result_to_person`,
-  `forward_progress_to_person`, and `forward_steering_to_holders`, where
-  `forward_steering_to_holders` is persisted in Step 4 for Step 5) stored on
+  `forward_progress_to_person`, and `forward_steering_to_holders`) stored on
   `team_services_task_custody.decisions_ahead_json`. When the worker's matching frame arrives at
   `team_services`, trusted code evaluates the rule without waking the lead:
   `forward_result_to_person` / `forward_progress_to_person` forwards directly to the root
@@ -9530,3 +9525,63 @@ frames, and adds zero-turn fixed-message reminders:
   and `tests/test_live_phase4_step4_mediation_and_access.py` exercises all four end-to-end
   flows against a live operator-mode `nats-server v2.15.3` with `OBJ_UA1_BLOBS` and real
   `ua-cedar-authorizer`.
+
+### Phase 4 Step 5: Intent-Driven Steering (11A.4, A6, B4, CG-1)
+
+- **Settings & storage (`runtime_settings`, `team_transfer.settings` v27, `storage.team_steering_sql`, `storage.team_custody_repository`):**
+  Three bounded team steering timers are configured per team (and transferred in settings
+  version 27): `steering_account_wait_seconds` (default 15s, 1–120s, strictly less than
+  `steering_hold_seconds`), `steering_hold_seconds` (default 300s, 2–3600s), and
+  `steering_hold_margin_seconds` (default 30s, 1–600s). Three durable SQLite/PostgreSQL tables
+  (`team_services_steering_sessions`, `team_services_steering_targets`, and
+  `team_services_request_intent`) store open/closed steering sessions, per-subtask hold/account
+  snapshots, and versioned shared request intent so holds survive lead and `team_services`
+  restarts (B4).
+- **Hold, account collection, and `svc.team` decision controls (`team_services.person_steering`, `team_services.steering_decisions`, `team_services.tasks`):**
+  On `tasks.steer`, `PersonSteeringService` holds reachable active subtask holders via signed
+  `task.steer(action.type="hold")`, directly forwards `person_as_is` for subtasks carrying
+  `decisions_ahead: forward_steering_to_holders`, and marks unreachable/offline holders without
+  holding them. `TeamCustodyService.handle_task_account` ingests `task.account` (`immediate`
+  and `safe_point`) frames copy-first from `work.team`, waking the lead early once every
+  reachable held worker reaches a safe point (or when `account_wait_until` elapses).
+  `SteeringDecisionService` handles `steering.decide` (validating complete coverage of held
+  subtasks, atomic `decided` per-subtask `guidance` / `person_as_is` / `release` / `stop`, and
+  single `extend_hold` per session refreshing worker holds per CG-1) and `intent.set`
+  (optimistic `seen_version` concurrency from implicit v0, capping intent text at 2000 chars,
+  broadcasting `ledger.fact(intent_changed)` to lead and active workers, and updating
+  `UA1_TEAM_VIEW_<team>`). `tasks.progress` returns `reply.steering` (`state`, `held`,
+  `reached`, `total`) rendered in plain language by
+  `assistant_gateway.application.task_progress.GatewayTaskProgressService`.
+- **Worker safe-point hold (`custom_agents.worker_steering_hold`, `custom_agents.protocol1_control_work`):**
+  `WorkerHoldRegistry` and `WorkerSteeringHoldPlugin` (`BeforeToolCallEvent` order `-100.0`,
+  ahead of `AccessDecisionHook` order `+inf`) cancel outward/non-local tool calls while a
+  subtask is held without spending one-time Cedar grants, let in-flight tools finish, emit
+  `task.account(immediate)` and `task.account(safe_point)` (with trailing flush if a hold
+  arrives mid-commit), pause before committing turn decisions, rebuild active holds and closed
+  sessions across restarts, and continue local-only work if the worker's local hold margin
+  expires without word from `team_services`. Outbound `task.progress(steering_seen=...)`
+  confirms delivery back to `team_services`.
+- **Priority lead steering turn, intent propagation, and stale-intent flagging (`custom_agents.lead_steering_context`, `custom_agents.lead_steering_runtime`, `custom_agents.lead_steering_controls`, `custom_tools.providers.steering`, `custom_agents.work_ledger_effects`, `custom_agents.work_ledger_digest`):**
+  `LeadSteeringTurnCoordinator` promotes the steered root task to the front of its queue inside
+  `TaskOperationRuntime` (and after host turn settlement if a turn was running) and enforces
+  at most one follow-up turn if a steering turn ends undecided (C10); B4 restart recovery
+  re-queues open `with_lead` roots during `_transition_recovered_tasks`. `build_lead_steering_context`
+  assembles a sanitized, content-fenced steering review showing all open sessions, current
+  intent, subtask instructions/accounts, unreachable workers, and allowed choices for the
+  lead-only `fn:steering` Strands tools (`decide_steering`, `set_intent`). Delegated
+  `task.request` frames carry `work.intent`, persisted atomically into `WorkLedger` and
+  `ThreadRecordStore` (without adding fields to `Task`/`MessageMeta`/`ScheduledMessage`) and
+  rendered fenced in worker prompts; `ledger.fact(intent_changed)` updates every local task
+  row for `root_task_id` via monotonic SQL (`WorkLedgerIntentUpdate` +
+  `ThreadIntentVersionUpdate`). Outbound `task.result` frames tag `intent_version` and
+  `steering_seen`, and lead `WorkLedger` + `Your Work` digest flag stale-intent subtask results
+  (`result_intent_version < request_intent_version`). The 0.9.5 blind proactive-guidance
+  auto-forwarding bypass (`_forward_proactive_guidance_to_pending_subtasks`) is deleted (A6).
+- **Verification:** `tests/test_phase4_steering_settings.py`,
+  `tests/test_phase4_steering_storage.py`, `tests/test_phase4_steering_hold_service.py` (A1),
+  `tests/test_phase4_steering_decide_and_intent.py` (A2), `tests/test_phase4_steering_codecs.py`,
+  `tests/test_phase4_worker_steering_hold_unit.py`,
+  `tests/test_phase4_worker_steering_hold.py` (A3),
+  `tests/test_phase4_lead_steering_controls_and_context.py`,
+  `tests/test_phase4_lead_steering_turn_and_intent.py` (A4), and
+  `tests/test_live_phase4_step5_intent_steering.py` (A5, live operator-mode NATS 2.15.3).

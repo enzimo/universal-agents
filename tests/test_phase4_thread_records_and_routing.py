@@ -1362,9 +1362,9 @@ def test_allowed_topologies_config_validation_projection_and_operator_only(tmp_p
 
 
 def test_settings_section_v26_upgrades_v25_exports_and_preserves_allowed_topologies() -> None:
-    """C09: SettingsSection v26 registers v25 -> v26 upgrade so v25 exports import with default allowed_topologies."""
+    """C09: SettingsSection registers v25 -> current upgrade so v25 exports import with default allowed_topologies."""
 
-    assert SettingsSection.schema_version == 26
+    assert SettingsSection.schema_version >= 26
     doc_v25 = SectionDocumentV1(
         section="settings",
         schema_version=25,

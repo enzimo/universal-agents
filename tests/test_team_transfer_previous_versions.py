@@ -70,9 +70,10 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # for 22 taking the 5 GB default for gateway.storage_warnings.team_step_gb,
         # for 23 taking defaults for agent.memory.review.fact_summary_min_chars/max_chars,
         # for 24 dropping retired transport.nats_user/nats_password/credentials_file,
-        # and for 25 taking the default ['hub_and_spoke'] for agent.allowed_topologies.
+        # for 25 taking the default ['hub_and_spoke'] for agent.allowed_topologies,
+        # and for 26 taking defaults for team steering hold timers (15/300/30).
         if name == "settings":
-            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25))
+            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26))
         # Access version 4 has a real export/import case in test_team_transfer_access.
         if name == "access":
             allowed.add(4)
@@ -187,7 +188,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25 and 26.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26 and 27.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),

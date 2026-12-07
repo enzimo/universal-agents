@@ -1027,4 +1027,13 @@ OPERATOR_ONLY_RUNTIME_SETTINGS: dict[str, str] = {
     "agent.allowed_topologies": (
         "Team communication topologies govern which agents may talk to whom; only the operator changes them."
     ),
+    "agent.steering_account_wait_seconds": (
+        "Team steering account-wait timeout governs when the lead steering turn begins; only the operator changes it."
+    ),
+    "agent.steering_hold_seconds": (
+        "Team steering hold timeout governs when held workers release automatically; only the operator changes it."
+    ),
+    "agent.steering_hold_margin_seconds": (
+        "Team steering hold margin governs held workers' local fallback deadline; only the operator changes it."
+    ),
 }

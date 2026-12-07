@@ -39,7 +39,10 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # wait (fn:wait) and long_wait (fn:long_wait) were added on 2026-11-26.
     # read_memory_facts (fn:memory_read) was added for compact memory hydration lookup (2026-12-02).
     # send_message was removed from fn:communication in Phase 4 Step 2 (2026-12-06).
-    assert len(ALL_PROVIDER_TOOLS) == 185
+    # inspect_work_ledger (fn:work_ledger) was added in Phase 4 Step 3,
+    # withdraw_access_request (fn:access) in Phase 4 Step 4, and
+    # decide_steering + set_intent (fn:steering) in Phase 4 Step 5.
+    assert len(ALL_PROVIDER_TOOLS) == 189
 
 
 def test_provider_rejects_module_with_multiple_operations():

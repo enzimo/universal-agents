@@ -36,6 +36,13 @@ INTERRUPT_WAITS_ON_REQUESTER_KEY = "waits_on_requester"
 INTERRUPT_RESUMED_EVENT = "task_steering_interrupt_resumed"
 INTERRUPT_RESPONSE_RECOVERY_EVENT = "task_steering_interrupt_response_recovery"
 ANSWER_TAKEN_EVENTS = frozenset({INTERRUPT_RESUMED_EVENT, INTERRUPT_RESPONSE_RECOVERY_EVENT})
+GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
+GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
+GUIDANCE_TAKEN_EVENTS = frozenset({GUIDANCE_ACCEPTED_EVENT, GUIDANCE_APPLIED_EVENT})
+STEERING_HOLD_APPLIED_EVENT = "task_steering_hold_applied"
+STEERING_RELEASE_APPLIED_EVENT = "task_steering_release_applied"
+STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT = "task_steering_hold_timed_out_locally"
+SYNTHETIC_REFUSAL_CLEAR_REASON = "guidance_cleared_hold_before_refusal"
 
 # A running state means a turn runs or is about to (``TaskManager.is_executing_state``;
 # ``tests/test_task_wait_reasons.py`` keeps them equal).
@@ -108,11 +115,18 @@ def saved_task_waits_on_requester(task: Mapping[str, Any]) -> bool:
 
 __all__ = [
     "ANSWER_TAKEN_EVENTS",
+    "GUIDANCE_ACCEPTED_EVENT",
+    "GUIDANCE_APPLIED_EVENT",
+    "GUIDANCE_TAKEN_EVENTS",
     "INTERRUPT_REQUEST_EVENT",
     "INTERRUPT_RESPONSE_RECOVERY_EVENT",
     "INTERRUPT_RESUMED_EVENT",
     "INTERRUPT_WAITS_ON_REQUESTER_KEY",
     "RUNNING_STATES",
+    "STEERING_HOLD_APPLIED_EVENT",
+    "STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT",
+    "STEERING_RELEASE_APPLIED_EVENT",
+    "SYNTHETIC_REFUSAL_CLEAR_REASON",
     "last_started_at",
     "saved_task_waits_on_requester",
     "waits_on_requester",

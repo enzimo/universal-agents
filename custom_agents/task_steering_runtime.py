@@ -85,6 +85,8 @@ from custom_agents.prompt_context_sanitization import render_replied_message_lin
 from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.requester_waits import (
     ANSWER_TAKEN_EVENTS,
+    GUIDANCE_ACCEPTED_EVENT,
+    GUIDANCE_APPLIED_EVENT,
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_RESPONSE_RECOVERY_EVENT,
     INTERRUPT_RESUMED_EVENT,
@@ -119,7 +121,11 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    MessageHeader,
+    MessageMeta,
+    SESSION_GUIDANCE_SOURCES,
+)
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
     ACCESS_REQUEST_IDS_KEY,
@@ -140,8 +146,6 @@ from custom_messages.enums import (
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
-GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
-GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
 # ``details`` key of an accepted guidance's history entry that holds the whole
 # ``TaskSteering`` (``_record_guidance_history``); restart rebuilds pending
 # guidance from it, and the upgrade notice reads the files releases before
@@ -294,7 +298,14 @@ def _discard_task_steering_memory(
         task_id, None
     )
     getattr(agent, "_consumed_task_steering_ids", {}).pop(task_id, None)
-    getattr(agent, "_guidance_pass_on_failures", {}).pop(task_id, None)
+    from custom_agents.worker_steering_hold import get_worker_hold_registry
+
+    # C28: Drop per-task steering hold state, closed-session markers, and sequence counters on terminalization.
+    get_worker_hold_registry(agent).clear_all_for_task(task_id)
+    # C37: Prune per-root lead steering coordinator state on terminalization so long-lived leads do not leak.
+    lead_coord = getattr(agent, "_lead_steering_coordinator", None)
+    if lead_coord is not None and callable(getattr(lead_coord, "clear_for_root", None)):
+        lead_coord.clear_for_root(task_id)
     if session is not None:
         # Its agent still holds the interrupt; no later turn may reuse it.
         session.strands.replace_before_next_turn = True
@@ -432,27 +443,6 @@ async def _record_guidance_history(
     return entry is not None
 
 
-# How many times the lead tries to pass on guidance it saved but could not pass on to every
-# worker holding a delegated subtask. The gateway keeps a thread's later messages behind a held
-# one (assistant_gateway.application.thread_guidance), so a forward that keeps failing must not
-# hold them back for the rest of the request. An attempt is each time the gateway sends the held
-# guidance again: on its 15-second retry timer, so at most about a minute, and sooner when the
-# person writes again in the thread or the gateway is woken (a request ended, the lead's record
-# changed). On the last attempt the lead answers accepted, names the subtasks it could not reach
-# and logs event=task_steering_forward_abandoned. Its own task applies the guidance either way.
-GUIDANCE_PASS_ON_ATTEMPTS = 4
-
-
-@dataclass(frozen=True)
-class GuidanceForwarding:
-    """What passing guidance on to the delegated subtasks did."""
-
-    forwarded: int = 0
-    # (subtask id, holder id) of each subtask it did not reach; the holder is None when the
-    # stores that name it could not be read.
-    failed: tuple[tuple[str, Optional[str]], ...] = ()
-
-
 async def send_task_steer(
     agent: Any,
     *,
@@ -482,23 +472,6 @@ async def send_task_steer(
         replied_message=replied_message,
         person_steering_id=person_steering_id,
     )
-
-
-async def _pending_delegated_subtasks(agent: Any, task_id: str) -> list[tuple[Any, Any]]:
-    """The task's unfinished subtasks that went to a worker type or an agent by name."""
-
-    get_pending_subtasks = getattr(agent.task_manager, "get_pending_subtasks", None)
-    if not callable(get_pending_subtasks):
-        return []
-    pending = []
-    for subtask_info in await agent.task_manager.operations_runtime.run(get_pending_subtasks, task_id) or []:
-        subtask = getattr(subtask_info, "task", None)
-        subtask_meta = getattr(subtask_info, "meta", None)
-        if subtask is None or not getattr(subtask, "task_id", None):
-            continue
-        if getattr(subtask_meta, "to_named_agent_type", None) or getattr(subtask_meta, "to_agent_name", None):
-            pending.append((subtask, subtask_meta))
-    return pending
 
 
 def _warn_files_kept_for_refused_message(
@@ -568,138 +541,6 @@ def _message_was_taken(task_info: Any, steering: TaskSteering) -> bool:
     return _answer_was_taken(task_info, steering.steering_id)
 
 
-async def _forward_proactive_guidance_to_pending_subtasks(
-    agent: Any,
-    task_id: str,
-    steering: TaskSteering,
-    msg_meta: Optional[MessageMeta] = None,
-) -> GuidanceForwarding:
-    """Pass the lead's guidance on to the workers holding the task's delegated subtasks via protocol 1 ``task.steer`` (A2).
-
-    Each goes to ``work.control.<holder>`` as a signed protocol 1 ``task.steer`` frame
-    (``action.type='guidance'``, ``source='person_as_is'``) with deterministic ``steer_id`` for
-    replay deduplication. The holder comes from team-wide task custody, then the parent's
-    delegated-task records (``delegated_work_runtime.current_holders``), and for a subtask asked
-    of an agent by name, last from the team's directory. A subtask no worker has taken yet gets
-    none. A holder whose frame could not be sent, or a subtask whose holder could not be read, is
-    reported back as failed with a warning; the others still get theirs.
-    """
-
-    pending = await _pending_delegated_subtasks(agent, task_id)
-    if not pending:
-        return GuidanceForwarding()
-
-    from custom_agents.delegated_work_runtime import current_holders
-    from custom_agents.protocol1_control_work import deterministic_steer_id
-
-    unreadable = False
-    try:
-        # The task lane copies its arguments; the agent goes in through partial.
-        holders = await agent.task_manager.operations_runtime.run(
-            partial(current_holders, agent), task_id, [subtask.task_id for subtask, _meta in pending]
-        )
-    except Exception as exc:
-        unreadable, holders = True, {}
-        agent._logger.warning(
-            "[%s] Could not read which workers hold the delegated subtasks; guidance goes only to subtasks asked "
-            "of an agent by name now, and to the rest when it is sent again. event=delegated_task_holders_unreadable "
-            "task_id=%s subtask_ids=%s error_type=%s",
-            agent.id, task_id, [subtask.task_id for subtask, _meta in pending], type(exc).__name__,
-        )
-    forwarded_count = 0
-    failed: list[tuple[str, Optional[str]]] = []
-    steering_key = steering.idempotency_key or steering.steering_id
-    forwarded_text = _forwarded_guidance_text(steering)
-    for subtask, subtask_meta in pending:
-        target_agent_name = getattr(subtask_meta, "to_agent_name", None)
-        holder_id = holders.get(subtask.task_id) or (
-            agent._agent_id_by_name.get(target_agent_name) if target_agent_name else None
-        )
-        if not holder_id:
-            if unreadable:
-                failed.append((subtask.task_id, None))
-            else:
-                agent._logger.info("[%s] No worker holds a delegated subtask yet; guidance is not passed on to it. "
-                                   "event=task_steering_forward_no_holder task_id=%s subtask_id=%s",
-                                   agent.id, task_id, subtask.task_id)
-            continue
-        steer_id = deterministic_steer_id(steering_key, task_id=subtask.task_id)
-        try:
-            await send_task_steer(
-                agent,
-                holder_agent_id=holder_id,
-                task_id=subtask.task_id,
-                steer_id=steer_id,
-                action_type="guidance",
-                guidance_source="person_as_is",
-                guidance_text=forwarded_text,
-                # Unvetted gateway attachments stay with the lead on this forward path (C06);
-                # verified UA1_BLOBS attachments are passed directly via send_task_steer.
-                attachments=(),
-                replied_message=steering.replied_message,
-                person_steering_id=steering.steering_id,
-            )
-        except Exception as exc:
-            failed.append((subtask.task_id, holder_id))
-            agent._logger.warning(
-                "[%s] Could not pass guidance on to the worker holding a delegated subtask; it is tried again when "
-                "the guidance is sent again. event=task_steering_forward_failed task_id=%s subtask_id=%s "
-                "holder_id=%s error_type=%s",
-                agent.id, task_id, subtask.task_id, holder_id, type(exc).__name__,
-            )
-            continue
-        forwarded_count += 1
-
-    if forwarded_count:
-        await agent.task_manager.operations_runtime.run(
-            agent.task_manager.append_history_entry,
-            task_id,
-            f"Forwarded mid-turn proactive steering to {forwarded_count} active delegated subtask(s).",
-            entry_type=TaskHistoryType.SUBTASK_EVENT,
-            importance=TaskHistoryImportance.HIGH,
-            details={
-                "event": "task_steering_forwarded_to_subtasks",
-                "steering_id": steering.steering_id,
-                "forwarded_count": forwarded_count,
-            },
-        )
-    return GuidanceForwarding(forwarded=forwarded_count, failed=tuple(failed))
-
-
-def _pass_on_failures(agent: Any, task_id: str) -> dict[str, int]:
-    """Failed pass-on attempts per guidance key for one task (dropped with its steering state)."""
-
-    if not hasattr(agent, "_guidance_pass_on_failures"):
-        agent._guidance_pass_on_failures = {}
-    return agent._guidance_pass_on_failures.setdefault(task_id, {})
-
-
-def _count_pass_on_attempts(agent: Any, task_id: str, steering: TaskSteering, result: GuidanceForwarding) -> int:
-    """How many sends of this guidance in a row failed to reach every holder; 0 when this one did.
-
-    Counted only while copies fail; a send that reaches every holder drops the count. At
-    ``GUIDANCE_PASS_ON_ATTEMPTS`` the lead gives up (logged) and the task applies it itself.
-    """
-
-    key = steering.idempotency_key or steering.steering_id
-    failures = _pass_on_failures(agent, task_id)
-    earlier = failures.pop(key, 0)
-    attempts = earlier + 1 if result.failed else 0
-    if 0 < attempts < GUIDANCE_PASS_ON_ATTEMPTS:
-        failures[key] = attempts
-    elif attempts:
-        agent._logger.warning(
-            "[%s] Gave up passing guidance on to delegated subtasks; the task applies it itself. "
-            "event=task_steering_forward_abandoned task_id=%s steering_key=%s attempts=%s subtask_ids=%s "
-            "holder_ids=%s",
-            agent.id, task_id, key, attempts, [subtask for subtask, _holder in result.failed],
-            [holder for _subtask, holder in result.failed],
-        )
-    if not failures:
-        agent._guidance_pass_on_failures.pop(task_id, None)
-    return attempts
-
-
 # Said in a restored guidance's block for files it carries that the task
 # cannot open: the lead took it before the update and it was saved before
 # files were recorded (``_guidance_file_lines``).
@@ -707,9 +548,6 @@ GUIDANCE_FILES_NOT_OPENABLE_LINE = (
     "{count} file(s) sent with this guidance were saved before files were recorded, so they cannot be opened; "
     "if the task needs them, ask the person to send them again."
 )
-# Added to the text of a guidance the lead sends on to its workers when files
-# came with it; the worker gets none of them (``_forwarded_guidance_text``).
-FORWARDED_GUIDANCE_FILES_LINE = "{count} file(s) came with this guidance; the team lead has them."
 
 
 @dataclass(frozen=True)
@@ -1077,6 +915,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         )
     # A resumed turn is a new turn: it gets its own stop for its commands.
     tool_stop = agent._set_active_execution_context(task_id)
+    shutdown_cancelled = False
     try:
         try:
             await agent.task_manager.operations_runtime.run(
@@ -1100,6 +939,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
             await settle_failed_turn(agent, task_id, task_info, _as_provider_timeout(exc))
             return None
     except asyncio.CancelledError:
+        shutdown_cancelled = True
         # Like a fresh turn (sdk.strands.turn): end the turn's tool work
         # wherever the stop landed, including while settling a failure.
         await stop_tool_calls(tool_stop, agent._logger, reason=TURN_CANCELLED_REASON)
@@ -1107,6 +947,10 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
     finally:
         agent._clear_active_execution_context()
         await agent._refresh_self_agent_state()
+        if not shutdown_cancelled:
+            from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
+
+            await maybe_run_post_steering_turn_check(agent, task_id, logger=agent._logger)
 
 
 def _as_provider_timeout(error: Exception) -> Exception:
@@ -1140,27 +984,48 @@ async def _call_until_guidance_read(
     caller, which asks for what it waits on.
     """
 
-    while True:
-        result = await invoke_with_tool_stop(
-            session.strands_agent,
-            prompt,
-            tool_stop=tool_stop,
-            invoke_kwargs=session.invoke_kwargs,
-            callback_handler=session.callback_handler,
-            logger=agent._logger,
-        )
-        if call_paused(result):
-            return result
-        guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
-        if not guidance:
-            return result
-        agent._logger.info(
-            "[%s] Calling the resumed turn's model again because guidance arrived before its decision was "
-            "carried out. event=task_steering_resumed_turn_guidance_rerun task_id=%s",
-            agent.id,
-            session.task_id,
-        )
-        prompt = late_guidance_instruction(guidance)
+    from custom_agents.worker_steering_hold import (
+        attach_hold_registry_to_task_manager,
+        wait_for_steering_hold_before_commit,
+    )
+
+    registry = attach_hold_registry_to_task_manager(agent)
+    registry.mark_turn_active(session.task_id)
+    try:
+        while True:
+            result = await invoke_with_tool_stop(
+                session.strands_agent,
+                prompt,
+                tool_stop=tool_stop,
+                invoke_kwargs=session.invoke_kwargs,
+                callback_handler=session.callback_handler,
+                logger=agent._logger,
+            )
+            if call_paused(result):
+                return result
+            hold_outcome = await wait_for_steering_hold_before_commit(
+                agent,
+                session.task_id,
+                poll_stop=tool_stop.is_requested,
+            )
+            if hold_outcome == "stopped":
+                # C29: Treat registry 'stopped' as authoritative so a concurrent task.stop
+                # never lets the resumed turn commit its pre-stop decision.
+                raise asyncio.CancelledError(
+                    f"Task {session.task_id} stopped while held for steering."
+                )
+            guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
+            if not guidance:
+                return result
+            agent._logger.info(
+                "[%s] Calling the resumed turn's model again because guidance arrived before its decision was "
+                "carried out. event=task_steering_resumed_turn_guidance_rerun task_id=%s",
+                agent.id,
+                session.task_id,
+            )
+            prompt = late_guidance_instruction(guidance)
+    finally:
+        registry.mark_turn_ended(session.task_id)
 
 
 async def _run_resumed_turn(
@@ -1586,13 +1451,26 @@ class RuntimeSteeringPlugin:
         # during a pause must not make the resumed call look new.
         resumed = self._paused_calls.start(event)
         agent = self.runtime_agent
+        # The task of the turn this tool call belongs to (runtime_context.task_work).
+        task_id = bound_task_id()
         if not mid_turn_steering_enabled(agent):
-            return
+            # C02: Even when mid-turn steering is disabled on a worker, session steering
+            # (from team_services hold/decision or timeout fallback) must still be delivered.
+            pending_items = (
+                (getattr(agent, "_pending_proactive_task_steering", None) or {}).get(task_id, ())
+                if task_id
+                else ()
+            )
+            has_session_steering = any(
+                getattr(item, "person_steering_id", None) is not None
+                or getattr(item, "guidance_source", None) in SESSION_GUIDANCE_SOURCES
+                for item in pending_items
+            )
+            if not has_session_steering:
+                return
         config = mid_turn_steering_config(agent)
         if not bool(config.get("apply_proactive_guidance_before_tools", True)):
             return
-        # The task of the turn this tool call belongs to (runtime_context.task_work).
-        task_id = bound_task_id()
         if resumed:
             _log_resumed_tool_call(agent, task_id, event)
             return
@@ -1646,15 +1524,6 @@ def _guidance_file_lines(item: TaskSteering, openable: frozenset[str]) -> list[s
     return lines
 
 
-def _forwarded_guidance_text(steering: TaskSteering) -> str:
-    """A guidance's text as the lead sends it on to its workers, saying how many files came with it."""
-
-    text = steering.guidance_text or ""
-    if not steering.attachments:
-        return text
-    return f"{text}\n\n{FORWARDED_GUIDANCE_FILES_LINE.format(count=len(steering.attachments))}"
-
-
 async def _guidance_block(
     agent: Any, task_id: Optional[str], guidance: List[TaskSteering], openable: frozenset[str]
 ) -> str:
@@ -1686,12 +1555,8 @@ async def _guidance_block(
     return "\n".join(lines)
 
 
-# -- a person's guidance from tasks.steer on the holder (Step 8 A3, C02) -------------
+# -- a person's guidance from tasks.steer on the holder (Step 8 A3, C02; Phase 4 Step 5 A6) ----
 
-PERSON_GUIDANCE_SOURCE = "person_as_is"
-# How long the holder waits before it takes a person's guidance again whose copies did not
-# reach every delegated subtask's worker: the gateway's held-guidance retry timer before Step 8.
-GUIDANCE_PASS_ON_RETRY_SECONDS = 15.0
 ProtocolFilesKeeper = Callable[..., Awaitable[list[UserTaskAttachment]]]
 
 
@@ -1790,12 +1655,10 @@ async def apply_person_task_steer(
       guidance when ``allow_restart_fallback`` allows, otherwise it is refused as stale.
       This works with mid-turn steering off, as before.
     - Any other guidance needs mid-turn steering on. Its files are kept first, then the
-      guidance is saved in the task's history and queued for the turn, and passed on to
-      the workers holding the task's delegated subtasks (``FORWARDED_GUIDANCE_FILES_LINE``
-      in place of the files). When a copy did not go out, the delivery is taken again in
-      ``GUIDANCE_PASS_ON_RETRY_SECONDS`` (``DeferDelivery``), up to
-      ``GUIDANCE_PASS_ON_ATTEMPTS`` times; the repeat finds the guidance saved and only
-      passes it on again, as the gateway's resend did.
+      guidance is saved in the task's history and queued for the lead's priority steering
+      turn. Delegated subtasks are never blindly auto-forwarded from here (Phase 4 Step 5 A6):
+      ``team_services`` holds active workers at a safe point and delivers per-subtask actions
+      only after the lead calls ``decide_steering`` (or on hold timeout / ``decisions_ahead``).
 
     Every refusal raises ``DeliveryRefused`` so the person is told (C03).
     """
@@ -1820,19 +1683,6 @@ async def apply_person_task_steer(
     ):
         return "duplicate_answer"
     if decoded.steer_id in saved_keys:
-        guidance = TaskSteering(
-            steering_id=decoded.steer_id,
-            steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-            target_task_id=task_id,
-            conversation_id=conversation_id,
-            guidance_text=text,
-            replied_message=decoded.replied_message,
-            status=TaskSteeringStatus.ACCEPTED,
-            idempotency_key=decoded.steer_id,
-        )
-        # Taken already: pass it on again with the files an earlier delivery kept.
-        kept = list(kept_message_files(task_info.task, decoded.steer_id))
-        await _pass_on_person_guidance(agent, task_id, guidance.model_copy(update={"attachments": kept}))
         return "duplicate_guidance"
     if answers_waiting_question(agent, task_info):
         answer = TaskSteering(
@@ -1894,23 +1744,7 @@ async def apply_person_task_steer(
         agent._pending_proactive_task_steering = pending
     pending.setdefault(task_id, []).append(accepted)
     schedule_pending_work(agent)
-    await _pass_on_person_guidance(agent, task_id, accepted)
     return "guidance_applied"
-
-
-async def _pass_on_person_guidance(agent: Any, task_id: str, steering: TaskSteering) -> None:
-    """Pass a person's guidance on to the delegated subtasks' workers; retry the delivery when a copy failed."""
-
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
-
-    result = await _forward_proactive_guidance_to_pending_subtasks(agent, task_id, steering)
-    attempts = _count_pass_on_attempts(agent, task_id, steering, result)
-    if 0 < attempts < GUIDANCE_PASS_ON_ATTEMPTS:
-        raise DeferDelivery(
-            delay_seconds=GUIDANCE_PASS_ON_RETRY_SECONDS,
-            reason="guidance_pass_on_failed",
-            progressive=False,
-        )
 
 
 def register_protocol1_steering_hooks() -> None:

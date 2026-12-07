@@ -1175,6 +1175,8 @@ class UniversalAgent(BaseModel):
     )
     _processed_task_steering_ids: set[str] = PrivateAttr(default_factory=set)
     _consumed_task_steering_ids: Dict[str, set[str]] = PrivateAttr(default_factory=dict)
+    _worker_hold_registry: Optional[Any] = PrivateAttr(default=None)
+    _lead_steering_coordinator: Optional[Any] = PrivateAttr(default=None)
     _runtime_repair_anomaly_counts: Dict[str, int] = PrivateAttr(default_factory=dict)
     _runtime_repair_anomalies: List[Dict[str, Any]] = PrivateAttr(default_factory=list)
     _runtime_repair_anomaly_limit: int = PrivateAttr(default=50)
@@ -5369,9 +5371,57 @@ class UniversalAgent(BaseModel):
                     ),
                     transform_result=self._transform_turn_result,
                     publish=self._publish_turn_outbound,
+                    mark_steering_turn_active=self._mark_steering_turn_active,
+                    mark_steering_turn_ended=self._mark_steering_turn_ended,
+                    is_steering_hold_timed_out_locally=self._is_steering_hold_timed_out_locally,
+                    wait_for_steering_hold_before_commit=self._wait_for_steering_hold_before_commit,
+                    build_lead_steering_context=self._build_lead_steering_context,
+                    build_worker_intent_context=self._build_worker_intent_context,
                 ),
             )
         return self._llm_turn_executor
+
+    def _mark_steering_turn_active(self, task_id: Optional[str]) -> None:
+        if not task_id:
+            return
+        from custom_agents.worker_steering_hold import attach_hold_registry_to_task_manager
+
+        attach_hold_registry_to_task_manager(self).mark_turn_active(task_id)
+
+    def _mark_steering_turn_ended(self, task_id: Optional[str]) -> None:
+        if not task_id:
+            return
+        from custom_agents.worker_steering_hold import mark_turn_ended_and_flush_safe_point
+
+        mark_turn_ended_and_flush_safe_point(self, task_id)
+
+    async def _build_lead_steering_context(self, task_id: Optional[str]) -> Optional[str]:
+        if not task_id or not self.is_team_lead:
+            return None
+        from custom_agents.lead_steering_runtime import build_turn_steering_instruction
+
+        return await build_turn_steering_instruction(self, task_id)
+
+    async def _build_worker_intent_context(self, task_id: Optional[str]) -> Optional[str]:
+        if not task_id or self.is_team_lead:
+            return None
+        from custom_agents.lead_steering_runtime import build_turn_worker_intent_instruction
+
+        return await build_turn_worker_intent_instruction(self, task_id)
+
+    def _is_steering_hold_timed_out_locally(self, task_id: Optional[str]) -> bool:
+        if not task_id:
+            return False
+        from custom_agents.worker_steering_hold import get_worker_hold_registry
+
+        return get_worker_hold_registry(self).is_timed_out_locally(task_id)
+
+    async def _wait_for_steering_hold_before_commit(
+        self, task_id: Optional[str], *, poll_stop: Optional[Callable[[], bool]] = None
+    ) -> str:
+        from custom_agents.worker_steering_hold import wait_for_steering_hold_before_commit
+
+        return await wait_for_steering_hold_before_commit(self, task_id, poll_stop=poll_stop)
 
     async def _publish_turn_outbound(self, **kwargs: Any) -> Optional[int]:
         from custom_agents.protocol1_work import send_agent_outbound

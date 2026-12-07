@@ -26,6 +26,13 @@ def is_awaiting_custody(manager: Any, task_id: str) -> bool:
     return bool(info is not None and getattr(info, "awaiting_custody", False))
 
 
+def is_steering_held(manager: Any, task_id: str) -> bool:
+    """Whether ``task_id`` is on an active worker steering hold (Phase 4 Step 5)."""
+
+    checker = getattr(manager, "_is_task_actively_steering_held", None)
+    return bool(callable(checker) and checker(task_id))
+
+
 def is_ready(manager: Any, task_id: str) -> bool:
     info = manager.get_task_info(task_id)
     return bool(
@@ -42,6 +49,35 @@ def remove_queue_entry(manager: Any, task_id: str) -> None:
     manager.task_state.task_queue = deque(
         item for item in manager.task_state.task_queue if item != task_id
     )
+
+
+def enqueue_priority_task(manager: Any, task_id: str) -> bool:
+    """Place ``task_id`` at the front of ``task_queue`` without duplicating it (Phase 4 Step 5, C39).
+
+    Delegates to ``manager.enqueue_task(task_id, front=True)`` whenever ``manager`` provides
+    it (including real ``TaskManager`` instances), keeping a single queue-mutation and
+    persistence path. For minimal test doubles without ``enqueue_task``, promotes directly
+    on ``task_state.task_queue`` with rollback on persistence failure.
+    """
+
+    enqueue_fn = getattr(manager, "enqueue_task", None)
+    if callable(enqueue_fn):
+        return bool(enqueue_fn(task_id, front=True))
+    if not is_ready(manager, task_id):
+        return False
+    queue = manager.task_state.task_queue
+    previous = deque(queue)
+    filtered = deque(item for item in queue if item != task_id)
+    filtered.appendleft(task_id)
+    manager.task_state.task_queue = filtered
+    try:
+        persist = getattr(manager, "_persist_runtime_state", None)
+        if callable(persist):
+            persist(task_id=task_id)
+    except Exception:
+        manager.task_state.task_queue = previous
+        raise
+    return True
 
 
 def reconcile_queue(manager: Any) -> None:
@@ -90,6 +126,7 @@ def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
             for index, task_id in enumerate(queue)
             if lane_for_task(manager, task_id) == lane
             and not is_awaiting_custody(manager, task_id)
+            and not is_steering_held(manager, task_id)
         ),
         None,
     )
@@ -114,7 +151,7 @@ def queued_parallel_lanes(manager: Any) -> list[str]:
     reconcile_queue(manager)
     lanes: list[str] = []
     for task_id in manager.task_state.task_queue:
-        if is_awaiting_custody(manager, task_id):
+        if is_awaiting_custody(manager, task_id) or is_steering_held(manager, task_id):
             continue
         lane = lane_for_task(manager, task_id)
         if lane != MAIN_LANE and lane not in lanes:

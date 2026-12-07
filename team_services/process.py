@@ -95,6 +95,7 @@ from team_services.scheduler import FixedMessageScheduleRunner, SCHEDULER_ADDRES
 from team_services.schedules import ScheduleInstallDefaults, ScheduleOperations, SystemScheduleCheck
 from team_services.person_standing import PersonStandingOperations
 from team_services.person_steering import PersonSteeringService
+from team_services.steering_decisions import SteeringDecisionService
 from team_services.task_activity import TaskActivityReader
 from team_services.tasks import MidTurnSteeringFor, TaskOperations, TeamTaskStopper
 from team_services.topics import TopicOperations
@@ -659,6 +660,22 @@ def team_operations(
             repository=custody_repo,
             outbox_fn=lambda: shared_outbox,
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            steering_account_wait_seconds=config.agent.steering_account_wait_seconds,
+            steering_hold_seconds=config.agent.steering_hold_seconds,
+            is_agent_reachable=team_view_writer.is_agent_reachable,
+            team_view=team_view_writer,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        custody_service.set_person_steering(person_steering)
+        families.append(person_steering.family())
+        steering_decisions = SteeringDecisionService(
+            team_id=team_id,
+            repository=custody_repo,
+            custody_service=custody_service,
+            person_steering=person_steering,
+            team_view=team_view_writer,
+            attachment_owned_by=blob_service.attachment_owned_by if blob_service is not None else None,
             clock=clock,
             logger=_LOGGER,
         )
@@ -743,6 +760,7 @@ def team_operations(
                 logger=_LOGGER,
             ),
             steering=person_steering,
+            steering_decisions=steering_decisions,
             mid_turn_steering_for=mid_turn_steering_settings(config),
             attachment_owned_by=blob_service.attachment_owned_by if blob_service is not None else None,
             lead_agent_type=config.manager.named_agent_type,

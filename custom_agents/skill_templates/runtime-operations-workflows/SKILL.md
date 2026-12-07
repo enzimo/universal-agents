@@ -1496,8 +1496,17 @@ returns straight to the worker without an extra lead turn, forward a finished
 subtask's answer and blob artifacts by short label (`forward_subtask`) without
 rewriting or re-uploading, or attach bounded `decisions_ahead` rules on
 delegation (`forward_result_to_person`, `forward_progress_to_person`, or
-`forward_steering_to_holders`, where `forward_steering_to_holders` is persisted
-for steering forwarding) when direct pass-through is appropriate.
+`forward_steering_to_holders` to forward person steering directly without a hold)
+when direct pass-through is appropriate.
+
+When a person sends mid-turn steering while delegated subtasks are active (without
+`forward_steering_to_holders`), `team_services` pauses reachable workers at a safe
+point, collects their `task.account` reports, and schedules a priority steering
+review turn for the TeamLead. During that review turn, update the shared request
+intent with `set_intent` if the overall goal changed, and resolve every held
+subtask via `decide_steering` (tailored `guidance`, `person_as_is`, `release`,
+`stop`, or one `extend_hold` per session) rather than sending one subtask's
+instructions to unrelated siblings.
 
 `notify_user` routes through opaque delivery references resolved by the gateway
 (never returning chat, channel, or account identifiers to agents) and defaults

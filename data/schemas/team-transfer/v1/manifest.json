@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "e03429fdbde6ddd2d70074ddebcbd1895b6cc9ac85e55e116aa9b0e9ab3f0df6"
+      "sha256": "bee1ec027858f308262e71ca81ec7f5bfde76a284e7678054cd1112dacde8a9d"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 26
+      "schema_version": 27
     },
     {
       "name": "operator_secrets",

@@ -514,6 +514,21 @@
         "schedule_workers": {
           "$ref": "#/$defs/ScheduleWorkersConfig"
         },
+        "steering_account_wait_seconds": {
+          "default": 15,
+          "title": "Steering Account Wait Seconds",
+          "type": "integer"
+        },
+        "steering_hold_margin_seconds": {
+          "default": 30,
+          "title": "Steering Hold Margin Seconds",
+          "type": "integer"
+        },
+        "steering_hold_seconds": {
+          "default": 300,
+          "title": "Steering Hold Seconds",
+          "type": "integer"
+        },
         "structured_output_failure_threshold": {
           "anyOf": [
             {

@@ -104,11 +104,42 @@ def _format_task_line(task: WorkLedgerTaskRow, *, is_current: bool, now_dt: date
     return prefix + " | ".join(parts)
 
 
+def _stale_intent_tag(
+    label_row: WorkLedgerLabelRow,
+    *,
+    task_intent_map: Optional[dict[str, int]] = None,
+) -> Optional[str]:
+    """Return a compact stale-intent marker when a subtask result predates current request intent (A4)."""
+
+    if label_row.label_kind != LABEL_KIND_SUBTASK:
+        return None
+    meta = label_row.metadata or {}
+    raw_res_iv = meta.get("result_intent_version")
+    res_iv = (
+        int(raw_res_iv)
+        if isinstance(raw_res_iv, int) and not isinstance(raw_res_iv, bool) and raw_res_iv >= 0
+        else None
+    )
+    req_iv = (task_intent_map or {}).get(label_row.task_id)
+    if req_iv is None:
+        raw_req_iv = meta.get("request_intent_version")
+        if isinstance(raw_req_iv, int) and not isinstance(raw_req_iv, bool) and raw_req_iv >= 0:
+            req_iv = int(raw_req_iv)
+    if res_iv is not None and req_iv is not None and res_iv < req_iv:
+        return f"STALE INTENT v{res_iv} < current v{req_iv}"
+    if bool(meta.get("stale_intent")):
+        if res_iv is not None and req_iv is not None:
+            return f"STALE INTENT v{res_iv} < current v{req_iv}"
+        return "STALE INTENT"
+    return None
+
+
 def _format_label_line(
     label_row: WorkLedgerLabelRow,
     *,
     task_label_map: dict[str, str],
     current_task_id: Optional[str],
+    task_intent_map: Optional[dict[str, int]] = None,
 ) -> str:
     prefix = ""
     if current_task_id and label_row.task_id != current_task_id:
@@ -116,6 +147,9 @@ def _format_label_line(
         if t_lbl:
             prefix = f"{t_lbl}."
     meta_bits: list[str] = [label_row.state]
+    stale_tag = _stale_intent_tag(label_row, task_intent_map=task_intent_map)
+    if stale_tag:
+        meta_bits.append(stale_tag)
     holder = label_row.metadata.get("holder")
     if isinstance(holder, str) and holder.strip():
         meta_bits.append(f"holder={holder.strip()}")
@@ -249,8 +283,10 @@ def build_work_ledger_digest(
     if current_task is not None:
         visible_task_ids.add(current_task.task_id)
     task_label_map: dict[str, str] = {t.task_id: t.label for t in open_tasks}
+    task_intent_map: dict[str, int] = {t.task_id: int(t.intent_version or 0) for t in open_tasks}
     if current_task is not None:
         task_label_map[current_task.task_id] = current_task.label
+        task_intent_map[current_task.task_id] = int(current_task.intent_version or 0)
 
     after_seq = current_task.digest_cursor_seq if current_task is not None else 0
     # C30: Query visible events directly in SQL (newest-first, reversed to chronological) so
@@ -270,6 +306,15 @@ def build_work_ledger_digest(
         for lbl in ledger.list_labels(open_only=True)
         if lbl.task_id in visible_task_ids
     ][:MAX_OPEN_LABELS]
+    stale_resolved_subtasks: list[WorkLedgerLabelRow] = []
+    if visible_task_ids:
+        all_subtask_labels = ledger.list_labels(label_kind=LABEL_KIND_SUBTASK, open_only=False)
+        for lbl in all_subtask_labels:
+            if lbl.task_id not in visible_task_ids or lbl.state == "open":
+                continue
+            if _stale_intent_tag(lbl, task_intent_map=task_intent_map) is not None:
+                stale_resolved_subtasks.append(lbl)
+        stale_resolved_subtasks = stale_resolved_subtasks[:4]
     open_waits = [
         w
         for w in ledger.list_waits(open_only=True)
@@ -286,6 +331,7 @@ def build_work_ledger_digest(
         current_task is None
         and not open_tasks
         and not open_labels
+        and not stale_resolved_subtasks
         and not open_waits
         and not scoped_events
         and not availability_lines
@@ -328,6 +374,19 @@ def build_work_ledger_digest(
                     lbl,
                     task_label_map=task_label_map,
                     current_task_id=current_task.task_id if current_task else effective_tid,
+                    task_intent_map=task_intent_map,
+                )
+            )
+
+    if stale_resolved_subtasks:
+        lines.append("Stale-intent subtask results (verify or re-run against current intent):")
+        for lbl in stale_resolved_subtasks:
+            lines.append(
+                _format_label_line(
+                    lbl,
+                    task_label_map=task_label_map,
+                    current_task_id=current_task.task_id if current_task else effective_tid,
+                    task_intent_map=task_intent_map,
                 )
             )
 

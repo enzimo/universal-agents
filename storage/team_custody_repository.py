@@ -63,6 +63,39 @@ from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import ensure_column
+from storage.team_steering_sql import (
+    IntentSetRefused,
+    RequestIntentRecord,
+    SteeringAccountIngestResult,
+    SteeringDecisionDispatch,
+    SteeringDecisionRefused,
+    SteeringExpiryBatch,
+    SteeringSessionPlan,
+    SteeringSessionRecord,
+    SteeringTargetRecord,
+    TEAM_REQUEST_INTENTS_TABLE,
+    TEAM_STEERING_SESSIONS_TABLE,
+    TEAM_STEERING_TARGETS_TABLE,
+    decide_steering_session_in_tx,
+    delete_person_steering_state_in_tx,
+    ensure_team_steering_schema,
+    expire_due_steering_holds_in_tx,
+    extend_steering_hold_in_tx,
+    insert_steering_session_in_tx,
+    purge_expired_steering_state_in_tx,
+    record_steering_account_in_tx,
+    record_steering_seen_in_tx,
+    select_active_hold_roots,
+    select_all_request_intent_versions,
+    select_latest_steering_session_for_root,
+    select_next_steering_deadlines,
+    select_open_steering_sessions_for_root,
+    select_request_intent,
+    select_steering_session,
+    select_steering_targets,
+    set_request_intent_in_tx,
+    trigger_due_account_waits_in_tx,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -468,6 +501,7 @@ class CustodyTransitionResult:
     refusal_reason: str = ""
     extra_records: tuple[TeamTaskCustodyRecord, ...] = ()
     extra_outbox_entries: tuple[DurableOutboxEntry, ...] = ()
+    steering_account_result: Optional[SteeringAccountIngestResult] = None
 
 
 @dataclass(frozen=True)
@@ -843,6 +877,7 @@ def ensure_team_custody_schema(conn: Any, dialect: SqlDialect) -> None:
         f"CREATE INDEX IF NOT EXISTS idx_{TEAM_PERSON_STEERS_TABLE}_person "
         f"ON {TEAM_PERSON_STEERS_TABLE}(team_id, person_ref)"
     )
+    ensure_team_steering_schema(conn, dialect)
     migrate_and_drop_legacy_runtime_custody(conn, dialect)
 
 
@@ -3268,6 +3303,14 @@ class TeamCustodyRepository:
         build_decision_ahead_progress_outbox: Optional[
             Callable[[TeamTaskCustodyRecord, TeamTaskCustodyRecord], Sequence[NewDurableOutboxEntry]]
         ] = None,
+        steering_seen: Optional[str] = None,
+        build_steering_seen_fact: Optional[
+            Callable[[TeamTaskCustodyRecord, TeamTaskCustodyRecord, str, str], Optional[NewDurableOutboxEntry]]
+        ] = None,
+        account_steer_id: Optional[str] = None,
+        account_stage_type: Optional[str] = None,
+        account_body: Optional[Mapping[str, Any]] = None,
+        build_lead_steer_outbox: Optional[Callable[[SteeringSessionRecord], NewDurableOutboxEntry]] = None,
     ) -> CustodyTransitionResult:
         """Enforce open-claim + holder + custody_token on ``task.progress`` / ``task.account`` copies."""
 
@@ -3276,44 +3319,57 @@ class TeamCustodyRepository:
 
         with self._connect() as conn:
             conn.begin_write()
-            prior_replay = self._existing_replay_status(conn, replay_admission)
-            if prior_replay is not None:
-                row = self._select_one(conn, team_id, task_id)
-                conn.commit()
-                return CustodyTransitionResult(False, row, None, prior_replay)
+            try:
+                prior_replay = self._existing_replay_status(conn, replay_admission)
+                if prior_replay is not None:
+                    row = self._select_one(conn, team_id, task_id)
+                    conn.commit()
+                    return CustodyTransitionResult(False, row, None, prior_replay)
 
-            row = self._select_one(conn, team_id, task_id, for_update=True)
-            if row is None:
-                conn.rollback()
-                return CustodyTransitionResult(
-                    False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
-                )
-            if row.is_terminal:
-                conn.rollback()
-                return CustodyTransitionResult(
-                    False,
-                    row,
-                    None,
-                    ReplayStatus.NEW,
-                    refusal_code="task_closed",
-                    refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
-                )
-            if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
-                conn.rollback()
-                return CustodyTransitionResult(
-                    False,
-                    row,
-                    None,
-                    ReplayStatus.NEW,
-                    refusal_code="not_holder",
-                    refusal_reason=(
-                        f"sender {sender_agent_id!r} is not active holder {row.holder_agent_id!r} "
-                        f"(state={row.state!r})"
-                    ),
-                )
-            if row.custody_token > 0:
-                if custody_token is None:
-                    if require_custody_token:
+                row = self._select_one(conn, team_id, task_id, for_update=True)
+                if row is None:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False, None, None, ReplayStatus.NEW, refusal_code="task_unknown", refusal_reason="task not found"
+                    )
+                if row.is_terminal:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="task_closed",
+                        refusal_reason=f"task {task_id!r} is already closed in state {row.state!r}",
+                    )
+                if row.state != STATE_CLAIMED or not sender_agent_id or row.holder_agent_id != sender_agent_id:
+                    conn.rollback()
+                    return CustodyTransitionResult(
+                        False,
+                        row,
+                        None,
+                        ReplayStatus.NEW,
+                        refusal_code="not_holder",
+                        refusal_reason=(
+                            f"sender {sender_agent_id!r} is not active holder {row.holder_agent_id!r} "
+                            f"(state={row.state!r})"
+                        ),
+                    )
+                if row.custody_token > 0:
+                    if custody_token is None:
+                        if require_custody_token:
+                            conn.rollback()
+                            return CustodyTransitionResult(
+                                False,
+                                row,
+                                None,
+                                ReplayStatus.NEW,
+                                refusal_code="stale_custody",
+                                refusal_reason=(
+                                    f"custody_token is required while current custody_token is {row.custody_token}"
+                                ),
+                            )
+                    elif int(custody_token) != row.custody_token:
                         conn.rollback()
                         return CustodyTransitionResult(
                             False,
@@ -3321,91 +3377,139 @@ class TeamCustodyRepository:
                             None,
                             ReplayStatus.NEW,
                             refusal_code="stale_custody",
-                            refusal_reason=(
-                                f"custody_token is required while current custody_token is {row.custody_token}"
-                            ),
+                            refusal_reason=f"custody_token {custody_token} does not match current {row.custody_token}",
                         )
-                elif int(custody_token) != row.custody_token:
-                    conn.rollback()
-                    return CustodyTransitionResult(
-                        False,
-                        row,
-                        None,
-                        ReplayStatus.NEW,
-                        refusal_code="stale_custody",
-                        refusal_reason=f"custody_token {custody_token} does not match current {row.custody_token}",
-                    )
-            if replay_admission is not None:
-                status = record_replay(conn, self.dialect, replay_admission)
-                if status is not ReplayStatus.NEW:
-                    conn.commit()
-                    return CustodyTransitionResult(False, row, None, status)
-            else:
-                status = ReplayStatus.NEW
-
-            mapped = _PROGRESS_FOR_TASK_PROGRESS.get(progress_state or "", progress_state or row.progress_state)
-            conn.execute(
-                f"""UPDATE {TEAM_CUSTODY_TABLE}
-                    SET progress_state = {p},
-                        team_view_sequence = team_view_sequence + 1,
-                        team_view_dirty = 1,
-                        updated_at = {p}
-                    WHERE team_id = {p} AND task_id = {p}""",
-                (mapped, now_text, team_id, task_id),
-            )
-            updated = self._select_one(conn, team_id, task_id)
-            extra_outbox_entries: list[DurableOutboxEntry] = []
-            # A3: Atomically enqueue pre-approved forward_progress_to_person person.notify +
-            # ledger.fact(decision_ahead_used) inside the same transaction while root is open.
-            if (
-                updated is not None
-                and updated.decisions_ahead_json
-                and build_decision_ahead_progress_outbox is not None
-                and any(d.get("kind") == "forward_progress_to_person" for d in updated.decisions_ahead)
-            ):
-                is_delegated_subtask = (
-                    updated.parent_task_id is not None and updated.root_task_id != updated.task_id
-                )
-                is_scheduled_run_root = (
-                    updated.origin == "schedule_run" and updated.root_task_id == updated.task_id
-                )
-                if is_delegated_subtask:
-                    target_root = self._select_one(conn, team_id, updated.root_task_id)
-                    can_forward_progress = (
-                        target_root is not None
-                        and target_root.is_open
-                        and target_root.stop_requested_at is None
-                        and not target_root.request_paused
-                        and target_root.requester_target == "edge"
-                        and bool(target_root.requester_id)
-                        and bool(target_root.delivery_ref)
-                    )
-                elif is_scheduled_run_root:
-                    # C35: Never duplicate progress for edge-replying schedule runs; forward only
-                    # lead-reporting schedule runs (requester_target == 'agent').
-                    target_root = updated
-                    can_forward_progress = (
-                        target_root.is_open
-                        and target_root.stop_requested_at is None
-                        and not target_root.request_paused
-                        and target_root.requester_target == "agent"
-                        and bool(target_root.requester_id)
-                        and bool(target_root.delivery_ref)
-                    )
+                if replay_admission is not None:
+                    status = record_replay(conn, self.dialect, replay_admission)
+                    if status is not ReplayStatus.NEW:
+                        conn.commit()
+                        return CustodyTransitionResult(False, row, None, status)
                 else:
-                    target_root = None
-                    can_forward_progress = False
-                if can_forward_progress and target_root is not None:
-                    progress_specs = tuple(build_decision_ahead_progress_outbox(updated, target_root))
-                    for spec in progress_specs:
-                        extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
-            conn.commit()
+                    status = ReplayStatus.NEW
+
+                mapped = _PROGRESS_FOR_TASK_PROGRESS.get(progress_state or "", progress_state or row.progress_state)
+                conn.execute(
+                    f"""UPDATE {TEAM_CUSTODY_TABLE}
+                        SET progress_state = {p},
+                            team_view_sequence = team_view_sequence + 1,
+                            team_view_dirty = 1,
+                            updated_at = {p}
+                        WHERE team_id = {p} AND task_id = {p}""",
+                    (mapped, now_text, team_id, task_id),
+                )
+                updated = self._select_one(conn, team_id, task_id)
+                extra_outbox_entries: list[DurableOutboxEntry] = []
+                steering_account_result: Optional[SteeringAccountIngestResult] = None
+                # A3: Atomically enqueue pre-approved forward_progress_to_person person.notify +
+                # ledger.fact(decision_ahead_used) inside the same transaction while root is open.
+                if (
+                    updated is not None
+                    and updated.decisions_ahead_json
+                    and build_decision_ahead_progress_outbox is not None
+                    and any(d.get("kind") == "forward_progress_to_person" for d in updated.decisions_ahead)
+                ):
+                    is_delegated_subtask = (
+                        updated.parent_task_id is not None and updated.root_task_id != updated.task_id
+                    )
+                    is_scheduled_run_root = (
+                        updated.origin == "schedule_run" and updated.root_task_id == updated.task_id
+                    )
+                    if is_delegated_subtask:
+                        target_root = self._select_one(conn, team_id, updated.root_task_id)
+                        can_forward_progress = (
+                            target_root is not None
+                            and target_root.is_open
+                            and target_root.stop_requested_at is None
+                            and not target_root.request_paused
+                            and target_root.requester_target == "edge"
+                            and bool(target_root.requester_id)
+                            and bool(target_root.delivery_ref)
+                        )
+                    elif is_scheduled_run_root:
+                        # C35: Never duplicate progress for edge-replying schedule runs; forward only
+                        # lead-reporting schedule runs (requester_target == 'agent').
+                        target_root = updated
+                        can_forward_progress = (
+                            target_root.is_open
+                            and target_root.stop_requested_at is None
+                            and not target_root.request_paused
+                            and target_root.requester_target == "agent"
+                            and bool(target_root.requester_id)
+                            and bool(target_root.delivery_ref)
+                        )
+                    else:
+                        target_root = None
+                        can_forward_progress = False
+                    if can_forward_progress and target_root is not None:
+                        progress_specs = tuple(build_decision_ahead_progress_outbox(updated, target_root))
+                        for spec in progress_specs:
+                            extra_outbox_entries.append(insert_outbox_entry_in_tx(conn, self.dialect, spec))
+                if updated is not None and steering_seen and sender_agent_id:
+                    root_for_seen = (
+                        updated
+                        if updated.task_id == updated.root_task_id
+                        else self._select_one(conn, team_id, updated.root_task_id)
+                    )
+
+                    def _build_seen_fact(steer_id_val: str, holder_id_val: str) -> Optional[NewDurableOutboxEntry]:
+                        if build_steering_seen_fact is None or root_for_seen is None:
+                            return None
+                        return build_steering_seen_fact(updated, root_for_seen, steer_id_val, holder_id_val)
+
+                    seen_entries = record_steering_seen_in_tx(
+                        conn,
+                        self.dialect,
+                        team_id=team_id,
+                        task_id=updated.task_id,
+                        root_task_id=updated.root_task_id,
+                        steering_seen=steering_seen,
+                        sender_agent_id=sender_agent_id,
+                        now=now,
+                        build_steering_seen_fact=_build_seen_fact,
+                    )
+                    extra_outbox_entries.extend(seen_entries)
+                # C18: Record task.account into the steering session inside the same transaction as
+                # the custody paused update + replay ledger (follows C14 lock order: custody -> session -> targets).
+                if (
+                    updated is not None
+                    and account_steer_id
+                    and account_stage_type
+                    and account_body is not None
+                    and build_lead_steer_outbox is not None
+                ):
+                    def _is_task_open(tx_conn: Any, tid: str) -> bool:
+                        rec = self._select_one(tx_conn, team_id, tid)
+                        return rec is not None and rec.is_open and not rec.stop_requested
+
+                    steering_account_result = record_steering_account_in_tx(
+                        conn,
+                        self.dialect,
+                        team_id=team_id,
+                        task_id=updated.task_id,
+                        steer_id=account_steer_id,
+                        stage_type=account_stage_type,
+                        account_body=account_body,
+                        now=now,
+                        is_task_open=_is_task_open,
+                        build_lead_steer_outbox=build_lead_steer_outbox,
+                        record_person_steer_message=self._update_person_steer_message_on_conn,
+                    )
+                    if (
+                        steering_account_result.lead_triggered
+                        and steering_account_result.lead_outbox_entry is not None
+                    ):
+                        extra_outbox_entries.append(steering_account_result.lead_outbox_entry)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
             return CustodyTransitionResult(
                 True,
                 updated,
                 None,
                 status,
                 extra_outbox_entries=tuple(extra_outbox_entries),
+                steering_account_result=steering_account_result,
             )
 
     def mark_delivery_receipt(
@@ -3694,6 +3798,7 @@ class TeamCustodyRepository:
                 f"DELETE FROM {TEAM_PERSON_STEERS_TABLE} WHERE team_id = {p} AND person_ref = {p}",
                 (team_id, person_ref),
             )
+            delete_person_steering_state_in_tx(conn, self.dialect, team_id=team_id, person_ref=person_ref)
             conn.commit()
         return results
 
@@ -3882,74 +3987,6 @@ class TeamCustodyRepository:
         )
 
     # -- Person guidance (tasks.steer, Step 8 A3 / C03) -----------------------------
-
-    def accept_person_steer(
-        self,
-        *,
-        team_id: str,
-        task_id: str,
-        steer_id: str,
-        expected_holder_agent_id: str,
-        person_ref: Optional[str],
-        text_excerpt: str,
-        command_outcome: CommandOutcome,
-        now: datetime,
-        build_steer_outbox: Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry],
-    ) -> tuple[dict[str, Any], DurableOutboxEntry]:
-        """Store the guidance's outcome, its record and its signed ``task.steer`` in one transaction.
-
-        The guidance is accepted only while ``expected_holder_agent_id`` still holds the open
-        task, the holder the caller checked (its agent type's ``mid_turn_steering`` setting):
-        a repeat answers from the stored outcome (``OutcomeAlreadyStored``), a closed task
-        raises ``PersonSteerRefused("request_finished")`` and a task with no holder, or a new
-        one, raises ``PersonSteerRefused("not_started")`` so the sender retries and the new
-        holder is checked. Either refusal stores and sends nothing.
-        """
-
-        p = self.dialect.bind
-        now_text = _iso_utc(now)
-        with self._connect() as conn:
-            conn.begin_write()
-            try:
-                # Lock the custody row FIRST so concurrent PostgreSQL retries on the same
-                # task serialize before checking stored outcomes (CON-6).
-                row = self._select_one(conn, team_id, task_id, for_update=True)
-                command_outcome.raise_if_stored(conn, self.dialect)
-                if row is None:
-                    raise PersonSteerRefused("not_started", None)
-                if row.is_terminal or row.stop_requested:
-                    raise PersonSteerRefused("request_finished", row)
-                if (
-                    row.state != STATE_CLAIMED
-                    or not row.holder_agent_id
-                    or row.holder_agent_id != expected_holder_agent_id
-                ):
-                    raise PersonSteerRefused("not_started", row)
-                entry = insert_outbox_entry_in_tx(conn, self.dialect, build_steer_outbox(row))
-                conn.execute(
-                    f"DELETE FROM {TEAM_PERSON_STEERS_TABLE} WHERE accepted_at < {p}",
-                    (_iso_utc(now - PERSON_STEER_RETENTION),),
-                )
-                conn.execute(
-                    f"""INSERT INTO {TEAM_PERSON_STEERS_TABLE} ({_PERSON_STEER_COLUMNS})
-                        VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, NULL)""",
-                    (
-                        team_id,
-                        steer_id,
-                        task_id,
-                        entry.message_id,
-                        person_ref,
-                        row.holder_agent_id,
-                        text_excerpt,
-                        now_text,
-                    ),
-                )
-                reply = command_outcome.save(conn, self.dialect, row)
-            except BaseException:
-                conn.rollback()
-                raise
-            conn.commit()
-            return reply, entry
 
     def person_steer_for_message(self, team_id: str, message_id: str) -> Optional[PersonSteerRecord]:
         """The accepted guidance whose ``task.steer`` frame had ``message_id``, if any."""
@@ -4910,6 +4947,488 @@ class TeamCustodyRepository:
             ).fetchall()
             return [str(r[0]) for r in rows]
 
+    # -- Phase 4 Step 5: steering hold sessions, targets, and request intents --------
+
+    def _lock_root_and_open_claimed_direct_subtasks_on_conn(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        root_task_id: str,
+    ) -> tuple[Optional[TeamTaskCustodyRecord], list[TeamTaskCustodyRecord]]:
+        """Lock root and open claimed direct subtasks in one sorted ASC task_id query (C08, C14)."""
+
+        p = self.dialect.bind
+        lock = self._lock_clause()
+        rows = conn.execute(
+            f"""SELECT {_SELECT_COLUMNS} FROM {TEAM_CUSTODY_TABLE}
+                WHERE team_id = {p}
+                  AND (
+                      task_id = {p}
+                      OR (
+                          root_task_id = {p}
+                          AND parent_task_id = {p}
+                          AND task_id <> {p}
+                          AND state = {p}
+                          AND holder_agent_id IS NOT NULL
+                          AND stop_requested_at IS NULL
+                      )
+                  )
+                ORDER BY task_id ASC{lock}""",
+            (team_id, root_task_id, root_task_id, root_task_id, root_task_id, STATE_CLAIMED),
+        ).fetchall()
+        root_row: Optional[TeamTaskCustodyRecord] = None
+        direct_subtasks: list[TeamTaskCustodyRecord] = []
+        for raw in rows:
+            rec = _row_to_record(raw)
+            if rec.task_id == root_task_id:
+                root_row = rec
+            else:
+                direct_subtasks.append(rec)
+        return root_row, direct_subtasks
+
+    def _record_person_steer_row_on_conn(
+        self,
+        conn: Any,
+        *,
+        team_id: str,
+        steer_id: str,
+        task_id: str,
+        message_id: str,
+        person_ref: Optional[str],
+        holder_agent_id: str,
+        text_excerpt: str,
+        now: datetime,
+    ) -> None:
+        p = self.dialect.bind
+        now_text = _iso_utc(now)
+        conn.execute(
+            f"DELETE FROM {TEAM_PERSON_STEERS_TABLE} WHERE accepted_at < {p}",
+            (_iso_utc(now - PERSON_STEER_RETENTION),),
+        )
+        conn.execute(
+            f"""INSERT INTO {TEAM_PERSON_STEERS_TABLE} ({_PERSON_STEER_COLUMNS})
+                VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p}, NULL)""",
+            (
+                team_id,
+                steer_id,
+                task_id,
+                message_id,
+                person_ref,
+                holder_agent_id,
+                text_excerpt,
+                now_text,
+            ),
+        )
+
+    def _update_person_steer_message_on_conn(
+        self,
+        conn: Any,
+        team_id: str,
+        steer_id: str,
+        message_id: str,
+    ) -> None:
+        p = self.dialect.bind
+        conn.execute(
+            f"""UPDATE {TEAM_PERSON_STEERS_TABLE}
+                SET message_id = {p}
+                WHERE team_id = {p} AND steer_id = {p}""",
+            (message_id, team_id, steer_id),
+        )
+
+    def accept_person_steering_session(
+        self,
+        *,
+        team_id: str,
+        task_id: str,
+        steer_id: str,
+        expected_holder_agent_id: str,
+        person_ref: Optional[str],
+        text: str,
+        text_excerpt: str,
+        attachments: Sequence[Mapping[str, Any]],
+        replied_message: Optional[Mapping[str, Any]],
+        command_outcome: CommandOutcome,
+        now: datetime,
+        plan_builder: Callable[[TeamTaskCustodyRecord, Sequence[TeamTaskCustodyRecord]], SteeringSessionPlan],
+    ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
+        """Atomically persist a steering session, target holds/direct forwards, and command outcome (A1, B4)."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                # C14: lock root and direct subtasks together in ascending task_id order.
+                row, direct_subtasks = self._lock_root_and_open_claimed_direct_subtasks_on_conn(
+                    conn, team_id=team_id, root_task_id=task_id
+                )
+                command_outcome.raise_if_stored(conn, self.dialect)
+                if row is None:
+                    raise PersonSteerRefused("not_started", None)
+                if row.is_terminal or row.stop_requested:
+                    raise PersonSteerRefused("request_finished", row)
+                if (
+                    row.state != STATE_CLAIMED
+                    or not row.holder_agent_id
+                    or row.holder_agent_id != expected_holder_agent_id
+                ):
+                    raise PersonSteerRefused("not_started", row)
+
+                plan = plan_builder(row, direct_subtasks)
+                lead_entry, committed_entries = insert_steering_session_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    person_steering_id=steer_id,
+                    root_task_id=row.task_id,
+                    request_id=row.request_id,
+                    lead_agent_id=row.holder_agent_id,
+                    person_ref=person_ref,
+                    text=text,
+                    attachments=attachments,
+                    replied_message=replied_message,
+                    plan=plan,
+                    now=now,
+                )
+                # Track the root holder's steer delivery for notify_refused (C02: root holder only).
+                # When lead delivery is deferred until accounts arrive, message_id starts as a placeholder
+                # and is updated once lead_outbox commits.
+                root_msg_id = lead_entry.message_id if lead_entry is not None else f"pending_lead:{steer_id}"
+                self._record_person_steer_row_on_conn(
+                    conn,
+                    team_id=team_id,
+                    steer_id=steer_id,
+                    task_id=row.task_id,
+                    message_id=root_msg_id,
+                    person_ref=person_ref,
+                    holder_agent_id=row.holder_agent_id,
+                    text_excerpt=text_excerpt,
+                    now=now,
+                )
+                reply = command_outcome.save(conn, self.dialect, (row, plan.holds_sent))
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return reply, committed_entries, row.request_id
+
+    def trigger_due_steering_account_waits(
+        self,
+        *,
+        team_id: str,
+        now: datetime,
+        build_lead_steer_outbox: Callable[[SteeringSessionRecord], NewDurableOutboxEntry],
+    ) -> list[DurableOutboxEntry]:
+        """Start lead steering turns for collecting sessions whose ``account_wait_until <= now``."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                entries = trigger_due_account_waits_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    now=now,
+                    build_lead_steer_outbox=build_lead_steer_outbox,
+                    record_person_steer_message=self._update_person_steer_message_on_conn,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return entries
+
+    def expire_due_steering_holds(
+        self,
+        *,
+        team_id: str,
+        now: datetime,
+        build_timeout_release_outbox: Callable[
+            [SteeringSessionRecord, SteeringTargetRecord, str], tuple[str, NewDurableOutboxEntry]
+        ],
+        build_hold_timed_out_fact: Callable[[SteeringSessionRecord], Optional[NewDurableOutboxEntry]],
+    ) -> SteeringExpiryBatch:
+        """Expire due steering holds, releasing held workers with ``person_after_timeout`` + ``ledger.fact``."""
+
+        def _open_holder(conn: Any, tid: str) -> Optional[str]:
+            rec = self._select_one(conn, team_id, tid)
+            if rec is None or not rec.is_open or rec.state != STATE_CLAIMED or not rec.holder_agent_id:
+                return None
+            return rec.holder_agent_id
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                batch = expire_due_steering_holds_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    now=now,
+                    resolve_open_holder=_open_holder,
+                    build_timeout_release_outbox=build_timeout_release_outbox,
+                    build_hold_timed_out_fact=build_hold_timed_out_fact,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return batch
+
+    def purge_expired_steering_state(self, *, team_id: str, now: datetime) -> tuple[int, int]:
+        """Purge terminal steering sessions/targets and terminal request intents older than retention (C15, C17, C19)."""
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                counts = purge_expired_steering_state_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    older_than=now - PERSON_STEER_RETENTION,
+                    custody_table=TEAM_CUSTODY_TABLE,
+                    open_custody_states=tuple(sorted(OPEN_CUSTODY_STATES)),
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return counts
+
+    def extend_steering_hold(
+        self,
+        *,
+        team_id: str,
+        person_steering_id: str,
+        root_task_id: str,
+        requested_until: datetime,
+        max_hold_until: datetime,
+        now: datetime,
+        command_outcome: CommandOutcome,
+        is_agent_reachable: Callable[[str], bool],
+        build_refresh_hold_outbox: Callable[
+            [SteeringSessionRecord, SteeringTargetRecord, str, datetime], tuple[str, NewDurableOutboxEntry]
+        ],
+    ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
+        """Atomically extend an active steering hold once and enqueue fresh CG-1 ``task.steer(hold)`` frames."""
+
+        def _open_holder(conn: Any, tid: str) -> tuple[Optional[str], bool]:
+            rec = self._select_one(conn, team_id, tid)
+            if rec is None or not rec.is_open or rec.state != STATE_CLAIMED or not rec.holder_agent_id:
+                return None, False
+            return rec.holder_agent_id, bool(is_agent_reachable(rec.holder_agent_id))
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                reply, entries, custody_req_id = extend_steering_hold_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    person_steering_id=person_steering_id,
+                    root_task_id=root_task_id,
+                    requested_until=requested_until,
+                    max_hold_until=max_hold_until,
+                    now=now,
+                    command_outcome=command_outcome,
+                    resolve_open_holder=_open_holder,
+                    build_refresh_hold_outbox=build_refresh_hold_outbox,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return reply, entries, custody_req_id
+
+    def decide_steering_session(
+        self,
+        *,
+        team_id: str,
+        person_steering_id: str,
+        root_task_id: str,
+        actions: Sequence[Mapping[str, Any]],
+        note: Optional[str],
+        now: datetime,
+        command_outcome: CommandOutcome,
+        validate_and_build_dispatch: Callable[
+            [TeamTaskCustodyRecord, SteeringSessionRecord, Mapping[str, Any]], SteeringDecisionDispatch
+        ],
+        collected_stops: Optional[list[CustodyStopResult]] = None,
+    ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
+        """Atomically validate coverage and dispatch ``steering.decide(decided)`` actions."""
+
+        now_text = _iso_utc(now)
+        local_stops: list[CustodyStopResult] = []
+
+        def _is_open_direct(conn: Any, tid: str) -> bool:
+            rec = self._select_one(conn, team_id, tid)
+            return (
+                rec is not None
+                and rec.root_task_id == root_task_id
+                and rec.parent_task_id == root_task_id
+                and rec.is_open
+                and rec.state == STATE_CLAIMED
+                and bool(rec.holder_agent_id)
+                and not rec.stop_requested
+            )
+
+        def _lock_custody_rows(conn: Any, sorted_task_ids: Sequence[str]) -> None:
+            # C14: lock all named custody rows in ASC task_id order BEFORE locking session/targets.
+            for tid in sorted_task_ids:
+                self._select_one(conn, team_id, tid, for_update=True)
+
+        def _validate_item(
+            conn: Any,
+            session: SteeringSessionRecord,
+            item: Mapping[str, Any],
+        ) -> SteeringDecisionDispatch:
+            tid = str(item.get("task_id") or "").strip()
+            rec = self._select_one(conn, team_id, tid, for_update=False)
+            if rec is None or rec.root_task_id != root_task_id or rec.task_id == root_task_id:
+                raise SteeringDecisionRefused(
+                    "not_own_request",
+                    f"Task {tid!r} does not belong to request {root_task_id!r}.",
+                )
+            return validate_and_build_dispatch(rec, session, item)
+
+        def _apply_stop(
+            conn: Any,
+            tid: str,
+            stop_builder: Optional[Callable[[TeamTaskCustodyRecord], NewDurableOutboxEntry]],
+        ) -> Optional[DurableOutboxEntry]:
+            rec = self._select_one(conn, team_id, tid, for_update=False)
+            if rec is None or not rec.is_open:
+                return None
+            stop_res = self._apply_stop_transition_in_tx(
+                conn,
+                team_id=team_id,
+                row=rec,
+                now_text=now_text,
+                replay_status=ReplayStatus.NEW,
+                build_forward_stop_outbox=stop_builder,
+            )
+            local_stops.append(stop_res)
+            return stop_res.outbox_entry
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                reply, entries, custody_req_id = decide_steering_session_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    person_steering_id=person_steering_id,
+                    root_task_id=root_task_id,
+                    actions=actions,
+                    note=note,
+                    now=now,
+                    command_outcome=command_outcome,
+                    lock_custody_rows_in_order=_lock_custody_rows,
+                    is_open_claimed_direct_subtask=_is_open_direct,
+                    validate_and_build_dispatch=_validate_item,
+                    apply_stop_in_tx=_apply_stop,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            if collected_stops is not None:
+                collected_stops.extend(local_stops)
+            return reply, entries, custody_req_id
+
+    def set_request_intent(
+        self,
+        *,
+        team_id: str,
+        root_task_id: str,
+        seen_version: int,
+        text: str,
+        updated_by_agent_id: str,
+        now: datetime,
+        command_outcome: CommandOutcome,
+        build_intent_fact_outbox: Callable[[str, str, int, str], Optional[NewDurableOutboxEntry]],
+    ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
+        """Atomically update a request's intent record (optimistic ``seen_version``, implicit v0 per C06)."""
+
+        p = self.dialect.bind
+
+        def _load(conn: Any) -> tuple[Optional[TeamTaskCustodyRecord], list[tuple[str, str]]]:
+            root = self._select_one(conn, team_id, root_task_id, for_update=True)
+            if root is None:
+                return None, []
+            rows = conn.execute(
+                f"""SELECT holder_agent_id, task_id FROM {TEAM_CUSTODY_TABLE}
+                    WHERE team_id = {p}
+                      AND root_task_id = {p}
+                      AND task_id <> {p}
+                      AND state = {p}
+                      AND holder_agent_id IS NOT NULL
+                    ORDER BY task_id ASC""",
+                (team_id, root_task_id, root_task_id, STATE_CLAIMED),
+            ).fetchall()
+            holders = [(str(r[0]), str(r[1])) for r in rows if r and r[0] and r[1]]
+            return root, holders
+
+        with self._connect() as conn:
+            conn.begin_write()
+            try:
+                reply, entries, custody_req_id = set_request_intent_in_tx(
+                    conn,
+                    self.dialect,
+                    team_id=team_id,
+                    root_task_id=root_task_id,
+                    seen_version=seen_version,
+                    text=text,
+                    updated_by_agent_id=updated_by_agent_id,
+                    now=now,
+                    command_outcome=command_outcome,
+                    load_root_and_holders=_load,
+                    build_intent_fact_outbox=build_intent_fact_outbox,
+                )
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+            return reply, entries, custody_req_id
+
+    def next_steering_deadlines(
+        self, team_id: str
+    ) -> tuple[Optional[datetime], Optional[datetime]]:
+        """Read-only lookup of earliest pending ``(account_wait_until, hold_until)`` (C17)."""
+
+        with self._connect() as conn:
+            return select_next_steering_deadlines(conn, self.dialect, team_id)
+
+    def get_steering_session(self, team_id: str, person_steering_id: str) -> Optional[SteeringSessionRecord]:
+        with self._connect() as conn:
+            return select_steering_session(conn, self.dialect, team_id, person_steering_id)
+
+    def list_steering_targets(self, team_id: str, person_steering_id: str) -> list[SteeringTargetRecord]:
+        with self._connect() as conn:
+            return select_steering_targets(conn, self.dialect, team_id, person_steering_id)
+
+    def latest_steering_session_for_root(
+        self, team_id: str, root_task_id: str
+    ) -> Optional[SteeringSessionRecord]:
+        with self._connect() as conn:
+            return select_latest_steering_session_for_root(conn, self.dialect, team_id, root_task_id)
+
+    def list_open_steering_sessions_for_root(
+        self, team_id: str, root_task_id: str
+    ) -> list[SteeringSessionRecord]:
+        with self._connect() as conn:
+            return select_open_steering_sessions_for_root(conn, self.dialect, team_id, root_task_id)
+
+    def active_steering_hold_roots(self, team_id: str) -> frozenset[str]:
+        with self._connect() as conn:
+            return select_active_hold_roots(conn, self.dialect, team_id)
+
+    def get_request_intent(self, team_id: str, root_task_id: str) -> Optional[RequestIntentRecord]:
+        with self._connect() as conn:
+            return select_request_intent(conn, self.dialect, team_id, root_task_id)
+
+    def list_request_intent_versions(self, team_id: str) -> dict[str, int]:
+        with self._connect() as conn:
+            return select_all_request_intent_versions(conn, self.dialect, team_id)
+
 
 __all__ = [
     "ClaimDecision",
@@ -4922,6 +5441,7 @@ __all__ = [
     "CustodyTransitionResult",
     "EARLY_STOP_TTL_SECONDS",
     "EDGE_TERMINAL_VIEW_TTL_SECONDS",
+    "IntentSetRefused",
     "LEGACY_CUSTODY_TABLE",
     "LEGACY_MIGRATION_REQUESTER",
     "NewTaskCustodyRequest",
@@ -4931,6 +5451,7 @@ __all__ = [
     "PersonSteerRefusalCode",
     "PersonSteerRefused",
     "RequestControlRefused",
+    "RequestIntentRecord",
     "SCHEDULE_OCCURRENCE_REQUESTER",
     "STATE_CANCELLED",
     "STATE_CLAIMED",
@@ -4943,12 +5464,22 @@ __all__ = [
     "STATE_REJECTED",
     "STATE_WITHDRAWN",
     "ScheduleOccurrenceHandbackSeed",
+    "SteeringAccountIngestResult",
+    "SteeringDecisionDispatch",
+    "SteeringDecisionRefused",
+    "SteeringExpiryBatch",
+    "SteeringSessionPlan",
+    "SteeringSessionRecord",
+    "SteeringTargetRecord",
     "StopAction",
     "StopAuthorizationMode",
     "TEAM_CUSTODY_TABLE",
     "TEAM_EARLY_REFUSALS_TABLE",
     "TEAM_EARLY_STOPS_TABLE",
     "TEAM_PERSON_STEERS_TABLE",
+    "TEAM_REQUEST_INTENTS_TABLE",
+    "TEAM_STEERING_SESSIONS_TABLE",
+    "TEAM_STEERING_TARGETS_TABLE",
     "TERMINAL_CUSTODY_STATES",
     "TeamCustodyRepository",
     "TeamTaskCustodyRecord",

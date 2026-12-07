@@ -666,6 +666,14 @@ class TaskSteering(BaseModel):
     )
     expires_at: Optional[str] = Field(default=None)
     idempotency_key: Optional[str] = Field(default=None)
+    person_steering_id: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 person_steering_id linking this steering item to a team_services steering session (Phase 4 Step 5).",
+    )
+    guidance_source: Optional[str] = Field(
+        default=None,
+        description="Protocol 1 task.steer guidance source ('lead', 'person_as_is', or 'person_after_timeout').",
+    )
 
     def get_id(self) -> str:
         return self.steering_id

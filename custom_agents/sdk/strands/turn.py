@@ -2100,25 +2100,33 @@ class LLMTurnExecutor:
         if completed_session is not None:
             return completed_session
         turn = _TurnState(msg_content, msg_header, msg_meta)
+        # C30: Keep the steering turn-active window open across context assembly,
+        # model invocation, AND _complete_turn decision commit so a hold arriving
+        # mid-preparation or mid-commit never reports 'idle between turns'.
+        steering_task_id = self.effects.history_task_id_for_content(msg_content)
+        self.effects.mark_steering_turn_active(steering_task_id)
         try:
-            early_response = await self._prepare_turn(turn)
-        except BaseException:
-            self.effects.clear_active_execution_context()
-            raise
-        if early_response is not None:
-            # A turn that pauses before the model runs gives back a person's model too.
-            self.effects.clear_active_execution_context()
-            return early_response
-        try:
-            content = await self._run_prepared_turn(turn)
-            if not turn.start_notes_handed_over:
-                await self._release_turn_start_state(turn)
-            return content
-        except asyncio.CancelledError:
-            await self._end_tool_work_of_cancelled_turn(turn)
-            raise
+            try:
+                early_response = await self._prepare_turn(turn)
+            except BaseException:
+                self.effects.clear_active_execution_context()
+                raise
+            if early_response is not None:
+                # A turn that pauses before the model runs gives back a person's model too.
+                self.effects.clear_active_execution_context()
+                return early_response
+            try:
+                content = await self._run_prepared_turn(turn)
+                if not turn.start_notes_handed_over:
+                    await self._release_turn_start_state(turn)
+                return content
+            except asyncio.CancelledError:
+                await self._end_tool_work_of_cancelled_turn(turn)
+                raise
+            finally:
+                self.effects.clear_active_execution_context()
         finally:
-            self.effects.clear_active_execution_context()
+            self.effects.mark_steering_turn_ended(turn.active_task_id or steering_task_id)
 
     async def _release_turn_start_state(self, turn: _TurnState) -> None:
         """Release what this turn read, for a result saved outside the outbox.
@@ -2557,6 +2565,22 @@ class LLMTurnExecutor:
             turn.runtime_instruction_parts.append(
                 f"Runtime mid-turn requester steering was received before this task turn resumed. Treat this requester input as authoritative and update the task objective accordingly:\n{queued_guidance}"
             )
+        if self.effects.is_steering_hold_timed_out_locally(turn.active_task_id):
+            from custom_agents.worker_steering_hold import HOLD_ENDED_WITHOUT_WORD_NOTE
+
+            turn.runtime_instruction_parts.append(
+                f"Runtime steering hold notice: {HOLD_ENDED_WITHOUT_WORD_NOTE}"
+            )
+        lead_steering_context = await self.effects.build_lead_steering_context(
+            turn.active_task_id
+        )
+        if lead_steering_context:
+            turn.runtime_instruction_parts.append(lead_steering_context)
+        worker_intent_context = await self.effects.build_worker_intent_context(
+            turn.active_task_id
+        )
+        if worker_intent_context:
+            turn.runtime_instruction_parts.append(worker_intent_context)
         if turn.partial_finalization_requested:
             turn.runtime_instruction_parts.append(
                 "Runtime partial-result instruction: the requester asked for the best partial result(s) now. Use existing evidence and task history; avoid broad new research or exploratory tool use. Return the clearest useful partial answer you can."
@@ -2662,10 +2686,11 @@ class LLMTurnExecutor:
                         attempt=turn.strands_invocation_attempt,
                     )
                     model = self._require_model()
+                    tool_stop = self._require_tool_stop(turn)
                     turn.result = await invoke_with_tool_stop(
                         model,
                         strands_prompt_input,
-                        tool_stop=self._require_tool_stop(turn),
+                        tool_stop=tool_stop,
                         invoke_kwargs=turn.invoke_kwargs,
                         callback_handler=turn.callback_handler,
                         logger=self.logger,
@@ -2681,6 +2706,17 @@ class LLMTurnExecutor:
                         # task_steering_runtime._call_until_guidance_read).
                         self._keep_new_turns_off_paused_agent(turn, model)
                         break
+                    hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
+                        turn.active_task_id,
+                        poll_stop=tool_stop.is_requested,
+                    )
+                    if hold_outcome == "stopped":
+                        # C29: Treat registry 'stopped' as authoritative even if
+                        # stop_task_execution has not yet written _stop_reasons_by_task_id.
+                        self.effects.raise_if_stop_requested(turn.active_task_id)
+                        raise asyncio.CancelledError(
+                            f"Task {turn.active_task_id or '-'} stopped while held for steering."
+                        )
                     if await self._reinvoke_for_late_guidance(turn):
                         continue
                     break

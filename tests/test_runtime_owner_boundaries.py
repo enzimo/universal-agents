@@ -67,6 +67,14 @@ def build_turn_owner(
             answer="done",
         )
 
+    async def _no_turn_context(task_id=None):
+        _ = task_id
+        return None
+
+    async def _clear_steering_hold(task_id=None, **kwargs):
+        _ = (task_id, kwargs)
+        return "clear"
+
     effects = {item.name: unexpected(item.name) for item in fields(TurnRuntimeEffects)}
     effects.update(
         refresh_runtime_llm_selection=lambda: None,
@@ -86,6 +94,12 @@ def build_turn_owner(
         turn_decision_from_structured_output=lambda output: output,
         execute_turn_decision_outbox=publish_result,
         emit_activity_event=lambda **kwargs: None,
+        mark_steering_turn_active=lambda task_id: None,
+        mark_steering_turn_ended=lambda task_id: None,
+        is_steering_hold_timed_out_locally=lambda task_id: False,
+        wait_for_steering_hold_before_commit=_clear_steering_hold,
+        build_lead_steering_context=_no_turn_context,
+        build_worker_intent_context=_no_turn_context,
     )
     tasks = {item.name: unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks.update(

@@ -1033,6 +1033,7 @@ def build_admission_work_ledger_changes(
     *,
     thread_changes: Any = None,
     parent_root_task_id: Optional[str] = None,
+    intent_text: Optional[str] = None,
 ) -> Optional[WorkLedgerChanges]:
     """Build atomic ``WorkLedgerChanges`` for a newly admitted task (and any handback snapshot).
 
@@ -1091,6 +1092,11 @@ def build_admission_work_ledger_changes(
     if not root_task_id:
         root_task_id = task_id
 
+    cleaned_intent_text = (
+        str(intent_text).strip()[:2000]
+        if isinstance(intent_text, str) and intent_text.strip()
+        else None
+    )
     task_upsert = WorkLedgerTaskUpsert(
         task_id=task_id,
         root_task_id=root_task_id,
@@ -1101,6 +1107,7 @@ def build_admission_work_ledger_changes(
         person_ref=person_ref,
         state="open",
         intent_version=intent_version,
+        intent_text=cleaned_intent_text,
     )
 
     snapshot_restores: list[WorkLedgerSnapshotRestore] = []

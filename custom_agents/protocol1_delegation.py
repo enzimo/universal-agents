@@ -16,6 +16,7 @@ Covers the Step 7a wire surface between hosts and ``team_services``:
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,6 +40,7 @@ from custom_messages.contracts.routing_v1 import (
     ManagerEscalationContext,
     MessageHeader,
     MessageMeta,
+    normalize_intent_text,
 )
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
@@ -64,6 +66,8 @@ from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
 
+_LOGGER = logging.getLogger(__name__)
+
 # Contract bounds (contracts/messages/v1/schemas/common.schema.json).
 SHORT_TEXT_MAX = 500
 NOTE_TEXT_MAX = 2000
@@ -79,6 +83,8 @@ MAX_CONNECTED_WINDOW_SECONDS = 3600
 
 _ACTION_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,119}$")
 _CHOICE_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_TOOL_ID_RE = re.compile(r"^(fn|cli|http|mcp|procedure|code):[a-z0-9][a-z0-9_.-]{0,95}$")
+_RECORD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 
 _VALID_ORIGINS = frozenset({"person_request", "delegation", "schedule_run", "system_work"})
 _VALID_TOPOLOGIES = frozenset({"hub_and_spoke", "same_type_peers", "all_peers", "nested"})
@@ -108,11 +114,55 @@ _HELD_ACTION_STATE_MAP: dict[str, str] = {
     "held": "held",
     "held_back": "held",
     "blocked": "held",
+    "dispatching": "outcome_unknown",
     "dispatched": "sent",
     "sent": "sent",
     "completed": "completed",
     "outcome_unknown": "outcome_unknown",
 }
+
+
+def _encode_held_action(
+    item: DispatchedActionNoteV1 | Mapping[str, Any],
+    *,
+    default_state: str = "outcome_unknown",
+) -> Optional[dict[str, Any]]:
+    """Encode one held/dispatched action into a schema-valid Protocol 1 ``held_action`` (C24).
+
+    Defaults unknown and ``dispatching`` statuses to ``outcome_unknown`` so an in-flight
+    outward action is never misreported as ``held`` (not sent). Drops items with invalid
+    ``action_id`` with a warning so one malformed entry never fails the whole frame.
+    """
+
+    if isinstance(item, DispatchedActionNoteV1):
+        action_id = str(item.action_id or "").strip()
+        raw_type = str(item.action_type or "action")
+        raw_status = str(item.status or "").strip().lower()
+        state = _HELD_ACTION_STATE_MAP.get(raw_status, default_state)
+        summary = (item.summary or "").strip() or f"{raw_type} ({raw_status or state})"
+    elif isinstance(item, Mapping):
+        action_id = str(item.get("action_id") or "").strip()
+        raw_type = str(item.get("action_type") or "action")
+        raw_status = str(item.get("state") or item.get("status") or "").strip().lower()
+        state = _HELD_ACTION_STATE_MAP.get(raw_status, default_state)
+        summary = str(item.get("summary") or "").strip() or f"{raw_type} ({raw_status or state})"
+    else:
+        return None
+    if not action_id or not _RECORD_ID_RE.fullmatch(action_id):
+        _LOGGER.warning(
+            "Dropped held_action entry with invalid Protocol 1 record_id action_id. "
+            "event=protocol1_held_action_invalid_id action_type=%s action_id_len=%d",
+            raw_type,
+            len(action_id),
+        )
+        return None
+    action_type = sanitize_action_type(raw_type)
+    return {
+        "action_id": action_id,
+        "action_type": action_type,
+        "summary": (summary or action_type)[:SHORT_TEXT_MAX],
+        "state": state,
+    }
 
 
 def _optional_str(mapping: Mapping[str, Any], key: str) -> Optional[str]:
@@ -122,7 +172,9 @@ def _optional_str(mapping: Mapping[str, Any], key: str) -> Optional[str]:
     return None
 
 
-def _sanitize_action_type(raw: str) -> str:
+def sanitize_action_type(raw: str) -> str:
+    """Normalize an action or tool name to a schema-valid Protocol 1 ``held_action.action_type``."""
+
     cleaned = re.sub(r"[^a-z0-9_]", "_", str(raw or "").strip().lower())
     if not cleaned or not cleaned[0].isalpha():
         cleaned = f"action_{cleaned}" if cleaned else "action_unknown"
@@ -132,6 +184,26 @@ def _sanitize_action_type(raw: str) -> str:
 def _sanitize_choice_id(raw: str, index: int) -> str:
     cleaned = re.sub(r"[^a-z0-9_-]", "_", str(raw or "").strip().lower())
     return cleaned[:64] if cleaned else f"choice_{index + 1}"
+
+
+def sanitize_wire_tool_id(raw: str) -> str:
+    """Normalize a tool name or catalog id into a schema-valid Protocol 1 ``tool_id``."""
+
+    candidate = str(raw or "").strip().lower()
+    if _TOOL_ID_RE.fullmatch(candidate):
+        return candidate
+    if ":" in candidate:
+        prefix, rest = candidate.split(":", 1)
+        if prefix not in {"fn", "cli", "http", "mcp", "procedure", "code"}:
+            prefix = "fn"
+            rest = candidate
+    else:
+        prefix = "fn"
+        rest = candidate
+    cleaned = re.sub(r"[^a-z0-9_.-]", "_", rest).lstrip("_.-")
+    if not cleaned:
+        cleaned = "tool"
+    return f"{prefix}:{cleaned[:96]}"
 
 
 def _require_team_services_sender(verified: VerifiedFrame, *, kind: str) -> None:
@@ -235,17 +307,9 @@ def build_reassignment_body(notice: TaskRedispatchNoticeV1) -> dict[str, Any]:
 
     actions: list[dict[str, Any]] = []
     for note in notice.dispatched_actions[:MAX_HELD_ACTIONS]:
-        raw_status = str(note.status or "").strip().lower()
-        state = _HELD_ACTION_STATE_MAP.get(raw_status, "outcome_unknown")
-        summary = (note.summary or "").strip() or f"{note.action_type} ({raw_status or state})"
-        actions.append(
-            {
-                "action_id": note.action_id,
-                "action_type": _sanitize_action_type(note.action_type),
-                "summary": summary[:SHORT_TEXT_MAX],
-                "state": state,
-            }
-        )
+        encoded = _encode_held_action(note)
+        if encoded is not None:
+            actions.append(encoded)
     body: dict[str, Any] = {
         "handback_id": notice.handback_id,
         "prior_holder": notice.prior_worker_agent_id,
@@ -341,6 +405,8 @@ def build_delegated_task_request_body(
     attachments: Sequence[Mapping[str, Any]] = (),
     reassignment: Optional[TaskRedispatchNoticeV1] = None,
     decisions_ahead: Sequence[Mapping[str, Any]] = (),
+    intent_version: Optional[int] = None,
+    intent_text: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -377,6 +443,11 @@ def build_delegated_task_request_body(
         work["delivery_mode"] = delivery_mode
     if root_request_blob_ref is not None:
         work["root_request"] = dict(root_request_blob_ref)
+    if intent_text is not None and str(intent_text).strip():
+        normalized_intent = normalize_intent_text(str(intent_text), max_chars=NOTE_TEXT_MAX)
+        if normalized_intent:
+            ver = max(0, int(intent_version)) if intent_version is not None and not isinstance(intent_version, bool) else 0
+            work["intent"] = {"version": ver, "text": normalized_intent}
     if decisions_ahead:
         from team_services.decisions_ahead import validate_decisions_ahead
 
@@ -568,20 +639,9 @@ def build_task_handback_body(
         raise ValueError("interrupted task.handback requires custody_token >= 1")
     encoded_actions: list[dict[str, Any]] = []
     for item in actions[:MAX_HELD_ACTIONS]:
-        if isinstance(item, DispatchedActionNoteV1):
-            raw_status = str(item.status or "").strip().lower()
-            state = _HELD_ACTION_STATE_MAP.get(raw_status, "outcome_unknown")
-            summary = (item.summary or "").strip() or f"{item.action_type} ({raw_status or state})"
-            encoded_actions.append(
-                {
-                    "action_id": item.action_id,
-                    "action_type": _sanitize_action_type(item.action_type),
-                    "summary": summary[:SHORT_TEXT_MAX],
-                    "state": state,
-                }
-            )
-        elif isinstance(item, Mapping):
-            encoded_actions.append(dict(item))
+        encoded = _encode_held_action(item)
+        if encoded is not None:
+            encoded_actions.append(encoded)
     body: dict[str, Any] = {
         "handback_id": handback_id.strip(),
         "task_id": task_id.strip(),
@@ -700,6 +760,8 @@ class DecodedDelegatedTaskResult:
     sender_runtime_id: str
     answer_text_file: Optional[dict[str, Any]]
     artifact_refs: tuple[dict[str, Any], ...]
+    intent_version: Optional[int] = None
+    steering_seen: Optional[str] = None
 
 
 def decode_delegated_task_result(
@@ -832,6 +894,12 @@ def decode_delegated_task_result(
             is_response_requested=False,
         ),
     )
+    raw_intent_ver = body.get("intent_version")
+    decoded_intent_version = (
+        int(raw_intent_ver)
+        if isinstance(raw_intent_ver, int) and not isinstance(raw_intent_ver, bool) and raw_intent_ver >= 0
+        else None
+    )
     return DecodedDelegatedTaskResult(
         envelope=envelope,
         task_id=task_id,
@@ -842,6 +910,8 @@ def decode_delegated_task_result(
         sender_runtime_id=verified.frame.issuer.runtime,
         answer_text_file=answer_text_file,
         artifact_refs=artifact_refs,
+        intent_version=decoded_intent_version,
+        steering_seen=_optional_str(body, "steering_seen"),
     )
 
 
@@ -1538,6 +1608,86 @@ def decode_task_progress(verified: VerifiedFrame) -> DecodedTaskProgress:
     )
 
 
+def build_task_account_body(
+    *,
+    task_id: str,
+    steer_id: str,
+    sequence: int,
+    stage_type: Literal["immediate", "safe_point"],
+    current_step: Optional[str] = None,
+    checkpoint: Optional[Mapping[str, Any]] = None,
+    tools_in_progress: Sequence[str] = (),
+    held_actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]] = (),
+    assumptions: Sequence[Mapping[str, Any]] = (),
+    note: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build and schema-validate a Protocol 1 ``task.account`` body (``immediate`` or ``safe_point``)."""
+
+    if stage_type == "immediate":
+        seen_tools: set[str] = set()
+        encoded_tools: list[str] = []
+        for raw_tool in tools_in_progress:
+            if not str(raw_tool or "").strip():
+                continue
+            tool_id = sanitize_wire_tool_id(str(raw_tool))
+            if tool_id not in seen_tools:
+                seen_tools.add(tool_id)
+                encoded_tools.append(tool_id)
+            if len(encoded_tools) >= MAX_LIST_ITEMS:
+                break
+
+        encoded_held: list[dict[str, Any]] = []
+        for item in held_actions[:MAX_HELD_ACTIONS]:
+            encoded = _encode_held_action(item)
+            if encoded is not None:
+                encoded_held.append(encoded)
+
+        encoded_assumptions: list[dict[str, Any]] = []
+        for idx, item in enumerate(assumptions[:MAX_LIST_ITEMS]):
+            if not isinstance(item, Mapping):
+                continue
+            raw_aid = str(item.get("assumption_id") or f"asm_{idx + 1}").strip()
+            aid = raw_aid if _RECORD_ID_RE.fullmatch(raw_aid) else f"asm_{idx + 1}"
+            text = str(item.get("text") or "").strip()[:1000]
+            if not text:
+                continue
+            entry: dict[str, Any] = {"assumption_id": aid, "text": text}
+            raw_affects = item.get("affects")
+            if isinstance(raw_affects, Sequence) and not isinstance(raw_affects, (str, bytes)):
+                affects = [str(a).strip()[:200] for a in raw_affects if str(a or "").strip()][:MAX_LIST_ITEMS]
+                if affects:
+                    entry["affects"] = affects
+            encoded_assumptions.append(entry)
+
+        stage: dict[str, Any] = {
+            "type": "immediate",
+            "tools_in_progress": encoded_tools,
+            "held_actions": encoded_held,
+            "assumptions": encoded_assumptions,
+        }
+        if current_step and str(current_step).strip():
+            stage["current_step"] = str(current_step).strip()[:SHORT_TEXT_MAX]
+        if isinstance(checkpoint, Mapping) and checkpoint:
+            stage["checkpoint"] = dict(checkpoint)
+    elif stage_type == "safe_point":
+        cleaned_note = str(note or "").strip()[:NOTE_TEXT_MAX]
+        if not cleaned_note:
+            cleaned_note = "Paused at safe point awaiting steering decision."
+        stage = {"type": "safe_point", "note": cleaned_note}
+    else:
+        raise ValueError(f"Unsupported task.account stage_type {stage_type!r}")
+
+    body: dict[str, Any] = {
+        "task_id": task_id.strip(),
+        "steer_id": steer_id.strip(),
+        "sequence": max(1, int(sequence)),
+        "stage": stage,
+    }
+    adapter, _ = body_model("task.account")
+    validated = adapter.validate_python(body)
+    return cast(dict[str, Any], validated.model_dump(mode="json", exclude_none=True))
+
+
 @dataclass(frozen=True)
 class DecodedTaskAccount:
     task_id: str
@@ -1675,6 +1825,7 @@ __all__ = [
     "build_question_closed_body",
     "build_reassignment_body",
     "build_setup_task_question_body",
+    "build_task_account_body",
     "build_task_answer_body",
     "build_task_claimed_body",
     "build_task_handback_body",
@@ -1691,6 +1842,7 @@ __all__ = [
     "decode_task_handback",
     "decode_task_progress",
     "decode_task_report",
+    "sanitize_wire_tool_id",
     "validate_custody_window_for_connection_class",
     "verify_task_request_target",
 ]

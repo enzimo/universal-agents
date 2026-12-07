@@ -48,6 +48,7 @@ from custom_tools.providers.runtime_settings import MODEL_LOOKUP_PROVIDER, RUNTI
 from custom_tools.providers.schedules import PROVIDER as SCHEDULES_PROVIDER
 from custom_tools.providers.schedules import SCHEDULE_RUNS_PROVIDER
 from custom_tools.providers.solution_variations import PROVIDER as SOLUTION_VARIATIONS_PROVIDER
+from custom_tools.providers.steering import PROVIDER as STEERING_PROVIDER
 from custom_tools.providers.task_queue import PROVIDER as TASK_QUEUE_PROVIDER
 from custom_tools.providers.work_ledger import PROVIDER as WORK_LEDGER_PROVIDER
 from custom_tools.providers.timed_waits import LONG_WAIT_PROVIDER, WAIT_PROVIDER
@@ -128,6 +129,7 @@ TOOL_PROVIDERS = (
     SCHEDULES_PROVIDER,
     SCHEDULE_RUNS_PROVIDER,
     SOLUTION_VARIATIONS_PROVIDER,
+    STEERING_PROVIDER,
     WORKER_POOLS_PROVIDER,
     FILES_PROVIDER,
     CALCULATOR_PROVIDER,

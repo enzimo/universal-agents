@@ -361,6 +361,39 @@ class SummarizeTaskHistoryMarkdownOperation(Protocol):
     ) -> str: ...
 
 
+def _noop_steering_turn_mark(_task_id: Optional[str]) -> None:
+    return None
+
+
+def _noop_steering_hold_timed_out(_task_id: Optional[str]) -> bool:
+    return False
+
+
+async def _noop_async_optional_context(task_id: Optional[str]) -> Optional[str]:
+    _ = task_id
+    return None
+
+
+class BuildTurnContextOperation(Protocol):
+    async def __call__(self, task_id: Optional[str]) -> Optional[str]: ...
+
+
+async def _noop_wait_for_steering_hold(
+    task_id: Optional[str], *, poll_stop: Optional[Callable[[], bool]] = None
+) -> str:
+    _ = (task_id, poll_stop)
+    return "clear"
+
+
+class WaitForSteeringHoldBeforeCommitOperation(Protocol):
+    async def __call__(
+        self,
+        task_id: Optional[str],
+        *,
+        poll_stop: Optional[Callable[[], bool]] = ...,
+    ) -> str: ...
+
+
 @dataclass(frozen=True, slots=True)
 class TurnRuntimeEffects:
     clear_active_execution_context: ClearActiveExecutionContextOperation
@@ -399,6 +432,20 @@ class TurnRuntimeEffects:
     should_notify_user: ShouldNotifyUserOperation
     transform_result: Callable[[ContentType, AgentResult], AgentResult]
     publish: PublishTurnMessage
+    mark_steering_turn_active: Callable[[Optional[str]], None] = _noop_steering_turn_mark
+    mark_steering_turn_ended: Callable[[Optional[str]], None] = _noop_steering_turn_mark
+    is_steering_hold_timed_out_locally: Callable[[Optional[str]], bool] = (
+        _noop_steering_hold_timed_out
+    )
+    wait_for_steering_hold_before_commit: WaitForSteeringHoldBeforeCommitOperation = (
+        _noop_wait_for_steering_hold
+    )
+    build_lead_steering_context: BuildTurnContextOperation = (
+        _noop_async_optional_context
+    )
+    build_worker_intent_context: BuildTurnContextOperation = (
+        _noop_async_optional_context
+    )
 
 
 class PublishTurnMessage(Protocol):

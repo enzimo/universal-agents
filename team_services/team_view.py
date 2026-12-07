@@ -329,7 +329,11 @@ def _stored_body(raw: Optional[tuple[int, bytes]]) -> Optional[Mapping[str, Any]
         return None
 
 
-def _derive_request_state(rows: Sequence[TeamTaskCustodyRecord]) -> str:
+def _derive_request_state(
+    rows: Sequence[TeamTaskCustodyRecord],
+    *,
+    has_active_steering_hold: bool = False,
+) -> str:
     root_rows = [row for row in rows if row.task_id == row.root_task_id or row.parent_task_id is None]
     primary = root_rows or list(rows)
     if any(row.stop_requested for row in primary) or all(row.stop_requested for row in rows):
@@ -341,6 +345,8 @@ def _derive_request_state(rows: Sequence[TeamTaskCustodyRecord]) -> str:
         or all(row.progress_state == "paused" for row in rows)
     ):
         return "paused"
+    if has_active_steering_hold:
+        return "held"
     if any(row.progress_state == "waiting" or row.state == STATE_HANDED_BACK for row in primary):
         return "held"
     return "open"
@@ -1112,6 +1118,23 @@ class TeamViewWriter(TeamViewTaskWriter):
                 )
         return ok
 
+    def is_agent_reachable(self, agent_id: str) -> bool:
+        """Return whether ``agent_id`` is reachable from authoritative live ``TeamAgents`` (or cached roster fallback)."""
+
+        aid = str(agent_id or "").strip()
+        if not aid:
+            return False
+        agents = self._team_agents
+        if agents is not None:
+            ready = getattr(agents, "ready", None)
+            is_ready = bool(ready.is_set()) if ready is not None and callable(getattr(ready, "is_set", None)) else True
+            if is_ready and callable(getattr(agents, "agent", None)):
+                return agents.agent(aid) is not None
+        snap = self._roster_snapshots.get(aid)
+        if snap is None:
+            return True
+        return snap[3] != "offline"
+
     async def sync_request(
         self,
         request_id: str,
@@ -1167,14 +1190,22 @@ class TeamViewWriter(TeamViewTaskWriter):
                 return False
 
             opened_at = min(_utc(row.created_at) for row in open_rows)
+            root_task_id = open_rows[0].root_task_id
+            intent_rec = await asyncio.to_thread(
+                self._repository.get_request_intent, self._team_id, root_task_id
+            )
+            open_holds = await asyncio.to_thread(
+                self._repository.list_open_steering_sessions_for_root, self._team_id, root_task_id
+            )
+            has_hold = any(s.has_active_hold for s in open_holds)
             body = team_view_request_body(
                 request_id=request_id,
                 lead=lead,
                 person=person_ref,
-                state=_derive_request_state(open_rows),
+                state=_derive_request_state(open_rows, has_active_steering_hold=has_hold),
                 opened_at=opened_at,
                 topology=self._default_topology,
-                intent_version=0,
+                intent_version=intent_rec.version if intent_rec is not None else 0,
             )
             if not force and self._request_bodies.get(key) == body:
                 self._record_request_mutation(key)
@@ -1218,6 +1249,12 @@ class TeamViewWriter(TeamViewTaskWriter):
                         if person.person_ref
                     }
 
+            intent_versions = await asyncio.to_thread(
+                self._repository.list_request_intent_versions, self._team_id
+            )
+            held_roots = await asyncio.to_thread(
+                self._repository.active_steering_hold_roots, self._team_id
+            )
             expected_bodies: dict[str, dict[str, Any]] = {}
             live_lead = self._live_lead_agent_id()
             for request_id, rows in by_request.items():
@@ -1235,15 +1272,18 @@ class TeamViewWriter(TeamViewTaskWriter):
                 if lead is None:
                     continue
                 opened_at = min(_utc(row.created_at) for row in rows)
+                root_tid = rows[0].root_task_id
                 key = team_view_request_key(self._team_id, request_id)
                 expected_bodies[key] = team_view_request_body(
                     request_id=request_id,
                     lead=lead,
                     person=person_ref,
-                    state=_derive_request_state(rows),
+                    state=_derive_request_state(
+                        rows, has_active_steering_hold=root_tid in held_roots
+                    ),
                     opened_at=opened_at,
                     topology=self._default_topology,
-                    intent_version=0,
+                    intent_version=intent_versions.get(root_tid, 0),
                 )
 
             prefix = f"{self._team_id}.request."

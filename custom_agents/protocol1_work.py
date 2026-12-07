@@ -66,6 +66,7 @@ from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
     MessageMeta,
+    normalize_intent_text,
 )
 from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
@@ -129,6 +130,7 @@ from custom_agents.protocol1_delegation import (
     build_lessons_report_body,
     build_question_closed_body,
     build_setup_task_question_body,
+    build_task_account_body,
     build_task_answer_body,
     build_task_claimed_body,
     build_task_handback_body,
@@ -278,6 +280,8 @@ class DecodedProtocol1TaskRequest:
     from_pool: bool = False
     reassignment_notice: Optional[TaskRedispatchNoticeV1] = None
     thread_record: Optional[Any] = None
+    intent_version: Optional[int] = None
+    intent_text: Optional[str] = None
 
     @property
     def reply_edge(self) -> Optional[str]:
@@ -504,6 +508,19 @@ def decode_task_request_envelope(
         if isinstance(raw_reassignment, Mapping)
         else None
     )
+    raw_intent = work.get("intent")
+    decoded_intent_version: Optional[int] = None
+    decoded_intent_text: Optional[str] = None
+    if isinstance(raw_intent, Mapping):
+        raw_i_text = str(raw_intent.get("text") or "").strip()
+        if raw_i_text:
+            decoded_intent_text = normalize_intent_text(raw_i_text, max_chars=_NOTE_TEXT_MAX)
+            raw_i_ver = raw_intent.get("version")
+            decoded_intent_version = (
+                max(0, int(raw_i_ver))
+                if isinstance(raw_i_ver, int) and not isinstance(raw_i_ver, bool)
+                else 0
+            )
 
     task = Task(
         task_id=task_id,
@@ -587,6 +604,8 @@ def decode_task_request_envelope(
         objective_id=objective_id,
         from_pool=from_pool,
         reassignment_notice=reassignment_notice,
+        intent_version=decoded_intent_version,
+        intent_text=decoded_intent_text,
     )
 
 
@@ -796,6 +815,8 @@ def build_task_result_body(
     pause_detail: Optional[str] = None,
     failure_category: str = "error",
     require_delivery_ref: bool = True,
+    intent_version: Optional[int] = None,
+    steering_seen: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a contract-valid protocol 1 ``task.result`` body from an agent's terminal ``Task``.
 
@@ -831,6 +852,10 @@ def build_task_result_body(
         body["conversation_id"] = conversation_id.strip()
     if summary and summary.strip():
         body["summary"] = summary.strip()[:_SHORT_TEXT_MAX]
+    if intent_version is not None and not isinstance(intent_version, bool) and int(intent_version) >= 0:
+        body["intent_version"] = int(intent_version)
+    if steering_seen and steering_seen.strip():
+        body["steering_seen"] = steering_seen.strip()
     return body
 
 
@@ -2932,6 +2957,39 @@ class AgentProtocol1WorkBridge:
                             and (not sender_agent_id or not s_holder or s_holder == sender_agent_id)
                         ):
                             asking_custody_token = int(raw_tok)
+        current_request_intent_version: Optional[int] = None
+        if kind == "task.result":
+            # A4: Compare the worker's reported intent_version against the root request's
+            # current intent_version so WorkLedger and Your Work flag stale-intent results.
+            owner_row = (
+                await asyncio.to_thread(work_ledger.get_task, resolved_tid)
+                if resolved_tid
+                else None
+            )
+            root_tid_for_intent = (
+                (owner_row.root_task_id if owner_row is not None else None)
+                or resolved_tid
+                or str(body_map.get("task_id") or "").strip()
+            )
+            custody_repo = getattr(self, "team_custody_repo", None)
+            if custody_repo is not None and root_tid_for_intent and hasattr(custody_repo, "get_request_intent"):
+                try:
+                    intent_rec = await asyncio.to_thread(
+                        custody_repo.get_request_intent,
+                        self.team_id,
+                        root_tid_for_intent,
+                    )
+                    if intent_rec is not None:
+                        current_request_intent_version = max(0, int(intent_rec.version))
+                except Exception:  # noqa: BLE001
+                    pass
+            if owner_row is not None:
+                ledger_iv = max(0, int(owner_row.intent_version or 0))
+                if (
+                    current_request_intent_version is None
+                    or ledger_iv > current_request_intent_version
+                ):
+                    current_request_intent_version = ledger_iv
         changes = build_ledger_effect_changes(
             kind,
             body_map,
@@ -2941,6 +2999,7 @@ class AgentProtocol1WorkBridge:
             sender_agent_id=sender_agent_id,
             message_id=getattr(getattr(verified, "frame", None), "message_id", None),
             asking_custody_token=asking_custody_token,
+            current_request_intent_version=current_request_intent_version,
         )
         if not changes.is_empty:
             await asyncio.to_thread(work_ledger.apply_changes, changes)
@@ -3530,6 +3589,8 @@ class AgentProtocol1WorkBridge:
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
+        intent_version: Optional[int] = None,
+        steering_seen: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue (copy-first to ``work.team``), and publish ``task.result``."""
 
@@ -3590,6 +3651,8 @@ class AgentProtocol1WorkBridge:
                 pause_detail=pause_detail,
                 failure_category=failure_category,
                 require_delivery_ref=True,
+                intent_version=intent_version,
+                steering_seen=steering_seen,
             )
             audience = {
                 "installation": identity.installation,
@@ -4019,6 +4082,8 @@ class AgentProtocol1WorkBridge:
         attachments: Sequence[Mapping[str, Any]] = (),
         root_request_blob_ref: Optional[Mapping[str, Any]] = None,
         decisions_ahead: Sequence[Mapping[str, Any]] = (),
+        intent_version: Optional[int] = None,
+        intent_text: Optional[str] = None,
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
@@ -4109,6 +4174,8 @@ class AgentProtocol1WorkBridge:
             attachments=resolved_attachments,
             reassignment=reassignment_notice,
             decisions_ahead=decisions_ahead,
+            intent_version=intent_version,
+            intent_text=intent_text,
         )
         identity = self._identity_provider()
         audience = {
@@ -4160,6 +4227,8 @@ class AgentProtocol1WorkBridge:
         schedule_run: Any = None,
         blob_owner: Optional[BlobOwner] = None,
         person_id: Optional[str] = None,
+        intent_version: Optional[int] = None,
+        steering_seen: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Sign once and enqueue (copy-first to ``work.team``) a delegated ``task.result`` to ``requester_agent_id``."""
 
@@ -4219,6 +4288,8 @@ class AgentProtocol1WorkBridge:
                 pause_detail=pause_detail,
                 failure_category=failure_category,
                 require_delivery_ref=False,
+                intent_version=intent_version,
+                steering_seen=steering_seen,
             )
             audience = {
                 "installation": identity.installation,
@@ -4736,6 +4807,7 @@ class AgentProtocol1WorkBridge:
         reply_target: str,
         reply_id: str,
         summary: Optional[str] = None,
+        steering_seen: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Send ``task.progress`` copy-first to ``work.team`` (plus ``work.control.<requester>`` for agent delegations)."""
 
@@ -4746,6 +4818,7 @@ class AgentProtocol1WorkBridge:
             sequence=sequence,
             status=(summary or state or "working").strip(),
             state=state,
+            steering_seen=steering_seen,
         )
         if reply_target == "agent" and reply_id.strip():
             audience = {
@@ -4771,6 +4844,75 @@ class AgentProtocol1WorkBridge:
                 "task_id": task_id,
                 "agent_id": self.agent_id,
             },
+        )
+
+    async def send_task_account(
+        self,
+        *,
+        task_id: str,
+        steer_id: str,
+        sequence: int,
+        stage_type: str,
+        reply_target: str,
+        reply_id: str,
+        current_step: Optional[str] = None,
+        checkpoint: Optional[Mapping[str, Any]] = None,
+        tools_in_progress: Sequence[str] = (),
+        held_actions: Sequence[Any] = (),
+        assumptions: Sequence[Mapping[str, Any]] = (),
+        note: Optional[str] = None,
+    ) -> PublishAttemptResult:
+        """Send ``task.account`` (``immediate`` or ``safe_point``) copy-first to ``work.team`` and ``work.control.<requester>``."""
+
+        identity = self._identity_provider()
+        if stage_type not in {"immediate", "safe_point"}:
+            raise ValueError(f"Unsupported task.account stage_type {stage_type!r}")
+        stage_lit: Any = stage_type
+        body = build_task_account_body(
+            task_id=task_id,
+            steer_id=steer_id,
+            sequence=sequence,
+            stage_type=stage_lit,
+            current_step=current_step,
+            checkpoint=checkpoint,
+            tools_in_progress=tools_in_progress,
+            held_actions=held_actions,
+            assumptions=assumptions,
+            note=note,
+        )
+        if reply_target != "agent" or not reply_id.strip():
+            # C25: Registry restricts task.account to work.control.{agent} (lead_host requester);
+            # never invent a team_services audience that violates the contract.
+            raise ValueError(
+                f"send_task_account requires reply_target=='agent' and non-empty reply_id, "
+                f"got {reply_target!r}:{reply_id!r}"
+            )
+        audience = {
+            "installation": identity.installation,
+            "team": self.team_id,
+            "target": "agent",
+            "id": reply_id.strip(),
+        }
+        idem_key = idempotency_key("task.account", body["task_id"], body["steer_id"], stage_type)
+
+        async def _build_entry() -> IdempotentOutboxEntry:
+            return IdempotentOutboxEntry(
+                team=self.team_id,
+                body=body,
+                audience=audience,
+                agent=self.agent_id,
+                correlation={
+                    "task_id": body["task_id"],
+                    "steer_id": body["steer_id"],
+                    "stage_type": stage_type,
+                    "agent_id": self.agent_id,
+                },
+            )
+
+        return await self._publish_or_enqueue_idempotent_checked(
+            kind="task.account",
+            idempotency_key=idem_key,
+            build_entry=_build_entry,
         )
 
     async def send_task_stop(
@@ -7425,6 +7567,59 @@ async def dispatch_agent_protocol1_outbound(
             or getattr(agent, "named_agent_type", None) == "TeamArchitect"
         ):
             raise RuntimeError("Only the team lead may attach decisions_ahead to a delegated task.request.")
+        # A4: Propagate the root request's current shared intent (version, text) on delegation.
+        propagated_intent_version: Optional[int] = None
+        propagated_intent_text: Optional[str] = None
+        if root_task_id:
+            from custom_messages.contracts.routing_v1 import normalize_intent_text
+
+            bridge_team_id_for_intent = str(
+                getattr(bridge, "team_id", "") or getattr(agent, "team_id", "") or ""
+            ).strip()
+            custody_repo_for_intent = getattr(bridge, "team_custody_repo", None) or getattr(
+                agent, "_team_custody_repository", None
+            )
+            if (
+                custody_repo_for_intent is not None
+                and bridge_team_id_for_intent
+                and hasattr(custody_repo_for_intent, "get_request_intent")
+            ):
+                try:
+                    intent_rec = await asyncio.to_thread(
+                        custody_repo_for_intent.get_request_intent,
+                        bridge_team_id_for_intent,
+                        root_task_id,
+                    )
+                    if intent_rec is not None:
+                        propagated_intent_version = max(0, int(intent_rec.version))
+                        propagated_intent_text = normalize_intent_text(intent_rec.text)
+                except Exception:  # noqa: BLE001
+                    pass
+            if propagated_intent_text is None:
+                work_ledger_for_intent = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+                if work_ledger_for_intent is not None:
+                    try:
+                        ledger_root = await asyncio.to_thread(
+                            work_ledger_for_intent.get_task, root_task_id
+                        )
+                        if ledger_root is not None:
+                            if propagated_intent_version is None or int(ledger_root.intent_version or 0) > propagated_intent_version:
+                                propagated_intent_version = max(0, int(ledger_root.intent_version or 0))
+                            if ledger_root.intent_text:
+                                propagated_intent_text = normalize_intent_text(ledger_root.intent_text)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if propagated_intent_text is None:
+                tm_for_intent = getattr(agent, "task_manager", None)
+                root_info_for_intent = (
+                    tm_for_intent.get_task_info(root_task_id)
+                    if tm_for_intent is not None and callable(getattr(tm_for_intent, "get_task_info", None))
+                    else None
+                )
+                root_stmt = getattr(getattr(root_info_for_intent, "task", None), "problem_statement", None)
+                if isinstance(root_stmt, str) and root_stmt.strip():
+                    propagated_intent_version = propagated_intent_version if propagated_intent_version is not None else 0
+                    propagated_intent_text = normalize_intent_text(root_stmt)
         await bridge.send_delegated_task_request(
             task=content,
             target_kind=target_kind,
@@ -7444,6 +7639,8 @@ async def dispatch_agent_protocol1_outbound(
             reassignment_notice=getattr(meta, "redispatch_notice", None),
             root_request_blob_ref=propagated_root_blob,
             decisions_ahead=raw_decisions_ahead or (),
+            intent_version=propagated_intent_version,
+            intent_text=propagated_intent_text,
             schedule_run=schedule_run,
             person_id=person_id,
             lifetime_seconds=lifetime_seconds,
@@ -7507,6 +7704,44 @@ async def dispatch_agent_protocol1_outbound(
             header=header,
             fallback_task_id=content.task_id,
         )
+        # A4: Tag delegated task.result with the worker's latest intent_version and steering_seen.
+        result_intent_version: Optional[int] = None
+        work_ledger_for_result = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
+        if work_ledger_for_result is not None:
+            try:
+                worker_ledger_row = await asyncio.to_thread(
+                    work_ledger_for_result.get_task, content.task_id
+                )
+                if worker_ledger_row is not None:
+                    result_intent_version = max(0, int(worker_ledger_row.intent_version or 0))
+            except Exception:  # noqa: BLE001
+                pass
+        if result_intent_version is None:
+            thread_store_for_result = getattr(bridge, "thread_record_store", None)
+            if thread_store_for_result is not None and callable(
+                getattr(thread_store_for_result, "get_record", None)
+            ):
+                try:
+                    t_rec = await asyncio.to_thread(
+                        thread_store_for_result.get_record, content.task_id
+                    )
+                    if t_rec is not None:
+                        result_intent_version = max(0, int(getattr(t_rec, "intent_version", 0) or 0))
+                except Exception:  # noqa: BLE001
+                    pass
+        from custom_agents.worker_steering_hold import (
+            extract_last_steering_seen_from_history,
+            get_worker_hold_registry,
+        )
+
+        result_steering_seen = get_worker_hold_registry(agent).last_steering_seen(content.task_id)
+        if not result_steering_seen:
+            history_source = (
+                getattr(getattr(task_info, "task", None), "execution_history", None)
+                or getattr(content, "execution_history", None)
+                or ()
+            )
+            result_steering_seen = extract_last_steering_seen_from_history(history_source)
         await bridge.send_delegated_task_result(
             task=content,
             requester_agent_id=requester_agent_id,
@@ -7515,6 +7750,8 @@ async def dispatch_agent_protocol1_outbound(
             authority=authority,
             schedule_run=schedule_run,
             person_id=person_id,
+            intent_version=result_intent_version,
+            steering_seen=result_steering_seen,
         )
         coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
             bridge, "custody_coordinator", None
@@ -8185,6 +8422,8 @@ def build_agent_protocol1_work_bridge(
                 )
             if (accepts_var_kw or "thread_record" in param_names) and decoded.thread_record is not None:
                 req_kwargs["thread_record"] = decoded.thread_record
+            if (accepts_var_kw or "request_intent_text" in param_names) and decoded.intent_text:
+                req_kwargs["request_intent_text"] = decoded.intent_text
             status = await handle_req(**req_kwargs)
             refresh = getattr(agent, "_refresh_self_agent_state", None)
             if callable(refresh):
@@ -8769,10 +9008,10 @@ def build_agent_protocol1_work_bridge(
                 ledger = bridge_holder[0]._work_ledger()
                 if ledger is not None:
                     sub_lbl = await asyncio.to_thread(
-                        ledger.label_for_record,
-                        parent_task_id,
-                        "subtask",
-                        decoded.task_id,
+                        ledger.get_label_by_record_id,
+                        label_kind="subtask",
+                        record_id=decoded.task_id,
+                        task_id=parent_task_id,
                     )
                     raw_da = (sub_lbl.metadata or {}).get("decisions_ahead") if sub_lbl is not None else None
                     if isinstance(raw_da, list):

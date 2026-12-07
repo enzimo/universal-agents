@@ -194,6 +194,15 @@ tools:
     functions:
       inspect_work_ledger: read
 
+  - tool_id: fn:steering
+    provider: steering
+    display_name: Request steering and intent
+    description: Decide how held workers respond to a person's mid-flight steering (guide, pass on as-is, release, stop, or extend hold once) and update the shared request intent record.
+    tool_sets: [team_lead_runtime]
+    functions:
+      decide_steering: write
+      set_intent: write
+
   # Worker pools (owner's decision 2026-10-04): delegated tasks wait in their
   # worker type's shared queue and the runtime starts workers up to each pool
   # size. The team lead sees the queues and pools, sets pool sizes inside the

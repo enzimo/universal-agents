@@ -291,6 +291,18 @@ def _project_agent(
                 "allowed_topologies", list(AGENT_DEFAULTS.allowed_topologies.value)
             )
         ),
+        "steering_account_wait_seconds": agent_cfg.get(
+            "steering_account_wait_seconds",
+            AGENT_DEFAULTS.steering_account_wait_seconds.value,
+        ),
+        "steering_hold_seconds": agent_cfg.get(
+            "steering_hold_seconds",
+            AGENT_DEFAULTS.steering_hold_seconds.value,
+        ),
+        "steering_hold_margin_seconds": agent_cfg.get(
+            "steering_hold_margin_seconds",
+            AGENT_DEFAULTS.steering_hold_margin_seconds.value,
+        ),
         "max_tool_calls_per_task": agent_cfg.get(
             "max_tool_calls_per_task", AGENT_DEFAULTS.max_tool_calls_per_task.value
         ),

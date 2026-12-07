@@ -191,6 +191,28 @@ class ManagerEscalationContext(BaseModel):
     )
 
 
+# Contract note_text cap for work.intent and intent.set (contracts/messages/v1/schemas/common.schema.json).
+INTENT_TEXT_MAX_CHARS = 2000
+
+# Canonical Protocol 1 task.steer guidance sources shared across custom_agents and team_services (C31).
+LEAD_GUIDANCE_SOURCE = "lead"
+PERSON_GUIDANCE_SOURCE = "person_as_is"
+TIMEOUT_GUIDANCE_SOURCE = "person_after_timeout"
+SESSION_GUIDANCE_SOURCES = frozenset({PERSON_GUIDANCE_SOURCE, TIMEOUT_GUIDANCE_SOURCE})
+VALID_GUIDANCE_SOURCES = frozenset(
+    {LEAD_GUIDANCE_SOURCE, PERSON_GUIDANCE_SOURCE, TIMEOUT_GUIDANCE_SOURCE}
+)
+
+
+def normalize_intent_text(text: str, *, max_chars: int = INTENT_TEXT_MAX_CHARS) -> str:
+    """Normalize request intent text to the wire contract's ``note_text`` cap (<= 2000 chars, C06, C25)."""
+
+    cleaned = str(text or "").strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+
+
 class MessageMeta(BaseModel):
     """
     Optional metadata accompanying the message content.
