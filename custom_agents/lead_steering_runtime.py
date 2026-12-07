@@ -42,6 +42,7 @@ from storage.team_custody_repository import TeamCustodyRepository
 from storage.team_steering_sql import (
     ACTIVE_HOLD_SESSION_STATES,
     STEERING_STATE_WITH_LEAD,
+    TARGET_MODE_UNREACHABLE,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -320,6 +321,22 @@ async def build_turn_worker_intent_instruction(
     )
 
 
+def _session_needs_lead_decision(repo: Any, team_id: str, session: Any) -> bool:
+    """Whether ``session`` still requires a lead ``steering.decide`` (held subtasks or undecided unreachable targets; C44)."""
+
+    if getattr(session, "holds_sent", 0) > 0:
+        return True
+    list_targets = getattr(repo, "list_steering_targets", None)
+    if not callable(list_targets):
+        return False
+    targets = list_targets(team_id, session.person_steering_id)
+    return any(
+        getattr(t, "delivery_mode", None) == TARGET_MODE_UNREACHABLE
+        and getattr(t, "decision_action", None) is None
+        for t in targets
+    )
+
+
 async def handle_post_steering_turn_check(
     agent: Any,
     task_id: Optional[str],
@@ -354,15 +371,17 @@ async def handle_post_steering_turn_check(
     open_sessions = await asyncio.to_thread(
         repo.list_open_steering_sessions_for_root, team_id, task_id
     )
-    still_open = [
-        s
-        for s in open_sessions
-        if s.person_steering_id in had_open
-        and s.state in _OPEN_LEAD_DECISION_STATES
-        and s.holds_sent > 0
-        and s.person_steering_id not in extended_this_turn
-        and not coord.was_decided(task_id, s.person_steering_id)
-    ]
+    still_open: list[Any] = []
+    for session in open_sessions:
+        if (
+            session.person_steering_id not in had_open
+            or session.state not in _OPEN_LEAD_DECISION_STATES
+            or session.person_steering_id in extended_this_turn
+            or coord.was_decided(task_id, session.person_steering_id)
+        ):
+            continue
+        if await asyncio.to_thread(_session_needs_lead_decision, repo, team_id, session):
+            still_open.append(session)
     if not still_open:
         return False
 

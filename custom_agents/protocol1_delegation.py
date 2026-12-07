@@ -172,11 +172,16 @@ def _optional_str(mapping: Mapping[str, Any], key: str) -> Optional[str]:
     return None
 
 
-def _sanitize_action_type(raw: str) -> str:
+def sanitize_action_type(raw: str) -> str:
+    """Normalize an action or tool name to a schema-valid Protocol 1 ``held_action.action_type``."""
+
     cleaned = re.sub(r"[^a-z0-9_]", "_", str(raw or "").strip().lower())
     if not cleaned or not cleaned[0].isalpha():
         cleaned = f"action_{cleaned}" if cleaned else "action_unknown"
     return cleaned[:120]
+
+
+_sanitize_action_type = sanitize_action_type
 
 
 def _sanitize_choice_id(raw: str, index: int) -> str:

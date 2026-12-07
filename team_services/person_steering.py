@@ -650,7 +650,7 @@ class PersonSteeringService:
                 holds_sent=0,
                 direct_forwarded_count=direct_forwarded,
                 account_wait_until=None,
-                hold_until=None,
+                hold_until=hold_until if has_unreachable else None,
                 lead_outbox=lead_entry,
                 targets=tuple(targets),
             )

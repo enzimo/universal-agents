@@ -36,7 +36,6 @@ import contextlib
 import functools
 import json
 import logging
-import re
 import threading
 import weakref
 from dataclasses import dataclass, field
@@ -57,7 +56,20 @@ from access_catalog.catalog import (
     load_catalog,
 )
 from custom_messages.contracts.access_v2 import AccessLevel
-from custom_agents.protocol1_delegation import SHORT_TEXT_MAX, sanitize_wire_tool_id
+from custom_agents.protocol1_delegation import (
+    SHORT_TEXT_MAX,
+    sanitize_action_type,
+    sanitize_wire_tool_id,
+)
+from custom_agents.requester_waits import (
+    GUIDANCE_ACCEPTED_EVENT,
+    GUIDANCE_APPLIED_EVENT,
+    GUIDANCE_TAKEN_EVENTS,
+    STEERING_HOLD_APPLIED_EVENT,
+    STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT,
+    STEERING_RELEASE_APPLIED_EVENT,
+    SYNTHETIC_REFUSAL_CLEAR_REASON,
+)
 from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.values import parse_timestamp
@@ -79,31 +91,7 @@ WORKER_HOLD_BEFORE_TOOL_ORDER = -100.0
 WORKER_HOLD_AFTER_TOOL_ORDER = 100.0
 WORKER_HOLD_BEFORE_MODEL_ORDER = -150.0
 
-STEERING_HOLD_APPLIED_EVENT = "task_steering_hold_applied"
-STEERING_RELEASE_APPLIED_EVENT = "task_steering_release_applied"
-STEERING_HOLD_TIMED_OUT_LOCALLY_EVENT = "task_steering_hold_timed_out_locally"
-GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
-GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
-SYNTHETIC_REFUSAL_CLEAR_REASON = "guidance_cleared_hold_before_refusal"
-
-_GUIDANCE_HISTORY_EVENTS = frozenset(
-    {
-        GUIDANCE_ACCEPTED_EVENT,
-        GUIDANCE_APPLIED_EVENT,
-    }
-)
-_ACTION_TYPE_SANITIZE_RE = re.compile(r"[^a-z0-9_]+")
-
-
-def _sanitize_action_type(raw: str) -> str:
-    """Sanitize a tool/action name to wire ``held_action.action_type`` (``^[a-z][a-z0-9_]{0,119}$``)."""
-
-    cleaned = _ACTION_TYPE_SANITIZE_RE.sub("_", str(raw or "").strip().lower()).strip("_")
-    if not cleaned:
-        return "tool"
-    if not ("a" <= cleaned[0] <= "z"):
-        cleaned = f"tool_{cleaned}"
-    return cleaned[:120]
+_GUIDANCE_HISTORY_EVENTS = GUIDANCE_TAKEN_EVENTS
 
 
 def _is_synthetic_refusal_clear(details: Mapping[str, Any], steer_id: str) -> bool:
@@ -748,7 +736,7 @@ class WorkerHoldRegistry:
                 actions.append(
                     {
                         "action_id": call_key,
-                        "action_type": _sanitize_action_type(tool_name),
+                        "action_type": sanitize_action_type(tool_name),
                         "state": "outcome_unknown",
                         "summary": f"In-flight outward tool call '{tool_name}' when steering hold arrived."[
                             :SHORT_TEXT_MAX
@@ -767,7 +755,7 @@ class WorkerHoldRegistry:
     ) -> dict[str, Any]:
         entry = {
             "action_id": action_id,
-            "action_type": _sanitize_action_type(action_type),
+            "action_type": sanitize_action_type(action_type),
             "state": "held",
             "summary": summary[:SHORT_TEXT_MAX],
         }

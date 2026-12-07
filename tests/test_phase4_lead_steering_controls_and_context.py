@@ -1093,8 +1093,11 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F7: _resume_interrupted_task_turn calls maybe_run_post_steering_turn_check in finally unless cancelled."""
+    """F7 + C45: steering arriving while lead root is blocked on a local interrupt is promoted to queue index 0
+    by the real post-steering check when _resume_interrupted_task_turn settles (unless shutdown-cancelled)."""
 
+    from custom_agents.lead_steering_runtime import request_priority_steering_turn
+    from custom_agents.task_human_interaction_blockers import TIMED_WAIT_BLOCKER
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_steering_runtime import (
         StrandsInterruptedTurnSession,
@@ -1111,27 +1114,42 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     )
     tm.set_owner_identity("lead_1", "Lead", TEAM, "TeamArchitect")
     assert tm.add_task(
+        Task(task_id="root_other", task_type=MessageMetaType.REQUEST, problem_statement="Other"),
+        MessageHeader(from_agent_id="gateway"),
+        MessageMeta(msg_correlation_id="corr_other"),
+        owner_person_id="person_1",
+    )
+    assert tm.add_task(
         Task(task_id="root_f7", task_type=MessageMetaType.REQUEST, problem_statement="Root"),
         MessageHeader(from_agent_id="gateway"),
         MessageMeta(msg_correlation_id="corr_f7"),
         owner_person_id="person_1",
     )
+    # Remove root_f7 from queue (paused on local blocker) while root_other sits queued.
+    tm.task_state.task_queue.clear()
+    tm.enqueue_task("root_other")
     tm.update_main_task_state("root_f7", ProgressState.WAITING, "2026-12-06T12:00:00Z")
+    tm.task_state.human_interaction_blockers["root_f7"] = {
+        "kind": TIMED_WAIT_BLOCKER,
+        "interrupt_id": "int_1",
+        "wait_id": "wait_1",
+    }
 
-    post_checks: list[str] = []
-
-    async def _record_post_check(_agent: Any, tid: Optional[str], **_kw: Any) -> bool:
-        if tid:
-            post_checks.append(tid)
-        return True
-
-    async def _fake_run_resumed_ok(*_a: Any, **_kw: Any) -> str:
+    async def _fake_run_resumed_ok(
+        agent: Any, _session: Any, _steering: Any, _task_info: Any, _blocks: Any, _stop: Any
+    ) -> str:
+        # Simulate resumed turn settling back to WAITING after blocker was cleared by _resume_interrupted_task_turn.
+        await agent.task_manager.operations_runtime.run(
+            agent.task_manager.update_main_task_state,
+            "root_f7",
+            ProgressState.WAITING,
+            "2026-12-06T12:01:00Z",
+        )
         return "resumed_ok"
 
     async def _fake_run_resumed_cancel(*_a: Any, **_kw: Any) -> str:
         raise asyncio.CancelledError("shutdown")
 
-    monkeypatch.setattr("custom_agents.lead_steering_runtime.maybe_run_post_steering_turn_check", _record_post_check)
     monkeypatch.setattr("custom_agents.task_steering_runtime._run_resumed_turn", _fake_run_resumed_ok)
     monkeypatch.setattr("custom_agents.task_steering_runtime.stop_tool_calls", AsyncMock())
 
@@ -1163,6 +1181,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         name="Lead",
         team_id=TEAM,
         is_team_lead=True,
+        paused=True,
         task_manager=tm,
         _interrupted_turn_sessions={"root_f7": _make_session()},
         _pending_interrupt_responses={"root_f7": _make_steering()},
@@ -1172,19 +1191,37 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         _logger=logging.getLogger("test.f7"),
     )
 
-    # Normal resumed turn runs maybe_run_post_steering_turn_check in finally!
+    # 1. Steering arrives while root_f7 is paused on a local blocker: returns False (blocked)
+    #    but records priority_requested so it is NOT stranded once the blocker clears!
+    assert await request_priority_steering_turn(lead, "root_f7", reason="arrived_while_blocked") is False
+    assert get_lead_steering_coordinator(lead).is_priority_requested("root_f7") is True
+    assert list(tm.task_state.task_queue) == ["root_other"]
+
+    # 2. Local blocker clears and _resume_interrupted_task_turn runs -> REAL handle_post_steering_turn_check
+    #    promotes root_f7 to queue index 0 ahead of root_other and wakes it to ACCEPTED!
     result = await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
     assert result == "resumed_ok"
-    assert post_checks == ["root_f7"]
+    assert list(tm.task_state.task_queue)[0] == "root_f7"
+    assert list(tm.task_state.task_queue) == ["root_f7", "root_other"]
+    info_after = tm.get_task_info("root_f7")
+    assert info_after is not None and info_after.state == ProgressState.ACCEPTED
 
-    # CancelledError skips maybe_run_post_steering_turn_check cleanly!
-    post_checks.clear()
+    # 3. CancelledError during shutdown skips maybe_run_post_steering_turn_check cleanly (does not enqueue)!
+    tm.task_state.task_queue.clear()
+    tm.enqueue_task("root_other")
+    tm.update_main_task_state("root_f7", ProgressState.WAITING, "2026-12-06T12:02:00Z")
+    tm.task_state.human_interaction_blockers["root_f7"] = {
+        "kind": TIMED_WAIT_BLOCKER,
+        "interrupt_id": "int_1",
+        "wait_id": "wait_1",
+    }
+    assert await request_priority_steering_turn(lead, "root_f7", reason="arrived_before_shutdown") is False
     lead._interrupted_turn_sessions = {"root_f7": _make_session()}
     lead._pending_interrupt_responses = {"root_f7": _make_steering()}
     monkeypatch.setattr("custom_agents.task_steering_runtime._run_resumed_turn", _fake_run_resumed_cancel)
     with pytest.raises(asyncio.CancelledError):
         await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
-    assert post_checks == []
+    assert list(tm.task_state.task_queue) == ["root_other"]
 
 
 @pytest.mark.asyncio

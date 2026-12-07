@@ -967,6 +967,107 @@ async def test_f2_zero_hold_session_with_unreachable_subtasks_stays_with_lead_un
         assert sess_final is not None and sess_final.state == "decided"
 
 
+@pytest.mark.asyncio
+async def test_c44_zero_hold_unreachable_session_gets_c10_followup_and_times_out_for_purge(
+    tmp_path: Path,
+) -> None:
+    """C44: 0-hold session with undecided unreachable subtask gets C10 follow-up, expires to timed_out, and purges."""
+
+    from custom_agents.lead_steering_runtime import (
+        get_lead_steering_coordinator,
+        handle_post_steering_turn_check,
+    )
+    from custom_messages.enums import ProgressState
+
+    with backend_storage("sqlite", tmp_path) as settings:
+        env = _setup_env(settings, tmp_path)
+        now = env["clock"].now
+        repo: TeamCustodyRepository = env["custody_repo"]
+        _seed_task(
+            repo,
+            task_id="root_c44",
+            root_task_id="root_c44",
+            parent_task_id=None,
+            person_ref=env["alice_ref"],
+            now=now,
+            conversation_id="conv_c44",
+            target_id="lead_1",
+            claim_by=("lead_1", "TeamArchitect", "lead"),
+        )
+        _seed_task(
+            repo,
+            task_id="sub_off_c44",
+            root_task_id="root_c44",
+            parent_task_id="root_c44",
+            person_ref=env["alice_ref"],
+            now=now,
+            conversation_id="conv_c44",
+            target_id="worker_off",
+            claim_by=("worker_off", "Worker", "worker"),
+        )
+
+        stack = _build_service_stack(env, offline_agents={"worker_off"}, hold_seconds=300)
+        reply = await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.steer",
+                {"steer_id": "ps_c44", "task_id": "root_c44", "text": "Adjust scope"},
+                person_ref=env["alice_ref"],
+                command_id="ps_c44",
+            )
+        )
+        assert reply["holds_sent"] == 0
+        sess = repo.get_steering_session(TEAM, "ps_c44")
+        assert sess is not None
+        assert sess.state == STEERING_STATE_WITH_LEAD
+        assert sess.hold_until == now + timedelta(seconds=300)
+
+        # 1. C10 follow-up covers 0-hold sessions that have undecided unreachable targets!
+        enqueued: list[tuple[str, bool]] = []
+        root_info = SimpleNamespace(state=ProgressState.WAITING)
+
+        class _MiniTM:
+            task_state = SimpleNamespace(task_queue=[], human_interaction_blockers={})
+
+            def get_task_info(self, tid: str) -> Any:
+                return root_info if tid == "root_c44" else None
+
+            def update_main_task_state(self, _tid: str, st: Any, _ts: str) -> None:
+                root_info.state = st
+
+            def enqueue_task(self, tid: str, *, front: bool = False) -> bool:
+                enqueued.append((tid, front))
+                return True
+
+        lead = SimpleNamespace(id="lead_1", team_id=TEAM, is_team_lead=True, task_manager=_MiniTM())
+        coord = get_lead_steering_coordinator(lead)
+        coord.record_turn_open_sessions("root_c44", {"ps_c44"})
+        assert await handle_post_steering_turn_check(lead, "root_c44", custody_repo=repo) is True
+        assert enqueued == [("root_c44", True)]
+
+        # 2. If the lead STILL never calls steering.decide, hold_until scanner expires it to timed_out!
+        env["clock"].now = now + timedelta(seconds=301)
+        assert await stack["steering"].scan_due_sessions() == (0, 1)
+        sess_timed_out = repo.get_steering_session(TEAM, "ps_c44")
+        assert sess_timed_out is not None and sess_timed_out.state == STEERING_STATE_TIMED_OUT
+
+        prog = await stack["ops"].handle(
+            _verify(
+                env,
+                "tasks.progress",
+                {"request_id": "prog_c44", "conversation_id": "conv_c44"},
+                person_ref=env["alice_ref"],
+                command_id="prog_c44",
+            )
+        )
+        assert prog["steering"]["state"] == "timed_out"
+
+        # 3. Past retention, maintain() purges the terminal timed_out session (no C15 leak)!
+        env["clock"].now = now + timedelta(days=9)
+        await stack["steering"].maintain()
+        assert repo.get_steering_session(TEAM, "ps_c44") is None
+
+
 def test_f4_team_view_writer_is_agent_reachable_consults_live_team_agents() -> None:
     """F4: TeamViewWriter.is_agent_reachable uses live TeamAgents when ready and falls back to roster otherwise."""
 

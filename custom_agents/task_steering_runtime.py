@@ -85,6 +85,8 @@ from custom_agents.prompt_context_sanitization import render_replied_message_lin
 from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.requester_waits import (
     ANSWER_TAKEN_EVENTS,
+    GUIDANCE_ACCEPTED_EVENT,
+    GUIDANCE_APPLIED_EVENT,
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_RESPONSE_RECOVERY_EVENT,
     INTERRUPT_RESUMED_EVENT,
@@ -144,8 +146,6 @@ from custom_messages.enums import (
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 
 logger = logging.getLogger(__name__)
-GUIDANCE_ACCEPTED_EVENT = "task_steering_proactive_guidance_accepted"
-GUIDANCE_APPLIED_EVENT = "task_steering_proactive_guidance_applied"
 # ``details`` key of an accepted guidance's history entry that holds the whole
 # ``TaskSteering`` (``_record_guidance_history``); restart rebuilds pending
 # guidance from it, and the upgrade notice reads the files releases before

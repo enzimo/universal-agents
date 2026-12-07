@@ -70,7 +70,13 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Awaitable, Callable, Mapping, Optional, Protocol, Sequence, get_args, get_origin
 
 from custom_agents.conversation_attachments import task_files_details
-from custom_agents.requester_waits import ANSWER_TAKEN_EVENTS
+from custom_agents.requester_waits import (
+    ANSWER_TAKEN_EVENTS,
+    GUIDANCE_TAKEN_EVENTS,
+    STEERING_HOLD_APPLIED_EVENT,
+    STEERING_RELEASE_APPLIED_EVENT,
+    SYNTHETIC_REFUSAL_CLEAR_REASON,
+)
 from custom_agents.task_human_interaction_blockers import clear_stale_access_blocker
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import (
@@ -141,9 +147,6 @@ def _access_decision_states_from_contract() -> frozenset[str]:
 
 VALID_ACCESS_DECISION_STATES = _access_decision_states_from_contract()
 PHASE4_CHANGE_DECISION_STATES = frozenset({"change_decided", "change_not_decided"})
-
-STEERING_HOLD_APPLIED_EVENT = "task_steering_hold_applied"
-STEERING_RELEASE_APPLIED_EVENT = "task_steering_release_applied"
 
 
 def _utc(moment: datetime) -> datetime:
@@ -1438,8 +1441,6 @@ async def _record_hold_cleared_on_refusal(
 ) -> None:
     """Persist release history if a hold was cleared before a guidance refusal so restarts agree (C02, C05)."""
 
-    from custom_agents.worker_steering_hold import SYNTHETIC_REFUSAL_CLEAR_REASON
-
     with contextlib.suppress(Exception):
         await _run_tm_op(
             agent.task_manager,
@@ -1653,12 +1654,7 @@ async def apply_protocol1_task_steer(
 # -- control-plane coordinator ------------------------------------------------------
 
 
-_GUIDANCE_TAKEN_EVENTS = frozenset(
-    {
-        "task_steering_proactive_guidance_accepted",
-        "task_steering_proactive_guidance_applied",
-    }
-)
+_GUIDANCE_TAKEN_EVENTS = GUIDANCE_TAKEN_EVENTS
 
 
 def _task_history_recorded_steer(task: Any, steer_id: str) -> bool:
