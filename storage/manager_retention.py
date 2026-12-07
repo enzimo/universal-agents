@@ -35,6 +35,14 @@ from custom_messages.enums import (
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
 from knowledge_base.vocabulary import ContributionStatus, NoteStatus
 from storage.config import StorageSettings
+from storage.coordination_repository import (
+    PENDING_WAIT_ENDS_TABLE,
+    RESOURCE_NOTES_TABLE,
+    WORK_CLAIM_RESOURCES_TABLE,
+    WORK_CLAIMS_TABLE,
+    WORK_WAITS_TABLE,
+    prune_coordination_batch,
+)
 from storage.delegated_task_repository import (
     DELEGATED_QUEUED,
     DELEGATED_RUNNING,
@@ -126,6 +134,7 @@ def build_manager_retention_handlers(
         "memory_review_jobs_completed": _bind(settings, _prune_memory_review_jobs_completed),
         "memory_review_cleanup_events": _bind(settings, _prune_memory_review_cleanup_events),
         "conversation_context_epochs_legacy": _bind(settings, _prune_conversation_context_epochs_legacy),
+        "shared_work_coordination": _bind(settings, _prune_shared_work_coordination),
     }
     if extra_handlers:
         handlers.update(extra_handlers)
@@ -1232,6 +1241,94 @@ def _prune_memory_review_cleanup_events(
         pk_columns=("event_id",),
         where_sql=f"created_at < {p}",
         params=(ctx.cutoff_iso,),
+    )
+
+
+def _prune_shared_work_coordination(
+    settings: StorageSettings, ctx: RetentionRuleContext
+) -> RetentionRuleOutcome:
+    """Prune ended shared-work claims, waits, published wait-ends, and expired notes older than 7 days."""
+
+    dialect = storage_dialect(settings)
+    with connect_for_retention(settings) as conn:
+        if not table_exists(conn, dialect, WORK_CLAIMS_TABLE):
+            return _empty_outcome(ctx)
+        if ctx.dry_run:
+            batch = prune_coordination_batch(
+                conn,
+                dialect,
+                before=ctx.cutoff,
+                batch_size=ctx.batch_size,
+                dry_run=True,
+            )
+            oldest = _min_timestamp(
+                conn,
+                WORK_CLAIMS_TABLE,
+                "CASE WHEN ended_at_utc <> '' THEN ended_at_utc ELSE ends_at_utc END",
+            )
+            related: dict[str, int] = {}
+            _add_related(related, WORK_CLAIM_RESOURCES_TABLE, batch.claim_resources)
+            _add_related(related, WORK_WAITS_TABLE, batch.waits)
+            _add_related(related, PENDING_WAIT_ENDS_TABLE, batch.pending_wait_ends)
+            _add_related(related, RESOURCE_NOTES_TABLE, batch.notes)
+            return RetentionRuleOutcome(
+                rule_id=ctx.rule.rule_id,
+                table=WORK_CLAIMS_TABLE,
+                setting_group=ctx.rule.setting_group.value,
+                retention_days=ctx.retention_days,
+                rows=batch.claims,
+                dry_run=True,
+                oldest_kept=oldest,
+                related_rows=related,
+            )
+
+    total_claims = 0
+    related = {}
+    more_remaining = False
+    batches = 0
+    while True:
+        if batches > 0 and ctx.budget_exhausted():
+            more_remaining = True
+            break
+        with connect_for_retention(settings) as conn:
+            conn.begin_write()
+            batch = prune_coordination_batch(
+                conn,
+                dialect,
+                before=ctx.cutoff,
+                batch_size=ctx.batch_size,
+                dry_run=False,
+            )
+            conn.commit()
+        total_claims += batch.claims
+        _add_related(related, WORK_CLAIM_RESOURCES_TABLE, batch.claim_resources)
+        _add_related(related, WORK_WAITS_TABLE, batch.waits)
+        _add_related(related, PENDING_WAIT_ENDS_TABLE, batch.pending_wait_ends)
+        _add_related(related, RESOURCE_NOTES_TABLE, batch.notes)
+        batches += 1
+        if not batch.more_remaining:
+            break
+
+    with connect_for_retention(settings) as conn:
+        oldest = (
+            _min_timestamp(
+                conn,
+                WORK_CLAIMS_TABLE,
+                "CASE WHEN ended_at_utc <> '' THEN ended_at_utc ELSE ends_at_utc END",
+            )
+            if table_exists(conn, dialect, WORK_CLAIMS_TABLE)
+            else None
+        )
+    return RetentionRuleOutcome(
+        rule_id=ctx.rule.rule_id,
+        table=WORK_CLAIMS_TABLE,
+        setting_group=ctx.rule.setting_group.value,
+        retention_days=ctx.retention_days,
+        rows=total_claims,
+        dry_run=False,
+        oldest_kept=oldest,
+        more_remaining=more_remaining,
+        related_rows=related,
     )
 
 

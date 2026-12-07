@@ -251,6 +251,17 @@ def format_storage_utc(value: datetime | str) -> str:
     return parse_utc(value).isoformat(timespec="microseconds")
 
 
+def format_wire_timestamp(value: datetime | str) -> str:
+    """UTC RFC 3339 timestamp with three fractional digits, matching the v1 wire contract (C15).
+
+    Uses only stdlib ``datetime`` so covered store transactions never trigger lazy wire
+    module imports while holding a database write lock.
+    """
+
+    moment = parse_utc(value)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
 def _utc_iso(moment: datetime | str) -> str:
     return format_storage_utc(moment)
 
@@ -1388,6 +1399,414 @@ class CoordinationRepository:
             conn.commit()
             return seq
 
+    def delete_person_records(self, person_id: str) -> dict[str, int]:
+        with self.connect() as conn:
+            conn.begin_write()
+            deleted = delete_person_coordination_records(conn, self.dialect, person_id=person_id)
+            conn.commit()
+            return deleted
+
+    def prune_batch(
+        self,
+        *,
+        before: datetime,
+        team_id: Optional[str] = None,
+        batch_size: int = 500,
+        dry_run: bool = False,
+    ) -> CoordinationPruneBatch:
+        with self.connect() as conn:
+            if not dry_run:
+                conn.begin_write()
+            result = prune_coordination_batch(
+                conn,
+                self.dialect,
+                before=before,
+                team_id=team_id,
+                batch_size=batch_size,
+                dry_run=dry_run,
+            )
+            if not dry_run:
+                conn.commit()
+            return result
+
+
+@dataclass(frozen=True)
+class CoordinationPruneBatch:
+    """Counts from one coordination retention batch (live delete or dry-run count)."""
+
+    claims: int = 0
+    claim_resources: int = 0
+    waits: int = 0
+    pending_wait_ends: int = 0
+    notes: int = 0
+    more_remaining: bool = False
+
+
+def delete_person_coordination_records(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    person_id: str,
+) -> dict[str, int]:
+    """Delete all coordination rows belonging to or scoped to a departed person (A1, caller commits).
+
+    Obeys the canonical lock order (C10): callers in ``PersonDepartureRepository.delete_person_records``
+    delete covered-store rows first, then call this function which acquires ``lock_team_coordination``
+    in deterministic sorted ``team_id`` order before deleting coordination rows.
+    """
+
+    target_person = str(person_id or "").strip()
+    if not target_person or not coordination_tables_present(conn, dialect):
+        return {}
+    p = dialect.bind
+
+    team_ids: set[str] = set()
+    for sql, params in (
+        (f"SELECT DISTINCT team_id FROM {WORK_CLAIMS_TABLE} WHERE person_id = {p}", (target_person,)),
+        (f"SELECT DISTINCT team_id FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE person_scope = {p}", (target_person,)),
+        (
+            f"SELECT DISTINCT team_id FROM {WORK_WAITS_TABLE} WHERE person_id = {p} OR person_scope = {p}",
+            (target_person, target_person),
+        ),
+        (
+            f"SELECT DISTINCT team_id FROM {RESOURCE_NOTES_TABLE} WHERE person_id = {p} OR person_scope = {p}",
+            (target_person, target_person),
+        ),
+    ):
+        for row in conn.execute(sql, params).fetchall():
+            if row[0]:
+                team_ids.add(str(row[0]))
+
+    for team_id in sorted(team_ids):
+        lock_team_coordination(conn, dialect, team_id)
+
+    deleted: dict[str, int] = {}
+
+    claim_rows = conn.execute(
+        f"""
+        SELECT team_id, claim_id FROM {WORK_CLAIMS_TABLE} WHERE person_id = {p}
+        UNION
+        SELECT DISTINCT team_id, claim_id FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE person_scope = {p}
+        """,
+        (target_person, target_person),
+    ).fetchall()
+    claim_pairs = [(str(r[0]), str(r[1])) for r in claim_rows]
+
+    res_deleted = 0
+    for team_id, claim_id in claim_pairs:
+        cur = conn.execute(
+            f"DELETE FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE team_id = {p} AND claim_id = {p}",
+            (team_id, claim_id),
+        )
+        res_deleted += int(cur.rowcount or 0)
+    cur = conn.execute(
+        f"DELETE FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE person_scope = {p}",
+        (target_person,),
+    )
+    res_deleted += int(cur.rowcount or 0)
+    if res_deleted:
+        deleted[WORK_CLAIM_RESOURCES_TABLE] = res_deleted
+
+    claims_deleted = 0
+    for team_id, claim_id in claim_pairs:
+        cur = conn.execute(
+            f"DELETE FROM {WORK_CLAIMS_TABLE} WHERE team_id = {p} AND claim_id = {p}",
+            (team_id, claim_id),
+        )
+        claims_deleted += int(cur.rowcount or 0)
+    if claims_deleted:
+        deleted[WORK_CLAIMS_TABLE] = claims_deleted
+
+    wait_rows = conn.execute(
+        f"SELECT team_id, wait_id FROM {WORK_WAITS_TABLE} WHERE person_id = {p} OR person_scope = {p}",
+        (target_person, target_person),
+    ).fetchall()
+    wait_pairs = [(str(r[0]), str(r[1])) for r in wait_rows]
+
+    pending_deleted = 0
+    for team_id, wait_id in wait_pairs:
+        cur = conn.execute(
+            f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+            (team_id, wait_id),
+        )
+        pending_deleted += int(cur.rowcount or 0)
+    if pending_deleted:
+        deleted[PENDING_WAIT_ENDS_TABLE] = pending_deleted
+
+    waits_deleted = 0
+    for team_id, wait_id in wait_pairs:
+        cur = conn.execute(
+            f"DELETE FROM {WORK_WAITS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+            (team_id, wait_id),
+        )
+        waits_deleted += int(cur.rowcount or 0)
+    if waits_deleted:
+        deleted[WORK_WAITS_TABLE] = waits_deleted
+
+    cur = conn.execute(
+        f"DELETE FROM {RESOURCE_NOTES_TABLE} WHERE person_id = {p} OR person_scope = {p}",
+        (target_person, target_person),
+    )
+    notes_deleted = int(cur.rowcount or 0)
+    if notes_deleted:
+        deleted[RESOURCE_NOTES_TABLE] = notes_deleted
+
+    return deleted
+
+
+def prune_coordination_batch(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    before: datetime,
+    team_id: Optional[str] = None,
+    batch_size: int = 500,
+    dry_run: bool = False,
+) -> CoordinationPruneBatch:
+    """Prune (or dry-run count) ended coordination rows older than ``before`` (7-day ledger retention).
+
+    Preserves all active claims, active waits, ended waits with unpublished ``wait.ended`` outbox
+    rows, active/unexpired notes, and ended rows newer than ``before``. On PostgreSQL uses
+    ``FOR UPDATE SKIP LOCKED`` so pruning never blocks or deadlocks active writers.
+    """
+
+    if not coordination_tables_present(conn, dialect):
+        return CoordinationPruneBatch()
+    p = dialect.bind
+    cutoff_iso = _utc_iso(before)
+    limit = max(1, int(batch_size))
+    team_filter = f"team_id = {p} AND " if team_id else ""
+    team_param: tuple[Any, ...] = (team_id,) if team_id else ()
+    skip_locked = " FOR UPDATE SKIP LOCKED" if dialect is POSTGRES else ""
+
+    claim_where = (
+        f"{team_filter}state <> {p} "
+        f"AND (CASE WHEN ended_at_utc <> '' THEN ended_at_utc ELSE ends_at_utc END) < {p}"
+    )
+    claim_params = (*team_param, ClaimState.ACTIVE.value, cutoff_iso)
+
+    wait_where = (
+        f"{team_filter}state <> {p} "
+        f"AND (CASE WHEN ended_at_utc <> '' THEN ended_at_utc ELSE ends_by_utc END) < {p} "
+        f"AND NOT EXISTS ("
+        f"SELECT 1 FROM {PENDING_WAIT_ENDS_TABLE} pwe "
+        f"WHERE pwe.team_id = {WORK_WAITS_TABLE}.team_id "
+        f"AND pwe.wait_id = {WORK_WAITS_TABLE}.wait_id "
+        f"AND pwe.published_at_utc = ''"
+        f")"
+    )
+    wait_params = (*team_param, WaitState.WAITING.value, cutoff_iso)
+
+    pending_where = f"{team_filter}published_at_utc <> '' AND published_at_utc < {p}"
+    pending_params = (*team_param, cutoff_iso)
+
+    note_where = (
+        f"{team_filter}"
+        f"((state <> {p} AND written_at_utc < {p}) "
+        f"OR (expires_at_utc <> '' AND expires_at_utc < {p}))"
+    )
+    note_params = (*team_param, NoteState.ACTIVE.value, cutoff_iso, cutoff_iso)
+
+    if dry_run:
+        claims_count = int(
+            (
+                conn.execute(f"SELECT COUNT(*) FROM {WORK_CLAIMS_TABLE} WHERE {claim_where}", claim_params).fetchone()
+                or [0]
+            )[0]
+        )
+        res_count = int(
+            (
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM {WORK_CLAIM_RESOURCES_TABLE} r
+                    WHERE EXISTS (
+                        SELECT 1 FROM {WORK_CLAIMS_TABLE} c
+                        WHERE c.team_id = r.team_id AND c.claim_id = r.claim_id
+                          AND c.state <> {p}
+                          AND (CASE WHEN c.ended_at_utc <> '' THEN c.ended_at_utc ELSE c.ends_at_utc END) < {p}
+                          {f'AND c.team_id = {p}' if team_id else ''}
+                    )
+                    """,
+                    (ClaimState.ACTIVE.value, cutoff_iso, *team_param),
+                ).fetchone()
+                or [0]
+            )[0]
+        )
+        waits_count = int(
+            (
+                conn.execute(f"SELECT COUNT(*) FROM {WORK_WAITS_TABLE} WHERE {wait_where}", wait_params).fetchone()
+                or [0]
+            )[0]
+        )
+        pending_count = int(
+            (
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM {PENDING_WAIT_ENDS_TABLE} pwe
+                    WHERE {f'pwe.team_id = {p} AND ' if team_id else ''}
+                      pwe.published_at_utc <> '' AND (
+                        pwe.published_at_utc < {p}
+                        OR EXISTS (
+                            SELECT 1 FROM {WORK_WAITS_TABLE} w
+                            WHERE w.team_id = pwe.team_id AND w.wait_id = pwe.wait_id
+                              AND w.state <> {p}
+                              AND (CASE WHEN w.ended_at_utc <> '' THEN w.ended_at_utc ELSE w.ends_by_utc END) < {p}
+                        )
+                      )
+                    """,
+                    (*team_param, cutoff_iso, WaitState.WAITING.value, cutoff_iso),
+                ).fetchone()
+                or [0]
+            )[0]
+        )
+        notes_count = int(
+            (
+                conn.execute(f"SELECT COUNT(*) FROM {RESOURCE_NOTES_TABLE} WHERE {note_where}", note_params).fetchone()
+                or [0]
+            )[0]
+        )
+        return CoordinationPruneBatch(
+            claims=claims_count,
+            claim_resources=res_count,
+            waits=waits_count,
+            pending_wait_ends=pending_count,
+            notes=notes_count,
+            more_remaining=False,
+        )
+
+    claim_rows = conn.execute(
+        f"""
+        SELECT team_id, claim_id FROM {WORK_CLAIMS_TABLE}
+        WHERE {claim_where}
+        ORDER BY team_id, claim_id
+        LIMIT {limit}{skip_locked}
+        """,
+        claim_params,
+    ).fetchall()
+    res_deleted = 0
+    claims_deleted = 0
+    for row in claim_rows:
+        t_id, c_id = str(row[0]), str(row[1])
+        cur_r = conn.execute(
+            f"DELETE FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE team_id = {p} AND claim_id = {p}",
+            (t_id, c_id),
+        )
+        res_deleted += int(cur_r.rowcount or 0)
+        cur_c = conn.execute(
+            f"DELETE FROM {WORK_CLAIMS_TABLE} WHERE team_id = {p} AND claim_id = {p}",
+            (t_id, c_id),
+        )
+        claims_deleted += int(cur_c.rowcount or 0)
+
+    wait_rows = conn.execute(
+        f"""
+        SELECT team_id, wait_id FROM {WORK_WAITS_TABLE}
+        WHERE {wait_where}
+        ORDER BY team_id, wait_id
+        LIMIT {limit}{skip_locked}
+        """,
+        wait_params,
+    ).fetchall()
+    pending_deleted = 0
+    waits_deleted = 0
+    for row in wait_rows:
+        t_id, w_id = str(row[0]), str(row[1])
+        cur_p = conn.execute(
+            f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p} AND published_at_utc <> ''",
+            (t_id, w_id),
+        )
+        pending_deleted += int(cur_p.rowcount or 0)
+        cur_w = conn.execute(
+            f"DELETE FROM {WORK_WAITS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+            (t_id, w_id),
+        )
+        waits_deleted += int(cur_w.rowcount or 0)
+
+    extra_pending_rows = conn.execute(
+        f"""
+        SELECT team_id, wait_id FROM {PENDING_WAIT_ENDS_TABLE}
+        WHERE {pending_where}
+        ORDER BY team_id, wait_id
+        LIMIT {limit}{skip_locked}
+        """,
+        pending_params,
+    ).fetchall()
+    for row in extra_pending_rows:
+        cur_ep = conn.execute(
+            f"DELETE FROM {PENDING_WAIT_ENDS_TABLE} WHERE team_id = {p} AND wait_id = {p}",
+            (str(row[0]), str(row[1])),
+        )
+        pending_deleted += int(cur_ep.rowcount or 0)
+
+    note_rows = conn.execute(
+        f"""
+        SELECT team_id, note_id FROM {RESOURCE_NOTES_TABLE}
+        WHERE {note_where}
+        ORDER BY team_id, note_id
+        LIMIT {limit}{skip_locked}
+        """,
+        note_params,
+    ).fetchall()
+    notes_deleted = 0
+    for row in note_rows:
+        cur_n = conn.execute(
+            f"DELETE FROM {RESOURCE_NOTES_TABLE} WHERE team_id = {p} AND note_id = {p}",
+            (str(row[0]), str(row[1])),
+        )
+        notes_deleted += int(cur_n.rowcount or 0)
+
+    more = (
+        len(claim_rows) >= limit
+        or len(wait_rows) >= limit
+        or len(extra_pending_rows) >= limit
+        or len(note_rows) >= limit
+    )
+    return CoordinationPruneBatch(
+        claims=claims_deleted,
+        claim_resources=res_deleted,
+        waits=waits_deleted,
+        pending_wait_ends=pending_deleted,
+        notes=notes_deleted,
+        more_remaining=more,
+    )
+
+
+def prune_coordination_records(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    before: datetime,
+) -> dict[str, int]:
+    """Prune ended coordination rows older than ``before`` for one team inside an open write transaction."""
+
+    if not team_id or not coordination_tables_present(conn, dialect):
+        return {}
+    totals = {
+        WORK_CLAIMS_TABLE: 0,
+        WORK_CLAIM_RESOURCES_TABLE: 0,
+        WORK_WAITS_TABLE: 0,
+        PENDING_WAIT_ENDS_TABLE: 0,
+        RESOURCE_NOTES_TABLE: 0,
+    }
+    while True:
+        batch = prune_coordination_batch(
+            conn,
+            dialect,
+            before=before,
+            team_id=team_id,
+            batch_size=500,
+            dry_run=False,
+        )
+        totals[WORK_CLAIMS_TABLE] += batch.claims
+        totals[WORK_CLAIM_RESOURCES_TABLE] += batch.claim_resources
+        totals[WORK_WAITS_TABLE] += batch.waits
+        totals[PENDING_WAIT_ENDS_TABLE] += batch.pending_wait_ends
+        totals[RESOURCE_NOTES_TABLE] += batch.notes
+        if not batch.more_remaining:
+            break
+    return {table: count for table, count in totals.items() if count > 0}
+
 
 def create_coordination_repository(settings: StorageSettings) -> CoordinationRepository:
     """Create a ``CoordinationRepository`` for SQLite or PostgreSQL."""
@@ -1410,6 +1829,7 @@ __all__ = [
     "COORDINATION_LOCK_TIMEOUT_MS",
     "ClaimRecord",
     "ClaimState",
+    "CoordinationPruneBatch",
     "CoordinationRepository",
     "LAST_ACTIVITY_MAX_CHARS",
     "MAX_LIST_ITEMS",
@@ -1441,10 +1861,12 @@ __all__ = [
     "coordination_tables_present",
     "count_person_work",
     "create_coordination_repository",
+    "delete_person_coordination_records",
     "ensure_coordination_tables",
     "find_overlapping_claims",
     "find_overlapping_waits",
     "format_storage_utc",
+    "format_wire_timestamp",
     "insert_claim_tx",
     "insert_wait_tx",
     "is_file_key",
@@ -1458,6 +1880,8 @@ __all__ = [
     "parse_utc",
     "person_scope_for_key",
     "prefix_upper_bound",
+    "prune_coordination_batch",
+    "prune_coordination_records",
     "record_ref_to_resource_key",
     "resource_relation",
     "resources_overlap",

@@ -240,7 +240,7 @@ def work_writer(
     isolation without counting against change-ledger rule (b) (C01).
     """
 
-    coord_id = str(coordination_request_id or request_id or "").strip()
+    coord_id = str(coordination_request_id or "").strip()
     if scheduled:
         if person_id:
             return ChangeWriter(
@@ -248,7 +248,7 @@ def work_writer(
                 request_id=request_id,
                 person_id=person_id,
                 checked=checked,
-                coordination_request_id=coord_id,
+                coordination_request_id="" if (request_id and (not coord_id or coord_id == request_id)) else coord_id,
             )
         return ChangeWriter(ChangeWriterKind.SYSTEM, coordination_request_id=coord_id)
     if request_id:
@@ -257,7 +257,7 @@ def work_writer(
             request_id=request_id,
             person_id=person_id,
             checked=checked,
-            coordination_request_id=coord_id,
+            coordination_request_id="" if (not coord_id or coord_id == request_id) else coord_id,
         )
     if person_id:
         return ChangeWriter(
@@ -312,7 +312,6 @@ class PlannedChange:
     planned_canonical: Mapping[str, Any] | None = None
     # Explicit (resource_key, person_scope) supplied by the covered store from its domain record (C11).
     coordination_key: tuple[str, str] | None = None
-    extra_coordination_keys: tuple[tuple[str, str], ...] = ()
 
 
 def planned_values_digest(fields: Iterable[str], planned_values: Mapping[str, Any]) -> str:
@@ -758,33 +757,136 @@ def schedule_run_token_digest(context_id: str, permit: AuthorityTokenRecord) -> 
     return sha256(f"{context_id}:{permit.model_dump_json()}".encode("utf-8")).hexdigest()
 
 
-def _derive_request_registry_metadata(task: TaskSnapshotRecord) -> tuple[str, str, str]:
-    """Derive ``(kind, title, last_activity)`` for ``change_requests`` from a root ``TaskSnapshotRecord`` (C04)."""
+def _table_exists_safe(conn: Any, dialect: SqlDialect, table_name: str) -> bool:
+    if dialect is POSTGRES:
+        row = conn.execute("SELECT to_regclass(%s)", (table_name,)).fetchone()
+        return row is not None and row[0] is not None
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _parse_activity_timestamp(raw: str | None, fallback: datetime) -> datetime:
+    text = str(raw or "").strip()
+    if not text:
+        return fallback
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return fallback
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=fallback.tzinfo)
+    return parsed
+
+
+def _first_problem_line(problem_statement: str | None) -> str:
+    for line in str(problem_statement or "").splitlines():
+        cleaned = " ".join(line.split()).strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def _lookup_request_title(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    kind: str,
+    task: TaskSnapshotRecord,
+    schedule_id: str | None,
+) -> str:
+    """Resolve the request's human title from the owning manager-DB table (C17).
+
+    Sources:
+    - ``objective_work``: ``objectives.title`` by ``task.meta.objective_id``.
+    - ``scheduled_run``: ``scheduled_messages.schedule_name`` by verified ``schedule_id`` /
+      ``gateway_context.scheduled_job_id`` / ``gateway_context.heartbeat_source_id``.
+    - ``chat`` and ``parallel_thread``: ``GatewayContext`` carries no subject preview (only the
+      opaque ``delivery_ref``), so the title comes from ``conversation_threads.subject_preview``
+      by ``task.meta.conversation_id``.
+    Fallback for any kind when the source row is absent or blank: first non-empty line of
+    ``task.task.problem_statement``.
+    """
+
+    p = dialect.bind
+    raw_title = ""
+    if kind == "objective_work" and task.meta.objective_id and _table_exists_safe(conn, dialect, "objectives"):
+        row = conn.execute(
+            f"SELECT title FROM objectives WHERE objective_id = {p} LIMIT 1",
+            (task.meta.objective_id,),
+        ).fetchone()
+        if row is not None and row[0]:
+            raw_title = str(row[0]).strip()
+    elif kind == "scheduled_run" and schedule_id and _table_exists_safe(conn, dialect, "scheduled_messages"):
+        row = conn.execute(
+            f"SELECT schedule_name FROM scheduled_messages WHERE schedule_id = {p} LIMIT 1",
+            (schedule_id,),
+        ).fetchone()
+        if row is not None and row[0]:
+            raw_title = str(row[0]).strip()
+    elif task.meta.conversation_id and _table_exists_safe(conn, dialect, "conversation_threads"):
+        row = conn.execute(
+            f"SELECT subject_preview FROM conversation_threads WHERE conversation_id = {p} LIMIT 1",
+            (task.meta.conversation_id,),
+        ).fetchone()
+        if row is not None and row[0]:
+            raw_title = str(row[0]).strip()
+    if not raw_title:
+        raw_title = _first_problem_line(task.task.problem_statement)
+    return " ".join(raw_title.split())[:200]
+
+
+def _derive_request_registry_metadata(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    task: TaskSnapshotRecord,
+    now: datetime,
+    verified_schedule_id: str | None = None,
+) -> tuple[str, str, str, datetime]:
+    """Derive ``(kind, title, last_activity, last_activity_at)`` from typed snapshot fields and manager-DB lookups (C04, C17).
+
+    ``last_activity`` follows the same precedence as ``team_services.task_activity._latest_activity``:
+    newest non-empty ``task.task.execution_history`` summary, then newest ``task.task.task_state``
+    transition, then the snapshot's current ``task.state``.
+    """
 
     meta = task.meta
     gateway = meta.gateway_context
-    if getattr(meta, "objective_id", None) or getattr(meta, "objective_work_session_id", None):
+    schedule_id = (
+        verified_schedule_id
+        or (gateway.scheduled_job_id if gateway is not None else None)
+        or (gateway.heartbeat_source_id if gateway is not None else None)
+    )
+    if meta.objective_id or meta.objective_work_session_id:
         kind = "objective_work"
-    elif (gateway is not None and gateway.schedule_run is not None) or getattr(meta, "schedule_id", None):
+    elif (gateway is not None and (gateway.schedule_run is not None or gateway.scheduled_job_id or gateway.heartbeat_source_id)) or verified_schedule_id:
         kind = "scheduled_run"
-    elif gateway is not None and bool(getattr(gateway, "parallel_thread", False)):
+    elif gateway is not None and gateway.parallel_thread:
         kind = "parallel_thread"
     else:
         kind = "chat"
 
-    problem_lines = str(getattr(task.task, "problem_statement", "") or "").splitlines()
-    first_problem_line = problem_lines[0].strip() if problem_lines else ""
-    raw_title = (
-        str(getattr(meta, "schedule_name", "") or "").strip()
-        or str(getattr(meta, "objective_title", "") or "").strip()
-        or first_problem_line
-    )
-    title = " ".join(raw_title.split())[:200]
-    raw_activity = str(getattr(task, "latest_activity", "") or "").strip()
-    if not raw_activity:
-        raw_activity = f"Task {task.state.value.replace('_', ' ')}"
-    last_activity = " ".join(raw_activity.split())[:500]
-    return kind, title, last_activity
+    title = _lookup_request_title(conn, dialect, kind=kind, task=task, schedule_id=schedule_id)
+
+    last_activity = ""
+    last_activity_at = now
+    history = task.task.execution_history
+    if history:
+        latest = max(history, key=lambda entry: entry.timestamp)
+        summary = " ".join(latest.summary.split()).strip()[:500]
+        if summary:
+            last_activity = summary
+            last_activity_at = _parse_activity_timestamp(latest.timestamp, now)
+    if not last_activity and task.task.task_state:
+        last_state, moment_text = task.task.task_state[-1]
+        last_activity = f"Task state changed to {last_state.value}."[:500]
+        last_activity_at = _parse_activity_timestamp(moment_text, now)
+    if not last_activity:
+        last_activity = f"Task state is {task.state.value.replace('_', ' ')}."[:500]
+    return kind, title, last_activity, last_activity_at
 
 
 def _sync_request_registry_metadata(
@@ -795,12 +897,19 @@ def _sync_request_registry_metadata(
     request_id: str,
     task: TaskSnapshotRecord,
     now: datetime,
+    verified_schedule_id: str | None = None,
 ) -> None:
     from storage import coordination_repository as _coord
 
     if not _coord.coordination_tables_present(conn, dialect):
         return
-    kind, title, last_activity = _derive_request_registry_metadata(task)
+    kind, title, last_activity, last_activity_at = _derive_request_registry_metadata(
+        conn,
+        dialect,
+        task=task,
+        now=now,
+        verified_schedule_id=verified_schedule_id,
+    )
     _coord.update_request_registry_metadata(
         conn,
         dialect,
@@ -809,7 +918,7 @@ def _sync_request_registry_metadata(
         kind=kind,
         title=title,
         last_activity=last_activity,
-        last_activity_at=now,
+        last_activity_at=last_activity_at,
     )
 
 
@@ -852,7 +961,7 @@ def record_task_request_state(
 
     terminal = task.state in REQUEST_TERMINAL_STATES
 
-    def _reuse_admitted(request_id: str, token_digest: str) -> bool:
+    def _reuse_admitted(request_id: str, token_digest: str, *, verified_schedule_id: str | None = None) -> bool:
         existing = conn.execute(
             f"SELECT person_id, token_digest, root_task_id FROM change_requests WHERE team_id={dialect.bind} AND request_id={dialect.bind}",
             (team_id, request_id),
@@ -885,12 +994,18 @@ def record_task_request_state(
                 prune(conn, dialect, team_id=team_id, before=now - LEDGER_RETENTION)
             else:
                 _sync_request_registry_metadata(
-                    conn, dialect, team_id=team_id, request_id=request_id, task=task, now=now
+                    conn,
+                    dialect,
+                    team_id=team_id,
+                    request_id=request_id,
+                    task=task,
+                    now=now,
+                    verified_schedule_id=verified_schedule_id,
                 )
             return True
         return False
 
-    def _apply_verified(request_id: str, token_digest: str) -> None:
+    def _apply_verified(request_id: str, token_digest: str, *, verified_schedule_id: str | None = None) -> None:
         if terminal:
             state = RequestState.STOPPED if task.state is ProgressState.CANCELLED else RequestState.ENDED
             close_request(
@@ -906,15 +1021,26 @@ def record_task_request_state(
                 root_task_id=task.task_id,
             )
             _sync_request_registry_metadata(
-                conn, dialect, team_id=team_id, request_id=request_id, task=task, now=now
+                conn,
+                dialect,
+                team_id=team_id,
+                request_id=request_id,
+                task=task,
+                now=now,
+                verified_schedule_id=verified_schedule_id,
             )
 
     if schedule_run is not None:
         run_request_id = str(schedule_run.context_id or "").strip()
         if not run_request_id:
             return
+        permit_schedule_id = (
+            str(schedule_run.permit.schedule_id)
+            if schedule_run.permit.schedule_id is not MISSING
+            else None
+        )
         run_digest = schedule_run_token_digest(run_request_id, schedule_run.permit)
-        if _reuse_admitted(run_request_id, run_digest):
+        if _reuse_admitted(run_request_id, run_digest, verified_schedule_id=permit_schedule_id):
             return
         active_verifier = verifier or get_process_verifier() or AuthorityTokenVerifier(None)
         try:
@@ -941,7 +1067,11 @@ def record_task_request_state(
                 task.task_id, team_id,
             )
             raise IdentityRejected("The schedule run identity does not match the task's admitted owner.")
-        _apply_verified(run_request_id, run_digest)
+        _apply_verified(
+            run_request_id,
+            run_digest,
+            verified_schedule_id=verified_permit.schedule_id or permit_schedule_id,
+        )
         return
 
     assert signed is not None
@@ -949,9 +1079,10 @@ def record_task_request_state(
         signed.person is MISSING or is_schedule_permit_binding(signed.bound_to.id)
     ):
         return
+    signed_schedule_id = str(signed.schedule_id) if signed.schedule_id is not MISSING else None
     token_digest = sha256(signed.model_dump_json().encode("utf-8")).hexdigest()
     if isinstance(signed.bound_to, AuthorityTokenBoundToRootTaskRecord):
-        if _reuse_admitted(signed.bound_to.request_id, token_digest):
+        if _reuse_admitted(signed.bound_to.request_id, token_digest, verified_schedule_id=signed_schedule_id):
             return
     active_verifier = verifier or get_process_verifier() or AuthorityTokenVerifier(None)
     try:
@@ -983,7 +1114,7 @@ def record_task_request_state(
             task.task_id, team_id,
         )
         raise IdentityRejected("The request identity does not match the task's admitted owner.")
-    _apply_verified(verified.request_id, token_digest)
+    _apply_verified(verified.request_id, token_digest, verified_schedule_id=verified.schedule_id or signed_schedule_id)
 
 
 def require_same_request_identity(previous: TaskSnapshotRecord, current: TaskSnapshotRecord) -> None:
@@ -1155,90 +1286,87 @@ def check_live_claim_for_change(
     change: PlannedChange,
     now: datetime,
 ) -> None:
-    """Refuse a covered write with ``record_busy`` if another request holds a live claim (C01, C11).
+    """Refuse a covered write with ``record_busy`` if another request holds a live claim (C01, C11, C15).
 
     Runs for every writer kind (including ``SYSTEM`` and ``checked=False``) and every change type
-    (including ``CREATE`` and ``APPEND``). Never raises on unmappable keys: logs
-    ``event=shared_work_key_unmappable`` and skips only the claim check.
+    (including ``CREATE`` and ``APPEND``). Returns immediately when coordination tables are absent
+    and never imports heavy wire modules while holding a database write lock (C15). Never raises on
+    unmappable keys: logs ``event=shared_work_key_unmappable`` and skips only the claim check.
     """
 
     if not team_id:
         return
-    from custom_messages.wire.encoding import format_timestamp
     from storage import coordination_repository as _coord
 
     if not _coord.coordination_tables_present(conn, dialect):
         return
 
-    keys: list[tuple[str, str]] = []
-    if change.coordination_key is not None:
-        keys.append(change.coordination_key)
-    else:
-        fallback = _coord.record_ref_to_resource_key(change.record.kind, change.record.key)
-        if fallback is not None:
-            keys.append(fallback)
-        elif change.record.kind in {ChangeRecordKind.KNOWLEDGE_PAGE, ChangeRecordKind.MEMORY_FACT}:
-            logger.debug(
-                "Skipping claim check for %s write without explicit coordination_key. "
-                "event=shared_work_key_unmappable record_kind=%s record_key=%s",
-                change.record.kind.value,
-                change.record.kind.value,
-                change.record.key,
-            )
-        else:
-            logger.warning(
-                "Could not map covered record to a coordination resource_key; skipping claim check. "
-                "event=shared_work_key_unmappable record_kind=%s record_key=%s",
-                change.record.kind.value,
-                change.record.key,
-            )
-    keys.extend(change.extra_coordination_keys)
+    key_pair: tuple[str, str] | None = change.coordination_key
+    if key_pair is None:
+        key_pair = _coord.record_ref_to_resource_key(change.record.kind, change.record.key)
+        if key_pair is None:
+            if change.record.kind in {ChangeRecordKind.KNOWLEDGE_PAGE, ChangeRecordKind.MEMORY_FACT}:
+                logger.debug(
+                    "Skipping claim check for %s write without explicit coordination_key. "
+                    "event=shared_work_key_unmappable record_kind=%s record_key=%s",
+                    change.record.kind.value,
+                    change.record.kind.value,
+                    change.record.key,
+                )
+            else:
+                logger.warning(
+                    "Could not map covered record to a coordination resource_key; skipping claim check. "
+                    "event=shared_work_key_unmappable record_kind=%s record_key=%s",
+                    change.record.kind.value,
+                    change.record.key,
+                )
+            return
 
-    for raw_key, raw_scope in keys:
-        validated = _coord.safe_validate_resource_key(raw_key)
-        if validated is None:
-            logger.warning(
-                "Covered record coordination key is outside the contract grammar; skipping claim check. "
-                "event=shared_work_key_unmappable record_kind=%s record_key=%s candidate=%s",
-                change.record.kind.value,
-                change.record.key,
-                raw_key,
-            )
-            continue
-        scope = str(raw_scope or "")
-        if _coord.is_person_space_key(validated) and not scope:
-            logger.warning(
-                "Person-space coordination key missing owner scope; skipping claim check. "
-                "event=shared_work_key_unmappable record_kind=%s record_key=%s candidate=%s",
-                change.record.kind.value,
-                change.record.key,
-                validated,
-            )
-            continue
-        busy = _coord.check_live_claim_conflict(
-            conn,
-            dialect,
-            team_id=team_id,
-            resource_key=validated,
-            person_scope=scope,
-            writer_request_id=writer.effective_coordination_id,
-            writer_person_id=writer.person_id,
-            now=now,
+    raw_key, raw_scope = key_pair
+    validated = _coord.safe_validate_resource_key(raw_key)
+    if validated is None:
+        logger.warning(
+            "Covered record coordination key is outside the contract grammar; skipping claim check. "
+            "event=shared_work_key_unmappable record_kind=%s record_key=%s candidate=%s",
+            change.record.kind.value,
+            change.record.key,
+            raw_key,
         )
-        if busy is not None:
-            retry_at = format_timestamp(_coord.parse_utc(busy.ends_at_utc))
-            claim_block = {
-                "claim_id": busy.claim_id,
-                "resource": busy.resource,
-                "ends_at": retry_at,
-                "whose": busy.whose,
-                "notes_total": busy.notes_total,
-            }
-            raise ChangeRefused(
-                ChangeRefusal.RECORD_BUSY,
-                f"Another request currently holds a claim on {busy.resource} until {retry_at}.",
-                details={"retry_at": retry_at, "claim": claim_block},
-            )
+        return
+    scope = str(raw_scope or "")
+    if _coord.is_person_space_key(validated) and not scope:
+        logger.warning(
+            "Person-space coordination key missing owner scope; skipping claim check. "
+            "event=shared_work_key_unmappable record_kind=%s record_key=%s candidate=%s",
+            change.record.kind.value,
+            change.record.key,
+            validated,
+        )
+        return
+    busy = _coord.check_live_claim_conflict(
+        conn,
+        dialect,
+        team_id=team_id,
+        resource_key=validated,
+        person_scope=scope,
+        writer_request_id=writer.effective_coordination_id,
+        writer_person_id=writer.person_id,
+        now=now,
+    )
+    if busy is not None:
+        retry_at = _coord.format_wire_timestamp(busy.ends_at_utc)
+        claim_block = {
+            "claim_id": busy.claim_id,
+            "resource": busy.resource,
+            "ends_at": retry_at,
+            "whose": busy.whose,
+            "notes_total": busy.notes_total,
+        }
+        raise ChangeRefused(
+            ChangeRefusal.RECORD_BUSY,
+            f"Another request currently holds a claim on {busy.resource} until {retry_at}.",
+            details={"retry_at": retry_at, "claim": claim_block},
+        )
 
 
 def check_change(
@@ -1514,6 +1642,9 @@ def prune(conn: Any, dialect: SqlDialect, *, team_id: str, before: datetime) -> 
                 f"WHERE team_id={p} AND updated_at_utc < {p} FOR UPDATE SKIP LOCKED)",
                 (team_id, before.isoformat()),
             )
+        from storage import coordination_repository as _coord
+
+        _coord.prune_coordination_records(conn, dialect, team_id=team_id, before=before)
         return
     conn.execute(f"DELETE FROM change_ledger WHERE team_id={p} AND changed_at_utc < {p}", (team_id, before.isoformat()))
     conn.execute(
@@ -1522,6 +1653,9 @@ def prune(conn: Any, dialect: SqlDialect, *, team_id: str, before: datetime) -> 
     )
     for table in (CHANGE_REVIEWS_TABLE, CHANGE_CASES_TABLE):
         conn.execute(f"DELETE FROM {table} WHERE team_id={p} AND updated_at_utc < {p}", (team_id, before.isoformat()))
+    from storage import coordination_repository as _coord
+
+    _coord.prune_coordination_records(conn, dialect, team_id=team_id, before=before)
 
 
 class ChangeRequestStore:

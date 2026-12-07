@@ -30,6 +30,7 @@ class VerifiedWork:
     request_id: str  # the work id, for a person's request or person scheduled run (R3)
     conflict_checks: bool  # the operator's agent.request_conflict_checks switch, as this agent read it
     is_scheduled: bool = False  # True for a person's scheduled run (R3)
+    coordination_id: str = ""  # unified coordination_identity(context, root_task_id) (C18)
 
     def change_writer(self) -> ChangeWriter:
         return work_writer(
@@ -37,11 +38,57 @@ class VerifiedWork:
             request_id=self.request_id,
             checked=self.conflict_checks,
             scheduled=self.is_scheduled,
-            coordination_request_id=self.work_id,
+            coordination_request_id=self.coordination_id or self.work_id,
         )
 
 
-def _work_from_context(context: Any, *, conflict_checks: bool) -> VerifiedWork:
+def coordination_identity(context: Any, root_task_id: str = "") -> str:
+    """Single canonical shared-work request identity used by both covered writes and shared_work.* handlers (C01, C18).
+
+    - When the work carries a verified signed context or schedule run identity, returns its
+      ``context_id`` (``AgentPrincipal.work_id`` / ``AuthorityToken.bound_to.request_id`` /
+      ``ScheduleRunIdentityV1.context_id``).
+    - Otherwise (no-context system work), returns the verified ``root_task_id`` of the active task.
+    - Returns ``""`` only when outside both a verified context and any bound task.
+    """
+
+    ctx_id = str(context.context_id or "").strip() if context is not None else ""
+    if ctx_id:
+        return ctx_id
+    return str(root_task_id or "").strip()
+
+
+def _active_root_task_id(agent: Any) -> str:
+    """Resolve the active task's root task id from the bound runtime context (never model input)."""
+
+    from custom_tools.runtime_context import active_tool_call, bound_task_id
+
+    call = active_tool_call()
+    task_id = str((call.task_id if call is not None and call.task_id else None) or bound_task_id() or "").strip()
+    if not task_id:
+        return ""
+    task_manager = getattr(agent, "task_manager", None)
+    if task_manager is None or not hasattr(task_manager, "get_task_info"):
+        return task_id
+    seen: set[str] = set()
+    current_id = task_id
+    while current_id and current_id not in seen:
+        seen.add(current_id)
+        info = task_manager.get_task_info(current_id)
+        if info is None:
+            break
+        p1_root = str(getattr(info, "protocol1_root_task_id", "") or "").strip()
+        if p1_root:
+            return p1_root
+        task_obj = getattr(info, "task", None)
+        parent_id = str(getattr(task_obj, "parent_task_id", "") or "").strip() if task_obj is not None else ""
+        if not parent_id:
+            return current_id
+        current_id = parent_id
+    return current_id or task_id
+
+
+def _work_from_context(context: Any, *, conflict_checks: bool, root_task_id: str = "") -> VerifiedWork:
     person_id = str(context.person_id or "") if context is not None else ""
     work_id = str(context.context_id or "") if context is not None else ""
     is_request = (
@@ -58,6 +105,7 @@ def _work_from_context(context: Any, *, conflict_checks: bool) -> VerifiedWork:
         request_id=work_id if (is_request or is_scheduled) else "",
         conflict_checks=conflict_checks,
         is_scheduled=is_scheduled,
+        coordination_id=coordination_identity(context, root_task_id),
     )
 
 
@@ -69,10 +117,11 @@ def verified_work(agent: Any) -> VerifiedWork:
     return _work_from_context(
         verified_task_context(agent),
         conflict_checks=bool(getattr(agent, "_request_conflict_checks", True)),
+        root_task_id=_active_root_task_id(agent),
     )
 
 
-def verified_work_for_meta(agent: Any, meta: Any) -> VerifiedWork:
+def verified_work_for_meta(agent: Any, meta: Any, *, root_task_id: str = "") -> VerifiedWork:
     """Verified work derived from a turn's message meta (for context assembly outside tool calls)."""
 
     from custom_agents.access_runtime import resolve_meta_identity
@@ -84,6 +133,7 @@ def verified_work_for_meta(agent: Any, meta: Any) -> VerifiedWork:
     return _work_from_context(
         context,
         conflict_checks=bool(getattr(agent, "_request_conflict_checks", True)),
+        root_task_id=root_task_id or _active_root_task_id(agent),
     )
 
 
@@ -93,4 +143,10 @@ def agent_change_writer(agent: Any) -> ChangeWriter:
     return verified_work(agent).change_writer()
 
 
-__all__ = ["VerifiedWork", "agent_change_writer", "verified_work", "verified_work_for_meta"]
+__all__ = [
+    "VerifiedWork",
+    "agent_change_writer",
+    "coordination_identity",
+    "verified_work",
+    "verified_work_for_meta",
+]

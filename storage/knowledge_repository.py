@@ -32,6 +32,12 @@ Every write runs in one transaction that first takes the store's write lock
 the revision check and the write limits are exact across processes. The 2026-10
 benchmark (``ua-architecture`` research note) showed writes stay in single
 milliseconds under this serialization with 200 agents.
+
+Shared-work coordination (C11, C20): pages are keyed by slug and are never
+renamed in place (``_page_for_update`` always resolves by ``change.key.slug``).
+Merging a source page into a target removes the source slug and calls
+``on_record_removed`` for the source key so any claims or waits on it end with
+``record_removed``.
 """
 
 from __future__ import annotations
@@ -2458,9 +2464,6 @@ def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -
     planned = _page_values(draft.title, draft.page_type, draft.summary, draft.tags, draft.body, change.status)
     changed = frozenset(name for name, value in planned.items() if value != now[name])
     archiving = change.status is PageStatus.ARCHIVED and current.status is not PageStatus.ARCHIVED
-    extra_keys: tuple[tuple[str, str], ...] = ()
-    if current.slug != change.key.slug:
-        extra_keys = (_page_coordination_key(current.key),)
     return PlannedChange(
         RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, current.page_id),
         ChangeType.CHANGE,
@@ -2470,7 +2473,6 @@ def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -
         planned={name: planned[name] for name in sorted(changed)},
         current_version=str(current.revision),
         coordination_key=coord_key,
-        extra_coordination_keys=extra_keys,
     )
 
 

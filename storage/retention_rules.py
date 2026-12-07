@@ -348,6 +348,25 @@ RETENTION_RULES: tuple[RetentionRule, ...] = (
         batch_size=500,
         keep_newest=20,
     ),
+    RetentionRule(
+        rule_id="shared_work_coordination",
+        table="work_claims",
+        owner=RetentionProcess.MANAGER,
+        timestamp_column="COALESCE(NULLIF(ended_at_utc, ''), ends_at_utc)",
+        eligibility=(
+            "ended work_claims, ended work_waits without unpublished wait.ended rows, "
+            "published coordination_pending_wait_ends, and ended/expired resource_notes older than 7 days"
+        ),
+        setting_group=RetentionSettingGroup.INTERNAL_BOOKKEEPING,
+        default_days=7,
+        batch_size=500,
+        related_tables=(
+            "work_claim_resources",
+            "work_waits",
+            "coordination_pending_wait_ends",
+            "resource_notes",
+        ),
+    ),
     # --- Gateway database (gateway_state.db / gateway Postgres) ---
     RetentionRule(
         rule_id="gateway_user_events",

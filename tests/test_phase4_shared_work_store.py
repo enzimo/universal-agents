@@ -40,8 +40,10 @@ from storage.coordination_repository import (
     CHANGE_REQUESTS_LAST_ACTIVITY_COLUMN,
     CHANGE_REQUESTS_TITLE_COLUMN,
     ClaimState,
+    COORDINATION_LOCKS_TABLE,
     CoordinationRepository,
     NoteState,
+    PENDING_WAIT_ENDS_TABLE,
     RESOURCE_KEY_MAX_LEN,
     RESOURCE_KEY_PATTERN,
     RESOURCE_NOTES_TABLE,
@@ -74,7 +76,7 @@ from storage.coordination_repository import (
     validate_resource_key,
 )
 from storage.postgres_connection import KNOWLEDGE_WRITE_LOCK_KEY, PINNED_MEMORY_WRITE_LOCK_KEY, connect_postgres
-from storage.sql_dialect import POSTGRES, SQLITE
+from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import table_column_names
 
@@ -84,12 +86,22 @@ BOB = "person_bob"
 NOW = datetime(2026, 12, 7, 18, 0, 0, tzinfo=timezone.utc)
 
 
-def _sqlite_repo(tmp_path: Path) -> CoordinationRepository:
-    settings = StorageSettings(
+def _sqlite_settings(tmp_path: Path, filename: str = "manager.db") -> StorageSettings:
+    return StorageSettings(
         backend=STORAGE_BACKEND_SQLITE,
-        sqlite=SqliteStorageSettings(path=str(tmp_path / "manager.db")),
+        sqlite=SqliteStorageSettings(path=str(tmp_path / filename)),
     )
-    return create_coordination_repository(settings)
+
+
+def _postgres_settings(dsn: str) -> StorageSettings:
+    return StorageSettings(
+        backend=STORAGE_BACKEND_POSTGRES,
+        postgres=PostgresStorageSettings(dsn=dsn),
+    )
+
+
+def _sqlite_repo(tmp_path: Path) -> CoordinationRepository:
+    return create_coordination_repository(_sqlite_settings(tmp_path))
 
 
 def _insert_claim(
@@ -1076,4 +1088,744 @@ def test_c11_real_store_planners_record_busy_and_record_removed(tmp_path: Path) 
     with coord.connect() as conn:
         pending_ids = {p.wait_id for p in list_pending_wait_ends(conn, SQLITE, team_id=TEAM) if p.ended == {"why": "record_removed"}}
         assert {"wait_sched_del", "wait_obj_del", "wait_hb_del"} <= pending_ids
+
+
+def test_c17_record_task_request_state_populates_kind_title_and_last_activity_for_all_four_kinds(
+    tmp_path: Path,
+) -> None:
+    """C17: record_task_request_state derives kind, title (from owning manager-DB tables), and last_activity."""
+
+    from custom_messages.contracts.access_v2 import SCHEDULE_RUN_ID_PREFIX, ScheduleRunIdentityV1
+    from custom_messages.records.objectives import ObjectiveRecord
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
+    from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from storage.change_ledger import record_task_request_state
+    from storage.conversation_repository import create_conversation_repository
+    from storage.objective_repository import create_objective_repository
+    from storage.schedule_repository import RowWrite, create_schedule_repository
+    from tests.broker_access_support import (
+        signed_schedule_permit,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+
+    settings = _sqlite_settings(tmp_path, "c17_meta.db")
+    coord = create_coordination_repository(settings)
+    conv_repo = create_conversation_repository(settings, artifacts_dir=tmp_path / "artifacts")
+    sched_repo = create_schedule_repository(settings)
+    obj_repo = create_objective_repository(settings)
+
+    # Seed owning tables for conversation subject_preview, schedule_name, and objective title.
+    conv_repo.ensure_thread(
+        conversation_id="conv_chat_1",
+        team_id=TEAM,
+        owner_agent_id="lead_1",
+        owner_agent_name="Lead",
+        requester_name="Alice",
+        requester_id=ALICE,
+        owner_canonical_user_id=ALICE,
+        root_task_id="task_chat_1",
+        subject_preview="Q4 travel planning",
+    )
+    sched_repo.write_locked(
+        "sched_meta_1",
+        lambda _row: RowWrite(
+            insert=True,
+            columns={
+                "claim_team_id": TEAM,
+                "owner_canonical_user_id": ALICE,
+                "schedule_name": "Weekly status digest",
+                "enabled": 1,
+                "next_fire_at": (NOW + timedelta(hours=1)).isoformat(),
+                "created_at": NOW.isoformat(),
+                "payload_json": json.dumps({"schedule_id": "sched_meta_1", "payload": {"problem_statement": "Run digest"}}),
+                "schedule_json": json.dumps({"schedule_id": "sched_meta_1", "payload": {"problem_statement": "Run digest"}}),
+            },
+        ),
+    )
+    obj_repo.insert_objective(
+        ObjectiveRecord(
+            objective_id="obj_meta_1",
+            owner_agent_id="lead_1",
+            title="Ship release 0.10",
+            desired_outcome="Released cleanly",
+            why="Q4 milestone",
+            horizon="finite",
+            created_at=NOW.isoformat(),
+            updated_at=NOW.isoformat(),
+        )
+    )
+
+    live_now = datetime.now(timezone.utc)
+    hist_ts = (live_now + timedelta(seconds=15)).isoformat()
+    state_ts = (live_now + timedelta(seconds=25)).isoformat()
+
+    verifier = use_broker_authority_verifier()
+    # 1. chat -> title from conversation_threads.subject_preview, last_activity from execution_history
+    chat_token = signed_task_token(
+        person_id=ALICE,
+        team_id=TEAM,
+        root_task_id="task_chat_1",
+        request_id="req_chat_1",
+    )
+    chat_snap = TaskSnapshotRecord(
+        task_id="task_chat_1",
+        state=ProgressState.IN_PROGRESS,
+        task=Task(
+            task_id="task_chat_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Fallback problem line",
+            execution_history=[
+                TaskHistoryEntry(timestamp=live_now.isoformat(), summary="Started request"),
+                TaskHistoryEntry(timestamp=hist_ts, summary="Comparing hotel options"),
+            ],
+        ),
+        header=MessageHeader(message_id="msg_chat_1", timestamp=live_now.isoformat()),
+        meta=MessageMeta(
+            conversation_id="conv_chat_1",
+            gateway_context=GatewayContext(task_context=chat_token),
+        ),
+        owner_person_id=ALICE,
+    )
+
+    # 2. parallel_thread -> no conversation row -> fallback to first line of problem_statement; activity from task_state
+    par_token = signed_task_token(
+        person_id=ALICE,
+        team_id=TEAM,
+        root_task_id="task_par_1",
+        request_id="req_par_1",
+    )
+    par_snap = TaskSnapshotRecord(
+        task_id="task_par_1",
+        state=ProgressState.IN_PROGRESS,
+        task=Task(
+            task_id="task_par_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="\n  Draft competitor summary  \nSecond line ignored",
+            task_state=[(ProgressState.ACCEPTED, live_now.isoformat()), (ProgressState.IN_PROGRESS, state_ts)],
+        ),
+        header=MessageHeader(message_id="msg_par_1", timestamp=live_now.isoformat()),
+        meta=MessageMeta(
+            gateway_context=GatewayContext(task_context=par_token, parallel_thread=True),
+        ),
+        owner_person_id=ALICE,
+    )
+
+    # 3. scheduled_run -> title from scheduled_messages.schedule_name; activity fallback from task.state
+    permit = signed_schedule_permit("sched_meta_1", person_id=ALICE, team_id=TEAM)
+    srun_id = f"{SCHEDULE_RUN_ID_PREFIX}_meta_1"
+    sched_snap = TaskSnapshotRecord(
+        task_id="task_sched_1",
+        state=ProgressState.IN_PROGRESS,
+        task=Task(
+            task_id="task_sched_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Instruction text that should not override schedule_name",
+        ),
+        header=MessageHeader(message_id="msg_sched_1", timestamp=live_now.isoformat()),
+        meta=MessageMeta(
+            gateway_context=GatewayContext(
+                scheduled_job_id="sched_meta_1",
+                schedule_run=ScheduleRunIdentityV1(permit=permit, context_id=srun_id, started_at_utc=live_now),
+            ),
+        ),
+        owner_person_id=ALICE,
+    )
+
+    # 4. objective_work -> title from objectives.title; activity from execution_history
+    obj_token = signed_task_token(
+        person_id=ALICE,
+        team_id=TEAM,
+        root_task_id="task_obj_1",
+        request_id="req_obj_1",
+    )
+    obj_snap = TaskSnapshotRecord(
+        task_id="task_obj_1",
+        state=ProgressState.IN_PROGRESS,
+        task=Task(
+            task_id="task_obj_1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Work on objective milestone",
+            execution_history=[TaskHistoryEntry(timestamp=hist_ts, summary="Reviewing release checklist")],
+        ),
+        header=MessageHeader(message_id="msg_obj_1", timestamp=live_now.isoformat()),
+        meta=MessageMeta(
+            objective_id="obj_meta_1",
+            gateway_context=GatewayContext(task_context=obj_token),
+        ),
+        owner_person_id=ALICE,
+    )
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        for snap in (chat_snap, par_snap, sched_snap, obj_snap):
+            record_task_request_state(
+                conn,
+                SQLITE,
+                team_id=TEAM,
+                task=snap,
+                now=live_now,
+                verifier=verifier,
+            )
+        conn.commit()
+
+        rows = {
+            str(r[0]): (str(r[1]), str(r[2]), str(r[3]), str(r[4]))
+            for r in conn.execute(
+                "SELECT request_id, kind, title, last_activity, last_activity_at FROM change_requests WHERE team_id = ?",
+                (TEAM,),
+            ).fetchall()
+        }
+
+    assert rows["req_chat_1"][:3] == ("chat", "Q4 travel planning", "Comparing hotel options")
+    assert rows["req_chat_1"][3] == format_storage_utc(hist_ts)
+    assert rows["req_par_1"][:3] == ("parallel_thread", "Draft competitor summary", "Task state changed to in_progress.")
+    assert rows["req_par_1"][3] == format_storage_utc(state_ts)
+    assert rows[srun_id][:3] == ("scheduled_run", "Weekly status digest", "Task state is in progress.")
+    assert rows[srun_id][3] == format_storage_utc(live_now)
+    assert rows["req_obj_1"][:3] == ("objective_work", "Ship release 0.10", "Reviewing release checklist")
+    assert rows["req_obj_1"][3] == format_storage_utc(hist_ts)
+
+
+def test_c18_no_context_system_agent_and_scheduler_maintenance_claim_and_write_via_verified_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C18: verified_work/agent_change_writer produce the same coordination_identity that claims store."""
+
+    from types import SimpleNamespace
+
+    from custom_agents import access_runtime
+    from custom_agents.change_writers import agent_change_writer, coordination_identity, verified_work
+    from custom_tools.providers.knowledge import knowledge_actor
+    from custom_tools.runtime_context import task_work
+    from knowledge_base.records import KnowledgeError, PageChange, PageDraft, PageKey
+    from knowledge_base.vocabulary import ChangeKind, KnowledgeSpace, PageStatus
+    from storage.change_ledger import ChangeRefused
+    from storage.knowledge_repository import create_knowledge_repository
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+
+    settings = _sqlite_settings(tmp_path, "c18_identity.db")
+    coord = create_coordination_repository(settings)
+    kb = create_knowledge_repository(settings)
+    mem = create_pinned_memory_repository(settings)
+    live_now = datetime.now(timezone.utc)
+
+    monkeypatch.setattr(access_runtime, "verified_task_context", lambda ag: ag.ctx)
+
+    # 1. No-context system agent (delegated child resolves root task id via task_manager).
+    task_mgr = SimpleNamespace(
+        get_task_info=lambda tid: {
+            "task_sys_root_a": SimpleNamespace(protocol1_root_task_id=None, task=SimpleNamespace(parent_task_id=None), meta=None),
+            "task_sys_child_a": SimpleNamespace(
+                protocol1_root_task_id="task_sys_root_a",
+                task=SimpleNamespace(parent_task_id="task_sys_root_a"),
+                meta=None,
+            ),
+            "task_sys_root_b": SimpleNamespace(protocol1_root_task_id=None, task=SimpleNamespace(parent_task_id=None), meta=None),
+        }.get(tid)
+    )
+    sys_agent_a = SimpleNamespace(
+        id="ag_sys_a", team_id=TEAM, named_agent_type="SystemMaintenance", name="SysA",
+        _request_conflict_checks=True, ctx=None, task_manager=task_mgr,
+    )
+    sys_agent_b = SimpleNamespace(
+        id="ag_sys_b", team_id=TEAM, named_agent_type="SystemMaintenance", name="SysB",
+        _request_conflict_checks=True, ctx=None, task_manager=task_mgr,
+    )
+
+    with task_work("task_sys_child_a"):
+        work_a = verified_work(sys_agent_a)
+        writer_a = agent_change_writer(sys_agent_a)
+        kb_actor_a = knowledge_actor(sys_agent_a)
+    assert work_a.coordination_id == coordination_identity(None, "task_sys_root_a") == "task_sys_root_a"
+    assert writer_a.effective_coordination_id == "task_sys_root_a"
+    assert kb_actor_a.work_id == "task_sys_root_a"
+
+    with task_work("task_sys_root_b"):
+        writer_b = agent_change_writer(sys_agent_b)
+        kb_actor_b = knowledge_actor(sys_agent_b)
+    assert writer_b.effective_coordination_id == "task_sys_root_b"
+    assert kb_actor_b.work_id == "task_sys_root_b"
+
+    # Seed page + coremem fact and claim under the exact identity returned by coordination_identity().
+    sys_page_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, owner_person_id="", slug="sys-page")
+    draft1 = PageDraft(title="Sys Page", page_type="note", summary="v1", tags=(), body="v1")
+    draft2 = PageDraft(title="Sys Page", page_type="note", summary="v2", tags=(), body="v2")
+    kb.apply_page_change(
+        PageChange(
+            key=sys_page_key, base_revision=0, draft=draft1, status=PageStatus.ACTIVE,
+            change_kind=ChangeKind.CREATE, change_summary="create", actor=kb_actor_a,
+            link_targets=(), fingerprint="fp_sys_0",
+        ),
+        limits=None,
+        now=live_now,
+    )
+    core_a = mem.create_coremem(team_id=TEAM, fact_text="Sys fact v1", capacity=100, writer=MemoryWriter(TEAM, writer_a))
+    core_a_key = f"record:memory_fact:coremem:{core_a.fact.memory_id}"
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            claim_id="clm_sys_nocontext",
+            request_id=work_a.coordination_id,
+            root_task_id="task_sys_root_a",
+            person_id="",
+            agent_id="ag_sys_a",
+            task_id="task_sys_child_a",
+            reason="maintenance edit",
+            resources=["record:knowledge_page:team:sys-page", core_a_key],
+            created_at=live_now,
+            ends_at=live_now + timedelta(minutes=15),
+        )
+        conn.commit()
+
+    # Same no-context run writes freely via BOTH knowledge_actor and agent_change_writer; another run is refused.
+    kb.apply_page_change(
+        PageChange(
+            key=sys_page_key, base_revision=1, draft=draft2, status=PageStatus.ACTIVE,
+            change_kind=ChangeKind.EDIT, change_summary="edit", actor=kb_actor_a,
+            link_targets=(), fingerprint="fp_sys_1",
+        ),
+        limits=None,
+        now=live_now,
+    )
+    mem.replace_coremem(team_id=TEAM, memory_id=core_a.fact.memory_id, fact_text="Sys fact v2", writer=MemoryWriter(TEAM, writer_a))
+    with pytest.raises(KnowledgeError) as kb_err_b:
+        kb.apply_page_change(
+            PageChange(
+                key=sys_page_key, base_revision=2, draft=draft1, status=PageStatus.ACTIVE,
+                change_kind=ChangeKind.EDIT, change_summary="conflict", actor=kb_actor_b,
+                link_targets=(), fingerprint="fp_sys_2",
+            ),
+            limits=None,
+            now=live_now,
+        )
+    assert kb_err_b.value.code == ChangeRefusal.RECORD_BUSY.value
+    with pytest.raises(ChangeRefused) as err_b:
+        mem.replace_coremem(team_id=TEAM, memory_id=core_a.fact.memory_id, fact_text="Conflict", writer=MemoryWriter(TEAM, writer_b))
+    assert err_b.value.reason is ChangeRefusal.RECORD_BUSY
+
+    # 2. Scheduler-signed team maintenance run (no person, has context_id).
+    maint_ctx_a = SimpleNamespace(
+        issuer="scheduler", issuer_roles=("scheduler",), schedule_id="sched_maint", person_id="", context_id="srun_maint_a"
+    )
+    maint_ctx_b = SimpleNamespace(
+        issuer="scheduler", issuer_roles=("scheduler",), schedule_id="sched_maint", person_id="", context_id="srun_maint_b"
+    )
+    maint_agent_a = SimpleNamespace(
+        id="ag_maint_a", team_id=TEAM, named_agent_type="SystemMaintenance", name="MaintA",
+        _request_conflict_checks=True, ctx=maint_ctx_a,
+    )
+    maint_agent_b = SimpleNamespace(
+        id="ag_maint_b", team_id=TEAM, named_agent_type="SystemMaintenance", name="MaintB",
+        _request_conflict_checks=True, ctx=maint_ctx_b,
+    )
+    maint_work_a = verified_work(maint_agent_a)
+    maint_writer_a = agent_change_writer(maint_agent_a)
+    maint_writer_b = agent_change_writer(maint_agent_b)
+    assert maint_work_a.coordination_id == coordination_identity(maint_ctx_a, "task_ignored") == "srun_maint_a"
+    assert maint_writer_a.effective_coordination_id == "srun_maint_a"
+    assert maint_writer_b.effective_coordination_id == "srun_maint_b"
+
+    core_m = mem.create_coremem(team_id=TEAM, fact_text="Maint fact v1", capacity=100, writer=MemoryWriter(TEAM, maint_writer_a))
+    core_m_key = f"record:memory_fact:coremem:{core_m.fact.memory_id}"
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            claim_id="clm_sched_maint",
+            request_id=maint_work_a.coordination_id,
+            root_task_id="task_maint_a",
+            person_id="",
+            agent_id="ag_maint_a",
+            task_id="task_maint_a",
+            reason="scheduled maintenance",
+            resources=[core_m_key],
+            created_at=live_now,
+            ends_at=live_now + timedelta(minutes=15),
+        )
+        conn.commit()
+
+    mem.replace_coremem(team_id=TEAM, memory_id=core_m.fact.memory_id, fact_text="Maint fact v2", writer=MemoryWriter(TEAM, maint_writer_a))
+    with pytest.raises(ChangeRefused) as err_mb:
+        mem.replace_coremem(team_id=TEAM, memory_id=core_m.fact.memory_id, fact_text="Conflict", writer=MemoryWriter(TEAM, maint_writer_b))
+    assert err_mb.value.reason is ChangeRefusal.RECORD_BUSY
+
+
+def test_c20_pinned_memory_expiry_records_prune_timestamp_on_removed_claims(tmp_path: Path) -> None:
+    """C20: expiry-driven pinned memory removal passes the prune's now_utc into on_record_removed."""
+
+    from storage.change_ledger import work_writer
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+
+    settings = _sqlite_settings(tmp_path, "c20_mem_ts.db")
+    coord = create_coordination_repository(settings)
+    mem = create_pinned_memory_repository(settings)
+    mw = MemoryWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_a", checked=True))
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, root_task_id="root_a", now=NOW)
+        conn.commit()
+    res = mem.create_usermem(
+        canonical_user_id=ALICE,
+        fact_text="Expires soon",
+        capacity=100,
+        invalid_after_utc=(NOW + timedelta(minutes=5)).isoformat(),
+        writer=mw,
+    )
+    key = f"record:memory_fact:usermem:{res.fact.memory_id}"
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            claim_id="clm_exp_ts",
+            request_id="req_a",
+            root_task_id="root_a",
+            person_id=ALICE,
+            agent_id="ag_a",
+            task_id="task_a",
+            reason="editing",
+            resources=[key],
+            created_at=NOW,
+            ends_at=NOW + timedelta(minutes=30),
+        )
+        conn.commit()
+
+    prune_at = NOW + timedelta(minutes=10)
+    mem.prune_expired(now_utc=prune_at.isoformat())
+    with coord.connect() as conn:
+        row = conn.execute(
+            "SELECT state, ended_at_utc FROM work_claims WHERE team_id = ? AND claim_id = ?",
+            (TEAM, "clm_exp_ts"),
+        ).fetchone()
+    assert row is not None
+    assert str(row[0]) == ClaimState.ENDED.value
+    assert str(row[1]) == format_storage_utc(prune_at)
+
+
+def _seed_departure_and_verify(settings: StorageSettings, dialect: SqlDialect) -> None:
+    from storage.person_departure_repository import PersonDepartureRepository
+
+    coord = create_coordination_repository(settings)
+    dep = PersonDepartureRepository(settings)
+    p = dialect.bind
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, dialect, TEAM)
+        # Alice: personal claim, team claim, wait + pending wait-end, personal note, team note.
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_alice_personal", request_id="req_a1", root_task_id="root_a1",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a1", reason="alice personal",
+            resources=["record:knowledge_page:personal:diary"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_alice_team", request_id="req_a2", root_task_id="root_a2",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a2", reason="alice team",
+            resources=["record:knowledge_page:team:roadmap"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, dialect, team_id=TEAM, wait_id="wait_alice_1", request_id="req_a3", root_task_id="root_a3",
+            task_id="task_a3", person_id=ALICE, agent_id="ag_a", target_type="resource",
+            resource_key="record:knowledge_page:team:spec", reason="alice waiting", created_at=NOW,
+            ends_by=NOW + timedelta(minutes=30),
+        )
+        conn.execute(
+            f"INSERT INTO {PENDING_WAIT_ENDS_TABLE} "
+            "(team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc) "
+            f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
+            (TEAM, "wait_alice_1", "root_a3", "task_a3", "ag_a", '{"why":"expired"}', format_storage_utc(NOW), ""),
+        )
+        conn.execute(
+            f"INSERT INTO {RESOURCE_NOTES_TABLE} "
+            "(team_id, note_id, resource_key, person_scope, request_id, root_task_id, person_id, "
+            "agent_id, task_id, text, written_at_utc, expires_at_utc, state) "
+            f"VALUES ({', '.join([p] * 13)})",
+            (
+                TEAM, "note_alice_1", "record:knowledge_page:personal:diary", ALICE, "req_a1", "root_a1", ALICE,
+                "ag_a", "task_a1", "Alice note", format_storage_utc(NOW), "", NoteState.ACTIVE.value,
+            ),
+        )
+        # Bob: personal claim, wait on shared team resource Alice held, pending wait-end, note.
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_bob_personal", request_id="req_b1", root_task_id="root_b1",
+            person_id=BOB, agent_id="ag_b", task_id="task_b1", reason="bob personal",
+            resources=["record:knowledge_page:personal:diary"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, dialect, team_id=TEAM, wait_id="wait_bob_team", request_id="req_b2", root_task_id="root_b2",
+            task_id="task_b2", person_id=BOB, agent_id="ag_b", target_type="resource",
+            resource_key="record:knowledge_page:team:roadmap", reason="bob waiting for team roadmap", created_at=NOW,
+            ends_by=NOW + timedelta(minutes=30),
+        )
+        conn.execute(
+            f"INSERT INTO {PENDING_WAIT_ENDS_TABLE} "
+            "(team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc) "
+            f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
+            (TEAM, "wait_bob_team", "root_b2", "task_b2", "ag_b", '{"why":"claim_granted"}', format_storage_utc(NOW), ""),
+        )
+        conn.execute(
+            f"INSERT INTO {RESOURCE_NOTES_TABLE} "
+            "(team_id, note_id, resource_key, person_scope, request_id, root_task_id, person_id, "
+            "agent_id, task_id, text, written_at_utc, expires_at_utc, state) "
+            f"VALUES ({', '.join([p] * 13)})",
+            (
+                TEAM, "note_bob_1", "record:knowledge_page:team:roadmap", "", "req_b1", "root_b1", BOB,
+                "ag_b", "task_b1", "Bob note", format_storage_utc(NOW), "", NoteState.ACTIVE.value,
+            ),
+        )
+        conn.commit()
+
+    deleted = dep.delete_person_records(ALICE)
+    assert deleted[WORK_CLAIMS_TABLE] == 2
+    assert deleted[WORK_CLAIM_RESOURCES_TABLE] == 2
+    assert deleted[WORK_WAITS_TABLE] == 1
+    assert deleted[PENDING_WAIT_ENDS_TABLE] == 1
+    assert deleted[RESOURCE_NOTES_TABLE] == 1
+
+    with coord.connect() as conn:
+        claims_left = [str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIMS_TABLE}").fetchall()]
+        res_left = [str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIM_RESOURCES_TABLE}").fetchall()]
+        waits_left = [str(r[0]) for r in conn.execute(f"SELECT wait_id FROM {WORK_WAITS_TABLE}").fetchall()]
+        pwe_left = [str(r[0]) for r in conn.execute(f"SELECT wait_id FROM {PENDING_WAIT_ENDS_TABLE}").fetchall()]
+        notes_left = [str(r[0]) for r in conn.execute(f"SELECT note_id FROM {RESOURCE_NOTES_TABLE}").fetchall()]
+    assert claims_left == ["clm_bob_personal"]
+    assert res_left == ["clm_bob_personal"]
+    assert waits_left == ["wait_bob_team"]
+    assert pwe_left == ["wait_bob_team"]
+    assert notes_left == ["note_bob_1"]
+
+
+def test_cp3_person_departure_cleanup_sqlite(tmp_path: Path) -> None:
+    _seed_departure_and_verify(_sqlite_settings(tmp_path, "cp3_departure.db"), SQLITE)
+
+
+def _seed_retention_and_verify(settings: StorageSettings, dialect: SqlDialect) -> None:
+    from storage.change_ledger import prune as prune_ledger
+    from storage.manager_retention import build_manager_retention_handlers
+    from storage.retention_rules import RetentionProcess, rules_for_owner
+    from storage.retention_runner import run_retention_pass
+
+    coord = create_coordination_repository(settings)
+    p = dialect.bind
+    old = NOW - timedelta(days=10)
+    recent = NOW - timedelta(days=2)
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, dialect, TEAM)
+        # Claims: 1 old ended (prune), 1 recent ended (keep), 1 active with old created_at (keep).
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_old_ended", request_id="r1", root_task_id="rt1",
+            person_id=ALICE, agent_id="ag1", task_id="t1", reason="old",
+            resources=["record:knowledge_page:team:old"], created_at=old, ends_at=old + timedelta(minutes=15),
+        )
+        conn.execute(
+            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p}",
+            (ClaimState.ENDED.value, format_storage_utc(old), TEAM, "clm_old_ended"),
+        )
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_recent_ended", request_id="r2", root_task_id="rt2",
+            person_id=ALICE, agent_id="ag1", task_id="t2", reason="recent",
+            resources=["record:knowledge_page:team:recent"], created_at=recent, ends_at=recent + timedelta(minutes=15),
+        )
+        conn.execute(
+            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p}",
+            (ClaimState.RELEASED.value, format_storage_utc(recent), TEAM, "clm_recent_ended"),
+        )
+        insert_claim_tx(
+            conn, dialect, team_id=TEAM, claim_id="clm_active_old", request_id="r3", root_task_id="rt3",
+            person_id=ALICE, agent_id="ag1", task_id="t3", reason="active",
+            resources=["record:knowledge_page:team:active"], created_at=old, ends_at=NOW + timedelta(minutes=15),
+        )
+
+        # Waits:
+        # - wait_old_pub: old ended + published outbox -> PRUNE both wait and pending row.
+        # - wait_old_unpub: old ended + UNPUBLISHED outbox -> KEEP both!
+        # - wait_recent: recent ended -> KEEP.
+        # - wait_active: active -> KEEP.
+        for wid, ts, state, pub in (
+            ("wait_old_pub", old, WaitState.ENDED.value, format_storage_utc(old)),
+            ("wait_old_unpub", old, WaitState.ENDED.value, ""),
+            ("wait_recent", recent, WaitState.ENDED.value, format_storage_utc(recent)),
+            ("wait_active", old, WaitState.WAITING.value, None),
+        ):
+            insert_wait_tx(
+                conn, dialect, team_id=TEAM, wait_id=wid, request_id="rw", root_task_id="rtw",
+                task_id="tw", person_id=ALICE, agent_id="ag1", target_type="resource",
+                resource_key=f"record:knowledge_page:team:{wid.replace('_', '-')}", reason="w", created_at=ts,
+                ends_by=NOW + timedelta(minutes=30) if state == WaitState.WAITING.value else ts + timedelta(minutes=10),
+            )
+            if state != WaitState.WAITING.value:
+                conn.execute(
+                    f"UPDATE {WORK_WAITS_TABLE} SET state = {p}, ended_why = 'expired', ended_at_utc = {p} "
+                    f"WHERE team_id = {p} AND wait_id = {p}",
+                    (state, format_storage_utc(ts), TEAM, wid),
+                )
+            if pub is not None:
+                conn.execute(
+                    f"INSERT INTO {PENDING_WAIT_ENDS_TABLE} "
+                    "(team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc) "
+                    f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
+                    (TEAM, wid, "rtw", "tw", "ag1", '{"why":"expired"}', format_storage_utc(ts), pub),
+                )
+
+        # Standalone old published outbox row -> PRUNE.
+        conn.execute(
+            f"INSERT INTO {PENDING_WAIT_ENDS_TABLE} "
+            "(team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc) "
+            f"VALUES ({p}, {p}, {p}, {p}, {p}, {p}, {p}, {p})",
+            (TEAM, "wait_orphan_pub", "rtw", "tw", "ag1", '{"why":"expired"}', format_storage_utc(old), format_storage_utc(old)),
+        )
+
+        # Notes: old expired (prune), old non-active (prune), active no-expiry (keep), recent expired (keep).
+        for nid, written, expires, st in (
+            ("note_old_exp", old, format_storage_utc(old), NoteState.ACTIVE.value),
+            ("note_old_removed", old, "", NoteState.REMOVED.value),
+            ("note_active_open", old, "", NoteState.ACTIVE.value),
+            ("note_recent_exp", recent, format_storage_utc(recent), NoteState.ACTIVE.value),
+        ):
+            conn.execute(
+                f"INSERT INTO {RESOURCE_NOTES_TABLE} "
+                "(team_id, note_id, resource_key, person_scope, request_id, root_task_id, person_id, "
+                "agent_id, task_id, text, written_at_utc, expires_at_utc, state) "
+                f"VALUES ({', '.join([p] * 13)})",
+                (
+                    TEAM, nid, "record:knowledge_page:team:notes", "", "rn", "rtn", ALICE,
+                    "ag1", "tn", nid, format_storage_utc(written), expires, st,
+                ),
+            )
+        conn.commit()
+
+    rule = next(r for r in rules_for_owner(RetentionProcess.MANAGER) if r.rule_id == "shared_work_coordination")
+    handlers = build_manager_retention_handlers(settings)
+
+    # 1. Dry-run counts eligible rows without deleting anything.
+    dry_res = run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=(rule,),
+        handlers=handlers,
+        group_days={},
+        dry_run_override=True,
+        now=NOW,
+    )
+    assert dry_res.succeeded is True
+    dry_out = dry_res.outcomes[0]
+    assert dry_out.rows == 1
+    assert dry_out.related_rows == {
+        WORK_CLAIM_RESOURCES_TABLE: 1,
+        WORK_WAITS_TABLE: 1,
+        PENDING_WAIT_ENDS_TABLE: 2,
+        RESOURCE_NOTES_TABLE: 2,
+    }
+
+    # 2. Live pass deletes only eligible rows and keeps all protected/active/recent rows.
+    live_res = run_retention_pass(
+        owner=RetentionProcess.MANAGER,
+        rules=(rule,),
+        handlers=handlers,
+        group_days={},
+        dry_run_override=False,
+        now=NOW,
+    )
+    assert live_res.succeeded is True
+    live_out = live_res.outcomes[0]
+    assert live_out.rows == 1
+    assert live_out.related_rows == {
+        WORK_CLAIM_RESOURCES_TABLE: 1,
+        WORK_WAITS_TABLE: 1,
+        PENDING_WAIT_ENDS_TABLE: 2,
+        RESOURCE_NOTES_TABLE: 2,
+    }
+
+    with coord.connect() as conn:
+        claims_left = {str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIMS_TABLE}").fetchall()}
+        waits_left = {str(r[0]) for r in conn.execute(f"SELECT wait_id FROM {WORK_WAITS_TABLE}").fetchall()}
+        pwe_left = {str(r[0]) for r in conn.execute(f"SELECT wait_id FROM {PENDING_WAIT_ENDS_TABLE}").fetchall()}
+        notes_left = {str(r[0]) for r in conn.execute(f"SELECT note_id FROM {RESOURCE_NOTES_TABLE}").fetchall()}
+
+    assert claims_left == {"clm_recent_ended", "clm_active_old"}
+    assert waits_left == {"wait_old_unpub", "wait_recent", "wait_active"}
+    assert pwe_left == {"wait_old_unpub", "wait_recent"}
+    assert notes_left == {"note_active_open", "note_recent_exp"}
+
+    # 3. Also verify change_ledger.prune() prunes old ended coordination rows scoped to one team.
+    other_team = "team_other_ret"
+    with coord.connect() as conn:
+        conn.begin_write()
+        for t_id, cid in ((TEAM, "clm_ledger_prune_1"), (other_team, "clm_ledger_prune_other")):
+            lock_team_coordination(conn, dialect, t_id)
+            insert_claim_tx(
+                conn, dialect, team_id=t_id, claim_id=cid, request_id="r_lp", root_task_id="rt_lp",
+                person_id=ALICE, agent_id="ag1", task_id="t_lp", reason="old",
+                resources=["record:knowledge_page:team:lp"], created_at=old, ends_at=old + timedelta(minutes=15),
+            )
+            conn.execute(
+                f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p}",
+                (ClaimState.ENDED.value, format_storage_utc(old), t_id, cid),
+            )
+        prune_ledger(conn, dialect, team_id=TEAM, before=NOW - timedelta(days=7))
+        conn.commit()
+        rem = {str(r[0]) for r in conn.execute(f"SELECT claim_id FROM {WORK_CLAIMS_TABLE}").fetchall()}
+    assert "clm_ledger_prune_1" not in rem
+    assert "clm_ledger_prune_other" in rem
+
+
+def test_cp3_retention_pruning_sqlite(tmp_path: Path) -> None:
+    _seed_retention_and_verify(_sqlite_settings(tmp_path, "cp3_retention.db"), SQLITE)
+
+
+def test_cp3_person_departure_and_retention_postgres() -> None:
+    dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN", "").strip()
+    if not dsn:
+        pytest.skip("LIVE_TEST_POSTGRES_DSN is not set")
+    settings = _postgres_settings(dsn)
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        for tbl in (
+            PENDING_WAIT_ENDS_TABLE,
+            WORK_WAITS_TABLE,
+            RESOURCE_NOTES_TABLE,
+            WORK_CLAIM_RESOURCES_TABLE,
+            WORK_CLAIMS_TABLE,
+            COORDINATION_LOCKS_TABLE,
+            "change_requests",
+            "change_ledger",
+            "change_reviews",
+            "change_cases",
+            "change_ledger_positions",
+            "operation_outcomes",
+        ):
+            conn.execute(f"DROP TABLE IF EXISTS {tbl} CASCADE")
+        conn.commit()
+    _seed_departure_and_verify(settings, POSTGRES)
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        for tbl in (
+            PENDING_WAIT_ENDS_TABLE,
+            WORK_WAITS_TABLE,
+            RESOURCE_NOTES_TABLE,
+            WORK_CLAIM_RESOURCES_TABLE,
+            WORK_CLAIMS_TABLE,
+            COORDINATION_LOCKS_TABLE,
+        ):
+            conn.execute(f"TRUNCATE TABLE {tbl}")
+        conn.commit()
+    _seed_retention_and_verify(settings, POSTGRES)
+
 
