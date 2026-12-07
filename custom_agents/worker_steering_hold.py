@@ -91,9 +91,6 @@ WORKER_HOLD_BEFORE_TOOL_ORDER = -100.0
 WORKER_HOLD_AFTER_TOOL_ORDER = 100.0
 WORKER_HOLD_BEFORE_MODEL_ORDER = -150.0
 
-_GUIDANCE_HISTORY_EVENTS = GUIDANCE_TAKEN_EVENTS
-
-
 def _is_synthetic_refusal_clear(details: Mapping[str, Any], steer_id: str) -> bool:
     return (
         str(details.get("reason") or "").strip() == SYNTHETIC_REFUSAL_CLEAR_REASON
@@ -109,7 +106,7 @@ def extract_last_steering_seen_from_history(history: Sequence[Any]) -> Optional[
         if not isinstance(details, Mapping):
             continue
         ev_name = str(details.get("event") or "")
-        if ev_name in _GUIDANCE_HISTORY_EVENTS:
+        if ev_name in GUIDANCE_TAKEN_EVENTS:
             steering_payload = details.get("steering")
             candidate_sid = str(
                 details.get("steering_id")
@@ -967,7 +964,7 @@ class WorkerHoldRegistry:
                         steer_id=rel_steer_id,
                         clear_all_if_unspecified=ps_id is None,
                     )
-                elif event_name in _GUIDANCE_HISTORY_EVENTS:
+                elif event_name in GUIDANCE_TAKEN_EVENTS:
                     steering_payload = details.get("steering")
                     ps_id = str(
                         details.get("person_steering_id")
@@ -1266,7 +1263,7 @@ def history_closed_person_steering_session(
         if event_name == STEERING_RELEASE_APPLIED_EVENT:
             if str(details.get("person_steering_id") or "").strip() == cleaned:
                 return True
-        elif event_name in _GUIDANCE_HISTORY_EVENTS:
+        elif event_name in GUIDANCE_TAKEN_EVENTS:
             steering_payload = details.get("steering")
             ps_id = str(
                 details.get("person_steering_id")

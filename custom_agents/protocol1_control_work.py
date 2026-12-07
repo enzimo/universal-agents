@@ -1654,16 +1654,13 @@ async def apply_protocol1_task_steer(
 # -- control-plane coordinator ------------------------------------------------------
 
 
-_GUIDANCE_TAKEN_EVENTS = GUIDANCE_TAKEN_EVENTS
-
-
 def _task_history_recorded_steer(task: Any, steer_id: str) -> bool:
     """Whether ``task.execution_history`` already recorded ``steer_id`` as taken guidance or answer (C15)."""
 
     for entry in getattr(task, "execution_history", None) or []:
         details = getattr(entry, "details", None) or {}
         event = details.get("event")
-        if event in _GUIDANCE_TAKEN_EVENTS:
+        if event in GUIDANCE_TAKEN_EVENTS:
             key = details.get("dedupe_key") or details.get("steering_id")
             if key == steer_id:
                 return True

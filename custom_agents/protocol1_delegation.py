@@ -156,7 +156,7 @@ def _encode_held_action(
             len(action_id),
         )
         return None
-    action_type = _sanitize_action_type(raw_type)
+    action_type = sanitize_action_type(raw_type)
     return {
         "action_id": action_id,
         "action_type": action_type,
@@ -179,9 +179,6 @@ def sanitize_action_type(raw: str) -> str:
     if not cleaned or not cleaned[0].isalpha():
         cleaned = f"action_{cleaned}" if cleaned else "action_unknown"
     return cleaned[:120]
-
-
-_sanitize_action_type = sanitize_action_type
 
 
 def _sanitize_choice_id(raw: str, index: int) -> str:
