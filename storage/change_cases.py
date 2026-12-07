@@ -12,7 +12,7 @@ import json
 import logging
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 
 from custom_messages.enums import ChangeRecordKind
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
@@ -34,7 +34,7 @@ _CASE_SELECT_COLUMNS = (
     "planned_digest, decision, decided_by, decided_at_utc, record_label, brief_json, "
     "review_request_id, question, decision_note, expires_at_utc, task_id, "
     "requester_agent_id, requester_agent_type, schedule_id, conversation_id, "
-    "delivery_ref, announced_at_utc, used_at_utc, opened_by"
+    "delivery_ref, announced_at_utc, used_at_utc, opened_by, decision_id, notified_at_utc"
 )
 
 _DECISION_TO_STATE: dict[str, CaseState] = {
@@ -82,6 +82,8 @@ class ChangeCaseRecord:
     announced_at_utc: str = ""
     used_at_utc: str = ""
     opened_by: str = "conflict"
+    decision_id: str = ""
+    notified_at_utc: str = ""
 
     def brief_dict(self) -> dict[str, Any]:
         """Parsed redacted brief dictionary (empty dict when absent or invalid)."""
@@ -133,6 +135,8 @@ def _row_to_case(row: Any) -> ChangeCaseRecord:
         announced_at_utc=str(row[28] or ""),
         used_at_utc=str(row[29] or ""),
         opened_by=str(row[30] or "conflict"),
+        decision_id=str(row[31] or ""),
+        notified_at_utc=str(row[32] or ""),
     )
 
 
@@ -276,6 +280,7 @@ class ChangeCaseStore:
         decided_by: str,
         note: str,
         now: datetime,
+        decision_id: str = "",
     ) -> tuple[ChangeCaseRecord | None, bool]:
         """Atomically transition ``asked -> kept|used|stopped|withdrawn|expired``; single-winner."""
 
@@ -303,7 +308,7 @@ class ChangeCaseStore:
                 f"""
                 UPDATE change_cases
                 SET state={p}, decision={p}, decided_by={p}, decided_at_utc={p},
-                    decision_note={p}, updated_at_utc={p}
+                    decision_note={p}, decision_id={p}, notified_at_utc='', updated_at_utc={p}
                 WHERE team_id={p} AND case_id={p} AND state={p}
                 """,
                 (
@@ -312,6 +317,7 @@ class ChangeCaseStore:
                     decided_by,
                     at,
                     note,
+                    str(decision_id or "").strip(),
                     at,
                     team_id,
                     current.case_id,
@@ -324,6 +330,78 @@ class ChangeCaseStore:
             ).fetchone()
             conn.commit()
         return (_row_to_case(updated_row) if updated_row is not None else None), int(getattr(cursor, "rowcount", 0) or 0) > 0
+
+    def mark_review_notified(self, team_id: str, review_request_id: str, *, now: datetime) -> bool:
+        """Record that closed/decided notifications for ``review_request_id`` have been durably enqueued (C25)."""
+
+        if not team_id or not review_request_id:
+            return False
+        p = self._dialect.bind
+        at = now.isoformat()
+        with self._connect() as conn:
+            conn.begin_write()
+            cursor = conn.execute(
+                f"""
+                UPDATE change_cases
+                SET notified_at_utc={p}
+                WHERE team_id={p} AND review_request_id={p} AND notified_at_utc = ''
+                """,
+                (at, team_id, review_request_id),
+            )
+            conn.commit()
+        return int(getattr(cursor, "rowcount", 0) or 0) > 0
+
+    def list_unnotified_closed_reviews(self, team_id: str) -> list[ChangeCaseRecord]:
+        """Return closed/decided reviews whose ``access.review``/``access.decision`` were not yet marked sent (C25)."""
+
+        if not team_id:
+            return []
+        p = self._dialect.bind
+        closed_states = (
+            CaseState.KEPT.value,
+            CaseState.USED.value,
+            CaseState.STOPPED.value,
+            CaseState.WITHDRAWN.value,
+            CaseState.EXPIRED.value,
+        )
+        placeholders = ", ".join(p for _ in closed_states)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_CASE_SELECT_COLUMNS} FROM change_cases
+                WHERE team_id={p} AND review_request_id <> ''
+                  AND state IN ({placeholders}) AND notified_at_utc = ''
+                ORDER BY updated_at_utc ASC
+                """,
+                (team_id, *closed_states),
+            ).fetchall()
+        return [_row_to_case(row) for row in rows]
+
+    def list_open_reviews_for_tasks(
+        self,
+        team_id: str,
+        task_ids: Sequence[str],
+        *,
+        person_id: str | None = None,
+    ) -> list[ChangeCaseRecord]:
+        """Return open ``asked`` reviews whose ``task_id`` is in ``task_ids`` (C26)."""
+
+        clean_ids = tuple(dict.fromkeys(str(tid).strip() for tid in task_ids if str(tid).strip()))
+        if not team_id or not clean_ids:
+            return []
+        p = self._dialect.bind
+        placeholders = ", ".join(p for _ in clean_ids)
+        where = f"team_id={p} AND state={p} AND task_id IN ({placeholders})"
+        params: list[Any] = [team_id, CaseState.ASKED.value, *clean_ids]
+        if person_id is not None:
+            where += f" AND person_id={p}"
+            params.append(person_id)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {_CASE_SELECT_COLUMNS} FROM change_cases WHERE {where} ORDER BY updated_at_utc ASC",
+                tuple(params),
+            ).fetchall()
+        return [_row_to_case(row) for row in rows]
 
     def list_open_reviews(self, team_id: str) -> list[ChangeCaseRecord]:
         """Return all open ``asked`` change reviews for ``team_id``."""

@@ -2451,7 +2451,14 @@ def _change_writer(actor: KnowledgeActor) -> ChangeWriter:
     if actor.kind is ActorKind.PERSON:
         return ChangeWriter(ChangeWriterKind.PERSON, person_id=actor.work_person_id)
     if actor.kind is ActorKind.AGENT:
-        return work_writer(person_id=actor.work_person_id, request_id=actor.request_id, checked=actor.conflict_checks)
+        is_sched = actor.is_scheduled or (bool(actor.work_person_id) and not actor.request_id)
+        req_id = actor.request_id or (actor.work_id if is_sched else "")
+        return work_writer(
+            person_id=actor.work_person_id,
+            request_id=req_id,
+            checked=actor.conflict_checks,
+            scheduled=is_sched,
+        )
     return ChangeWriter(ChangeWriterKind.SYSTEM)
 
 

@@ -322,6 +322,13 @@ export function decisionOutcome(choice, review, kept) {
     else if (kept === true && choice === "approve") approved = "Approved and kept";
     return { label: approved, tone: "granted", explanation: "Your decision was saved, and the agent will be told." };
   }
+  if (status === "sending") {
+    return {
+      label: "Sending decision…",
+      tone: "waiting",
+      explanation: "Your decision is queued and will be delivered as soon as the team service reconnects.",
+    };
+  }
   if (status === "kept") {
     return {
       label: "Kept earlier content",
@@ -406,6 +413,13 @@ export function storedDecisionOutcome(review, formatTime = localTime) {
       label: REFUSED_WHEN_APPLIED_LABEL,
       tone: "denied",
       explanation: `${decided} It could not be applied, so no access was given.${refusedReason(review)}`,
+    };
+  }
+  if (status === "sending") {
+    return {
+      label: "Sending decision…",
+      tone: "waiting",
+      explanation: "Your decision is queued and will be delivered as soon as the team service reconnects.",
     };
   }
   if (status === "kept") return { label: "Kept earlier content", tone: "granted", explanation: decided };

@@ -49,7 +49,9 @@ def test_a_scheduler_signed_context_is_scheduled_work_and_no_context_is_system_u
         context_id="ctx_run",
     )
 
-    assert agent_change_writer(_agent(scheduled)) == ChangeWriter(ChangeWriterKind.SCHEDULED, person_id="alice")
+    assert agent_change_writer(_agent(scheduled)) == ChangeWriter(
+        ChangeWriterKind.SCHEDULED, request_id="ctx_run", person_id="alice"
+    )
     assert agent_change_writer(_agent(None)) == ChangeWriter(ChangeWriterKind.SYSTEM)
     # A gateway context with no person is work for nobody, never a request.
     unowned = SimpleNamespace(

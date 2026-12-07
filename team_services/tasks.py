@@ -1433,6 +1433,15 @@ class TaskOperations:
         if self._steering is None:
             return _message_reply("not_started", STEER_NOT_RECORDED)
 
+        # Phase 4 Step 7 (C06, C26): Withdraw open change reviews across the steered root's tree
+        # BEFORE accepting/forwarding steering so a failed gateway withdrawal never leaves the
+        # person's message blocked behind an ask_about_change wait.
+        if self._change_reviews is not None:
+            await self._change_reviews.withdraw_open_reviews_for_root_tree(
+                root_task_id=decision.root_task_id,
+                person_id=check.person.person_id,
+            )
+
         sent: list[Any] = []
         custody_req_holder: list[Optional[str]] = [None]
         steering = self._steering

@@ -206,19 +206,33 @@ class ChangeWriter:
     checked: bool = True
 
     def __post_init__(self) -> None:
-        if (self.kind is ChangeWriterKind.REQUEST) != bool(self.request_id):
-            raise ValueError("A request id is given exactly for a person's request.")
+        if self.kind is ChangeWriterKind.REQUEST and not self.request_id:
+            raise ValueError("A person's request must carry its request id.")
+        if self.kind is ChangeWriterKind.SCHEDULED and self.request_id and not self.person_id:
+            raise ValueError("A scheduled run with a work id must name its person.")
+        if self.kind in {ChangeWriterKind.PERSON, ChangeWriterKind.SYSTEM} and self.request_id:
+            raise ValueError("A request id is only given for a person's request or scheduled run.")
 
 
-def work_writer(*, person_id: str, request_id: str, checked: bool) -> ChangeWriter:
+def work_writer(*, person_id: str, request_id: str, checked: bool, scheduled: bool = False) -> ChangeWriter:
     """The writer for an agent's work, from its verified identity (``custom_agents.change_writers``).
 
-    A request id comes only from a context the gateway signed for a person, so
-    it is that person's request. Work for a person without one is scheduled
-    work (the scheduler signs it). Work for nobody is system upkeep, which
-    never counts against a request.
+    A gateway-signed context for a person is ``REQUEST`` with its verified
+    ``work_id`` as ``request_id``. A scheduler-signed or permit-backed run for
+    a person is ``SCHEDULED`` carrying its verified ``work_id`` as
+    ``request_id`` (R3). Work for nobody is ``SYSTEM`` upkeep, which never
+    counts against a request.
     """
 
+    if scheduled:
+        if person_id:
+            return ChangeWriter(
+                ChangeWriterKind.SCHEDULED,
+                request_id=request_id,
+                person_id=person_id,
+                checked=checked,
+            )
+        return ChangeWriter(ChangeWriterKind.SYSTEM)
     if request_id:
         return ChangeWriter(ChangeWriterKind.REQUEST, request_id=request_id, person_id=person_id, checked=checked)
     if person_id:
@@ -365,6 +379,8 @@ _CHANGE_CASES_EXTRA_COLUMNS: tuple[tuple[str, str], ...] = (
     ("announced_at_utc", "TEXT NOT NULL DEFAULT ''"),
     ("used_at_utc", "TEXT NOT NULL DEFAULT ''"),
     ("opened_by", f"TEXT NOT NULL DEFAULT '{OPENED_BY_CONFLICT}'"),
+    ("decision_id", "TEXT NOT NULL DEFAULT ''"),
+    ("notified_at_utc", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _CHANGE_CASES_COLUMN_NAMES: tuple[str, ...] = (
@@ -702,45 +718,39 @@ def record_task_request_state(
     now: datetime,
     verifier: AuthorityTokenVerifier | None = None,
 ) -> None:
-    """Save a root request's lifecycle with its task, never in a later callback.
+    """Save a root request or person scheduled run's lifecycle with its task (R1, R3, C01).
 
-    On a request's first save, recheck the original gateway-issued authority
-    token's signature, issuer certificate validity at issue time, team, and
-    installation before attributing the request id (even if the token later
-    expired or revocations are stale). Once ``change_requests`` already holds a
-    row for ``(team_id, bound_to.request_id)`` belonging to ``task.owner_person_id``,
-    subsequent saves, restores after restart, and same-role takeovers reuse
-    that durable proof without needing the trust store or issuer certificate to
-    be loaded yet (C17/C20). Scheduled runs never open a person-request row.
+    On first save, verifies the signed gateway or scheduler authority token (or
+    permit-backed ``ScheduleRunIdentityV1``) before opening ``change_requests``.
+    Subsequent saves, restarts, and takeovers reuse the durable
+    ``(team_id, request_id, person_id, token_digest)`` proof stored in
+    ``change_requests`` (C17/C20). System schedules (without a person) never
+    open a row.
     """
 
     if not team_id or task.task.parent_task_id or not task.owner_person_id:
         return
+    owner_person_id = str(task.owner_person_id)
     gateway = task.meta.gateway_context
     signed = gateway.task_context if gateway is not None else None
-    if gateway is not None and signed is not None and gateway.schedule_run is not None:
+    schedule_run = gateway.schedule_run if gateway is not None else None
+    if signed is not None and schedule_run is not None:
         raise IdentityRejected("A task cannot carry both an authority token and a scheduled run identity.")
-    if signed is None:
+    if signed is None and schedule_run is None:
         return
-    if isinstance(signed.bound_to, AuthorityTokenBoundToRootTaskRecord) and (
-        signed.schedule_id is not MISSING
-        or signed.person is MISSING
-        or is_schedule_permit_binding(signed.bound_to.id)
-    ):
-        return
+
     terminal = task.state in {
         ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.ABANDONED,
     }
-    token_digest = sha256(signed.model_dump_json().encode("utf-8")).hexdigest()
-    if isinstance(signed.bound_to, AuthorityTokenBoundToRootTaskRecord):
-        request_id = signed.bound_to.request_id
+
+    def _reuse_admitted(request_id: str, token_digest: str) -> bool:
         existing = conn.execute(
             f"SELECT person_id, token_digest FROM change_requests WHERE team_id={dialect.bind} AND request_id={dialect.bind}",
             (team_id, request_id),
         ).fetchone()
         if (
             existing is not None
-            and str(existing[0]) == task.owner_person_id
+            and str(existing[0]) == owner_person_id
             and str(existing[1] or "") == token_digest
         ):
             logger.debug(
@@ -755,10 +765,72 @@ def record_task_request_state(
                 state = RequestState.STOPPED if task.state is ProgressState.CANCELLED else RequestState.ENDED
                 close_request(
                     conn, dialect, team_id=team_id, request_id=request_id,
-                    person_id=task.owner_person_id, now=now, state=state, token_digest=token_digest,
+                    person_id=owner_person_id, now=now, state=state, token_digest=token_digest,
                     root_task_id=task.task_id,
                 )
                 prune(conn, dialect, team_id=team_id, before=now - LEDGER_RETENTION)
+            return True
+        return False
+
+    def _apply_verified(request_id: str, token_digest: str) -> None:
+        if terminal:
+            state = RequestState.STOPPED if task.state is ProgressState.CANCELLED else RequestState.ENDED
+            close_request(
+                conn, dialect, team_id=team_id, request_id=request_id,
+                person_id=owner_person_id, now=now, state=state, token_digest=token_digest,
+                root_task_id=task.task_id,
+            )
+            prune(conn, dialect, team_id=team_id, before=now - LEDGER_RETENTION)
+        else:
+            open_request(
+                conn, dialect, team_id=team_id, request_id=request_id,
+                person_id=owner_person_id, now=now, token_digest=token_digest,
+                root_task_id=task.task_id,
+            )
+
+    if schedule_run is not None:
+        run_request_id = str(schedule_run.context_id or "").strip()
+        if not run_request_id:
+            return
+        run_digest = sha256(f"{run_request_id}:{schedule_run.permit.model_dump_json()}".encode("utf-8")).hexdigest()
+        if _reuse_admitted(run_request_id, run_digest):
+            return
+        active_verifier = verifier or get_process_verifier() or AuthorityTokenVerifier(None)
+        try:
+            verified_permit = active_verifier.verify_schedule_permit(
+                schedule_run.permit,
+                team_id=team_id,
+                now=now,
+                check_expiry=False,
+                require_active_person=False,
+            )
+        except (IdentityRejected, ValueError) as exc:
+            logger.warning(
+                "Ignored unverified schedule run permit while saving a task. "
+                "event=change_ledger_schedule_run_rejected task_id=%s team_id=%s error=%s",
+                task.task_id, team_id, exc,
+            )
+            raise
+        if verified_permit.person_id is None:
+            return
+        if verified_permit.person_id != task.owner_person_id:
+            logger.warning(
+                "Ignored schedule run permit that does not match the admitted task owner. "
+                "event=change_ledger_task_owner_mismatch task_id=%s team_id=%s",
+                task.task_id, team_id,
+            )
+            raise IdentityRejected("The schedule run identity does not match the task's admitted owner.")
+        _apply_verified(run_request_id, run_digest)
+        return
+
+    assert signed is not None
+    if isinstance(signed.bound_to, AuthorityTokenBoundToRootTaskRecord) and (
+        signed.person is MISSING or is_schedule_permit_binding(signed.bound_to.id)
+    ):
+        return
+    token_digest = sha256(signed.model_dump_json().encode("utf-8")).hexdigest()
+    if isinstance(signed.bound_to, AuthorityTokenBoundToRootTaskRecord):
+        if _reuse_admitted(signed.bound_to.request_id, token_digest):
             return
     active_verifier = verifier or get_process_verifier() or AuthorityTokenVerifier(None)
     try:
@@ -781,7 +853,7 @@ def record_task_request_state(
             task.task_id, team_id,
         )
         raise
-    if not verified.is_gateway_issued:
+    if not (verified.is_gateway_issued or (verified.is_scheduler_issued and verified.schedule_id is not None)):
         return
     if verified.person_id != task.owner_person_id:
         logger.warning(
@@ -790,42 +862,39 @@ def record_task_request_state(
             task.task_id, team_id,
         )
         raise IdentityRejected("The request identity does not match the task's admitted owner.")
-    if terminal:
-        state = RequestState.STOPPED if task.state is ProgressState.CANCELLED else RequestState.ENDED
-        close_request(
-            conn, dialect, team_id=team_id, request_id=verified.request_id,
-            person_id=task.owner_person_id, now=now, state=state, token_digest=token_digest,
-            root_task_id=task.task_id,
-        )
-        prune(conn, dialect, team_id=team_id, before=now - LEDGER_RETENTION)
-    else:
-        open_request(
-            conn, dialect, team_id=team_id, request_id=verified.request_id,
-            person_id=task.owner_person_id, now=now, token_digest=token_digest,
-            root_task_id=task.task_id,
-        )
+    _apply_verified(verified.request_id, token_digest)
 
 
 def require_same_request_identity(previous: TaskSnapshotRecord, current: TaskSnapshotRecord) -> None:
-    """An admitted root cannot lose or replace the identity its ledger records.
+    """An admitted root (person request or person scheduled run) cannot lose or replace its identity.
 
     The previous snapshot is the trusted admission record. Removing its
-    authority token, changing its owner or turning it into a child must abort
-    the save, rather than persisting a terminal task without closing its real
-    request.
+    authority token or schedule run identity, changing its owner, or turning it
+    into a child must abort the save rather than persisting a terminal task
+    without closing its real request.
     """
 
     gateway = previous.meta.gateway_context
-    original = gateway.task_context if gateway is not None else None
-    if previous.task.parent_task_id or not previous.owner_person_id or original is None:
+    if previous.task.parent_task_id or not previous.owner_person_id or gateway is None:
         return
-    # Scheduled run tokens name a schedule_id (or permit binding); only person requests open a ledger request.
-    if original.schedule_id is not MISSING or original.person is MISSING:
+    original = gateway.task_context
+    original_schedule_run = gateway.schedule_run
+    current_gateway = current.meta.gateway_context
+    if original_schedule_run is not None:
+        if (
+            current.owner_person_id != previous.owner_person_id
+            or current.task.parent_task_id
+            or current_gateway is None
+            or current_gateway.schedule_run != original_schedule_run
+            or current_gateway.task_context is not None
+        ):
+            raise IdentityRejected("An admitted scheduled run task cannot change or remove its original identity.")
+        return
+    if original is None or original.person is MISSING:
         return
     bound_id = getattr(original.bound_to, "id", "")
     if isinstance(bound_id, str) and is_schedule_permit_binding(bound_id):
         return
-    current_gateway = current.meta.gateway_context
     if (
         current.owner_person_id != previous.owner_person_id or current.task.parent_task_id
         or current_gateway is None or current_gateway.task_context != original
@@ -972,8 +1041,17 @@ def check_change(
     (§7.10: turning something off never waits, while closed requests are still refused).
     """
 
-    if writer.kind is not ChangeWriterKind.REQUEST or not writer.checked:
+    if writer.kind not in {ChangeWriterKind.REQUEST, ChangeWriterKind.SCHEDULED} or not writer.checked:
         return
+    if writer.kind is ChangeWriterKind.SCHEDULED and not writer.request_id:
+        logger.warning(
+            "Refused checked scheduled write without a verified work_id (R3 C01). "
+            "event=change_ledger_scheduled_missing_work_id team_id=%s record_kind=%s record_key=%s",
+            team_id,
+            change.record.kind.value,
+            change.record.key,
+        )
+        raise _closed(writer, change.record, RequestState.ENDED)
     record = change.record
     start, state = _request_row(conn, dialect, team_id=team_id, writer=writer)
     if state is not RequestState.OPEN:

@@ -156,9 +156,10 @@ def test_a_stale_read_is_refused_as_changed_since_read(setup):
     assert refusal(svc, request_actor("req_a"), "Leave Tuesday.", base=1) == ChangeRefusal.CHANGED_SINCE_READ
 
 
-def test_scheduled_work_and_peoples_edits_count_against_a_request_but_scheduled_work_is_not_stopped(storage, setup):
+def test_scheduled_work_and_peoples_edits_count_against_a_request_and_scheduled_work_is_checked(storage, setup):
     svc, requests = setup
     requests.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+    requests.open(team_id=TEAM, request_id="schedule_run_1", person_id=ALICE, now=NOW)
 
     assert edit(svc, scheduled_actor(), "Scheduled update.", base=1) == 2
     assert edit(svc, person(ALICE), "Alice's own edit.", base=2) == 3
@@ -169,8 +170,12 @@ def test_scheduled_work_and_peoples_edits_count_against_a_request_but_scheduled_
     ]
     # Seen; the title is a field neither of them set.
     assert save(svc, request_actor("req_b"), DraftInput(title="Trip plan"), base=3) == 4
-    # Scheduled work is not stopped by rule (b) yet (phase R3), also after a request changed the page.
-    assert edit(svc, scheduled_actor(), "Scheduled again.", base=4) == 5
+    # In R3, scheduled runs are checked by rule (b) too: Alice's person edit + req_b's title edit block body.
+    sched_refused = refused(svc, scheduled_actor(), DraftInput(body="Scheduled again."), base=4)
+    assert sched_refused.code == ChangeRefusal.CHANGE_CONFLICT
+    # A new scheduled run starting after those changes writes cleanly.
+    requests.open(team_id=TEAM, request_id="schedule_run_2", person_id=ALICE, now=NOW)
+    assert edit(svc, replace(scheduled_actor(), work_id="schedule_run_2"), "Scheduled again.", base=4) == 5
     kinds = [row[1] for row in ledger_rows(storage)]
     assert kinds == ["person", "scheduled", "person", "request", "scheduled"]
 
@@ -252,6 +257,7 @@ def test_three_conflicts_within_an_hour_make_requests_wait_for_the_person(storag
 def test_repeated_distinct_conflicts_for_one_request_escalate_but_retries_do_not(storage, setup):
     svc, requests = setup
     requests.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    requests.open(team_id=TEAM, request_id="schedule_run_1", person_id=ALICE, now=NOW)
     cases = set()
     for revision in range(1, 4):
         edit(svc, scheduled_actor(), f"Scheduled change {revision}.", base=revision)
@@ -282,6 +288,7 @@ def test_unchecked_scheduled_writes_do_not_count_when_checks_resume(storage, set
     assert save(svc, request_actor("req_a"), DraftInput(title="Checked request"), base=2) == 3
     with _connect(storage) as conn:
         assert conn.execute("SELECT checked FROM change_ledger WHERE writer_kind='scheduled'").fetchone()[0] == 0
+    requests.open(team_id=TEAM, request_id="schedule_run_1", person_id=ALICE, now=NOW)
     edit(svc, scheduled_actor(), "After checks resumed.", base=3)
     assert refusal(svc, request_actor("req_a"), "My plan.", base=4) == ChangeRefusal.CHANGE_CONFLICT
 
@@ -289,6 +296,7 @@ def test_unchecked_scheduled_writes_do_not_count_when_checks_resume(storage, set
 def test_pruning_an_old_case_keeps_a_new_case_for_the_same_request_and_record(storage, setup):
     svc, requests = setup
     requests.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    requests.open(team_id=TEAM, request_id="schedule_run_1", person_id=ALICE, now=NOW)
     edit(svc, scheduled_actor(), "First change.", base=1)
     refused(svc, request_actor("req_a"), DraftInput(title="My title"), base=2)
     later_time = NOW + LEDGER_RETENTION + timedelta(days=1)

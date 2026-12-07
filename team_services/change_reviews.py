@@ -35,9 +35,10 @@ from typing import Any, Callable, Mapping, Optional, Sequence, cast
 
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import FrameRefused, VerifiedFrame, body_model
+from custom_messages.wire.frame import FrameRefused, VerifiedFrame, body_model, expected_idempotency_key
+from custom_messages.wire.kinds import KINDS
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from custom_transport.protocol1.durable_outbox import IdempotentOutboxEntry, Protocol1DurableOutbox
 from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import CaseState
@@ -72,6 +73,12 @@ _CASE_STATE_TO_CHOICE: dict[CaseState, str] = {
     CaseState.KEPT: "keep_current",
     CaseState.USED: "use_change",
     CaseState.STOPPED: "stop_request",
+}
+_CHOICE_TO_CASE_STATE: dict[str, CaseState] = {
+    "keep_current": CaseState.KEPT,
+    "use_change": CaseState.USED,
+    "stop_request": CaseState.STOPPED,
+    "withdrawn_by_message": CaseState.WITHDRAWN,
 }
 
 
@@ -702,6 +709,7 @@ class TeamChangeReviewService:
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
 
         now = self._clock()
+        decision_key = str(raw_body.get("decision_id") or "").strip() or message_id
         decided_by_value = "person_message" if choice == "withdrawn_by_message" else decider_person.person_id
         recorded_note = "" if choice == "withdrawn_by_message" else note
         updated_case, transitioned = await asyncio.to_thread(
@@ -712,8 +720,20 @@ class TeamChangeReviewService:
             decided_by=decided_by_value,
             note=recorded_note,
             now=now,
+            decision_id=decision_key,
         )
-        if updated_case is None or not transitioned:
+        expected_state = _CHOICE_TO_CASE_STATE[choice]
+        # C25: Idempotent redelivery after a crash between record_decision and outbox/replay commit.
+        # If the same decision_id already saved this exact terminal state, rebuild and commit the
+        # notifications under this delivery's replay admission and carry out any pending stop.
+        is_same_redelivery = (
+            not transitioned
+            and updated_case is not None
+            and updated_case.state is expected_state
+            and bool(decision_key)
+            and updated_case.decision_id == decision_key
+        )
+        if updated_case is None or (not transitioned and not is_same_redelivery):
             refused_body = {
                 "request_id": request_id,
                 "state": {
@@ -788,7 +808,9 @@ class TeamChangeReviewService:
         else:
             status = await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
 
-        if status is ReplayStatus.NEW and choice == "stop_request":
+        await asyncio.to_thread(self._cases.mark_review_notified, self._team_id, request_id, now=now)
+
+        if (status is ReplayStatus.NEW or is_same_redelivery) and choice == "stop_request":
             await self._stop_request_tree(
                 case=updated_case,
                 custody_row=custody_row,
@@ -800,13 +822,14 @@ class TeamChangeReviewService:
             self._logger.info(
                 "Recorded change-review decision and enqueued notifications. "
                 "event=team_change_review_resolved team=%s request_id=%s case_id=%s choice=%s "
-                "decider=%s holder=%s",
+                "decider=%s holder=%s redelivered=%s",
                 self._team_id,
                 request_id,
                 updated_case.case_id,
                 choice,
                 decider_person.person_id,
                 holder_agent_id or "-",
+                is_same_redelivery,
             )
         return status
 
@@ -916,11 +939,13 @@ class TeamChangeReviewService:
         *,
         custody_row: Optional[TeamTaskCustodyRecord],
         close_reason: str,
-    ) -> None:
+    ) -> bool:
+        """Idempotently enqueue ``access.review`` + ``access.decision`` and mark ``notified_at_utc`` (C25)."""
+
         outbox = self._outbox_fn()
         installation = self._installation_fn()
         if outbox is None or not installation:
-            return
+            return False
         root_row = (
             await asyncio.to_thread(self._custody_repository.get, self._team_id, custody_row.root_task_id)
             if custody_row is not None and custody_row.root_task_id != custody_row.task_id
@@ -935,41 +960,129 @@ class TeamChangeReviewService:
             else (case.requester_agent_id if (custody_row is None or not custody_row.is_terminal) else None)
         )
         if edge_id and request_id:
-            review_body = {"request_id": request_id, "state": {"type": "closed", "reason": close_reason}}
+            if case.state in _CASE_STATE_TO_CHOICE:
+                review_state: dict[str, Any] = {
+                    "type": "decided",
+                    "choice": str(case.decision or "").strip() or _CASE_STATE_TO_CHOICE[case.state],
+                }
+            else:
+                review_state = {"type": "closed", "reason": close_reason}
+            review_body = {"request_id": request_id, "state": review_state}
             adapter, _ = body_model(ACCESS_REVIEW_KIND)
             validated_rev = cast(
                 dict[str, Any], adapter.validate_python(review_body).model_dump(mode="json", exclude_none=True)
             )
-            await outbox.enqueue_and_publish(
+            rev_audience = {
+                "installation": installation,
+                "team": self._team_id,
+                "target": "edge",
+                "id": edge_id,
+            }
+            rev_key = expected_idempotency_key(
+                {"body": validated_rev, "audience": rev_audience}, KINDS[ACCESS_REVIEW_KIND], False, None
+            )
+            await outbox.publish_or_enqueue_idempotent(
                 kind=ACCESS_REVIEW_KIND,
-                team=self._team_id,
-                body=validated_rev,
-                audience={
-                    "installation": installation,
-                    "team": self._team_id,
-                    "target": "edge",
-                    "id": edge_id,
-                },
-                correlation={"request_id": request_id, "task_id": task_id},
+                idempotency_key=rev_key,
+                build_entry=lambda: IdempotentOutboxEntry(
+                    team=self._team_id,
+                    body=validated_rev,
+                    audience=rev_audience,
+                    correlation={"request_id": request_id, "task_id": task_id},
+                ),
             )
         if holder_agent_id and task_id and request_id:
             decision_body = build_change_review_decision_body(case, request_id=request_id, task_id=task_id)
-            await outbox.enqueue_and_publish(
-                kind=ACCESS_DECISION_KIND,
-                team=self._team_id,
-                body=decision_body,
-                audience={
-                    "installation": installation,
-                    "team": self._team_id,
-                    "target": "agent",
-                    "id": holder_agent_id,
-                },
-                correlation={"request_id": request_id, "task_id": task_id, "holder_agent_id": holder_agent_id},
+            dec_audience = {
+                "installation": installation,
+                "team": self._team_id,
+                "target": "agent",
+                "id": holder_agent_id,
+            }
+            dec_key = expected_idempotency_key(
+                {"body": decision_body, "audience": dec_audience}, KINDS[ACCESS_DECISION_KIND], False, None
             )
+            await outbox.publish_or_enqueue_idempotent(
+                kind=ACCESS_DECISION_KIND,
+                idempotency_key=dec_key,
+                build_entry=lambda: IdempotentOutboxEntry(
+                    team=self._team_id,
+                    body=decision_body,
+                    audience=dec_audience,
+                    correlation={"request_id": request_id, "task_id": task_id, "holder_agent_id": holder_agent_id},
+                ),
+            )
+        if request_id:
+            await asyncio.to_thread(self._cases.mark_review_notified, self._team_id, request_id, now=self._clock())
+        return True
+
+    async def withdraw_open_reviews_for_root_tree(
+        self,
+        *,
+        root_task_id: str,
+        person_id: str,
+    ) -> int:
+        """Withdraw open ``asked`` change reviews across ``root_task_id``'s tree before ``tasks.steer`` (C06, C26)."""
+
+        if not root_task_id or not person_id:
+            return 0
+        rows = await asyncio.to_thread(
+            self._custody_repository.list_by_root_tasks,
+            self._team_id,
+            [root_task_id],
+            open_only=False,
+        )
+        by_task_id: dict[str, TeamTaskCustodyRecord] = {row.task_id: row for row in rows}
+        task_ids = list(by_task_id.keys())
+        if root_task_id not in by_task_id:
+            task_ids.append(root_task_id)
+        open_cases = await asyncio.to_thread(
+            self._cases.list_open_reviews_for_tasks,
+            self._team_id,
+            task_ids,
+            person_id=person_id,
+        )
+        now = self._clock()
+        withdrawn = 0
+        for item in open_cases:
+            if not item.review_request_id:
+                continue
+            updated, transitioned = await asyncio.to_thread(
+                self._cases.record_decision,
+                team_id=self._team_id,
+                review_request_id=item.review_request_id,
+                choice="withdrawn_by_message",
+                decided_by="person_message",
+                note="",
+                now=now,
+                decision_id=f"steer_withdraw:{item.review_request_id}",
+            )
+            if updated is None or not transitioned:
+                continue
+            withdrawn += 1
+            custody_row = by_task_id.get(updated.task_id)
+            if custody_row is None and updated.task_id:
+                custody_row = await asyncio.to_thread(self._custody_repository.get, self._team_id, updated.task_id)
+            await self._emit_service_closed_notifications(
+                updated,
+                custody_row=custody_row,
+                close_reason="withdrawn",
+            )
+            self._logger.info(
+                "Withdrew open change review on tasks.steer before forwarding steering. "
+                "event=team_change_review_withdrawn_by_steer team=%s root_task_id=%s request_id=%s case_id=%s",
+                self._team_id,
+                root_task_id,
+                updated.review_request_id,
+                updated.case_id,
+            )
+        return withdrawn
 
     async def sweep_expired_reviews(self) -> int:
         """Close overdue ``asked`` change reviews as ``expired`` and notify gateway + waiting holder."""
 
+        if self._outbox_fn() is None or not self._installation_fn():
+            return 0
         now = self._clock()
         expired_list = await asyncio.to_thread(self._cases.list_expired_reviews, self._team_id, now=now)
         closed = 0
@@ -984,6 +1097,7 @@ class TeamChangeReviewService:
                 decided_by="system",
                 note="",
                 now=now,
+                decision_id=f"expire:{item.review_request_id}",
             )
             if updated is None or not transitioned:
                 continue
@@ -1011,6 +1125,8 @@ class TeamChangeReviewService:
     async def sweep_terminal_task_reviews(self) -> int:
         """Close open ``asked`` change reviews whose holding task has ended in custody."""
 
+        if self._outbox_fn() is None or not self._installation_fn():
+            return 0
         now = self._clock()
         open_list = await asyncio.to_thread(self._cases.list_open_reviews, self._team_id)
         closed = 0
@@ -1028,6 +1144,7 @@ class TeamChangeReviewService:
                 decided_by="task_ended",
                 note="",
                 now=now,
+                decision_id=f"task_ended:{item.review_request_id}",
             )
             if updated is None or not transitioned:
                 continue
@@ -1047,7 +1164,56 @@ class TeamChangeReviewService:
             )
         return closed
 
+    async def retry_unnotified_closed_reviews(self) -> int:
+        """Re-send closed/decided notifications for any closed case whose ``notified_at_utc`` is still empty (C25).
+
+        Covers crash recovery after DB close, outbox unavailability during withdrawal/expiry,
+        and agent-side task-end withdrawals on single-machine installs so the gateway always
+        receives ``access.review(closed|decided)`` and live holders receive ``access.decision``.
+        """
+
+        if self._outbox_fn() is None or not self._installation_fn():
+            return 0
+        pending = await asyncio.to_thread(self._cases.list_unnotified_closed_reviews, self._team_id)
+        sent = 0
+        for case in pending:
+            if not case.review_request_id:
+                continue
+            custody_row = (
+                await asyncio.to_thread(self._custody_repository.get, self._team_id, case.task_id)
+                if case.task_id
+                else None
+            )
+            if case.state is CaseState.EXPIRED:
+                close_reason = "expired"
+            elif case.state is CaseState.WITHDRAWN:
+                close_reason = "task_ended" if case.decided_by == "task_ended" else "withdrawn"
+            else:
+                close_reason = "withdrawn"
+            ok = await self._emit_service_closed_notifications(
+                case,
+                custody_row=custody_row,
+                close_reason=close_reason,
+            )
+            if ok:
+                sent += 1
+                if case.state is CaseState.STOPPED:
+                    root_row = (
+                        await asyncio.to_thread(self._custody_repository.get, self._team_id, custody_row.root_task_id)
+                        if custody_row is not None and custody_row.root_task_id != custody_row.task_id
+                        else custody_row
+                    )
+                    await self._stop_request_tree(
+                        case=case,
+                        custody_row=custody_row,
+                        root_row=root_row,
+                        person=type("_P", (), {"person_id": case.person_id})(),
+                        note=case.decision_note,
+                    )
+        return sent
+
     async def _maintain(self) -> None:
+        await self.retry_unnotified_closed_reviews()
         await self.sweep_expired_reviews()
         await self.sweep_terminal_task_reviews()
 

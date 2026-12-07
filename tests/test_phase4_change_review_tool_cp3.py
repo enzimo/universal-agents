@@ -1180,3 +1180,106 @@ async def test_c22_real_strands_agent_serializes_pausing_tools_and_resumes_ask_a
     assert resumed_payloads[0]["choice"] == "use_change"
     assert resumed_payloads[0]["seen_version"] == "ver_c22_7"
     assert resumed_payloads[0]["note"] == "Approved via real Strands resume"
+
+
+@pytest.mark.asyncio
+async def test_c28_reads_listed_with_pausing_tools_complete_while_second_pause_skipped() -> None:
+    """C28: ChangesFirstToolExecutor runs record changes -> parallel other calls -> pausing calls one at a time."""
+
+    from strands import Agent, tool as strands_tool
+    from strands.models.model import Model
+    from strands.types.streaming import StreamEvent
+
+    from access_catalog.catalog import load_catalog
+    from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, ChangesFirstToolExecutor
+
+    catalog = load_catalog(None)
+    calls_order: list[str] = []
+
+    @strands_tool(name="file_read")
+    def fake_file_read(path: str) -> str:
+        calls_order.append(f"read:{path}")
+        return f"contents-of-{path}"
+
+    @strands_tool(name="request_access", context=True)
+    def fake_request_access(tool_context: ToolContext) -> str:
+        calls_order.append("request_access")
+        return str(tool_context.interrupt("access_request", reason={"kind": "access_request"}))
+
+    @strands_tool(name="ask_about_change", context=True)
+    def fake_ask_about_change(tool_context: ToolContext) -> str:
+        calls_order.append("ask_about_change")
+        return str(tool_context.interrupt("change_conflict", reason={"kind": "change_conflict"}))
+
+    class _Model(Model):
+        def __init__(self) -> None:
+            self.turn = 0
+            self.seen_results: list[dict[str, Any]] = []
+
+        def update_config(self, **model_config: Any) -> None:
+            pass
+
+        def get_config(self) -> Any:
+            return {}
+
+        async def structured_output(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise NotImplementedError
+
+        async def stream(self, messages: list[dict[str, Any]], *_args: Any, **_kwargs: Any) -> Any:
+            for msg in messages:
+                for block in msg.get("content", ()):
+                    if isinstance(block, dict) and "toolResult" in block:
+                        self.seen_results.append(block["toolResult"])
+            step = self.turn
+            self.turn += 1
+            if step == 0:
+                events: list[StreamEvent] = [{"messageStart": {"role": "assistant"}}]
+                for tid, name, inp in (
+                    ("tu_read", "file_read", {"path": "notes.md"}),
+                    ("tu_ra", "request_access", {}),
+                    ("tu_cr", "ask_about_change", {}),
+                ):
+                    events.extend(
+                        [
+                            {"contentBlockStart": {"start": {"toolUse": {"name": name, "toolUseId": tid}}}},
+                            {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(inp)}}}},
+                            {"contentBlockStop": {}},
+                        ]
+                    )
+                events.extend([{"messageStop": {"stopReason": "tool_use"}}])
+                for ev in events:
+                    yield ev
+                return
+            for ev in (
+                {"messageStart": {"role": "assistant"}},
+                {"contentBlockDelta": {"delta": {"text": "done"}}},
+                {"contentBlockStop": {}},
+                {"messageStop": {"stopReason": "end_turn"}},
+            ):
+                yield ev
+
+    model = _Model()
+    agent = Agent(
+        model=model,
+        tools=[fake_file_read, fake_request_access, fake_ask_about_change],
+        tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_task_of=catalog.pauses_task),
+        callback_handler=None,
+    )
+    paused = await asyncio.to_thread(agent, "read then pause")
+    assert paused.stop_reason == "interrupt"
+    assert len(paused.interrupts) == 1
+    assert paused.interrupts[0].name == "access_request"
+    # file_read ran BEFORE request_access paused; ask_about_change was skipped!
+    assert calls_order == ["read:notes.md", "request_access"]
+
+    resumed = await asyncio.to_thread(
+        agent,
+        [{"interruptResponse": {"interruptId": paused.interrupts[0].id, "response": "granted"}}],
+    )
+    assert resumed.stop_reason == "end_turn"
+    by_id = {r["toolUseId"]: r for r in model.seen_results}
+    assert by_id["tu_read"]["status"] == "success"
+    assert any("contents-of-notes.md" in b.get("text", "") for b in by_id["tu_read"]["content"])
+    assert by_id["tu_ra"]["status"] == "success"
+    assert by_id["tu_cr"]["status"] == "error"
+    assert any(NOT_RUN_TEXT in b.get("text", "") for b in by_id["tu_cr"]["content"])

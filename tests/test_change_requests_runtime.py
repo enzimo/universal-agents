@@ -89,12 +89,12 @@ def test_root_admission_and_terminal_state_save_the_request_with_the_task(storag
     assert rows(storage) == {signed.bound_to.request_id: "ended"}
 
 
-def test_scheduled_and_unsigned_work_have_no_request_row(storage):
+def test_scheduled_person_run_opens_request_row_while_unsigned_work_has_none(storage):
     repo = create_runtime_state_repository(storage)
     scheduled = signed_scheduler_token("alice", team_id=TEAM, roles=("member",), schedule_id="schedule_1")
     save(repo, record(scheduled), agent_id="scheduled")
     save(repo, record(None, task_id="unsigned_root", owner=None), agent_id="unsigned")
-    assert rows(storage) == {}
+    assert rows(storage) == {scheduled.bound_to.request_id: "open"}
 
 
 @pytest.mark.parametrize("invalid", ["signature", "team", "owner"])

@@ -93,6 +93,7 @@ def knowledge_actor(agent: Any) -> KnowledgeActor:
         task_id=str(task_id or ""),
         work_id=work.work_id,
         request_id=work.request_id,
+        is_scheduled=work.is_scheduled,
         conflict_checks=work.conflict_checks,
     )
 

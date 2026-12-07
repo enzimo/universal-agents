@@ -1206,3 +1206,425 @@ async def test_r2_gateway_thread_guidance_withdraw_before_steer_and_race_guard(t
         "access.resolved:keep_current:cr_steer_2",
         "team_command:tasks.steer:root-cr_steer_2",
     ]
+
+
+@pytest.mark.asyncio
+async def test_c25_crash_between_record_decision_and_outbox_commit_redelivers_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C25: Redelivering the same access.resolved after a crash commits notifications + stop_root_tree once."""
+
+    env = _build_team_services_stack(tmp_path, authorization_enabled=False)
+    now = env["clock_box"][0]
+    case = _seed_conflict_case(
+        env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now
+    )
+    await env["access_requests"].handle_access_request(
+        _make_delivery(
+            kind="access.request",
+            body={
+                "request_id": "cr_c25_crash",
+                "task_id": "root-1",
+                "what": {"type": "change_review", "case_id": case.case_id, "question": "Stop or continue?"},
+            },
+            now=now,
+            issuer_runtime="rt_lead",
+            issuer_agent="lead-1",
+            cert_roles=("lead_host",),
+            session=SimpleNamespace(role="lead", agent_type="TeamLead"),
+            authority=_make_agent_authority(root_task_id="root-1", person_ref="pref_alice"),
+        )
+    )
+    env["js"].published.clear()
+
+    delivery = _make_delivery(
+        kind="access.resolved",
+        body={"request_id": "cr_c25_crash", "decision_id": "dec_stop_c25", "choice": "stop_request"},
+        now=now + timedelta(seconds=40),
+        issuer_runtime="edge_main",
+        cert_roles=("gateway",),
+        authority=_make_gateway_authority(request_id="cr_c25_crash", person_ref="pref_alice"),
+    )
+    svc = env["change_reviews"]
+    orig_commit = svc._commit_decision
+    calls = {"n": 0}
+
+    async def _fail_once(*args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("simulated crash before outbox commit")
+        return await orig_commit(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "_commit_decision", _fail_once)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await env["access_decisions"].handle_access_resolved(delivery)
+
+    stored_after_crash = env["case_store"].get_case(TEAM, case.case_id)
+    assert stored_after_crash is not None
+    assert stored_after_crash.state is CaseState.STOPPED
+    assert stored_after_crash.decision_id == "dec_stop_c25"
+    assert stored_after_crash.notified_at_utc == ""
+    assert env["stopper"].calls == []
+
+    # JetStream redelivers the SAME access.resolved frame -> idempotently commits decision + review + stops root tree!
+    await env["access_decisions"].handle_access_resolved(delivery)
+    frames = {f["kind"]: f for f in env["js"].decoded_frames()}
+    assert set(frames) == {"access.decision", "access.review"}
+    assert frames["access.decision"]["body"]["status"] == {"state": "change_decided", "choice": "stop_request"}
+    assert frames["access.review"]["body"] == {
+        "request_id": "cr_c25_crash",
+        "state": {"type": "decided", "choice": "stop_request"},
+    }
+    assert len(env["stopper"].calls) == 1
+    assert env["stopper"].calls[0]["root_task_id"] == "root-1"
+    stored_after_retry = env["case_store"].get_case(TEAM, case.case_id)
+    assert stored_after_retry is not None and stored_after_retry.notified_at_utc != ""
+
+    # A DIFFERENT second decision_id still gets refused as request_closed!
+    env["js"].published.clear()
+    other_delivery = _make_delivery(
+        kind="access.resolved",
+        body={"request_id": "cr_c25_crash", "decision_id": "dec_other_c25", "choice": "keep_current"},
+        now=now + timedelta(seconds=45),
+        issuer_runtime="edge_main",
+        cert_roles=("gateway",),
+        authority=_make_gateway_authority(request_id="cr_c25_crash", person_ref="pref_alice"),
+    )
+    await env["access_decisions"].handle_access_resolved(other_delivery)
+    other_frames = env["js"].decoded_frames()
+    assert len(other_frames) == 1
+    assert other_frames[0]["body"]["state"]["type"] == "refused"
+    assert other_frames[0]["body"]["state"]["code"] == "request_closed"
+
+
+@pytest.mark.asyncio
+async def test_c25_expiry_outbox_unavailable_and_agent_side_withdrawal_notified_by_upkeep(tmp_path: Path) -> None:
+    """C25: Sweeps skip closing when outbox is unavailable, and upkeep notifies any unnotified closed review."""
+
+    env = _build_team_services_stack(tmp_path, authorization_enabled=False)
+    now = env["clock_box"][0]
+    lead_session = SimpleNamespace(role="lead", agent_type="TeamLead")
+    lead_auth = _make_agent_authority(root_task_id="root-1", person_ref="pref_alice")
+
+    # 1. Expiry while outbox is unavailable: case stays ASKED until outbox is ready, then closes and notifies!
+    c_exp = _seed_conflict_case(
+        env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice",
+        record_key="users/alice/exp_c25.md", record_label="exp_c25.md", now=now,
+    )
+    await env["access_requests"].handle_access_request(
+        _make_delivery(
+            kind="access.request",
+            body={
+                "request_id": "cr_c25_exp",
+                "task_id": "root-1",
+                "what": {"type": "change_review", "case_id": c_exp.case_id, "question": "Q?"},
+            },
+            now=now,
+            issuer_runtime="rt_lead",
+            issuer_agent="lead-1",
+            cert_roles=("lead_host",),
+            session=lead_session,
+            authority=lead_auth,
+        )
+    )
+    env["js"].published.clear()
+    svc = env["change_reviews"]
+    real_outbox_fn = svc._outbox_fn
+    svc._outbox_fn = lambda: None
+    env["clock_box"][0] = now + timedelta(days=3)
+    assert await svc.sweep_expired_reviews() == 0
+    assert env["case_store"].get_case(TEAM, c_exp.case_id).state is CaseState.ASKED
+
+    svc._outbox_fn = real_outbox_fn
+    assert await svc.sweep_expired_reviews() == 1
+    exp_frames = {f["kind"]: f for f in env["js"].decoded_frames()}
+    assert exp_frames["access.decision"]["body"]["status"] == {"state": "change_not_decided"}
+    assert exp_frames["access.review"]["body"] == {
+        "request_id": "cr_c25_exp",
+        "state": {"type": "closed", "reason": "expired"},
+    }
+    assert env["case_store"].get_case(TEAM, c_exp.case_id).notified_at_utc != ""
+
+    # 2. Agent-side direct withdrawal (empty notified_at_utc) is detected & reported by _maintain()!
+    env["clock_box"][0] = now
+    c_agent_w = _seed_conflict_case(
+        env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice",
+        record_key="users/alice/agent_w.md", record_label="agent_w.md", now=now,
+    )
+    await env["access_requests"].handle_access_request(
+        _make_delivery(
+            kind="access.request",
+            body={
+                "request_id": "cr_c25_agent_w",
+                "task_id": "root-1",
+                "what": {"type": "change_review", "case_id": c_agent_w.case_id, "question": "Q2?"},
+            },
+            now=now,
+            issuer_runtime="rt_lead",
+            issuer_agent="lead-1",
+            cert_roles=("lead_host",),
+            session=lead_session,
+            authority=lead_auth,
+        )
+    )
+    env["js"].published.clear()
+    withdrawn = env["case_store"].withdraw_reviews_for_task(TEAM, "root-1", now=now + timedelta(minutes=2), by="task_ended")
+    assert len(withdrawn) == 1
+    assert env["case_store"].get_case(TEAM, c_agent_w.case_id).notified_at_utc == ""
+
+    await svc._maintain()
+    w_frames = {f["kind"]: f for f in env["js"].decoded_frames()}
+    assert w_frames["access.review"]["body"] == {
+        "request_id": "cr_c25_agent_w",
+        "state": {"type": "closed", "reason": "task_ended"},
+    }
+    assert env["case_store"].get_case(TEAM, c_agent_w.case_id).notified_at_utc != ""
+
+    # Second _maintain() is a no-op (no duplicate frames)
+    env["js"].published.clear()
+    await svc._maintain()
+    assert env["js"].published == []
+
+
+@pytest.mark.asyncio
+async def test_c26_team_services_tasks_steer_withdraws_open_change_reviews_on_root_tree(tmp_path: Path) -> None:
+    """C26/C06: When gateway withdrawal did not run, team_services tasks.steer withdraws open cases before steering."""
+
+    from team_services.tasks import TaskOperations
+
+    env = _build_team_services_stack(tmp_path, authorization_enabled=False)
+    now = env["clock_box"][0]
+    # Add a delegated subtask under root-1 holding an open change review!
+    env["custody_repo"].record_task_request_copy(
+        NewTaskCustodyRequest(
+            team_id=TEAM,
+            task_id="sub-c26",
+            root_task_id="root-1",
+            parent_task_id="root-1",
+            request_id="work-req-1",
+            task_number=2,
+            origin="delegation",
+            requester_id="lead-1",
+            requester_target="agent",
+            target_kind="agent",
+            target_id="worker-1",
+            dispatch_message_id=_uuid7_like(),
+            authority_token=None,
+            person_ref="pref_alice",
+            schedule_id=None,
+            objective_id=None,
+            delivery_ref=DELIVERY_REF,
+            conversation_id="conv-alice-1",
+            copy_expires_at=now + timedelta(days=7),
+            now=now,
+        )
+    )
+    env["custody_repo"].process_claim(
+        team_id=TEAM,
+        task_id="sub-c26",
+        claimant_agent_id="worker-1",
+        claimant_runtime_id="rt_worker",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_agent_types=frozenset({"Researcher"}),
+        claimant_session_role="worker",
+        claimant_session_id="sess_worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
+    )
+    case = _seed_conflict_case(
+        env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now
+    )
+    await env["access_requests"].handle_access_request(
+        _make_delivery(
+            kind="access.request",
+            body={
+                "request_id": "cr_c26_sub",
+                "task_id": "sub-c26",
+                "what": {"type": "change_review", "case_id": case.case_id, "question": "Subtask conflict?"},
+            },
+            now=now,
+            issuer_runtime="rt_worker",
+            issuer_agent="worker-1",
+            cert_roles=("worker_host",),
+            session=SimpleNamespace(role="worker", agent_type="Researcher"),
+            authority=_make_agent_authority(root_task_id="root-1", person_ref="pref_alice"),
+        )
+    )
+    env["js"].published.clear()
+
+    order_log: list[str] = []
+    orig_withdraw = env["change_reviews"].withdraw_open_reviews_for_root_tree
+
+    async def _tracked_withdraw(**kwargs: Any) -> int:
+        res = await orig_withdraw(**kwargs)
+        order_log.append(f"withdraw:{res}")
+        return res
+
+    env["change_reviews"].withdraw_open_reviews_for_root_tree = _tracked_withdraw  # type: ignore[method-assign]
+
+    class _StubSteering:
+        def accept_guidance(self, **_kwargs: Any) -> tuple[dict[str, Any], list[Any], str]:
+            order_log.append("accept_guidance")
+            return ({"outcome": "ok", "state": "accepted", "holds_sent": 0, "duplicate": False}, ["entry"], "work-req-1")
+
+        async def publish_all(self, _entries: list[Any]) -> None:
+            order_log.append("publish_steer")
+
+        def signal_scanner_wakeup(self) -> None:
+            pass
+
+    ops = TaskOperations(
+        team_id=TEAM,
+        lead_agent_type="TeamLead",
+        custody_repository=env["custody_repo"],
+        custody_service=SimpleNamespace(),  # type: ignore[arg-type]
+        stopper=env["stopper"],
+        people=SimpleNamespace(
+            team_id=TEAM,
+            person_by_ref=lambda ref: (
+                SimpleNamespace(person_id="user-alice", team_id=TEAM, roles=("member",), active=True)
+                if ref == "pref_alice"
+                else None
+            ),
+        ),  # type: ignore[arg-type]
+        schedule_store=SimpleNamespace(),  # type: ignore[arg-type]
+        plan_repository=SimpleNamespace(),  # type: ignore[arg-type]
+        activity=SimpleNamespace(read_root=lambda _tree: SimpleNamespace(waits_on_requester=False)),  # type: ignore[arg-type]
+        steering=_StubSteering(),  # type: ignore[arg-type]
+        change_reviews=env["change_reviews"],
+        clock=lambda: now + timedelta(seconds=30),
+    )
+
+    steer_idem = f"tasks.steer:{_uuid7_like()}"
+    steer_frame = SimpleNamespace(
+        frame=SimpleNamespace(
+            message_id=_uuid7_like(),
+            kind="tasks.steer",
+            idempotency_key=steer_idem,
+            issuer=SimpleNamespace(installation=INSTALLATION, team=TEAM, runtime="edge_main"),
+        ),
+        raw={
+            "idempotency_key": steer_idem,
+            "body_digest": "0" * 64,
+            "body": {"task_id": "root-1", "text": "Use the revised Q4 numbers instead."},
+        },
+        certificate=SimpleNamespace(installation=INSTALLATION, runtime="edge_main", roles=("gateway",)),
+        authority=SimpleNamespace(
+            certificate=SimpleNamespace(installation=INSTALLATION, runtime="edge_main", roles=("gateway",)),
+            token=SimpleNamespace(
+                bound_to=SimpleNamespace(type="command", id="cmd-steer-1"),
+                person="pref_alice",
+            ),
+        ),
+    )
+    reply = await ops._handle_steer(steer_frame)  # type: ignore[arg-type]
+    assert reply["outcome"] == "ok"
+    assert order_log == ["withdraw:1", "accept_guidance", "publish_steer"]
+    frames = {f["kind"]: f for f in env["js"].decoded_frames()}
+    assert frames["access.decision"]["body"]["status"] == {"state": "withdrawn", "by": "person_message"}
+    assert frames["access.review"]["body"] == {
+        "request_id": "cr_c26_sub",
+        "state": {"type": "closed", "reason": "withdrawn"},
+    }
+    closed_case = env["case_store"].get_case(TEAM, case.case_id)
+    assert closed_case is not None and closed_case.state is CaseState.WITHDRAWN and closed_case.decided_by == "person_message"
+
+
+@pytest.mark.asyncio
+async def test_c27_gateway_queued_outbox_entry_keeps_claim_and_returns_sending(tmp_path: Path) -> None:
+    """C27: When publish_or_enqueue_idempotent queues (published=False, entry present), claim stays and UI sees sending."""
+
+    now = datetime(2026, 10, 22, 13, 0, tzinfo=timezone.utc)
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c27.db")}})
+    AccessRepository(storage)
+    case = _seed_conflict_case(
+        storage, request_id="work-c27", root_task_id="root-c27", person_id="user-alice", now=now
+    )
+    ChangeCaseStore(storage).open_review(
+        team_id=TEAM,
+        case_id=case.case_id,
+        review_request_id="cr_c27_1",
+        question="Changed while offline?",
+        expires_at=now + timedelta(days=2),
+        task_id="root-c27",
+        requester_agent_id="lead-1",
+        requester_agent_type="TeamLead",
+        schedule_id="",
+        conversation_id="conv-c27",
+        delivery_ref=DELIVERY_REF,
+        now=now,
+    )
+
+    class _QueuedProtocol1Work:
+        def __init__(self) -> None:
+            self.dispatches: list[GatewayAccessResolvedDispatch] = []
+
+        async def send_access_resolved(self, dispatch: GatewayAccessResolvedDispatch) -> Any:
+            self.dispatches.append(dispatch)
+            return SimpleNamespace(
+                entry=SimpleNamespace(message_id="msg-queued-1"),
+                status="pending",
+                published=False,
+                expired=False,
+                reason="disconnected_deferred",
+            )
+
+    p1 = _QueuedProtocol1Work()
+    inbox = GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=TEAM,
+            instance_name="inst-c27",
+            lead_agent_type="TeamLead",
+            inbox_url="http://localhost:8080/webchat",
+            instance_root=tmp_path,
+            storage_settings=storage,
+            cedar_binary=None,
+            authorization_enabled=False,
+        ),
+        memberships=MembershipRoles(_StubIdentity()),
+        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _c: None),
+        proactive_session=lambda: None,
+        emit_delivery_event=AsyncMock(),
+        protocol1_work=p1,  # type: ignore[arg-type]
+        person_ref_resolver=lambda pid: f"pref_{pid}",
+    )
+
+    # First decision queues cleanly -> returns status="sending", can_decide=False, NO exception!
+    view = await inbox.decide("user-alice", "cr_c27_1", "use_change", "Queue while offline")
+    assert view["status"] == "sending"
+    assert view["can_decide"] is False
+    assert len(p1.dispatches) == 1
+    assert await inbox.request_status("cr_c27_1") == "sending"
+
+    # Second choice MUST be refused (claim held!), zero duplicate outbox entries!
+    with pytest.raises(HandDownRefused, match="already been sent"):
+        await inbox.decide("user-alice", "cr_c27_1", "keep_current")
+    assert len(p1.dispatches) == 1
+
+    # Chat button press while queued returns CLOSED with the queued message!
+    req_ctx = GatewayRequestContextService(
+        settings=GatewayRequestContextSettings(
+            instance_name="inst-c27",
+            team_id=TEAM,
+            default_canonical_user_id="user-admin",
+            default_display_name="Admin",
+            default_timezone="UTC",
+            heartbeat_source_id=None,
+            users_enabled=True,
+        ),
+        identity=_StubLinkedAccounts(),  # type: ignore[arg-type]
+    )
+    controls = GatewayAccessReviewControls(request_context=req_ctx, decider=inbox)
+    press = await controls.decide(
+        AccessReviewDecisionRequestV1(
+            channel_name="telegram",
+            user_id="111",
+            chat_id="chat-1",
+            request_id="cr_c27_1",
+            choice="keep_current",
+        )
+    )
+    assert press.outcome is AccessReviewOutcome.CLOSED
+    assert "queued" in press.text.lower()
+    assert len(p1.dispatches) == 1

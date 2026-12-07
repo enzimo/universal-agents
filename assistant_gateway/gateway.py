@@ -1565,6 +1565,9 @@ class UserGateway:
             event_output=self._event_output,
             protocol1_work=self.protocol1_work_bridge,
             person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
+            session_by_delivery_ref=lambda ref: self._delivery_projection.peek_session_for_delivery_ref(
+                delivery_ref=ref
+            ),
             logger=logger,
         )
         # Upload cleanup, people's storage notices, storage on the Status page

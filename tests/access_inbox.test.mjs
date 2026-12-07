@@ -1734,4 +1734,10 @@ test("change_review outcomes render kept, used, stopped, expired, and withdrawn 
 
   const storedExpired = storedDecisionOutcome({ ...base, status: "expired" }, formatTime);
   assert.equal(storedExpired.label, "Expired");
+
+  const queuedOutcome = decisionOutcome("use_change", { ...base, status: "sending" });
+  assert.equal(queuedOutcome.label, "Sending decision…");
+  assert.match(queuedOutcome.explanation, /queued/i);
+  const storedQueued = storedDecisionOutcome({ ...base, status: "sending" }, formatTime);
+  assert.equal(storedQueued.label, "Sending decision…");
 });

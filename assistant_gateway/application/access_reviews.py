@@ -97,6 +97,7 @@ CLOSED_TEXT = {
     "used": "This change review was already decided (planned change approved).",
     "stopped": "This change review was already decided (request stopped).",
     "expired": "This change review expired before a decision was made.",
+    "sending": "Your decision is already queued and waiting to be delivered.",
 }
 
 

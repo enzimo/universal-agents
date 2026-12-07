@@ -296,6 +296,7 @@ class GatewayAccessInbox:
         emit_delivery_event: Callable[[GatewayDeliveryEvent], Awaitable[None]],
         protocol1_work: GatewayProtocol1WorkPort | None = None,
         person_ref_resolver: Callable[[str], str | None] | None = None,
+        session_by_delivery_ref: Callable[[str], Any] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._settings = settings
@@ -305,6 +306,7 @@ class GatewayAccessInbox:
         self._emit = emit_delivery_event
         self._protocol1_work = protocol1_work
         self._person_ref_resolver = person_ref_resolver
+        self._session_by_delivery_ref = session_by_delivery_ref
         self._logger = logger or logging.getLogger(__name__)
         self._source = GatewayAccessRequestsSource(
             settings,
@@ -350,6 +352,7 @@ class GatewayAccessInbox:
         # access.resolved (decision OR withdrawn_by_message) per change-review card.
         self._change_resolution_lock = threading.Lock()
         self._claimed_change_resolutions: dict[str, str] = {}
+        self._queued_change_resolutions: set[str] = set()
         self.access_map = GatewayAccessMap(
             requests=self.requests,
             person=self.person,
@@ -821,8 +824,9 @@ class GatewayAccessInbox:
 
         with self._change_resolution_lock:
             claimed = self._claimed_change_resolutions.get(case.review_request_id) if case.review_request_id else None
+            queued = bool(case.review_request_id and case.review_request_id in self._queued_change_resolutions)
         if case.state is CaseState.ASKED and claimed:
-            status = _CHANGE_CHOICE_TO_STATUS.get(claimed, "withdrawn")
+            status = "sending" if queued else _CHANGE_CHOICE_TO_STATUS.get(claimed, "withdrawn")
             decision: str | None = "withdrawn" if claimed == "withdrawn_by_message" else claimed
             can_decide = False
         else:
@@ -929,7 +933,9 @@ class GatewayAccessInbox:
         person_id: str,
         choice: str,
         note: str = "",
-    ) -> bool:
+    ) -> str:
+        """Send or durably queue ``access.resolved``; returns ``'published'``, ``'queued'``, or ``'failed'`` (C27)."""
+
         if self._protocol1_work is None:
             self._logger.warning(
                 "Change review decision cannot be sent while protocol 1 work bridge is unavailable. "
@@ -937,7 +943,7 @@ class GatewayAccessInbox:
                 case.review_request_id,
                 case.case_id,
             )
-            return False
+            return "failed"
         now = datetime.now(timezone.utc)
         decision_id = deterministic_access_decision_id(
             case.review_request_id,
@@ -970,8 +976,23 @@ class GatewayAccessInbox:
                 type(exc).__name__,
                 exc,
             )
-            return False
-        return bool(getattr(result, "published", False))
+            return "failed"
+        if bool(getattr(result, "published", False)):
+            return "published"
+        entry = getattr(result, "entry", None)
+        expired = bool(getattr(result, "expired", False)) or str(getattr(result, "status", "") or "") == "expired"
+        if entry is not None and not expired:
+            self._logger.warning(
+                "Change review decision queued in durable outbox; drainer will deliver it when connected. "
+                "event=change_review_resolution_deferred request_id=%s case_id=%s choice=%s status=%s reason=%s",
+                case.review_request_id,
+                case.case_id,
+                choice,
+                getattr(result, "status", None),
+                getattr(result, "reason", None),
+            )
+            return "queued"
+        return "failed"
 
     async def _decide_change_review(
         self,
@@ -995,17 +1016,23 @@ class GatewayAccessInbox:
             if req_id in self._claimed_change_resolutions:
                 raise HandDownRefused("A decision for this change review has already been sent.")
             self._claimed_change_resolutions[req_id] = clean_choice
-        sent = await self._send_change_review_resolution(
+        outcome = await self._send_change_review_resolution(
             case,
             person_id=person_id,
             choice=clean_choice,
             note=str(note or "").strip()[:2000],
         )
-        if not sent:
+        if outcome == "failed":
             with self._change_resolution_lock:
                 if self._claimed_change_resolutions.get(req_id) == clean_choice:
                     self._claimed_change_resolutions.pop(req_id, None)
+                self._queued_change_resolutions.discard(req_id)
             raise HandDownRefused("Could not send your decision to the team service; please try again.")
+        with self._change_resolution_lock:
+            if outcome == "queued":
+                self._queued_change_resolutions.add(req_id)
+            else:
+                self._queued_change_resolutions.discard(req_id)
         return self.change_review_view(case, viewer_id=person_id)
 
     async def withdraw_open_change_reviews_for_conversation(
@@ -1036,25 +1063,45 @@ class GatewayAccessInbox:
                 if req_id in self._claimed_change_resolutions:
                     continue
                 self._claimed_change_resolutions[req_id] = "withdrawn_by_message"
-            ok = await self._send_change_review_resolution(
+            outcome = await self._send_change_review_resolution(
                 case,
                 person_id=person_id,
                 choice="withdrawn_by_message",
             )
-            if ok:
+            if outcome in {"published", "queued"}:
+                if outcome == "queued":
+                    with self._change_resolution_lock:
+                        self._queued_change_resolutions.add(req_id)
                 sent += 1
             else:
                 with self._change_resolution_lock:
                     if self._claimed_change_resolutions.get(req_id) == "withdrawn_by_message":
                         self._claimed_change_resolutions.pop(req_id, None)
+                    self._queued_change_resolutions.discard(req_id)
         return sent
 
     def _change_review_announcement_session(self, case: ChangeCaseRecord) -> Any | None:
-        """Return the chat session owned by ``case.person_id`` where this change review should appear."""
+        """Return the active chat session owned by ``case.person_id`` where this change review should appear.
+
+        R3 scheduled runs route strictly to the schedule's delivery chat (via ``delivery_ref``
+        or explicit ``conversation_id``) and NEVER fall back to the instance proactive session,
+        so schedules without a delivery chat stay Inbox-only.
+        """
 
         candidates: list[Any] = []
         if case.conversation_id:
             candidates.append(self._sessions.get_session_by_conversation_id(case.conversation_id))
+        if case.delivery_ref and self._session_by_delivery_ref is not None:
+            try:
+                candidates.append(self._session_by_delivery_ref(case.delivery_ref))
+            except Exception:  # noqa: BLE001 - fall through cleanly to Inbox-only if lookup fails
+                self._logger.warning(
+                    "Could not resolve delivery_ref for change review announcement. "
+                    "event=change_review_delivery_ref_lookup_failed request_id=%s case_id=%s",
+                    case.review_request_id,
+                    case.case_id,
+                    exc_info=True,
+                )
         if not case.schedule_id:
             candidates.append(self._proactive_session())
         for session in candidates:
@@ -1457,8 +1504,9 @@ class GatewayAccessInbox:
                 if cr_case is not None:
                     with self._change_resolution_lock:
                         claimed = self._claimed_change_resolutions.get(request_id)
+                        queued = request_id in self._queued_change_resolutions
                     if cr_case.state is CaseState.ASKED and claimed:
-                        return _CHANGE_CHOICE_TO_STATUS.get(claimed, "withdrawn")
+                        return "sending" if queued else _CHANGE_CHOICE_TO_STATUS.get(claimed, "withdrawn")
                     return "waiting" if cr_case.state is CaseState.ASKED else cr_case.state.value
             if not self._settings.authorization_enabled:
                 return None
@@ -1810,6 +1858,7 @@ class GatewayAccessInbox:
         if state_type in {"decided", "closed", "refused"}:
             with self._change_resolution_lock:
                 self._claimed_change_resolutions.pop(request_id, None)
+                self._queued_change_resolutions.discard(request_id)
             self._logger.info(
                 "Received wire access.review terminal/status update. "
                 "event=gateway_access_review_state_received team_id=%s request_id=%s state=%s",
@@ -1940,6 +1989,7 @@ def build_gateway_access_inbox(
     event_output: Any,
     protocol1_work: GatewayProtocol1WorkPort | None = None,
     person_ref_resolver: Callable[[str], str | None] | None = None,
+    session_by_delivery_ref: Callable[[str], Any] | None = None,
     logger: logging.Logger | None = None,
 ) -> GatewayAccessInbox:
     inbox = GatewayAccessInbox(
@@ -1950,6 +2000,7 @@ def build_gateway_access_inbox(
         emit_delivery_event=event_output.emit,
         protocol1_work=protocol1_work,
         person_ref_resolver=person_ref_resolver,
+        session_by_delivery_ref=session_by_delivery_ref,
         logger=logger,
     )
     if protocol1_work is not None:

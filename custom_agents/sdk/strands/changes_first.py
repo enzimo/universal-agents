@@ -69,7 +69,7 @@ PausesTaskOf = Callable[[str, Mapping[str, Any]], bool]
 
 
 class ChangesFirstToolExecutor(ConcurrentToolExecutor):
-    """Record changes first, then task-pausing calls one at a time; skip the rest of the step once one fails or pauses."""
+    """Record changes first, then other calls in parallel, then task-pausing calls one at a time (C22, C28)."""
 
     def __init__(
         self,
@@ -83,12 +83,12 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         self._resolve_name = resolve_name
         self._pauses_task_of = pauses_task_of
 
-    def _split(self, tool_uses: list[ToolUse]) -> tuple[list[ToolUse], list[ToolUse]]:
-        """The step's sequential calls (record changes first, then task-pausing calls) and its other calls (C22)."""
+    def _split_groups(self, tool_uses: list[ToolUse]) -> tuple[list[ToolUse], list[ToolUse], list[ToolUse]]:
+        """Partition a step into ``(record_changes, other_calls, pausing_calls)`` (C28)."""
 
         changes: list[ToolUse] = []
-        pausing: list[ToolUse] = []
         others: list[ToolUse] = []
+        pausing: list[ToolUse] = []
         for tool_use in tool_uses:
             resolved = resolve_tool_use(tool_use, resolve_name=self._resolve_name)
             # A valid name decides, even when call_tool's inputs are unusable: such a record change is refused
@@ -104,7 +104,13 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
                 pausing.append(tool_use)
             else:
                 others.append(tool_use)
-        return changes + pausing, others
+        return changes, others, pausing
+
+    def _split(self, tool_uses: list[ToolUse]) -> tuple[list[ToolUse], list[ToolUse]]:
+        """Record changes and non-change calls (kept for callers expecting the two-way split)."""
+
+        changes, others, pausing = self._split_groups(tool_uses)
+        return changes, others + pausing
 
     @override
     async def _execute(
@@ -118,9 +124,9 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         structured_output_context: "StructuredOutputContext | None" = None,
     ) -> AsyncGenerator[TypedEvent, None]:
         first_result = len(tool_results)
-        sequential, others = self._split(tool_uses)
+        changes, others, pausing = self._split_groups(tool_uses)
         trace = (cycle_trace, cycle_span, invocation_state, structured_output_context)
-        for index, tool_use in enumerate(sequential):
+        for index, tool_use in enumerate(changes):
             paused = False
             async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
                 paused = paused or isinstance(event, ToolInterruptEvent)
@@ -130,16 +136,46 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
                     agent,
                     tool_use,
                     paused,
-                    sequential[index + 1 :] + others,
+                    changes[index + 1 :] + others + pausing,
                     tool_results,
                     resolve_name=self._resolve_name,
                 ):
                     yield skipped
-                others = []  # skipped above
+                others = []
+                pausing = []
                 break
         if others:
+            others_paused = False
             async for event in super()._execute(agent, others, tool_results, *trace):
+                others_paused = others_paused or isinstance(event, ToolInterruptEvent)
                 yield event
+            if others_paused and pausing:
+                for skipped in _skip(
+                    agent,
+                    others[-1],
+                    True,
+                    pausing,
+                    tool_results,
+                    resolve_name=self._resolve_name,
+                ):
+                    yield skipped
+                pausing = []
+        for index, tool_use in enumerate(pausing):
+            paused = False
+            async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
+                paused = paused or isinstance(event, ToolInterruptEvent)
+                yield event
+            if paused or not _succeeded(tool_results, tool_use):
+                for skipped in _skip(
+                    agent,
+                    tool_use,
+                    paused,
+                    pausing[index + 1 :],
+                    tool_results,
+                    resolve_name=self._resolve_name,
+                ):
+                    yield skipped
+                break
         _keep_call_order(tool_results, first_result, tool_uses)
 
 
