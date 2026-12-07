@@ -90,6 +90,9 @@ const CHOICE_PRESENTATION = Object.freeze({
   approve_task: { style: "secondary", busyLabel: "Approving…", outcome: "Approved for this task" },
   approve_all: { style: "primary", busyLabel: "Approving…", outcome: "Approved as proposed" },
   deny: { style: "danger", busyLabel: "Denying…", outcome: "Denied" },
+  keep_current: { style: "secondary", busyLabel: "Saving…", outcome: "Kept earlier content" },
+  use_change: { style: "primary", busyLabel: "Saving…", outcome: "Using updated content" },
+  stop_request: { style: "danger", busyLabel: "Stopping…", outcome: "Stopped request" },
 });
 
 const TIME_FORMAT = Object.freeze({
@@ -243,30 +246,40 @@ export function reviewCardModel(review, formatTime = localTime) {
   // A staged change (kind "change") shows exactly what it changes instead of an access level.
   const effect = Array.isArray(review.effect) ? review.effect.map(line => text(line)).filter(Boolean) : [];
   const isChange = text(review.kind) === "change";
-  const title = text(review.title) || (isChange ? "Change request" : "Access request");
+  const isChangeReview = text(review.kind) === "change_review";
+  const title = text(review.title) || (isChangeReview ? "Change review" : isChange ? "Change request" : "Access request");
   return {
     id: text(review.request_id),
+    isChangeReview,
     title,
     // One line written by the gateway (a change's trusted summary); the chat card leads with it.
     summary: text(review.summary) || title,
     effect,
-    details: (isChange
+    details: (isChangeReview
       ? [
         { label: "For whose work", value: text(review.for_whose_work) },
         { label: "Asked", value: formatTime(review.created_at_utc) },
+        { label: "Expires", value: expires },
       ]
-      : [
-        { label: "Access", value: text(review.level_words) || text(review.level) },
-        { label: "For whose work", value: text(review.for_whose_work) },
-        { label: "How long", value: expires ? `${lifetime || "until a set time"} (ends ${expires})` : lifetime },
-        { label: "Asked", value: formatTime(review.created_at_utc) },
-      ]).filter(row => row.value),
+      : isChange
+        ? [
+          { label: "For whose work", value: text(review.for_whose_work) },
+          { label: "Asked", value: formatTime(review.created_at_utc) },
+        ]
+        : [
+          { label: "Access", value: text(review.level_words) || text(review.level) },
+          { label: "For whose work", value: text(review.for_whose_work) },
+          { label: "How long", value: expires ? `${lifetime || "until a set time"} (ends ${expires})` : lifetime },
+          { label: "Asked", value: formatTime(review.created_at_utc) },
+        ]).filter(row => row.value),
     rows: reviewRows(review),
     keepHelp: keepHelpText(review),
     choiceEffects: review.choice_effects && typeof review.choice_effects === "object" ? review.choice_effects : {},
     effectsKeptByDefault: text(review.choice_effects_default) === "kept",
-    reasonLabel: `Why (from ${agent})`,
-    reason: text(review.reason) || "No reason was given.",
+    reasonLabel: isChangeReview ? `Question (from ${agent})` : `Why (from ${agent})`,
+    reason: isChangeReview
+      ? (text(review.summary) || text(review.reason) || "An item changed while this request was running.")
+      : (text(review.reason) || "No reason was given."),
     lacksAccessNote: review.person_lacks_access !== true ? ""
       : review.working_for_you === true ? LACKS_ACCESS_YOU_NOTE
         : text(review.working_for_name)
@@ -309,12 +322,55 @@ export function decisionOutcome(choice, review, kept) {
     else if (kept === true && choice === "approve") approved = "Approved and kept";
     return { label: approved, tone: "granted", explanation: "Your decision was saved, and the agent will be told." };
   }
+  if (status === "kept") {
+    return {
+      label: "Kept earlier content",
+      tone: "granted",
+      explanation: "Your decision was saved. The agent will continue with the earlier content.",
+    };
+  }
+  if (status === "used") {
+    return {
+      label: "Using updated content",
+      tone: "granted",
+      explanation: "Your decision was saved. The agent will continue using the updated content.",
+    };
+  }
+  if (status === "stopped") {
+    return {
+      label: "Stopped request",
+      tone: "denied",
+      explanation: "Your decision was saved. This request is being stopped.",
+    };
+  }
+  if (status === "expired") {
+    return {
+      label: "Expired",
+      tone: "waiting",
+      explanation: "This change review expired without a decision, and the agent will be told.",
+    };
+  }
   if (status === "withdrawn") {
-    if (text(review && review.withdrawal_reason) === "task_moved") {
+    const why = text(review && review.withdrawal_reason);
+    if (why === "person_message") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "Your reply in the thread answered this question, so this review card closed.",
+      };
+    }
+    if (why === "task_moved") {
       return {
         label: "Withdrawn",
         tone: "waiting",
         explanation: "The task moved to another agent, so no access was given. The new agent asks again if it needs to.",
+      };
+    }
+    if (text(review && review.kind) === "change_review") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The request ended before a decision was made, so this review card closed.",
       };
     }
     return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this access ended first, so no access was given." };
@@ -352,12 +408,37 @@ export function storedDecisionOutcome(review, formatTime = localTime) {
       explanation: `${decided} It could not be applied, so no access was given.${refusedReason(review)}`,
     };
   }
+  if (status === "kept") return { label: "Kept earlier content", tone: "granted", explanation: decided };
+  if (status === "used") return { label: "Using updated content", tone: "granted", explanation: decided };
+  if (status === "stopped") return { label: "Stopped request", tone: "denied", explanation: `${decided} The request was stopped.` };
+  if (status === "expired") {
+    return {
+      label: "Expired",
+      tone: "waiting",
+      explanation: "This change review expired without a decision.",
+    };
+  }
   if (status === "withdrawn") {
-    if (text(review && review.withdrawal_reason) === "task_moved") {
+    const why = text(review && review.withdrawal_reason);
+    if (why === "person_message") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "Your reply in the thread answered this question, so this review card closed.",
+      };
+    }
+    if (why === "task_moved") {
       return {
         label: "Withdrawn",
         tone: "waiting",
         explanation: "The task moved to another agent, so nothing was given. The new agent asks again if it needs to.",
+      };
+    }
+    if (text(review && review.kind) === "change_review") {
+      return {
+        label: "Withdrawn",
+        tone: "waiting",
+        explanation: "The request ended before a decision was made, so this review card closed.",
       };
     }
     return { label: "Withdrawn", tone: "waiting", explanation: "The task that asked for this ended first, so nothing was given." };
@@ -459,7 +540,7 @@ function effectSection(document, model) {
   const changes = element(document, "section", "access-review-effect");
   const list = element(document, "ul", "access-review-effect-list");
   model.effect.forEach(line => list.append(element(document, "li", "", line)));
-  changes.append(element(document, "h6", "permission-section-title", "What this changes"), list);
+  changes.append(element(document, "h6", "permission-section-title", model.isChangeReview ? "What changed" : "What this changes"), list);
   return changes;
 }
 
@@ -1228,6 +1309,9 @@ export function decisionRequestBody({ review, choice, note, keepBoxes = [], hand
   const body = { choice: choice.choice };
   const noteText = text(note && note.value);
   if (noteText) body.note = noteText;
+  if (text(review && review.kind) === "change_review") {
+    return { body, kept: undefined };
+  }
   let kept;
   if (keepBoxes.length && text(review.kind) === "change") {
     body.kept_item_ids = keepBoxes.filter(box => box.checked).map(box => box.getAttribute("data-item-id"));

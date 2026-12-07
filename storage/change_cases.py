@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -325,6 +325,23 @@ class ChangeCaseStore:
             conn.commit()
         return (_row_to_case(updated_row) if updated_row is not None else None), int(getattr(cursor, "rowcount", 0) or 0) > 0
 
+    def list_open_reviews(self, team_id: str) -> list[ChangeCaseRecord]:
+        """Return all open ``asked`` change reviews for ``team_id``."""
+
+        if not team_id:
+            return []
+        p = self._dialect.bind
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT {_CASE_SELECT_COLUMNS} FROM change_cases
+                WHERE team_id={p} AND state={p}
+                ORDER BY updated_at_utc ASC
+                """,
+                (team_id, CaseState.ASKED.value),
+            ).fetchall()
+        return [_row_to_case(row) for row in rows]
+
     def list_open_reviews_for_person(self, team_id: str, person_id: str) -> list[ChangeCaseRecord]:
         if not team_id or not person_id:
             return []
@@ -416,6 +433,40 @@ class ChangeCaseStore:
             conn.commit()
         return _row_to_case(row) if row is not None else None
 
+    def claim_unannounced_reviews(self, team_id: str, *, now: datetime) -> list[ChangeCaseRecord]:
+        """Atomically claim all unannounced ``asked`` change reviews for ``team_id``."""
+
+        if not team_id:
+            return []
+        p = self._dialect.bind
+        lock = " FOR UPDATE" if self._dialect is POSTGRES else ""
+        at = now.isoformat()
+        with self._connect() as conn:
+            conn.begin_write()
+            rows = conn.execute(
+                f"""
+                SELECT {_CASE_SELECT_COLUMNS} FROM change_cases
+                WHERE team_id={p} AND state={p} AND announced_at_utc = ''
+                ORDER BY updated_at_utc ASC{lock}
+                """,
+                (team_id, CaseState.ASKED.value),
+            ).fetchall()
+            if not rows:
+                conn.commit()
+                return []
+            cases = [_row_to_case(row) for row in rows]
+            for case in cases:
+                conn.execute(
+                    f"""
+                    UPDATE change_cases
+                    SET announced_at_utc={p}
+                    WHERE team_id={p} AND case_id={p} AND state={p} AND announced_at_utc = ''
+                    """,
+                    (at, team_id, case.case_id, CaseState.ASKED.value),
+                )
+            conn.commit()
+        return [replace(c, announced_at_utc=at) for c in cases]
+
     def list_expired_reviews(self, team_id: str, *, now: datetime) -> list[ChangeCaseRecord]:
         p = self._dialect.bind
         with self._connect() as conn:
@@ -490,10 +541,10 @@ class ChangeCaseStore:
             conn.execute(
                 f"""
                 UPDATE change_cases
-                SET state={p}, decision='withdrawn', decided_at_utc={p}, decision_note={p}, updated_at_utc={p}
+                SET state={p}, decision='withdrawn', decided_by={p}, decided_at_utc={p}, updated_at_utc={p}
                 WHERE {where}
                 """,
-                (CaseState.WITHDRAWN.value, at, by, at, *params),
+                (CaseState.WITHDRAWN.value, by, at, at, *params),
             )
             conn.commit()
         return [_row_to_case(row) for row in rows]

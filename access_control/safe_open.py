@@ -421,7 +421,18 @@ def _replacing(
                 except FileExistsError as exc:
                     raise UnsafePath(f"Already exists: {shown}", reason=REASON_OPEN_FAILED) from exc
                 except OSError as exc:
-                    raise UnsafePath(f"Cannot create {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+                    if exc.errno in {errno.EPERM, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}:
+                        # C23: Some filesystems (vfat, exFAT, FUSE/SMB mounts) disallow hard links.
+                        # Fall back to O_CREAT|O_EXCL destination creation and copy from the staged temp file.
+                        logger.warning(
+                            "Hard link unsupported on destination filesystem; falling back to O_EXCL copy. "
+                            "event=safe_open_exclusive_link_fallback path=%s errno=%s",
+                            shown,
+                            exc.errno,
+                        )
+                        _copy_temporary_exclusive(directory, temporary, name, shown)
+                    else:
+                        raise UnsafePath(f"Cannot create {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
                 renamed = True
                 _remove_temporary(directory, temporary, shown)
             else:
@@ -438,6 +449,33 @@ def _replacing(
     except BaseException:
         if not renamed:
             _remove_temporary(directory, temporary, shown)
+        raise
+
+
+def _copy_temporary_exclusive(directory: int, temporary: str, name: str, shown: Path) -> None:
+    """Fallback for exclusive creation when ``os.link`` is unsupported on the destination mount (C23)."""
+
+    try:
+        dst_fd = os.open(
+            name, _FILE_WRITE_FLAGS | os.O_CREAT | os.O_EXCL, _NEW_FILE_MODE, dir_fd=directory
+        )
+    except FileExistsError as exc:
+        raise UnsafePath(f"Already exists: {shown}", reason=REASON_OPEN_FAILED) from exc
+    except OSError as exc:
+        raise UnsafePath(f"Cannot create {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+    try:
+        src_fd = os.open(temporary, _FILE_READ_FLAGS, dir_fd=directory)
+    except OSError as exc:
+        os.close(dst_fd)
+        _remove_temporary(directory, name, shown)
+        raise UnsafePath(f"Cannot read temporary file for {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+    try:
+        with os.fdopen(src_fd, "rb") as reader, os.fdopen(dst_fd, "wb") as writer:
+            shutil.copyfileobj(reader, writer, length=65536)
+            writer.flush()
+            os.fsync(writer.fileno())
+    except BaseException:
+        _remove_temporary(directory, name, shown)
         raise
 
 

@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from strands.interrupt import InterruptException
+from strands.types.tools import ToolContext
 
 from access_control.entities import PersonPrincipal
 from custom_agents import access_request_runtime, access_runtime
@@ -754,7 +755,7 @@ async def test_scheduler_safety_net_rebinds_resumes_and_task_end_withdraws(env_s
     ended_case = store.get_case(TEAM, "case_end_1")
     assert ended_case is not None
     assert ended_case.state.value == "withdrawn"
-    assert ended_case.decision_note == "task_ended"
+    assert ended_case.decided_by == "task_ended"
 
 
 @pytest.mark.asyncio
@@ -942,3 +943,240 @@ async def test_c06_message_during_wait_probe_lead_and_worker_both_orders(
         await plugin.before_tool_call(next_event)
     assert next_event.cancel_tool is not None
     assert "Actually, switch the schedule to Friday instead." in next_event.cancel_tool
+
+
+@pytest.mark.asyncio
+async def test_c22_real_strands_agent_serializes_pausing_tools_and_resumes_ask_about_change(
+    env_storage, tmp_path: Path
+) -> None:
+    """C22: Real Strands Agent + ChangesFirstToolExecutor runs pauses_task tools sequentially and resumes ask_about_change."""
+
+    from collections.abc import AsyncGenerator
+    from strands import Agent, tool as strands_tool
+    from strands.models.model import Model
+
+    from access_catalog.catalog import load_catalog
+    from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, ChangesFirstToolExecutor
+
+    catalog = load_catalog()
+    assert catalog.pauses_task("request_access") is True
+    assert catalog.pauses_task("ask_about_change") is True
+    assert catalog.pauses_task("file_read") is False
+
+    class _StepModel(Model):
+        def __init__(self, steps: list[list[tuple[str, str, dict[str, Any]]]]) -> None:
+            self._steps = steps
+            self._index = 0
+            self.seen_tool_results: list[dict[str, Any]] = []
+
+        def update_config(self, **config: Any) -> None:
+            pass
+
+        def get_config(self) -> dict[str, Any]:
+            return {"model_id": "scripted-c22"}
+
+        async def stream(
+            self,
+            messages: Any,
+            tool_specs: Any = None,
+            system_prompt: Any = None,
+            *,
+            tool_choice: Any = None,
+            system_prompt_content: Any = None,
+            **kwargs: Any,
+        ) -> AsyncGenerator[dict[str, Any], None]:
+            for msg in messages:
+                for block in msg.get("content", ()):
+                    if isinstance(block, dict) and "toolResult" in block:
+                        self.seen_tool_results.append(block["toolResult"])
+            if self._index < len(self._steps):
+                calls = self._steps[self._index]
+                self._index += 1
+                yield {"messageStart": {"role": "assistant"}}
+                for name, use_id, inputs in calls:
+                    yield {"contentBlockStart": {"start": {"toolUse": {"name": name, "toolUseId": use_id}}}}
+                    yield {"contentBlockDelta": {"delta": {"toolUse": {"input": json.dumps(inputs)}}}}
+                    yield {"contentBlockStop": {}}
+                yield {"messageStop": {"stopReason": "tool_use"}}
+                return
+            yield {"messageStart": {"role": "assistant"}}
+            yield {"contentBlockDelta": {"delta": {"text": "done"}}}
+            yield {"messageStop": {"stopReason": "end_turn"}}
+
+        async def structured_output(self, output_model: Any, prompt: Any, system_prompt: Any = None, **kwargs: Any):
+            raise NotImplementedError
+
+    # Part 1: One step requests BOTH request_access AND ask_about_change -> ONLY request_access runs and pauses;
+    # ask_about_change gets NOT_RUN_TEXT and NEVER overwrites the single human_interaction_blocker!
+    ran_calls: list[str] = []
+
+    @strands_tool(context=True)
+    def request_access(tool_context: ToolContext) -> str:
+        """Pause on an access request."""
+        ran_calls.append("request_access")
+        tool_context.interrupt(
+            "access_request",
+            reason={"kind": ACCESS_REQUEST_INTERRUPT_KIND, ACCESS_REQUEST_ID_KEY: "ar_c22_1", "summary": "Access"},
+        )
+        return "granted"
+
+    @strands_tool(context=True)
+    def ask_about_change_stub(tool_context: ToolContext) -> str:
+        """Should never run in the same step after request_access pauses."""
+        ran_calls.append("ask_about_change")
+        return "should not run"
+
+    # Give the stub tool the real catalog function name so ChangesFirstToolExecutor sees pauses_task=True.
+    ask_about_change_stub._tool_name = "ask_about_change"  # type: ignore[attr-defined]
+    ask_about_change_stub._tool_spec["name"] = "ask_about_change"  # type: ignore[attr-defined]
+
+    model_both = _StepModel(
+        steps=[[("request_access", "tu_acc_1", {}), ("ask_about_change", "tu_cr_2", {})]]
+    )
+    executor = ChangesFirstToolExecutor(catalog.record_kind, pauses_task_of=catalog.pauses_task)
+    strands_both = Agent(
+        model=model_both,
+        tools=[request_access, ask_about_change_stub],
+        tool_executor=executor,
+        callback_handler=None,
+    )
+    res_both = await strands_both.invoke_async("do both")
+    assert res_both.stop_reason == "interrupt"
+    assert ran_calls == ["request_access"]
+    assert len(res_both.interrupts) == 1
+    assert res_both.interrupts[0].reason["kind"] == ACCESS_REQUEST_INTERRUPT_KIND
+    # Resume the first interrupt and verify the skipped ask_about_change STILL never ran and got NOT_RUN_TEXT!
+    res_both_done = await strands_both.invoke_async(
+        [{"interruptResponse": {"interruptId": res_both.interrupts[0].id, "response": "granted"}}]
+    )
+    assert res_both_done.stop_reason == "end_turn"
+    assert ran_calls == ["request_access", "request_access"]
+    skipped_texts = [
+        b.get("text", "")
+        for tr in model_both.seen_tool_results
+        if tr.get("toolUseId") == "tu_cr_2"
+        for b in tr.get("content", ())
+        if isinstance(b, dict)
+    ]
+    assert any(NOT_RUN_TEXT in t for t in skipped_texts)
+
+    # Part 2: Real ask_about_change tool on a real Strands Agent pauses, handle_access_decision delivers
+    # the signed change_decided decision, and Strands resumes ask_about_change with zero duplicate wire sends!
+    clock = _FakeClock()
+    trust, ts_id = _build_identities()
+    wire_calls: list[dict[str, Any]] = []
+
+    async def _fake_send(**kwargs: Any) -> dict[str, Any]:
+        wire_calls.append(kwargs)
+        return {"state": "waiting", "decider": "person"}
+
+    bridge = SimpleNamespace(send_change_review_request=_fake_send)
+    agent, req_id = _make_agent(tmp_path, agent_id="agent-c22-real", task_id="task_c22_real", bridge=bridge)
+    agent._runtime_loop = asyncio.get_running_loop()
+    store = _seed_case(tmp_path / "manager.db", request_id=req_id, case_id="case_c22_real", version_shown="ver_c22_7")
+    set_agent_ref(agent)
+
+    model_real = _StepModel(
+        steps=[[("ask_about_change", "tu_real_1", {"case_id": "case_c22_real", "question": "Use my change?"})]]
+    )
+    strands_real = Agent(
+        model=model_real,
+        tools=[ask_about_change],
+        tool_executor=ChangesFirstToolExecutor(catalog.record_kind, pauses_task_of=catalog.pauses_task),
+        callback_handler=None,
+    )
+
+    def _run_first_turn() -> Any:
+        with task_work("task_c22_real"):
+            return strands_real("check conflict")
+
+    paused_result = await asyncio.to_thread(_run_first_turn)
+    assert paused_result.stop_reason == "interrupt"
+    assert len(paused_result.interrupts) == 1
+    assert len(wire_calls) == 1
+    review_req_id = str(wire_calls[0]["request_id"])
+
+    # Open the review in store (as team_services does) and stage the pause via send_interrupt_request_for_result.
+    store.open_review(
+        team_id=TEAM,
+        case_id="case_c22_real",
+        review_request_id=review_req_id,
+        question="Use my change?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_c22_real",
+        requester_agent_id=agent.id,
+        requester_agent_type=agent.named_agent_type,
+        now=NOW,
+    )
+    info = agent.task_manager.get_task_info("task_c22_real")
+    with task_work("task_c22_real") as work:
+        work.strands = SimpleNamespace(agent=strands_real, replace_before_next_turn=False)
+        await send_interrupt_request_for_result(
+            agent,
+            result=paused_result,
+            task=info.task,
+            msg_header=info.header,
+            msg_meta=info.meta,
+            invoke_kwargs={},
+            callback_handler=lambda **_: None,
+            full_prompt="prompt",
+        )
+
+    # Person decides use_change -> deliver signed access.decision through Protocol1ControlCoordinator.
+    store.record_decision(
+        team_id=TEAM,
+        review_request_id=review_req_id,
+        choice="use_change",
+        decided_by=OWNER.person_id,
+        note="Approved via real Strands resume",
+        now=NOW + timedelta(minutes=1),
+    )
+    coord = Protocol1ControlCoordinator(agent_id=agent.id)
+    verified = _sign_and_verify_access_decision(
+        clock=clock,
+        signer_identity=ts_id,
+        trust=trust,
+        target_agent_id=agent.id,
+        body={
+            "request_id": review_req_id,
+            "task_id": "task_c22_real",
+            "status": {
+                "state": "change_decided",
+                "choice": "use_change",
+                "seen_version": "ver_c22_7",
+                "note": "Approved via real Strands resume",
+            },
+        },
+    )
+    assert (
+        await coord.handle_access_decision(
+            decode_access_decision(verified), verified, agent=agent, team_id=TEAM
+        )
+        == "resumed_live"
+    )
+    steering = agent._pending_interrupt_responses["task_c22_real"]
+    resp_item = steering.interrupt_responses[0]
+    interrupt_blocks = [
+        {"interruptResponse": {"interruptId": resp_item["interrupt_id"], "response": resp_item["response"]}}
+    ]
+
+    # Resume the REAL Strands agent with the exact interruptResponse block!
+    def _run_resume_turn() -> Any:
+        with task_work("task_c22_real"):
+            return strands_real(interrupt_blocks)
+
+    resumed_result = await asyncio.to_thread(_run_resume_turn)
+    assert resumed_result.stop_reason == "end_turn"
+    assert len(wire_calls) == 1  # ZERO duplicate wire requests on real Strands resume!
+    resumed_payloads = [
+        json.loads(b["text"])
+        for tr in model_real.seen_tool_results
+        if tr.get("toolUseId") == "tu_real_1"
+        for b in tr.get("content", ())
+        if isinstance(b, dict) and "text" in b
+    ]
+    assert len(resumed_payloads) == 1
+    assert resumed_payloads[0]["status"] == "change_decided"
+    assert resumed_payloads[0]["choice"] == "use_change"
+    assert resumed_payloads[0]["seen_version"] == "ver_c22_7"
+    assert resumed_payloads[0]["note"] == "Approved via real Strands resume"

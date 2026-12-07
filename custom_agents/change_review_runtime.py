@@ -143,13 +143,13 @@ def decision_response_from_case(case: ChangeCaseRecord) -> dict[str, Any]:
     if case.state is CaseState.EXPIRED:
         return {**base, "status": "change_not_decided"}
     response = {**base, "status": "withdrawn"}
-    note = str(case.decision_note or "").strip()
     decided_by = str(case.decided_by or "").strip()
-    if note in _WITHDRAWN_BY_VALUES:
-        response["by"] = note
-    elif decided_by in _WITHDRAWN_BY_VALUES:
+    note = str(case.decision_note or "").strip()
+    if decided_by in _WITHDRAWN_BY_VALUES:
         response["by"] = decided_by
-    elif note:
+    elif note in _WITHDRAWN_BY_VALUES:
+        response["by"] = note
+    if note and note not in _WITHDRAWN_BY_VALUES:
         response["note"] = note
     return response
 

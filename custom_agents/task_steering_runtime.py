@@ -1308,8 +1308,12 @@ async def send_interrupt_request_for_result(
         # WAITING can never leave a waiting task without its wait record.
         from custom_agents.timed_wait_runtime import stage_timed_wait
 
-        deferred_by = "tool_setup_run" if setup_runs else "access_request"
-        defer_for_other_wait = bool(setup_runs)
+        deferred_by = (
+            "tool_setup_run"
+            if setup_runs
+            else ("change_review" if change_review_interrupts else "access_request")
+        )
+        defer_for_other_wait = bool(setup_runs or change_review_interrupts)
         for timed_wait in timed_waits:
             assert isinstance(timed_wait.reason, dict)
             timed_wait_decisions.append(

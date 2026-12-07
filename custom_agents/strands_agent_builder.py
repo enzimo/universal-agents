@@ -155,6 +155,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         tool_executor=ChangesFirstToolExecutor(
             lambda fn, args: runtime_access(agent).catalog.record_kind(fn, args),
             resolve_name=resolve_group_name,
+            pauses_task_of=lambda fn, args: runtime_access(agent).catalog.pauses_task(fn, args),
         ),
         **agent_kwargs,
     )

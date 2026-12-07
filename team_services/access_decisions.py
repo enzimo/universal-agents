@@ -40,7 +40,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, cast
 
 from pydantic import MISSING
 
@@ -289,6 +289,7 @@ class TeamAccessDecisionService:
         outbox_fn: Callable[[], Optional[Protocol1DurableOutbox]],
         installation_fn: Callable[[], Optional[str]],
         replay_ledger: Protocol1ReplayLedger,
+        change_reviews: Optional[Any] = None,
         clock: Optional[Callable[[], datetime]] = None,
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -299,6 +300,7 @@ class TeamAccessDecisionService:
         self._outbox_fn = outbox_fn
         self._installation_fn = installation_fn
         self._replay_ledger = replay_ledger
+        self._change_reviews = change_reviews
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(timezone.utc))
         self._logger = logger
 
@@ -769,6 +771,38 @@ class TeamAccessDecisionService:
 
     async def handle_access_resolved(self, delivery: DurableDelivery) -> ReplayStatus:
         """Process one verified ``access.resolved`` delivery and enqueue ``access.decision``."""
+
+        if self._change_reviews is not None:
+            verified = delivery.verified
+            raw_body = verified.raw.get("body")
+            if not isinstance(raw_body, Mapping):
+                raise FrameRefused("invalid_body", "access.resolved body must be an object", at="/body")
+            raw_req_id = raw_body.get("request_id")
+            if not isinstance(raw_req_id, str) or not raw_req_id.strip():
+                raise FrameRefused(
+                    "invalid_body", "access.resolved requires a non-empty request_id", at="/body/request_id"
+                )
+            self._verify_gateway_sender(verified)
+            person_ref = self._verify_authority_token(verified, request_id=raw_req_id)
+            person = await asyncio.to_thread(self._people.person_by_ref, person_ref)
+            if person is None:
+                raise self._refuse_bad_authority(
+                    message_id=verified.frame.message_id,
+                    request_id=raw_req_id,
+                    reason="unknown_person_ref",
+                    detail="access_request authority token names a person this team does not know",
+                )
+            case = await asyncio.to_thread(self._change_reviews.lookup_case_by_review_request, raw_req_id)
+            if case is not None:
+                return cast(
+                    ReplayStatus,
+                    await self._change_reviews.handle_change_review_resolved(
+                        delivery,
+                        case=case,
+                        raw_body=raw_body,
+                        decider_person=person,
+                    ),
+                )
 
         request, resolved_body = await self._verify_access_resolved(delivery)
         resolved = await self._resolve_waiting_holder(request)

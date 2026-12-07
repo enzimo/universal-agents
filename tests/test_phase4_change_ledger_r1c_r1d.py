@@ -2214,3 +2214,160 @@ def test_c12_postgres_live_upgrade_single_use_and_single_winner() -> None:
         check_change(conn, POSTGRES, team_id=TEAM, writer=_req_writer("req_pg_a"), change=planned_a, now=NOW)
         conn.commit()
     assert bool(cases.get_case(TEAM, review.case_id).used_at_utc)  # type: ignore[union-attr]
+
+
+def test_c21_schedule_retime_checked_and_approved_interval_edit_survives_later_resend(tmp_path: Path) -> None:
+    """C21: Explicit next_fire_at re-timing is conflict-checked; approved interval edit saves even when re-sent later."""
+
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduleManagementClass, ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from storage.schedule_changes import ScheduleWriter
+
+    settings = _sqlite_settings(tmp_path)
+    store = ScheduleStore(storage_settings=settings)
+    cases = ChangeCaseStore(settings)
+    reqs = ChangeRequestStore(settings)
+
+    # Part 1: Two requests re-time the same one-time reminder (explicit next_fire_at).
+    reminder = ScheduledMessage(
+        schedule_id="sched_retime_1",
+        schedule_name="Dentist reminder",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t_rt_1", task_type=MessageMetaType.REQUEST, problem_statement="Remind me"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        next_fire_at=(NOW + timedelta(days=1)).isoformat(),
+        repeat_count=1,
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+    )
+    reqs.open(team_id=TEAM, request_id="req_init_rt", person_id=ALICE, now=NOW)
+    store.add(reminder, change_writer=ScheduleWriter(TEAM, _req_writer("req_init_rt")))
+    reqs.open(team_id=TEAM, request_id="req_rt_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_rt_b", person_id=ALICE, now=NOW)
+
+    # req_b moves next_fire_at to +1d2h -> succeeds and records ['next_fire_at'] in change_ledger.
+    base_rt = store.get_scheduled_message("sched_retime_1")
+    assert base_rt is not None
+    reminder_b = base_rt.model_copy(update={"next_fire_at": (NOW + timedelta(days=1, hours=2)).isoformat()})
+    saved_rt_b = store.update(reminder_b, base=base_rt, change_writer=ScheduleWriter(TEAM, _req_writer("req_rt_b")))
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        rows = conn.execute(
+            "SELECT changed_fields FROM change_ledger WHERE team_id=? AND record_key=? ORDER BY position",
+            (TEAM, "sched_retime_1"),
+        ).fetchall()
+    assert json.loads(str(rows[-1][0])) == ["next_fire_at"]
+
+    # req_a tries to move next_fire_at to +1d5h -> MUST be refused with change_conflict!
+    reminder_a = saved_rt_b.model_copy(update={"next_fire_at": (NOW + timedelta(days=1, hours=5)).isoformat()})
+    with pytest.raises(ChangeRefused) as rt_err:
+        store.update(reminder_a, base=saved_rt_b, change_writer=ScheduleWriter(TEAM, _req_writer("req_rt_a")))
+    assert rt_err.value.reason is ChangeRefusal.CHANGE_CONFLICT
+
+    # Part 2: Approved interval_ms edit saves when re-sent later even though next_fire_at is recomputed from wall time!
+    recurring = ScheduledMessage(
+        schedule_id="sched_interval_1",
+        schedule_name="Hourly check",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t_iv_1", task_type=MessageMetaType.REQUEST, problem_statement="Check status"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+    )
+    store.add(recurring, change_writer=ScheduleWriter(TEAM, _req_writer("req_init_rt")))
+    reqs.open(team_id=TEAM, request_id="req_iv_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_iv_b", person_id=ALICE, now=NOW)
+
+    # req_b changes interval_ms to 2 hours.
+    base_iv = store.get_scheduled_message("sched_interval_1")
+    assert base_iv is not None
+    rec_b = base_iv.model_copy(
+        update={"interval_ms": 7_200_000, "next_fire_at": (NOW + timedelta(hours=2)).isoformat()}
+    )
+    saved_iv_b = store.update(rec_b, base=base_iv, change_writer=ScheduleWriter(TEAM, _req_writer("req_iv_b")))
+
+    # req_a tries to change interval_ms to 30 min -> refused, opens case.
+    rec_a_first = saved_iv_b.model_copy(
+        update={"interval_ms": 1_800_000, "next_fire_at": (NOW + timedelta(minutes=30)).isoformat()}
+    )
+    with pytest.raises(ChangeRefused) as iv_err:
+        store.update(rec_a_first, base=saved_iv_b, change_writer=ScheduleWriter(TEAM, _req_writer("req_iv_a")))
+    case_id = str(iv_err.value.details["case_id"])
+
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_id,
+        review_request_id="cr_iv_1",
+        question="Switch interval to 30 min?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_iv_a",
+        requester_agent_id="lead",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    cases.record_decision(
+        team_id=TEAM,
+        review_request_id="cr_iv_1",
+        choice="use_change",
+        decided_by=ALICE,
+        note="",
+        now=NOW + timedelta(minutes=10),
+    )
+
+    # Later re-send of the exact same interval_ms=1_800_000 has a DIFFERENT wall-clock next_fire_at (+45m)!
+    # Because derived next_fire_at is excluded from planned_fields when interval_ms changes, it MUST succeed!
+    rec_a_resend = saved_iv_b.model_copy(
+        update={"interval_ms": 1_800_000, "next_fire_at": (NOW + timedelta(minutes=45)).isoformat()}
+    )
+    store.update(rec_a_resend, base=saved_iv_b, change_writer=ScheduleWriter(TEAM, _req_writer("req_iv_a")))
+    loaded = store.get_scheduled_message("sched_interval_1")
+    assert loaded is not None and loaded.interval_ms == 1_800_000
+
+
+def test_c23_safe_open_exclusive_link_fallback_when_hard_links_unsupported(
+    tmp_path: Path, monkeypatch: Any, caplog: Any
+) -> None:
+    """C23: When os.link fails with EOPNOTSUPP, exclusive around_rename falls back to O_EXCL copy and still refuses overwrites."""
+
+    import errno
+    import logging
+    import os
+    from access_control import safe_open
+    from access_control.safe_open import UnsafePath
+
+    root = tmp_path / "mount"
+    root.mkdir()
+
+    def _no_hard_links(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", _no_hard_links)
+    lock_ran = []
+
+    def _around(finalize: Any) -> None:
+        lock_ran.append(True)
+        finalize()
+
+    with caplog.at_level(logging.WARNING, logger="access_control.safe_open"):
+        with safe_open.writable_file(root, ("dest.txt",), exclusive=True, around_rename=_around) as writer:
+            writer.write(b"payload-from-fallback")
+
+    assert lock_ran == [True]
+    assert (root / "dest.txt").read_bytes() == b"payload-from-fallback"
+    assert "event=safe_open_exclusive_link_fallback" in caplog.text
+
+    # Existing destination is still refused exclusively without overwriting!
+    with pytest.raises(UnsafePath, match="Already exists"):
+        with safe_open.writable_file(root, ("dest.txt",), exclusive=True, around_rename=_around) as writer:
+            writer.write(b"must-not-overwrite")
+    assert (root / "dest.txt").read_bytes() == b"payload-from-fallback"

@@ -31,6 +31,7 @@ SCHEDULE_LEDGER_FIELDS = (
     "interval_ms",
     "cron_expression",
     "cron_timezone",
+    "next_fire_at",
     "repeat_count",
     "enabled",
     "paused_until",
@@ -42,6 +43,11 @@ SCHEDULE_LEDGER_FIELDS = (
     "evidence_required",
     "notify_on_failure",
 )
+
+# Fields whose edits automatically recompute next_fire_at from wall-clock time;
+# excluding the derived next_fire_at from planned_fields keeps an approved
+# interval/cron edit's canonical digest stable when re-sent later (C21).
+_TIMING_RECOMPUTE_FIELDS = frozenset({"interval_ms", "cron_expression", "cron_timezone"})
 
 
 @dataclass(frozen=True)
@@ -121,6 +127,7 @@ def schedule_row_values(row: Mapping[str, Any]) -> dict[str, str]:
         "interval_ms": "" if interval_raw is None else str(interval_raw),
         "cron_expression": str(row.get("cron_expression") or schedule_doc.get("cron_expression") or ""),
         "cron_timezone": str(schedule_doc.get("cron_timezone") or ""),
+        "next_fire_at": str(row.get("next_fire_at") or schedule_doc.get("next_fire_at") or ""),
         "repeat_count": "" if repeat_raw is None else str(repeat_raw),
         "enabled": "enabled" if enabled_bool else "disabled",
         "paused_until": str(row.get("paused_until") or schedule_doc.get("paused_until") or ""),
@@ -184,6 +191,11 @@ def planned_schedule_write(
     before_ver = schedule_row_ledger_version(schedule_id, before_map)
     after_ver = schedule_row_ledger_version(schedule_id, after_row)
     changed = frozenset(name for name in SCHEDULE_LEDGER_FIELDS if after_vals[name] != before_vals[name])
+    if changed & _TIMING_RECOMPUTE_FIELDS:
+        # C21: An interval/cron/timezone change recomputes next_fire_at from wall-clock time;
+        # omit the derived next_fire_at so an approved re-send matches the exact planned digest,
+        # while keeping explicit next_fire_at re-timing edits (e.g. one-time reminders) checked.
+        changed = changed - {"next_fire_at"}
     planned = PlannedChange(
         record,
         ChangeType.CHANGE,

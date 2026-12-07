@@ -65,33 +65,46 @@ NOT_RUN_TEXT = (
 )
 
 RecordKindOf = Callable[[str, Mapping[str, Any]], ChangeRecordKind | None]
+PausesTaskOf = Callable[[str, Mapping[str, Any]], bool]
 
 
 class ChangesFirstToolExecutor(ConcurrentToolExecutor):
-    """Record changes first, one at a time; the rest of the step is skipped once one fails."""
+    """Record changes first, then task-pausing calls one at a time; skip the rest of the step once one fails or pauses."""
 
     def __init__(
         self,
         record_kind_of: RecordKindOf,
         *,
         resolve_name: NameResolver | None = None,
+        pauses_task_of: PausesTaskOf | None = None,
     ) -> None:
         super().__init__()
         self._record_kind_of = record_kind_of
         self._resolve_name = resolve_name
+        self._pauses_task_of = pauses_task_of
 
     def _split(self, tool_uses: list[ToolUse]) -> tuple[list[ToolUse], list[ToolUse]]:
-        """The step's record changes and its other calls, each in the model's order."""
+        """The step's sequential calls (record changes first, then task-pausing calls) and its other calls (C22)."""
 
         changes: list[ToolUse] = []
+        pausing: list[ToolUse] = []
         others: list[ToolUse] = []
         for tool_use in tool_uses:
             resolved = resolve_tool_use(tool_use, resolve_name=self._resolve_name)
             # A valid name decides, even when call_tool's inputs are unusable: such a record change is refused
             # (CallToolHook cancels it) and must stop the step like a direct call with unreadable arguments.
             kind = self._record_kind_of(resolved.name, resolved.inputs or {}) if resolved.name else None
-            (others if kind is None else changes).append(tool_use)
-        return changes, others
+            if kind is not None:
+                changes.append(tool_use)
+            elif (
+                self._pauses_task_of is not None
+                and resolved.name
+                and self._pauses_task_of(resolved.name, resolved.inputs or {})
+            ):
+                pausing.append(tool_use)
+            else:
+                others.append(tool_use)
+        return changes + pausing, others
 
     @override
     async def _execute(
@@ -105,9 +118,9 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
         structured_output_context: "StructuredOutputContext | None" = None,
     ) -> AsyncGenerator[TypedEvent, None]:
         first_result = len(tool_results)
-        changes, others = self._split(tool_uses)
+        sequential, others = self._split(tool_uses)
         trace = (cycle_trace, cycle_span, invocation_state, structured_output_context)
-        for index, tool_use in enumerate(changes):
+        for index, tool_use in enumerate(sequential):
             paused = False
             async for event in ToolExecutor._stream_with_trace(agent, tool_use, tool_results, *trace):
                 paused = paused or isinstance(event, ToolInterruptEvent)
@@ -117,7 +130,7 @@ class ChangesFirstToolExecutor(ConcurrentToolExecutor):
                     agent,
                     tool_use,
                     paused,
-                    changes[index + 1 :] + others,
+                    sequential[index + 1 :] + others,
                     tool_results,
                     resolve_name=self._resolve_name,
                 ):
@@ -181,4 +194,4 @@ def _keep_call_order(tool_results: list[ToolResult], first_result: int, tool_use
     )
 
 
-__all__ = ["NOT_RUN_TEXT", "ChangesFirstToolExecutor", "RecordKindOf"]
+__all__ = ["NOT_RUN_TEXT", "ChangesFirstToolExecutor", "PausesTaskOf", "RecordKindOf"]

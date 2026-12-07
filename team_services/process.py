@@ -679,6 +679,25 @@ def team_operations(
             clock=clock,
             logger=_LOGGER,
         )
+        from storage.change_cases import ChangeCaseStore
+        from team_services.change_reviews import TeamChangeReviewService
+
+        change_case_store = ChangeCaseStore(storage)
+        change_reviews = TeamChangeReviewService(
+            team_id=team_id,
+            cases=change_case_store,
+            people=people,
+            custody_repository=custody_repo,
+            outbox_fn=lambda: shared_outbox,
+            installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
+            replay_ledger=replay_ledger,
+            blobs=blob_service,
+            stopper=task_stopper,
+            edges_fn=_gateway_edges,
+            clock=clock,
+            logger=_LOGGER,
+        )
+        families.append(OperationFamily(handlers={}, upkeep=change_reviews._maintain))
         access_decisions = TeamAccessDecisionService(
             team_id=team_id,
             access_repository=access_repo,
@@ -687,6 +706,7 @@ def team_operations(
             outbox_fn=lambda: shared_outbox,
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             replay_ledger=replay_ledger,
+            change_reviews=change_reviews,
             logger=_LOGGER,
         )
         access_requests_holder: list[Any] = [None]
@@ -741,6 +761,7 @@ def team_operations(
             installation_fn=lambda: host.live.identity.installation if host.live is not None else None,
             replay_ledger=replay_ledger,
             authorization_enabled_fn=lambda: bool(getattr(config.authorization, "enabled", False)),
+            change_reviews=change_reviews,
             clock=clock,
             logger=_LOGGER,
         )
@@ -767,6 +788,7 @@ def team_operations(
             team_view=team_view_writer,
             access_repository=access_repo,
             access_decisions=access_decisions,
+            change_reviews=change_reviews,
             clock=clock,
             logger=_LOGGER,
         )
