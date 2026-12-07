@@ -200,7 +200,7 @@ def test_use_this_change_is_single_use_exact_version_and_digest_on_knowledge_pag
     case_id = err.value.details["case_id"]
     stored = cases.get_case(TEAM, case_id)
     assert stored is not None
-    assert stored.version_shown == "2"
+    assert stored.version_shown == planned_values_digest(["body"], {"body": "Wednesday"})
     assert stored.planned_fields == ("body",)
     assert stored.planned_digest != ""
 
@@ -290,7 +290,7 @@ def test_use_this_change_rejects_uncounted_version_drift_on_memory_fact(tmp_path
     case_id = str(err.value.details["case_id"])
     stored = cases.get_case(TEAM, case_id)
     assert stored is not None
-    assert stored.version_shown == digest_v2
+    assert stored.version_shown == planned_values_digest(["fact_text"], {"fact_text": "Depart Wednesday"})
     assert stored.planned_fields == ("fact_text",)
 
     # Person approves Use this change.
@@ -972,10 +972,10 @@ def test_c11_own_disjoint_save_allows_use_change_while_system_drift_refuses(tmp_
     cases.record_decision(
         team_id=TEAM, review_request_id="cr_c11_2", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=6)
     )
-    # An unchecked/system write bumping revision (rev 5 -> rev 6) is NOT req_a's own disjoint save -> fails closed.
+    # An unchecked/system write mutating the approved field ('body') invalidates use_change -> fails closed (C16).
     from knowledge_base.records import ActorKind, KnowledgeActor
     sys_actor = KnowledgeActor(kind=ActorKind.SYSTEM, actor_id="sys", team_id=TEAM, work_person_id=ALICE)
-    svc.write(sys_actor, PAGE, DraftInput(title="System Title"), base_revision=5)
+    svc.write(sys_actor, PAGE, DraftInput(body="System Body"), base_revision=5)
     with pytest.raises(KnowledgeError) as refused:
         svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Friday"), base_revision=6)
     assert refused.value.code == ChangeRefusal.NEEDS_PERSON_DECISION
@@ -1488,17 +1488,21 @@ def test_r1c_covered_file_tools_c05_atomicity_move_and_python_env(tmp_path: Path
         assert (layout.person_dir(ALICE) / "notes.md").read_text(encoding="utf-8") == "Plan A revised"
         assert bool(cases.get_case(TEAM, case_id).used_at_utc)  # type: ignore[union-attr]
 
-        # 2. C05: file_move onto an existing destination written by req_b surfaces conflict (not blind FileExistsError).
+        # 2. C20: file_move onto an existing destination skips ledger check (never overwrites) and opens NO case/brief.
         set_agent_ref(agent_a)
         assert file_write(path="draft.md", content="Draft A")["status"] == "success"
         set_agent_ref(agent_b)
         assert file_write(path="final.md", content="Final B")["status"] == "success"
+        with connect_sqlite(str(settings.sqlite_path)) as conn:
+            cases_before = conn.execute("SELECT COUNT(*) FROM change_cases").fetchone()[0]
         set_agent_ref(agent_a)
         mv_refused = file_move(source="draft.md", destination="final.md", keep_original=False)
         assert mv_refused["status"] == "error"
-        assert mv_refused["reason_code"] == ChangeRefusal.CHANGE_CONFLICT
+        assert "case_id" not in mv_refused
         assert (layout.person_dir(ALICE) / "draft.md").exists()
         assert (layout.person_dir(ALICE) / "final.md").read_text(encoding="utf-8") == "Final B"
+        with connect_sqlite(str(settings.sqlite_path)) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM change_cases").fetchone()[0] == cases_before
 
         # 3. C05: file_move removing a source written by req_b refuses BEFORE touching destination or source.
         set_agent_ref(agent_b)
@@ -1640,24 +1644,23 @@ def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(t
         ),
     )
 
-    def _assemble(*, message_id: str, recovery_attempt: int) -> Any:
+    def _make_req(*, message_id: str, recovery_attempt: int) -> ContextAssemblyRequest:
         task = Task(task_id="task_a", task_type=MessageMetaType.REQUEST, problem_statement="Continue")
         header = MessageHeader(from_agent_id="gateway", message_id=message_id, response_routing_key="gateway")
         meta = MessageMeta(correlation_id="corr_1")
-        return engine.assemble(
-            ContextAssemblyRequest(
-                incoming_content=task,
-                incoming_header=header,
-                incoming_meta=meta,
-                incoming_message_json="{}",
-                identity_meta=meta,
-                execution_task_id="task_a",
-                recovery_attempt=recovery_attempt,
-            )
+        return ContextAssemblyRequest(
+            incoming_content=task,
+            incoming_header=header,
+            incoming_meta=meta,
+            incoming_message_json="{}",
+            identity_meta=meta,
+            execution_task_id="task_a",
+            recovery_attempt=recovery_attempt,
         )
 
-    # Attempt 0: renders sanitized R1d section and commits noticed_position.
-    first = _assemble(message_id="msg_1", recovery_attempt=0)
+    # Attempt 0: renders sanitized R1d section, does NOT advance noticed_position yet (C18).
+    req_1 = _make_req(message_id="msg_1", recovery_attempt=0)
+    first = engine.assemble(req_1)
     sec_first = [s for s in first.sections if s.name == "changed_records_context"]
     assert len(sec_first) == 1
     assert sec_first[0].pinned is True
@@ -1667,14 +1670,19 @@ def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(t
     assert "##" not in sec_first[0].text
     assert "ghp_1234567890" not in sec_first[0].text
 
-    # Provider-overflow retry (recovery_attempt=1, same turn key) preserves the exact cached line!
-    retry = _assemble(message_id="msg_1", recovery_attempt=1)
+    # C18: If the model invocation fails, post_invocation(error=...) does NOT advance noticed_position,
+    # so a retry or re-queued turn still sees the exact same line!
+    engine.post_invocation(req_1, first, error=RuntimeError("provider timeout"))
+    req_retry = _make_req(message_id="msg_1_retry", recovery_attempt=1)
+    retry = engine.assemble(req_retry)
     sec_retry = [s for s in retry.sections if s.name == "changed_records_context"]
     assert len(sec_retry) == 1
     assert sec_retry[0].text == sec_first[0].text
 
-    # Next turn (new message_id, recovery_attempt=0) omits the line because noticed_position advanced.
-    second_turn = _assemble(message_id="msg_2", recovery_attempt=0)
+    # Once post_invocation succeeds (error=None), noticed_position advances and the next turn omits the line.
+    engine.post_invocation(req_retry, retry, error=None)
+    req_2 = _make_req(message_id="msg_2", recovery_attempt=0)
+    second_turn = engine.assemble(req_2)
     assert not [s for s in second_turn.sections if s.name == "changed_records_context"]
 
     # Another change later causes the line to appear once more!
@@ -1690,7 +1698,519 @@ def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(t
             now=NOW,
         )
         conn.commit()
-    third_turn = _assemble(message_id="msg_3", recovery_attempt=0)
+    req_3 = _make_req(message_id="msg_3", recovery_attempt=0)
+    third_turn = engine.assemble(req_3)
     sec_third = [s for s in third_turn.sections if s.name == "changed_records_context"]
     assert len(sec_third) == 1
     assert 'schedule "Morning"' in sec_third[0].text
+
+
+def test_c15_file_write_overwrites_2mib_file_and_python_env_deletes_2mib_artifact(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """C15: overwriting a 2 MiB file and deleting a python_env holding a 2 MiB artifact both succeed."""
+
+    from types import SimpleNamespace
+    from custom_tools import python_env_tool
+    from custom_tools.non_interactive_file_tools import file_write
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.task_work_support import set_agent_ref
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
+    settings = _sqlite_settings(tmp_path, "c15_big.db")
+    reqs = ChangeRequestStore(settings)
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+
+    token = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
+    reqs.open(team_id=TEAM, request_id=token.bound_to.request_id, person_id=ALICE, now=NOW)
+    meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=token))
+    tm = SimpleNamespace(
+        current_task_id="task_big",
+        get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+        storage_settings=settings,
+    )
+    agent = SimpleNamespace(
+        id="agent_big",
+        team_id=TEAM,
+        instance_root=str(layout.root),
+        workspace_dir=str(layout.workspaces_dir),
+        authorization_config={"enabled": False},
+        task_manager=tm,
+        test_task_id="task_big",
+    )
+
+    try:
+        set_agent_ref(agent)
+        payload_2mib = ("row,value\n" * 220_000)  # ~2.2 MiB
+        assert len(payload_2mib.encode("utf-8")) > 2 * 1024 * 1024
+        first = file_write(path="big.csv", content=payload_2mib)
+        assert first["status"] == "success", first
+        second = file_write(path="big.csv", content="replaced\n")
+        assert second["status"] == "success", second
+        assert (layout.person_dir(ALICE) / "big.csv").read_text(encoding="utf-8") == "replaced\n"
+
+        # python_env holding a 2 MiB artifact can be deleted cleanly.
+        def _fake_create(env_name: str, env_dir: Path, **kwargs: Any) -> dict[str, Any]:
+            (env_dir / "src").mkdir(parents=True, exist_ok=True)
+            (env_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+            (env_dir / ".venv").mkdir(parents=True, exist_ok=True)
+            return {"manifest": {"env_name": env_name}}
+
+        monkeypatch.setattr(python_env_tool, "_create_env", _fake_create)
+        wrote = python_env_tool.python_env._tool_func(
+            tool_context=SimpleNamespace(),
+            action="write_file",
+            env_name="big_env",
+            path="artifacts/big.csv",
+            content=payload_2mib,
+        )
+        assert wrote["status"] == "success", wrote
+        deleted = python_env_tool.python_env._tool_func(
+            tool_context=SimpleNamespace(),
+            action="delete",
+            env_name="big_env",
+        )
+        assert deleted["status"] == "success", deleted
+        assert not (layout.person_dir(ALICE) / "python_envs" / "big_env").exists()
+    finally:
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+def test_c16_schedule_advance_and_objective_upkeep_preserve_use_change(tmp_path: Path) -> None:
+    """C16: schedule update_after_fire and Objective upkeep on other fields do not void an approved use_change."""
+
+    from custom_agents.schedule_store import ScheduleStore
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import (
+        MessageMetaType,
+        ObjectiveHorizon,
+        ObjectiveStatus,
+        RequesterType,
+        ScheduleManagementClass,
+    )
+    from custom_messages.records.objectives import ObjectiveRecord, objective_version
+    from storage.objective_changes import ObjectiveWriter
+    from storage.objective_repository import create_objective_repository
+    from storage.schedule_changes import ScheduleWriter
+
+    settings = _sqlite_settings(tmp_path, "c16_upkeep.db")
+    store = ScheduleStore(storage_settings=settings)
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    writer_a = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_a"))
+    writer_b = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_b"))
+    writer_person = ScheduleWriter.person(TEAM, ALICE)
+
+    sched = ScheduledMessage(
+        schedule_id="sched_c16",
+        schedule_name="Hourly Check",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t_c16", task_type=MessageMetaType.REQUEST, problem_statement="Check status"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        interval_ms=3_600_000,
+        repeat_count=10,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+    )
+    store.add(sched, change_writer=writer_person)
+    reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+
+    # req_b changes instruction; req_a overlaps instruction -> opens case.
+    base_1 = store.get_scheduled_message("sched_c16")
+    assert base_1 is not None
+    cand_b = base_1.model_copy(deep=True)
+    cand_b.payload.problem_statement = "Check status + CPU"
+    saved_b = store.update(cand_b, base=base_1, change_writer=writer_b)
+
+    cand_a = saved_b.model_copy(deep=True)
+    cand_a.payload.problem_statement = "Check status + memory"
+    with pytest.raises(ChangeRefused) as err:
+        store.update(cand_a, base=saved_b, change_writer=writer_a)
+    case_id = err.value.details["case_id"]
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_id,
+        review_request_id="cr_c16_sched",
+        question="Use memory check?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_c16_sched", choice="use_change", decided_by=ALICE, note="", now=NOW
+    )
+
+    # Scheduler fires once between approval and re-send (moves next_fire_at and decrements remaining_count).
+    outcome = store.update_after_fire("sched_c16", due_at=saved_b.next_fire_at)
+    assert outcome.applied
+
+    # req_a re-reads the fired schedule and re-sends the exact approved instruction -> SUCCEEDS!
+    after_fire = store.get_scheduled_message("sched_c16")
+    assert after_fire is not None
+    assert after_fire.next_fire_at != saved_b.next_fire_at
+    cand_retry = after_fire.model_copy(deep=True)
+    cand_retry.payload.problem_statement = "Check status + memory"
+    applied = store.update(cand_retry, base=after_fire, change_writer=writer_a)
+    assert applied.payload.problem_statement == "Check status + memory"
+    assert bool(cases.get_case(TEAM, case_id).used_at_utc)  # type: ignore[union-attr]
+
+    # Objective upkeep on progress_summary (no writer) does not void an approved use_change on status.
+    obj_repo = create_objective_repository(settings)
+    obj = ObjectiveRecord(
+        objective_id="obj_c16",
+        title="Release v2",
+        desired_outcome="Ship",
+        why="Growth",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id="lead_scope",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        progress_summary="Started",
+    )
+    obj_repo.insert_objective(obj, writer=ObjectiveWriter.person(TEAM, ALICE))
+    # Open a new pair of requests after Objective insert.
+    reqs.open(team_id=TEAM, request_id="req_oa", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_ob", person_id=ALICE, now=NOW)
+    obj_b = obj_repo.change_objective(
+        "obj_c16",
+        owner_agent_id="lead_scope",
+        change=lambda o: (setattr(o, "status", ObjectiveStatus.BLOCKED), True)[1],
+        expected_version=objective_version(obj),
+        writer=ObjectiveWriter(team_id=TEAM, writer=_req_writer("req_ob")),
+    )
+    assert obj_b is not None
+    with pytest.raises(ChangeRefused) as obj_err:
+        obj_repo.change_objective(
+            "obj_c16",
+            owner_agent_id="lead_scope",
+            change=lambda o: (setattr(o, "status", ObjectiveStatus.ACTIVE), True)[1],
+            expected_version=objective_version(obj_b),
+            writer=ObjectiveWriter(team_id=TEAM, writer=_req_writer("req_oa")),
+        )
+    obj_case_id = obj_err.value.details["case_id"]
+    cases.open_review(
+        team_id=TEAM,
+        case_id=obj_case_id,
+        review_request_id="cr_c16_obj",
+        question="Set ACTIVE?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_oa",
+        requester_agent_id="agent_oa",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_c16_obj", choice="use_change", decided_by=ALICE, note="", now=NOW
+    )
+    # Trusted upkeep writes progress_summary with no writer.
+    obj_upkeep = obj_repo.change_objective(
+        "obj_c16",
+        owner_agent_id="lead_scope",
+        change=lambda o: (setattr(o, "progress_summary", "Auto-reviewed after task finished"), True)[1],
+    )
+    assert obj_upkeep is not None
+    # Re-sending approved status=ACTIVE still succeeds!
+    obj_applied = obj_repo.change_objective(
+        "obj_c16",
+        owner_agent_id="lead_scope",
+        change=lambda o: (setattr(o, "status", ObjectiveStatus.ACTIVE), True)[1],
+        expected_version=objective_version(obj_upkeep),
+        writer=ObjectiveWriter(team_id=TEAM, writer=_req_writer("req_oa")),
+    )
+    assert obj_applied is not None and obj_applied.status == ObjectiveStatus.ACTIVE
+    assert bool(cases.get_case(TEAM, obj_case_id).used_at_utc)  # type: ignore[union-attr]
+
+
+def test_c17_file_write_does_not_hold_sqlite_write_lock_during_disk_copy(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """C17: an unrelated SQLite writer commits immediately while a file_write is mid-disk-copy."""
+
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from access_control import safe_open
+    from custom_tools import file_change_ledger
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.task_work_support import set_agent_ref
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
+    settings = _sqlite_settings(tmp_path, "c17_lock.db")
+    reqs = ChangeRequestStore(settings)
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+
+    token = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
+    reqs.open(team_id=TEAM, request_id=token.bound_to.request_id, person_id=ALICE, now=NOW)
+    meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=token))
+    tm = SimpleNamespace(
+        current_task_id="task_lock",
+        get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+        storage_settings=settings,
+    )
+    agent = SimpleNamespace(
+        id="agent_lock",
+        team_id=TEAM,
+        instance_root=str(layout.root),
+        workspace_dir=str(layout.workspaces_dir),
+        authorization_config={"enabled": False},
+        task_manager=tm,
+        test_task_id="task_lock",
+    )
+
+    entered_disk_write = threading.Event()
+    release_disk_write = threading.Event()
+    orig_writable = safe_open.writable_file
+
+    @contextmanager
+    def _slow_disk_writable(root: Path, parts: tuple[str, ...], **kwargs: Any):
+        with orig_writable(root, parts, **kwargs) as fh:
+            yield fh
+            entered_disk_write.set()
+            # Simulate a slow disk write/fsync before around_rename runs!
+            assert release_disk_write.wait(timeout=5.0)
+
+    monkeypatch.setattr(safe_open, "writable_file", _slow_disk_writable)
+    errors: list[BaseException] = []
+
+    def _run_file_write() -> None:
+        set_agent_ref(agent)
+        try:
+            file_change_ledger.checked_write_text("slow.txt", "hello slow disk", agent=agent)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            set_agent_ref(None)
+
+    try:
+        set_agent_ref(agent)
+        t = threading.Thread(target=_run_file_write)
+        t.start()
+        assert entered_disk_write.wait(timeout=5.0)
+        # While slow disk copy is in progress, an unrelated SQLite write transaction commits immediately!
+        reqs.open(team_id=TEAM, request_id="req_unrelated_concurrent", person_id=BOB, now=NOW)
+        release_disk_write.set()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert not errors, errors
+        assert (layout.person_dir(ALICE) / "slow.txt").read_text(encoding="utf-8") == "hello slow disk"
+    finally:
+        release_disk_write.set()
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+def test_c12_postgres_live_upgrade_single_use_and_single_winner() -> None:
+    """C12: Real PostgreSQL in-place R1b->R2 upgrade, FOR UPDATE consumption, ON CONFLICT, and single-winner race."""
+
+    import os
+    from storage.change_ledger import ensure_ledger_tables, unnoticed_changes
+    from storage.postgres_connection import connect_postgres
+    from storage.sql_dialect import POSTGRES
+
+    dsn = (os.environ.get("LIVE_TEST_POSTGRES_DSN") or "").strip()
+    if not dsn:
+        pytest.skip("Set LIVE_TEST_POSTGRES_DSN to run PostgreSQL change-ledger verification.")
+
+    pg_settings = resolve_storage_settings({"backend": "postgres", "postgres": {"dsn": dsn}})
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        for tbl in (CHANGE_CASES_TABLE, CHANGE_REVIEWS_TABLE, CHANGE_LEDGER_TABLE, CHANGE_REQUESTS_TABLE):
+            conn.execute(f"DROP TABLE IF EXISTS {tbl} CASCADE")
+        # Seed legacy R1b tables with the exact legacy 5-column UNIQUE on change_cases + an unrelated UNIQUE.
+        conn.execute(
+            """
+            CREATE TABLE change_requests (
+                team_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                person_id TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL,
+                start_position BIGINT NOT NULL,
+                opened_at_utc TEXT NOT NULL,
+                closed_at_utc TEXT,
+                PRIMARY KEY (team_id, request_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE change_ledger (
+                team_id TEXT NOT NULL,
+                position BIGINT NOT NULL,
+                record_kind TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                change_type TEXT NOT NULL,
+                changed_fields TEXT NOT NULL,
+                writer_kind TEXT NOT NULL,
+                request_id TEXT NOT NULL DEFAULT '',
+                person_id TEXT NOT NULL DEFAULT '',
+                version TEXT NOT NULL DEFAULT '',
+                changed_at_utc TEXT NOT NULL,
+                checked INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (team_id, position)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE change_reviews (
+                team_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                record_kind TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                person_id TEXT NOT NULL DEFAULT '',
+                reviewed_position BIGINT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                PRIMARY KEY (team_id, request_id, record_kind, record_key)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE change_cases (
+                team_id TEXT NOT NULL,
+                request_id TEXT NOT NULL,
+                record_kind TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                case_id TEXT NOT NULL,
+                shown_position BIGINT NOT NULL,
+                person_id TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL,
+                opened_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL,
+                custom_tag TEXT,
+                PRIMARY KEY (team_id, case_id),
+                CONSTRAINT legacy_five_col_uq UNIQUE (team_id, request_id, record_kind, record_key, shown_position),
+                CONSTRAINT unrelated_keep_uq UNIQUE (team_id, custom_tag)
+            )
+            """
+        )
+        ensure_ledger_tables(conn, POSTGRES)
+        constraints = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT conname FROM pg_constraint WHERE conrelid = to_regclass('change_cases') AND contype = 'u'"
+            ).fetchall()
+        }
+        assert "legacy_five_col_uq" not in constraints
+        assert "unrelated_keep_uq" in constraints
+        conn.commit()
+
+    # Exercise open_request, record_change, check_change, ON CONFLICT refresh, record_decision race, FOR UPDATE consumption, and unnoticed_changes on PG.
+    reqs = ChangeRequestStore(pg_settings)
+    cases = ChangeCaseStore(pg_settings)
+    rec = RecordRef(ChangeRecordKind.SCHEDULE, "sched_pg_1")
+    reqs.open(team_id=TEAM, request_id="req_pg_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_pg_b", person_id=ALICE, now=NOW)
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        record_change(
+            conn,
+            POSTGRES,
+            team_id=TEAM,
+            writer=_req_writer("req_pg_a"),
+            change=PlannedChange(rec, ChangeType.CREATE, label="PG Sched", fields=frozenset({"instruction"})),
+            version="v1",
+            now=NOW,
+        )
+        record_change(
+            conn,
+            POSTGRES,
+            team_id=TEAM,
+            writer=_req_writer("req_pg_b"),
+            change=PlannedChange(rec, ChangeType.CHANGE, label="PG Sched", fields=frozenset({"instruction"})),
+            version="v2",
+            now=NOW,
+        )
+        conn.commit()
+
+    with connect_postgres(dsn) as conn:
+        items = unnoticed_changes(conn, POSTGRES, team_id=TEAM, request_id="req_pg_a", person_id=ALICE)
+    assert len(items) == 1 and items[0].record == rec
+
+    # Trigger conflict & save_review on PG.
+    planned_a = PlannedChange(
+        rec,
+        ChangeType.CHANGE,
+        label="PG Sched",
+        fields=frozenset({"instruction"}),
+        current={"instruction": "B"},
+        planned={"instruction": "A"},
+        current_version="v2",
+    )
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        with pytest.raises(ChangeRefused) as err:
+            check_change(conn, POSTGRES, team_id=TEAM, writer=_req_writer("req_pg_a"), change=planned_a, now=NOW)
+        review = err.value.review
+        conn.rollback()
+    assert review is not None
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        save_review(conn, POSTGRES, review)
+        conn.commit()
+
+    cases.open_review(
+        team_id=TEAM,
+        case_id=review.case_id,
+        review_request_id="cr_pg_1",
+        question="Use A?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_pg_a",
+        requester_agent_id="agent_pg_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    barrier = threading.Barrier(2)
+
+    def _race(choice: str) -> bool:
+        barrier.wait()
+        _rec, won = cases.record_decision(
+            team_id=TEAM, review_request_id="cr_pg_1", choice=choice, decided_by=ALICE, note="", now=NOW
+        )
+        return won
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_race, "use_change")
+        f2 = pool.submit(_race, "keep_current")
+        assert sorted([f1.result(), f2.result()]) == [False, True]
+
+    # Force a clean approved case for FOR UPDATE single-use consumption on PG.
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        conn.execute(
+            "UPDATE change_cases SET state='used', decision='use_change', used_at_utc='' WHERE team_id=%s AND case_id=%s",
+            (TEAM, review.case_id),
+        )
+        conn.commit()
+    with connect_postgres(dsn) as conn:
+        conn.begin_write()
+        check_change(conn, POSTGRES, team_id=TEAM, writer=_req_writer("req_pg_a"), change=planned_a, now=NOW)
+        conn.commit()
+    assert bool(cases.get_case(TEAM, review.case_id).used_at_utc)  # type: ignore[union-attr]

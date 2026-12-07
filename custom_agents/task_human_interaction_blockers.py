@@ -48,11 +48,16 @@ from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RE
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
     ACCESS_REQUEST_INTERRUPT_KIND,
+    CHANGE_REVIEW_INTERRUPT_KIND,
+    CHANGE_REVIEW_REQUEST_ID_KEY,
     access_interrupt_request_ids,
+    change_review_interrupt_request_id,
 )
 
 # A task blocked on a wait records the same kind as its interrupt.
 ACCESS_REQUEST_BLOCKER = ACCESS_REQUEST_INTERRUPT_KIND
+CHANGE_REVIEW_BLOCKER = CHANGE_REVIEW_INTERRUPT_KIND
+CHANGE_REVIEW_DECISION_RESPONSE_KIND = "change_review_decision"
 SETUP_RUN_BLOCKER = TOOL_SETUP_RUN_KIND
 TIMED_WAIT_BLOCKER = TIMED_WAIT_KIND
 # Waits trusted code ends in this process, mapped to the record field that
@@ -72,6 +77,7 @@ ANSWER_HELD_BY_KEY = "answer_held_by"
 # custom_agents.manager_control_runtime (ARC-6).
 PAUSE_BLOCKER_FALLBACK = "Waiting for operator guidance."
 ACCESS_REQUESTS_BLOCKER = "Waiting for a person to decide access request(s) in the Inbox: {ids}."
+CHANGE_REVIEW_BLOCKER_TEXT = "Waiting for the person to decide a change review in the Inbox: {case_id}."
 REQUIRED_INPUT_BLOCKER = "Waiting for required input."
 WAITING_BLOCKER = "Waiting for delegated work or required input."
 
@@ -88,6 +94,23 @@ def blocker_request_ids(blocker: dict[str, Any]) -> list[str]:
     if str(blocker.get("kind") or "") != ACCESS_REQUEST_BLOCKER:
         return []
     return access_interrupt_request_ids(blocker)
+
+
+def blocker_change_review_request_id(blocker: Mapping[str, Any] | None) -> str:
+    """The wire review request id a ``change_review`` blocker waits on, or empty string."""
+
+    if not blocker or str(blocker.get("kind") or "") != CHANGE_REVIEW_BLOCKER:
+        return ""
+    return change_review_interrupt_request_id(dict(blocker))
+
+
+def is_change_review_blocker(blocker: Mapping[str, Any] | None, request_id: str | None = None) -> bool:
+    """A ``change_review`` record; with ``request_id``, only the one for that review request."""
+
+    rid = blocker_change_review_request_id(blocker)
+    if not rid:
+        return False
+    return request_id is None or rid == request_id
 
 
 def is_wait_blocker(blocker: Mapping[str, Any] | None, kind: str, wait_id: str | None = None) -> bool:
@@ -154,10 +177,22 @@ def clear_stale_access_blocker(
     host: TaskHumanInteractionBlockerHost,
     task_id: str,
 ) -> bool:
-    """Clear ``task_id``'s blocker only when it is an ``ACCESS_REQUEST_BLOCKER`` (ARC-6)."""
+    """Clear ``task_id``'s blocker only when it is an ``ACCESS_REQUEST_BLOCKER`` or ``CHANGE_REVIEW_BLOCKER`` (ARC-6)."""
 
     blocker = host.task_state.human_interaction_blockers.get(task_id)
-    if blocker and blocker.get("kind") == ACCESS_REQUEST_BLOCKER:
+    if blocker and blocker.get("kind") in (ACCESS_REQUEST_BLOCKER, CHANGE_REVIEW_BLOCKER):
+        return clear_human_interaction_blocker(host, task_id)
+    return False
+
+
+def clear_stale_change_review_blocker(
+    host: TaskHumanInteractionBlockerHost,
+    task_id: str,
+) -> bool:
+    """Clear ``task_id``'s blocker only when it is a ``CHANGE_REVIEW_BLOCKER``."""
+
+    blocker = host.task_state.human_interaction_blockers.get(task_id)
+    if blocker and blocker.get("kind") == CHANGE_REVIEW_BLOCKER:
         return clear_human_interaction_blocker(host, task_id)
     return False
 
@@ -252,6 +287,13 @@ def _answers(blocker: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
     if kind == ACCESS_REQUEST_BLOCKER:
         request_id = response.get(ACCESS_REQUEST_ID_KEY)
         return bool(request_id) and str(request_id) in blocker_request_ids(dict(blocker))
+    if kind == CHANGE_REVIEW_BLOCKER:
+        review_id = str(response.get(CHANGE_REVIEW_REQUEST_ID_KEY) or "").strip()
+        return (
+            response.get("kind") == CHANGE_REVIEW_DECISION_RESPONSE_KIND
+            and bool(review_id)
+            and review_id == blocker_change_review_request_id(blocker)
+        )
     if kind == SETUP_RUN_BLOCKER:
         return response.get("kind") == TOOL_SETUP_RUN_RESPONSE_KIND and response.get("run_id") == blocker.get("run_id")
     return False

@@ -5483,6 +5483,59 @@ class AgentProtocol1WorkBridge:
         finally:
             self._pending_access_request_events.pop(validated["request_id"], None)
 
+    async def send_change_review_request(
+        self,
+        *,
+        request_id: str,
+        task_id: str,
+        case_id: str,
+        question: str,
+        authority: Optional[Mapping[str, Any]] = None,
+        wait_timeout_seconds: float = 5.0,
+    ) -> Optional[dict[str, Any]]:
+        """Send a signed durable ``access.request`` (``what.type == "change_review"``) and wait boundedly for ``access.decision``."""
+
+        identity = self._identity_provider()
+        body: dict[str, Any] = {
+            "request_id": str(request_id).strip(),
+            "task_id": str(task_id).strip(),
+            "what": {
+                "type": "change_review",
+                "case_id": str(case_id).strip(),
+                "question": str(question or "").strip(),
+            },
+        }
+        adapter, _ = body_model("access.request")
+        validated = cast(dict[str, Any], adapter.validate_python(body).model_dump(mode="json", exclude_none=True))
+
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        result_box: list[dict[str, Any]] = []
+        self._pending_access_request_events[validated["request_id"]] = (loop, event, result_box)
+        try:
+            await self._enqueue_and_publish_checked(
+                kind="access.request",
+                team=self.team_id,
+                body=validated,
+                audience={
+                    "installation": identity.certificate.installation,
+                    "team": self.team_id,
+                    "target": "team_services",
+                    "id": self.team_id,
+                },
+                agent=self.agent_id,
+                authority=dict(authority) if isinstance(authority, Mapping) else None,
+                correlation={"request_id": validated["request_id"], "task_id": validated["task_id"]},
+            )
+            timeout = max(0.05, float(wait_timeout_seconds))
+            try:
+                await asyncio.wait_for(event.wait(), timeout=timeout)
+            except asyncio.TimeoutError:
+                return None
+            return result_box[0] if result_box else None
+        finally:
+            self._pending_access_request_events.pop(validated["request_id"], None)
+
     async def send_access_withdraw(
         self,
         *,

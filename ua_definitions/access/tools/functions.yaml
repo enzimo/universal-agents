@@ -658,6 +658,18 @@ tools:
       revoke_access: write
       withdraw_access_request: write
 
+  # Asking the person the request works for to decide a record change conflict
+  # or repeated-conflict case (Phase 4 Step 7 R2). Standard for every role
+  # (agent_runtime); kept in the index rather than always_shown so core tool
+  # budgets stay unchanged.
+  - tool_id: fn:change_review
+    provider: change_review
+    display_name: Asking about record changes
+    description: Ask the person this request works for to decide when another writer changed a stored record while this request worked on it.
+    tool_sets: [agent_runtime]
+    functions:
+      ask_about_change: {level: write, pauses_task: true}
+
   # Searching the catalog, inspecting tool inputs, adding tools that load on
   # request (on_request below) to the agent's tool list for its task, and
   # invoking an indexed function in one step (call_tool). find_tools,

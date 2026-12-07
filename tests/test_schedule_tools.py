@@ -146,6 +146,16 @@ class _FakeAgent:
                 ),
             ),
         )
+        if canonical_user_id and meta.gateway_context and meta.gateway_context.task_context is not None:
+            from storage.change_ledger import ChangeRequestStore
+
+            ChangeRequestStore(self.task_manager.storage_settings).open(
+                team_id="team_1",
+                request_id=meta.gateway_context.task_context.bound_to.request_id,
+                person_id=canonical_user_id,
+                now=datetime.now(timezone.utc),
+                root_task_id="task_current",
+            )
         # The tool calls below are the person's request's own turn.
         self.test_task_id = "task_current"
         self._schedule_store = ScheduleStore(db_path=db_path)

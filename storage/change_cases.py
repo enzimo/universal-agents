@@ -458,21 +458,31 @@ class ChangeCaseStore:
             conn.commit()
         return moved
 
-    def withdraw_reviews_for_task(self, team_id: str, task_id: str, *, now: datetime) -> list[ChangeCaseRecord]:
-        """Withdraw all open ``asked`` reviews owned by a terminal task."""
+    def withdraw_reviews_for_task(
+        self,
+        team_id: str,
+        task_id: str,
+        *,
+        now: datetime,
+        expected_requester_agent_id: str | None = None,
+        by: str = "task_ended",
+    ) -> list[ChangeCaseRecord]:
+        """Withdraw open ``asked`` reviews owned by a terminal task (optionally guarded by holder agent id)."""
 
         if not team_id or not task_id:
             return []
         p = self._dialect.bind
         at = now.isoformat()
+        where = f"team_id={p} AND task_id={p} AND state={p}"
+        params: list[Any] = [team_id, task_id, CaseState.ASKED.value]
+        if expected_requester_agent_id is not None:
+            where += f" AND requester_agent_id={p}"
+            params.append(expected_requester_agent_id)
         with self._connect() as conn:
             conn.begin_write()
             rows = conn.execute(
-                f"""
-                SELECT {_CASE_SELECT_COLUMNS} FROM change_cases
-                WHERE team_id={p} AND task_id={p} AND state={p}
-                """,
-                (team_id, task_id, CaseState.ASKED.value),
+                f"SELECT {_CASE_SELECT_COLUMNS} FROM change_cases WHERE {where}",
+                tuple(params),
             ).fetchall()
             if not rows:
                 conn.commit()
@@ -480,10 +490,10 @@ class ChangeCaseStore:
             conn.execute(
                 f"""
                 UPDATE change_cases
-                SET state={p}, decision='withdrawn', decided_at_utc={p}, updated_at_utc={p}
-                WHERE team_id={p} AND task_id={p} AND state={p}
+                SET state={p}, decision='withdrawn', decided_at_utc={p}, decision_note={p}, updated_at_utc={p}
+                WHERE {where}
                 """,
-                (CaseState.WITHDRAWN.value, at, at, team_id, task_id, CaseState.ASKED.value),
+                (CaseState.WITHDRAWN.value, at, by, at, *params),
             )
             conn.commit()
         return [_row_to_case(row) for row in rows]

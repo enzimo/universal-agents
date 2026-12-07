@@ -841,50 +841,26 @@ def _planned_digest_for(change: PlannedChange) -> str:
     return planned_values_digest(_stored_fields(change), values)
 
 
-def _version_drift_only_own_disjoint_saves(
-    conn: Any,
-    dialect: SqlDialect,
-    *,
-    team_id: str,
-    writer: ChangeWriter,
-    record: RecordRef,
-    shown_position: int,
-    expected_fields: set[str],
-    current_version: str,
-) -> bool:
-    """True iff every change after ``shown_position`` is this request's own checked disjoint save ending at ``current_version`` (C11)."""
+def _version_shown_for(change: PlannedChange) -> str:
+    """Field-scoped current-state digest for ``change`` (C02, C11, C16).
 
-    if ALL_FIELDS in expected_fields:
-        return False
-    p = dialect.bind
-    rows = conn.execute(
-        f"""
-        SELECT writer_kind, request_id, change_type, changed_fields, checked, version
-        FROM change_ledger
-        WHERE team_id={p} AND record_kind={p} AND record_key={p} AND position > {p}
-        ORDER BY position ASC
-        """,
-        (team_id, record.kind.value, record.key, shown_position),
-    ).fetchall()
-    if not rows:
-        return False
-    latest_version = ""
-    for row in rows:
-        w_kind = str(row[0])
-        req_id = str(row[1])
-        c_type = str(row[2])
-        c_fields = set(json.loads(str(row[3] or "[]")))
-        checked = int(row[4])
-        latest_version = str(row[5] or "")
-        if c_type == ChangeType.APPEND.value:
-            continue
-        if w_kind != writer.kind.value or req_id != writer.request_id or checked != 1:
-            return False
-        if c_type != ChangeType.CHANGE.value or ALL_FIELDS in c_fields:
-            return False
-        if not c_fields.isdisjoint(expected_fields):
-            return False
-    return bool(latest_version) and latest_version == current_version
+    Requires a non-empty ``change.current_version`` (C02 fail-closed). When a
+    change targets specific fields and provides ``change.current``, binds only
+    the current values of those fields so unrelated runtime upkeep (schedule
+    advances, Objective task reviews) and the request's own disjoint field
+    saves never void an approved ``use_change``, while any change (including
+    system/unchecked writes) to the approved fields fails closed. Whole-record
+    changes (``*``) use ``change.current_version`` verbatim.
+    """
+
+    base_version = str(change.current_version or "").strip()
+    if not base_version:
+        return ""
+    fields = _stored_fields(change)
+    if fields and ALL_FIELDS not in fields and change.current:
+        scoped = {name: str(change.current.get(name, "")) for name in sorted(fields)}
+        return planned_values_digest(fields, scoped)
+    return base_version
 
 
 def _consume_use_change_approval(
@@ -897,7 +873,7 @@ def _consume_use_change_approval(
     others: list[_CountedChange],
     now: datetime,
 ) -> bool:
-    """Consume a single-use ``use_change`` decision if it is the newest person decision and version/digest match (C02, C09, C11)."""
+    """Consume a single-use ``use_change`` decision if it is the newest person decision and version/digest match (C02, C09, C11, C16)."""
 
     lock = " FOR UPDATE" if dialect is POSTGRES else ""
     _set_lock_timeout(conn, dialect)
@@ -930,7 +906,7 @@ def _consume_use_change_approval(
     latest_other_pos = others[-1].position if others else 0
     if latest_other_pos > shown_position:
         return False
-    current_version = str(change.current_version or "").strip()
+    current_version = _version_shown_for(change)
     if not version_shown or not current_version:
         logger.warning(
             "Refused use_change approval because version_shown or current_version is empty. "
@@ -941,16 +917,7 @@ def _consume_use_change_approval(
             case_id,
         )
         return False
-    version_ok = version_shown == current_version or _version_drift_only_own_disjoint_saves(
-        conn,
-        dialect,
-        team_id=team_id,
-        writer=writer,
-        record=record,
-        shown_position=shown_position,
-        expected_fields=expected_fields,
-        current_version=current_version,
-    )
+    version_ok = version_shown == current_version
     actual_fields = set(_stored_fields(change))
     actual_digest = _planned_digest_for(change)
     if not version_ok or actual_fields != expected_fields or actual_digest != expected_digest:
@@ -1280,10 +1247,20 @@ class ChangeRequestStore:
     def _connect(self) -> Any:
         return connect_sqlite(self._target) if self._dialect is SQLITE else connect_postgres(self._target)
 
-    def open(self, *, team_id: str, request_id: str, person_id: str, now: datetime) -> int:
+    def open(
+        self, *, team_id: str, request_id: str, person_id: str, now: datetime, root_task_id: str = ""
+    ) -> int:
         with self._connect() as conn:
             conn.begin_write()
-            start = open_request(conn, self._dialect, team_id=team_id, request_id=request_id, person_id=person_id, now=now)
+            start = open_request(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                request_id=request_id,
+                person_id=person_id,
+                now=now,
+                root_task_id=root_task_id,
+            )
             conn.commit()
         return start
 
@@ -1736,7 +1713,7 @@ def _pending_review_for(
         shown_position=shown_position,
         case_id=case_id,
         at=now,
-        version_shown=str(change.current_version or "").strip(),
+        version_shown=_version_shown_for(change),
         planned_fields=tuple(_stored_fields(change)),
         planned_digest=_planned_digest_for(change),
         record_label=_record_label(change),

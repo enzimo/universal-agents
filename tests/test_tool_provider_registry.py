@@ -43,8 +43,8 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # withdraw_access_request (fn:access) in Phase 4 Step 4,
     # decide_steering + set_intent (fn:steering) in Phase 4 Step 5, and
     # record_task_assumption (fn:work_ledger) + decide_late_work + reassign_subtask_custody
-    # (fn:custody) in Phase 4 Step 6.
-    assert len(ALL_PROVIDER_TOOLS) == 192
+    # (fn:custody) in Phase 4 Step 6, and ask_about_change (fn:change_review) in Phase 4 Step 7.
+    assert len(ALL_PROVIDER_TOOLS) == 193
 
 
 def test_provider_rejects_module_with_multiple_operations():

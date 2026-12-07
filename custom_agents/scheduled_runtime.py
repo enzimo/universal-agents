@@ -53,6 +53,7 @@ from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS, obse
 from custom_agents.storage_usage_runtime import keep_storage_usage_measured
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.access_request_runtime import resume_decided_access_waits
+from custom_agents.change_review_runtime import resume_decided_change_reviews
 from custom_agents.task_terminalization_runtime import (
     finish_unarchived_terminal_tasks,
     seconds_until_next_terminalization_retry,
@@ -1988,6 +1989,13 @@ async def _scheduler_pass(
     except Exception:
         agent._logger.exception(
             "Could not check for decided access requests. event=access_decision_check_failed agent_id=%s",
+            agent.id,
+        )
+    try:
+        await resume_decided_change_reviews(agent)
+    except Exception:
+        agent._logger.exception(
+            "Could not check for decided change reviews. event=change_review_decision_check_failed agent_id=%s",
             agent.id,
         )
     # A task whose set_up_tools run ended without resuming it (a lost wake-up,

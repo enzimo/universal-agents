@@ -576,6 +576,23 @@ def access_interrupt_request_ids(reason: object) -> list[str]:
     return listed or ([single] if single else [])
 
 
+# A task paused by ask_about_change waits in its own process for the person's
+# decision on a change review (Phase 4 Step 7 R2); never sent as a task.question.
+CHANGE_REVIEW_INTERRUPT_KIND = "change_review"
+CHANGE_REVIEW_REQUEST_ID_KEY = "change_review_request_id"
+CHANGE_REVIEW_CASE_ID_KEY = "change_review_case_id"
+
+
+def change_review_interrupt_request_id(reason: object) -> str:
+    """The change-review wire request id a change-review interrupt reason (or task blocker) waits on."""
+
+    if not isinstance(reason, dict):
+        return ""
+    if str(reason.get("kind") or "") != CHANGE_REVIEW_INTERRUPT_KIND:
+        return ""
+    return str(reason.get(CHANGE_REVIEW_REQUEST_ID_KEY) or "").strip()
+
+
 class TaskSteeringInterruptRecord(BaseModel):
     """One pending Strands interrupt that requires requester input."""
 

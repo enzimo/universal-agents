@@ -177,16 +177,12 @@ class DefaultContextEngine:
         self._team_view_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
             OrderedDict()
         )
-        # R1d: Cache the turn-start changed-records line per turn so provider-overflow retries
-        # reuse the exact line rendered on attempt 0 instead of losing it after noticed_position advances.
-        self._changed_records_retry_lock = threading.Lock()
-        self._changed_records_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
-            OrderedDict()
-        )
-        # C01 + C33: Retry-safe per-assembly WorkLedger digest cursor commits keyed by unique
+        # C01 + C33 + C18: Retry-safe per-assembly cursor commits keyed by unique
         # assembly_token (never id(assembly), which can be reused after CancelledError GC).
+        # Both WorkLedger and R1d changed-records cursors advance only in post_invocation(error=None).
         self._ledger_commit_lock = threading.Lock()
         self._pending_ledger_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
+        self._pending_changed_records_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
 
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
@@ -291,30 +287,17 @@ class DefaultContextEngine:
             source="instance_delivery_context.build_instance_delivery_context",
         )
 
-        turn_retry_key = (
-            request.execution_task_id,
-            getattr(request.incoming_header, "message_id", None),
-            getattr(request.incoming_meta, "correlation_id", None),
-        )
-        has_turn_retry_key = any(part is not None for part in turn_retry_key)
         changed_records_commit: Optional[Callable[[], None]] = None
-        changed_records_text = ""
         if "changed_records_context" not in degraded_sections:
-            cached_changed_records: Optional[str] = None
-            if int(request.recovery_attempt or 0) > 0 and has_turn_retry_key:
-                with self._changed_records_retry_lock:
-                    cached_changed_records = self._changed_records_retry_cache.get(turn_retry_key)
-            if cached_changed_records is not None:
-                changed_records_text = cached_changed_records
-            else:
-                raw_changed_records = self.adapters.build_changed_records_context(request.identity_meta)
-                if isinstance(raw_changed_records, str):
-                    changed_records_text = raw_changed_records
-                elif raw_changed_records is not None:
-                    changed_records_text = str(getattr(raw_changed_records, "text", "") or "")
-                    maybe_cr_commit = getattr(raw_changed_records, "commit", None)
-                    if callable(maybe_cr_commit):
-                        changed_records_commit = maybe_cr_commit
+            raw_changed_records = self.adapters.build_changed_records_context(request.identity_meta)
+            changed_records_text = ""
+            if isinstance(raw_changed_records, str):
+                changed_records_text = raw_changed_records
+            elif raw_changed_records is not None:
+                changed_records_text = str(getattr(raw_changed_records, "text", "") or "")
+                maybe_cr_commit = getattr(raw_changed_records, "commit", None)
+                if callable(maybe_cr_commit):
+                    changed_records_commit = maybe_cr_commit
             if changed_records_text:
                 self._append_prompt_section(
                     sections,
@@ -722,19 +705,15 @@ class DefaultContextEngine:
                 self._team_view_retry_cache.move_to_end(team_view_turn_key)
                 while len(self._team_view_retry_cache) > 64:
                     self._team_view_retry_cache.popitem(last=False)
-        if changed_records_commit is not None:
-            changed_records_commit()
-        if "changed_records_context" not in degraded_sections and changed_records_text and has_turn_retry_key:
-            with self._changed_records_retry_lock:
-                self._changed_records_retry_cache[turn_retry_key] = changed_records_text
-                self._changed_records_retry_cache.move_to_end(turn_retry_key)
-                while len(self._changed_records_retry_cache) > 64:
-                    self._changed_records_retry_cache.popitem(last=False)
         with self._ledger_commit_lock:
             self._pending_ledger_commits[assembly_token] = work_ledger_commit
             self._pending_ledger_commits.move_to_end(assembly_token)
             while len(self._pending_ledger_commits) > 64:
                 self._pending_ledger_commits.popitem(last=False)
+            self._pending_changed_records_commits[assembly_token] = changed_records_commit
+            self._pending_changed_records_commits.move_to_end(assembly_token)
+            while len(self._pending_changed_records_commits) > 64:
+                self._pending_changed_records_commits.popitem(last=False)
         return assembly
 
     def compact(
@@ -780,6 +759,7 @@ class DefaultContextEngine:
         token = getattr(assembly, "assembly_token", "") or ""
         with self._ledger_commit_lock:
             pending_commit = self._pending_ledger_commits.pop(token, None) if token else None
+            pending_changed_records = self._pending_changed_records_commits.pop(token, None) if token else None
         if pending_commit is not None and kwargs.get("error") is None:
             try:
                 pending_commit()
@@ -787,6 +767,16 @@ class DefaultContextEngine:
                 self.logger.warning(
                     "[%s] Failed to advance WorkLedger digest cursor after turn completion. "
                     "event=work_ledger_digest_cursor_commit_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+        if pending_changed_records is not None and kwargs.get("error") is None:
+            try:
+                pending_changed_records()
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to advance changed-records noticed cursor after turn completion. "
+                    "event=changed_records_cursor_commit_failed error=%s",
                     self.agent_id,
                     exc,
                 )
