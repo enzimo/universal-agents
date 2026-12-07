@@ -2354,17 +2354,6 @@ class TeamCustodyRepository:
                     if build_confirmed_extra_outbox is not None
                     else ()
                 )
-                # C41: Consume any pending pool-reassignment checkpoint once delivered to the
-                # claiming holder so later handbacks or re-claims never replay a stale checkpoint.
-                if updated.from_checkpoint is not None:
-                    conn.execute(
-                        f"UPDATE {TEAM_CUSTODY_TABLE} SET from_checkpoint_json = NULL "
-                        f"WHERE team_id = {p} AND task_id = {p}",
-                        (team_id, task_id),
-                    )
-                    refreshed = self._select_one(conn, team_id, task_id)
-                    assert refreshed is not None
-                    updated = refreshed
                 # C34: Atomically deliver any deferred lead access withdrawals once a new holder claims task_id.
                 if build_pending_withdrawal_outbox is not None:
                     pending_rows = conn.execute(
@@ -3496,6 +3485,10 @@ class TeamCustodyRepository:
                 conn.commit()
                 return CustodyTransitionResult(True, updated, outbox_entry, status)
 
+            # C42: Clear from_checkpoint_json only once a holder actually started work from it
+            # (disposition != 'not_started'); a not_started handback (including an F12 early-queued
+            # timeout handback before any claim) preserves the pending checkpoint for the next claimant.
+            next_from_checkpoint_json = row.from_checkpoint_json if disposition == "not_started" else None
             conn.execute(
                 f"""UPDATE {TEAM_CUSTODY_TABLE}
                     SET state = {p},
@@ -3508,7 +3501,7 @@ class TeamCustodyRepository:
                         holder_agent_type = NULL,
                         holder_session_id = NULL,
                         custody_window_json = NULL,
-                        from_checkpoint_json = NULL,
+                        from_checkpoint_json = {p},
                         team_view_sequence = team_view_sequence + 1,
                         team_view_dirty = 1,
                         updated_at = {p}
@@ -3518,6 +3511,7 @@ class TeamCustodyRepository:
                     prior_holder,
                     normalized_handback_id,
                     next_custody_token,
+                    next_from_checkpoint_json,
                     now_text,
                     team_id,
                     task_id,
