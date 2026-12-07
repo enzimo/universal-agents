@@ -78,7 +78,8 @@ from custom_transport.protocol1.knowledge_blobs import (
     KnowledgeBlobUnavailable,
     decode_text_content,
 )
-from storage.change_ledger import ChangeRefused, work_writer
+from storage.change_cases import ChangeCaseStore
+from storage.change_ledger import ChangeRefused, ChangeWriter, ChangeWriterKind, work_writer
 from storage.operation_outcomes import CommandOutcome
 from storage.schedule_changes import ScheduleWriter
 from storage.runtime_state_repository import RuntimeStateRepository, create_runtime_state_repository
@@ -180,6 +181,7 @@ class ScheduleOperations:
                 else None
             )
         )
+        self._case_store = ChangeCaseStore(storage_settings) if storage_settings is not None else None
 
     def set_on_fixed_message_changed(self, callback: Optional[Callable[[], None]]) -> None:
         """Register a wake callback triggered when a ``fixed_message`` schedule is installed or resumed (C34)."""
@@ -1090,51 +1092,107 @@ class ScheduleOperations:
         )
         return replies[-1]
 
+    def _resolve_permit_run_request_id(
+        self, actor: InstallActorCheck, person: CommandPerson
+    ) -> tuple[Optional[str], int]:
+        """Resolve the unique admitted ``change_requests.request_id`` for a permit-backed scheduled run (C39).
+
+        Locally claimed permit-backed runs (worker occurrences and in-process lead runs) do not have a
+        ``team_services_task_custody`` row, and even custody-backed runs store the run's ledger admission
+        under ``schedule_run.context_id`` keyed by ``root_task_id = task.task_id``. Gather active task ids
+        from worker occurrences, local runtime state, and ``schedule_run`` custody rows, then map each via
+        ``ChangeCaseStore.find_request_id_for_root_task``.
+        """
+
+        schedule_id = str(actor.permit_schedule_id or "").strip()
+        agent_id = str(actor.agent_id or "").strip()
+        if not schedule_id or not agent_id or self._case_store is None:
+            return None, 0
+
+        candidate_task_ids: set[str] = set()
+        for occ in self._store.worker_records.unfinished_occurrences(schedule_id, person.team_id):
+            if occ.agent_id != agent_id:
+                continue
+            if occ.owner_canonical_user_id and occ.owner_canonical_user_id != person.person_id:
+                continue
+            if occ.task_id:
+                candidate_task_ids.add(str(occ.task_id))
+
+        if self._runtime_state_repository is not None:
+            for tid in self._runtime_state_repository.local_scheduled_run_task_ids(
+                person.team_id,
+                agent_id,
+                schedule_id=schedule_id,
+            ):
+                if tid:
+                    candidate_task_ids.add(str(tid))
+
+        if self._custody_repository is not None:
+            for row in self._custody_repository.open_schedule_tasks(
+                person.team_id,
+                agent_id,
+                schedule_id,
+                person_ref=actor.person_ref,
+                limit=10,
+            ):
+                if row.origin != "schedule_run":
+                    continue
+                if row.root_task_id:
+                    candidate_task_ids.add(str(row.root_task_id))
+                if row.task_id:
+                    candidate_task_ids.add(str(row.task_id))
+
+        admitted_request_ids: set[str] = set()
+        for tid in candidate_task_ids:
+            req_id = self._case_store.find_request_id_for_root_task(person.team_id, tid, person.person_id)
+            if req_id:
+                admitted_request_ids.add(req_id)
+
+        if len(admitted_request_ids) == 1:
+            return next(iter(admitted_request_ids)), 1
+        return None, len(admitted_request_ids)
+
     def _agent_install_writer(self, actor: InstallActorCheck, person: CommandPerson) -> ScheduleWriter:
-        """Build the change-ledger writer for an agent-initiated ``schedules.install`` (F10, C35)."""
+        """Build the change-ledger writer for an agent-initiated ``schedules.install`` (F10, C35, C39)."""
 
         if actor.permit_schedule_id:
-            # Resolve the single open custody row for this scheduled run so permit-backed
-            # installs are checked under the run's admitted request_id (C01, C35).
-            rows = (
-                self._custody_repository.open_schedule_tasks(
+            resolved_request_id, match_count = self._resolve_permit_run_request_id(actor, person)
+            if resolved_request_id is not None:
+                return ScheduleWriter(
                     person.team_id,
-                    str(actor.agent_id or ""),
-                    actor.permit_schedule_id,
-                    person_ref=actor.person_ref,
-                    limit=2,
+                    work_writer(
+                        person_id=person.person_id,
+                        request_id=resolved_request_id,
+                        checked=self._request_conflict_checks,
+                        scheduled=True,
+                    ),
                 )
-                if self._custody_repository is not None and actor.agent_id
-                else []
-            )
-            req_ids = {
-                str(row.request_id or "").strip()
-                for row in rows
-                if str(row.request_id or "").strip()
-            }
-            if len(req_ids) != 1:
-                self._logger.warning(
-                    "Could not resolve a unique admitted scheduled run for permit-backed schedules.install; refusing. "
-                    "event=team_schedule_install_permit_run_unresolved team=%s agent=%s schedule_id=%s matches=%d",
+            if not self._request_conflict_checks:
+                self._logger.info(
+                    "Allowing permit-backed schedules.install without conflict checks because "
+                    "agent.request_conflict_checks is disabled. "
+                    "event=team_schedule_install_permit_checks_disabled team=%s agent=%s schedule_id=%s matches=%d",
                     person.team_id,
                     actor.agent_id or "-",
                     actor.permit_schedule_id,
-                    len(req_ids),
+                    match_count,
                 )
-                raise ChangeRefused(
-                    ChangeRefusal.REQUEST_CLOSED,
-                    "The scheduled run for this schedule permit is not open or could not be uniquely identified.",
-                    details={"request_state": "closed"},
+                return ScheduleWriter(
+                    person.team_id,
+                    ChangeWriter(ChangeWriterKind.SCHEDULED, person_id=person.person_id, checked=False),
                 )
-            resolved_request_id = next(iter(req_ids))
-            return ScheduleWriter(
+            self._logger.warning(
+                "Could not resolve a unique admitted scheduled run for permit-backed schedules.install; refusing. "
+                "event=team_schedule_install_permit_run_unresolved team=%s agent=%s schedule_id=%s matches=%d",
                 person.team_id,
-                work_writer(
-                    person_id=person.person_id,
-                    request_id=resolved_request_id,
-                    checked=self._request_conflict_checks,
-                    scheduled=True,
-                ),
+                actor.agent_id or "-",
+                actor.permit_schedule_id,
+                match_count,
+            )
+            raise ChangeRefused(
+                ChangeRefusal.REQUEST_CLOSED,
+                "The scheduled run for this schedule permit is not open or could not be uniquely identified.",
+                details={"request_state": "closed"},
             )
         request_id = str(actor.bound_request_id or "").strip()
         is_scheduled = bool(actor.source_schedule_id)

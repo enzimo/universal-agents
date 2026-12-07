@@ -661,6 +661,18 @@ def test_permit_backed_scheduled_run_creates_unvouched_schedule(tmp_path: Path, 
         conversation_id="conversation_id_sched",
         started_at_utc=now,
     )
+    from tests.scheduled_run_support import seed_test_permit_run
+
+    seed_test_permit_run(
+        agent._schedule_store,
+        team_id="team_1",
+        schedule_id=src_id,
+        task_id="task_run_c28",
+        request_id="schedule_run_c28",
+        agent_id=agent.id,
+        person_id="usr_sched_a",
+        now=now,
+    )
 
     child = tool_json(create_scheduled_job(instruction="Follow up next week", delay_seconds=600))
     assert "schedule_id" in child

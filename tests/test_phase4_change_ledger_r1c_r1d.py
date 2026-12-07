@@ -3023,10 +3023,10 @@ async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_l
 
 
 @pytest.mark.asyncio
-async def test_c35_permit_backed_schedule_install_checked_and_unresolved_refused(
+async def test_c35_c39_permit_backed_schedule_install_real_occurrence_local_run_and_checks_off(
     tmp_path: Path, monkeypatch: Any, caplog: Any
 ) -> None:
-    """C35: Permit-backed schedules.install resolves the run's admitted request_id from custody, refuses on person concurrent edit, and refuses with log when custody is unresolved."""
+    """C35 + C39: Locally claimed permit-backed runs (no custody row) resolve context_id from worker_records occurrence or local runtime state via ChangeCaseStore, refuse unresolved when checks are on, and succeed unchecked when checks are off."""
 
     import logging
     from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
@@ -3040,13 +3040,18 @@ async def test_c35_permit_backed_schedule_install_checked_and_unresolved_refused
         broker_scheduler_identity,
         forget_task_context_keys,
     )
-    from tests.scheduled_run_support import _verified_team_frame, bind_test_scheduler, seed_test_task_custody
+    from tests.scheduled_run_support import (
+        _verified_team_frame,
+        bind_test_scheduler,
+        seed_test_permit_run,
+        seed_test_task_custody,
+    )
 
     forget_task_context_keys()
     try:
         people_store = broker_people_store()
         people_store.register(TEAM, ALICE, roles=("member",))
-        settings = _sqlite_settings(tmp_path, "c35_permit.db")
+        settings = _sqlite_settings(tmp_path, "c35_c39_permit.db")
         sched_store = ScheduleStore(storage_settings=settings)
         bound = bind_test_scheduler(monkeypatch, store=sched_store, team_id=TEAM, people_store=people_store)
 
@@ -3057,26 +3062,26 @@ async def test_c35_permit_backed_schedule_install_checked_and_unresolved_refused
                 self, data: bytes, owner: Any, *, media_type: str = "", name: str = ""
             ) -> dict[str, Any]:
                 stored_blobs.append((data, owner))
-                return {"sha256": "c35sha", "size": len(data), "media_type": media_type, "name": name}
+                return {"sha256": "c39sha", "size": len(data), "media_type": media_type, "name": name}
 
         bound.schedule_ops._blobs = _FakeBlobs()
         now_live = datetime.now(timezone.utc)
         gw_id = broker_gateway_identity(TEAM)
         sched_id = broker_scheduler_identity(TEAM)
 
-        # 1. Create source schedule and target schedule via gateway-signed root token.
+        # 1. Create source schedule via gateway-signed root token.
         gw_tok = root_task_token(
-            gw_id, team=TEAM, root_task_id="task_c35_gw", request_id="req_c35_gw",
+            gw_id, team=TEAM, root_task_id="task_c39_gw", request_id="req_c39_gw",
             person_ref=broker_person_ref(ALICE), issued=now_live,
         )
         seed_test_task_custody(
             bound.schedule_ops._custody_repository,
-            team_id=TEAM, task_id="task_c35_gw", holder_agent_id="lead_1",
-            person_ref=broker_person_ref(ALICE), request_id="req_c35_gw",
+            team_id=TEAM, task_id="task_c39_gw", holder_agent_id="lead_1",
+            person_ref=broker_person_ref(ALICE), request_id="req_c39_gw",
         )
         base_body = {
-            "request_id": "cmd_c35_src",
-            "schedule_id": "sched_c35_src",
+            "request_id": "cmd_c39_src",
+            "schedule_id": "sched_c39_src",
             "mode": "create",
             "management_class": "user",
             "name": "Source",
@@ -3091,66 +3096,194 @@ async def test_c35_permit_backed_schedule_install_checked_and_unresolved_refused
             )
         )["outcome"] == "ok"
 
-        # 2. Seed a single open scheduled-run custody row for sched_c35_src under admitted req_c35_run_1.
-        seed_test_task_custody(
-            bound.schedule_ops._custody_repository,
-            team_id=TEAM, task_id="task_c35_run_1", holder_agent_id="lead_1",
-            schedule_id="sched_c35_src", person_ref=broker_person_ref(ALICE), request_id="req_c35_run_1",
+        # 2. Seed a locally claimed worker occurrence + change_requests row (context_id, root_task_id=occ.task_id)
+        #    with NO team_services_task_custody row (matching real production local claims!).
+        seed_test_permit_run(
+            sched_store,
+            team_id=TEAM,
+            schedule_id="sched_c39_src",
+            task_id="task_occ_c39_1",
+            request_id="ctx_c39_run_1",
+            agent_id="worker_c39",
+            person_id=ALICE,
+            now=now_live,
         )
-        # Person edits sched_c35_src AFTER the scheduled run started!
-        cur_before_person = sched_store.get_scheduled_message("sched_c35_src")
+        assert (
+            bound.schedule_ops._custody_repository.open_schedule_tasks(
+                TEAM, "worker_c39", "sched_c39_src", person_ref=broker_person_ref(ALICE)
+            )
+            == []
+        )
+
+        # Also save a REAL RuntimeSnapshotV3 for an in-process lead local scheduled run (NO custody row, NO occurrence)
+        # BEFORE the person's edit so save_task_runtime -> record_task_request_state admits schedule_run_c39_lead for real!
+        from custom_messages.contracts.access_v2 import ScheduleRunIdentityV1
+        from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+        from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+        from custom_messages.contracts.task_v1 import Task
+        from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+        from tests.broker_access_support import use_broker_authority_verifier
+
+        permit = schedule_permit_token(
+            sched_id, team=TEAM, schedule_id="sched_c39_src",
+            person_ref=broker_person_ref(ALICE), issued=now_live,
+        )
+        use_broker_authority_verifier()
+        lead_snapshot = RuntimeSnapshotV3(
+            schema_version=3,
+            tasks=[
+                TaskSnapshotRecord(
+                    task_id="task_lead_local_c39",
+                    state=ProgressState.IN_PROGRESS,
+                    task=Task(
+                        task_id="task_lead_local_c39",
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Local lead scheduled run.",
+                    ),
+                    header=MessageHeader(from_agent_id="scheduler"),
+                    meta=MessageMeta(
+                        requester_type=RequesterType.TIMER_REQUESTER,
+                        gateway_context=GatewayContext(
+                            canonical_user_id=ALICE,
+                            scheduled_job_id="sched_c39_src",
+                            schedule_run=ScheduleRunIdentityV1(
+                                permit=permit,
+                                context_id="schedule_run_c39_lead",
+                                started_at_utc=now_live,
+                            ),
+                        ),
+                    ),
+                    owner_person_id=ALICE,
+                )
+            ]
+        )
+        bound.schedule_ops._runtime_state_repository.save_task_runtime(
+            owner_agent_id="lead_local_c39",
+            owner_agent_name="TeamLead",
+            team_id=TEAM,
+            owner_named_agent_type="TeamArchitect",
+            expect_existing=False,
+            runtime_state_json=lead_snapshot.model_dump_json(),
+        )
+
+        # Person edits sched_c39_src AFTER both scheduled runs started!
+        cur_before_person = sched_store.get_scheduled_message("sched_c39_src")
         assert cur_before_person is not None
         cand_person = cur_before_person.model_copy(deep=True)
         cand_person.payload.problem_statement = "Person updated instruction"
         sched_store.update(
             cand_person, base=cur_before_person, change_writer=ScheduleWriter.person(TEAM, ALICE)
         )
-        cur_after_person = sched_store.get_scheduled_message("sched_c35_src")
+        cur_after_person = sched_store.get_scheduled_message("sched_c39_src")
         assert cur_after_person is not None
 
-        # 3. Permit-backed run tries to replace sched_c35_src -> MUST hit change_conflict (NOT overwrite person's edit!)
-        permit = schedule_permit_token(
-            sched_id, team=TEAM, schedule_id="sched_c35_src",
-            person_ref=broker_person_ref(ALICE), issued=now_live,
-        )
+        # 3. Locally claimed permit run tries to replace sched_c39_src -> MUST hit change_conflict
+        #    with BlobOwner.request_id == ctx_c39_run_1 (NOT overwrite person's edit)!
         replace_body = {
             **base_body,
-            "request_id": "cmd_c35_permit_replace",
+            "request_id": "cmd_c39_permit_replace",
             "mode": "replace",
             "seen_version": schedule_record_digest(cur_after_person),
             "action": {"type": "task", "instruction": {"type": "inline", "text": "Permit wants to overwrite."}},
         }
         conflict_reply = await bound.schedule_ops.handle(
-            _verified_team_frame("schedules.install", replace_body, sender_agent="lead_1", authority=permit, team=TEAM)
+            _verified_team_frame(
+                "schedules.install", replace_body, sender_agent="worker_c39", authority=permit, team=TEAM
+            )
         )
         assert conflict_reply["outcome"] == "change_conflict"
         assert conflict_reply["case_id"]
         assert len(stored_blobs) == 1
         assert isinstance(stored_blobs[0][1], BlobOwner)
-        assert stored_blobs[0][1].request_id == "req_c35_run_1"
-        # Person's edit is preserved untouched!
-        still = sched_store.get_scheduled_message("sched_c35_src")
+        assert stored_blobs[0][1].request_id == "ctx_c39_run_1"
+        still = sched_store.get_scheduled_message("sched_c39_src")
         assert still is not None and still.payload.problem_statement == "Person updated instruction"
 
-        # 4. Ambiguous custody (a second concurrent open run for the same schedule on the same agent):
-        #    MUST refuse with request_closed and log event=team_schedule_install_permit_run_unresolved!
-        seed_test_task_custody(
-            bound.schedule_ops._custody_repository,
-            team_id=TEAM, task_id="task_c35_run_2", holder_agent_id="lead_1",
-            schedule_id="sched_c35_src", person_ref=broker_person_ref(ALICE), request_id="req_c35_run_2",
+        # 4. In-process lead local scheduled run (saved via real RuntimeSnapshotV3, NO custody row, NO occurrence)
+        #    also resolves schedule_run_c39_lead (admitted by record_task_request_state) and hits change_conflict!
+        lead_conflict = await bound.schedule_ops.handle(
+            _verified_team_frame(
+                "schedules.install",
+                {**replace_body, "request_id": "cmd_c39_lead_replace"},
+                sender_agent="lead_local_c39",
+                authority=permit,
+                team=TEAM,
+            )
         )
-        ambig_body = {
+        assert lead_conflict["outcome"] == "change_conflict"
+        assert len(stored_blobs) == 2
+        assert stored_blobs[1][1].request_id == "schedule_run_c39_lead"
+
+        # 5. Unresolved permit run (active occurrence with NO admitted change_requests row):
+        #    - When request_conflict_checks is True -> refuses request_closed + logs event=team_schedule_install_permit_run_unresolved
+        #    - When request_conflict_checks is False -> falls back to unchecked scheduled writer + logs event=team_schedule_install_permit_checks_disabled and SUCCEEDS!
+        from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+        from storage.schedule_worker_repository import occurrence_index_columns
+
+        occ_unadmitted = ScheduleOccurrenceV1(
+            occurrence_id="occ_unadmitted_c39",
+            schedule_id="sched_c39_src",
+            due_at=now_live.isoformat(),
+            task_id="task_unadmitted_c39",
+            team_id=TEAM,
+            owner_canonical_user_id=ALICE,
+            named_agent_type="TeamArchitect",
+            execution_digest="test-digest",
+            agent_id="worker_unadmitted",
+            claim_token="claim_unadmitted",
+            state="admitted",
+            created_at_utc=now_live,
+            admitted_at_utc=now_live,
+        )
+        st, da, aa, fa = occurrence_index_columns(occ_unadmitted)
+        with sched_store.worker_records._connect() as conn:
+            conn.execute(
+                "INSERT INTO schedule_occurrences("
+                "occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
+                "state,due_at,admitted_at,finished_at,payload_json"
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    occ_unadmitted.occurrence_id, occ_unadmitted.schedule_id, occ_unadmitted.task_id,
+                    occ_unadmitted.team_id, occ_unadmitted.owner_canonical_user_id, occ_unadmitted.agent_id,
+                    st, da, aa, fa, occ_unadmitted.model_dump_json(),
+                ),
+            )
+            conn.commit()
+        unadmitted_body = {
             **base_body,
-            "request_id": "cmd_c35_ambig",
-            "schedule_id": "sched_c35_ambig",
+            "request_id": "cmd_c39_unadmitted_on",
+            "schedule_id": "sched_c39_unadmitted_on",
             "mode": "create",
         }
         with caplog.at_level(logging.WARNING):
-            ambig_reply = await bound.schedule_ops.handle(
-                _verified_team_frame("schedules.install", ambig_body, sender_agent="lead_1", authority=permit, team=TEAM)
+            refused_on = await bound.schedule_ops.handle(
+                _verified_team_frame(
+                    "schedules.install", unadmitted_body, sender_agent="worker_unadmitted", authority=permit, team=TEAM
+                )
             )
-        assert ambig_reply["outcome"] == "request_closed"
+        assert refused_on["outcome"] == "request_closed"
         assert "event=team_schedule_install_permit_run_unresolved" in caplog.text
+
+        # Now operator turns off agent.request_conflict_checks -> same permit run SUCCEEDS!
+        bound.schedule_ops._request_conflict_checks = False
+        unadmitted_off_body = {
+            **base_body,
+            "request_id": "cmd_c39_unadmitted_off",
+            "schedule_id": "sched_c39_unadmitted_off",
+            "mode": "create",
+        }
+        with caplog.at_level(logging.INFO):
+            ok_off = await bound.schedule_ops.handle(
+                _verified_team_frame(
+                    "schedules.install",
+                    unadmitted_off_body,
+                    sender_agent="worker_unadmitted",
+                    authority=permit,
+                    team=TEAM,
+                )
+            )
+        assert ok_off["outcome"] == "ok"
+        assert "event=team_schedule_install_permit_checks_disabled" in caplog.text
     finally:
         forget_task_context_keys()
 

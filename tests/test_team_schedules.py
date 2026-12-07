@@ -1267,13 +1267,27 @@ async def test_agent_schedules_install_enforces_seen_version_ownership_blobs_and
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
-            from tests.scheduled_run_support import seed_test_task_custody
+            from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+            from tests.scheduled_run_support import seed_test_permit_run, seed_test_task_custody
 
             bound_id = str(token.get("bound_to", {}).get("id") or "")
             bound_req_id = str(token.get("bound_to", {}).get("request_id") or "") or None
             sched_id_tok = token.get("schedule_id")
             raw_person = token.get("person")
-            if bound_id and bound.schedule_ops._custody_repository is not None:
+            if is_schedule_permit_binding(bound_id) and isinstance(sched_id_tok, str) and sched_id_tok:
+                person_rec = people_store.team_person_by_ref(TEAM, str(raw_person)) if raw_person else None
+                if person_rec is not None:
+                    seed_test_permit_run(
+                        store,
+                        team_id=TEAM,
+                        schedule_id=sched_id_tok,
+                        task_id=f"task_permit_{sched_id_tok}",
+                        request_id=f"ctx_permit_{sched_id_tok}",
+                        agent_id="lead_1",
+                        person_id=person_rec.person_id,
+                        now=now,
+                    )
+            elif bound_id and bound.schedule_ops._custody_repository is not None:
                 seed_test_task_custody(
                     bound.schedule_ops._custody_repository,
                     team_id=TEAM,
@@ -1517,13 +1531,27 @@ async def test_schedules_install_13c5_vouching_rules_for_gateway_run_and_owner_p
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
-            from tests.scheduled_run_support import seed_test_task_custody
+            from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+            from tests.scheduled_run_support import seed_test_permit_run, seed_test_task_custody
 
             bound_id = str(token.get("bound_to", {}).get("id") or "")
             bound_req_id = str(token.get("bound_to", {}).get("request_id") or "") or None
             sched_id_tok = token.get("schedule_id")
             raw_person = token.get("person")
-            if bound_id and bound.schedule_ops._custody_repository is not None:
+            if is_schedule_permit_binding(bound_id) and isinstance(sched_id_tok, str) and sched_id_tok:
+                person_rec = people_store.team_person_by_ref(TEAM, str(raw_person)) if raw_person else None
+                if person_rec is not None:
+                    seed_test_permit_run(
+                        store,
+                        team_id=TEAM,
+                        schedule_id=sched_id_tok,
+                        task_id=f"task_permit_{sched_id_tok}",
+                        request_id=f"ctx_permit_{sched_id_tok}",
+                        agent_id="lead_1",
+                        person_id=person_rec.person_id,
+                        now=now,
+                    )
+            elif bound_id and bound.schedule_ops._custody_repository is not None:
                 seed_test_task_custody(
                     bound.schedule_ops._custody_repository,
                     team_id=TEAM,
@@ -2090,13 +2118,27 @@ async def test_scheduled_runs_install_agent_person_system_kinds_and_refuse_team_
         )
 
         async def _send(body: dict[str, Any], token: dict[str, Any]) -> dict[str, Any]:
-            from tests.scheduled_run_support import seed_test_task_custody
+            from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+            from tests.scheduled_run_support import seed_test_permit_run, seed_test_task_custody
 
             bound_id = str(token.get("bound_to", {}).get("id") or "")
             bound_req_id = str(token.get("bound_to", {}).get("request_id") or "") or None
             sched_id_tok = token.get("schedule_id")
             raw_person = token.get("person")
-            if bound_id and bound.schedule_ops._custody_repository is not None:
+            if is_schedule_permit_binding(bound_id) and isinstance(sched_id_tok, str) and sched_id_tok:
+                person_rec = people_store.team_person_by_ref(TEAM, str(raw_person)) if raw_person else None
+                if person_rec is not None:
+                    seed_test_permit_run(
+                        store,
+                        team_id=TEAM,
+                        schedule_id=sched_id_tok,
+                        task_id=f"task_permit_{sched_id_tok}",
+                        request_id=f"ctx_permit_{sched_id_tok}",
+                        agent_id="lead_1",
+                        person_id=person_rec.person_id,
+                        now=now,
+                    )
+            elif bound_id and bound.schedule_ops._custody_repository is not None:
                 seed_test_task_custody(
                     bound.schedule_ops._custody_repository,
                     team_id=TEAM,
