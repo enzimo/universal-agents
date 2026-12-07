@@ -586,7 +586,7 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
             lifetime=GrantLifetime.ONE_TIME,
             uses_remaining=1,
             for_person_id=owner.person_id,
-            task_id="sub_cedar",
+            task_id="req_cedar",
             granted_by=owner_subject,
             created_at_utc=now_iso,
             reason="One-time publish grant for test",
@@ -623,7 +623,11 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
             monkeypatch.setattr(access_rt, "_decide_call_outcome", _stub_decide_call_outcome)
 
         signed_ctx = signed_task_token(
-            owner.person_id, team_id=TEAM, roles=("admin",), root_task_id="root_cedar"
+            owner.person_id,
+            team_id=TEAM,
+            roles=("admin",),
+            root_task_id="root_cedar",
+            request_id="req_cedar",
         )
         sub_info = _make_subtask_info("sub_cedar", parent_task_id="root_cedar", state=ProgressState.IN_PROGRESS)
         sub_info.meta = SimpleNamespace(

@@ -7052,6 +7052,81 @@ def _task_custody_version_for(agent: Any, task_id: str) -> int:
     return 1
 
 
+async def _root_already_forwarded_by_decision_ahead(
+    bridge: Any,
+    root_task_id: str,
+) -> bool:
+    """Return True when ``decisions_ahead`` already forwarded and closed ``root_task_id``."""
+
+    if not root_task_id:
+        return False
+    custody_repo = getattr(bridge, "team_custody_repo", None)
+    team_id = str(getattr(bridge, "team_id", "") or "")
+    if custody_repo is not None and team_id:
+        root_row = await asyncio.to_thread(custody_repo.get, team_id, root_task_id)
+        if root_row is not None and bool(getattr(root_row, "decision_ahead_result_forwarded", False)):
+            return True
+    work_ledger_fn = getattr(bridge, "_work_ledger", None)
+    ledger = work_ledger_fn() if callable(work_ledger_fn) else None
+    if ledger is not None:
+        from custom_agents.work_ledger import LABEL_KIND_SUBTASK
+
+        labels = await asyncio.to_thread(ledger.list_labels, task_id=root_task_id)
+        forward_decision_ids: set[str] = set()
+        for lbl in labels:
+            if getattr(lbl, "label_kind", None) != LABEL_KIND_SUBTASK:
+                continue
+            raw_da = (getattr(lbl, "metadata", None) or {}).get("decisions_ahead")
+            if isinstance(raw_da, list):
+                for entry in raw_da:
+                    if isinstance(entry, Mapping) and entry.get("kind") == "forward_result_to_person":
+                        did = str(entry.get("decision_id") or "").strip()
+                        if did:
+                            forward_decision_ids.add(did)
+        if forward_decision_ids:
+            # C14/C19/C21: Page task-scoped events in ascending event_seq order so neither
+            # unrelated-task ledger growth nor >50 post-fact events on a busy root task
+            # can push this root task's decision_ahead_used fact out of reach. Log a
+            # warning if the page cap is exhausted without reaching the end of the stream.
+            cursor = 0
+            hit_page_cap = True
+            for _ in range(20):
+                page = await asyncio.to_thread(
+                    ledger.query_events_since,
+                    after_seq=cursor,
+                    limit=200,
+                    task_id=root_task_id,
+                    newest_first=False,
+                )
+                if not page.events:
+                    hit_page_cap = False
+                    break
+                for ev in page.events:
+                    if getattr(ev, "task_id", None) != root_task_id:
+                        continue
+                    ev_details = getattr(ev, "details", None)
+                    if not isinstance(ev_details, Mapping):
+                        continue
+                    if ev_details.get("fact_type") != "decision_ahead_used":
+                        continue
+                    did = str(ev_details.get("decision_id") or "").strip()
+                    if did in forward_decision_ids:
+                        return True
+                next_cursor = max((int(getattr(ev, "event_seq", 0) or 0) for ev in page.events), default=cursor)
+                if len(page.events) < 200 or next_cursor <= cursor:
+                    hit_page_cap = False
+                    break
+                cursor = next_cursor
+            if hit_page_cap:
+                _LOGGER.warning(
+                    "Stopped scanning WorkLedger for decision_ahead_used after reaching the 20-page cap. "
+                    "event=decision_ahead_lookup_page_cap root_task_id=%s cursor=%s",
+                    root_task_id,
+                    cursor,
+                )
+    return False
+
+
 async def dispatch_gateway_protocol1_outbound(
     agent: Any,
     *,
@@ -7130,6 +7205,23 @@ async def dispatch_gateway_protocol1_outbound(
             raise RuntimeError(
                 f"Cannot send protocol 1 task.result for task {content.task_id} without a delivery_ref."
             )
+        if (
+            _latest_progress_state(content) in {ProgressState.COMPLETED, ProgressState.PARTIAL}
+            and await _root_already_forwarded_by_decision_ahead(bridge, content.task_id)
+        ):
+            _LOGGER.info(
+                "Suppressed outbound root task.result because decisions_ahead already forwarded this root task. "
+                "event=protocol1_root_result_suppressed_by_decision_ahead agent_id=%s team_id=%s task_id=%s",
+                getattr(agent, "id", "-"),
+                getattr(bridge, "team_id", "-"),
+                content.task_id,
+            )
+            coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+                bridge, "custody_coordinator", None
+            )
+            if coordinator is not None:
+                coordinator.record_task_closed(content.task_id)
+            return True
         token = getattr(gw_ctx, "task_context", None)
         authority = token.model_dump(mode="json", exclude_none=True) if isinstance(token, AuthorityTokenRecord) else None
         schedule_run = getattr(gw_ctx, "schedule_run", None)
@@ -8473,6 +8565,22 @@ def build_agent_protocol1_work_bridge(
     ) -> None:
         from custom_messages.enums import ProgressState
 
+        if terminal_state == ProgressState.CANCELLED:
+            from custom_agents.control_runtime import send_task_cancel_response
+            from custom_agents.task_terminalization_runtime import mark_requester_notified_best_effort
+
+            await send_task_cancel_response(
+                agent, task, header, meta, reason, custody_token=custody_token
+            )
+            control_coordinator.record_task_stopped(task.task_id, response_sent=True)
+            await mark_requester_notified_best_effort(
+                agent,
+                agent.task_manager,
+                task.task_id,
+                finish_archive=True,
+                clear_awaiting_custody=True,
+            )
+            return
         if terminal_state == ProgressState.FAILED and callable(
             getattr(agent, "_send_task_error_response", None)
         ):
@@ -9343,16 +9451,21 @@ def build_agent_protocol1_work_bridge(
                         reason="awaiting_decision_ahead_verdict",
                     )
                 decision_ahead_deferrals.pop(decoded.task_id, None)
-                agent_logger.warning(
-                    "Timed out waiting for team_services decisions_ahead verdict on subtask result; "
-                    "admitting to lead normally (C23). event=protocol1_decision_ahead_verdict_timeout "
-                    "team_id=%s task_id=%s root_task_id=%s attempts=%d elapsed_s=%.2f",
-                    team_id,
-                    decoded.task_id,
-                    owner_root_tid,
-                    attempts,
-                    elapsed_s,
-                )
+                if bridge_holder and await _root_already_forwarded_by_decision_ahead(
+                    bridge_holder[0], owner_root_tid
+                ):
+                    root_already_closed_by_da = True
+                else:
+                    agent_logger.warning(
+                        "Timed out waiting for team_services decisions_ahead verdict on subtask result; "
+                        "admitting to lead normally (C23). event=protocol1_decision_ahead_verdict_timeout "
+                        "team_id=%s task_id=%s root_task_id=%s attempts=%d elapsed_s=%.2f",
+                        team_id,
+                        decoded.task_id,
+                        owner_root_tid,
+                        attempts,
+                        elapsed_s,
+                    )
             else:
                 decision_ahead_deferrals.pop(decoded.task_id, None)
         if bridge_holder:
@@ -10381,9 +10494,14 @@ def build_agent_protocol1_work_bridge(
             )
 
     def _resolve_allowed_topologies() -> Sequence[str]:
-        from custom_agents.agent_requests import team_view
+        from custom_agents.agent_requests import process_host
 
-        reader = team_view()
+        reader = getattr(host, "team_view_reader", None)
+        if reader is None:
+            reader = getattr(agent, "_team_view_reader", None)
+        if reader is None:
+            active_host = process_host()
+            reader = getattr(active_host, "team_view_reader", None) if active_host is not None else None
         if reader is not None:
             snap = reader.snapshot()
             topo_entry = getattr(snap, "topologies", None)

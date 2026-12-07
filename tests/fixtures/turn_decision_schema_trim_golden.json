@@ -109,6 +109,7 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
@@ -121,6 +122,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": null,
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "CodeWritingAgent"
         }
@@ -145,6 +148,10 @@
           "action_type": "delegate_task",
           "attachment_ids": [],
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": null,
           "requester_type": null,
           "target_agent_name": null,
@@ -189,17 +196,24 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_specialist_support",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -217,6 +231,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": null,
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "WebResearchAgent"
         }
@@ -231,6 +247,7 @@
           "escalation_type": "needs_specialist_support",
           "original_requester": "worker_task",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "target_specialist_type": "WebResearchAgent"
         },
         "target_named_agent_type": "WebResearchAgent",
@@ -248,13 +265,23 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_specialist_support",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -308,21 +335,28 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "manager_review",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [
               {
                 "key": "value"
               }
             ],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -340,6 +374,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": "agent_req",
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -357,7 +393,8 @@
             {
               "key": "value"
             }
-          ]
+          ],
+          "question_purpose_details": {}
         },
         "requester_type": "agent_req",
         "target_named_agent_type": "TeamArchitect",
@@ -375,17 +412,27 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "manager_review",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [
               {
                 "key": "value"
               }
             ],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -443,6 +490,7 @@
       {
         "message_class": "CommsMessage",
         "msg_content": {
+          "action_type": "task",
           "claim_agent_id": null,
           "claim_named_agent_type": null,
           "claim_team_id": null,
@@ -451,6 +499,9 @@
           "cron_timezone": null,
           "enabled": true,
           "expires_at_utc": null,
+          "fixed_message_attachments": null,
+          "fixed_message_edge_id": null,
+          "fixed_message_text": null,
           "install_mode": "replace",
           "interval_ms": 60000,
           "management_class": "user",
@@ -512,6 +563,7 @@
       {
         "action_type": "schedule_message",
         "scheduled_message": {
+          "action_type": "task",
           "enabled": true,
           "interval_ms": 60000,
           "message_class": "ScheduledMessage",
@@ -541,9 +593,12 @@
         {
           "action_type": "schedule_message",
           "scheduled_message": {
+            "action_type": "task",
             "created_at": null,
             "cron_expression": null,
+            "decisions_ahead": null,
             "enabled": true,
+            "fixed_message_text": null,
             "interval_ms": 60000,
             "message_class": "ScheduledMessage",
             "next_fire_at": null,
@@ -565,6 +620,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Scheduled.",
@@ -663,6 +720,7 @@
         "msg_content": {
           "allow_free_text": true,
           "allowed_decisions": [],
+          "answer_from_subtask": null,
           "attachments": [],
           "choice_mode": null,
           "choices": [],
@@ -672,9 +730,12 @@
           "query_reason": "clarification",
           "query_type": "request",
           "recoverable_pause_trigger": null,
+          "relay_question_label": null,
           "replied_message": null,
           "selected_choice_ids": [],
-          "task_query_id": "<gen:task_query_id>"
+          "target_question_label": null,
+          "task_query_id": "<gen:task_query_id>",
+          "wait_for_subtask": null
         },
         "msg_meta": null
       }
@@ -705,6 +766,7 @@
           "task_query": {
             "allow_free_text": true,
             "allowed_decisions": [],
+            "answer_from_subtask": null,
             "attachments": [],
             "choice_mode": null,
             "choices": [],
@@ -714,9 +776,12 @@
             "query_reason": "clarification",
             "query_type": "request",
             "recoverable_pause_trigger": null,
+            "relay_question_label": null,
             "replied_message": null,
             "selected_choice_ids": [],
-            "task_query_id": "<gen:task_query_id>"
+            "target_question_label": null,
+            "task_query_id": "<gen:task_query_id>",
+            "wait_for_subtask": null
           }
         }
       ],
@@ -789,6 +854,8 @@
             "source_task_id": null,
             "summary": "Lead AAR via compatible schema."
           },
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Done via compatible schema.",
@@ -830,17 +897,24 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -858,6 +932,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": null,
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -875,6 +951,7 @@
           "escalation_type": "needs_user_input",
           "original_requester": "worker_schedule",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "source_schedule_id": "sched_42"
         },
         "target_named_agent_type": "TeamArchitect",
@@ -894,13 +971,23 @@
             "att_1"
           ],
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -954,17 +1041,24 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -982,6 +1076,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": "agent_req",
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -996,6 +1092,7 @@
           "escalation_type": "needs_user_input",
           "original_requester": "worker_schedule",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "source_schedule_id": "sched_42"
         },
         "requester_type": "agent_req",
@@ -1014,13 +1111,23 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -1078,6 +1185,7 @@
       {
         "message_class": "CommsMessage",
         "msg_content": {
+          "action_type": "task",
           "claim_agent_id": null,
           "claim_named_agent_type": null,
           "claim_team_id": null,
@@ -1086,6 +1194,9 @@
           "cron_timezone": null,
           "enabled": true,
           "expires_at_utc": null,
+          "fixed_message_attachments": null,
+          "fixed_message_edge_id": null,
+          "fixed_message_text": null,
           "install_mode": "replace",
           "interval_ms": null,
           "management_class": "user",
@@ -1147,6 +1258,7 @@
       {
         "action_type": "schedule_message",
         "scheduled_message": {
+          "action_type": "task",
           "cron_expression": "0 9 * * 1-5",
           "enabled": true,
           "message_class": "ScheduledMessage",
@@ -1177,9 +1289,12 @@
         {
           "action_type": "schedule_message",
           "scheduled_message": {
+            "action_type": "task",
             "created_at": null,
             "cron_expression": "0 9 * * 1-5",
+            "decisions_ahead": null,
             "enabled": true,
+            "fixed_message_text": null,
             "interval_ms": null,
             "message_class": "ScheduledMessage",
             "next_fire_at": null,
@@ -1201,6 +1316,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Compatible digest schedule installed.",
@@ -1236,6 +1353,7 @@
         "msg_content": {
           "allow_free_text": true,
           "allowed_decisions": [],
+          "answer_from_subtask": null,
           "attachments": [],
           "choice_mode": null,
           "choices": [],
@@ -1245,9 +1363,12 @@
           "query_reason": "clarification",
           "query_type": "request",
           "recoverable_pause_trigger": null,
+          "relay_question_label": null,
           "replied_message": null,
           "selected_choice_ids": [],
-          "task_query_id": "<gen:task_query_id>"
+          "target_question_label": null,
+          "task_query_id": "<gen:task_query_id>",
+          "wait_for_subtask": null
         },
         "msg_meta": null
       }
@@ -1278,6 +1399,7 @@
           "task_query": {
             "allow_free_text": true,
             "allowed_decisions": [],
+            "answer_from_subtask": null,
             "attachments": [],
             "choice_mode": null,
             "choices": [],
@@ -1287,9 +1409,12 @@
             "query_reason": "clarification",
             "query_type": "request",
             "recoverable_pause_trigger": null,
+            "relay_question_label": null,
             "replied_message": null,
             "selected_choice_ids": [],
-            "task_query_id": "<gen:task_query_id>"
+            "target_question_label": null,
+            "task_query_id": "<gen:task_query_id>",
+            "wait_for_subtask": null
           }
         }
       ],
@@ -1366,6 +1491,8 @@
             "source_task_id": null,
             "summary": "Worker compatible AAR."
           },
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Worker compatible answer.",
@@ -1407,6 +1534,7 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
@@ -1419,6 +1547,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": null,
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "WebResearchAgent"
         }
@@ -1447,6 +1577,10 @@
             "att_1"
           ],
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": null,
           "requester_type": null,
           "target_agent_name": null,
@@ -1473,6 +1607,7 @@
       {
         "message_class": "CommsMessage",
         "msg_content": {
+          "action_type": "task",
           "claim_agent_id": null,
           "claim_named_agent_type": null,
           "claim_team_id": null,
@@ -1481,6 +1616,9 @@
           "cron_timezone": null,
           "enabled": true,
           "expires_at_utc": null,
+          "fixed_message_attachments": null,
+          "fixed_message_edge_id": null,
+          "fixed_message_text": null,
           "install_mode": "replace",
           "interval_ms": 60000,
           "management_class": "user",
@@ -1542,6 +1680,7 @@
       {
         "action_type": "schedule_message",
         "scheduled_message": {
+          "action_type": "task",
           "enabled": true,
           "interval_ms": 60000,
           "message_class": "ScheduledMessage",
@@ -1571,9 +1710,12 @@
         {
           "action_type": "schedule_message",
           "scheduled_message": {
+            "action_type": "task",
             "created_at": null,
             "cron_expression": null,
+            "decisions_ahead": null,
             "enabled": true,
+            "fixed_message_text": null,
             "interval_ms": 60000,
             "message_class": "ScheduledMessage",
             "next_fire_at": null,
@@ -1595,6 +1737,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Fireworks schedule created.",
@@ -1664,6 +1808,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Fireworks response.",
@@ -1705,6 +1851,7 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
@@ -1717,6 +1864,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": null,
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "WebResearchAgent"
         }
@@ -1749,6 +1898,10 @@
             "att_2"
           ],
           "check_back_after_minutes": 15.0,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": null,
           "requester_type": null,
           "target_agent_name": null,
@@ -1793,17 +1946,24 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_specialist_support",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -1821,6 +1981,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": null,
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "WebResearchAgent"
         }
@@ -1835,6 +1997,7 @@
           "escalation_type": "needs_specialist_support",
           "original_requester": "worker_task",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "target_specialist_type": "WebResearchAgent"
         },
         "target_named_agent_type": "WebResearchAgent",
@@ -1852,13 +2015,23 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_specialist_support",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -1912,21 +2085,28 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "manager_review",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [
               {
                 "key": "value"
               }
             ],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -1944,6 +2124,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": "agent_req",
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -1961,7 +2143,8 @@
             {
               "key": "value"
             }
-          ]
+          ],
+          "question_purpose_details": {}
         },
         "requester_type": "agent_req",
         "target_named_agent_type": "TeamArchitect",
@@ -1979,17 +2162,27 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "manager_review",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [
               {
                 "key": "value"
               }
             ],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -2047,6 +2240,7 @@
       {
         "message_class": "CommsMessage",
         "msg_content": {
+          "action_type": "task",
           "claim_agent_id": null,
           "claim_named_agent_type": null,
           "claim_team_id": null,
@@ -2055,6 +2249,9 @@
           "cron_timezone": null,
           "enabled": true,
           "expires_at_utc": null,
+          "fixed_message_attachments": null,
+          "fixed_message_edge_id": null,
+          "fixed_message_text": null,
           "install_mode": "replace",
           "interval_ms": 3600000,
           "management_class": "user",
@@ -2116,6 +2313,7 @@
       {
         "action_type": "schedule_message",
         "scheduled_message": {
+          "action_type": "task",
           "enabled": true,
           "interval_ms": 3600000,
           "message_class": "ScheduledMessage",
@@ -2145,9 +2343,12 @@
         {
           "action_type": "schedule_message",
           "scheduled_message": {
+            "action_type": "task",
             "created_at": null,
             "cron_expression": null,
+            "decisions_ahead": null,
             "enabled": true,
+            "fixed_message_text": null,
             "interval_ms": 3600000,
             "message_class": "ScheduledMessage",
             "next_fire_at": null,
@@ -2169,6 +2370,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Created the hourly check.",
@@ -2201,6 +2404,7 @@
       {
         "message_class": "CommsMessage",
         "msg_content": {
+          "action_type": "task",
           "claim_agent_id": null,
           "claim_named_agent_type": null,
           "claim_team_id": null,
@@ -2209,6 +2413,9 @@
           "cron_timezone": null,
           "enabled": false,
           "expires_at_utc": null,
+          "fixed_message_attachments": null,
+          "fixed_message_edge_id": null,
+          "fixed_message_text": null,
           "install_mode": "replace",
           "interval_ms": null,
           "management_class": "user",
@@ -2270,6 +2477,7 @@
       {
         "action_type": "schedule_message",
         "scheduled_message": {
+          "action_type": "task",
           "enabled": false,
           "message_class": "ScheduledMessage",
           "next_fire_at": "2026-12-25T09:00:00Z",
@@ -2299,9 +2507,12 @@
         {
           "action_type": "schedule_message",
           "scheduled_message": {
+            "action_type": "task",
             "created_at": null,
             "cron_expression": null,
+            "decisions_ahead": null,
             "enabled": false,
+            "fixed_message_text": null,
             "interval_ms": null,
             "message_class": "ScheduledMessage",
             "next_fire_at": "2026-12-25T09:00:00Z",
@@ -2323,6 +2534,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Scheduled (initially disabled).",
@@ -2709,6 +2922,7 @@
         "msg_content": {
           "allow_free_text": true,
           "allowed_decisions": [],
+          "answer_from_subtask": null,
           "attachments": [],
           "choice_mode": "single",
           "choices": [
@@ -2733,9 +2947,12 @@
           "query_reason": "clarification",
           "query_type": "request",
           "recoverable_pause_trigger": null,
+          "relay_question_label": null,
           "replied_message": null,
           "selected_choice_ids": [],
-          "task_query_id": "<gen:task_query_id>"
+          "target_question_label": null,
+          "task_query_id": "<gen:task_query_id>",
+          "wait_for_subtask": null
         },
         "msg_meta": null
       }
@@ -2781,6 +2998,7 @@
           "task_query": {
             "allow_free_text": true,
             "allowed_decisions": [],
+            "answer_from_subtask": null,
             "attachments": [],
             "choice_mode": "single",
             "choices": [
@@ -2805,9 +3023,12 @@
             "query_reason": "clarification",
             "query_type": "request",
             "recoverable_pause_trigger": null,
+            "relay_question_label": null,
             "replied_message": null,
             "selected_choice_ids": [],
-            "task_query_id": "<gen:task_query_id>"
+            "target_question_label": null,
+            "task_query_id": "<gen:task_query_id>",
+            "wait_for_subtask": null
           }
         }
       ],
@@ -2822,6 +3043,7 @@
         "msg_content": {
           "allow_free_text": true,
           "allowed_decisions": [],
+          "answer_from_subtask": null,
           "attachments": [],
           "choice_mode": null,
           "choices": [],
@@ -2831,11 +3053,14 @@
           "query_reason": "clarification",
           "query_type": "response",
           "recoverable_pause_trigger": null,
+          "relay_question_label": null,
           "replied_message": null,
           "selected_choice_ids": [
             "staging"
           ],
-          "task_query_id": "query_in_1"
+          "target_question_label": null,
+          "task_query_id": "query_in_1",
+          "wait_for_subtask": null
         },
         "msg_meta": null
       }
@@ -2868,6 +3093,7 @@
           "task_query": {
             "allow_free_text": true,
             "allowed_decisions": [],
+            "answer_from_subtask": null,
             "attachments": [],
             "choice_mode": null,
             "choices": [],
@@ -2877,11 +3103,14 @@
             "query_reason": "clarification",
             "query_type": "response",
             "recoverable_pause_trigger": null,
+            "relay_question_label": null,
             "replied_message": null,
             "selected_choice_ids": [
               "staging"
             ],
-            "task_query_id": "query_in_1"
+            "target_question_label": null,
+            "task_query_id": "query_in_1",
+            "wait_for_subtask": null
           }
         }
       ],
@@ -2931,6 +3160,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "All set.",
@@ -2957,6 +3188,10 @@
           "answer": {
             "answer": "Escalation answered.",
             "attachments": [],
+            "forward_note": null,
+            "forwarded_artifacts": [],
+            "forwarded_from_task_id": null,
+            "forwarded_text_file": null,
             "message_class": "TaskAnswer",
             "tools_used": [
               "set_up_tools"
@@ -3003,6 +3238,7 @@
           "answer": {
             "answer": "Escalation answered.",
             "attachments": [],
+            "forwarded_artifacts": [],
             "message_class": "TaskAnswer",
             "tools_used": [
               "set_up_tools"
@@ -3041,11 +3277,17 @@
             "source_task_id": null,
             "summary": "Reusable lesson from escalation."
           },
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": {
               "answer": "Escalation answered.",
               "attachments": [],
+              "forward_note": null,
+              "forwarded_artifacts": [],
+              "forwarded_from_task_id": null,
+              "forwarded_text_file": null,
               "message_class": "TaskAnswer",
               "tools_used": [
                 "set_up_tools"
@@ -3136,6 +3378,8 @@
             "source_task_id": "task_in_child",
             "summary": "Supplied AAR metadata."
           },
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Done.",
@@ -3266,17 +3510,24 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "mgr_custom_1",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -3294,6 +3545,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": "agent_req",
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -3308,6 +3561,7 @@
           "escalation_type": "needs_user_input",
           "original_requester": "worker_task",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "source_agent_name": "WorkerOne"
         },
         "requester_type": "agent_req",
@@ -3326,13 +3580,23 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "mgr_custom_1",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -3368,6 +3632,7 @@
       {
         "message_class": "CommsMessage",
         "msg_content": {
+          "action_type": "task",
           "claim_agent_id": null,
           "claim_named_agent_type": null,
           "claim_team_id": null,
@@ -3376,6 +3641,9 @@
           "cron_timezone": null,
           "enabled": true,
           "expires_at_utc": null,
+          "fixed_message_attachments": null,
+          "fixed_message_edge_id": null,
+          "fixed_message_text": null,
           "install_mode": "replace",
           "interval_ms": null,
           "management_class": "user",
@@ -3437,6 +3705,7 @@
       {
         "action_type": "schedule_message",
         "scheduled_message": {
+          "action_type": "task",
           "created_at": "2026-12-25T09:00:00Z",
           "enabled": true,
           "message_class": "ScheduledMessage",
@@ -3466,9 +3735,12 @@
         {
           "action_type": "schedule_message",
           "scheduled_message": {
+            "action_type": "task",
             "created_at": "2026-12-25T09:00:00Z",
             "cron_expression": null,
+            "decisions_ahead": null,
             "enabled": true,
+            "fixed_message_text": null,
             "interval_ms": null,
             "message_class": "ScheduledMessage",
             "next_fire_at": null,
@@ -3490,6 +3762,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Scheduled.",
@@ -3591,6 +3865,10 @@
           "answer": {
             "answer": "Explicit message_class accepted.",
             "attachments": [],
+            "forward_note": null,
+            "forwarded_artifacts": [],
+            "forwarded_from_task_id": null,
+            "forwarded_text_file": null,
             "message_class": "TaskAnswer",
             "tools_used": [
               "search"
@@ -3622,6 +3900,7 @@
           "answer": {
             "answer": "Explicit message_class accepted.",
             "attachments": [],
+            "forwarded_artifacts": [],
             "message_class": "TaskAnswer",
             "tools_used": [
               "search"
@@ -3639,11 +3918,17 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": {
               "answer": "Explicit message_class accepted.",
               "attachments": [],
+              "forward_note": null,
+              "forwarded_artifacts": [],
+              "forwarded_from_task_id": null,
+              "forwarded_text_file": null,
               "message_class": "TaskAnswer",
               "tools_used": [
                 "search"
@@ -3687,17 +3972,24 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_specialist_support",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -3715,6 +4007,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": null,
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -3732,6 +4026,7 @@
           "escalation_type": "needs_specialist_support",
           "original_requester": "worker_task",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "target_specialist_type": "CodeWritingAgent"
         },
         "target_named_agent_type": "TeamArchitect",
@@ -3751,13 +4046,23 @@
             "att_report"
           ],
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_specialist_support",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_task",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -3811,11 +4116,14 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": "single",
             "choices": [
               {
@@ -3835,8 +4143,12 @@
             ],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -3854,6 +4166,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": "agent_req",
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -3882,6 +4196,7 @@
           "escalation_type": "needs_user_input",
           "original_requester": "worker_schedule",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "source_agent_id": "agent_worker_1",
           "source_agent_name": "WebWorker",
           "source_named_agent_type": "WebResearchAgent",
@@ -3904,7 +4219,13 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": "single",
             "choices": [
               {
@@ -3924,8 +4245,12 @@
             ],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "needs_user_input",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -3979,17 +4304,24 @@
         },
         "msg_meta": {
           "conversation_id": null,
+          "decisions_ahead": null,
           "followup_to_task_id": null,
           "from_agent_name": null,
           "gateway_context": null,
           "is_response_requested": false,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "worker_result",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -4007,6 +4339,8 @@
           "redispatch_notice": null,
           "request_timezone": null,
           "requester_type": "agent_req",
+          "root_request_blob_ref": null,
+          "root_request_context_text": null,
           "to_agent_name": null,
           "to_named_agent_type": "TeamArchitect"
         }
@@ -4042,6 +4376,7 @@
           "escalation_type": "worker_result",
           "original_requester": "worker_schedule",
           "proposed_config_changes": [],
+          "question_purpose_details": {},
           "source_schedule_id": "sched_daily_1"
         },
         "requester_type": "agent_req",
@@ -4070,13 +4405,23 @@
           "action_type": "delegate_task",
           "attachment_ids": null,
           "check_back_after_minutes": null,
+          "deadline_at": null,
+          "deadline_rule": null,
+          "decisions_ahead": null,
+          "expected_offline_until": null,
           "manager_escalation": {
+            "allow_free_text": null,
+            "can_answer": null,
             "choice_mode": null,
             "choices": [],
             "escalation_id": "<gen:mgr_escalate>",
             "escalation_type": "worker_result",
+            "for_person": null,
+            "notice_urgency": null,
             "original_requester": "worker_schedule",
             "proposed_config_changes": [],
+            "question_purpose_details": {},
+            "question_purpose_type": null,
             "reply_question_id": null,
             "reply_worker_agent_id": null,
             "reply_worker_task_id": null,
@@ -4105,6 +4450,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": true,
           "task": {
             "answer": "Reported change to TeamArchitect.",
@@ -4150,6 +4497,7 @@
       {
         "message_class": "CommsMessage",
         "msg_content": {
+          "action_type": "task",
           "claim_agent_id": null,
           "claim_named_agent_type": null,
           "claim_team_id": null,
@@ -4158,6 +4506,9 @@
           "cron_timezone": null,
           "enabled": true,
           "expires_at_utc": null,
+          "fixed_message_attachments": null,
+          "fixed_message_edge_id": null,
+          "fixed_message_text": null,
           "install_mode": "replace",
           "interval_ms": null,
           "management_class": "user",
@@ -4219,6 +4570,7 @@
       {
         "action_type": "schedule_message",
         "scheduled_message": {
+          "action_type": "task",
           "cron_expression": "0 9 * * 1-5",
           "enabled": true,
           "message_class": "ScheduledMessage",
@@ -4249,9 +4601,12 @@
         {
           "action_type": "schedule_message",
           "scheduled_message": {
+            "action_type": "task",
             "created_at": null,
             "cron_expression": "0 9 * * 1-5",
+            "decisions_ahead": null,
             "enabled": true,
+            "fixed_message_text": null,
             "interval_ms": null,
             "message_class": "ScheduledMessage",
             "next_fire_at": null,
@@ -4273,6 +4628,8 @@
         {
           "action_type": "task_response",
           "after_action_report": null,
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": "Digest schedule installed.",
@@ -4308,6 +4665,7 @@
         "msg_content": {
           "allow_free_text": true,
           "allowed_decisions": [],
+          "answer_from_subtask": null,
           "attachments": [],
           "choice_mode": null,
           "choices": [],
@@ -4317,9 +4675,12 @@
           "query_reason": "clarification",
           "query_type": "request",
           "recoverable_pause_trigger": null,
+          "relay_question_label": null,
           "replied_message": null,
           "selected_choice_ids": [],
-          "task_query_id": "<gen:task_query_id>"
+          "target_question_label": null,
+          "task_query_id": "<gen:task_query_id>",
+          "wait_for_subtask": null
         },
         "msg_meta": null
       }
@@ -4350,6 +4711,7 @@
           "task_query": {
             "allow_free_text": true,
             "allowed_decisions": [],
+            "answer_from_subtask": null,
             "attachments": [],
             "choice_mode": null,
             "choices": [],
@@ -4359,9 +4721,12 @@
             "query_reason": "clarification",
             "query_type": "request",
             "recoverable_pause_trigger": null,
+            "relay_question_label": null,
             "replied_message": null,
             "selected_choice_ids": [],
-            "task_query_id": "<gen:task_query_id>"
+            "target_question_label": null,
+            "task_query_id": "<gen:task_query_id>",
+            "wait_for_subtask": null
           }
         }
       ],
@@ -4377,6 +4742,10 @@
           "answer": {
             "answer": "Completed the research.",
             "attachments": [],
+            "forward_note": null,
+            "forwarded_artifacts": [],
+            "forwarded_from_task_id": null,
+            "forwarded_text_file": null,
             "message_class": "TaskAnswer",
             "tools_used": [
               "web_search"
@@ -4423,6 +4792,7 @@
           "answer": {
             "answer": "Completed the research.",
             "attachments": [],
+            "forwarded_artifacts": [],
             "message_class": "TaskAnswer",
             "tools_used": [
               "web_search"
@@ -4460,11 +4830,17 @@
             "source_task_id": null,
             "summary": "API requires pagination cursor."
           },
+          "forward_subtask": null,
+          "note": null,
           "suppress_outbound_dispatch": false,
           "task": {
             "answer": {
               "answer": "Completed the research.",
               "attachments": [],
+              "forward_note": null,
+              "forwarded_artifacts": [],
+              "forwarded_from_task_id": null,
+              "forwarded_text_file": null,
               "message_class": "TaskAnswer",
               "tools_used": [
                 "web_search"

@@ -703,18 +703,45 @@ async def test_forward_result_to_person_atomically_closes_root_forwards_verbatim
     assert dup_status is ReplayStatus.DUPLICATE
     assert len(published) == count_before_dup
 
-    # Concurrent/late lead task.result for root_1 is refused with task_closed (zero double-delivery!).
+    # Concurrent/late matching lead task.result for root_1 is accepted idempotently
+    # (zero second publish, zero former-holder rows, holder kept intact; C02).
+    count_before_late = len(published)
+    late_status = await svc.handle_task_result_copy(
+        _fake_delivery(
+            kind="task.result",
+            body={
+                "task_id": "root_1",
+                "sequence": 2,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": 1,
+                    "answer": {"form": "text", "text": "Duplicate lead reply"},
+                },
+            },
+            cert_roles=("lead_host",),
+            issuer_runtime="rt_lead",
+            issuer_agent="lead_1",
+            agent_role="lead",
+            now=now,
+        )
+    )
+    assert late_status is ReplayStatus.NEW
+    assert len(published) == count_before_late
+    root_after_late = repo.get(TEAM_EX, "root_1")
+    assert root_after_late is not None and root_after_late.holder_agent_id == "lead_1"
+
+    # Non-matching custody token on the closed root is still refused with task_closed.
     with pytest.raises(DeliveryRefused) as lead_exc:
         await svc.handle_task_result_copy(
             _fake_delivery(
                 kind="task.result",
                 body={
                     "task_id": "root_1",
-                    "sequence": 2,
+                    "sequence": 3,
                     "outcome": {
                         "state": "completed",
-                        "custody_token": 1,
-                        "answer": {"form": "text", "text": "Duplicate lead reply"},
+                        "custody_token": 99,
+                        "answer": {"form": "text", "text": "Wrong token duplicate"},
                     },
                 },
                 cert_roles=("lead_host",),

@@ -17,7 +17,10 @@ from custom_agents.message_routing import (
 from custom_agents.sdk.strands.turn_tool_stop import TASK_STOPPED_REASON
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_steering_runtime import discard_task_steering_state
-from custom_agents.task_terminalization_runtime import run_cancel_task
+from custom_agents.task_terminalization_runtime import (
+    mark_requester_notified_best_effort,
+    run_cancel_task,
+)
 from custom_messages.contracts.control_v1 import (
     ControlInstruction,
     SystemStatusMessage,
@@ -433,6 +436,16 @@ async def cancel_task_tree_locally(
             reason,
             custody_token=captured_token,
         )
+        # When an awaiting_custody=True task is cancelled with send_response=True (e.g. via
+        # gateway or manager control rather than task.stop), cancel_task leaves
+        # requester_notified=False while this path already replied synchronously. Mark it
+        # notified so a later custody.confirmed or sweep never sends a duplicate reply (C30).
+        if await agent.task_manager.operations_runtime.run(
+            agent.task_manager.get_task_info, task_id
+        ) is not None:
+            await mark_requester_notified_best_effort(
+                agent, agent.task_manager, task_id, finish_archive=False
+            )
     return result
 
 

@@ -1597,7 +1597,8 @@ def test_hidden_fields_absent_from_model_schemas_and_visible_on_internal_contrac
     assert "message_class" not in lead_defs["ModelTaskAnswer"]["properties"]
     assert "message_class" not in worker_defs["ModelTaskAnswer"]["properties"]
     assert "created_at" not in lead_defs["ModelScheduledMessagePayload"]["properties"]
-    assert "created_at" not in worker_defs["ModelScheduledMessagePayload"]["properties"]
+    assert "created_at" not in worker_defs["ModelWorkerScheduledMessagePayload"]["properties"]
+    assert "decisions_ahead" not in worker_defs["ModelWorkerScheduledMessagePayload"]["properties"]
     assert "next_fire_at" in lead_defs["ModelScheduledMessagePayload"]["properties"]
     assert "enabled" in lead_defs["ModelScheduledMessagePayload"]["properties"]
     assert (
@@ -1625,7 +1626,16 @@ def test_hidden_fields_absent_from_model_schemas_and_visible_on_internal_contrac
 
     # after_action_report stays on both roles (TeamLead answers worker escalations).
     assert "after_action_report" in lead_defs["ModelTaskResponseAction"]["properties"]
-    assert "after_action_report" in worker_defs["ModelTaskResponseAction"]["properties"]
+    assert "after_action_report" in worker_defs["ModelWorkerTaskResponseAction"]["properties"]
+    assert "forward_subtask" not in worker_defs["ModelWorkerTaskResponseAction"]["properties"]
+    assert "note" not in worker_defs["ModelWorkerTaskResponseAction"]["properties"]
+    for lead_only_q in (
+        "relay_question_label",
+        "target_question_label",
+        "answer_from_subtask",
+        "wait_for_subtask",
+    ):
+        assert lead_only_q not in worker_defs["ModelWorkerTaskQueryPayload"]["properties"]
 
     # Embedded contract models: hidden fields omitted from model-facing schemas,
     # kept on the contract classes' own schemas, and reader-used fields stay visible.
@@ -1739,6 +1749,7 @@ _PINNED_CONTRACT_DESCRIPTIONS: dict[type[Any], dict[str | None, str]] = {
         "recommended_importance": "Reporter's suggested importance for manager review.",
     },
     ManagerEscalationContext: {
+        None: "Worker-origin metadata for manager-mediated escalation tasks.",
         "escalation_type": "Why the worker is escalating to TeamArchitect.",
         "source_task_id": "Worker-local task id that created the escalation.",
         "source_schedule_id": "Schedule id when the escalation came from scheduled work.",
@@ -1751,6 +1762,16 @@ _PINNED_CONTRACT_DESCRIPTIONS: dict[type[Any], dict[str | None, str]] = {
         "proposed_config_changes": (
             "Optional non-secret config/runtime changes requiring manager or user approval."
         ),
+        "can_answer": "Who the worker believes can answer a protocol 1 task.question ('lead' or 'person').",
+        "allow_free_text": "Whether free-text replies are allowed alongside choices on a task.question.",
+        "question_purpose_type": (
+            "Protocol 1 task.question purpose.type (input, setup, scope, budget, coordination, help, outside_help)."
+        ),
+        "question_purpose_details": (
+            "Typed fields carried by the protocol 1 task.question purpose/deadline/assumption."
+        ),
+        "for_person": "Whether a worker task.report requests telling the person something now.",
+        "notice_urgency": "Urgency of a worker task.report(kind='notice').",
     },
     TaskQueryChoiceOption: {
         None: "First-class choice option for user-facing TaskQuery prompts.",
@@ -2601,6 +2622,171 @@ def test_turn_decision_schema_sizes_meet_targets() -> None:
     by_name = {row.model_name: row for row in measure_all()}
     assert by_name["ModelAgentTurnDecision"].schema_chars <= 20_000
     assert by_name["ModelWorkerTurnDecision"].schema_chars <= 14_000
+
+
+def test_worker_turn_decision_forbids_lead_only_fields_and_converts_identically() -> None:
+    """C08: Worker action/payload variants reject all 7 lead-only fields and convert into
+    the exact same runtime actions as their lead counterparts for valid worker payloads."""
+    from pydantic import ValidationError
+
+    from custom_agents.structured_llm_messages import (
+        ModelTaskResponseAction,
+        ModelTaskResponsePayload,
+        ScheduleMessageAction,
+        TaskQueryAction,
+        TaskResponseAction,
+    )
+
+    lead_only_cases: list[tuple[str, list[dict[str, Any]]]] = [
+        ("relay_question_label", [{"action_type": "task_query", "task_query": {"query_type": "request", "message": "Hi", "relay_question_label": "Q1"}}]),
+        ("target_question_label", [{"action_type": "task_query", "task_query": {"query_type": "response", "message": "Hi", "target_question_label": "Q1"}}]),
+        ("answer_from_subtask", [{"action_type": "task_query", "task_query": {"query_type": "response", "message": "Hi", "answer_from_subtask": "S1"}}]),
+        ("wait_for_subtask", [{"action_type": "task_query", "task_query": {"query_type": "response", "message": "Hi", "wait_for_subtask": "S2"}}]),
+        ("forward_subtask", [{"action_type": "task_response", "task": {"answer": "Done"}, "forward_subtask": "S1"}]),
+        ("note", [{"action_type": "task_response", "task": {"answer": "Done"}, "note": "Short note"}]),
+        (
+            "decisions_ahead",
+            [
+                {
+                    "action_type": "schedule_message",
+                    "scheduled_message": {
+                        "payload": {"problem_statement": "Check status"},
+                        "interval_ms": 60000,
+                        "decisions_ahead": ["forward_result_to_person"],
+                    },
+                },
+                {"action_type": "task_response", "task": {"answer": "Scheduled"}},
+            ],
+        ),
+    ]
+    for field_name, bad_actions in lead_only_cases:
+        with pytest.raises(ValidationError) as exc_info:
+            ModelWorkerTurnDecision.model_validate({"actions": bad_actions})
+        assert any(
+            err.get("type") == "none_required" and field_name in err.get("loc", ())
+            for err in exc_info.value.errors()
+        ), (field_name, exc_info.value.errors())
+
+    # C20: Explicit nulls serialized by a lead ModelAgentTurnDecision (e.g. test fake models
+    # dumping model_dump_json() for a worker turn) MUST parse cleanly under ModelWorkerTurnDecision.
+    lead_dump_json = ModelAgentTurnDecision(
+        actions=[ModelTaskResponseAction(task=ModelTaskResponsePayload(answer="hi"))]
+    ).model_dump_json()
+    parsed_worker = ModelWorkerTurnDecision.model_validate_json(lead_dump_json)
+    assert isinstance(parsed_worker.actions[0], ModelTaskResponseAction)
+    assert parsed_worker.actions[0].task is not None
+    assert parsed_worker.actions[0].task.answer == "hi"
+
+    # Valid worker actions convert to the exact same runtime actions as ModelAgentTurnDecision.
+    valid_query = {
+        "actions": [
+            {
+                "action_type": "task_query",
+                "task_query": {"query_type": "request", "message": "Need clarification"},
+            }
+        ]
+    }
+    w_q = ModelWorkerTurnDecision.model_validate(valid_query).to_runtime_decision()
+    l_q = ModelAgentTurnDecision.model_validate(valid_query).to_runtime_decision()
+    assert isinstance(w_q.actions[0], TaskQueryAction)
+    assert isinstance(l_q.actions[0], TaskQueryAction)
+    assert w_q.actions[0].task_query.model_dump(exclude={"task_query_id"}) == (
+        l_q.actions[0].task_query.model_dump(exclude={"task_query_id"})
+    )
+
+    valid_resp = {
+        "actions": [
+            {"action_type": "task_response", "task": {"answer": "All done"}}
+        ]
+    }
+    w_r = ModelWorkerTurnDecision.model_validate(valid_resp).to_runtime_decision()
+    l_r = ModelAgentTurnDecision.model_validate(valid_resp).to_runtime_decision()
+    assert isinstance(w_r.actions[0], TaskResponseAction)
+    assert w_r == l_r
+
+    valid_sched = {
+        "actions": [
+            {
+                "action_type": "schedule_message",
+                "scheduled_message": {
+                    "fixed_message_text": "Drink water",
+                    "interval_ms": 3600000,
+                },
+            },
+            {"action_type": "task_response", "task": {"answer": "Reminder scheduled"}},
+        ]
+    }
+    w_s = ModelWorkerTurnDecision.model_validate(valid_sched).to_runtime_decision()
+    l_s = ModelAgentTurnDecision.model_validate(valid_sched).to_runtime_decision()
+    assert isinstance(w_s.actions[0], ScheduleMessageAction)
+    assert isinstance(l_s.actions[0], ScheduleMessageAction)
+    assert w_s.actions[0].scheduled_message.model_dump(exclude={"schedule_id"}) == (
+        l_s.actions[0].scheduled_message.model_dump(exclude={"schedule_id"})
+    )
+
+    # F5: CompatibleWorkerTurnDecision hides all four lead-only task_query fields in its JSON schema
+    # and rejects non-null values for all four at validation time (schema/validation symmetry).
+    compat_worker_schema = CompatibleWorkerTurnDecision.model_json_schema()
+    compat_tq_defs = [
+        defn.get("properties", {})
+        for name, defn in compat_worker_schema.get("$defs", {}).items()
+        if "TaskQueryPayload" in name
+    ]
+    assert compat_tq_defs, "Expected TaskQueryPayload definition in CompatibleWorkerTurnDecision schema"
+    lead_only_tq_fields = {
+        "relay_question_label",
+        "target_question_label",
+        "answer_from_subtask",
+        "wait_for_subtask",
+    }
+    for props in compat_tq_defs:
+        assert not (lead_only_tq_fields & set(props)), (
+            f"Lead-only task_query fields leaked into CompatibleWorkerTurnDecision schema: "
+            f"{sorted(lead_only_tq_fields & set(props))}"
+        )
+    for bad_field, qtype, val in (
+        ("relay_question_label", "request", "Q1"),
+        ("target_question_label", "response", "Q1"),
+        ("answer_from_subtask", "response", "S1"),
+        ("wait_for_subtask", "response", "S2"),
+    ):
+        with pytest.raises(ValidationError):
+            CompatibleWorkerTurnDecision.model_validate(
+                {
+                    "actions": [
+                        {
+                            "action_type": "task_query",
+                            "task_query": {
+                                "query_type": qtype,
+                                "message": "x",
+                                bad_field: val,
+                            },
+                        }
+                    ]
+                }
+            )
+
+    # F6: ModelWorkerDelegateTaskAction preserves exact field and extra='forbid' symmetry with
+    # ModelDelegateTaskAction (no stray forward_subtask or note fields).
+    from custom_agents.structured_llm_messages import (
+        ModelDelegateTaskAction,
+        ModelWorkerDelegateTaskAction,
+    )
+
+    delegate_payload = {
+        "action_type": "delegate_task",
+        "task": {"problem_statement": "Investigate issue"},
+    }
+    lead_del = ModelDelegateTaskAction.model_validate(delegate_payload)
+    worker_del = ModelWorkerDelegateTaskAction.model_validate(delegate_payload)
+    assert set(worker_del.model_dump().keys()) == set(lead_del.model_dump().keys()) | {
+        "manager_escalation",
+    }
+    assert "forward_subtask" not in worker_del.model_dump()
+    assert "note" not in worker_del.model_dump()
+    for stray_key in ("forward_subtask", "note"):
+        with pytest.raises(ValidationError):
+            ModelWorkerDelegateTaskAction.model_validate({**delegate_payload, stray_key: None})
 
 
 def _write_golden_fixture() -> None:

@@ -318,7 +318,9 @@ each. They run in parallel on as many workers as the team allows:
   `awaiting_custody` until `team_services` confirms or resolves custody
   (bounded strictly from `awaiting_custody_since` with its own attempt counter
   and recording a drop watermark + reply metadata so a late `custody.confirmed`
-  emits a closing result instead of buffering forever): takeover preparation
+  emits a closing result — including a cancelled `task.result` rather than
+  `task.handback(not_started)` when `task.stop` arrived before custody
+  confirmation — instead of buffering forever): takeover preparation
   (`runtime_recovery.py`), startup rearm and confirmation timeouts
   (`protocol1_custody_runtime.py`, reusing `can_drop_protocol1_task`'s sequence,
   token, and confirmation guards so stale `custody.moved` frames or late
@@ -5164,6 +5166,11 @@ and `custom_messages.wire.topology.edge_allowed`) guard every message at:
 disallowed edges with durable `delivery.refused(reason='edge_not_allowed')` while
 preserving `fixed_rules` (direct `schedule_run`/`system_work` output to person,
 `task.probe` on `down`, and `access.request` to `team_services`).
+On release 0.10, `team_services/custody.py` also requires an authenticated lead
+session (`lead_host` certificate plus `session_role == "lead"`) for every
+agent-replying `task.request` copy on `work.team` so colocated workers on a lead
+host match remote workers and worker-originated delegations are refused under
+every topology (peer-delegation custody is not enabled).
 Every prompt renderer replaces self-claimed `from_agent_name` with a code-built
 `Verified Sender:` line derived from thread records, verified issuer roles,
 `TeamViewReader` roster, or verified people directory, and wraps all untrusted
@@ -9485,7 +9492,28 @@ frames, and adds zero-turn fixed-message reminders:
   `forward_result_to_person` / `forward_progress_to_person` forwards directly to the root
   request's gateway edge and emits `ledger.fact(decision_ahead_used)` to the lead (never
   duplicating edge-replying `schedule_run` frames, and clearing `decisions_ahead` on worker job
-  runs).
+  runs). To prevent double-answer races across >6s `team_services` outages:
+  (1) `team_services_task_custody` (`storage/team_custody_repository.py`) retains
+  `holder_agent_id` when `decisions_ahead` closes the root row (`decision_ahead_forwarded_at` /
+  `decision_ahead_result_forwarded`) and accepts a matching late lead `completed`/`partial` root
+  `task.result` copy idempotently without creating former-holder or late-work rows;
+  (2) the lead (`custom_agents/protocol1_work.py::_root_already_forwarded_by_decision_ahead`)
+  consults both durable root custody state and its paged `WorkLedger` (`decision_ahead_used`
+  facts) before publishing a root `task.result`; and
+  (3) the gateway (`gateway_requests` in `storage/gateway_state_repository.py` and
+  `assistant_gateway/protocol1_work.py`) persists the atomic `answered_message_id` /
+  `answered_at` single-answer claim via `claim_request_terminal_result` (serialized via SQLite
+  `BEGIN IMMEDIATE` and a per-task PostgreSQL `pg_advisory_xact_lock`, idempotent for the
+  winning `message_id` and refusing late non-winning messages) so at most one terminal answer is
+  delivered to the person across restarts or concurrent deliveries.
+- **Bounded post-rotation grace on idempotent session RPCs (`custom_transport.protocol1.live`, `custom_agents.agent_host`):**
+  When operator-mode NATS credential rotation (`rotate_credentials`) reconnects the client socket
+  in place, `MessageHost._notify_credential_change` calls `LiveHost.notify_connection_rotated()`.
+  Only idempotent session RPCs (`sessions.open`, `sessions.close`, `sessions.renew` via
+  `AgentProcessHost._request`) opt into `SESSION_RPC_POST_ROTATION_GRACE_SECONDS` (1.0 s) so a
+  core-NATS reply dropped during reconnect retries promptly with the same `request_id` instead of
+  stalling for the full 30 s kind expiry, while non-idempotent or slow host/gateway RPCs keep
+  their normal expiry window.
 - **Wire `access.request`, `access.review`, `access.resolved`, `access.decision`, and `access.withdraw`:**
   Agents submit access requests over signed protocol 1 `access.request` frames to `work.team`
   (`AgentProtocol1WorkBridge.send_access_request` / `custom_tools.providers.access`, with

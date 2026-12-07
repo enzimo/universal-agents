@@ -488,6 +488,20 @@ class GatewayStateRepository(
 
     def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]: ...
 
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]: ...
+
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, Optional[str]]: ...
+
     def update_request_status(self, correlation_id: str, status: str) -> None: ...
 
     def list_requests_for_session(
@@ -1262,7 +1276,9 @@ class _RelationalGatewayStateRepository:
                     run_state TEXT,
                     agent_types_json TEXT,
                     first_agent_at TEXT,
-                    original_message_id TEXT
+                    original_message_id TEXT,
+                    answered_message_id TEXT,
+                    answered_at TEXT
                 )
                 """
             )
@@ -1277,6 +1293,9 @@ class _RelationalGatewayStateRepository:
             # When its first agent was recorded: orders the trail, never rewritten (continuations rewrite created_at).
             ensure_column(conn, "gateway_requests", "first_agent_at", "TEXT", logger=self._logger)
             ensure_column(conn, "gateway_requests", "original_message_id", "TEXT", logger=self._logger)
+            # Dedicated durable marker proving at most one terminal task.result is delivered for one root task (C01).
+            ensure_column(conn, "gateway_requests", "answered_message_id", "TEXT", logger=self._logger)
+            ensure_column(conn, "gateway_requests", "answered_at", "TEXT", logger=self._logger)
             # Agents name a request by its task (storage.gateway_agent_trails.record_request_agent). Created after
             # the column's ensure_column, so a store from before active_task_id opens too.
             conn.execute(
@@ -3059,6 +3078,113 @@ class _RelationalGatewayStateRepository:
         if not row:
             return None
         return RequestRecord(**dict(row))
+
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]:
+        """Read-only lookup of the winning terminal ``task.result`` message_id for ``active_task_id`` (C13)."""
+
+        if not active_task_id:
+            return None
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            row = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+        if row is None or row["answered_message_id"] is None:
+            return None
+        return str(row["answered_message_id"])
+
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, Optional[str]]:
+        """Atomically record the first terminal ``task.result`` delivered for ``active_task_id`` (C01/C13/C16).
+
+        Returns ``(True, message_id)`` when this call claimed the root task's terminal answer
+        OR when ``message_id`` already holds the claim (idempotent for JetStream redelivery of
+        the same frame after a handler error or crash before replay recording; C13).
+        Returns ``(False, existing_message_id)`` when a *different* terminal ``message_id`` already
+        claimed any row for ``active_task_id`` (C16).
+        """
+
+        if not active_task_id:
+            return True, message_id
+        bind = self._dialect.bind
+        with self._connect() as conn:
+            if not isinstance(conn, _BorrowedConnection):
+                conn.begin_write()  # type: ignore[attr-defined]
+            if self._dialect is POSTGRES:
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"gateway_request_terminal_result:{active_task_id}",),
+                )
+            existing = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+            if existing is not None and existing["answered_message_id"] is not None:
+                existing_id = str(existing["answered_message_id"])
+                conn.commit()
+                if existing_id == message_id:
+                    return True, message_id
+                return False, existing_id
+            cursor = conn.execute(
+                f"""
+                UPDATE gateway_requests
+                SET answered_message_id = {bind},
+                    answered_at = {bind}
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM gateway_requests
+                      WHERE active_task_id = {bind}
+                        AND answered_message_id IS NOT NULL
+                        AND answered_message_id != {bind}
+                  )
+                """,
+                (message_id, answered_at, active_task_id, active_task_id, message_id),
+            )
+            if cursor.rowcount > 0:
+                conn.commit()
+                return True, message_id
+            existing_after = conn.execute(
+                f"""
+                SELECT answered_message_id
+                FROM gateway_requests
+                WHERE active_task_id = {bind}
+                  AND answered_message_id IS NOT NULL
+                LIMIT 1
+                """,
+                (active_task_id,),
+            ).fetchone()
+            conn.commit()
+            if existing_after is None or existing_after["answered_message_id"] is None:
+                # No request row exists for active_task_id; allow delivery normally.
+                return True, message_id
+            existing_id = str(existing_after["answered_message_id"])
+            if existing_id == message_id:
+                return True, message_id
+            return False, existing_id
 
     def get_running_request(
         self,

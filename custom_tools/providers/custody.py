@@ -14,10 +14,6 @@ from typing import Any, Optional
 
 from strands import tool
 
-from custom_agents.protocol1_late_work import (
-    decide_late_work_control,
-    reassign_subtask_custody_control,
-)
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 
@@ -51,6 +47,8 @@ async def reassign_subtask_custody(
     if agent is None:
         return json.dumps({"outcome": "error", "message": "No active agent runtime is bound."})
     try:
+        from custom_agents.protocol1_late_work import reassign_subtask_custody_control
+
         reply = await reassign_subtask_custody_control(
             agent,
             subtask_ref=subtask_id,
@@ -103,6 +101,8 @@ async def decide_late_work(
     if agent is None:
         return json.dumps({"outcome": "error", "message": "No active agent runtime is bound."})
     try:
+        from custom_agents.protocol1_late_work import decide_late_work_control
+
         reply = await decide_late_work_control(
             agent,
             subtask_ref=subtask_id,

@@ -39,8 +39,6 @@ from pathlib import Path
 from typing import Any, Collection, Optional
 
 from custom_messages.contracts.schedule_worker_v1 import worker_digest
-from custom_messages.wire.partitions import OWNED, agent_partition
-from custom_transport.protocol1.host_partitions import AGENT_ID_PATTERN
 from storage.runtime_state_repository import (
     STABLE_IDENTITY_ACTIVE,
     StableAgentIdentityRow,
@@ -114,7 +112,15 @@ def _runtime_state_store(agent: Any) -> Any:
     return getattr(tm, "runtime_state_store", None) if tm is not None else None
 
 
+def _agent_partition(team_id: str, agent_id: str, partition_count: int) -> int:
+    from custom_messages.wire.partitions import agent_partition
+
+    return int(agent_partition(team_id, agent_id, partition_count))
+
+
 def _is_valid_agent_id(candidate: str) -> bool:
+    from custom_transport.protocol1.host_partitions import AGENT_ID_PATTERN
+
     return bool(candidate) and bool(AGENT_ID_PATTERN.fullmatch(candidate))
 
 
@@ -137,6 +143,8 @@ def _partition_status(
         return "usable", host_runtime
     get_record = getattr(tracker, "partition_record", None)
     record = get_record(partition) if callable(get_record) else None
+    from custom_messages.wire.partitions import OWNED
+
     if record is not None and record.state == OWNED and record.host != host_runtime:
         return "lost", str(record.host)
     return "pending", None if record is None else str(record.host)
@@ -172,7 +180,7 @@ def _seed_prior_agent_id_for_upgrade(
         owner_id = str(getattr(row, "owner_agent_id", "") or "").strip()
         if not _is_valid_agent_id(owner_id) or owner_id in used_ids:
             continue
-        if usable and agent_partition(team_id, owner_id, partition_count) not in usable:
+        if usable and _agent_partition(team_id, owner_id, partition_count) not in usable:
             continue
         if owner_id not in candidates:
             candidates.append(owner_id)
@@ -220,7 +228,7 @@ def lookup_persisted_stable_agent_id(
     if row is None or row.status != STABLE_IDENTITY_ACTIVE:
         return None
     if usable_partitions is not None and partition_count is not None:
-        if agent_partition(team_id, row.agent_id, partition_count) not in usable_partitions:
+        if _agent_partition(team_id, row.agent_id, partition_count) not in usable_partitions:
             return None
     return row.agent_id
 
@@ -475,7 +483,7 @@ async def resolve_stable_agent_id(
                 action="kept_pending_partition",
             )
         count = int(tracker.partition_count_snapshot)
-        part = agent_partition(team_id, existing.agent_id, count)
+        part = _agent_partition(team_id, existing.agent_id, count)
         effective_log_interval = (
             float(getattr(host, "partition_wait_seconds", 10.0))
             if log_interval is None
@@ -509,7 +517,7 @@ async def resolve_stable_agent_id(
             used_ids = await asyncio.to_thread(_known_team_agent_ids, store, team_id)
             used_ids.add(existing.agent_id)
             new_agent_id = _draw_unused_agent_id(host, exclude_ids=used_ids)
-            new_part = agent_partition(team_id, new_agent_id, count)
+            new_part = _agent_partition(team_id, new_agent_id, count)
             now_iso = datetime.now(timezone.utc).isoformat()
             retired_row, new_row = await asyncio.to_thread(
                 store.reassign_stable_agent_identity,
@@ -583,7 +591,7 @@ async def resolve_stable_agent_id(
     elif (
         _is_valid_agent_id(current_id)
         and current_id not in used_ids
-        and (not usable or agent_partition(team_id, current_id, count) in usable)
+        and (not usable or _agent_partition(team_id, current_id, count) in usable)
     ):
         candidate = current_id
     elif tracker is not None and usable:
@@ -602,7 +610,7 @@ async def resolve_stable_agent_id(
         candidate_agent_id=candidate,
         now=now_iso,
     )
-    part_out = agent_partition(team_id, saved.agent_id, count) if tracker is not None and count > 0 else None
+    part_out = _agent_partition(team_id, saved.agent_id, count) if tracker is not None and count > 0 else None
     action = "assigned" if saved.agent_id == candidate else "reused"
     logger.info(
         "Resolved configured agent stable ID. event=stable_agent_id_%s team=%s slot=%s "

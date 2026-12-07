@@ -145,6 +145,9 @@ AGENT_ADDRESS = "ctl.agent.{agent}"
 SKILLS_EVENT_ADDRESS = "evt.skills_changed"
 # How long a retry waits while the authority or the team services are not answering yet.
 RETRY_SECONDS = (0.5, 1.0, 2.0, 5.0, 10.0)
+# Bounded reply grace for idempotent session RPCs (sessions.open/close/renew) after an
+# operator-mode NATS credential rotation reconnects the socket mid-flight.
+SESSION_RPC_POST_ROTATION_GRACE_SECONDS = 1.0
 # How long a refused session waits before it is asked for again: the first, doubling up to the last.
 REFUSED_RETRY_SECONDS = (5.0, 300.0)
 # Why an agent has no session, as its component's code in the host record says (module docstring).
@@ -362,6 +365,7 @@ class AgentProcessHost:
     _background: set[asyncio.Task[Any]] = field(default_factory=set)
     _pending_closes: dict[str, tuple[str, str]] = field(default_factory=dict)
     _cleanup_needed: bool = True
+    _cleanup_wake: Optional[asyncio.Event] = None
     # The team's live agents (module docstring).
     team_agents: Optional[TeamAgents] = None
     # Verified 5-entry UA1_TEAM_VIEW_<team> watcher for turn digests and roster lookups.
@@ -414,6 +418,7 @@ class AgentProcessHost:
         if self.loop is None:
             self.loop = asyncio.get_running_loop()
             self._joined, self._stop = asyncio.Event(), asyncio.Event()
+            self._cleanup_wake = asyncio.Event()
             self._partition_wake = asyncio.Event()
             self.host = MessageHost(
                 self.layout,
@@ -1270,7 +1275,13 @@ class AgentProcessHost:
 
     async def _request(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         assert self.host is not None and self.host.live is not None
-        reply = await self.host.live.request(kind, body, self._audience(), team=self.team)
+        reply = await self.host.live.request(
+            kind,
+            body,
+            self._audience(),
+            team=self.team,
+            post_rotation_grace_seconds=SESSION_RPC_POST_ROTATION_GRACE_SECONDS,
+        )
         return dict(reply.raw["body"])
 
     async def _close_earlier_sessions(self) -> None:
@@ -1341,13 +1352,26 @@ class AgentProcessHost:
 
     async def _session_cleanup(self) -> None:
         assert self._stop is not None
+        wake = self._cleanup_wake
         while not self._stop.is_set():
+            if wake is not None:
+                wake.clear()
             if self._cleanup_needed:
                 await self._close_earlier_sessions()
             for session in list(self._pending_closes):
                 await self._try_close(session)
+            if self._stop.is_set():
+                break
+            if wake is not None and wake.is_set():
+                continue
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=SESSION_CLEANUP_SECONDS)
+                if wake is not None:
+                    await asyncio.wait_for(
+                        _first_of(self._stop, wake),
+                        timeout=SESSION_CLEANUP_SECONDS,
+                    )
+                else:
+                    await asyncio.wait_for(self._stop.wait(), timeout=SESSION_CLEANUP_SECONDS)
             except asyncio.TimeoutError:
                 pass
 
@@ -1391,6 +1415,8 @@ class AgentProcessHost:
         agent_id = str(hosted.agent.id)
         if not opened:
             return
+        if self._cleanup_needed and self._cleanup_wake is not None:
+            self._cleanup_wake.set()
         if self.agents.get(agent_id) is not hosted:  # the agent left while its session was opening
             await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
             return

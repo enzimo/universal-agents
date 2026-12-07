@@ -471,6 +471,28 @@ class GatewayStateStore:
     def get_request_by_task_id(self, active_task_id: str) -> Optional[RequestRecord]:
         return self._repository.get_request_by_task_id(active_task_id)
 
+    def get_request_terminal_result_message_id(
+        self,
+        *,
+        active_task_id: str,
+    ) -> Optional[str]:
+        return self._repository.get_request_terminal_result_message_id(
+            active_task_id=active_task_id,
+        )
+
+    def claim_request_terminal_result(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, Optional[str]]:
+        return self._repository.claim_request_terminal_result(
+            active_task_id=active_task_id,
+            message_id=message_id,
+            answered_at=answered_at,
+        )
+
     def update_request_status(self, correlation_id: str, status: str) -> None:
         self._repository.update_request_status(correlation_id, status)
 

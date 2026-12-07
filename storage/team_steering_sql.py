@@ -25,7 +25,6 @@ from custom_messages.contracts.routing_v1 import (
     INTENT_TEXT_MAX_CHARS,
     normalize_intent_text,
 )
-from custom_messages.wire.encoding import format_timestamp
 from storage.operation_outcomes import CommandOutcome
 from storage.protocol1_durable_repository import (
     DurableOutboxEntry,
@@ -1293,6 +1292,8 @@ def extend_steering_hold_in_tx(
             WHERE team_id = {p} AND person_steering_id = {p}""",
         (_iso_utc(effective_until), now_text, team_id, person_steering_id),
     )
+    from custom_messages.wire.encoding import format_timestamp
+
     reply: dict[str, Any] = {
         "outcome": "ok",
         "state": "hold_extended",

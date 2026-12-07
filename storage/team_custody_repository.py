@@ -2685,6 +2685,42 @@ class TeamCustodyRepository:
                         )
                         conn.commit()
                         return CustodyTransitionResult(False, row, None, status)
+                    # C02: When decisions_ahead already closed the root row and forwarded the
+                    # subtask result (for example after a >6s team_services outage during which
+                    # the lead timed out and published its own root task.result), accept the
+                    # lead's matching late root copy idempotently without disturbing custody
+                    # or creating former-holder/late-work rows.
+                    matching_decision_ahead_late_root = (
+                        row.decision_ahead_result_forwarded
+                        and outcome_state in {"completed", "partial"}
+                        and bool(sender_agent_id)
+                        and sender_agent_id == row.holder_agent_id
+                        and (
+                            row.custody_token == 0
+                            or (
+                                outcome_custody_token is not None
+                                and int(outcome_custody_token) == row.custody_token
+                            )
+                        )
+                    )
+                    if matching_decision_ahead_late_root:
+                        status = (
+                            record_replay(conn, self.dialect, replay_admission)
+                            if replay_admission is not None
+                            else ReplayStatus.NEW
+                        )
+                        conn.commit()
+                        _LOGGER.info(
+                            "Ignored late lead root task.result copy because decisions_ahead already forwarded "
+                            "and closed this root task. event=team_custody_decision_ahead_late_root_result_ignored "
+                            "team=%s task_id=%s sender=%s custody_token=%s outcome_state=%s",
+                            team_id,
+                            task_id,
+                            sender_agent_id,
+                            row.custody_token,
+                            outcome_state,
+                        )
+                        return CustodyTransitionResult(False, row, None, status)
                     conn.rollback()
                     return CustodyTransitionResult(
                         False,

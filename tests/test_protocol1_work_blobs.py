@@ -728,10 +728,33 @@ async def test_oversized_result_artifacts_and_notify_attachments_round_trip_and_
     assert len(delivered_notice.attachments) == 1
     assert reader.read(delivered_notice.attachments[0]) == chart_bytes
 
-    # Tampered person.notify blob must be refused with DeliveryRefused.
+    # Tampered person.notify blob must be refused with DeliveryRefused (use a fresh
+    # notice_id so C38 notice_id dedupe does not short-circuit before blob verification).
+    tampered_notice = UserNotification(
+        notification_id="notif_blob_tampered_1",
+        task_id="task_res_1",
+        text="Here is a tampered chart",
+        attachments=notice.attachments,
+    )
+    await h["agent_bridge"].send_person_notify(
+        notification=tampered_notice,
+        reply_edge=EDGE_ID,
+        delivery_ref=h["alice_delivery_ref"],
+        conversation_id="conv_blob",
+        authority=authority,
+        person_id=ALICE_ID,
+    )
+    tampered_pub = h["agent_outbox_js"].published[-1]
+    tampered_delivery = _verify_published(
+        tampered_pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
+        scope=f"gw:{TEAM}",
+        now=h["clock"](),
+    )
     h["gw_bridge"]._blob_store = _TamperedBlobStore(h["blob_store"])
     with pytest.raises(DeliveryRefused):
-        await h["gw_bridge"].handle_edge_delivery(notify_delivery)
+        await h["gw_bridge"].handle_edge_delivery(tampered_delivery)
 
 
 @pytest.mark.asyncio

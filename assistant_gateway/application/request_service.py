@@ -113,6 +113,28 @@ class GatewayRequestService:
     def get_by_task_id(self, active_task_id: str) -> RequestRecord | None:
         return self._repository.get_request_by_task_id(active_task_id)
 
+    def get_terminal_result_message_id(self, *, active_task_id: str) -> str | None:
+        """Read-only lookup of the winning terminal ``task.result`` message_id for ``active_task_id`` (C13)."""
+
+        return self._repository.get_request_terminal_result_message_id(
+            active_task_id=active_task_id,
+        )
+
+    def claim_terminal_result_delivery(
+        self,
+        *,
+        active_task_id: str,
+        message_id: str,
+        answered_at: str,
+    ) -> tuple[bool, str | None]:
+        """Atomically claim the one terminal ``task.result`` delivery for ``active_task_id``."""
+
+        return self._repository.claim_request_terminal_result(
+            active_task_id=active_task_id,
+            message_id=message_id,
+            answered_at=answered_at,
+        )
+
     def update_status(self, correlation_id: str, status: str) -> None:
         self._repository.update_request_status(correlation_id, status)
 
