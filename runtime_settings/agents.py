@@ -3,7 +3,7 @@
 from __future__ import annotations
 import copy
 from functools import lru_cache
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 from runtime_settings.knowledge import KnowledgeSettings
 from runtime_settings.memory import (
@@ -27,13 +27,18 @@ from runtime_settings.timed_waits import (
 from default_values import (
     AGENT_DEFAULTS,
     MAX_BLOB_RETENTION_DAYS,
+    MAX_CHECKPOINT_INTERVAL_SECONDS,
     MAX_STEERING_ACCOUNT_WAIT_SECONDS,
     MAX_STEERING_HOLD_MARGIN_SECONDS,
     MAX_STEERING_HOLD_SECONDS,
+    MAX_UNREACHABLE_OVERDUE_SECONDS,
     MIN_BLOB_RETENTION_DAYS,
+    MIN_CHECKPOINT_INTERVAL_SECONDS,
     MIN_STEERING_ACCOUNT_WAIT_SECONDS,
     MIN_STEERING_HOLD_MARGIN_SECONDS,
     MIN_STEERING_HOLD_SECONDS,
+    MIN_UNREACHABLE_OVERDUE_SECONDS,
+    VALID_CUTOFF_DEADLINE_ACTIONS,
 )
 from custom_messages.wire.kinds import TOPOLOGIES as WIRE_TOPOLOGIES
 from runtime_settings.common import (
@@ -99,6 +104,12 @@ TEAM_STEERING_SETTING_FIELDS = (
     "steering_hold_margin_seconds",
 )
 
+TEAM_CUTOFF_WAITING_SETTING_FIELDS = (
+    "unreachable_overdue_seconds",
+    "checkpoint_interval_seconds",
+    "cutoff_deadline_action",
+)
+
 
 def refuse_per_type_team_steering_settings(agent_overrides: Any, agent_type: str = "<agent type>") -> None:
     """Refuse team steering timer settings inside per-agent-type overrides (team-wide only)."""
@@ -111,6 +122,36 @@ def refuse_per_type_team_steering_settings(agent_overrides: Any, agent_type: str
                 f"agent_types.{agent_type}.agent.{field_name} is not allowed: "
                 f"{field_name} is a team-wide setting under top-level agent.{field_name}."
             )
+
+
+def refuse_per_type_cutoff_waiting_settings(agent_overrides: Any, agent_type: str = "<agent type>") -> None:
+    """Refuse cut-off waiting-rule settings inside per-agent-type overrides (team-wide only)."""
+
+    if not isinstance(agent_overrides, dict):
+        return
+    for field_name in TEAM_CUTOFF_WAITING_SETTING_FIELDS:
+        if field_name in agent_overrides:
+            raise ValueError(
+                f"agent_types.{agent_type}.agent.{field_name} is not allowed: "
+                f"{field_name} is a team-wide setting under top-level agent.{field_name}."
+            )
+
+
+def validate_cutoff_deadline_action(value: Any) -> Literal["partial_result", "continue", "stop"]:
+    """Validate ``agent.cutoff_deadline_action`` against the closed wire deadline rule enum."""
+
+    if not isinstance(value, str):
+        raise ValueError(
+            "agent.cutoff_deadline_action must be one of "
+            f"{', '.join(VALID_CUTOFF_DEADLINE_ACTIONS)}, not {value!r}."
+        )
+    cleaned = value.strip()
+    if cleaned not in VALID_CUTOFF_DEADLINE_ACTIONS:
+        raise ValueError(
+            "agent.cutoff_deadline_action must be one of "
+            f"{', '.join(VALID_CUTOFF_DEADLINE_ACTIONS)}, not {value!r}."
+        )
+    return cleaned  # type: ignore[return-value]
 
 
 def check_tool_presentation(value: Optional[str]) -> Optional[str]:
@@ -213,6 +254,11 @@ class AgentRuntimeDefaultsSettings(BaseModel):
     steering_account_wait_seconds: int = AGENT_DEFAULTS.steering_account_wait_seconds.value
     steering_hold_seconds: int = AGENT_DEFAULTS.steering_hold_seconds.value
     steering_hold_margin_seconds: int = AGENT_DEFAULTS.steering_hold_margin_seconds.value
+    unreachable_overdue_seconds: int = AGENT_DEFAULTS.unreachable_overdue_seconds.value
+    checkpoint_interval_seconds: int = AGENT_DEFAULTS.checkpoint_interval_seconds.value
+    cutoff_deadline_action: Literal["partial_result", "continue", "stop"] = (
+        "partial_result"
+    )
     same_role_runtime_takeover_enabled: bool = (
         AGENT_DEFAULTS.same_role_runtime_takeover_enabled.value
     )
@@ -327,6 +373,31 @@ class AgentRuntimeDefaultsSettings(BaseModel):
             least=MIN_STEERING_HOLD_MARGIN_SECONDS,
             most=MAX_STEERING_HOLD_MARGIN_SECONDS,
         )
+
+    @field_validator("unreachable_overdue_seconds", mode="before")
+    @classmethod
+    def _validate_unreachable_overdue_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.unreachable_overdue_seconds",
+            least=MIN_UNREACHABLE_OVERDUE_SECONDS,
+            most=MAX_UNREACHABLE_OVERDUE_SECONDS,
+        )
+
+    @field_validator("checkpoint_interval_seconds", mode="before")
+    @classmethod
+    def _validate_checkpoint_interval_seconds(cls, value: Any) -> int:
+        return whole_number(
+            value,
+            name="agent.checkpoint_interval_seconds",
+            least=MIN_CHECKPOINT_INTERVAL_SECONDS,
+            most=MAX_CHECKPOINT_INTERVAL_SECONDS,
+        )
+
+    @field_validator("cutoff_deadline_action", mode="before")
+    @classmethod
+    def _validate_cutoff_deadline_action(cls, value: Any) -> Literal["partial_result", "continue", "stop"]:
+        return validate_cutoff_deadline_action(value)
 
     @field_validator(*TOOL_LIST_FIELDS)
     @classmethod
@@ -463,6 +534,7 @@ class AgentRuntimeOverrideSettings(BaseModel):
             refuse_per_type_wait_limits(value)
             refuse_per_type_allowed_topologies(value)
             refuse_per_type_team_steering_settings(value)
+            refuse_per_type_cutoff_waiting_settings(value)
         return value
 
     @field_validator("schedule_worker_rules")

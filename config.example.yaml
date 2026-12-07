@@ -498,6 +498,9 @@ agent:
   steering_account_wait_seconds: 15             # Seconds team services wait for held workers' task.account reports before starting the lead steering turn (1 to 120, strictly less than steering_hold_seconds). Agents cannot change it.
   steering_hold_seconds: 300                    # Seconds a steering hold waits for the lead's decision before releasing held workers with person_after_timeout (2 to 3600). Agents cannot change it.
   steering_hold_margin_seconds: 30              # Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline (1 to 600). Agents cannot change it.
+  unreachable_overdue_seconds: 86400            # Seconds to wait for unreachable delegated work with no task deadline before marking it overdue (5 to 604800; 7-day cap per Decision 45). Agents cannot change it.
+  checkpoint_interval_seconds: 300              # Maximum seconds between periodic task.progress checkpoints sent by holders (5 to 300; <= 5 minutes per Decision 63). Agents cannot change it.
+  cutoff_deadline_action: partial_result        # Default rule a cut-off holder follows at a task deadline ('partial_result', 'continue', or 'stop'). Agents cannot change it.
   deferred_message_warning_threshold: 10        # Warn when deferred inbound delivery backlog reaches this count.
   max_deferred_messages: 100                    # Bound durable deferred admission; excess work remains with NATS for redelivery.
   tool_allowlist: null                          # Optional exact tool-name allowlist. null means no allowlist; [] means no tools. A name that is no tool function is refused.

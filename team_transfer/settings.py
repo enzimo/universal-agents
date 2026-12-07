@@ -151,7 +151,10 @@ class SettingsSection:
     #     UA1_TEAM_VIEW_<team>) joined it.
     # 27: agent.steering_account_wait_seconds (default 15), agent.steering_hold_seconds (default 300),
     #     and agent.steering_hold_margin_seconds (default 30) joined it.
-    schema_version: ClassVar[int] = 27
+    # 28: agent.unreachable_overdue_seconds (default 86400, max 604800),
+    #     agent.checkpoint_interval_seconds (default 300, max 300), and
+    #     agent.cutoff_deadline_action (default 'partial_result') joined it.
+    schema_version: ClassVar[int] = 28
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -874,10 +877,14 @@ __all__ = [
 # V27 added agent.steering_account_wait_seconds (default 15), agent.steering_hold_seconds (default 300),
 # and agent.steering_hold_margin_seconds (default 30); older exports omit them and take their defaults
 # while explicit choices travel unchanged.
+# V28 added agent.unreachable_overdue_seconds (default 86400, max 604800),
+# agent.checkpoint_interval_seconds (default 300, max 300), and
+# agent.cutoff_deadline_action (default 'partial_result'); older exports omit them and take their
+# defaults while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 27 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 28 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -896,6 +903,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings
