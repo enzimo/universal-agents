@@ -17,13 +17,21 @@ from uuid import uuid4
 
 import pytest
 
-from custom_messages.enums import ChangeRecordKind
+from custom_messages.enums import ChangeRecordKind, ChangeRefusal, ObjectiveStatus
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_ledger import (
     CHANGE_REQUESTS_TABLE,
+    ChangeRefused,
+    ChangeType,
+    ChangeWriter,
+    ChangeWriterKind,
+    PlannedChange,
+    RecordRef,
     RequestState,
+    check_change,
     ensure_ledger_tables,
     open_request,
+    work_writer,
 )
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.coordination_repository import (
@@ -34,6 +42,8 @@ from storage.coordination_repository import (
     ClaimState,
     CoordinationRepository,
     NoteState,
+    RESOURCE_KEY_MAX_LEN,
+    RESOURCE_KEY_PATTERN,
     RESOURCE_NOTES_TABLE,
     RequestKind,
     WORK_CLAIMS_TABLE,
@@ -46,18 +56,24 @@ from storage.coordination_repository import (
     create_coordination_repository,
     find_overlapping_claims,
     find_overlapping_waits,
+    format_storage_utc,
+    insert_claim_tx,
+    insert_wait_tx,
     is_file_key,
     is_folder_key,
     is_person_space_key,
+    list_pending_wait_ends,
     list_resource_notes,
+    lock_team_coordination,
     next_wait_seq,
+    on_record_removed,
     person_scope_for_key,
     prefix_upper_bound,
     record_ref_to_resource_key,
     resource_relation,
     validate_resource_key,
 )
-from storage.postgres_connection import KNOWLEDGE_WRITE_LOCK_KEY, connect_postgres
+from storage.postgres_connection import KNOWLEDGE_WRITE_LOCK_KEY, PINNED_MEMORY_WRITE_LOCK_KEY, connect_postgres
 from storage.sql_dialect import POSTGRES, SQLITE
 from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import table_column_names
@@ -245,22 +261,21 @@ def test_resource_key_grammar_relations_and_person_scope() -> None:
     with pytest.raises(ValueError):
         validate_resource_key("file:users/")
 
+    # C14: pattern and max_length loaded verbatim from frozen v1 common.schema.json.
+    schema_doc = json.loads(
+        (Path(__file__).resolve().parents[1] / "contracts/messages/v1/schemas/common.schema.json").read_text(encoding="utf-8")
+    )
+    assert RESOURCE_KEY_PATTERN == schema_doc["$defs"]["resource_key"]["pattern"]
+    assert RESOURCE_KEY_MAX_LEN == schema_doc["$defs"]["resource_key"]["maxLength"]
+
+    # C11: fallback mapper covers straightforward kinds and returns None (never raises) for knowledge/memory/invalid.
     assert record_ref_to_resource_key(ChangeRecordKind.FILE, "team/a.md") == ("file:team/a.md", "")
-    assert record_ref_to_resource_key(ChangeRecordKind.KNOWLEDGE_PAGE, "personal:alice:trip", person_id=ALICE) == (
-        "record:knowledge_page:personal:trip",
-        "alice",
-    )
-    assert record_ref_to_resource_key(ChangeRecordKind.MEMORY_FACT, "usermem:7", person_id=ALICE) == (
-        "record:memory_fact:usermem:7",
-        ALICE,
-    )
-    assert record_ref_to_resource_key(ChangeRecordKind.MEMORY_FACT, "coremem:9") == (
-        "record:memory_fact:coremem:9",
-        "",
-    )
     assert record_ref_to_resource_key(ChangeRecordKind.SCHEDULE, "sched_1") == ("record:schedule:sched_1", "")
     assert record_ref_to_resource_key(ChangeRecordKind.OBJECTIVE, "obj_1") == ("record:objective:obj_1", "")
     assert record_ref_to_resource_key(ChangeRecordKind.HEARTBEAT_ITEM, "hb_1") == ("record:heartbeat_item:hb_1", "")
+    assert record_ref_to_resource_key(ChangeRecordKind.KNOWLEDGE_PAGE, "kb_page_0a1b2c3d4e5f") is None
+    assert record_ref_to_resource_key(ChangeRecordKind.MEMORY_FACT, "01950000-0000-7000-8000-000000000001") is None
+    assert record_ref_to_resource_key(ChangeRecordKind.FILE, "team/../escape") is None
 
 
 def test_sqlite_synchronous_full_and_in_place_change_requests_upgrade(
@@ -631,9 +646,8 @@ def test_postgres_upgrade_scale_index_lookup_and_lock_order() -> None:
         assert cnt.other_requests == 19
         assert len(claims) == 50
 
-    # 3. C10 canonical lock order concurrency check on real PG 19:
-    #    store advisory lock -> lock_team_coordination racing pure lock_team_coordination workers.
-    def _worker(with_store_lock: bool) -> int:
+    # 3. Concurrent FIFO wait_seq allocation on PostgreSQL 19 (C12).
+    def _seq_worker(with_store_lock: bool) -> int:
         with repo.connect() as c:
             c.begin_write()
             if with_store_lock:
@@ -643,6 +657,423 @@ def test_postgres_upgrade_scale_index_lookup_and_lock_order() -> None:
             return seq
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futs = [pool.submit(_worker, i % 2 == 0) for i in range(16)]
+        futs = [pool.submit(_seq_worker, i % 2 == 0) for i in range(16)]
         seqs = sorted(f.result(timeout=15) for f in futs)
     assert seqs == list(range(1, 17))
+
+    # 4. Real C10/C12 PostgreSQL 19 barrier race: record delete under store lock + on_record_removed
+    #    racing a claim and a wait on the same record.
+    import threading
+
+    race_team = f"team_pg_race_{uuid4().hex[:10]}"
+    race_key = "record:memory_fact:coremem:909"
+    # Pre-seed an initial claim and wait so on_record_removed has live rows to end even if it runs first.
+    with repo.connect() as c:
+        c.begin_write()
+        lock_team_coordination(c, POSTGRES, race_team)
+        insert_claim_tx(
+            c, POSTGRES, team_id=race_team, claim_id="clm_pre", request_id="req_pre",
+            root_task_id="root_pre", person_id=ALICE, agent_id="agent_pre", task_id="task_pre",
+            reason="editing", resources=[race_key], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            c, POSTGRES, team_id=race_team, wait_id="wait_pre", request_id="req_wpre",
+            root_task_id="root_wpre", task_id="task_wpre", person_id=BOB, agent_id="agent_wpre",
+            target_type="resource", resource_key=race_key, reason="waiting",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
+        )
+        c.commit()
+
+    barrier = threading.Barrier(3)
+
+    def _delete_with_store_lock() -> int:
+        with repo.connect() as c:
+            c.begin_write()
+            c.execute("SELECT pg_advisory_xact_lock(%s)", (PINNED_MEMORY_WRITE_LOCK_KEY,))
+            barrier.wait(timeout=10)
+            staged = on_record_removed(c, POSTGRES, team_id=race_team, resource_key=race_key, person_scope="", now=NOW + timedelta(seconds=1))
+            c.commit()
+            return len(staged)
+
+    def _claim_record() -> str:
+        with repo.connect() as c:
+            c.begin_write()
+            barrier.wait(timeout=10)
+            lock_team_coordination(c, POSTGRES, race_team)
+            existing = find_overlapping_claims(c, POSTGRES, team_id=race_team, resource_key=race_key, person_scope="", now=NOW + timedelta(seconds=1))
+            if existing:
+                c.rollback()
+                return "refused"
+            insert_claim_tx(
+                c, POSTGRES, team_id=race_team, claim_id="clm_race", request_id="req_race",
+                root_task_id="root_race", person_id=ALICE, agent_id="agent_r", task_id="task_r",
+                reason="race claim", resources=[race_key], created_at=NOW + timedelta(seconds=1),
+                ends_at=NOW + timedelta(minutes=16),
+            )
+            c.commit()
+            return "claimed"
+
+    def _wait_record() -> str:
+        with repo.connect() as c:
+            c.begin_write()
+            barrier.wait(timeout=10)
+            lock_team_coordination(c, POSTGRES, race_team)
+            insert_wait_tx(
+                c, POSTGRES, team_id=race_team, wait_id="wait_race", request_id="req_wrace",
+                root_task_id="root_wrace", task_id="task_wrace", person_id=BOB, agent_id="agent_wr",
+                target_type="resource", resource_key=race_key, reason="race wait",
+                created_at=NOW + timedelta(seconds=1), ends_by=NOW + timedelta(minutes=31),
+            )
+            c.commit()
+            return "waited"
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        f_del = pool.submit(_delete_with_store_lock)
+        f_clm = pool.submit(_claim_record)
+        f_wt = pool.submit(_wait_record)
+        staged_count = f_del.result(timeout=15)
+        claim_outcome = f_clm.result(timeout=15)
+        wait_outcome = f_wt.result(timeout=15)
+
+    assert staged_count >= 1
+    assert claim_outcome in {"refused", "claimed"}
+    assert wait_outcome == "waited"
+    with repo.connect() as c:
+        pending = list_pending_wait_ends(c, POSTGRES, team_id=race_team)
+        assert any(p.wait_id == "wait_pre" and p.ended == {"why": "record_removed"} for p in pending)
+
+
+def test_fixed_width_utc_z_suffix_expiry_within_same_second(tmp_path: Path) -> None:
+    """C13: A 'Z'-suffixed ends_at normalizes to fixed-width UTC microseconds and expires cleanly inside the same second."""
+
+    repo = _sqlite_repo(tmp_path)
+    with repo.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        rec = insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_z", request_id="req_z", root_task_id="root_z",
+            person_id=ALICE, agent_id="agent_z", task_id="task_z", reason="z test",
+            resources=["file:team/z.md"],
+            created_at="2026-12-07T17:45:00Z",
+            ends_at="2026-12-07T18:00:00Z",
+        )
+        conn.commit()
+        assert rec.ends_at_utc == format_storage_utc("2026-12-07T18:00:00Z")
+        assert rec.ends_at_utc.endswith(".000000+00:00")
+        # 500ms BEFORE ends_at -> live; 500ms AFTER ends_at (same second!) -> expired.
+        before = datetime(2026, 12, 7, 17, 59, 59, 500000, tzinfo=timezone.utc)
+        after_same_second = datetime(2026, 12, 7, 18, 0, 0, 500000, tzinfo=timezone.utc)
+        assert len(find_overlapping_claims(conn, SQLITE, team_id=TEAM, resource_key="file:team/z.md", person_scope="", now=before)) == 1
+        assert find_overlapping_claims(conn, SQLITE, team_id=TEAM, resource_key="file:team/z.md", person_scope="", now=after_same_second) == []
+
+
+def test_c01_system_and_unchecked_writers_enforced_in_check_change(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """C01 + C11: SYSTEM writers, unchecked writers, and unmappable keys in check_change."""
+
+    repo = _sqlite_repo(tmp_path)
+    with repo.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_person", person_id=ALICE, now=NOW, root_task_id="root_p")
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_p", request_id="req_person", root_task_id="root_p",
+            person_id=ALICE, agent_id="agent_a", task_id="task_a", reason="person editing schedule",
+            resources=["record:schedule:sched_42"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_sys1", request_id="sys_root_1", root_task_id="sys_root_1",
+            person_id="", agent_id="agent_sys", task_id="sys_root_1", reason="team maintenance",
+            resources=["record:schedule:sched_99"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        conn.commit()
+
+        planned_42 = PlannedChange(
+            RecordRef(ChangeRecordKind.SCHEDULE, "sched_42"),
+            ChangeType.CHANGE,
+            fields=frozenset({"instruction"}),
+            coordination_key=("record:schedule:sched_42", ""),
+        )
+        planned_99 = PlannedChange(
+            RecordRef(ChangeRecordKind.SCHEDULE, "sched_99"),
+            ChangeType.CHANGE,
+            fields=frozenset({"instruction"}),
+            coordination_key=("record:schedule:sched_99", ""),
+        )
+        # 1. SYSTEM writer (even with empty coordination_request_id) is refused by a person's claim.
+        with pytest.raises(ChangeRefused) as exc1:
+            check_change(conn, SQLITE, team_id=TEAM, writer=ChangeWriter(ChangeWriterKind.SYSTEM), change=planned_42, now=NOW)
+        assert exc1.value.reason is ChangeRefusal.RECORD_BUSY
+        assert exc1.value.details["claim"]["claim_id"] == "clm_p"
+
+        # 2. Unchecked request writer (checked=False) is STILL refused by a live claim.
+        unchecked = work_writer(person_id=BOB, request_id="req_bob_unchecked", checked=False)
+        with pytest.raises(ChangeRefused) as exc2:
+            check_change(conn, SQLITE, team_id=TEAM, writer=unchecked, change=planned_42, now=NOW)
+        assert exc2.value.reason is ChangeRefusal.RECORD_BUSY
+
+        # 3. One SYSTEM run is refused by another SYSTEM run's claim, while the holder SYSTEM run succeeds.
+        sys_other = work_writer(person_id="", request_id="", checked=True, coordination_request_id="sys_root_2")
+        sys_owner = work_writer(person_id="", request_id="", checked=True, coordination_request_id="sys_root_1")
+        with pytest.raises(ChangeRefused) as exc3:
+            check_change(conn, SQLITE, team_id=TEAM, writer=sys_other, change=planned_99, now=NOW)
+        assert exc3.value.reason is ChangeRefusal.RECORD_BUSY
+        assert exc3.value.details["claim"]["whose"] == "team_maintenance"
+        check_change(conn, SQLITE, team_id=TEAM, writer=sys_owner, change=planned_99, now=NOW)
+
+        # 4. C11: unmappable coordination key never raises; logs shared_work_key_unmappable and skips claim check.
+        bad_planned = PlannedChange(
+            RecordRef(ChangeRecordKind.FILE, "not valid/../path"),
+            ChangeType.CREATE,
+            coordination_key=("file:team/../bad", ""),
+        )
+        caplog.clear()
+        check_change(conn, SQLITE, team_id=TEAM, writer=ChangeWriter(ChangeWriterKind.SYSTEM), change=bad_planned, now=NOW)
+        assert "shared_work_key_unmappable" in caplog.text
+
+
+def test_c11_real_store_planners_record_busy_and_record_removed(tmp_path: Path) -> None:
+    """C11: Real knowledge, pinned-memory, schedule, objective, and heartbeat stores enforce claims and trigger record_removed."""
+
+    from custom_messages.records.objectives import ObjectiveRecord
+    from knowledge_base.records import KnowledgeActor, KnowledgeError, PageChange, PageDraft, PageKey, PageMerge
+    from knowledge_base.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
+    from storage.heartbeat_changes import HeartbeatWriter
+    from storage.heartbeat_repository import create_heartbeat_repository
+    from storage.knowledge_repository import create_knowledge_repository
+    from storage.objective_changes import ObjectiveWriter
+    from storage.objective_repository import create_objective_repository
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
+    from storage.schedule_changes import ScheduleWriter
+    from storage.schedule_repository import RowWrite, create_schedule_repository
+
+    def _pc(
+        key: PageKey,
+        actor: KnowledgeActor,
+        page_draft: PageDraft,
+        *,
+        base_revision: int = 0,
+        status: PageStatus = PageStatus.ACTIVE,
+        kind: ChangeKind | None = None,
+    ) -> PageChange:
+        return PageChange(
+            key=key,
+            base_revision=base_revision,
+            draft=page_draft,
+            status=status,
+            change_kind=kind or (ChangeKind.CREATE if base_revision == 0 else ChangeKind.EDIT),
+            change_summary="test",
+            actor=actor,
+            link_targets=(),
+            fingerprint=f"fp_{key.slug}_{base_revision}",
+        )
+
+    db_path = str(tmp_path / "stores.db")
+    settings = StorageSettings(backend=STORAGE_BACKEND_SQLITE, sqlite=SqliteStorageSettings(path=db_path))
+    coord = create_coordination_repository(settings)
+    kb = create_knowledge_repository(settings)
+    mem = create_pinned_memory_repository(settings)
+    sched = create_schedule_repository(settings)
+    obj_repo = create_objective_repository(settings)
+    hb_repo = create_heartbeat_repository(settings)
+
+    # 1. Knowledge: team & personal create/change/append refused when claimed; merge triggers record_removed on source slug.
+    actor_a = KnowledgeActor(kind=ActorKind.AGENT, actor_id="ag_a", team_id=TEAM, work_person_id=ALICE, request_id="req_a", work_id="req_a")
+    actor_b = KnowledgeActor(kind=ActorKind.AGENT, actor_id="ag_b", team_id=TEAM, work_person_id=ALICE, request_id="req_b", work_id="req_b")
+    team_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="handbook", owner_person_id="")
+    personal_key = PageKey(team_id=TEAM, space=KnowledgeSpace.PERSONAL, slug="trip", owner_person_id=ALICE)
+    source_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="old-guide", owner_person_id="")
+    draft = PageDraft(title="Handbook", page_type="guide", summary="s", tags=(), body="content")
+
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW, root_task_id="root_a")
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW, root_task_id="root_b")
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_kb_team", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="editing team page",
+            resources=["record:knowledge_page:team:handbook"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_kb_pers", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="editing personal page",
+            resources=["record:knowledge_page:personal:trip"], created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        conn.commit()
+
+    # Actor B refused on team create AND personal create (even though ledger key is 'team/handbook' / 'personal/trip'!).
+    with pytest.raises(KnowledgeError) as kb_err1:
+        kb.apply_page_change(_pc(team_key, actor_b, draft), limits=None, now=NOW)
+    assert kb_err1.value.code == ChangeRefusal.RECORD_BUSY.value
+    with pytest.raises(KnowledgeError) as kb_err2:
+        kb.apply_page_change(_pc(personal_key, actor_b, draft), limits=None, now=NOW)
+    assert kb_err2.value.code == ChangeRefusal.RECORD_BUSY.value
+
+    # Actor A succeeds creating both pages, then Actor B is refused on update (ledger key is kb_page_<hex>!) AND note append.
+    team_page = kb.apply_page_change(_pc(team_key, actor_a, draft), limits=None, now=NOW)
+    pers_page = kb.apply_page_change(_pc(personal_key, actor_a, draft), limits=None, now=NOW)
+    with pytest.raises(KnowledgeError) as kb_err3:
+        kb.apply_page_change(
+            _pc(team_key, actor_b, PageDraft(title="Handbook 2", page_type="guide", summary="s", tags=(), body="new"), base_revision=team_page.revision),
+            limits=None,
+            now=NOW,
+        )
+    assert kb_err3.value.code == ChangeRefusal.RECORD_BUSY.value
+    with pytest.raises(KnowledgeError) as kb_err4:
+        kb.add_note(pers_page, body="note", actor=actor_b, limits=None, now=NOW)
+    assert kb_err4.value.code == ChangeRefusal.RECORD_BUSY.value
+    assert pers_page.page_id.startswith("kb_page_")
+
+    # Merging old-guide into handbook ends waits on record:knowledge_page:team:old-guide with record_removed.
+    src_page = kb.apply_page_change(_pc(source_key, actor_a, draft), limits=None, now=NOW)
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_kb_src", request_id="req_b", root_task_id="root_b",
+            task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
+            resource_key="record:knowledge_page:team:old-guide", reason="waiting on old-guide",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
+        )
+        conn.commit()
+    kb.merge_pages(
+        PageMerge(
+            source=_pc(source_key, actor_a, draft, base_revision=src_page.revision, status=PageStatus.ARCHIVED, kind=ChangeKind.MERGE),
+            target=_pc(team_key, actor_a, draft, base_revision=team_page.revision, kind=ChangeKind.MERGE),
+            refuse_frozen=False,
+        ),
+        now=NOW,
+    )
+    with coord.connect() as conn:
+        pending = list_pending_wait_ends(conn, SQLITE, team_id=TEAM)
+        assert any(p.wait_id == "wait_kb_src" and p.ended == {"why": "record_removed"} for p in pending)
+
+    # 2. Pinned memory: coremem & usermem enforced via real PlannedChange, and delete/expire stages record_removed.
+    live_now = datetime.now(timezone.utc)
+    mw_a = MemoryWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_a", checked=True))
+    mw_b = MemoryWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_b", checked=True))
+    core_res = mem.create_coremem(team_id=TEAM, fact_text="Team fact", capacity=100, writer=mw_a)
+    user_res = mem.create_usermem(
+        canonical_user_id=ALICE,
+        fact_text="Expiring user fact",
+        capacity=100,
+        invalid_after_utc=(live_now - timedelta(minutes=1)).isoformat(),
+        writer=mw_a,
+    )
+    core_key = f"record:memory_fact:coremem:{core_res.fact.memory_id}"
+    user_key = f"record:memory_fact:usermem:{user_res.fact.memory_id}"
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_mem_core", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="editing coremem",
+            resources=[core_key], created_at=live_now, ends_at=live_now + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_mem_core", request_id="req_b", root_task_id="root_b",
+            task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
+            resource_key=core_key, reason="waiting coremem", created_at=live_now, ends_by=live_now + timedelta(minutes=30),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_mem_user", request_id="req_b", root_task_id="root_b",
+            task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
+            resource_key=user_key, reason="waiting usermem", created_at=live_now, ends_by=live_now + timedelta(minutes=30),
+        )
+        conn.commit()
+    with pytest.raises(ChangeRefused) as mem_err:
+        mem.replace_coremem(team_id=TEAM, memory_id=core_res.fact.memory_id, fact_text="Conflict", writer=mw_b)
+    assert mem_err.value.reason is ChangeRefusal.RECORD_BUSY
+    mem.delete_coremem(team_id=TEAM, memory_id=core_res.fact.memory_id, writer=mw_a)
+    mem.prune_expired(now_utc=live_now.isoformat())
+    with coord.connect() as conn:
+        pending_ids = {p.wait_id for p in list_pending_wait_ends(conn, SQLITE, team_id=TEAM) if p.ended == {"why": "record_removed"}}
+        assert {"wait_mem_core", "wait_mem_user"} <= pending_ids
+
+    # 3. Schedule, Objective, and Heartbeat remove/delete hooks trigger record_removed.
+    sw_a = ScheduleWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_a", checked=True))
+    sw_b = ScheduleWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_b", checked=True))
+    sched.write_locked(
+        "sched_del_1",
+        lambda _row: RowWrite(
+            insert=True,
+            columns={
+                "claim_team_id": TEAM,
+                "owner_canonical_user_id": ALICE,
+                "enabled": 1,
+                "next_fire_at": (live_now + timedelta(hours=1)).isoformat(),
+                "created_at": live_now.isoformat(),
+                "payload_json": json.dumps({"schedule_id": "sched_del_1", "payload": {"problem_statement": "hi"}}),
+                "schedule_json": json.dumps({"schedule_id": "sched_del_1", "payload": {"problem_statement": "hi"}}),
+            },
+        ),
+        change_writer=sw_a,
+    )
+    obj = ObjectiveRecord(
+        objective_id="obj_del_1",
+        owner_agent_id="lead_1",
+        title="Obj 1",
+        desired_outcome="Done",
+        why="test",
+        horizon="finite",
+        created_at=live_now.isoformat(),
+        updated_at=live_now.isoformat(),
+    )
+    ow_a = ObjectiveWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_a", checked=True))
+    obj_repo.insert_objective(obj, writer=ow_a)
+    hw_a = HeartbeatWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_a", checked=True))
+    hb_repo.upsert_source(
+        source_id="src_1",
+        title="Heartbeat",
+        enabled=True,
+        created_at=live_now.isoformat(),
+        updated_at=live_now.isoformat(),
+    )
+    hb_repo.add_item(
+        heartbeat_item_id="hb_del_1",
+        source_id="src_1",
+        title="Check inbox",
+        instruction="check",
+        conversation_id="conv_hb_1",
+        target_agent_type=None,
+        objective_id=None,
+        enabled=True,
+        created_at=live_now.isoformat(),
+        updated_at=live_now.isoformat(),
+        writer=hw_a,
+    )
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_sched_del", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="editing schedule",
+            resources=["record:schedule:sched_del_1"], created_at=live_now, ends_at=live_now + timedelta(minutes=15),
+        )
+        for wid, rkey in (
+            ("wait_sched_del", "record:schedule:sched_del_1"),
+            ("wait_obj_del", "record:objective:obj_del_1"),
+            ("wait_hb_del", "record:heartbeat_item:hb_del_1"),
+        ):
+            insert_wait_tx(
+                conn, SQLITE, team_id=TEAM, wait_id=wid, request_id="req_b", root_task_id="root_b",
+                task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
+                resource_key=rkey, reason="waiting", created_at=live_now, ends_by=live_now + timedelta(minutes=30),
+            )
+        conn.commit()
+    with pytest.raises(ChangeRefused) as sched_err:
+        sched.write_locked("sched_del_1", lambda _row: RowWrite(columns={"schedule_name": "renamed"}), change_writer=sw_b)
+    assert sched_err.value.reason is ChangeRefusal.RECORD_BUSY
+    sched.write_locked("sched_del_1", lambda _row: RowWrite(delete=True), change_writer=sw_a)
+    def _mark_deleted(o: ObjectiveRecord) -> bool:
+        o.status = ObjectiveStatus.DELETED
+        o.deleted_at = live_now.isoformat()
+        o.updated_at = (live_now + timedelta(seconds=1)).isoformat()
+        return True
+    obj_repo.change_objective("obj_del_1", change=_mark_deleted, owner_agent_id="lead_1", writer=ow_a)
+    hb_repo.remove_item("hb_del_1", writer=hw_a)
+    with coord.connect() as conn:
+        pending_ids = {p.wait_id for p in list_pending_wait_ends(conn, SQLITE, team_id=TEAM) if p.ended == {"why": "record_removed"}}
+        assert {"wait_sched_del", "wait_obj_del", "wait_hb_del"} <= pending_ids
+

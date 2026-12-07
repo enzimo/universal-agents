@@ -31,7 +31,9 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
-from typing import Any, Literal, Optional
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal, Optional, Sequence, get_args
 
 from custom_messages.enums import ChangeRecordKind
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
@@ -84,18 +86,28 @@ REQUEST_TITLE_MAX_CHARS = 200
 LAST_ACTIVITY_MAX_CHARS = 500
 COORDINATION_LOCK_TIMEOUT_MS = 5000
 
-# Exact resource_key pattern from contracts/messages/v1/schemas/common.schema.json.
-_RESOURCE_KEY_MAX_LEN = 1100
-_PATH_PART = r"(?:[^/\\.\x00-\x1f\x7f][^/\\\x00-\x1f\x7f]*|\.[^/\\.\x00-\x1f\x7f][^/\\\x00-\x1f\x7f]*|\.\.[^/\\\x00-\x1f\x7f]+)"
-_RESOURCE_KEY_RE = re.compile(
-    rf"^(?:"
-    rf"file:(?:team|agents|users/{_PATH_PART}|data/{_PATH_PART})(?:/|(?:/{_PATH_PART})+/?)"
-    rf"|record:knowledge_page:(?:team|personal):[a-z0-9][a-z0-9-]{{0,79}}"
-    rf"|record:memory_fact:(?:coremem|usermem):[1-9][0-9]{{0,15}}"
-    rf"|record:(?:schedule|objective|heartbeat_item):[A-Za-z0-9][A-Za-z0-9._:@-]{{0,127}}"
-    rf"|account:(?:fn|cli|http|mcp|procedure|code):[a-z0-9][a-z0-9_.-]{{0,95}}:(?:team|person)"
-    rf")$"
-)
+@lru_cache(maxsize=1)
+def _load_resource_key_contract() -> tuple[str, int, re.Pattern[str]]:
+    """Load the frozen v1 ``resource_key`` pattern and maxLength directly from the contract (C14)."""
+
+    schema_path = Path(__file__).resolve().parents[1] / "contracts/messages/v1/schemas/common.schema.json"
+    if schema_path.is_file():
+        doc = json.loads(schema_path.read_text(encoding="utf-8"))
+        spec = doc["$defs"]["resource_key"]
+        pattern = str(spec["pattern"])
+        max_len = int(spec["maxLength"])
+        return pattern, max_len, re.compile(pattern)
+    from custom_messages.wire.models import ResourceKey
+
+    for meta in get_args(ResourceKey)[1:]:
+        meta_pattern = getattr(meta, "pattern", None)
+        meta_max_len = getattr(meta, "max_length", None)
+        if meta_pattern and meta_max_len:
+            return str(meta_pattern), int(meta_max_len), re.compile(str(meta_pattern))
+    raise RuntimeError("Could not load resource_key pattern from v1 contract.")
+
+
+RESOURCE_KEY_PATTERN, RESOURCE_KEY_MAX_LEN, _RESOURCE_KEY_RE = _load_resource_key_contract()
 
 ResourceRelation = Literal["exact", "above", "below"]
 
@@ -223,23 +235,41 @@ class BusyClaimInfo:
     notes_total: int
 
 
-def _utc_iso(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).isoformat()
-
-
-def parse_utc(raw: str) -> datetime:
-    parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+def parse_utc(raw: datetime | str) -> datetime:
+    if isinstance(raw, datetime):
+        parsed = raw
+    else:
+        parsed = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def format_storage_utc(value: datetime | str) -> str:
+    """Fixed-width UTC ISO-8601 string with microseconds so SQL string comparisons always sort chronologically (C13)."""
+
+    return parse_utc(value).isoformat(timespec="microseconds")
+
+
+def _utc_iso(moment: datetime | str) -> str:
+    return format_storage_utc(moment)
 
 
 def validate_resource_key(key: str) -> str:
     """Validate ``key`` against the frozen v1 ``resource_key`` grammar."""
 
     raw = str(key or "")
-    if not raw or len(raw) > _RESOURCE_KEY_MAX_LEN or not _RESOURCE_KEY_RE.fullmatch(raw):
+    if not raw or len(raw) > RESOURCE_KEY_MAX_LEN or not _RESOURCE_KEY_RE.fullmatch(raw):
         raise ValueError(f"Invalid coordination resource key: {key!r}")
+    return raw
+
+
+def safe_validate_resource_key(key: str) -> Optional[str]:
+    """Return validated ``key`` or ``None`` if it is outside the frozen v1 grammar (never raises)."""
+
+    raw = str(key or "")
+    if not raw or len(raw) > RESOURCE_KEY_MAX_LEN or not _RESOURCE_KEY_RE.fullmatch(raw):
+        return None
     return raw
 
 
@@ -315,50 +345,44 @@ def resources_overlap(a: str, b: str) -> bool:
     return resource_relation(a, b) is not None
 
 
-def record_ref_to_resource_key(kind: ChangeRecordKind, key: str, *, person_id: str = "") -> Optional[tuple[str, str]]:
-    """Map a change-ledger ``(ChangeRecordKind, key)`` to ``(resource_key, person_scope)``."""
+def record_ref_to_resource_key(kind: ChangeRecordKind, key: str) -> Optional[tuple[str, str]]:
+    """Fallback mapper for straightforward ledger kinds whose key IS the coordination id (C11).
+
+    Knowledge pages (``page_id``) and memory facts (``fact_uuid``) do NOT reverse-parse
+    from ledger keys; their stores populate ``PlannedChange.coordination_key`` directly.
+    Never raises: returns ``None`` if the key falls outside the frozen v1 grammar.
+    """
 
     raw = str(key or "").strip()
     if not raw:
         return None
     if kind is ChangeRecordKind.FILE:
         candidate = raw if raw.startswith("file:") else f"file:{raw}"
-        return validate_resource_key(candidate), ""
-    if kind is ChangeRecordKind.KNOWLEDGE_PAGE:
-        if raw.startswith("personal:"):
-            parts = raw.split(":")
-            slug = parts[-1] if len(parts) >= 2 else ""
-            owner = parts[1] if len(parts) >= 3 else person_id
-            candidate = f"record:knowledge_page:personal:{slug}"
-            return validate_resource_key(candidate), person_scope_for_key(candidate, owner)
-        if raw.startswith("team:"):
-            slug = raw.split(":", 1)[1]
-            candidate = f"record:knowledge_page:team:{slug}"
-            return validate_resource_key(candidate), ""
-        candidate = f"record:knowledge_page:personal:{raw}"
-        return validate_resource_key(candidate), person_scope_for_key(candidate, person_id)
-    if kind is ChangeRecordKind.MEMORY_FACT:
-        if raw.startswith("usermem:"):
-            parts = raw.split(":")
-            fact_num = parts[-1]
-            owner = parts[1] if len(parts) >= 3 else person_id
-            candidate = f"record:memory_fact:usermem:{fact_num}"
-            return validate_resource_key(candidate), person_scope_for_key(candidate, owner)
-        if raw.startswith("coremem:"):
-            fact_num = raw.split(":", 1)[1]
-            candidate = f"record:memory_fact:coremem:{fact_num}"
-            return validate_resource_key(candidate), ""
-        return None
-    if kind is ChangeRecordKind.SCHEDULE:
+    elif kind is ChangeRecordKind.SCHEDULE:
         candidate = f"record:schedule:{raw}"
-        return validate_resource_key(candidate), ""
-    if kind is ChangeRecordKind.OBJECTIVE:
+    elif kind is ChangeRecordKind.OBJECTIVE:
         candidate = f"record:objective:{raw}"
-        return validate_resource_key(candidate), ""
-    if kind is ChangeRecordKind.HEARTBEAT_ITEM:
+    elif kind is ChangeRecordKind.HEARTBEAT_ITEM:
         candidate = f"record:heartbeat_item:{raw}"
-        return validate_resource_key(candidate), ""
-    return None
+    else:
+        return None
+    validated = safe_validate_resource_key(candidate)
+    if validated is None:
+        return None
+    return validated, ""
+
+
+def coordination_tables_present(conn: Any, dialect: SqlDialect) -> bool:
+    """Safe catalog check (never aborts a PostgreSQL transaction) for whether coordination tables exist."""
+
+    if dialect is POSTGRES:
+        row = conn.execute(f"SELECT to_regclass('{WORK_CLAIM_RESOURCES_TABLE}')").fetchone()
+        return row is not None and row[0] is not None
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (WORK_CLAIM_RESOURCES_TABLE,),
+    ).fetchone()
+    return row is not None
 
 
 def coordination_table_statements(dialect: SqlDialect) -> list[str]:
@@ -961,6 +985,317 @@ def check_live_claim_conflict(
     return None
 
 
+def insert_claim_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    claim_id: str,
+    request_id: str,
+    root_task_id: str,
+    person_id: str,
+    agent_id: str,
+    task_id: str,
+    reason: str,
+    resources: Sequence[str],
+    created_at: datetime | str,
+    ends_at: datetime | str,
+    extensions_used: int = 0,
+) -> ClaimRecord:
+    """Insert an active claim and its indexed resource rows inside an already-locked team transaction."""
+
+    p = dialect.bind
+    created_iso = format_storage_utc(created_at)
+    ends_iso = format_storage_utc(ends_at)
+    validated = tuple(validate_resource_key(r) for r in resources)
+    conn.execute(
+        f"""
+        INSERT INTO {WORK_CLAIMS_TABLE} (
+            team_id, claim_id, request_id, root_task_id, person_id, agent_id, task_id,
+            reason, resources_json, created_at_utc, ends_at_utc, extensions_used, state, ended_at_utc
+        ) VALUES ({', '.join([p] * 14)})
+        """,
+        (
+            team_id,
+            claim_id,
+            request_id,
+            root_task_id,
+            person_id,
+            agent_id,
+            task_id,
+            reason,
+            json.dumps(list(validated)),
+            created_iso,
+            ends_iso,
+            int(extensions_used),
+            ClaimState.ACTIVE.value,
+            "",
+        ),
+    )
+    for key in validated:
+        scope = person_scope_for_key(key, person_id)
+        conn.execute(
+            f"""
+            INSERT INTO {WORK_CLAIM_RESOURCES_TABLE} (
+                team_id, claim_id, resource_key, person_scope, request_id, state, ends_at_utc
+            ) VALUES ({', '.join([p] * 7)})
+            """,
+            (team_id, claim_id, key, scope, request_id, ClaimState.ACTIVE.value, ends_iso),
+        )
+    return ClaimRecord(
+        team_id=team_id,
+        claim_id=claim_id,
+        request_id=request_id,
+        root_task_id=root_task_id,
+        person_id=person_id,
+        agent_id=agent_id,
+        task_id=task_id,
+        reason=reason,
+        resources=validated,
+        created_at_utc=created_iso,
+        ends_at_utc=ends_iso,
+        extensions_used=int(extensions_used),
+        state=ClaimState.ACTIVE,
+        ended_at_utc="",
+    )
+
+
+def insert_wait_tx(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    wait_id: str,
+    request_id: str,
+    root_task_id: str,
+    task_id: str,
+    person_id: str,
+    agent_id: str,
+    target_type: Literal["resource", "request"],
+    resource_key: str = "",
+    target_root_task_id: str = "",
+    target_request_id: str = "",
+    reason: str = "",
+    created_at: datetime | str,
+    ends_by: datetime | str,
+) -> WorkWaitRecord:
+    """Allocate a FIFO ``wait_seq`` and insert a waiting row inside an already-locked team transaction."""
+
+    p = dialect.bind
+    created_iso = format_storage_utc(created_at)
+    ends_iso = format_storage_utc(ends_by)
+    scope = ""
+    validated_key = ""
+    if target_type == "resource":
+        validated_key = validate_resource_key(resource_key)
+        scope = person_scope_for_key(validated_key, person_id)
+    seq = next_wait_seq(conn, dialect, team_id)
+    conn.execute(
+        f"""
+        INSERT INTO {WORK_WAITS_TABLE} (
+            team_id, wait_id, seq, request_id, root_task_id, task_id, person_id, agent_id,
+            target_type, resource_key, person_scope, target_root_task_id, target_request_id,
+            reason, created_at_utc, ends_by_utc, state, ended_why, granted_claim_id, ended_at_utc
+        ) VALUES ({', '.join([p] * 20)})
+        """,
+        (
+            team_id,
+            wait_id,
+            seq,
+            request_id,
+            root_task_id,
+            task_id,
+            person_id,
+            agent_id,
+            target_type,
+            validated_key,
+            scope,
+            target_root_task_id,
+            target_request_id,
+            reason,
+            created_iso,
+            ends_iso,
+            WaitState.WAITING.value,
+            "",
+            "",
+            "",
+        ),
+    )
+    return WorkWaitRecord(
+        team_id=team_id,
+        wait_id=wait_id,
+        seq=seq,
+        request_id=request_id,
+        root_task_id=root_task_id,
+        task_id=task_id,
+        person_id=person_id,
+        agent_id=agent_id,
+        target_type=target_type,
+        resource_key=validated_key,
+        person_scope=scope,
+        target_root_task_id=target_root_task_id,
+        target_request_id=target_request_id,
+        reason=reason,
+        created_at_utc=created_iso,
+        ends_by_utc=ends_iso,
+        state=WaitState.WAITING,
+    )
+
+
+def on_record_removed(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    resource_key: str,
+    person_scope: str,
+    now: datetime | str,
+) -> list[PendingWaitEndRecord]:
+    """End claims, notes, and waits on a deleted or expired record inside the store's write transaction.
+
+    Follows §7.3 (record keys have nothing under them; file keys name paths so
+    file deletion ends no wait) and canonical lock order C10 (caller holds its
+    store lock first; this acquires ``lock_team_coordination`` last).
+    """
+
+    validated = safe_validate_resource_key(resource_key)
+    if validated is None or validated.startswith("file:"):
+        return []
+    if not coordination_tables_present(conn, dialect):
+        return []
+    p = dialect.bind
+    now_iso = format_storage_utc(now)
+    if team_id:
+        team_ids = [team_id]
+    else:
+        found: set[str] = set()
+        for table, active_state in (
+            (WORK_CLAIM_RESOURCES_TABLE, ClaimState.ACTIVE.value),
+            (RESOURCE_NOTES_TABLE, NoteState.ACTIVE.value),
+            (WORK_WAITS_TABLE, WaitState.WAITING.value),
+        ):
+            rows = conn.execute(
+                f"SELECT DISTINCT team_id FROM {table} WHERE person_scope = {p} AND state = {p} AND resource_key = {p}",
+                (person_scope, active_state, validated),
+            ).fetchall()
+            for r in rows:
+                if r[0]:
+                    found.add(str(r[0]))
+        team_ids = sorted(found)
+
+    staged: list[PendingWaitEndRecord] = []
+    for tid in team_ids:
+        lock_team_coordination(conn, dialect, tid)
+        # 1. End active claim resource entries on this record and close any claim with zero active resources left.
+        affected_claims = conn.execute(
+            f"""
+            SELECT DISTINCT claim_id FROM {WORK_CLAIM_RESOURCES_TABLE}
+            WHERE team_id = {p} AND person_scope = {p} AND state = {p} AND resource_key = {p}
+            """,
+            (tid, person_scope, ClaimState.ACTIVE.value, validated),
+        ).fetchall()
+        if affected_claims:
+            conn.execute(
+                f"""
+                UPDATE {WORK_CLAIM_RESOURCES_TABLE}
+                SET state = {p}
+                WHERE team_id = {p} AND person_scope = {p} AND state = {p} AND resource_key = {p}
+                """,
+                (ClaimState.ENDED.value, tid, person_scope, ClaimState.ACTIVE.value, validated),
+            )
+            for crow in affected_claims:
+                cid = str(crow[0])
+                rem = conn.execute(
+                    f"SELECT 1 FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE team_id = {p} AND claim_id = {p} AND state = {p} LIMIT 1",
+                    (tid, cid, ClaimState.ACTIVE.value),
+                ).fetchone()
+                if rem is None:
+                    conn.execute(
+                        f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p} AND state = {p}",
+                        (ClaimState.ENDED.value, now_iso, tid, cid, ClaimState.ACTIVE.value),
+                    )
+        # 2. Mark active notes on this record removed.
+        conn.execute(
+            f"""
+            UPDATE {RESOURCE_NOTES_TABLE}
+            SET state = {p}, expires_at_utc = {p}
+            WHERE team_id = {p} AND person_scope = {p} AND state = {p} AND resource_key = {p}
+            """,
+            (NoteState.REMOVED.value, now_iso, tid, person_scope, NoteState.ACTIVE.value, validated),
+        )
+        # 3. End waiting rows on this record without a grant and stage wait.ended(record_removed).
+        wait_rows = conn.execute(
+            f"""
+            SELECT wait_id, root_task_id, task_id, agent_id FROM {WORK_WAITS_TABLE}
+            WHERE team_id = {p} AND person_scope = {p} AND state = {p} AND resource_key = {p}
+            ORDER BY seq ASC
+            """,
+            (tid, person_scope, WaitState.WAITING.value, validated),
+        ).fetchall()
+        if wait_rows:
+            conn.execute(
+                f"""
+                UPDATE {WORK_WAITS_TABLE}
+                SET state = {p}, ended_why = 'record_removed', ended_at_utc = {p}
+                WHERE team_id = {p} AND person_scope = {p} AND state = {p} AND resource_key = {p}
+                """,
+                (WaitState.ENDED.value, now_iso, tid, person_scope, WaitState.WAITING.value, validated),
+            )
+            ended_payload = {"why": "record_removed"}
+            ended_json = json.dumps(ended_payload, separators=(",", ":"), sort_keys=True)
+            for wrow in wait_rows:
+                wait_id, root_tid, tid_task, ag_id = str(wrow[0]), str(wrow[1]), str(wrow[2]), str(wrow[3] or "")
+                conn.execute(
+                    f"""
+                    INSERT INTO {PENDING_WAIT_ENDS_TABLE} (
+                        team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
+                    ) VALUES ({', '.join([p] * 8)})
+                    ON CONFLICT (team_id, wait_id) DO NOTHING
+                    """,
+                    (tid, wait_id, root_tid, tid_task, ag_id, ended_json, now_iso, ""),
+                )
+                staged.append(
+                    PendingWaitEndRecord(
+                        team_id=tid,
+                        wait_id=wait_id,
+                        root_task_id=root_tid,
+                        task_id=tid_task,
+                        agent_id=ag_id,
+                        ended=ended_payload,
+                        created_at_utc=now_iso,
+                    )
+                )
+    return staged
+
+
+def list_pending_wait_ends(conn: Any, dialect: SqlDialect, *, team_id: str) -> list[PendingWaitEndRecord]:
+    """List unpublished ``wait.ended`` records staged for ``team_id`` in creation order."""
+
+    p = dialect.bind
+    rows = conn.execute(
+        f"""
+        SELECT team_id, wait_id, root_task_id, task_id, agent_id, ended_json, created_at_utc, published_at_utc
+        FROM {PENDING_WAIT_ENDS_TABLE}
+        WHERE team_id = {p} AND published_at_utc = ''
+        ORDER BY created_at_utc ASC, wait_id ASC
+        """,
+        (team_id,),
+    ).fetchall()
+    return [
+        PendingWaitEndRecord(
+            team_id=str(r[0]),
+            wait_id=str(r[1]),
+            root_task_id=str(r[2]),
+            task_id=str(r[3]),
+            agent_id=str(r[4] or ""),
+            ended=json.loads(str(r[5])),
+            created_at_utc=str(r[6]),
+            published_at_utc=str(r[7] or ""),
+        )
+        for r in rows
+    ]
+
+
 class CoordinationRepository:
     """Manager-database repository for shared-work coordination tables (SQLite + PostgreSQL 19)."""
 
@@ -1088,6 +1423,8 @@ __all__ = [
     "PendingWaitEndRecord",
     "PersonWorkCount",
     "REQUEST_TITLE_MAX_CHARS",
+    "RESOURCE_KEY_MAX_LEN",
+    "RESOURCE_KEY_PATTERN",
     "RESOURCE_NOTES_TABLE",
     "RequestKind",
     "ResourceNoteRecord",
@@ -1101,23 +1438,30 @@ __all__ = [
     "ancestor_keys",
     "check_live_claim_conflict",
     "coordination_table_statements",
+    "coordination_tables_present",
     "count_person_work",
     "create_coordination_repository",
     "ensure_coordination_tables",
     "find_overlapping_claims",
     "find_overlapping_waits",
+    "format_storage_utc",
+    "insert_claim_tx",
+    "insert_wait_tx",
     "is_file_key",
     "is_folder_key",
     "is_person_space_key",
+    "list_pending_wait_ends",
     "list_resource_notes",
     "lock_team_coordination",
     "next_wait_seq",
+    "on_record_removed",
     "parse_utc",
     "person_scope_for_key",
     "prefix_upper_bound",
     "record_ref_to_resource_key",
     "resource_relation",
     "resources_overlap",
+    "safe_validate_resource_key",
     "update_request_registry_metadata",
     "validate_resource_key",
 ]

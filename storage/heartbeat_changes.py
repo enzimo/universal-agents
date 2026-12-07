@@ -71,6 +71,7 @@ def planned_heartbeat_creation(item: "HeartbeatItemRecord") -> PlannedChange:
         label=heartbeat_item_label(item),
         fields=frozenset({ALL_FIELDS}),
         planned=heartbeat_item_values(item),
+        coordination_key=(f"record:heartbeat_item:{item.heartbeat_item_id}", ""),
     )
 
 
@@ -91,6 +92,7 @@ def planned_heartbeat_update(
         current=now_values,
         planned={name: next_values[name] for name in sorted(changed)},
         current_version=current_version,
+        coordination_key=(f"record:heartbeat_item:{current.heartbeat_item_id}", ""),
     )
 
 
@@ -111,6 +113,7 @@ def planned_heartbeat_enabled(
         current=now_values,
         planned={"enabled": next_enabled} if changed else {},
         current_version=current_version,
+        coordination_key=(f"record:heartbeat_item:{current.heartbeat_item_id}", ""),
     )
 
 
@@ -126,6 +129,7 @@ def planned_heartbeat_removal(
         fields=frozenset({ALL_FIELDS}),
         current=heartbeat_item_values(current),
         current_version=current_version,
+        coordination_key=(f"record:heartbeat_item:{current.heartbeat_item_id}", ""),
     )
 
 

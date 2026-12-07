@@ -161,6 +161,7 @@ def planned_schedule_write(
     """Build ``(planned_change, after_version, skip_conflict)`` for a ``write_locked`` mutation."""
 
     record = RecordRef(ChangeRecordKind.SCHEDULE, schedule_id)
+    coord_key = (f"record:schedule:{schedule_id}", "")
     if delete:
         before_vals = schedule_row_values(before_row or {})
         before_ver = schedule_row_ledger_version(schedule_id, before_row or {})
@@ -171,6 +172,7 @@ def planned_schedule_write(
             fields=frozenset({ALL_FIELDS}),
             current=before_vals,
             current_version=before_ver,
+            coordination_key=coord_key,
         )
         return planned, f"deleted_{before_ver[:100]}", False
 
@@ -184,6 +186,7 @@ def planned_schedule_write(
             label=schedule_row_label(schedule_id, after_row),
             fields=frozenset({ALL_FIELDS}),
             planned=after_vals,
+            coordination_key=coord_key,
         )
         return planned, after_ver, False
 
@@ -207,6 +210,7 @@ def planned_schedule_write(
         current=before_vals,
         planned={name: after_vals[name] for name in sorted(changed)},
         current_version=before_ver,
+        coordination_key=coord_key,
     )
     return planned, after_ver, is_schedule_disable_only(planned, after_vals)
 

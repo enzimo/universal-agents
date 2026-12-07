@@ -205,6 +205,9 @@ class ChangeWriter:
     person_id: str = ""
     # False when the operator turned checks between requests off.
     checked: bool = True
+    # Unified verified coordination identity (root_task_id / AgentPrincipal.work_id) so
+    # team-maintenance SYSTEM writers are isolated from each other and from people (C01).
+    coordination_request_id: str = ""
 
     def __post_init__(self) -> None:
         if self.kind is ChangeWriterKind.REQUEST and not self.request_id:
@@ -214,17 +217,30 @@ class ChangeWriter:
         if self.kind in {ChangeWriterKind.PERSON, ChangeWriterKind.SYSTEM} and self.request_id:
             raise ValueError("A request id is only given for a person's request or scheduled run.")
 
+    @property
+    def effective_coordination_id(self) -> str:
+        return str(self.coordination_request_id or self.request_id or "").strip()
 
-def work_writer(*, person_id: str, request_id: str, checked: bool, scheduled: bool = False) -> ChangeWriter:
+
+def work_writer(
+    *,
+    person_id: str,
+    request_id: str,
+    checked: bool,
+    scheduled: bool = False,
+    coordination_request_id: str = "",
+) -> ChangeWriter:
     """The writer for an agent's work, from its verified identity (``custom_agents.change_writers``).
 
     A gateway-signed context for a person is ``REQUEST`` with its verified
     ``work_id`` as ``request_id``. A scheduler-signed or permit-backed run for
     a person is ``SCHEDULED`` carrying its verified ``work_id`` as
-    ``request_id`` (R3). Work for nobody is ``SYSTEM`` upkeep, which never
-    counts against a request.
+    ``request_id`` (R3). Work for nobody is ``SYSTEM`` upkeep, carrying its
+    verified ``coordination_request_id`` (``work_id``) for shared-work claim
+    isolation without counting against change-ledger rule (b) (C01).
     """
 
+    coord_id = str(coordination_request_id or request_id or "").strip()
     if scheduled:
         if person_id:
             return ChangeWriter(
@@ -232,13 +248,25 @@ def work_writer(*, person_id: str, request_id: str, checked: bool, scheduled: bo
                 request_id=request_id,
                 person_id=person_id,
                 checked=checked,
+                coordination_request_id=coord_id,
             )
-        return ChangeWriter(ChangeWriterKind.SYSTEM)
+        return ChangeWriter(ChangeWriterKind.SYSTEM, coordination_request_id=coord_id)
     if request_id:
-        return ChangeWriter(ChangeWriterKind.REQUEST, request_id=request_id, person_id=person_id, checked=checked)
+        return ChangeWriter(
+            ChangeWriterKind.REQUEST,
+            request_id=request_id,
+            person_id=person_id,
+            checked=checked,
+            coordination_request_id=coord_id,
+        )
     if person_id:
-        return ChangeWriter(ChangeWriterKind.SCHEDULED, person_id=person_id, checked=checked)
-    return ChangeWriter(ChangeWriterKind.SYSTEM)
+        return ChangeWriter(
+            ChangeWriterKind.SCHEDULED,
+            person_id=person_id,
+            checked=checked,
+            coordination_request_id=coord_id,
+        )
+    return ChangeWriter(ChangeWriterKind.SYSTEM, coordination_request_id=coord_id)
 
 
 class CaseState(StrEnum):
@@ -282,6 +310,9 @@ class PlannedChange:
     planned: Mapping[str, str] = field(default_factory=dict)
     current_version: str = ""
     planned_canonical: Mapping[str, Any] | None = None
+    # Explicit (resource_key, person_scope) supplied by the covered store from its domain record (C11).
+    coordination_key: tuple[str, str] | None = None
+    extra_coordination_keys: tuple[tuple[str, str], ...] = ()
 
 
 def planned_values_digest(fields: Iterable[str], planned_values: Mapping[str, Any]) -> str:
@@ -727,6 +758,61 @@ def schedule_run_token_digest(context_id: str, permit: AuthorityTokenRecord) -> 
     return sha256(f"{context_id}:{permit.model_dump_json()}".encode("utf-8")).hexdigest()
 
 
+def _derive_request_registry_metadata(task: TaskSnapshotRecord) -> tuple[str, str, str]:
+    """Derive ``(kind, title, last_activity)`` for ``change_requests`` from a root ``TaskSnapshotRecord`` (C04)."""
+
+    meta = task.meta
+    gateway = meta.gateway_context
+    if getattr(meta, "objective_id", None) or getattr(meta, "objective_work_session_id", None):
+        kind = "objective_work"
+    elif (gateway is not None and gateway.schedule_run is not None) or getattr(meta, "schedule_id", None):
+        kind = "scheduled_run"
+    elif gateway is not None and bool(getattr(gateway, "parallel_thread", False)):
+        kind = "parallel_thread"
+    else:
+        kind = "chat"
+
+    problem_lines = str(getattr(task.task, "problem_statement", "") or "").splitlines()
+    first_problem_line = problem_lines[0].strip() if problem_lines else ""
+    raw_title = (
+        str(getattr(meta, "schedule_name", "") or "").strip()
+        or str(getattr(meta, "objective_title", "") or "").strip()
+        or first_problem_line
+    )
+    title = " ".join(raw_title.split())[:200]
+    raw_activity = str(getattr(task, "latest_activity", "") or "").strip()
+    if not raw_activity:
+        raw_activity = f"Task {task.state.value.replace('_', ' ')}"
+    last_activity = " ".join(raw_activity.split())[:500]
+    return kind, title, last_activity
+
+
+def _sync_request_registry_metadata(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    request_id: str,
+    task: TaskSnapshotRecord,
+    now: datetime,
+) -> None:
+    from storage import coordination_repository as _coord
+
+    if not _coord.coordination_tables_present(conn, dialect):
+        return
+    kind, title, last_activity = _derive_request_registry_metadata(task)
+    _coord.update_request_registry_metadata(
+        conn,
+        dialect,
+        team_id=team_id,
+        request_id=request_id,
+        kind=kind,
+        title=title,
+        last_activity=last_activity,
+        last_activity_at=now,
+    )
+
+
 def record_task_request_state(
     conn: Any,
     dialect: SqlDialect,
@@ -797,6 +883,10 @@ def record_task_request_state(
                     root_task_id=task.task_id,
                 )
                 prune(conn, dialect, team_id=team_id, before=now - LEDGER_RETENTION)
+            else:
+                _sync_request_registry_metadata(
+                    conn, dialect, team_id=team_id, request_id=request_id, task=task, now=now
+                )
             return True
         return False
 
@@ -814,6 +904,9 @@ def record_task_request_state(
                 conn, dialect, team_id=team_id, request_id=request_id,
                 person_id=owner_person_id, now=now, token_digest=token_digest,
                 root_task_id=task.task_id,
+            )
+            _sync_request_registry_metadata(
+                conn, dialect, team_id=team_id, request_id=request_id, task=task, now=now
             )
 
     if schedule_run is not None:
@@ -1053,6 +1146,101 @@ def _consume_use_change_approval(
     return consumed
 
 
+def check_live_claim_for_change(
+    conn: Any,
+    dialect: SqlDialect,
+    *,
+    team_id: str,
+    writer: ChangeWriter,
+    change: PlannedChange,
+    now: datetime,
+) -> None:
+    """Refuse a covered write with ``record_busy`` if another request holds a live claim (C01, C11).
+
+    Runs for every writer kind (including ``SYSTEM`` and ``checked=False``) and every change type
+    (including ``CREATE`` and ``APPEND``). Never raises on unmappable keys: logs
+    ``event=shared_work_key_unmappable`` and skips only the claim check.
+    """
+
+    if not team_id:
+        return
+    from custom_messages.wire.encoding import format_timestamp
+    from storage import coordination_repository as _coord
+
+    if not _coord.coordination_tables_present(conn, dialect):
+        return
+
+    keys: list[tuple[str, str]] = []
+    if change.coordination_key is not None:
+        keys.append(change.coordination_key)
+    else:
+        fallback = _coord.record_ref_to_resource_key(change.record.kind, change.record.key)
+        if fallback is not None:
+            keys.append(fallback)
+        elif change.record.kind in {ChangeRecordKind.KNOWLEDGE_PAGE, ChangeRecordKind.MEMORY_FACT}:
+            logger.debug(
+                "Skipping claim check for %s write without explicit coordination_key. "
+                "event=shared_work_key_unmappable record_kind=%s record_key=%s",
+                change.record.kind.value,
+                change.record.kind.value,
+                change.record.key,
+            )
+        else:
+            logger.warning(
+                "Could not map covered record to a coordination resource_key; skipping claim check. "
+                "event=shared_work_key_unmappable record_kind=%s record_key=%s",
+                change.record.kind.value,
+                change.record.key,
+            )
+    keys.extend(change.extra_coordination_keys)
+
+    for raw_key, raw_scope in keys:
+        validated = _coord.safe_validate_resource_key(raw_key)
+        if validated is None:
+            logger.warning(
+                "Covered record coordination key is outside the contract grammar; skipping claim check. "
+                "event=shared_work_key_unmappable record_kind=%s record_key=%s candidate=%s",
+                change.record.kind.value,
+                change.record.key,
+                raw_key,
+            )
+            continue
+        scope = str(raw_scope or "")
+        if _coord.is_person_space_key(validated) and not scope:
+            logger.warning(
+                "Person-space coordination key missing owner scope; skipping claim check. "
+                "event=shared_work_key_unmappable record_kind=%s record_key=%s candidate=%s",
+                change.record.kind.value,
+                change.record.key,
+                validated,
+            )
+            continue
+        busy = _coord.check_live_claim_conflict(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=validated,
+            person_scope=scope,
+            writer_request_id=writer.effective_coordination_id,
+            writer_person_id=writer.person_id,
+            now=now,
+        )
+        if busy is not None:
+            retry_at = format_timestamp(_coord.parse_utc(busy.ends_at_utc))
+            claim_block = {
+                "claim_id": busy.claim_id,
+                "resource": busy.resource,
+                "ends_at": retry_at,
+                "whose": busy.whose,
+                "notes_total": busy.notes_total,
+            }
+            raise ChangeRefused(
+                ChangeRefusal.RECORD_BUSY,
+                f"Another request currently holds a claim on {busy.resource} until {retry_at}.",
+                details={"retry_at": retry_at, "claim": claim_block},
+            )
+
+
 def check_change(
     conn: Any,
     dialect: SqlDialect,
@@ -1069,6 +1257,8 @@ def check_change(
     (§7.10: turning something off never waits, while closed requests are still refused).
     """
 
+    # C01: Live claim checks run BEFORE writer-kind, checked=False, and change_type early returns.
+    check_live_claim_for_change(conn, dialect, team_id=team_id, writer=writer, change=change, now=now)
     if writer.kind not in {ChangeWriterKind.REQUEST, ChangeWriterKind.SCHEDULED} or not writer.checked:
         return
     if writer.kind is ChangeWriterKind.SCHEDULED and not writer.request_id:
@@ -2050,6 +2240,7 @@ __all__ = [
     "UnnoticedChange",
     "advance_noticed_positions",
     "check_change",
+    "check_live_claim_for_change",
     "close_request",
     "current_position",
     "ensure_ledger_tables",

@@ -81,8 +81,10 @@ from .operation_outcomes import (
     save_refusal,
     stored_outcome,
 )
+from .coordination_repository import on_record_removed
 from .pinned_memory_changes import (
     MemoryWriter,
+    fact_coordination_key,
     pinned_memory_record_digest_values,
     planned_creation,
     planned_removal,
@@ -900,6 +902,15 @@ class _RelationalPinnedMemoryRepository:
             WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
             """,
             (row["bank"], row["team_id"], row["canonical_user_id"], row["memory_id"]),
+        )
+        res_key, person_scope = fact_coordination_key(row)
+        on_record_removed(
+            conn,
+            self._dialect,
+            team_id=str(row["team_id"] or ""),
+            resource_key=res_key,
+            person_scope=person_scope,
+            now=datetime.now(timezone.utc),
         )
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]:

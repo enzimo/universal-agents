@@ -37,6 +37,7 @@ class VerifiedWork:
             request_id=self.request_id,
             checked=self.conflict_checks,
             scheduled=self.is_scheduled,
+            coordination_request_id=self.work_id,
         )
 
 

@@ -71,11 +71,26 @@ def fact_values(row: Mapping[str, Any]) -> dict[str, str]:
     return values
 
 
+def fact_coordination_key(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Explicit ``(resource_key, person_scope)`` built directly from a pinned-memory row (C11)."""
+
+    data = dict(row)
+    bank = str(data.get("bank") or "")
+    memory_id = str(data.get("memory_id") or "")
+    scope = str(data.get("canonical_user_id") or "") if bank == "usermem" else ""
+    return (f"record:memory_fact:{bank}:{memory_id}", scope)
+
+
 def planned_creation(row: Mapping[str, Any]) -> PlannedChange:
     """A new fact, or a deleted or expired one an undo brings back."""
 
     return PlannedChange(
-        _record(row), ChangeType.CREATE, label=fact_label(row), fields=frozenset({ALL_FIELDS}), planned=fact_values(row)
+        _record(row),
+        ChangeType.CREATE,
+        label=fact_label(row),
+        fields=frozenset({ALL_FIELDS}),
+        planned=fact_values(row),
+        coordination_key=fact_coordination_key(row),
     )
 
 
@@ -115,6 +130,7 @@ def planned_update(current: Mapping[str, Any], next_values: Mapping[str, Any]) -
         current=now,
         planned={name: planned[name] for name in sorted(changed)},
         current_version=_fact_version(current),
+        coordination_key=fact_coordination_key(current),
     )
 
 
@@ -128,6 +144,7 @@ def planned_removal(current: Mapping[str, Any]) -> PlannedChange:
         fields=frozenset({ALL_FIELDS}),
         current=fact_values(current),
         current_version=_fact_version(current),
+        coordination_key=fact_coordination_key(current),
     )
 
 
@@ -138,6 +155,7 @@ def _record(row: Mapping[str, Any]) -> RecordRef:
 __all__ = [
     "FACT_FIELD_COLUMNS",
     "MemoryWriter",
+    "fact_coordination_key",
     "fact_label",
     "fact_values",
     "pinned_memory_record_digest_values",

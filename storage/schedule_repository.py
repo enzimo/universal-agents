@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator, List, Literal, Mapping, NamedTuple, 
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .change_ledger import ChangeRefused, check_change, ensure_ledger_tables, record_change, save_review
+from .coordination_repository import on_record_removed
 from .schedule_changes import ScheduleWriter, planned_schedule_write
 
 from .config import StorageSettings
@@ -466,6 +467,19 @@ class _RelationalScheduleRepository:
                         skip_conflict=skip_conflict,
                     )
                 self._apply_write(conn, schedule_id, write, existed=row is not None)
+                if write.delete and row is not None:
+                    del_team = (
+                        (change_writer.team_id if change_writer is not None and change_writer.team_id else "")
+                        or str(row.get("claim_team_id") or "")
+                    )
+                    on_record_removed(
+                        conn,
+                        self._dialect,
+                        team_id=del_team,
+                        resource_key=f"record:schedule:{schedule_id}",
+                        person_scope="",
+                        now=ledger_now or datetime.now(timezone.utc),
+                    )
                 if (
                     change_writer is not None
                     and change_writer.team_id

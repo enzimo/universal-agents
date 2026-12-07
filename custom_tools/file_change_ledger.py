@@ -334,6 +334,7 @@ def checked_write_bytes(
             fields=frozenset({ALL_FIELDS}),
             planned={"content": new_preview},
             planned_canonical={"content_sha256": new_version},
+            coordination_key=(f"file:{record_key}", ""),
         )
     else:
         planned = PlannedChange(
@@ -345,6 +346,7 @@ def checked_write_bytes(
             planned={"content": new_preview},
             current_version=snapshot.version,
             planned_canonical={"content_sha256": new_version},
+            coordination_key=(f"file:{record_key}", ""),
         )
 
     def _commit_under_lock(do_rename: Callable[[], None]) -> None:
@@ -463,6 +465,7 @@ def checked_move_file(
             fields=frozenset({ALL_FIELDS}),
             planned={"content": data_preview},
             planned_canonical={"content_sha256": data_version},
+            coordination_key=(f"file:{target_key}", ""),
         )
         src_planned: Optional[PlannedChange] = None
         if not keep_original and origin_key:
@@ -473,6 +476,7 @@ def checked_move_file(
                 fields=frozenset({ALL_FIELDS}),
                 current={"content": data_preview},
                 current_version=data_version,
+                coordination_key=(f"file:{origin_key}", ""),
             )
         with _ledger_write_tx(settings, team_id=team_id, record_keys=lock_keys) as (conn, dialect):
             if not keep_original:
@@ -624,6 +628,7 @@ def checked_remove_env_tree(env_dir: Path, *, agent: Any = None) -> FileLocation
                     fields=frozenset({ALL_FIELDS}),
                     current={"content": snap.preview},
                     current_version=snap.version,
+                    coordination_key=(f"file:{key}", ""),
                 )
                 check_change(conn, dialect, team_id=team_id, writer=writer, change=planned, now=now)
                 planned_removals.append((planned, f"deleted_{snap.version}"))

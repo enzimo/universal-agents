@@ -44,7 +44,7 @@ from storage.db_locks import (
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
-from custom_messages.enums import ChangeRefusal
+from custom_messages.enums import ChangeRefusal, ObjectiveStatus
 from custom_messages.records.objectives import ObjectiveRecord, objective_version
 from storage.change_ledger import (
     ChangeRefused,
@@ -54,6 +54,7 @@ from storage.change_ledger import (
     record_change,
     save_review,
 )
+from storage.coordination_repository import on_record_removed
 from storage.objective_changes import (
     ObjectiveWriter,
     is_objective_disable_only,
@@ -673,6 +674,16 @@ class _RelationalObjectiveRepository:
                         writer,
                         planned,
                         version=objective_ledger_version(objective),
+                        now=now,
+                    )
+                if objective.status is ObjectiveStatus.DELETED:
+                    obj_team = writer.team_id if writer is not None and writer.team_id else ""
+                    on_record_removed(
+                        conn,
+                        self._dialect,
+                        team_id=obj_team,
+                        resource_key=f"record:objective:{objective_id}",
+                        person_scope="",
                         now=now,
                     )
                 conn.commit()
