@@ -11,12 +11,14 @@ import logging
 import json
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from functools import partial
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, List, Literal, Mapping, NamedTuple, Optional, Protocol
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from .change_ledger import ChangeRefused, check_change, ensure_ledger_tables, record_change, save_review
+from .schedule_changes import ScheduleWriter, planned_schedule_write
 
 from .config import StorageSettings
 from .postgres_connection import (
@@ -152,6 +154,7 @@ class ScheduleRepository(Protocol):
         self, schedule_id: str, decide: RowDecision,
         *, deferred_message: DeferredMessageClaim | None = None, runs_at: datetime | None = None,
         command_outcome: CommandOutcome | None = None,
+        change_writer: ScheduleWriter | None = None,
     ) -> RowWrite: ...
 
     def add_schedule_row_if_absent(
@@ -367,6 +370,7 @@ class _RelationalScheduleRepository:
                 )
                 # People's schedule commands from the team services store their outcomes with the change.
                 ensure_outcome_table(conn)
+                ensure_ledger_tables(conn, self._dialect)
                 conn.commit()
             self._logger.info(f"{backend_name} schedule repository initialized at {storage_target}")
         except Exception as exc:
@@ -377,10 +381,25 @@ class _RelationalScheduleRepository:
         for column_name, column_type in _SCHEDULE_COLUMN_MIGRATIONS.items():
             ensure_column(conn, "scheduled_messages", column_name, column_type, logger=self._logger)
 
+    def _save_review(self, refused: ChangeRefused) -> None:
+        if refused.review is None or repositories_are_read_only():
+            return
+        try:
+            with self._write() as conn:
+                save_review(conn, self._dialect, refused.review)
+        except Exception:
+            self._logger.exception(
+                "Could not save what a refused schedule request was shown. "
+                "event=schedule_ledger_review_failed request_id=%s case_id=%s",
+                refused.review.request_id,
+                refused.review.case_id,
+            )
+
     def write_locked(
         self, schedule_id: str, decide: RowDecision,
         *, deferred_message: DeferredMessageClaim | None = None, runs_at: datetime | None = None,
         command_outcome: CommandOutcome | None = None,
+        change_writer: ScheduleWriter | None = None,
     ) -> RowWrite:
         """Read one schedule row, decide what to write and write it, in one write transaction.
 
@@ -402,28 +421,73 @@ class _RelationalScheduleRepository:
         admission does, to keep concurrent PostgreSQL saves in the same order.
         """
 
-        with self._connect() as conn:
-            conn.begin_write()
-            if command_outcome is not None:
-                self._lock_command(conn, command_outcome)
-                # A person's command answered before changes nothing (storage.operation_outcomes).
-                command_outcome.raise_if_stored(conn, self._dialect)
-            if deferred_message is not None:
-                check_deferred_message(
-                    conn, self._dialect, deferred_message, consume=True, logger=self._logger,
-                )
-            stored = self._locked_row(conn, schedule_id)
-            row = dict(stored) if stored is not None else None
-            if row is not None and runs_at is not None:
-                row[UNFINISHED_RUNS] = partial(
-                    has_unfinished_runs, conn, self._dialect, schedule_id, now=runs_at, logger=self._logger,
-                )
-            write = decide(row)
-            self._apply_write(conn, schedule_id, write, existed=row is not None)
-            if command_outcome is not None and write.result:
-                command_outcome.save(conn, self._dialect, write)
-            conn.commit()
-        return write
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                if command_outcome is not None:
+                    self._lock_command(conn, command_outcome)
+                    # A person's command answered before changes nothing (storage.operation_outcomes).
+                    command_outcome.raise_if_stored(conn, self._dialect)
+                if deferred_message is not None:
+                    check_deferred_message(
+                        conn, self._dialect, deferred_message, consume=True, logger=self._logger,
+                    )
+                stored = self._locked_row(conn, schedule_id)
+                row = dict(stored) if stored is not None else None
+                if row is not None and runs_at is not None:
+                    row[UNFINISHED_RUNS] = partial(
+                        has_unfinished_runs, conn, self._dialect, schedule_id, now=runs_at, logger=self._logger,
+                    )
+                write = decide(row)
+                ledger_planned = None
+                ledger_after_version = ""
+                ledger_now: Optional[datetime] = None
+                if (
+                    change_writer is not None
+                    and change_writer.team_id
+                    and (write.delete or write.insert or write.columns)
+                ):
+                    ledger_now = datetime.now(timezone.utc)
+                    ledger_planned, ledger_after_version, skip_conflict = planned_schedule_write(
+                        schedule_id,
+                        row,
+                        columns=write.columns,
+                        insert=write.insert,
+                        delete=write.delete,
+                    )
+                    check_change(
+                        conn,
+                        self._dialect,
+                        team_id=change_writer.team_id,
+                        writer=change_writer.writer,
+                        change=ledger_planned,
+                        now=ledger_now,
+                        skip_conflict=skip_conflict,
+                    )
+                self._apply_write(conn, schedule_id, write, existed=row is not None)
+                if (
+                    change_writer is not None
+                    and change_writer.team_id
+                    and ledger_planned is not None
+                    and ledger_now is not None
+                    and (write.delete or write.insert or ledger_planned.fields)
+                ):
+                    record_change(
+                        conn,
+                        self._dialect,
+                        team_id=change_writer.team_id,
+                        writer=change_writer.writer,
+                        change=ledger_planned,
+                        version=ledger_after_version,
+                        now=ledger_now,
+                    )
+                if command_outcome is not None and write.result:
+                    command_outcome.save(conn, self._dialect, write)
+                conn.commit()
+            return write
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
 
     @contextmanager
     def _write(self) -> Iterator[Any]:

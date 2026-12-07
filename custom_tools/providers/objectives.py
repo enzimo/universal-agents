@@ -89,7 +89,9 @@ from custom_tools.runtime_context import (
 from id_generation import (
     new_id,
 )
+from custom_agents.change_writers import agent_change_writer
 from storage.change_ledger import ChangeRefused
+from storage.objective_changes import ObjectiveWriter
 
 if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
@@ -143,9 +145,23 @@ def _objective_payload(agent: "UniversalAgent", objective: ObjectiveRecord) -> d
 
 
 def _refused(refusal: ChangeRefused) -> dict[str, Any]:
-    """A change the store refused (``changed_since_read``), as a failed result."""
+    """A change the store refused (``changed_since_read`` or change-ledger conflict), as a failed result."""
 
-    return failed({"error": refusal.message, "error_code": refusal.reason.value, **refusal.details})
+    return failed(
+        {
+            "error": refusal.message,
+            "error_code": refusal.reason.value,
+            "reason_code": refusal.reason.value,
+            **refusal.details,
+        }
+    )
+
+
+def _objective_writer(agent: "UniversalAgent") -> ObjectiveWriter | None:
+    team_id = str(getattr(agent, "team_id", "") or "").strip()
+    if not team_id:
+        return None
+    return ObjectiveWriter(team_id=team_id, writer=agent_change_writer(agent))
 
 
 
@@ -385,7 +401,10 @@ def create_objective(
             requires_user_confirmation=_coerce_tool_bool(requires_user_confirmation),
             current_focus=current_focus or None,
             progress_summary=progress_summary or None,
+            writer=_objective_writer(agent),
         )
+    except ChangeRefused as refusal:
+        return _refused(refusal)
     except (ValueError, json.JSONDecodeError, ObjectiveSaveFailed) as exc:
         return failed({"error": str(exc)})
 
@@ -525,6 +544,7 @@ def _update_progress(
             plan_id=plan_id or None,
             user_visible=_coerce_tool_bool(user_visible),
             expected_version=expected_version,
+            writer=_objective_writer(agent),
         )
     except ChangeRefused as refusal:
         return _refused(refusal)
@@ -593,6 +613,7 @@ def _update_status(
         user_visible=_coerce_tool_bool(user_visible),
         policy_person_id=person.person_id if person is not None else None,
         expected_version=expected_version,
+        writer=_objective_writer(agent),
     )
     try:
         outcome = agent.task_manager.operations_runtime.run_sync(

@@ -40,7 +40,7 @@ import os
 import secrets
 import shutil
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
@@ -274,7 +274,13 @@ def entry_status(root: Path, parts: tuple[str, ...]) -> os.stat_result | None:
 
 @contextmanager
 def writable_file(
-    root: Path, parts: tuple[str, ...], *, create_directories: bool = False, exclusive: bool = False
+    root: Path,
+    parts: tuple[str, ...],
+    *,
+    create_directories: bool = False,
+    exclusive: bool = False,
+    expected_identity: tuple[int, int] | None = None,
+    before_rename: Callable[[], None] | None = None,
 ) -> Iterator[BinaryIO]:
     """A binary writer for ``root/parts``: a new file, or new content for an existing one.
 
@@ -282,7 +288,10 @@ def writable_file(
     in one rename when the block ends (module docstring). An existing file
     must be a one-link regular file; the new one keeps its mode and owner. A
     block that raises leaves the file as it was and removes the temporary
-    file.
+    file. When ``expected_identity`` is given as ``(st_dev, st_ino)`` (or
+    ``(-1, -1)`` expecting the target not to exist), ``_replacing`` verifies
+    the target did not change immediately before renaming. ``before_rename``,
+    when provided, runs after ``os.fsync`` and before the rename.
 
     With ``exclusive`` the file must not exist at all and is created and
     written in its place: there is no old content to mix with, a second
@@ -299,7 +308,13 @@ def writable_file(
             with os.fdopen(_create_new(directory, name, shown), "wb") as writer:
                 yield writer
         else:
-            with _replacing(directory, name, shown) as writer:
+            with _replacing(
+                directory,
+                name,
+                shown,
+                expected_identity=expected_identity,
+                before_rename=before_rename,
+            ) as writer:
                 yield writer
     finally:
         os.close(directory)
@@ -336,7 +351,14 @@ def _replaceable(directory: int, name: str, shown: Path) -> os.stat_result | Non
 
 
 @contextmanager
-def _replacing(directory: int, name: str, shown: Path) -> Iterator[BinaryIO]:
+def _replacing(
+    directory: int,
+    name: str,
+    shown: Path,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+    before_rename: Callable[[], None] | None = None,
+) -> Iterator[BinaryIO]:
     """A writer for a temporary file beside ``name`` that replaces it in one rename at the end."""
 
     replaced = _replaceable(directory, name, shown)
@@ -357,6 +379,16 @@ def _replacing(directory: int, name: str, shown: Path) -> Iterator[BinaryIO]:
             yield writer
             writer.flush()
             os.fsync(writer.fileno())  # the content is on disk before the name points at it
+        if expected_identity is not None:
+            current = _replaceable(directory, name, shown)
+            actual_identity = (current.st_dev, current.st_ino) if current is not None else (-1, -1)
+            if actual_identity != expected_identity:
+                raise UnsafePath(
+                    f"Target file {shown} changed concurrently before atomic replacement.",
+                    reason=REASON_OPEN_FAILED,
+                )
+        if callable(before_rename):
+            before_rename()
         try:
             os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         except OSError as exc:

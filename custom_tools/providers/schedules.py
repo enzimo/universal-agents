@@ -109,6 +109,7 @@ from custom_tools.runtime_context import bound_task_id, active_task_context as _
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.schedule_inspection import ScheduleView, compact_schedule, list_schedule_payloads
 from id_generation import new_id
+from storage.change_ledger import ChangeRefused
 
 if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
@@ -230,6 +231,17 @@ def _run_change(
     flag = RESULT_FLAGS[request.action]
     try:
         result = change_schedule(agent, request)
+    except ChangeRefused as refusal:
+        return failed(
+            {
+                "schedule_id": request.schedule_id,
+                flag: False,
+                "error": refusal.message,
+                "error_code": refusal.reason.value,
+                "reason_code": refusal.reason.value,
+                **refusal.details,
+            }
+        )
     except (SystemScheduleMutationDenied, ScheduleWriteConflict) as exc:
         return failed(
             {

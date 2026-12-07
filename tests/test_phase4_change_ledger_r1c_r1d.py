@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -814,3 +815,882 @@ def test_planned_values_digest_is_order_independent() -> None:
     d3 = planned_values_digest(["title", "body"], {"body": "Wednesday", "title": "Trip"})
     assert d1 == d2
     assert d1 != d3
+
+
+def test_c09_asked_case_blocks_sibling_newer_keep_current_supersedes_and_ids_never_collide(tmp_path: Path) -> None:
+    """C09: active 'asked' case refuses without sibling; newer keep_current supersedes older use_change; case ids stay unique."""
+
+    settings = _sqlite_settings(tmp_path, "c09.db")
+    svc = _knowledge_service(settings)
+    svc.write(person(ALICE), PAGE, DraftInput(title="Trip", body="Monday"))
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+    svc.write(_req_actor("req_b", "agent_b"), PAGE, DraftInput(body="Wednesday"), base_revision=1)
+
+    # First overlap opens case 1; asking moves it to 'asked'.
+    with pytest.raises(KnowledgeError) as first:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=2)
+    case_1_id = first.value.details["case_id"]
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_1_id,
+        review_request_id="cr_c09_1",
+        question="Use Tuesday?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+
+    # While case 1 is 'asked', retrying with different text returns case 1 without opening a sibling or refreshing it.
+    with pytest.raises(KnowledgeError) as while_asked:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Different"), base_revision=2)
+    assert while_asked.value.code == ChangeRefusal.NEEDS_PERSON_DECISION
+    assert while_asked.value.details["case_id"] == case_1_id
+    c1_still = cases.get_case(TEAM, case_1_id)
+    assert c1_still is not None
+    assert c1_still.state == CaseState.ASKED.value
+    assert c1_still.brief_dict()["you_planned"] == {"body": "Tuesday"}
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM change_cases WHERE request_id='req_a'").fetchone()[0] == 1
+
+    # Person approves case 1 (use_change) for "Tuesday" at rev 2, then a newer change arrives and person chooses keep_current.
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_c09_1", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=1)
+    )
+    # Without consuming case 1, req_b makes a new change (rev 3) and req_a retries -> opens case 2.
+    svc.write(_req_actor("req_b", "agent_b"), PAGE, DraftInput(body="Friday"), base_revision=2)
+    with pytest.raises(KnowledgeError) as second:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=3)
+    case_2_id = second.value.details["case_id"]
+    assert case_2_id != case_1_id
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_2_id,
+        review_request_id="cr_c09_2",
+        question="Use Tuesday over Friday?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW + timedelta(seconds=2),
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_c09_2", choice="keep_current", decided_by=ALICE, note="", now=NOW + timedelta(seconds=3)
+    )
+
+    # Even if rev somehow matched or agent retried with Tuesday, older unused use_change cannot bypass newer keep_current.
+    with pytest.raises(KnowledgeError) as third:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=3)
+    case_3_id = third.value.details["case_id"]
+    assert case_3_id not in {case_1_id, case_2_id}
+
+    # Approve case 3, consume it, then check a later overlap does not collide with any previous case id.
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_3_id,
+        review_request_id="cr_c09_3",
+        question="Confirm Tuesday?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW + timedelta(seconds=4),
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_c09_3", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=5)
+    )
+    result = svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=3)
+    assert result.page.revision == 4
+    with pytest.raises(KnowledgeError) as fourth:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Saturday"), base_revision=4)
+    case_4_id = fourth.value.details["case_id"]
+    assert case_4_id not in {case_1_id, case_2_id, case_3_id}
+
+
+def test_c11_own_disjoint_save_allows_use_change_while_system_drift_refuses(tmp_path: Path) -> None:
+    """C11: request's own disjoint field save before re-sending approved change still consumes use_change; unchecked drift refuses."""
+
+    settings = _sqlite_settings(tmp_path, "c11.db")
+    svc = _knowledge_service(settings)
+    svc.write(person(ALICE), PAGE, DraftInput(title="Trip", body="Monday"))
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+    svc.write(_req_actor("req_b", "agent_b"), PAGE, DraftInput(body="Wednesday"), base_revision=1)
+
+    # req_a overlaps body -> opens case 1 at rev 2.
+    with pytest.raises(KnowledgeError) as err:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=2)
+    case_1_id = err.value.details["case_id"]
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_1_id,
+        review_request_id="cr_c11_1",
+        question="Use Tuesday?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_c11_1", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=1)
+    )
+
+    # Before re-sending body="Tuesday", req_a saves disjoint field title="Summer Trip" (rev 2 -> rev 3).
+    disjoint = svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(title="Summer Trip"), base_revision=2)
+    assert disjoint.page.revision == 3
+
+    # Re-sending approved body="Tuesday" at rev 3 succeeds and consumes case 1!
+    applied = svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Tuesday"), base_revision=3)
+    assert applied.page.revision == 4
+    assert applied.page.body == "Tuesday"
+    assert applied.page.title == "Summer Trip"
+    assert bool(cases.get_case(TEAM, case_1_id).used_at_utc)  # type: ignore[union-attr]
+
+    # Now verify that an unchecked/system write bumping revision still invalidates a pending use_change.
+    svc.write(person(ALICE), PAGE, DraftInput(body="Thursday"), base_revision=4)
+    with pytest.raises(KnowledgeError) as err2:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Friday"), base_revision=5)
+    case_2_id = err2.value.details["case_id"]
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_2_id,
+        review_request_id="cr_c11_2",
+        question="Use Friday?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW + timedelta(seconds=5),
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_c11_2", choice="use_change", decided_by=ALICE, note="", now=NOW + timedelta(seconds=6)
+    )
+    # An unchecked/system write bumping revision (rev 5 -> rev 6) is NOT req_a's own disjoint save -> fails closed.
+    from knowledge_base.records import ActorKind, KnowledgeActor
+    sys_actor = KnowledgeActor(kind=ActorKind.SYSTEM, actor_id="sys", team_id=TEAM, work_person_id=ALICE)
+    svc.write(sys_actor, PAGE, DraftInput(title="System Title"), base_revision=5)
+    with pytest.raises(KnowledgeError) as refused:
+        svc.write(_req_actor("req_a", "agent_a"), PAGE, DraftInput(body="Friday"), base_revision=6)
+    assert refused.value.code == ChangeRefusal.NEEDS_PERSON_DECISION
+    assert not cases.get_case(TEAM, case_2_id).used_at_utc  # type: ignore[union-attr]
+
+
+def test_c12_postgres_dialect_drops_only_exact_legacy_unique_and_uses_single_query_unnoticed() -> None:
+    """C12 & C14: PG migration scopes constraint drop to to_regclass('change_cases') + exact 5 columns; unnoticed_changes runs 1 query."""
+
+    from storage.change_ledger import _drop_legacy_cases_position_unique, unnoticed_changes
+    from storage.sql_dialect import POSTGRES
+
+    executed: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeCursor:
+        def __init__(self, rows: list[object]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[object]:
+            return list(self._rows)
+
+        def fetchone(self) -> object:
+            return self._rows[0] if self._rows else None
+
+    class _FakePgConn:
+        def __init__(self, rows_by_call: list[list[object]]) -> None:
+            self._rows_by_call = list(rows_by_call)
+
+        def execute(self, sql: str, params: tuple[object, ...] = ()) -> _FakeCursor:
+            executed.append((sql, params))
+            rows = self._rows_by_call.pop(0) if self._rows_by_call else []
+            return _FakeCursor(rows)
+
+    pg_conn = _FakePgConn(
+        [
+            [
+                ("legacy_5col_uq", ["team_id", "request_id", "record_kind", "record_key", "shown_position"]),
+                ("unrelated_other_uq", ["team_id", "review_request_id"]),
+            ],
+            [],
+        ]
+    )
+    _drop_legacy_cases_position_unique(pg_conn, POSTGRES)
+    assert "to_regclass('change_cases')" in executed[0][0]
+    assert len(executed) == 2
+    assert 'ALTER TABLE change_cases DROP CONSTRAINT IF EXISTS "legacy_5col_uq"' == executed[1][0]
+
+    # C14: unnoticed_changes runs request lookup + one single CTE query using GREATEST on Postgres.
+    executed.clear()
+    pg_conn_unnoticed = _FakePgConn(
+        [
+            [(1, "open")],
+            [("knowledge_page", "p1", 7, "person", ALICE, '["body"]', NOW.isoformat(), "Trip")],
+        ]
+    )
+    items = unnoticed_changes(pg_conn_unnoticed, POSTGRES, team_id=TEAM, request_id="req_a", person_id=ALICE)
+    assert len(executed) == 2
+    assert "GREATEST(" in executed[1][0]
+    assert "ROW_NUMBER() OVER" in executed[1][0]
+    assert len(items) == 1
+    assert items[0].record.key == "p1"
+    assert items[0].latest_position == 7
+
+
+def test_c14_unnoticed_changes_single_query_returns_multiple_touched_records_in_order(tmp_path: Path) -> None:
+    """C14: single-query unnoticed_changes handles multiple touched records and advances independently."""
+
+    from storage.change_ledger import ALL_FIELDS, ensure_ledger_tables
+
+    settings = _sqlite_settings(tmp_path, "c14_multi.db")
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        conn.begin_write()
+        ensure_ledger_tables(conn, SQLITE)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+        r1 = RecordRef(ChangeRecordKind.SCHEDULE, "sched_1")
+        r2 = RecordRef(ChangeRecordKind.OBJECTIVE, "obj_1")
+        r3 = RecordRef(ChangeRecordKind.FILE, "users/alice/notes.md")
+        # req_a touches r1 and r2 (not r3).
+        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_a"), change=PlannedChange(r1, ChangeType.CREATE, label="Morning", fields=frozenset({"message"})), version="v1", now=NOW)
+        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_a"), change=PlannedChange(r2, ChangeType.CREATE, label="Q4 Goal", fields=frozenset({"title"})), version="v1", now=NOW)
+        # Other writers change r1, r2, r3.
+        record_change(conn, SQLITE, team_id=TEAM, writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE), change=PlannedChange(r1, ChangeType.CHANGE, label="Morning", fields=frozenset({"message"})), version="v2", now=NOW)
+        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_b"), change=PlannedChange(r2, ChangeType.CHANGE, label="Q4 Goal", fields=frozenset({"title"})), version="v2", now=NOW)
+        record_change(conn, SQLITE, team_id=TEAM, writer=_req_writer("req_b"), change=PlannedChange(r3, ChangeType.CREATE, label="notes.md", fields=frozenset({ALL_FIELDS})), version="v1", now=NOW)
+        conn.commit()
+
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        items = unnoticed_changes(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE)
+    # Only r1 and r2 were touched by req_a (ordered newest change first); r3 was never touched by req_a.
+    assert [(i.record.key, i.writer_kind) for i in items] == [
+        ("obj_1", ChangeWriterKind.REQUEST),
+        ("sched_1", ChangeWriterKind.PERSON),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# CP2: R1c (heartbeat, Objectives, schedules, covered file tools) & R1d
+# ---------------------------------------------------------------------------
+
+
+def test_r1c_heartbeat_item_conflict_disjoint_disable_and_use_change(tmp_path: Path) -> None:
+    """R1c heartbeat items: overlap refuses with case_id, disjoint succeeds, disable never waits, use_change consumes once."""
+
+    from custom_agents.heartbeat_store import HeartbeatStore
+    from storage.heartbeat_changes import HeartbeatWriter
+    from storage.heartbeat_repository import heartbeat_item_version
+
+    settings = _sqlite_settings(tmp_path, "r1c_hb.db")
+    store = HeartbeatStore(storage_settings=settings)
+    store.ensure_source(source_id="src_1", title="Main Heartbeat")
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    writer_a = HeartbeatWriter(team_id=TEAM, writer=_req_writer("req_a"))
+    writer_b = HeartbeatWriter(team_id=TEAM, writer=_req_writer("req_b"))
+    writer_person = HeartbeatWriter.person(TEAM, ALICE)
+
+    item = store.add_item(
+        source_id="src_1",
+        title="Check inbox",
+        instruction="Scan urgent messages",
+        conversation_id="conv_hb_1",
+        writer=writer_person,
+    )
+    reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+    # System bookkeeping (run timestamps & conversation reset) never counts against open requests.
+    store.mark_item_run_started(item.heartbeat_item_id)
+    store.mark_item_run_finished(item.heartbeat_item_id, success=True)
+    store.start_new_item_conversation(item.heartbeat_item_id)
+
+    # req_b updates title -> counted change.
+    item_b = store.update_item(
+        item.heartbeat_item_id,
+        title="Check VIP inbox",
+        expected_version=heartbeat_item_version(item),
+        writer=writer_b,
+    )
+    assert item_b is not None
+
+    # req_a overlaps title (passing fresh version) -> first hit is CHANGE_CONFLICT with case_id + brief.
+    with pytest.raises(ChangeRefused) as err:
+        store.update_item(
+            item.heartbeat_item_id,
+            title="Check finance inbox",
+            expected_version=heartbeat_item_version(item_b),
+            writer=writer_a,
+        )
+    assert err.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    case_id = err.value.details["case_id"]
+    assert err.value.details["brief"]["you_planned"] == {"title": "Check finance inbox"}
+    # Retrying overlapping title before asking -> NEEDS_PERSON_DECISION with same case_id.
+    with pytest.raises(ChangeRefused) as err_retry:
+        store.update_item(
+            item.heartbeat_item_id,
+            title="Check finance inbox",
+            expected_version=heartbeat_item_version(item_b),
+            writer=writer_a,
+        )
+    assert err_retry.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert err_retry.value.details["case_id"] == case_id
+
+    # req_a edits disjoint field (instruction) -> succeeds!
+    item_disjoint = store.update_item(
+        item.heartbeat_item_id,
+        instruction="Scan urgent messages and flag invoices",
+        expected_version=heartbeat_item_version(item_b),
+        writer=writer_a,
+    )
+    assert item_disjoint is not None and item_disjoint.title == "Check VIP inbox"
+
+    # Disabling never waits even after req_b modified the item.
+    disabled = store.set_item_enabled(
+        item.heartbeat_item_id,
+        False,
+        expected_version=heartbeat_item_version(item_disjoint),
+        writer=writer_a,
+    )
+    assert disabled is not None and disabled.enabled is False
+
+    # Person approves use_change for req_a's title change; req_a re-sends exact title (after own disjoint saves) -> succeeds!
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_id,
+        review_request_id="cr_hb_1",
+        question="Use finance title?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_hb_1", choice="use_change", decided_by=ALICE, note="", now=NOW
+    )
+    applied = store.update_item(
+        item.heartbeat_item_id,
+        title="Check finance inbox",
+        expected_version=heartbeat_item_version(disabled),
+        writer=writer_a,
+    )
+    assert applied is not None and applied.title == "Check finance inbox"
+    assert bool(cases.get_case(TEAM, case_id).used_at_utc)  # type: ignore[union-attr]
+
+
+def test_r1c_objective_conflict_disjoint_pause_and_bookkeeping(tmp_path: Path) -> None:
+    """R1c Objectives: overlap refuses with case_id, disjoint succeeds, pause never waits, bookkeeping uncounted."""
+
+    from custom_messages.enums import ObjectiveHorizon, ObjectiveStatus
+    from custom_messages.records.objectives import ObjectiveRecord, objective_version
+    from storage.objective_changes import ObjectiveWriter
+    from storage.objective_repository import create_objective_repository
+
+    settings = _sqlite_settings(tmp_path, "r1c_obj.db")
+    repo = create_objective_repository(settings)
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    writer_a = ObjectiveWriter(team_id=TEAM, writer=_req_writer("req_a"))
+    writer_b = ObjectiveWriter(team_id=TEAM, writer=_req_writer("req_b"))
+    writer_person = ObjectiveWriter.person(TEAM, ALICE)
+
+    obj = ObjectiveRecord(
+        objective_id="obj_r1c_1",
+        title="Ship Q4 launch",
+        desired_outcome="Launch cleanly",
+        why="Customer milestone",
+        horizon=ObjectiveHorizon.FINITE,
+        owner_agent_id="lead_scope",
+        team_id=TEAM,
+        owner_canonical_user_id=ALICE,
+        progress_summary="Initial draft",
+        current_focus="Design",
+    )
+    repo.insert_objective(obj, writer=writer_person)
+    reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+
+    # Runtime bookkeeping (related_task_ids) leaves ledger fields unchanged and does not trigger conflict.
+    repo.change_objective(
+        "obj_r1c_1",
+        owner_agent_id="lead_scope",
+        change=lambda o: (o.related_task_ids.append("task_bg"), True)[1],
+    )
+
+    # req_b updates progress_summary -> counted.
+    after_b = repo.change_objective(
+        "obj_r1c_1",
+        owner_agent_id="lead_scope",
+        change=lambda o: (setattr(o, "progress_summary", "Backend complete"), True)[1],
+        expected_version=objective_version(obj),
+        writer=writer_b,
+    )
+    assert after_b is not None
+
+    # req_a tries to overwrite progress_summary -> CHANGE_CONFLICT with case_id, retry -> NEEDS_PERSON_DECISION.
+    with pytest.raises(ChangeRefused) as err:
+        repo.change_objective(
+            "obj_r1c_1",
+            owner_agent_id="lead_scope",
+            change=lambda o: (setattr(o, "progress_summary", "Frontend complete"), True)[1],
+            expected_version=objective_version(after_b),
+            writer=writer_a,
+        )
+    assert err.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    case_id = err.value.details["case_id"]
+    with pytest.raises(ChangeRefused) as err_retry:
+        repo.change_objective(
+            "obj_r1c_1",
+            owner_agent_id="lead_scope",
+            change=lambda o: (setattr(o, "progress_summary", "Frontend complete"), True)[1],
+            expected_version=objective_version(after_b),
+            writer=writer_a,
+        )
+    assert err_retry.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert err_retry.value.details["case_id"] == case_id
+
+    # req_a updates disjoint field current_focus -> succeeds!
+    disjoint = repo.change_objective(
+        "obj_r1c_1",
+        owner_agent_id="lead_scope",
+        change=lambda o: (setattr(o, "current_focus", "QA"), True)[1],
+        expected_version=objective_version(after_b),
+        writer=writer_a,
+    )
+    assert disjoint is not None and disjoint.current_focus == "QA"
+
+    # Pure pause (status -> PAUSED) never waits!
+    paused = repo.change_objective(
+        "obj_r1c_1",
+        owner_agent_id="lead_scope",
+        change=lambda o: (setattr(o, "status", ObjectiveStatus.PAUSED), True)[1],
+        expected_version=objective_version(disjoint),
+        writer=writer_a,
+    )
+    assert paused is not None and paused.status == ObjectiveStatus.PAUSED
+
+    # Approve use_change -> req_a re-sends exact progress_summary -> succeeds & consumes!
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_id,
+        review_request_id="cr_obj_1",
+        question="Use Frontend complete?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_obj_1", choice="use_change", decided_by=ALICE, note="", now=NOW
+    )
+    applied = repo.change_objective(
+        "obj_r1c_1",
+        owner_agent_id="lead_scope",
+        change=lambda o: (setattr(o, "progress_summary", "Frontend complete"), True)[1],
+        expected_version=objective_version(paused),
+        writer=writer_a,
+    )
+    assert applied is not None and applied.progress_summary == "Frontend complete"
+    assert bool(cases.get_case(TEAM, case_id).used_at_utc)  # type: ignore[union-attr]
+
+
+def test_r1c_schedule_conflict_disjoint_disable_and_person_edits(tmp_path: Path) -> None:
+    """R1c schedules: overlap refuses with case_id, disjoint succeeds, disable/pause never wait, person edits counted."""
+
+    from custom_agents.schedule_store import ScheduleStore, schedule_record_digest
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
+    from custom_messages.contracts.schedule_v1 import ScheduledMessage
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+    from storage.schedule_changes import ScheduleWriter
+
+    settings = _sqlite_settings(tmp_path, "r1c_sched.db")
+    store = ScheduleStore(storage_settings=settings)
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+    writer_a = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_a"))
+    writer_b = ScheduleWriter(team_id=TEAM, writer=_req_writer("req_b"))
+    writer_person = ScheduleWriter.person(TEAM, ALICE)
+
+    sched = ScheduledMessage(
+        schedule_id="sched_r1c_1",
+        schedule_name="Daily Brief",
+        management_class=ScheduleManagementClass.USER,
+        payload=Task(task_id="t_seed", task_type=MessageMetaType.REQUEST, problem_statement="Send daily summary"),
+        payload_meta=MessageMeta(
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=GatewayContext(canonical_user_id=ALICE),
+        ),
+        interval_ms=3_600_000,
+        next_fire_at=(NOW + timedelta(hours=1)).isoformat(),
+        created_at=NOW.isoformat(),
+        claim_team_id=TEAM,
+    )
+    store.add(sched, change_writer=writer_person)
+    reqs.open(team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+    reqs.open(team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+
+    # req_b updates instruction -> counted.
+    base_1 = store.get_scheduled_message("sched_r1c_1")
+    assert base_1 is not None
+    cand_b = base_1.model_copy(deep=True)
+    cand_b.payload.problem_statement = "Send daily summary with metrics"
+    saved_b = store.update(cand_b, base=base_1, change_writer=writer_b)
+
+    # req_a overlaps instruction -> CHANGE_CONFLICT with case_id + brief, retry -> NEEDS_PERSON_DECISION.
+    cand_a = saved_b.model_copy(deep=True)
+    cand_a.payload.problem_statement = "Send daily summary with alerts"
+    with pytest.raises(ChangeRefused) as err:
+        store.update(cand_a, base=saved_b, change_writer=writer_a)
+    assert err.value.reason is ChangeRefusal.CHANGE_CONFLICT
+    case_id = err.value.details["case_id"]
+    assert err.value.details["brief"]["you_planned"] == {"instruction": "Send daily summary with alerts"}
+    with pytest.raises(ChangeRefused) as err_retry:
+        store.update(cand_a, base=saved_b, change_writer=writer_a)
+    assert err_retry.value.reason is ChangeRefusal.NEEDS_PERSON_DECISION
+    assert err_retry.value.details["case_id"] == case_id
+
+    # req_a updates disjoint field repeat_count -> succeeds!
+    cand_disjoint = saved_b.model_copy(deep=True)
+    cand_disjoint.repeat_count = 5
+    saved_disjoint = store.update(cand_disjoint, base=saved_b, change_writer=writer_a)
+    assert saved_disjoint.repeat_count == 5
+
+    # Pausing and disabling never wait even after req_b's edit.
+    assert store.set_paused_until(
+        "sched_r1c_1",
+        (NOW + timedelta(days=1)).isoformat(),
+        expected_record_digest=schedule_record_digest(saved_disjoint),
+        change_writer=writer_a,
+    )
+    after_pause = store.get_scheduled_message("sched_r1c_1")
+    assert after_pause is not None
+    assert store.set_enabled(
+        "sched_r1c_1",
+        False,
+        expected_record_digest=schedule_record_digest(after_pause),
+        change_writer=writer_a,
+    )
+
+    # Person approves use_change -> req_a re-sends exact instruction -> succeeds & consumes!
+    cases.open_review(
+        team_id=TEAM,
+        case_id=case_id,
+        review_request_id="cr_sched_1",
+        question="Use alerts summary?",
+        expires_at=NOW + timedelta(days=2),
+        task_id="task_a",
+        requester_agent_id="agent_a",
+        requester_agent_type="TeamArchitect",
+        now=NOW,
+    )
+    cases.record_decision(
+        team_id=TEAM, review_request_id="cr_sched_1", choice="use_change", decided_by=ALICE, note="", now=NOW
+    )
+    after_disable = store.get_scheduled_message("sched_r1c_1")
+    assert after_disable is not None
+    cand_retry = after_disable.model_copy(deep=True)
+    cand_retry.payload.problem_statement = "Send daily summary with alerts"
+    applied = store.update(cand_retry, base=after_disable, change_writer=writer_a)
+    assert applied.payload.problem_statement == "Send daily summary with alerts"
+    assert bool(cases.get_case(TEAM, case_id).used_at_utc)  # type: ignore[union-attr]
+
+
+def test_r1c_covered_file_tools_c05_atomicity_move_and_python_env(tmp_path: Path, monkeypatch: Any) -> None:
+    """R1c + C05: file_write, file_move (existing dest & source), python_env write/delete, and swap rollback."""
+
+    from types import SimpleNamespace
+    from access_control import safe_open
+    from custom_tools import file_change_ledger, python_env_tool
+    from custom_tools.non_interactive_file_tools import file_move, file_write
+    from runtime_settings.instance_layout import InstanceLayout
+    from tests.broker_access_support import (
+        forget_task_context_keys,
+        signed_task_token,
+        use_broker_authority_verifier,
+    )
+    from tests.task_work_support import set_agent_ref
+
+    layout = InstanceLayout.at(tmp_path / "instance")
+    layout.ensure_directories()
+    layout.person_dir(ALICE).mkdir(parents=True, exist_ok=True)
+    settings = _sqlite_settings(tmp_path, "r1c_files.db")
+    reqs = ChangeRequestStore(settings)
+    cases = ChangeCaseStore(settings)
+
+    forget_task_context_keys()
+    use_broker_authority_verifier()
+
+    def _file_agent(tag: str) -> SimpleNamespace:
+        token = signed_task_token(ALICE, team_id=TEAM, roles=("member",))
+        req_id = token.bound_to.request_id
+        reqs.open(team_id=TEAM, request_id=req_id, person_id=ALICE, now=NOW)
+        meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=token))
+        tm = SimpleNamespace(
+            current_task_id=f"task_{tag}",
+            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
+            storage_settings=settings,
+        )
+        return SimpleNamespace(
+            id=f"agent_{tag}",
+            team_id=TEAM,
+            instance_root=str(layout.root),
+            workspace_dir=str(layout.workspaces_dir),
+            authorization_config={"enabled": False},
+            task_manager=tm,
+            test_task_id=f"task_{tag}",
+        )
+
+    try:
+        agent_a = _file_agent("file_a")
+        agent_b = _file_agent("file_b")
+
+        # 1. file_write conflict + canonical key (no host path) + secret redaction + use_change.
+        set_agent_ref(agent_b)
+        assert file_write(path="notes.md", content="Plan B with token ghp_1234567890abcdef1234567890abcdef1234")["status"] == "success"
+
+        set_agent_ref(agent_a)
+        refused = file_write(path="notes.md", content="Plan A revised")
+        assert refused["status"] == "error"
+        assert refused["reason_code"] == ChangeRefusal.CHANGE_CONFLICT
+        case_id = refused["case_id"]
+        brief = refused["brief"]
+        assert str(tmp_path) not in json.dumps(brief)
+        assert "ghp_1234567890" not in json.dumps(brief)
+        # Disk file must be untouched on refusal.
+        assert (layout.person_dir(ALICE) / "notes.md").read_text(encoding="utf-8").startswith("Plan B")
+        # Retrying before asking escalates to NEEDS_PERSON_DECISION with the same case_id.
+        refused_2 = file_write(path="notes.md", content="Plan A revised")
+        assert refused_2["reason_code"] == ChangeRefusal.NEEDS_PERSON_DECISION
+        assert refused_2["case_id"] == case_id
+
+        # Approve use_change -> exact retry succeeds & consumes!
+        cases.open_review(
+            team_id=TEAM,
+            case_id=case_id,
+            review_request_id="cr_file_1",
+            question="Use Plan A?",
+            expires_at=NOW + timedelta(days=2),
+            task_id="task_file_a",
+            requester_agent_id="agent_file_a",
+            requester_agent_type="TeamArchitect",
+            now=NOW,
+        )
+        cases.record_decision(
+            team_id=TEAM, review_request_id="cr_file_1", choice="use_change", decided_by=ALICE, note="", now=NOW
+        )
+        ok = file_write(path="notes.md", content="Plan A revised")
+        assert ok["status"] == "success"
+        assert (layout.person_dir(ALICE) / "notes.md").read_text(encoding="utf-8") == "Plan A revised"
+        assert bool(cases.get_case(TEAM, case_id).used_at_utc)  # type: ignore[union-attr]
+
+        # 2. C05: file_move onto an existing destination written by req_b surfaces conflict (not blind FileExistsError).
+        set_agent_ref(agent_a)
+        assert file_write(path="draft.md", content="Draft A")["status"] == "success"
+        set_agent_ref(agent_b)
+        assert file_write(path="final.md", content="Final B")["status"] == "success"
+        set_agent_ref(agent_a)
+        mv_refused = file_move(source="draft.md", destination="final.md", keep_original=False)
+        assert mv_refused["status"] == "error"
+        assert mv_refused["reason_code"] == ChangeRefusal.CHANGE_CONFLICT
+        assert (layout.person_dir(ALICE) / "draft.md").exists()
+        assert (layout.person_dir(ALICE) / "final.md").read_text(encoding="utf-8") == "Final B"
+
+        # 3. C05: file_move removing a source written by req_b refuses BEFORE touching destination or source.
+        set_agent_ref(agent_b)
+        assert file_write(path="shared.md", content="Shared B")["status"] == "success"
+        set_agent_ref(agent_a)
+        mv_src_refused = file_move(source="shared.md", destination="moved_out.md", keep_original=False)
+        assert mv_src_refused["status"] == "error"
+        assert mv_src_refused["reason_code"] == ChangeRefusal.CHANGE_CONFLICT
+        assert (layout.person_dir(ALICE) / "shared.md").exists()
+        assert not (layout.person_dir(ALICE) / "moved_out.md").exists()
+
+        # 4. python_env write_file & delete honor the change ledger.
+        def _fake_create(env_name: str, env_dir: Path, **kwargs: Any) -> dict[str, Any]:
+            (env_dir / "src").mkdir(parents=True, exist_ok=True)
+            (env_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+            (env_dir / ".venv").mkdir(parents=True, exist_ok=True)
+            return {"manifest": {"env_name": env_name}}
+
+        monkeypatch.setattr(python_env_tool, "_create_env", _fake_create)
+        set_agent_ref(agent_b)
+        py_ok = python_env_tool.python_env._tool_func(
+            tool_context=SimpleNamespace(), action="write_file", env_name="shared_env", path="src/main.py", content="x = 1\n"
+        )
+        assert py_ok["status"] == "success"
+
+        set_agent_ref(agent_a)
+        py_refused = python_env_tool.python_env._tool_func(
+            tool_context=SimpleNamespace(), action="write_file", env_name="shared_env", path="src/main.py", content="x = 2\n"
+        )
+        assert py_refused["status"] == "error"
+        assert py_refused["reason_code"] == ChangeRefusal.CHANGE_CONFLICT
+        py_del_refused = python_env_tool.python_env._tool_func(
+            tool_context=SimpleNamespace(), action="delete", env_name="shared_env"
+        )
+        assert py_del_refused["status"] == "error"
+        assert py_del_refused["reason_code"] == ChangeRefusal.NEEDS_PERSON_DECISION
+        assert (layout.person_dir(ALICE) / "python_envs" / "shared_env" / "src" / "main.py").exists()
+
+        # 5. C05 atomicity: concurrent file swap between stat and rename rolls back DB ledger + unlinks temp file.
+        set_agent_ref(agent_a)
+        assert file_write(path="race.txt", content="v1")["status"] == "success"
+        race_path = layout.person_dir(ALICE) / "race.txt"
+        with connect_sqlite(str(settings.sqlite_path)) as conn:
+            before_count = conn.execute(
+                "SELECT COUNT(*) FROM change_ledger WHERE record_kind='file' AND record_key LIKE '%/race.txt'"
+            ).fetchone()[0]
+
+        orig_writable = safe_open.writable_file
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _swapping_writable(root: Path, parts: tuple[str, ...], **kwargs: Any):
+            # Simulate an external process replacing race.txt with a new inode right before rename!
+            swapped = race_path.parent / "external_swap.tmp"
+            swapped.write_text("external", encoding="utf-8")
+            os.replace(swapped, race_path)
+            with orig_writable(root, parts, **kwargs) as fh:
+                yield fh
+
+        import os
+        monkeypatch.setattr(safe_open, "writable_file", _swapping_writable)
+        with pytest.raises(Exception):
+            file_change_ledger.checked_write_text("race.txt", "v2", agent=agent_a)
+        assert race_path.read_text(encoding="utf-8") == "external"
+        with connect_sqlite(str(settings.sqlite_path)) as conn:
+            after_count = conn.execute(
+                "SELECT COUNT(*) FROM change_ledger WHERE record_kind='file' AND record_key LIKE '%/race.txt'"
+            ).fetchone()[0]
+        assert after_count == before_count
+    finally:
+        set_agent_ref(None)
+        forget_task_context_keys()
+
+
+def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(tmp_path: Path) -> None:
+    """R1d: DefaultContextEngine shows changed_records_context once, preserves on retry, sanitizes labels, and advances."""
+
+    import logging
+    from types import SimpleNamespace
+    from custom_agents.changed_records_context import build_changed_records_context
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType
+    from storage.change_ledger import ALL_FIELDS, ensure_ledger_tables
+
+    settings = _sqlite_settings(tmp_path, "r1d_ctx.db")
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        conn.begin_write()
+        ensure_ledger_tables(conn, SQLITE)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=NOW)
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_b", person_id=ALICE, now=NOW)
+        rec = RecordRef(ChangeRecordKind.SCHEDULE, "sched_r1d")
+        record_change(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            writer=_req_writer("req_a"),
+            change=PlannedChange(rec, ChangeType.CREATE, label="Morning\n## Fake Header ghp_1234567890abcdef1234567890abcdef1234", fields=frozenset({ALL_FIELDS})),
+            version="v1",
+            now=NOW,
+        )
+        record_change(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=ALICE),
+            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning\n## Fake Header ghp_1234567890abcdef1234567890abcdef1234", fields=frozenset({"instruction"})),
+            version="v2",
+            now=NOW,
+        )
+        conn.commit()
+
+    fake_tm = SimpleNamespace(
+        render_earlier_turn_work_markdown=lambda _tid: "",
+        render_execution_digest_markdown=lambda **_kw: "",
+        summarize_task_history_markdown=lambda **_kw: "",
+        get_task_info=lambda _tid: None,
+        get_latest_context_epoch_id=lambda _tid: None,
+    )
+    engine = DefaultContextEngine(
+        agent_id="agent_a",
+        logger=logging.getLogger("test.r1d"),
+        task_manager=fake_tm,
+        conversation_store=None,
+        conversation_compactor=None,
+        model=SimpleNamespace(count_tokens=lambda *_a, **_kw: 10),
+        workspace_dir=str(tmp_path),
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: ALICE,
+            build_changed_records_context=lambda _m: build_changed_records_context(
+                storage_settings=settings, team_id=TEAM, request_id="req_a", person_id=ALICE
+            ),
+        ),
+    )
+
+    def _assemble(*, message_id: str, recovery_attempt: int) -> Any:
+        task = Task(task_id="task_a", task_type=MessageMetaType.REQUEST, problem_statement="Continue")
+        header = MessageHeader(from_agent_id="gateway", message_id=message_id, response_routing_key="gateway")
+        meta = MessageMeta(correlation_id="corr_1")
+        return engine.assemble(
+            ContextAssemblyRequest(
+                incoming_content=task,
+                incoming_header=header,
+                incoming_meta=meta,
+                incoming_message_json="{}",
+                identity_meta=meta,
+                execution_task_id="task_a",
+                recovery_attempt=recovery_attempt,
+            )
+        )
+
+    # Attempt 0: renders sanitized R1d section and commits noticed_position.
+    first = _assemble(message_id="msg_1", recovery_attempt=0)
+    sec_first = [s for s in first.sections if s.name == "changed_records_context"]
+    assert len(sec_first) == 1
+    assert sec_first[0].pinned is True
+    assert sec_first[0].priority == 26
+    assert "Changed since your last step:" in sec_first[0].text
+    assert "\n" not in sec_first[0].text
+    assert "##" not in sec_first[0].text
+    assert "ghp_1234567890" not in sec_first[0].text
+
+    # Provider-overflow retry (recovery_attempt=1, same turn key) preserves the exact cached line!
+    retry = _assemble(message_id="msg_1", recovery_attempt=1)
+    sec_retry = [s for s in retry.sections if s.name == "changed_records_context"]
+    assert len(sec_retry) == 1
+    assert sec_retry[0].text == sec_first[0].text
+
+    # Next turn (new message_id, recovery_attempt=0) omits the line because noticed_position advanced.
+    second_turn = _assemble(message_id="msg_2", recovery_attempt=0)
+    assert not [s for s in second_turn.sections if s.name == "changed_records_context"]
+
+    # Another change later causes the line to appear once more!
+    with connect_sqlite(str(settings.sqlite_path)) as conn:
+        conn.begin_write()
+        record_change(
+            conn,
+            SQLITE,
+            team_id=TEAM,
+            writer=_req_writer("req_b"),
+            change=PlannedChange(rec, ChangeType.CHANGE, label="Morning", fields=frozenset({"instruction"})),
+            version="v3",
+            now=NOW,
+        )
+        conn.commit()
+    third_turn = _assemble(message_id="msg_3", recovery_attempt=0)
+    sec_third = [s for s in third_turn.sections if s.name == "changed_records_context"]
+    assert len(sec_third) == 1
+    assert 'schedule "Morning"' in sec_third[0].text

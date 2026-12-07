@@ -111,6 +111,7 @@ class ObjectiveStatusChange:
     policy_person_id: Optional[str] = None
     tolerate_missing_links: bool = False
     expected_version: Optional[str] = None
+    writer: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +184,7 @@ def _apply_objective_lifecycle_locked(
         user_visible=change.user_visible,
         deletion_operation_id=change.deletion_operation_id,
         expected_version=change.expected_version,
+        writer=change.writer,
     )
     if updated is None:
         return None

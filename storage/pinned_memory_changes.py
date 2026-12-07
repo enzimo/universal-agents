@@ -79,12 +79,10 @@ def planned_creation(row: Mapping[str, Any]) -> PlannedChange:
     )
 
 
-def _fact_version(row: Mapping[str, Any]) -> str:
-    """Compute the same ``record_digest`` version ``pinned_memory_repository`` reports (C02)."""
+def pinned_memory_record_digest_values(row: Mapping[str, Any]) -> str:
+    """The version digest of one stored memory fact given as a mapping (shared with ``pinned_memory_repository``, C13)."""
 
     data = dict(row)
-    if not data.get("fact_uuid"):
-        return ""
     return contract_sha256(
         {
             "bank": data.get("bank"),
@@ -95,6 +93,13 @@ def _fact_version(row: Mapping[str, Any]) -> str:
             "updated_at_utc": data.get("updated_at_utc"),
         }
     )
+
+
+def _fact_version(row: Mapping[str, Any]) -> str:
+    data = dict(row)
+    if not data.get("fact_uuid"):
+        return ""
+    return pinned_memory_record_digest_values(data)
 
 
 def planned_update(current: Mapping[str, Any], next_values: Mapping[str, Any]) -> PlannedChange:
@@ -135,6 +140,7 @@ __all__ = [
     "MemoryWriter",
     "fact_label",
     "fact_values",
+    "pinned_memory_record_digest_values",
     "planned_creation",
     "planned_removal",
     "planned_update",

@@ -110,7 +110,10 @@ from custom_agents.schedule_management import (
 )
 from custom_agents.person_schedule_controls import schedule_owned_by
 from storage.durable_owner_scope_repository import DurableOwnerScopeRepository
+from storage.heartbeat_changes import HeartbeatWriter
+from storage.objective_changes import ObjectiveWriter
 from storage.objective_repository import ObjectiveRepository, ObjectiveView
+from storage.schedule_changes import ScheduleWriter
 from storage.objective_work_repository import ObjectiveWorkRepository
 from storage.plan_repository import PlanRepository
 from storage.team_custody_repository import TeamCustodyRepository
@@ -344,6 +347,7 @@ class _TeamPersonLinkSwitch:
                 enabled,
                 operation=operation,
                 system_mutation_permit=permit,
+                change_writer=ScheduleWriter.person(self.person.team_id, self.person.person_id),
             )
         except Exception as exc:
             self.logger.warning(
@@ -363,7 +367,11 @@ class _TeamPersonLinkSwitch:
         if self.heartbeat_store is None:
             return LinkSwitchResult.FAILED
         try:
-            item = self.heartbeat_store.set_item_enabled(link.heartbeat_item_id, enabled)
+            item = self.heartbeat_store.set_item_enabled(
+                link.heartbeat_item_id,
+                enabled,
+                writer=HeartbeatWriter.person(self.person.team_id, self.person.person_id),
+            )
         except Exception as exc:
             self.logger.warning(
                 "Objective control heartbeat mutation failed. "
@@ -1472,6 +1480,7 @@ class ObjectiveOperations:
                     deletion_operation_id=request_id if deleting else None,
                     policy_person_id=person.person_id,
                     tolerate_missing_links=deleting,
+                    writer=ObjectiveWriter.person(self._team_id, person.person_id),
                 ),
                 _TeamPersonLinkSwitch(
                     person=person,

@@ -16,6 +16,12 @@ from strands import tool
 from strands.types.tools import ToolContext
 
 from custom_tools import file_access
+from custom_tools.file_change_ledger import (
+    checked_remove_env_tree,
+    checked_write_text,
+    file_refusal_result,
+)
+from storage.change_ledger import ChangeRefused
 from custom_tools.call_arg_rules import (
     DEFAULT_PYTHON_CODE_PATH as DEFAULT_CODE_PATH,
     PYTHON_ENV_ACTIONS,
@@ -319,7 +325,7 @@ def _install_packages(
 
 def _write_file(env_dir: Path, *, raw_path: str | None, content: str) -> dict[str, Any]:
     target = _resolve_env_path(env_dir, raw_path, default=DEFAULT_CODE_PATH, for_write=True)
-    file_access.write_text(target, content)
+    checked_write_text(target, content)
     inspection = _inspect_file_if_python(target, env_dir)
     return {
         "path": _relative_to_env(env_dir, target),
@@ -557,6 +563,8 @@ def _python_env_action(
                     manifest[REQUEST_DEFAULT_FIELD] = request_default
                     manifest[LAST_USED_FIELD] = _utc_now()
                     _write_manifest(env_dir, manifest)
+    except ChangeRefused as refusal:
+        return file_refusal_result(refusal)
     except Exception as exc:
         logger.warning(
             "Managed Python env action failed. event=python_env_action_failed action=%s env_name=%s error=%s",
@@ -575,7 +583,7 @@ def _python_env_in_directory(
     """One action while the environment's use/cleanup lock is held."""
 
     if normalized_action == "delete":
-        file_access.remove_tree(env_dir)
+        checked_remove_env_tree(env_dir)
         logger.info("Managed Python env deleted. event=python_env_deleted env_name=%s reason=%s", safe_name, reason)
         return _tool_result("success", f"Deleted Python env `{safe_name}`.", payload={"env_name": safe_name})
 

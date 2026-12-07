@@ -30,6 +30,7 @@ from custom_agents.schedule_management import (
 from custom_agents.schedule_store import ScheduleStore, owner_canonical_user_id_for_schedule
 from custom_messages.contracts.schedule_v1 import ScheduledMessage, ScheduleWorkerAssignmentV1
 from storage.operation_outcomes import CommandOutcome
+from storage.schedule_changes import ScheduleWriter
 
 SCHEDULE_ACTIONS = ("pause", "resume", "disable", "remove")
 
@@ -127,27 +128,32 @@ def apply_person_schedule_change(
         return person_schedule_permit(schedule, person_id=person_id, team_id=team_id, operation=operation,
                                       candidate=candidate)
 
+    writer = ScheduleWriter.person(team_id, person_id) if team_id else None
     if action == "pause":
         return store.set_paused_until(
             schedule_id, paused_until, operation=ScheduleMutationOperation.PAUSE,
             system_mutation_permit=permit(ScheduleMutationOperation.PAUSE, paused_until=paused_until),
             expected_record_digest=expected_record_digest, command_outcome=command_outcome,
+            change_writer=writer,
         )
     if action == "resume":
         return store.resume(
             schedule_id, system_mutation_permit=permit(ScheduleMutationOperation.RESUME, paused_until=None, enabled=True),
             expected_record_digest=expected_record_digest, command_outcome=command_outcome,
+            change_writer=writer,
         )
     if action == "disable":
         return store.set_enabled(
             schedule_id, False, operation=ScheduleMutationOperation.DISABLE,
             system_mutation_permit=permit(ScheduleMutationOperation.DISABLE, enabled=False),
             expected_record_digest=expected_record_digest, command_outcome=command_outcome,
+            change_writer=writer,
         )
     if action == "remove":
         return store.remove(
             schedule_id, system_mutation_permit=permit(ScheduleMutationOperation.DELETE),
             expected_record_digest=expected_record_digest, command_outcome=command_outcome,
+            change_writer=writer,
         )
     raise ValueError(f"Unknown schedule action: {action}")
 

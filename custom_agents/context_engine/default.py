@@ -70,6 +70,10 @@ def _no_work_ledger_digest(_request: ContextAssemblyRequest) -> Any:
     return ""
 
 
+def _no_changed_records_context(_meta: MessageMeta) -> Any:
+    return ""
+
+
 def _default_verified_sender_line(
     _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
 ) -> str:
@@ -102,6 +106,9 @@ class ContextEngineAdapters:
     # Code-built verified sender line derived strictly from verified frame/thread/roster/people
     # facts (custom_agents.verified_sender.build_verified_sender_line_for_agent), never meta.from_agent_name.
     build_verified_sender_line: Callable[[Any, Any, Any, Optional[str]], str] = _default_verified_sender_line
+    # Turn-start changed-record context line (R1d, custom_agents.changed_records_context):
+    # returns text or ChangedRecordsContext(text, commit).
+    build_changed_records_context: Callable[[MessageMeta], Any] = _no_changed_records_context
 
 
 class DefaultContextEngine:
@@ -168,6 +175,12 @@ class DefaultContextEngine:
         # (recovery_attempt > 0) reuse the same digest instead of losing it after commit.
         self._team_view_retry_lock = threading.Lock()
         self._team_view_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
+            OrderedDict()
+        )
+        # R1d: Cache the turn-start changed-records line per turn so provider-overflow retries
+        # reuse the exact line rendered on attempt 0 instead of losing it after noticed_position advances.
+        self._changed_records_retry_lock = threading.Lock()
+        self._changed_records_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
             OrderedDict()
         )
         # C01 + C33: Retry-safe per-assembly WorkLedger digest cursor commits keyed by unique
@@ -277,6 +290,41 @@ class DefaultContextEngine:
             pinned=True,
             source="instance_delivery_context.build_instance_delivery_context",
         )
+
+        turn_retry_key = (
+            request.execution_task_id,
+            getattr(request.incoming_header, "message_id", None),
+            getattr(request.incoming_meta, "correlation_id", None),
+        )
+        has_turn_retry_key = any(part is not None for part in turn_retry_key)
+        changed_records_commit: Optional[Callable[[], None]] = None
+        changed_records_text = ""
+        if "changed_records_context" not in degraded_sections:
+            cached_changed_records: Optional[str] = None
+            if int(request.recovery_attempt or 0) > 0 and has_turn_retry_key:
+                with self._changed_records_retry_lock:
+                    cached_changed_records = self._changed_records_retry_cache.get(turn_retry_key)
+            if cached_changed_records is not None:
+                changed_records_text = cached_changed_records
+            else:
+                raw_changed_records = self.adapters.build_changed_records_context(request.identity_meta)
+                if isinstance(raw_changed_records, str):
+                    changed_records_text = raw_changed_records
+                elif raw_changed_records is not None:
+                    changed_records_text = str(getattr(raw_changed_records, "text", "") or "")
+                    maybe_cr_commit = getattr(raw_changed_records, "commit", None)
+                    if callable(maybe_cr_commit):
+                        changed_records_commit = maybe_cr_commit
+            if changed_records_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="changed_records_context",
+                    text=changed_records_text,
+                    priority=26,
+                    pinned=True,
+                    source="changed_records_context.build_changed_records_context_for_agent",
+                )
 
         incoming_task = (
             request.incoming_content
@@ -674,6 +722,14 @@ class DefaultContextEngine:
                 self._team_view_retry_cache.move_to_end(team_view_turn_key)
                 while len(self._team_view_retry_cache) > 64:
                     self._team_view_retry_cache.popitem(last=False)
+        if changed_records_commit is not None:
+            changed_records_commit()
+        if "changed_records_context" not in degraded_sections and changed_records_text and has_turn_retry_key:
+            with self._changed_records_retry_lock:
+                self._changed_records_retry_cache[turn_retry_key] = changed_records_text
+                self._changed_records_retry_cache.move_to_end(turn_retry_key)
+                while len(self._changed_records_retry_cache) > 64:
+                    self._changed_records_retry_cache.popitem(last=False)
         with self._ledger_commit_lock:
             self._pending_ledger_commits[assembly_token] = work_ledger_commit
             self._pending_ledger_commits.move_to_end(assembly_token)

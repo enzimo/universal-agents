@@ -28,6 +28,7 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, List, Optional, Protocol
 
 from storage.db_locks import (
@@ -45,7 +46,21 @@ from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.enums import ChangeRefusal
 from custom_messages.records.objectives import ObjectiveRecord, objective_version
-from storage.change_ledger import ChangeRefused
+from storage.change_ledger import (
+    ChangeRefused,
+    PlannedChange,
+    check_change,
+    ensure_ledger_tables,
+    record_change,
+    save_review,
+)
+from storage.objective_changes import (
+    ObjectiveWriter,
+    is_objective_disable_only,
+    objective_ledger_version,
+    planned_objective_creation,
+    planned_objective_update,
+)
 
 from .config import StorageSettings
 from .postgres_connection import (
@@ -133,7 +148,9 @@ def _lifecycle_lock_token(team_id: str, objective_id: str) -> str:
 
 
 class ObjectiveRepository(Protocol):
-    def insert_objective(self, objective: ObjectiveRecord) -> None: ...
+    def insert_objective(
+        self, objective: ObjectiveRecord, *, writer: Optional[ObjectiveWriter] = None
+    ) -> None: ...
 
     def change_objective(
         self,
@@ -142,6 +159,7 @@ class ObjectiveRepository(Protocol):
         owner_agent_id: str,
         change: ObjectiveChange,
         expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]: ...
 
     def get_objective(
@@ -384,6 +402,7 @@ class _RelationalObjectiveRepository:
             )
             """
         )
+        ensure_ledger_tables(conn, self._dialect)
 
 
     def _backfill_canonical_owners(self, conn: sqlite3.Connection) -> None:
@@ -471,7 +490,80 @@ class _RelationalObjectiveRepository:
             objective.updated_at,
         )
 
-    def insert_objective(self, objective: ObjectiveRecord) -> None:
+    def _save_review(self, refused: ChangeRefused) -> None:
+        if refused.review is None or repositories_are_read_only():
+            return
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                save_review(conn, self._dialect, refused.review)
+                conn.commit()
+        except Exception:
+            self._logger.exception(
+                "Could not save what a refused Objective request was shown. "
+                "event=objective_ledger_review_failed request_id=%s case_id=%s",
+                refused.review.request_id,
+                refused.review.case_id,
+            )
+
+    @staticmethod
+    def _ledger_now(timestamp: Optional[str] = None) -> datetime:
+        if timestamp:
+            try:
+                parsed = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+                return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+            except ValueError:
+                pass
+        return datetime.now(timezone.utc)
+
+    def _check_ledger(
+        self,
+        conn: Any,
+        writer: Optional[ObjectiveWriter],
+        planned: PlannedChange,
+        *,
+        now: datetime,
+        skip_conflict: bool = False,
+    ) -> None:
+        if writer is None or not writer.team_id:
+            return
+        check_change(
+            conn,
+            self._dialect,
+            team_id=writer.team_id,
+            writer=writer.writer,
+            change=planned,
+            now=now,
+            skip_conflict=skip_conflict,
+        )
+
+    def _record_ledger(
+        self,
+        conn: Any,
+        writer: Optional[ObjectiveWriter],
+        planned: PlannedChange,
+        *,
+        version: str,
+        now: datetime,
+    ) -> None:
+        if writer is None or not writer.team_id:
+            return
+        record_change(
+            conn,
+            self._dialect,
+            team_id=writer.team_id,
+            writer=writer.writer,
+            change=planned,
+            version=version,
+            now=now,
+        )
+
+    def insert_objective(
+        self,
+        objective: ObjectiveRecord,
+        *,
+        writer: Optional[ObjectiveWriter] = None,
+    ) -> None:
         """Store a new Objective; an Objective with the same owner and id makes the insert fail.
 
         For creation and the team import into a fresh instance only. Every
@@ -480,17 +572,32 @@ class _RelationalObjectiveRepository:
 
         columns = ("objective_record_id", "objective_id", *self._WRITTEN_COLUMNS, "created_at")
         binds = ", ".join(self._dialect.bind for _ in columns)
-        with self._connect() as conn:
-            conn.execute(
-                f"INSERT INTO objectives ({', '.join(columns)}) VALUES ({binds})",
-                (
-                    self._objective_record_id(objective),
-                    objective.objective_id,
-                    *self._column_values(objective),
-                    objective.created_at,
-                ),
-            )
-            conn.commit()
+        planned = planned_objective_creation(objective)
+        now = self._ledger_now(objective.updated_at or objective.created_at)
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                self._check_ledger(conn, writer, planned, now=now)
+                conn.execute(
+                    f"INSERT INTO objectives ({', '.join(columns)}) VALUES ({binds})",
+                    (
+                        self._objective_record_id(objective),
+                        objective.objective_id,
+                        *self._column_values(objective),
+                        objective.created_at,
+                    ),
+                )
+                self._record_ledger(
+                    conn,
+                    writer,
+                    planned,
+                    version=objective_ledger_version(objective),
+                    now=now,
+                )
+                conn.commit()
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
 
     def change_objective(
         self,
@@ -499,6 +606,7 @@ class _RelationalObjectiveRepository:
         owner_agent_id: str,
         change: ObjectiveChange,
         expected_version: Optional[str] = None,
+        writer: Optional[ObjectiveWriter] = None,
     ) -> Optional[ObjectiveRecord]:
         """Change the stored Objective in one write transaction (module docstring).
 
@@ -513,39 +621,65 @@ class _RelationalObjectiveRepository:
         owner_agent_id = self._require_owner_agent_id(owner_agent_id)
         record_id = f"{owner_agent_id}::{objective_id}"
         lock = " FOR UPDATE" if self._dialect is POSTGRES else ""
-        with self._connect() as conn:
-            conn.begin_write()
-            row = conn.execute(
-                f"SELECT objective_data FROM objectives WHERE objective_record_id = {self._dialect.bind}{lock}",
-                (record_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            objective = ObjectiveRecord.model_validate_json(row[0])
-            if expected_version is not None and objective_version(objective) != expected_version:
-                self._logger.info(
-                    "Refused an Objective change made from an older read. "
-                    "event=objective_change_refused objective_id=%s reason=%s",
-                    objective_id,
-                    ChangeRefusal.CHANGED_SINCE_READ.value,
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                row = conn.execute(
+                    f"SELECT objective_data FROM objectives WHERE objective_record_id = {self._dialect.bind}{lock}",
+                    (record_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                objective = ObjectiveRecord.model_validate_json(row[0])
+                if expected_version is not None and objective_version(objective) != expected_version:
+                    self._logger.info(
+                        "Refused an Objective change made from an older read. "
+                        "event=objective_change_refused objective_id=%s reason=%s",
+                        objective_id,
+                        ChangeRefusal.CHANGED_SINCE_READ.value,
+                    )
+                    raise ChangeRefused(
+                        ChangeRefusal.CHANGED_SINCE_READ,
+                        f"Objective {objective_id} changed since you read it, so nothing was changed. "
+                        "Read it again, check that your change still fits, and pass its new version.",
+                        {"objective_id": objective_id},
+                    )
+                before = objective.model_copy(deep=True) if writer is not None and writer.team_id else None
+                if not change(objective):
+                    return objective
+                if (objective.objective_id, objective.owner_agent_id) != (objective_id, owner_agent_id):
+                    raise ValueError("An Objective change cannot move the record to another id or owner.")
+                planned: Optional[PlannedChange] = None
+                now = self._ledger_now(objective.updated_at)
+                if before is not None and writer is not None and writer.team_id:
+                    planned = planned_objective_update(
+                        before, objective, current_version=objective_ledger_version(before)
+                    )
+                    self._check_ledger(
+                        conn,
+                        writer,
+                        planned,
+                        now=now,
+                        skip_conflict=is_objective_disable_only(planned, objective),
+                    )
+                assignments = ", ".join(f"{column} = {self._dialect.bind}" for column in self._WRITTEN_COLUMNS)
+                conn.execute(
+                    f"UPDATE objectives SET {assignments} WHERE objective_record_id = {self._dialect.bind}",
+                    (*self._column_values(objective), record_id),
                 )
-                raise ChangeRefused(
-                    ChangeRefusal.CHANGED_SINCE_READ,
-                    f"Objective {objective_id} changed since you read it, so nothing was changed. "
-                    "Read it again, check that your change still fits, and pass its new version.",
-                    {"objective_id": objective_id},
-                )
-            if not change(objective):
-                return objective
-            if (objective.objective_id, objective.owner_agent_id) != (objective_id, owner_agent_id):
-                raise ValueError("An Objective change cannot move the record to another id or owner.")
-            assignments = ", ".join(f"{column} = {self._dialect.bind}" for column in self._WRITTEN_COLUMNS)
-            conn.execute(
-                f"UPDATE objectives SET {assignments} WHERE objective_record_id = {self._dialect.bind}",
-                (*self._column_values(objective), record_id),
-            )
-            conn.commit()
-        return objective
+                if planned is not None and planned.fields:
+                    self._record_ledger(
+                        conn,
+                        writer,
+                        planned,
+                        version=objective_ledger_version(objective),
+                        now=now,
+                    )
+                conn.commit()
+            return objective
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
 
     def get_objective(
         self,

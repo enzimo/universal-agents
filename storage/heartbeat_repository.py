@@ -24,13 +24,29 @@ from storage.sql_dialect import SQLITE, POSTGRES, SqlDialect
 import logging
 import sqlite3
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
+from datetime import datetime, timezone
 from typing import Any, Optional, Protocol
 
 from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.enums import ChangeRefusal
-from storage.change_ledger import ChangeRefused
+from storage.change_ledger import (
+    ChangeRefused,
+    PlannedChange,
+    check_change,
+    ensure_ledger_tables,
+    record_change,
+    save_review,
+)
+from storage.heartbeat_changes import (
+    HeartbeatWriter,
+    heartbeat_ledger_version,
+    planned_heartbeat_creation,
+    planned_heartbeat_enabled,
+    planned_heartbeat_removal,
+    planned_heartbeat_update,
+)
 
 from .config import StorageSettings
 from .postgres_connection import (
@@ -178,6 +194,7 @@ class HeartbeatRepository(Protocol):
         created_at: str,
         updated_at: str,
         source_key: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> None: ...
 
     def update_item(
@@ -190,15 +207,28 @@ class HeartbeatRepository(Protocol):
         objective_id: Optional[str],
         updated_at: str,
         expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> Optional[HeartbeatItemRecord]: ...
 
     def set_item_enabled(
-        self, heartbeat_item_id: str, enabled: bool, *, updated_at: str, expected_version: Optional[str] = None
+        self,
+        heartbeat_item_id: str,
+        enabled: bool,
+        *,
+        updated_at: str,
+        expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> bool: ...
 
     def set_item_conversation(self, heartbeat_item_id: str, conversation_id: str, *, updated_at: str) -> bool: ...
 
-    def remove_item(self, heartbeat_item_id: str, *, expected_version: Optional[str] = None) -> bool: ...
+    def remove_item(
+        self,
+        heartbeat_item_id: str,
+        *,
+        expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
+    ) -> bool: ...
 
     def mark_item_run_started(self, heartbeat_item_id: str, *, timestamp: str) -> None: ...
 
@@ -277,6 +307,7 @@ class _RelationalHeartbeatRepository(ABC):
                     WHERE source_key IS NOT NULL AND source_key != ''
                     """
                 )
+                ensure_ledger_tables(conn, self._dialect)
                 conn.commit()
             self._logger.info(f"{backend_name} heartbeat repository initialized at {storage_target}")
         except Exception as exc:
@@ -391,6 +422,74 @@ class _RelationalHeartbeatRepository(ABC):
             return None
         return self.get_item(str(row["heartbeat_item_id"]))
 
+    def _save_review(self, refused: ChangeRefused) -> None:
+        if refused.review is None or repositories_are_read_only():
+            return
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                save_review(conn, self._dialect, refused.review)
+                conn.commit()
+        except Exception:
+            self._logger.exception(
+                "Could not save what a refused heartbeat request was shown. "
+                "event=heartbeat_ledger_review_failed request_id=%s case_id=%s",
+                refused.review.request_id,
+                refused.review.case_id,
+            )
+
+    @staticmethod
+    def _ledger_now(timestamp: Optional[str] = None) -> datetime:
+        if timestamp:
+            try:
+                parsed = datetime.fromisoformat(str(timestamp).replace("Z", "+00:00"))
+                return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+            except ValueError:
+                pass
+        return datetime.now(timezone.utc)
+
+    def _check_ledger(
+        self,
+        conn: Any,
+        writer: Optional[HeartbeatWriter],
+        planned: PlannedChange,
+        *,
+        now: datetime,
+        skip_conflict: bool = False,
+    ) -> None:
+        if writer is None or not writer.team_id:
+            return
+        check_change(
+            conn,
+            self._dialect,
+            team_id=writer.team_id,
+            writer=writer.writer,
+            change=planned,
+            now=now,
+            skip_conflict=skip_conflict,
+        )
+
+    def _record_ledger(
+        self,
+        conn: Any,
+        writer: Optional[HeartbeatWriter],
+        planned: PlannedChange,
+        *,
+        version: str,
+        now: datetime,
+    ) -> None:
+        if writer is None or not writer.team_id:
+            return
+        record_change(
+            conn,
+            self._dialect,
+            team_id=writer.team_id,
+            writer=writer.writer,
+            change=planned,
+            version=version,
+            now=now,
+        )
+
     def add_item(
         self,
         *,
@@ -405,30 +504,62 @@ class _RelationalHeartbeatRepository(ABC):
         created_at: str,
         updated_at: str,
         source_key: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                f"""
-                INSERT INTO heartbeat_items
-                (heartbeat_item_id, source_id, title, instruction, conversation_id, target_agent_type, objective_id,
-                 enabled, created_at, updated_at, last_run_at, last_success_at, last_failure_at, source_key)
-                VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, NULL, NULL, {self._dialect.bind})
-                """,
-                (
-                    heartbeat_item_id,
-                    source_id,
-                    title,
-                    instruction,
-                    conversation_id,
-                    target_agent_type,
-                    objective_id,
-                    1 if enabled else 0,
-                    created_at,
-                    updated_at,
-                    str(source_key or "").strip() or None,
-                ),
-            )
-            conn.commit()
+        item = HeartbeatItemRecord(
+            heartbeat_item_id=heartbeat_item_id,
+            source_id=source_id,
+            title=title,
+            instruction=instruction,
+            conversation_id=conversation_id,
+            target_agent_type=target_agent_type,
+            objective_id=objective_id,
+            enabled=enabled,
+            created_at=created_at,
+            updated_at=updated_at,
+            last_run_at=None,
+            last_success_at=None,
+            last_failure_at=None,
+            source_key=str(source_key or "").strip() or None,
+        )
+        planned = planned_heartbeat_creation(item)
+        now = self._ledger_now(updated_at)
+        try:
+            with self._connect() as conn:
+                conn.begin_write()
+                self._check_ledger(conn, writer, planned, now=now)
+                conn.execute(
+                    f"""
+                    INSERT INTO heartbeat_items
+                    (heartbeat_item_id, source_id, title, instruction, conversation_id, target_agent_type, objective_id,
+                     enabled, created_at, updated_at, last_run_at, last_success_at, last_failure_at, source_key)
+                    VALUES ({self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, {self._dialect.bind}, NULL, NULL, NULL, {self._dialect.bind})
+                    """,
+                    (
+                        heartbeat_item_id,
+                        source_id,
+                        title,
+                        instruction,
+                        conversation_id,
+                        target_agent_type,
+                        objective_id,
+                        1 if enabled else 0,
+                        created_at,
+                        updated_at,
+                        item.source_key,
+                    ),
+                )
+                self._record_ledger(
+                    conn,
+                    writer,
+                    planned,
+                    version=heartbeat_ledger_version(item, heartbeat_item_version(item)),
+                    now=now,
+                )
+                conn.commit()
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
 
     def update_item(
         self,
@@ -440,6 +571,7 @@ class _RelationalHeartbeatRepository(ABC):
         objective_id: Optional[str],
         updated_at: str,
         expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> Optional[HeartbeatItemRecord]:
         """Set the given fields (None leaves one as stored) in one write transaction; None when the item is gone."""
 
@@ -449,44 +581,83 @@ class _RelationalHeartbeatRepository(ABC):
             "target_agent_type": target_agent_type,
             "objective_id": objective_id,
         }
-        with self._connect() as conn:
-            item = self._begin_with_item(conn, heartbeat_item_id)
-            if item is None:
-                return None
-            _require_version(item, expected_version, self._logger)
-            for name, value in given.items():
-                if value is not None:
-                    setattr(item, name, value)
-            item.updated_at = updated_at
-            conn.execute(
-                f"""
-                UPDATE heartbeat_items
-                SET title = {self._dialect.bind}, instruction = {self._dialect.bind}, target_agent_type = {self._dialect.bind}, objective_id = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                WHERE heartbeat_item_id = {self._dialect.bind}
-                """,
-                (item.title, item.instruction, item.target_agent_type, item.objective_id, updated_at, heartbeat_item_id),
-            )
-            conn.commit()
-        return item
+        now = self._ledger_now(updated_at)
+        try:
+            with self._connect() as conn:
+                item = self._begin_with_item(conn, heartbeat_item_id)
+                if item is None:
+                    return None
+                _require_version(item, expected_version, self._logger)
+                current_version = heartbeat_ledger_version(item, heartbeat_item_version(item))
+                updated = replace(item)
+                for name, value in given.items():
+                    if value is not None:
+                        setattr(updated, name, value)
+                updated.updated_at = updated_at
+                planned = planned_heartbeat_update(item, updated, current_version=current_version)
+                self._check_ledger(conn, writer, planned, now=now)
+                conn.execute(
+                    f"""
+                    UPDATE heartbeat_items
+                    SET title = {self._dialect.bind}, instruction = {self._dialect.bind}, target_agent_type = {self._dialect.bind}, objective_id = {self._dialect.bind}, updated_at = {self._dialect.bind}
+                    WHERE heartbeat_item_id = {self._dialect.bind}
+                    """,
+                    (updated.title, updated.instruction, updated.target_agent_type, updated.objective_id, updated_at, heartbeat_item_id),
+                )
+                self._record_ledger(
+                    conn,
+                    writer,
+                    planned,
+                    version=heartbeat_ledger_version(updated, heartbeat_item_version(updated)),
+                    now=now,
+                )
+                conn.commit()
+            return updated
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
 
     def set_item_enabled(
-        self, heartbeat_item_id: str, enabled: bool, *, updated_at: str, expected_version: Optional[str] = None
+        self,
+        heartbeat_item_id: str,
+        enabled: bool,
+        *,
+        updated_at: str,
+        expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> bool:
-        with self._connect() as conn:
-            item = self._begin_with_item(conn, heartbeat_item_id)
-            if item is None:
-                return False
-            _require_version(item, expected_version, self._logger)
-            cursor = conn.execute(
-                f"""
-                UPDATE heartbeat_items
-                SET enabled = {self._dialect.bind}, updated_at = {self._dialect.bind}
-                WHERE heartbeat_item_id = {self._dialect.bind}
-                """,
-                (1 if enabled else 0, updated_at, heartbeat_item_id),
-            )
-            conn.commit()
-        return cursor.rowcount > 0
+        now = self._ledger_now(updated_at)
+        try:
+            with self._connect() as conn:
+                item = self._begin_with_item(conn, heartbeat_item_id)
+                if item is None:
+                    return False
+                _require_version(item, expected_version, self._logger)
+                current_version = heartbeat_ledger_version(item, heartbeat_item_version(item))
+                planned = planned_heartbeat_enabled(item, enabled, current_version=current_version)
+                # Turning something off never waits (coordination plan 7.10); request_closed still applies.
+                self._check_ledger(conn, writer, planned, now=now, skip_conflict=not enabled)
+                cursor = conn.execute(
+                    f"""
+                    UPDATE heartbeat_items
+                    SET enabled = {self._dialect.bind}, updated_at = {self._dialect.bind}
+                    WHERE heartbeat_item_id = {self._dialect.bind}
+                    """,
+                    (1 if enabled else 0, updated_at, heartbeat_item_id),
+                )
+                after = replace(item, enabled=enabled, updated_at=updated_at)
+                self._record_ledger(
+                    conn,
+                    writer,
+                    planned,
+                    version=heartbeat_ledger_version(after, heartbeat_item_version(after)),
+                    now=now,
+                )
+                conn.commit()
+            return cursor.rowcount > 0
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
 
     def set_item_conversation(self, heartbeat_item_id: str, conversation_id: str, *, updated_at: str) -> bool:
         with self._connect() as conn:
@@ -501,18 +672,39 @@ class _RelationalHeartbeatRepository(ABC):
             conn.commit()
         return cursor.rowcount > 0
 
-    def remove_item(self, heartbeat_item_id: str, *, expected_version: Optional[str] = None) -> bool:
-        with self._connect() as conn:
-            item = self._begin_with_item(conn, heartbeat_item_id)
-            if item is None:
-                return False
-            _require_version(item, expected_version, self._logger)
-            cursor = conn.execute(
-                f"DELETE FROM heartbeat_items WHERE heartbeat_item_id = {self._dialect.bind}",
-                (heartbeat_item_id,),
-            )
-            conn.commit()
-        return cursor.rowcount > 0
+    def remove_item(
+        self,
+        heartbeat_item_id: str,
+        *,
+        expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
+    ) -> bool:
+        now = self._ledger_now()
+        try:
+            with self._connect() as conn:
+                item = self._begin_with_item(conn, heartbeat_item_id)
+                if item is None:
+                    return False
+                _require_version(item, expected_version, self._logger)
+                current_version = heartbeat_ledger_version(item, heartbeat_item_version(item))
+                planned = planned_heartbeat_removal(item, current_version=current_version)
+                self._check_ledger(conn, writer, planned, now=now)
+                cursor = conn.execute(
+                    f"DELETE FROM heartbeat_items WHERE heartbeat_item_id = {self._dialect.bind}",
+                    (heartbeat_item_id,),
+                )
+                self._record_ledger(
+                    conn,
+                    writer,
+                    planned,
+                    version=f"deleted_{current_version[:100]}",
+                    now=now,
+                )
+                conn.commit()
+            return cursor.rowcount > 0
+        except ChangeRefused as refused:
+            self._save_review(refused)
+            raise
 
     def mark_item_run_started(self, heartbeat_item_id: str, *, timestamp: str) -> None:
         with self._connect() as conn:

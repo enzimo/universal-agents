@@ -78,6 +78,7 @@ from custom_transport.protocol1.knowledge_blobs import (
     decode_text_content,
 )
 from storage.operation_outcomes import CommandOutcome
+from storage.schedule_changes import ScheduleWriter
 from storage.runtime_state_repository import RuntimeStateRepository, create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.decisions_ahead import (
@@ -967,6 +968,11 @@ class ScheduleOperations:
             )
 
         replies: list[dict[str, Any]] = []
+        install_writer = (
+            ScheduleWriter.person(person.team_id, person.person_id)
+            if actor.from_gateway and str(body.get("mode") or "") != "refresh"
+            else None
+        )
         result = self._store.install(
             schedule,
             mode=str(body["mode"]),
@@ -980,6 +986,7 @@ class ScheduleOperations:
             check_existing=_check_existing,
             system_mutation_permit_fn=_permit_for,
             command_outcome=_capturing(outcome, replies),
+            change_writer=install_writer,
         )
         captured.append(result)
         if schedule.action_type == "fixed_message" and self._on_fixed_message_changed is not None:
