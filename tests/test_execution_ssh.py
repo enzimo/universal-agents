@@ -3247,6 +3247,8 @@ async def test_c73_broker_startup_recovers_lost_sessions_and_sweeps_stale_dirs_a
 
 @needs_cedar
 @pytest.mark.asyncio
+# Passes in seconds; it has hung intermittently in full runs (fake SSH child).
+@pytest.mark.timeout(120)
 async def test_c77_live_killswitch_and_settings_reload_without_restarting_broker(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
