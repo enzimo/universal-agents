@@ -1654,12 +1654,14 @@ The change ledger (`storage/change_ledger.py` and `storage/change_cases.py`) rec
 which of a person's requests or scheduled runs changed which record, in one order shared
 by every covered store and tool: personal knowledge pages, memory facts (both banks),
 schedules (`storage/schedule_changes.py`), objectives (`storage/objective_changes.py`),
-heartbeat items (`storage/heartbeat_changes.py`), Python environment requirements
-(`storage/python_env_changes.py`), and workspace files changed through the agent file
-tools (`custom_tools/file_change_ledger.py`: `write_file`, `edit_file`, `delete_file`,
-`move_file`, `copy_file` under `team/`, `agents/`, `users/<person>/`, and `data/<name>/`).
-Writes made directly by sandboxed shell or Python commands do not pass through the agent
-file tools and are outside ledger tracking. A person can run several separate requests or
+heartbeat items (`storage/heartbeat_changes.py`), workspace files changed through the
+agent file tools (`file_write` and `file_move`, with `keep_original=True` for copies, in
+`custom_tools/non_interactive_file_tools.py` via `custom_tools/file_change_ledger.py`
+under `team/`, `agents/`, `users/<person>/`, and `data/<name>/`), and Python environment
+files written or deleted through `custom_tools/python_env_tool.py` (via
+`custom_tools/file_change_ledger.py`: `checked_write_text` and `checked_remove_env_tree`).
+Writes made directly by sandboxed shell or Python commands do not pass through those
+agent tools and are outside ledger tracking. A person can run several separate requests or
 scheduled jobs at once, and two of them may change the same record. A revision check stops
 only stale writes, so a request that read the newest revision could still overwrite what
 another writer had just changed without noticing. The store therefore refuses a request's
@@ -1685,13 +1687,13 @@ the newer change nor the request's older instruction wins on its own (coordinati
   each change set, never their values. After the brief, the store saves how far the
   request has seen (`change_reviews`, in a transaction of its own, because the refused one
   rolled back) and its case (`change_cases`, including `version_shown` and
-  `planned_values_digest`). Each newly shown ledger position has a distinct case, even for
+  `planned_digest`). Each newly shown ledger position has a distinct case, even for
   the same request and record; concurrent retries share its deterministic id and count
   only once. The request may then save fields those changes did not set. A change that
   sets one of them, or archives/deletes the record, is refused with
   `needs_person_decision`: the person decides which to keep. When the person approves
   `use_change`, the approval is single-use and bound to both `version_shown` and
-  `planned_values_digest`: `check_change` consumes it once (`used_at_utc`) inside the
+  `planned_digest`: `check_change` consumes it once (`used_at_utc`) inside the
   matching write transaction, rejects stale versions or altered planned values without
   consuming it, and refuses a second write. Pausing or disabling a schedule never waits
   for a change review. A later change shows a new brief. If a review cannot be saved, the
@@ -1705,14 +1707,14 @@ the newer change nor the request's older instruction wins on its own (coordinati
 - **Change reviews over Protocol 1 (R2/R3).** When a write is refused with
   `change_conflict` or `needs_person_decision`, the task holder calls
   `ask_about_change(case_id, question)` (`custom_tools/providers/change_review.py`,
-  `fn:change_reviews`). It sends a signed Protocol 1 `access.request`
+  `fn:change_review`). It sends a signed Protocol 1 `access.request`
   (`what.type='change_review'`) to `team_services` and pauses the task with a local
   interrupt (`CHANGE_REVIEW_INTERRUPT_KIND`, `custom_agents/change_review_runtime.py`).
   `TeamChangeReviewService` (`team_services/change_reviews.py`) stores the redacted brief
   JSON in `OBJ_UA1_BLOBS`, enforces strict person-only authority (administrators, team
   leads, and other members are refused with `not_the_decider`), emits
-  `access.review(open/decided/closed/refused)` and
-  `access.decision(waiting/change_decided/change_not_decided/withdrawn/refused)`, invokes
+  `access.review` (`open`, `decided`, `closed`, `refused`) and `access.decision`
+  (`waiting`, `change_decided`, `change_not_decided`, `withdrawn`, `refused`), invokes
   `TeamTaskStopper.stop_root_tree` when the person chooses `stop_request`, caps scheduled
   review expiry via `schedule_aware_expiry(schedule_store)` at
   `min(now + 2 days, schedule.next_fire_at)`, and sweeps expired reviews periodically.
@@ -1720,11 +1722,12 @@ the newer change nor the request's older instruction wins on its own (coordinati
   strictly for the owning person (never administrators), works regardless of whether Cedar
   authorization is enabled, announces each review once in Web Chat, Telegram, or Discord
   when a delivery reference is present (or keeps it Inbox-only for scheduled runs without
-  a delivery reference), and withdraws open reviews (`withdrawn_by_message`) when the
-  person sends a new message in that conversation thread (including during `tasks.steer`).
-  The gateway reads/claims `change_cases` locally for Inbox listing and single-announcement
-  coordination while `team_services/change_reviews.py` owns all authoritative state
-  transitions and wire decisions. After restarts or lost notices,
+  a delivery reference), and withdraws open reviews (sending `access.resolved` with
+  `choice='withdrawn_by_message'`, recorded and delivered as `by='person_message'`) when
+  the person sends a new message in that conversation thread (including during
+  `tasks.steer`). The gateway reads/claims `change_cases` locally for Inbox listing and
+  single-announcement coordination while `team_services/change_reviews.py` owns all
+  authoritative state transitions and wire decisions. After restarts or lost notices,
   `resume_decided_change_reviews` rebinds open reviews and resumes decided waits from the
   persisted case record with the same deterministic directive as live delivery.
 - **Briefs.** Values come from the page the request is about to change, so
