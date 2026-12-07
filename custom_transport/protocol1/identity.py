@@ -76,22 +76,35 @@ class HostIdentity:
             {key: value for key, value in self.session_records.items() if key != agent},
         )
 
-    def can_sign_at(self, *, team: str, agent: Optional[str], moment: datetime) -> bool:
-        """Whether this host's certificate and (when signing for an agent) session cover ``moment`` (Lead ruling C01).
+    def can_sign_at(
+        self,
+        *,
+        team: str,
+        agent: Optional[str],
+        moment: datetime,
+        trust_store: Any = None,
+    ) -> bool:
+        """Whether this host's certificate and (when signing for an agent) session cover ``moment`` (Lead ruling C01, C19, C20).
 
-        Uses the contract's exact ``HostCertificate.valid_at`` and ``AgentSession.covers`` checks
-        (which include clock-skew tolerance) so frames that would fail receiver verification at
-        ``issued_at`` stay pending-sign until certificate/session renewal.
+        - Raises ``IdentityError`` immediately for lasting misconfigurations (certificate does not
+          serve ``team``) rather than silently holding them in ``pending_sign``.
+        - Uses ``trust_store.agent_session(...)`` when supplied so in-place ``sessions.renew``
+          updates are observed immediately from the single source of truth (C19).
         """
 
         if team not in self.certificate.teams and team != INSTALLATION_SCOPE:
-            return False
+            raise IdentityError(f"the certificate does not serve team {team!r}")
         if not self.certificate.valid_at(moment):
             return False
         if agent is not None:
-            if agent not in self.sessions:
+            session_id = self.sessions.get(agent)
+            if session_id is None:
                 return False
-            rec = self.session_records.get(agent)
+            rec: Optional[AgentSession] = None
+            if trust_store is not None and callable(getattr(trust_store, "agent_session", None)):
+                rec = trust_store.agent_session(self.installation, team, session_id)
+            if rec is None:
+                rec = self.session_records.get(agent)
             if rec is not None and not rec.covers(moment):
                 return False
         return True

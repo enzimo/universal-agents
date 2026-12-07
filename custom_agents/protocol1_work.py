@@ -128,6 +128,7 @@ from custom_agents.protocol1_delegation import (
     build_delegated_task_request_body,
     build_escalation_task_question_body,
     build_lessons_report_body,
+    encode_wire_assumptions,
     build_question_closed_body,
     build_setup_task_question_body,
     build_task_account_body,
@@ -831,6 +832,7 @@ def build_task_result_body(
     require_delivery_ref: bool = True,
     intent_version: Optional[int] = None,
     steering_seen: Optional[str] = None,
+    assumptions: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build a contract-valid protocol 1 ``task.result`` body from an agent's terminal ``Task``.
 
@@ -870,6 +872,9 @@ def build_task_result_body(
         body["intent_version"] = int(intent_version)
     if steering_seen and steering_seen.strip():
         body["steering_seen"] = steering_seen.strip()
+    encoded_assumptions = encode_wire_assumptions(assumptions)
+    if encoded_assumptions:
+        body["assumptions"] = encoded_assumptions
     return body
 
 
@@ -3605,6 +3610,7 @@ class AgentProtocol1WorkBridge:
         person_id: Optional[str] = None,
         intent_version: Optional[int] = None,
         steering_seen: Optional[str] = None,
+        assumptions: Sequence[Mapping[str, Any]] = (),
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue (copy-first to ``work.team``), and publish ``task.result``."""
 
@@ -3613,6 +3619,12 @@ class AgentProtocol1WorkBridge:
         custody_token = max(1, int(custody_version))
         seq = max(1, int(sequence))
         state = _latest_progress_state(task)
+        resolved_assumptions: Sequence[Mapping[str, Any]] = assumptions
+        if not resolved_assumptions:
+            ledger = self._work_ledger()
+            row = ledger.get_task(task.task_id) if ledger is not None else None
+            if row is not None and row.assumptions:
+                resolved_assumptions = row.assumptions
 
         async def _build_entry() -> IdempotentOutboxEntry:
             identity = self._identity_provider()
@@ -3667,6 +3679,7 @@ class AgentProtocol1WorkBridge:
                 require_delivery_ref=True,
                 intent_version=intent_version,
                 steering_seen=steering_seen,
+                assumptions=resolved_assumptions,
             )
             audience = {
                 "installation": identity.installation,
@@ -4294,6 +4307,7 @@ class AgentProtocol1WorkBridge:
         person_id: Optional[str] = None,
         intent_version: Optional[int] = None,
         steering_seen: Optional[str] = None,
+        assumptions: Sequence[Mapping[str, Any]] = (),
     ) -> PublishAttemptResult:
         """Sign once and enqueue (copy-first to ``work.team``) a delegated ``task.result`` to ``requester_agent_id``."""
 
@@ -4303,6 +4317,12 @@ class AgentProtocol1WorkBridge:
         custody_token = max(1, int(custody_version))
         seq = max(1, int(sequence))
         state = _latest_progress_state(task)
+        resolved_assumptions: Sequence[Mapping[str, Any]] = assumptions
+        if not resolved_assumptions:
+            ledger = self._work_ledger()
+            row = ledger.get_task(task.task_id) if ledger is not None else None
+            if row is not None and row.assumptions:
+                resolved_assumptions = row.assumptions
 
         async def _build_entry() -> IdempotentOutboxEntry:
             identity = self._identity_provider()
@@ -4355,6 +4375,7 @@ class AgentProtocol1WorkBridge:
                 require_delivery_ref=False,
                 intent_version=intent_version,
                 steering_seen=steering_seen,
+                assumptions=resolved_assumptions,
             )
             audience = {
                 "installation": identity.installation,
@@ -4872,6 +4893,10 @@ class AgentProtocol1WorkBridge:
         reply_target: str,
         reply_id: str,
         summary: Optional[str] = None,
+        checkpoint: Optional[Mapping[str, Any]] = None,
+        assumptions: Sequence[Mapping[str, Any]] = (),
+        held_actions: Sequence[Any] = (),
+        expected_finish: Optional[datetime | str] = None,
         steering_seen: Optional[str] = None,
     ) -> PublishAttemptResult:
         """Send ``task.progress`` copy-first to ``work.team`` (plus ``work.control.<requester>`` for agent delegations)."""
@@ -4883,6 +4908,10 @@ class AgentProtocol1WorkBridge:
             sequence=sequence,
             status=(summary or state or "working").strip(),
             state=state,
+            checkpoint=checkpoint,
+            assumptions=assumptions,
+            held_actions=held_actions,
+            expected_finish=expected_finish,
             steering_seen=steering_seen,
         )
         if reply_target == "agent" and reply_id.strip():
@@ -6478,15 +6507,20 @@ async def handle_agent_outbox_expired(
     if entry.kind not in _EXPIRED_AGENT_OUTBOX_KINDS:
         return
 
-    try:
-        parsed_frame = json.loads(entry.primary_frame_text)
-    except Exception:  # noqa: BLE001 - malformed saved frame cannot be parsed further
-        return
-    if not isinstance(parsed_frame, Mapping):
-        return
-    body = parsed_frame.get("body")
+    parsed_frame: Optional[Mapping[str, Any]] = None
+    body = entry.body_dict() if hasattr(entry, "body_dict") else None
     if not isinstance(body, Mapping):
-        return
+        try:
+            raw_parsed = json.loads(entry.primary_frame_text)
+        except Exception:  # noqa: BLE001 - malformed saved frame cannot be parsed further
+            return
+        if not isinstance(raw_parsed, Mapping):
+            return
+        parsed_frame = raw_parsed
+        raw_body = parsed_frame.get("body")
+        if not isinstance(raw_body, Mapping):
+            return
+        body = raw_body
     task_id = str(entry.task_id or body.get("task_id") or "").strip()
     question_id = str(body.get("question_id") or entry.correlation.get("question_id") or "").strip()
     setup_request_id = str(body.get("setup_request_id") or entry.correlation.get("setup_request_id") or "").strip()
@@ -6613,7 +6647,12 @@ async def handle_agent_outbox_expired(
             f"Host {identity.runtime!r} holds no live agent session to sign expiry notice for {entry.message_id}"
         )
     clock = getattr(outbox, "_clock", utc_now)
-    notice_authority = _unexpired_authority(parsed_frame.get("authority"), now=clock())
+    raw_authority = (
+        entry.authority_dict()
+        if hasattr(entry, "authority_dict")
+        else (parsed_frame.get("authority") if isinstance(parsed_frame, Mapping) else None)
+    )
+    notice_authority = _unexpired_authority(raw_authority, now=clock())
     notice_id = f"outbox_expired:{entry.message_id}"
     text = _EXPIRED_OUTBOX_NOTICE_TEXT.get(
         entry.kind,
@@ -8194,6 +8233,10 @@ def build_agent_protocol1_work_bridge(
 ) -> AgentProtocol1WorkBridge:
     """Build an ``AgentProtocol1WorkBridge`` wired to ``agent``'s direct task admission, custody, and ``host``'s identity."""
 
+    try:
+        setattr(agent, "_agent_host", host)
+    except Exception:  # noqa: BLE001
+        pass
     from assistant_gateway.attachments import read_outgoing_attachment_bytes
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner

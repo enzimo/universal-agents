@@ -154,6 +154,44 @@ class DurableOutboxEntry:
     def is_pending_sign(self) -> bool:
         return self.status == STATUS_PENDING_SIGN
 
+    def body_dict(self) -> Optional[Mapping[str, Any]]:
+        """Return the protocol 1 message body whether the entry was signed or expired while ``pending_sign`` (C20)."""
+
+        if self.primary_frame_text:
+            try:
+                parsed = json.loads(self.primary_frame_text)
+            except ValueError:
+                return None
+            if isinstance(parsed, Mapping):
+                body = parsed.get("body")
+                if isinstance(body, Mapping):
+                    return body
+            return None
+        if isinstance(self.pending_sign_payload, Mapping):
+            body = self.pending_sign_payload.get("body")
+            if isinstance(body, Mapping):
+                return body
+        return None
+
+    def authority_dict(self) -> Optional[Mapping[str, Any]]:
+        """Return the protocol 1 authority block whether the entry was signed or expired while ``pending_sign`` (C20)."""
+
+        if self.primary_frame_text:
+            try:
+                parsed = json.loads(self.primary_frame_text)
+            except ValueError:
+                return None
+            if isinstance(parsed, Mapping):
+                authority = parsed.get("authority")
+                if isinstance(authority, Mapping):
+                    return authority
+            return None
+        if isinstance(self.pending_sign_payload, Mapping):
+            authority = self.pending_sign_payload.get("authority")
+            if isinstance(authority, Mapping):
+                return authority
+        return None
+
     @property
     def primary_frame_bytes(self) -> bytes:
         return self.primary_frame_text.encode("utf-8")
@@ -340,6 +378,10 @@ def ensure_outbox_table(conn: Any, dialect: SqlDialect) -> None:
     conn.execute(
         """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_idem
         ON protocol1_durable_outbox(owner_scope, primary_idempotency_key, status)"""
+    )
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_protocol1_durable_outbox_task
+        ON protocol1_durable_outbox(owner_scope, task_id, status)"""
     )
 
 
@@ -818,6 +860,30 @@ class Protocol1DurableOutboxRepository:
             pending_count=int(row["cnt"] or 0),
             oldest_created_at_utc=_opt_parse_utc(row["oldest_created_at_utc"]),
         )
+
+    def list_active_for_task(
+        self,
+        owner_scope: str,
+        task_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[DurableOutboxEntry]:
+        """Return active unsent outbox entries (``pending`` and ``pending_sign``) for ``task_id``."""
+
+        p = self.dialect.bind
+        active_in = _in_placeholders(p, len(_ACTIVE_STATUSES))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {_SELECT_COLUMNS}
+                    FROM protocol1_durable_outbox
+                    WHERE owner_scope = {p}
+                      AND task_id = {p}
+                      AND status IN ({active_in})
+                    ORDER BY created_at_utc ASC
+                    LIMIT {p}""",
+                (owner_scope, task_id, *_ACTIVE_STATUSES, max(1, int(limit))),
+            ).fetchall()
+        return [_row_to_entry(row) for row in rows]
 
     def finalize_pending_sign(
         self,

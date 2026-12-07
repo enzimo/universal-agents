@@ -1445,7 +1445,8 @@ class Protocol1DurableOutbox:
             next_at = now + timedelta(seconds=delay)
             should_log = self._should_log_deferred(entry, attempt=attempt, reason=REASON_PENDING_SIGN, now=now)
             if should_log:
-                self._logger.info(
+                log_fn = self._logger.info if attempt == 1 else self._logger.warning
+                log_fn(
                     "Outbox entry waiting for certificate/session renewal before first signing. "
                     "event=protocol1_outbox_pending_sign_deferred message_id=%s kind=%s task_id=%s "
                     "attempt=%d retry_in_seconds=%.1f",

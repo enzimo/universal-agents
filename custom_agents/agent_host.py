@@ -447,6 +447,11 @@ class AgentProcessHost:
         assert self.loop is not None
         with self._draws_lock:
             self._recent_draws.pop(str(agent.id), None)
+        # C21: Bind host reference so stand-in watchdogs can consult live TeamAgents.left_for_good.
+        try:
+            setattr(agent, "_agent_host", self)
+        except Exception:  # noqa: BLE001
+            pass
         hosted = _HostedAgent(agent, agent_type, definition, display_name=str(getattr(agent, "name", "") or "")[:80],
                               state=state[0], accepting_work=state[1], work_bridge=work_bridge)
         self.loop.call_soon_threadsafe(self._spawn, lambda: self._open(hosted), "open_session")
@@ -546,11 +551,25 @@ class AgentProcessHost:
                         entry.task_id or "-",
                     )
 
+            def _can_sign(identity: HostIdentity, team: str, agent_id: Optional[str], moment: datetime) -> bool:
+                # C19: Consult live.trust as the single source of truth so in-place sessions.renew
+                # updates are visible immediately without relying on a stale snapshot.
+                msg_host = self.host
+                live = getattr(msg_host, "live", None)
+                trust_store = getattr(live, "trust", None)
+                return identity.can_sign_at(
+                    team=team,
+                    agent=agent_id,
+                    moment=moment,
+                    trust_store=trust_store,
+                )
+
             outbox = Protocol1DurableOutbox(
                 Protocol1DurableOutboxRepository(storage_settings),
                 _js_provider,
                 owner_scope=self.work_outbox_scope(),
                 identity_provider=_identity_provider,
+                can_sign=_can_sign,
                 on_expired=_dispatch_on_expired,
                 run_on_js_loop=host_loop_runner(self),
                 logger=self.logger,
@@ -1983,6 +2002,27 @@ class AgentProcessHost:
             return
         if body["outcome"] == "ok":
             self.host.live.trust.add(json.dumps(body["session"]).encode(), now=self.host.clock())
+            # C19: Keep HostIdentity.session_records synchronized with in-place renewals and wake pending-sign rows.
+            renewed_record = self.host.live.trust.agent_session(
+                self.host.live.identity.installation,
+                self.team,
+                session,
+            )
+            self.host.live.identity = self.host.live.identity.with_session(
+                agent_id,
+                session,
+                record=renewed_record,
+            )
+            if self._work_outbox is not None and callable(getattr(self._work_outbox, "notify_identity_renewed", None)):
+                self._work_outbox.notify_identity_renewed()
+            bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+            agent_outbox = getattr(bridge, "_outbox", None)
+            if (
+                agent_outbox is not None
+                and agent_outbox is not self._work_outbox
+                and callable(getattr(agent_outbox, "notify_identity_renewed", None))
+            ):
+                agent_outbox.notify_identity_renewed()
             return
         self.logger.warning("An agent's session was not renewed; the host opens a new one. "
                             "event=agent_host_session_renew_refused runtime=%s agent=%s session=%s outcome=%s message=%s",
@@ -2019,6 +2059,8 @@ class AgentProcessHost:
     ) -> None:
         """Refresh usable partitions on every join/rejoin/renewal credential change and wake coordinator on drift."""
 
+        if self._work_outbox is not None and callable(getattr(self._work_outbox, "notify_identity_renewed", None)):
+            self._work_outbox.notify_identity_renewed()
         tracker = self.partitions
         if tracker is None:
             return

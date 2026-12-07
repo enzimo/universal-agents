@@ -44,7 +44,9 @@ from custom_messages.wire.frame import (
     sign_authority_token,
     verify_frame,
 )
+from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import sign_state
+from custom_transport.protocol1.identity import HostIdentity, IdentityError
 from custom_transport.protocol1.durable_outbox import (
     JS_ERR_STREAM_FULL,
     OUTBOX_BACKOFF_SECONDS,
@@ -61,7 +63,6 @@ from custom_transport.protocol1.durable_outbox import (
     stream_name_for_subject,
 )
 from custom_transport.protocol1.host_keys import HostKeys
-from custom_transport.protocol1.identity import HostIdentity
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import (
     STATUS_EXPIRED,
@@ -1516,46 +1517,409 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
 
 
 def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_conflicts(tmp_path: Path) -> None:
-    """Lead ruling C01: Already-signed entry retries unchanged and deduplicates; tampered content under
-    the same ReplayKey still returns ReplayStatus.CONFLICT ('replayed')."""
+    """Lead ruling C01 + C22: Sign real frame at day 6.9 under original cert+session, advance past day 7
+    and renew both cert (epoch 4) and session, then verify exact saved bytes twice through real
+    verify_frame + Protocol1ReplayLedger (NEW then DUPLICATE), while tampered body under the same
+    message_id is refused as 'replayed' (CONFLICT)."""
+
+    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+
+    store = fixtures.trust_store()
+    old_cert = store.host_certificate(INSTALLATION, "lead-host-1", 3)
+    assert old_cert is not None
+    old_session = store.agent_session(INSTALLATION, TEAM, "s-lead-1")
+    assert old_session is not None
+    lead_keys = HostKeys(
+        runtime="lead-host-1",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
+    )
+    old_identity = HostIdentity(
+        lead_keys,
+        old_cert,
+        sessions={"lead": old_session.session},
+        session_records={"lead": old_session},
+    )
+
+    # Day 6.9: just before old_session ends (still valid under both old_cert and old_session).
+    day_6_9 = min(old_cert.expires_at, old_session.ends_at) - timedelta(hours=2)
+    body = _load_example_body("task.result", "completed.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    signed_day69 = sign_durable_frame(
+        identity=old_identity,
+        kind="task.result",
+        team=TEAM,
+        body=body,
+        audience=audience,
+        issued_at=day_6_9,
+        agent="lead",
+    )
+
+    # Advance past old_session expiry (after day 7), renew cert to epoch 4 and session to s-lead-2.
+    after_renewal = max(old_cert.expires_at, old_session.ends_at) + timedelta(hours=1)
+    # Keep within frame expiry (7 days from day_6_9) if old_cert lasted longer than old_session:
+    if after_renewal >= signed_day69.expires_at_utc:
+        after_renewal = old_session.ends_at + timedelta(hours=1)
+    lead_cert_path = VALID_EXAMPLES.parent / "trust" / "certificates" / "lead-host-1.json"
+    base_cert_doc = json.loads(lead_cert_path.read_text(encoding="utf-8"))
+    store.add(
+        json.dumps(
+            sign_state(
+                {
+                    "record": "certificate",
+                    "protocol": "1.0-pre",
+                    "key": f"host.{INSTALLATION}.lead-host-1.4",
+                    "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
+                    "sequence": 4,
+                    "issued_at": format_timestamp(after_renewal),
+                    "expires_at": format_timestamp(after_renewal + timedelta(days=7)),
+                    "body": {
+                        **base_cert_doc["body"],
+                        "certificate_id": "cert_lead_host_4",
+                        "membership_epoch": 4,
+                        "replaces": base_cert_doc["body"]["certificate_id"],
+                        "issued_at": format_timestamp(after_renewal),
+                        "expires_at": format_timestamp(after_renewal + timedelta(days=7)),
+                    },
+                },
+                fixtures.private_key("test-authority-key-1"),
+            )
+        ).encode("utf-8"),
+        now=after_renewal,
+    )
+    store.add(
+        json.dumps(
+            sign_state(
+                {
+                    "record": "revocations",
+                    "protocol": "1.0-pre",
+                    "key": f"revocations.{INSTALLATION}",
+                    "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
+                    "sequence": 2,
+                    "issued_at": format_timestamp(after_renewal),
+                    "body": {
+                        "installation": INSTALLATION,
+                        "revocation_epoch": 1,
+                        "entries": [],
+                        "expires_at": format_timestamp(after_renewal + timedelta(days=1)),
+                    },
+                },
+                fixtures.private_key("test-authority-key-1"),
+            )
+        ).encode("utf-8"),
+        now=after_renewal,
+    )
 
     ledger = Protocol1ReplayLedger(
-        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "replay.db"))),
+        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "replay_c22.db"))),
         receiver_scope="edge:gateway",
     )
-    now = BASE_TIME
-    rk = ReplayKey(
-        installation=INSTALLATION,
+    edge_receiver = Receiver(INSTALLATION, TEAM, "edge", "gateway", "gateway-1")
+
+    # Delivery 1 of exact day-6.9 saved bytes after renewal -> verifies against issue-time cert+session -> NEW.
+    verified_1 = verify_frame(
+        signed_day69.frame_bytes,
+        receiver=edge_receiver,
+        trust=store,
+        now=after_renewal,
+        stored_at=after_renewal,
+        arrived_on=signed_day69.subject,
+        headers=signed_day69.headers,
+        replay=ledger.lookup,
+    )
+    adm_1 = ReplayAdmission.from_verified("edge:gateway", verified_1, now=after_renewal)
+    assert ledger.record_standalone(adm_1) is ReplayStatus.NEW
+
+    # Delivery 2 of exact day-6.9 saved bytes -> verifies and deduplicates -> DUPLICATE.
+    verified_2 = verify_frame(
+        signed_day69.frame_bytes,
+        receiver=edge_receiver,
+        trust=store,
+        now=after_renewal + timedelta(seconds=10),
+        stored_at=after_renewal + timedelta(seconds=10),
+        arrived_on=signed_day69.subject,
+        headers=signed_day69.headers,
+        replay=ledger.lookup,
+    )
+    adm_2 = ReplayAdmission.from_verified("edge:gateway", verified_2, now=after_renewal + timedelta(seconds=10))
+    assert ledger.record_standalone(adm_2) is ReplayStatus.DUPLICATE
+
+    # Tampered body under the SAME message_id & epoch -> refused by verify_frame as 'replayed' (and ledger CONFLICT).
+    tampered_body = dict(body, summary="Tampered summary content")
+    tampered_frame = sign_durable_frame(
+        identity=old_identity,
+        kind="task.result",
+        team=TEAM,
+        body=tampered_body,
+        audience=audience,
+        issued_at=day_6_9,
+        agent="lead",
+        message_id=signed_day69.message_id,
+    )
+    with pytest.raises(FrameRefused) as exc_info:
+        verify_frame(
+            tampered_frame.frame_bytes,
+            receiver=edge_receiver,
+            trust=store,
+            now=after_renewal + timedelta(seconds=20),
+            stored_at=after_renewal + timedelta(seconds=20),
+            arrived_on=tampered_frame.subject,
+            headers=tampered_frame.headers,
+            replay=ledger.lookup,
+        )
+    assert exc_info.value.code == "replayed"
+    tampered_adm = ReplayAdmission(
+        receiver_scope="edge:gateway",
+        installation=adm_1.installation,
+        runtime=adm_1.runtime,
+        membership_epoch=adm_1.membership_epoch,
+        message_id=adm_1.message_id,
+        kind=adm_1.kind,
+        frame_digest="tampered_digest_different",
+        idempotency_key=adm_1.idempotency_key,
+        admitted_at_utc=after_renewal + timedelta(seconds=20),
+        keep_until_utc=adm_1.keep_until_utc,
+    )
+    assert ledger.record_standalone(tampered_adm) is ReplayStatus.CONFLICT
+
+
+def test_c19_in_place_session_renewal_signs_immediately_and_unblocks_pending_sign(tmp_path: Path) -> None:
+    """C19: In-place sessions.renew (same session id, later ends_at) updates live trust and signs
+    immediately past original ends_at, and also unblocks any pending_sign row created while lapsed."""
+
+    repo = _sqlite_repo(tmp_path, "c19_renew.db")
+    store = fixtures.trust_store()
+    cert = store.host_certificate(INSTALLATION, "lead-host-1", 3)
+    assert cert is not None
+    orig_session = store.agent_session(INSTALLATION, TEAM, "s-lead-1")
+    assert orig_session is not None
+    lead_keys = HostKeys(
         runtime="lead-host-1",
-        membership_epoch=3,
-        message_id="01928f3a-7b2c-7213-8000-000000000999",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
     )
-    admission_1 = ReplayAdmission(
-        receiver_scope="edge:gateway",
-        installation=rk.installation,
-        runtime=rk.runtime,
-        membership_epoch=rk.membership_epoch,
-        message_id=rk.message_id,
+    # Identity holds the ORIGINAL session record opened at day 0 (simulating pre-C19 stale snapshot).
+    stale_snapshot_identity = HostIdentity(
+        lead_keys,
+        cert,
+        sessions={"lead": orig_session.session},
+        session_records={"lead": orig_session},
+    )
+    lead_sess_path = VALID_EXAMPLES.parent / "trust" / "sessions" / "lead.json"
+    base_sess_doc = json.loads(lead_sess_path.read_text(encoding="utf-8"))
+
+    # Day 6 (before orig_session.ends_at): renew s-lead-1 IN PLACE with ends_at extended +7 days!
+    day_6 = orig_session.ends_at - timedelta(days=1)
+    day_8 = orig_session.ends_at + timedelta(days=1)  # past orig_session.ends_at, still within cert (30d)
+    assert cert.valid_at(day_8)
+
+    def _add_in_place_renewal(seq: int, at: datetime, ends: datetime) -> None:
+        store.add(
+            json.dumps(
+                sign_state(
+                    {
+                        "record": base_sess_doc["record"],
+                        "protocol": "1.0-pre",
+                        "key": base_sess_doc["key"],  # exact same session id 's-lead-1'
+                        "writer": {
+                            "type": "host",
+                            "installation": INSTALLATION,
+                            "runtime": "team-services-1",
+                            "membership_epoch": 2,
+                            "key_id": "test-services-key-1",
+                        },
+                        "sequence": seq,
+                        "issued_at": format_timestamp(at),
+                        "expires_at": format_timestamp(ends),
+                        "body": {
+                            **base_sess_doc["body"],
+                            "started_at": format_timestamp(orig_session.started_at),
+                            "ends_at": format_timestamp(ends),
+                        },
+                    },
+                    fixtures.private_key("test-services-key-1"),
+                )
+            ).encode("utf-8"),
+            now=at,
+        )
+        store.add(
+            json.dumps(
+                sign_state(
+                    {
+                        "record": "revocations",
+                        "protocol": "1.0-pre",
+                        "key": f"revocations.{INSTALLATION}",
+                        "writer": {"type": "authority", "installation": INSTALLATION, "key_id": "test-authority-key-1"},
+                        "sequence": seq + 10,
+                        "issued_at": format_timestamp(day_8),
+                        "body": {
+                            "installation": INSTALLATION,
+                            "revocation_epoch": 1,
+                            "entries": [],
+                            "expires_at": format_timestamp(day_8 + timedelta(hours=12)),
+                        },
+                    },
+                    fixtures.private_key("test-authority-key-1"),
+                )
+            ).encode("utf-8"),
+            now=day_8,
+        )
+
+    from custom_transport.protocol1.trust_state import PersistentTrustStore
+
+    persistent_trust = PersistentTrustStore(store, tmp_path / "trust-state.json")
+    clock = FakeClock(day_8)
+    js = FaultyJetStream()
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: stale_snapshot_identity,
+        can_sign=lambda ident, t, a, m: ident.can_sign_at(team=t, agent=a, moment=m, trust_store=persistent_trust),
+        clock=clock,
+    )
+
+    # Case 1: Before any renewal, day 8 really IS expired -> pending_sign!
+    body_lapsed = _load_example_body("task.result", "completed.json")
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+    res_lapsed = asyncio.run(
+        outbox.enqueue_and_publish(kind="task.result", team=TEAM, body=body_lapsed, audience=audience, agent="lead")
+    )
+    assert res_lapsed.status == STATUS_PENDING_SIGN
+    assert js.stored == []
+
+    # Now renew s-lead-1 IN PLACE (same session id, ends_at = day 6 + 7d, covering day 8 within 7d max lifetime).
+    # Even though stale_snapshot_identity still holds orig_session, can_sign consults trust_store!
+    _add_in_place_renewal(seq=2, at=day_6, ends=day_6 + timedelta(days=7))
+    assert outbox.notify_identity_renewed() == 1
+    assert asyncio.run(outbox.drain_once()) == 1
+    assert len(js.stored) == 2
+
+    # Case 2: New frame enqueued at day 8 after the in-place renewal signs AT ONCE (never pending_sign) and verifies!
+    body_fresh = dict(body_lapsed, task_id="task_sub_day8", sequence=2)
+    res_fresh = asyncio.run(
+        outbox.enqueue_and_publish(kind="task.result", team=TEAM, body=body_fresh, audience=audience, agent="lead")
+    )
+    assert res_fresh.published is True
+    assert res_fresh.status == STATUS_PUBLISHED
+    edge_receiver = Receiver(INSTALLATION, TEAM, "edge", "gateway", "gateway-1")
+    prim_subj, prim_bytes, prim_hdrs = js.stored[-1]
+    verified = verify_frame(
+        prim_bytes,
+        receiver=edge_receiver,
+        trust=store,
+        now=day_8 + timedelta(seconds=1),
+        stored_at=day_8 + timedelta(seconds=1),
+        arrived_on=prim_subj,
+        headers=prim_hdrs,
+        replay=lambda _k: None,
+    )
+    assert verified.frame.message_id == res_fresh.entry.message_id
+
+
+def test_c20_wrong_team_raises_and_expired_pending_sign_runs_failure_handler(tmp_path: Path) -> None:
+    """C20: Wrong team still raises IdentityError immediately; an expired pending_sign task.result
+    exposes its body via body_dict() so handle_agent_outbox_expired records failure and notifies person."""
+
+    from custom_agents.protocol1_work import handle_agent_outbox_expired
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+
+    repo = _sqlite_repo(tmp_path, "c20.db")
+    store = fixtures.trust_store()
+    old_cert = store.host_certificate(INSTALLATION, "lead-host-1", 3)
+    assert old_cert is not None
+    old_session = store.agent_session(INSTALLATION, TEAM, "s-lead-1")
+    assert old_session is not None
+    lead_keys = HostKeys(
+        runtime="lead-host-1",
+        key_id="test-lead-key-1",
+        application_key=fixtures.private_key("test-lead-key-1"),
+        nats_seed=bytes(32),
+    )
+    expired_now = max(old_cert.expires_at, old_session.ends_at) + timedelta(hours=2)
+    clock = FakeClock(expired_now)
+    js = FaultyJetStream()
+    expired_identity = HostIdentity(
+        lead_keys,
+        old_cert,
+        sessions={"lead": old_session.session},
+        session_records={"lead": old_session},
+    )
+    outbox = Protocol1DurableOutbox(
+        repo,
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: expired_identity,
+        clock=clock,
+    )
+
+    body = _load_example_body("task.result", "completed.json")
+    body["delivery_ref"] = "dr_c20_delivery_ref_0001"
+    audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "gateway"}
+
+    # Wrong team must raise IdentityError immediately rather than silently entering pending_sign.
+    with pytest.raises(IdentityError, match="does not serve team"):
+        outbox.enqueue(kind="task.result", team="wrong_team", body=body, audience=audience, agent="lead")
+
+    # Enqueue a pending_sign task.result with short lifetime and expire it before renewal.
+    # Omit delivery_ref from correlation so handle_agent_outbox_expired MUST read it from body_dict().
+    entry = outbox.enqueue(
         kind="task.result",
-        frame_digest="digest_original_abc",
-        idempotency_key="task.result:idem_c01",
-        admitted_at_utc=now,
-        keep_until_utc=now + timedelta(days=7),
+        team=TEAM,
+        body=body,
+        audience=audience,
+        agent="lead",
+        lifetime_seconds=30,
+        correlation={"agent_id": "lead", "reply_edge": "gateway"},
     )
-    assert ledger.record_standalone(admission_1) is ReplayStatus.NEW
-    # Exact unchanged retry -> DUPLICATE.
-    assert ledger.record_standalone(admission_1) is ReplayStatus.DUPLICATE
-    # Different content (tampered digest) under same ReplayKey -> CONFLICT ('replayed').
-    tampered = ReplayAdmission(
-        receiver_scope="edge:gateway",
-        installation=rk.installation,
-        runtime=rk.runtime,
-        membership_epoch=rk.membership_epoch,
-        message_id=rk.message_id,
-        kind="task.result",
-        frame_digest="digest_tampered_xyz",
-        idempotency_key="task.result:idem_c01",
-        admitted_at_utc=now + timedelta(seconds=5),
-        keep_until_utc=now + timedelta(days=7),
+    assert entry.status == STATUS_PENDING_SIGN
+    assert entry.primary_frame_text == ""
+    assert entry.body_dict() == body
+
+    # Wire real TaskManager + second outbox for person.notify to verify expiry handler runs end-to-end!
+    tm = TaskManager(db_path=str(tmp_path / "c20_tm.db"))
+    tm.set_owner_identity("lead", "lead", TEAM, "TeamArchitect")
+    tm.add_task(
+        Task(task_id=body["task_id"], task_type=MessageMetaType.REQUEST, problem_statement="Task"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway_reply"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="alice",
     )
-    assert ledger.record_standalone(tampered) is ReplayStatus.CONFLICT
+    tm.update_main_task_state(body["task_id"], ProgressState.IN_PROGRESS, format_timestamp(expired_now))
+    fake_agent = SimpleNamespace(id="lead", name="lead", team_id=TEAM, task_manager=tm)
+
+    # Expire the entry and invoke handle_agent_outbox_expired.
+    clock.advance(60.0)
+    expired_res = asyncio.run(outbox.publish_entry(entry.message_id))
+    assert expired_res.expired is True
+    assert expired_res.status == STATUS_EXPIRED
+    assert expired_res.entry.body_dict() == body
+
+    # Use a valid-clock outbox to capture the person.notify enqueued by the expiry handler.
+    notify_outbox = Protocol1DurableOutbox(
+        _sqlite_repo(tmp_path, "c20_notify.db"),
+        js,
+        owner_scope=f"host:{TEAM}:lead-host-1",
+        identity_provider=lambda: _lead_identity(),
+        clock=FakeClock(BASE_TIME),
+    )
+    asyncio.run(
+        handle_agent_outbox_expired(
+            expired_res.entry,
+            team_id=TEAM,
+            outbox_provider=lambda: notify_outbox,
+            agent_lookup=lambda _aid: fake_agent,
+        )
+    )
+    assert asyncio.run(notify_outbox.drain_once()) == 1
+    history = tm.get_task_history_entries(body["task_id"], limit=None)
+    assert any("expired before reaching the gateway" in str(h.summary) for h in history)
+    assert any(
+        json.loads(payload.decode("utf-8")).get("kind") == "person.notify"
+        for _, payload, _ in js.stored
+    )

@@ -1870,3 +1870,122 @@ def test_resolve_delegation_deadline_shared_helper_c17(tmp_path: Path) -> None:
         default_deadline_rule="partial_result",
     )
     assert (dl2, rule2, off2) == ("2026-12-03T12:00:00.000Z", "partial_result", "2026-12-02T00:00:00.000Z")
+
+
+@pytest.mark.asyncio
+async def test_unreachability_stays_sticky_after_heartbeat_pruned_and_wakes_overdue_c21(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C21: Without any injected team_agents, a holder whose AgentStateStore heartbeat goes stale
+    and is then pruned by the lead stays unreachable, crosses overdue, and wakes the WAITING parent."""
+
+    manager = TaskManager(db_path=str(tmp_path / "c21.db"))
+    manager.set_owner_identity("lead-c21", "lead-c21", "team-c21", "TeamArchitect")
+    t0 = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    manager.add_task(
+        Task(task_id="root-c21", task_type=MessageMetaType.REQUEST, problem_statement="Parent"),
+        MessageHeader(from_agent_id="gateway", response_routing_key="gateway_reply"),
+        MessageMeta(requester_type=RequesterType.USER_REQUESTER),
+        owner_person_id="alice",
+    )
+    manager.update_main_task_state("root-c21", ProgressState.IN_PROGRESS, format_timestamp(t0))
+    manager.add_subtask(
+        "root-c21",
+        Task(task_id="sub-pruned", parent_task_id="root-c21", task_type=MessageMetaType.REQUEST, problem_statement="Work"),
+        MessageHeader(from_agent_id="lead-c21", to_routing_path="team-c21_Worker"),
+        MessageMeta(to_named_agent_type="Worker"),
+    )
+    manager.update_main_task_state("root-c21", ProgressState.WAITING, format_timestamp(t0))
+
+    ledger = WorkLedger(repository=manager.runtime_state_store, team_id="team-c21", owner_agent_id="lead-c21")
+    ledger.apply_changes(
+        WorkLedgerChanges(
+            task_upserts=(
+                WorkLedgerTaskUpsert(task_id="root-c21", root_task_id="root-c21", person_ref="alice", state="open"),
+            ),
+            label_allocations=(
+                WorkLedgerLabelAllocation(
+                    task_id="root-c21",
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id="sub-pruned",
+                    summary="Pruned worker task",
+                    metadata={"holder": "worker-pruned", "last_heard_at": format_timestamp(t0)},
+                ),
+            ),
+        ),
+        durable=True,
+    )
+
+    lanes = AgentExecutionLanes()
+
+    @contextlib.asynccontextmanager
+    async def _scope(lane: str = MAIN_LANE) -> AsyncIterator[None]:
+        async with lanes.hold(lane):
+            yield
+
+    resumed: list[tuple[str, str]] = []
+
+    async def _fake_resume(_agent: Any, parent: Any, directive: str) -> None:
+        resumed.append((parent.task.task_id, directive))
+
+    monkeypatch.setattr("custom_agents.task_resume_runtime.resume_task_with_directive", _fake_resume)
+
+    stale_row: dict[str, Optional[AgentStatus]] = {
+        "worker-pruned": AgentStatus(
+            team_id="team-c21",
+            named_agent_type="Worker",
+            self_id="worker-pruned",
+            is_paused=False,
+            name="worker-pruned",
+            agent_role="worker",
+            status_type=MessageMetaType.RESPONSE,
+            is_exiting=False,
+            last_seen_at=format_timestamp(t0),
+        )
+    }
+
+    class _EmptyRosterReader:
+        def cache_age_seconds(self, *, now: Optional[datetime] = None) -> float:
+            _ = now
+            return 1.0
+
+        def roster_agent(self, _aid: str) -> Any:
+            return None
+
+    agent = TurnHost(
+        id="lead-c21",
+        name="lead-c21",
+        team_id="team-c21",
+        is_team_lead=True,
+        task_manager=manager,
+        agent_settings={"unreachable_overdue_seconds": 3600},
+        _agent_state_store=SimpleNamespace(get_by_id=lambda aid: stale_row.get(aid)),
+        _logger=logging.getLogger("c21-test"),
+    )
+    agent._execution_lanes = lanes
+    agent._execution_scope = _scope
+
+    # Pass 1 (+20m, past owner_gone_after): stale heartbeat marks unreachable anchored at t0.
+    await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=20), team_view_reader=_EmptyRosterReader())
+    lbl1 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-pruned", task_id="root-c21")
+    assert lbl1 is not None
+    assert lbl1.metadata["standin_state"] == STANDIN_STATE_UNREACHABLE
+    assert lbl1.metadata["unreachable_since"] == format_timestamp(t0)
+
+    # Now lead's prune_departed_agent_rows deletes the status row -> get_by_id returns None!
+    stale_row["worker-pruned"] = None
+
+    # Pass 2 (+30m): reachability is None, but unreachability stays STICKY (does NOT flip back to quiet!).
+    await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=30), team_view_reader=_EmptyRosterReader())
+    lbl2 = ledger.get_label_by_record_id(label_kind=LABEL_KIND_SUBTASK, record_id="sub-pruned", task_id="root-c21")
+    assert lbl2 is not None
+    assert lbl2.metadata["standin_state"] == STANDIN_STATE_UNREACHABLE
+    assert lbl2.metadata["unreachable_since"] == format_timestamp(t0)
+
+    # Pass 3 (+65m > 1h waiting rule): crosses overdue and wakes the real WAITING parent!
+    res3 = await evaluate_subtask_standins(agent, now=t0 + timedelta(minutes=65), team_view_reader=_EmptyRosterReader())
+    assert res3.woken_parent_task_ids == ("root-c21",)
+    assert "sub-pruned" in res3.overdue_subtask_ids
+    assert len(resumed) == 1
+    assert "S1" in resumed[0][1]

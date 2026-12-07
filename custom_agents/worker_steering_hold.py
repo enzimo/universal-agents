@@ -56,6 +56,11 @@ from access_catalog.catalog import (
     load_catalog,
 )
 from custom_messages.contracts.access_v2 import AccessLevel
+from custom_agents.pending_report_runtime import (
+    CUSTODY_WINDOW_EXPIRED_HOLD_NOTE,
+    get_pending_report_runtime,
+    is_task_custody_window_expired,
+)
 from custom_agents.protocol1_delegation import (
     SHORT_TEXT_MAX,
     sanitize_action_type,
@@ -1450,6 +1455,99 @@ def mark_turn_ended_and_flush_safe_point(
     registry.track_background_task(flush_task)
 
 
+def tool_call_action_key(event: Any) -> str:
+    """Return a stable action identifier shared between ``BeforeToolCallEvent`` and ``AfterToolCallEvent``."""
+
+    tool_use = getattr(event, "tool_use", None)
+    if isinstance(tool_use, Mapping):
+        tool_use_id = str(tool_use.get("toolUseId") or "").strip()
+        if tool_use_id:
+            return tool_use_id
+    return f"call:{id(tool_use)}"
+
+
+def record_post_access_tool_begin(
+    agent: Any,
+    *,
+    task_id: Optional[str],
+    call_key: str,
+    tool_name: str,
+    arguments: Optional[Mapping[str, Any]] = None,
+    selected_tool: Any = None,
+) -> bool:
+    """Record a post-access outward tool call in ``WorkerHoldRegistry`` and durable ``PendingReportRuntime`` (C06).
+
+    Called strictly **after** ``AccessDecisionHook`` permits a tool call so access-refused calls
+    never write phantom ``outcome_unknown`` markers. Returns ``True`` when the call is outward.
+    """
+
+    if agent is None or not task_id or not tool_name:
+        return False
+    outward = is_outward_or_non_local_tool(
+        agent,
+        tool_name,
+        arguments,
+        selected_tool=selected_tool,
+    )
+    if not outward:
+        return False
+    registry = get_worker_hold_registry(agent)
+    registry.begin_tool(task_id, call_key, tool_name, outward=True)
+    runtime = get_pending_report_runtime(agent)
+    if runtime is not None and runtime.ledger.get_task(task_id) is not None:
+        try:
+            runtime.begin_in_flight_outward_action(
+                task_id,
+                action_id=call_key,
+                action_type=tool_name,
+                summary=f"In-flight outward tool call '{tool_name}'.",
+            )
+        except Exception:  # noqa: BLE001 - never block tool execution on ledger write failure
+            _LOGGER.warning(
+                "Could not persist post-access in-flight outward action marker. "
+                "event=pending_report_begin_outward_failed task_id=%s tool=%s call_key=%s",
+                task_id,
+                tool_name,
+                call_key,
+                exc_info=True,
+            )
+    return True
+
+
+def record_post_access_tool_end(
+    agent: Any,
+    *,
+    task_id: Optional[str],
+    call_key: str,
+    succeeded: bool = True,
+    cancelled: bool = False,
+) -> None:
+    """Clear/finalize a post-access outward tool marker in ``WorkerHoldRegistry`` and ``PendingReportRuntime`` (C06)."""
+
+    if agent is None or not task_id or not call_key:
+        return
+    registry = get_worker_hold_registry(agent)
+    registry.end_tool(task_id, call_key)
+    runtime = get_pending_report_runtime(agent)
+    if runtime is not None:
+        outcome = "cancelled" if cancelled else ("completed" if succeeded else "outcome_unknown")
+        try:
+            runtime.finish_in_flight_outward_action(
+                task_id,
+                action_id=call_key,
+                outcome=outcome,  # type: ignore[arg-type]
+            )
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            _LOGGER.warning(
+                "Could not finalize post-access outward action marker. "
+                "event=pending_report_end_outward_failed task_id=%s call_key=%s outcome=%s",
+                task_id,
+                call_key,
+                outcome,
+                exc_info=True,
+            )
+
+
 class WorkerSteeringHoldPlugin:
     """Strands hook provider enforcing bounded worker steering holds before access decisions.
 
@@ -1542,7 +1640,7 @@ class WorkerSteeringHoldPlugin:
         if not task_id:
             return
         tool_name = str(event.tool_use.get("name") or "").strip()
-        call_key = str(event.tool_use.get("toolUseId") or "").strip() or f"call:{id(event.tool_use)}"
+        call_key = tool_call_action_key(event)
         raw_input = event.tool_use.get("input")
         arguments = raw_input if isinstance(raw_input, Mapping) else None
         outward = is_outward_or_non_local_tool(
@@ -1551,19 +1649,41 @@ class WorkerSteeringHoldPlugin:
             arguments,
             selected_tool=selected_tool,
         )
-        if outward and self._registry.should_hold_outward_actions(task_id):
-            await self._emit_local_timeout_notices(task_id)
+        steering_held = self._registry.should_hold_outward_actions(task_id)
+        window_expired = is_task_custody_window_expired(
+            self.runtime_agent,
+            task_id,
+            now=self._registry._clock(),
+        )
+        if outward and (steering_held or window_expired):
+            if steering_held:
+                await self._emit_local_timeout_notices(task_id)
             action_id = (
                 str(event.tool_use.get("toolUseId") or "").strip()
                 or f"held:{task_id}:{len(self._registry.held_actions(task_id)) + 1}"
+            )
+            hold_summary = (
+                f"Held outward tool call '{tool_name}' during steering hold."
+                if steering_held
+                else f"Held outward tool call '{tool_name}' after custody window expiry."
             )
             self._registry.record_held_action(
                 task_id,
                 action_id=action_id,
                 action_type=tool_name or "tool",
-                summary=f"Held outward tool call '{tool_name}' during steering hold.",
+                summary=hold_summary,
             )
-            if self._registry.is_actively_held(task_id):
+            pending_runtime = get_pending_report_runtime(self.runtime_agent)
+            if pending_runtime is not None and pending_runtime.ledger.get_task(task_id) is not None:
+                with contextlib.suppress(Exception):
+                    pending_runtime.record_held_action(
+                        task_id,
+                        action_id=action_id,
+                        action_type=tool_name or "tool",
+                        summary=hold_summary,
+                        state="held",
+                    )
+            if steering_held and self._registry.is_actively_held(task_id):
                 event.cancel_tool = json.dumps(
                     {
                         "status": "held_for_steering",
@@ -1574,22 +1694,38 @@ class WorkerSteeringHoldPlugin:
                         ),
                     }
                 )
-            else:
+            elif steering_held:
                 event.cancel_tool = json.dumps(
                     {
                         "status": "held_after_steering_timeout",
                         "reason": HOLD_ENDED_WITHOUT_WORD_NOTE,
                     }
                 )
+            else:
+                event.cancel_tool = json.dumps(
+                    {
+                        "status": "held_after_custody_window_expired",
+                        "reason": CUSTODY_WINDOW_EXPIRED_HOLD_NOTE,
+                    }
+                )
             return
-        self._registry.begin_tool(task_id, call_key, tool_name, outward=outward)
+        # C06: Track local read-only tools here; outward tools are recorded durably only AFTER
+        # AccessDecisionHook permits the call so refused calls never produce phantom outcome_unknown entries.
+        if not outward:
+            self._registry.begin_tool(task_id, call_key, tool_name, outward=False)
 
     async def after_tool_call(self, event: AfterToolCallEvent) -> None:
         task_id = bound_task_id()
         if not task_id:
             return
-        call_key = str(event.tool_use.get("toolUseId") or "").strip() or f"call:{id(event.tool_use)}"
-        self._registry.end_tool(task_id, call_key)
+        call_key = tool_call_action_key(event)
+        record_post_access_tool_end(
+            self.runtime_agent,
+            task_id=task_id,
+            call_key=call_key,
+            succeeded=(getattr(event, "exception", None) is None),
+            cancelled=bool(getattr(event, "cancel_tool", False)),
+        )
 
     async def before_model_call(self, event: BeforeModelCallEvent) -> None:
         _ = event
@@ -1636,9 +1772,12 @@ __all__ = [
     "is_outward_or_non_local_tool",
     "mark_turn_ended_and_flush_safe_point",
     "record_local_hold_timeout_history",
+    "record_post_access_tool_begin",
+    "record_post_access_tool_end",
     "resolve_worker_hold_timing",
     "schedule_hold_deadline_wakeup",
     "send_steering_seen_progress_best_effort",
     "send_worker_task_account_best_effort",
+    "tool_call_action_key",
     "wait_for_steering_hold_before_commit",
 ]

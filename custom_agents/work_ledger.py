@@ -299,7 +299,12 @@ def derive_standin_state(
             should_wake_lead=(prev_state != STANDIN_STATE_ABANDONED),
         )
 
-    is_offline = holder_reachable is False
+    # C21: Unreachability is sticky once established (even if holder_reachable later becomes None
+    # because the lead pruned the gone worker's AgentStateStore row or restarted and forgot in-memory
+    # TeamAgents departures). Cleared only by confirmed holder_reachable=True or fresh progress/claim.
+    is_offline = (holder_reachable is False) or (
+        holder_reachable is None and stored_unreachable_since is not None
+    )
 
     # Task deadline applies whenever present (absolute requester clock, Rule 9).
     if deadline_at is not None and now_utc >= deadline_at:

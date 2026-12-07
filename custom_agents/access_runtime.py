@@ -2758,6 +2758,7 @@ class AccessDecisionHook:
             return
         if outcome is None:
             _push_undecided_frame()
+            self._record_post_access_outward_begin(event, function, arguments)
             return
         if not outcome.decision.allowed:
             event.cancel_tool = refusal_text(outcome.decision, reason_code=outcome.refusal_reason_code)
@@ -2774,11 +2775,62 @@ class AccessDecisionHook:
                 ),
                 nested=nested,
             )
+        self._record_post_access_outward_begin(event, function, arguments, task_id=outcome.task_id)
+
+    def _record_post_access_outward_begin(
+        self,
+        event: BeforeToolCallEvent,
+        function: str,
+        arguments: Any,
+        *,
+        task_id: str | None = None,
+    ) -> None:
+        """Persist the single post-access in-flight outward marker once access passes (C06)."""
+
+        from custom_agents.worker_steering_hold import (
+            record_post_access_tool_begin,
+            tool_call_action_key,
+        )
+        from custom_tools.runtime_context import bound_task_id
+
+        resolved_task_id = task_id or bound_task_id()
+        if not resolved_task_id:
+            return
+        record_post_access_tool_begin(
+            self.agent,
+            task_id=resolved_task_id,
+            call_key=tool_call_action_key(event),
+            tool_name=function,
+            arguments=arguments if isinstance(arguments, Mapping) else None,
+            selected_tool=event.selected_tool,
+        )
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
-        from custom_tools.runtime_context import end_active_tool_call
+        from custom_agents.worker_steering_hold import (
+            record_post_access_tool_end,
+            tool_call_action_key,
+        )
+        from custom_tools.runtime_context import bound_task_id, end_active_tool_call
 
         end_active_tool_call(_hook_call_key(event))
+        resolved_task_id = bound_task_id()
+        if resolved_task_id:
+            result = getattr(event, "result", None)
+            in_tool_denied = False
+            if isinstance(result, Mapping) and result.get("status") == "error":
+                content = result.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, Mapping) and '"access_denied"' in str(block.get("text") or ""):
+                            in_tool_denied = True
+                            break
+            record_post_access_tool_end(
+                self.agent,
+                task_id=resolved_task_id,
+                call_key=tool_call_action_key(event),
+                succeeded=(getattr(event, "exception", None) is None),
+                cancelled=bool(getattr(event, "cancel_tool", False) or in_tool_denied),
+            )
 
 
 __all__ = [
