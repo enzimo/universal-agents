@@ -452,16 +452,25 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         )
         raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
     if requester_target == "agent" and not (sender_is_team_services or sender_is_scheduler):
-        if not sender_is_lead_host or issuer_agent is None or requester_id != issuer_agent:
+        # Release 0.10 lead-only policy (C03 Option a): only an authenticated lead session
+        # on a lead_host may submit agent-replying task.request copies on work.team.
+        # Worker-originated agent-replying requests are refused across all hosts and
+        # topologies (peer-delegation custody is not enabled on release/0.10).
+        if (
+            not (sender_is_lead_host and session_role == "lead")
+            or issuer_agent is None
+            or requester_id != issuer_agent
+        ):
             _LOGGER.warning(
                 "Refused task.request copy with unauthorized or spoofed agent requester_id. "
                 "event=team_custody_request_requester_refused team=%s task_id=%s runtime=%s "
-                "issuer_agent=%s requester_id=%s roles=%s",
+                "issuer_agent=%s requester_id=%s session_role=%s roles=%s",
                 team_id,
                 task_id or "-",
                 verified.frame.issuer.runtime,
                 issuer_agent or "-",
                 requester_id or "-",
+                session_role or "-",
                 sorted(cert_roles),
             )
             raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)

@@ -10381,9 +10381,14 @@ def build_agent_protocol1_work_bridge(
             )
 
     def _resolve_allowed_topologies() -> Sequence[str]:
-        from custom_agents.agent_requests import team_view
+        from custom_agents.agent_requests import process_host
 
-        reader = team_view()
+        reader = getattr(host, "team_view_reader", None)
+        if reader is None:
+            reader = getattr(agent, "_team_view_reader", None)
+        if reader is None:
+            active_host = process_host()
+            reader = getattr(active_host, "team_view_reader", None) if active_host is not None else None
         if reader is not None:
             snap = reader.snapshot()
             topo_entry = getattr(snap, "topologies", None)
