@@ -1570,6 +1570,24 @@ async def _execute_turn_action_record(
     delegated_child_task_id: Optional[str] = None
     delegated_target_verified = False
     delegated_side_effects = dict(record.side_effects or {})
+    delegated_deadline_at: Optional[str] = (
+        str(delegated_side_effects["deadline_at"])
+        if isinstance(delegated_side_effects.get("deadline_at"), str)
+        and delegated_side_effects["deadline_at"].strip()
+        else None
+    )
+    delegated_deadline_rule: Optional[str] = (
+        str(delegated_side_effects["deadline_rule"])
+        if isinstance(delegated_side_effects.get("deadline_rule"), str)
+        and delegated_side_effects["deadline_rule"].strip()
+        else None
+    )
+    delegated_expected_offline_until: Optional[str] = (
+        str(delegated_side_effects["expected_offline_until"])
+        if isinstance(delegated_side_effects.get("expected_offline_until"), str)
+        and delegated_side_effects["expected_offline_until"].strip()
+        else None
+    )
 
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record, record_id, phase="local_commit"
@@ -1636,15 +1654,63 @@ async def _execute_turn_action_record(
                 meta, "to_named_agent_type", None
             )
             delegated_child_task_id = content.task_id
+            # C03 / C11: Resolve work.deadline + expected_offline_until from DelegateTaskAction,
+            # inheriting/clamping against the parent task's WorkLedger deadline and team setting.
+            from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
+            from custom_agents.work_ledger import _parse_utc_opt, work_ledger_for_agent
+
+            if isinstance(action, DelegateTaskAction):
+                if delegated_deadline_at is None and action.deadline_at:
+                    delegated_deadline_at = action.deadline_at
+                if delegated_deadline_rule is None and action.deadline_rule:
+                    delegated_deadline_rule = action.deadline_rule
+                if delegated_expected_offline_until is None and action.expected_offline_until:
+                    delegated_expected_offline_until = action.expected_offline_until
+            if content.parent_task_id:
+                parent_ledger = work_ledger_for_agent(self)
+                if parent_ledger is not None:
+                    try:
+                        parent_row = await self.task_manager.operations_runtime.run(
+                            parent_ledger.get_task, content.parent_task_id
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        self._logger.warning(
+                            "[%s] Failed to read parent WorkLedger task row for deadline inheritance. "
+                            "event=delegation_parent_deadline_lookup_failed task_id=%s subtask_id=%s error=%s",
+                            self.id,
+                            content.parent_task_id,
+                            content.task_id,
+                            exc,
+                        )
+                        parent_row = None
+                    if parent_row is not None and parent_row.deadline_at:
+                        parent_dl_dt = _parse_utc_opt(parent_row.deadline_at)
+                        child_dl_dt = _parse_utc_opt(delegated_deadline_at)
+                        if delegated_deadline_at is None:
+                            delegated_deadline_at = parent_row.deadline_at
+                            if delegated_deadline_rule is None and parent_row.deadline_rule:
+                                delegated_deadline_rule = parent_row.deadline_rule
+                        elif parent_dl_dt is not None and child_dl_dt is not None and child_dl_dt > parent_dl_dt:
+                            delegated_deadline_at = parent_row.deadline_at
+            if delegated_deadline_at is not None and not delegated_deadline_rule:
+                _, _, delegated_deadline_rule = resolve_cutoff_waiting_settings(self)
+
+            local_side_effects: Dict[str, Any] = {
+                "delegated_task_id": content.task_id,
+                "parent_task_id": content.parent_task_id,
+                "target_named_agent_type": delegated_target_type,
+                "target_route": header.to_routing_path,
+            }
+            if delegated_deadline_at is not None:
+                local_side_effects["deadline_at"] = delegated_deadline_at
+            if delegated_deadline_rule is not None:
+                local_side_effects["deadline_rule"] = delegated_deadline_rule
+            if delegated_expected_offline_until is not None:
+                local_side_effects["expected_offline_until"] = delegated_expected_offline_until
             await self.task_manager.operations_runtime.run(
                 self.task_manager.mark_turn_action_record,
                 record_id,
-                side_effects={
-                    "delegated_task_id": content.task_id,
-                    "parent_task_id": content.parent_task_id,
-                    "target_named_agent_type": delegated_target_type,
-                    "target_route": header.to_routing_path,
-                },
+                side_effects=local_side_effects,
             )
             if content.parent_task_id:
                 # C09: Commit-before-show idempotent S<n> label allocation keyed by outbox action_id.
@@ -1657,6 +1723,12 @@ async def _execute_turn_action_record(
                 }
                 if isinstance(action, DelegateTaskAction) and action.decisions_ahead:
                     label_meta["decisions_ahead"] = list(action.decisions_ahead)
+                if delegated_deadline_at is not None:
+                    label_meta["deadline_at"] = delegated_deadline_at
+                if delegated_deadline_rule is not None:
+                    label_meta["deadline_rule"] = delegated_deadline_rule
+                if delegated_expected_offline_until is not None:
+                    label_meta["expected_offline_until"] = delegated_expected_offline_until
                 await self.task_manager.operations_runtime.run(
                     partial(
                         allocate_action_label_idempotent,
@@ -2162,7 +2234,12 @@ async def _execute_turn_action_record(
         from custom_agents.protocol1_work import send_agent_outbound
 
         publish_sequence = await send_agent_outbound(
-            self, message=out_env, routing_key=routing_key
+            self,
+            message=out_env,
+            routing_key=routing_key,
+            deadline_at=delegated_deadline_at,
+            deadline_rule=delegated_deadline_rule,
+            expected_offline_until=delegated_expected_offline_until,
         )
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record,

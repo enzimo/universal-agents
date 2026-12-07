@@ -312,6 +312,7 @@ class WorkLedgerLabelStateUpdate:
     monotonic_int_field: Optional[str] = None
     monotonic_tuple_fields: Optional[tuple[str, ...]] = None
     list_merge_patches: Optional[Mapping[str, tuple[Optional[str], Sequence[Any]]]] = None
+    list_merge_only_when_pending: frozenset[str] = frozenset()
     now: Optional[str] = None
 
 
@@ -1671,11 +1672,32 @@ def update_ledger_label_state_on_conn(
     ts = _utc_now_iso(spec.now)
     merged_meta = dict(existing.metadata)
     if spec.metadata_patch:
+        old_token = existing.metadata.get("custody_token")
+        new_token = spec.metadata_patch.get("custody_token")
+        old_holder = str(existing.metadata.get("holder") or "").strip()
+        new_holder_val = spec.metadata_patch.get("holder")
+        new_holder = str(new_holder_val or "").strip() if new_holder_val is not None else ""
+        token_advanced = (
+            isinstance(new_token, int)
+            and not isinstance(new_token, bool)
+            and (
+                not isinstance(old_token, int)
+                or isinstance(old_token, bool)
+                or new_token > old_token
+            )
+        )
+        holder_changed = bool(new_holder and old_holder and new_holder != old_holder)
         merged_meta.update(spec.metadata_patch)
+        # C13: Whenever custody_token advances or a different holder takes over, reset
+        # progress_sequence to 0 (unless explicitly set) so the new holder's seq=1 is
+        # accepted while older custody_token progress stays rejected as stale.
+        if (token_advanced or holder_changed) and "progress_sequence" not in spec.metadata_patch:
+            merged_meta["progress_sequence"] = 0
     if spec.list_merge_patches:
         for list_field, (key_field, incoming_items) in spec.list_merge_patches.items():
             raw_cur = merged_meta.get(list_field)
             cur_list: list[Any] = list(raw_cur) if isinstance(raw_cur, list) else []
+            only_when_pending = list_field in spec.list_merge_only_when_pending
             for inc_item in incoming_items:
                 if key_field and isinstance(inc_item, Mapping):
                     inc_key = inc_item.get(key_field)
@@ -1688,9 +1710,24 @@ def update_ledger_label_state_on_conn(
                         None,
                     )
                     if matched_idx is not None:
-                        updated_el = dict(cur_list[matched_idx])
-                        updated_el.update(dict(inc_item))
-                        cur_list[matched_idx] = updated_el
+                        existing_el = cur_list[matched_idx]
+                        if only_when_pending:
+                            cur_status = str(existing_el.get("status") or "pending").strip().lower()
+                            if cur_status != "pending":
+                                # C12: Already-decided entries (adopted/merged/dropped) must never revert to pending.
+                                continue
+                            updated_el = dict(existing_el)
+                            for k, v in inc_item.items():
+                                if k == "status":
+                                    continue
+                                if k == "received_at" and updated_el.get("received_at"):
+                                    continue
+                                updated_el[k] = v
+                            cur_list[matched_idx] = updated_el
+                        else:
+                            updated_el = dict(existing_el)
+                            updated_el.update(dict(inc_item))
+                            cur_list[matched_idx] = updated_el
                     else:
                         cur_list.append(dict(inc_item))
                 elif inc_item not in cur_list:

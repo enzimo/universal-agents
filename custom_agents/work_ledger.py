@@ -25,6 +25,7 @@ from typing import Any, Mapping, Optional, Sequence, cast
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import LedgerSnapshot
 from default_values import AGENT_DEFAULTS, MAX_UNREACHABLE_OVERDUE_SECONDS
+from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
 from storage.work_ledger_sql import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_BY_PREFIX,
@@ -106,9 +107,7 @@ TERMINAL_STANDIN_STATES = frozenset(
 )
 MAX_CUTOFF_ABANDON_SECONDS = MAX_UNREACHABLE_OVERDUE_SECONDS  # 7 days (604,800s)
 DEFAULT_QUIET_AFTER_SECONDS = 300
-OFFLINE_ROSTER_AVAILABILITIES = frozenset(
-    {"offline", "disconnected", "away", "unavailable", "gone", "unreachable"}
-)
+OFFLINE_ROSTER_AVAILABILITIES = UNREACHABLE_ROSTER_AVAILABILITIES
 
 
 def _parse_utc_opt(raw: Any) -> Optional[datetime]:
@@ -1363,6 +1362,7 @@ class WorkLedger:
                             "late_work": ("message_id", (item,)),
                             "former_holders": (None, (item["former_holder"],)),
                         },
+                        list_merge_only_when_pending=frozenset({"late_work"}),
                         now=now_iso,
                     ),
                 ),
@@ -1491,8 +1491,10 @@ class WorkLedger:
         }
         if new_holder is not None:
             meta_patch["holder"] = new_holder
+            meta_patch["progress_sequence"] = 0
         if new_custody_token is not None:
             meta_patch["custody_token"] = int(new_custody_token)
+            meta_patch["progress_sequence"] = 0
         list_patches: dict[str, tuple[Optional[str], Sequence[Any]]] = {}
         if old_holder and str(old_holder).strip():
             list_patches["former_holders"] = (None, (str(old_holder).strip(),))

@@ -58,6 +58,7 @@ DEFAULT_ALLOWED_TOPOLOGIES: tuple[str, ...] = (DEFAULT_TOPOLOGY,)
 VALID_TOPOLOGIES = frozenset({"hub_and_spoke", "same_type_peers", "all_peers", "nested"})
 VALID_ROSTER_ROLES = frozenset({"lead", "worker"})
 VALID_ROSTER_AVAILABILITIES = frozenset({"available", "busy", "paused", "exiting", "offline"})
+UNREACHABLE_ROSTER_AVAILABILITIES = frozenset({"offline", "exiting"})
 VALID_REQUEST_STATES = frozenset({"open", "held", "paused", "closing"})
 OPEN_OBJECTIVE_TEAM_VIEW_STATES = frozenset({"proposed", "active", "paused", "blocked"})
 DEFAULT_OBJECTIVE_SYNC_INTERVAL_SECONDS = 2.0

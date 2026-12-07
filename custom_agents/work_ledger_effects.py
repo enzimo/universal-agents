@@ -309,6 +309,7 @@ def _handle_ledger_fact(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                     record_id=subtask_record_id,
                     state=None,
                     list_merge_patches=list_patches,
+                    list_merge_only_when_pending=frozenset({"late_work"}),
                     now=ctx.now,
                 )
             )
@@ -807,6 +808,8 @@ def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     parent_task_id = ctx.task_id if (ctx.task_id and ctx.task_id != child_task_id) else None
     holder = _str_opt(ctx.body.get("holder")) or ctx.sender_agent_id or ""
     claim_id = _str_opt(ctx.body.get("claim_id")) or ""
+    raw_tok = ctx.body.get("custody_token")
+    token = int(raw_tok) if isinstance(raw_tok, int) and not isinstance(raw_tok, bool) and raw_tok >= 1 else None
     label_updates: tuple[WorkLedgerLabelStateUpdate, ...] = ()
     if child_task_id and holder:
         patch: dict[str, Any] = {
@@ -814,6 +817,8 @@ def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
             "standin_state": "active",
             "unreachable_since": None,
         }
+        if token is not None:
+            patch["custody_token"] = token
         if ctx.now:
             patch["last_heard_at"] = ctx.now
         if claim_id:
@@ -825,6 +830,7 @@ def _handle_standin_holder(ctx: LedgerEffectContext) -> WorkLedgerChanges:
                 record_id=child_task_id,
                 state=None,
                 metadata_patch=patch,
+                monotonic_int_field="custody_token" if token is not None else None,
                 now=ctx.now,
             ),
         )

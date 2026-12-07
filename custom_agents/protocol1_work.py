@@ -4234,9 +4234,12 @@ class AgentProtocol1WorkBridge:
                         ),
                     )
                 except Exception as exc:  # noqa: BLE001
-                    self._logger.debug(
-                        "[%s] Skipped stand-in deadline metadata sync on delegation send: %s",
+                    self._logger.warning(
+                        "[%s] Failed to persist stand-in deadline metadata on delegation send. "
+                        "event=standin_deadline_metadata_sync_failed task_id=%s subtask_id=%s error=%s",
                         self.agent_id,
+                        resolved_parent_tid,
+                        task.task_id,
                         exc,
                     )
         identity = self._identity_provider()
@@ -7688,30 +7691,54 @@ async def dispatch_agent_protocol1_outbound(
         resolved_deadline_at: Optional[datetime | str] = deadline_at
         resolved_deadline_rule: Optional[str] = deadline_rule
         resolved_expected_offline: Optional[datetime | str] = expected_offline_until
-        if (
-            resolved_deadline_at is None
-            or resolved_deadline_rule is None
-            or resolved_expected_offline is None
-        ) and content.parent_task_id:
+        if content.parent_task_id:
             standin_ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
             if standin_ledger is not None:
                 try:
-                    existing_sub = await asyncio.to_thread(
-                        standin_ledger.get_label_by_record_id,
-                        label_kind="subtask",
-                        record_id=content.task_id,
-                        task_id=content.parent_task_id,
+                    if (
+                        resolved_deadline_at is None
+                        or resolved_deadline_rule is None
+                        or resolved_expected_offline is None
+                    ):
+                        existing_sub = await asyncio.to_thread(
+                            standin_ledger.get_label_by_record_id,
+                            label_kind="subtask",
+                            record_id=content.task_id,
+                            task_id=content.parent_task_id,
+                        )
+                        if existing_sub is not None:
+                            s_meta = existing_sub.metadata or {}
+                            if resolved_deadline_at is None and s_meta.get("deadline_at"):
+                                resolved_deadline_at = str(s_meta["deadline_at"])
+                            if resolved_deadline_rule is None and s_meta.get("deadline_rule"):
+                                resolved_deadline_rule = str(s_meta["deadline_rule"])
+                            if resolved_expected_offline is None and s_meta.get("expected_offline_until"):
+                                resolved_expected_offline = str(s_meta["expected_offline_until"])
+                    # C11: Inherit or clamp against parent task's WorkLedger deadline so a subtask
+                    # never outlives its parent's deadline even when sent outside the turn-action outbox.
+                    parent_row = await asyncio.to_thread(
+                        standin_ledger.get_task, content.parent_task_id
                     )
-                    if existing_sub is not None:
-                        s_meta = existing_sub.metadata or {}
-                        if resolved_deadline_at is None and s_meta.get("deadline_at"):
-                            resolved_deadline_at = str(s_meta["deadline_at"])
-                        if resolved_deadline_rule is None and s_meta.get("deadline_rule"):
-                            resolved_deadline_rule = str(s_meta["deadline_rule"])
-                        if resolved_expected_offline is None and s_meta.get("expected_offline_until"):
-                            resolved_expected_offline = str(s_meta["expected_offline_until"])
-                except Exception:  # noqa: BLE001
-                    pass
+                    if parent_row is not None and parent_row.deadline_at:
+                        from custom_agents.work_ledger import _parse_utc_opt
+
+                        parent_dl_dt = _parse_utc_opt(parent_row.deadline_at)
+                        child_dl_dt = _parse_utc_opt(resolved_deadline_at)
+                        if resolved_deadline_at is None:
+                            resolved_deadline_at = parent_row.deadline_at
+                            if resolved_deadline_rule is None and parent_row.deadline_rule:
+                                resolved_deadline_rule = parent_row.deadline_rule
+                        elif parent_dl_dt is not None and child_dl_dt is not None and child_dl_dt > parent_dl_dt:
+                            resolved_deadline_at = parent_row.deadline_at
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "[%s] Failed to read stand-in or parent deadline metadata before delegation send. "
+                        "event=standin_deadline_lookup_failed task_id=%s subtask_id=%s error=%s",
+                        getattr(agent, "id", "-"),
+                        content.parent_task_id,
+                        content.task_id,
+                        exc,
+                    )
         if resolved_deadline_at is not None and not resolved_deadline_rule:
             from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
 
