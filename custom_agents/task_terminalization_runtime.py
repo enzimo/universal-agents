@@ -1191,6 +1191,14 @@ async def _notify_single_cancelled_candidate(
             finish_archive=False,
         )
         return True
+    if custody_status == "lookup_error":
+        logger.warning(
+            "Deferring confirmed CANCELLED reply because custody lookup failed; keeping record for retry. "
+            "event=confirmed_cancelled_custody_lookup_deferred task_id=%s agent_id=%s",
+            task_id,
+            getattr(agent, "id", "-"),
+        )
+        return False
     from custom_agents.control_runtime import send_task_cancel_response
 
     try:
@@ -1334,7 +1342,7 @@ async def finish_unarchived_terminal_tasks(
                 manager.finish_pending_terminalizations,
                 now_ts=now_ts,
                 spaced_pass=spaced_pass,
-                defer_archive_until_notified=callable(send_error) or notify_failed_requesters,
+                defer_archive_until_notified=callable(send_error),
                 exclude_task_ids=tuple(_in_flight_failure_replies(agent)),
             )
         )

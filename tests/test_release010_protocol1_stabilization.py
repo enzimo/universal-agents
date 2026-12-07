@@ -2515,11 +2515,34 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     assert tm2.get_task_info(task_id) is not None
     await coord2.close()
 
-    # 5. Simulate a crash/restart between confirmation and reply delivery; startup sweep retries and archives!
+    # 5. Simulate a crash/restart between confirmation and reply delivery.
     tm3 = TaskManager(db_path=str(db_path), storage_settings=settings)
     tm3.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
     assert tm3.restore_runtime_state() is not None
     agent3, ctrl3, coord3 = _make_stub_with_bridge(tm3)
+
+    # 5a. C28: While team_services_task_custody lookup fails, sweep must defer sending and keep unarchived.
+    from custom_agents.protocol1_control_work import get_team_custody_repository
+
+    custody_repo3 = get_team_custody_repository(agent3)
+    assert custody_repo3 is not None
+    with monkeypatch.context() as custody_err_mp:
+        custody_err_mp.setattr(
+            custody_repo3,
+            "get",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("custody store unreachable")),
+        )
+        await task_terminalization_runtime.finish_unarchived_terminal_tasks(
+            agent3,
+            (NOW + timedelta(seconds=12)).isoformat(),
+            spaced_pass=False,
+            notify_failed_requesters=True,
+        )
+    assert attempts["count"] == 1
+    assert sent_results == []
+    assert tm3.get_task_info(task_id) is not None
+
+    # 5b. Once custody lookup recovers, startup/periodic sweep retries send and archives cleanly.
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent3,
         (NOW + timedelta(seconds=15)).isoformat(),
@@ -2536,6 +2559,166 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     assert archived is not None and archived["status"] == ProgressState.CANCELLED.value
     assert ctrl3.is_task_stopped(task_id)
     await coord3.close()
+
+
+@pytest.mark.asyncio
+async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_late_confirm_does_not_double_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C30: When an awaiting_custody=True task is cancelled via cancel_task_tree_locally(send_response=True),
+    requester_notified is marked True so a later custody.confirmed archives without sending a second reply."""
+
+    from custom_agents.control_runtime import (
+        cancel_task_tree_locally,
+        register_protocol1_stop_executor_hook,
+    )
+    from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
+    from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+    from custom_messages.wire.authority_bindings import (
+        AuthorityTokenAudienceRecord,
+        AuthorityTokenBoundToRootTaskRecord,
+        AuthorityTokenIssuerRecord,
+        AuthorityTokenRecord,
+    )
+    from runtime_settings.agents import ScheduleWorkersConfig
+
+    register_protocol1_stop_executor_hook()
+    register_protocol1_recovery_hooks()
+    register_confirmation_timeout_handback_hook()
+    db_path = tmp_path / "c30_cancel_once.db"
+    settings = _sqlite_settings(tmp_path, "c30_cancel_once.db")
+
+    tm = TaskManager(db_path=str(db_path), storage_settings=settings)
+    tm.set_owner_identity("worker_c30", "WorkerC30", TEAM_ID, "Researcher")
+    task_id = "task_c30_cancel_once"
+    task_context = AuthorityTokenRecord(
+        token_id="0194f0a0-0000-7000-8000-0000000000c3",
+        issuer=AuthorityTokenIssuerRecord(
+            installation="inst-1",
+            runtime="gateway-1",
+            membership_epoch=1,
+            key_id="key-1",
+        ),
+        audience=AuthorityTokenAudienceRecord(installation="inst-1", team=TEAM_ID),
+        person="pref-alice",
+        bound_to=AuthorityTokenBoundToRootTaskRecord(
+            type="root_task", id="root_c30", request_id="root_c30"
+        ),
+        issued_at=NOW.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        expires_at=(NOW + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+        algorithm="ed25519",
+        signature="A" * 86,
+    )
+    assert tm.add_task(
+        Task(
+            task_id=task_id,
+            parent_task_id="root_c30",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Cancelled with send_response=True while awaiting custody",
+        ),
+        MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1"),
+        MessageMeta(
+            is_response_requested=True,
+            gateway_context=GatewayContext(task_context=task_context),
+        ),
+        owner_person_id="usr_alice",
+        protocol1_custody=True,
+        awaiting_custody=True,
+        protocol1_root_task_id="root_c30",
+    )
+
+    host_stub = SimpleNamespace(
+        team=TEAM_ID,
+        profile=SimpleNamespace(runtime="worker-host-c30"),
+        host=SimpleNamespace(nc=None, identity=None, live=None),
+        loop=None,
+        team_view_reader=None,
+    )
+    agent = SimpleNamespace(
+        id="worker_c30",
+        name="WorkerC30",
+        team_id=TEAM_ID,
+        named_agent_type="Researcher",
+        is_team_lead=False,
+        task_manager=tm,
+        deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
+        _protocol1_host=host_stub,
+        team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
+        schedule_workers=ScheduleWorkersConfig(),
+        _runtime_loop=None,
+        _team_custody_repository=None,
+        _active_turn_registry=None,
+        _refresh_self_agent_state=AsyncMock(),
+        _notify_context_after_turn=AsyncMock(),
+        _finalize_conversation_turn=AsyncMock(),
+        named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
+        _agent_id_by_name={},
+        _stop_reasons_by_task_id={},
+        _pending_proactive_task_steering={},
+        _conversation_store=None,
+        _conversation_compactor=None,
+        _conversation_summary_generator=None,
+        _conversation_artifact_offloader=None,
+        _running_turns={},
+        _active_tasks=set(),
+        _owned_tasks=set(),
+        _logger=logging.getLogger("test.c30.worker"),
+    )
+    bridge = build_agent_protocol1_work_bridge(
+        agent,
+        host_stub,
+        inbox_ready=lambda: True,
+        on_admitted=lambda: None,
+    )
+    agent._protocol1_work_bridge = bridge
+    coord = agent._protocol1_custody_coordinator
+
+    sent_results: list[dict[str, Any]] = []
+
+    async def _capture_outbound(
+        _agent: Any,
+        *,
+        message: Any,
+        routing_key: Optional[str],
+        custody_token: Optional[int] = None,
+    ) -> None:
+        sent_results.append(
+            {
+                "task": message.msg_content,
+                "routing_key": routing_key,
+                "custody_token": custody_token,
+            }
+        )
+
+    monkeypatch.setattr("custom_agents.protocol1_work.send_agent_outbound", _capture_outbound)
+
+    task_info = tm.get_task_info(task_id)
+    assert task_info is not None
+    await cancel_task_tree_locally(
+        agent,
+        task_info=task_info,
+        reason="Cancelled via control path while awaiting custody",
+        signal_pending_subtasks=False,
+        send_response=True,
+    )
+    assert len(sent_results) == 1
+    assert sent_results[0]["task"].task_state[-1][0] == ProgressState.CANCELLED
+    rec = tm.execution_state.terminalization_records.get(task_id)
+    assert rec is not None and rec.requester_notified is True
+
+    conf_v = _make_confirmed_verified(task_id, custody_token=9, sequence=1)
+    outcome = await coord.handle_custody_confirmed(
+        decode_custody_confirmed(conf_v, connection_class="connected"),
+        conf_v,
+        host_connection_class="connected",
+    )
+    assert outcome == "confirmed"
+    assert len(sent_results) == 1
+    assert tm.get_task_info(task_id) is None
+    archived = tm.get_task_from_db(task_id)
+    assert archived is not None and archived["status"] == ProgressState.CANCELLED.value
+    await coord.close()
 
 
 def test_f2_postgres_claim_request_terminal_result_acquires_advisory_xact_lock() -> None:
