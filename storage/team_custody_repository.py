@@ -2354,6 +2354,17 @@ class TeamCustodyRepository:
                     if build_confirmed_extra_outbox is not None
                     else ()
                 )
+                # C41: Consume any pending pool-reassignment checkpoint once delivered to the
+                # claiming holder so later handbacks or re-claims never replay a stale checkpoint.
+                if updated.from_checkpoint is not None:
+                    conn.execute(
+                        f"UPDATE {TEAM_CUSTODY_TABLE} SET from_checkpoint_json = NULL "
+                        f"WHERE team_id = {p} AND task_id = {p}",
+                        (team_id, task_id),
+                    )
+                    refreshed = self._select_one(conn, team_id, task_id)
+                    assert refreshed is not None
+                    updated = refreshed
                 # C34: Atomically deliver any deferred lead access withdrawals once a new holder claims task_id.
                 if build_pending_withdrawal_outbox is not None:
                     pending_rows = conn.execute(
@@ -3497,6 +3508,7 @@ class TeamCustodyRepository:
                         holder_agent_type = NULL,
                         holder_session_id = NULL,
                         custody_window_json = NULL,
+                        from_checkpoint_json = NULL,
                         team_view_sequence = team_view_sequence + 1,
                         team_view_dirty = 1,
                         updated_at = {p}
@@ -4378,7 +4390,7 @@ class TeamCustodyRepository:
                             custody_token = {p},
                             custody_sequence = {p},
                             custody_window_json = {p},
-                            from_checkpoint_json = COALESCE({p}, from_checkpoint_json),
+                            from_checkpoint_json = {p},
                             claimed_at = {p},
                             team_view_sequence = team_view_sequence + 1,
                             team_view_dirty = 1,
@@ -4419,7 +4431,7 @@ class TeamCustodyRepository:
                             build_confirmed_outbox(updated),
                         )
                     )
-                if updated.from_checkpoint is not None and build_checkpoint_steer_outbox is not None:
+                if from_checkpoint is not None and build_checkpoint_steer_outbox is not None:
                     cp_spec = build_checkpoint_steer_outbox(updated)
                     if cp_spec is not None:
                         outbox_entries.append(
@@ -4462,7 +4474,7 @@ class TeamCustodyRepository:
                             custody_token = {p},
                             custody_sequence = {p},
                             custody_window_json = NULL,
-                            from_checkpoint_json = COALESCE({p}, from_checkpoint_json),
+                            from_checkpoint_json = {p},
                             team_view_sequence = team_view_sequence + 1,
                             team_view_dirty = 1,
                             updated_at = {p}

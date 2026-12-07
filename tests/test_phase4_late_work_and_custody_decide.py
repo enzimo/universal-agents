@@ -2150,3 +2150,264 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
     asyncio.run(_run())
 
 
+def test_c41_reassignment_checkpoint_is_cleared_across_reassignments_pool_claims_and_handbacks(
+    tmp_path: Path,
+) -> None:
+    """C41: Each reassign decision decides from_checkpoint on its own (no COALESCE carry-over),
+    handback clears from_checkpoint_json, and a pool claim consumes a pending pool-reassignment
+    checkpoint once so later claims never replay an old checkpoint."""
+
+    from custom_transport.protocol1.blobs import sha256_unpadded
+
+    cp1_bytes = json.dumps({"step": "2/5"}).encode("utf-8")
+    cp1 = {
+        "sha256": sha256_unpadded(cp1_bytes),
+        "size": len(cp1_bytes),
+        "media_type": "application/json",
+        "name": "cp1.json",
+    }
+
+    def _reassign_cp_steers(env: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for _subj, payload, _headers in env["js"].published:
+            frame = json.loads(payload.decode("utf-8"))
+            if frame.get("kind") == "task.steer" and str(frame.get("body", {}).get("steer_id") or "").startswith(
+                "reassign_cp_"
+            ):
+                out.append(frame)
+        return out
+
+    clock_a = _FakeClock(NOW)
+    env_a = _make_full_trust_env(tmp_path / "var_a", clock_a)
+    clock_b = _FakeClock(NOW)
+    env_b = _make_full_trust_env(tmp_path / "var_b", clock_b)
+    clock_c = _FakeClock(NOW)
+    env_c = _make_full_trust_env(tmp_path / "var_c", clock_c)
+    clock_d = _FakeClock(NOW)
+    env_d = _make_full_trust_env(tmp_path / "var_d", clock_d)
+
+    async def _run() -> None:
+        # Variant A: Reassign W1 -> W2 with CP1, then reassign W2 -> W1 WITHOUT from_checkpoint.
+        setup_a = await _setup_reassigned_subtask(
+            env_a, clock_a, root_task_id="root_c41a", task_id="sub_c41a", from_checkpoint=cp1
+        )
+        assert len(_reassign_cp_steers(env_a)) == 1
+        row_a1 = env_a["custody_repo"].get(TEAM, "sub_c41a")
+        assert row_a1 is not None and row_a1.from_checkpoint == cp1
+
+        clock_a.advance(400)
+        await env_a["write_host_record"](env_a["w1_id"], issued_at=clock_a.now)
+        env_a["js"].published.clear()
+        reply_a2 = await env_a["custody_ops"].handle(
+            env_a["verify_svc_team_frame"](
+                env_a["lead_id"],
+                kind="custody.decide",
+                body={
+                    "request_id": "dec_c41a_no_cp",
+                    "task_id": "sub_c41a",
+                    "seen_custody_token": 2,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_1"}},
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=setup_a["lead_auth"],
+            )
+        )
+        assert reply_a2 == {"outcome": "ok", "custody_token": 3, "holder": "worker_1"}
+        assert _reassign_cp_steers(env_a) == []
+        row_a2 = env_a["custody_repo"].get(TEAM, "sub_c41a")
+        assert row_a2 is not None and row_a2.from_checkpoint is None
+        w1_ledger = _make_work_ledger(tmp_path / "w1_c41a", agent_id="worker_1")
+        w1_ledger.register_task(task_id="sub_c41a", root_task_id="root_c41a", durable=True)
+        w1_row = w1_ledger.get_task("sub_c41a")
+        assert w1_row is not None and w1_row.checkpoint_ref is None
+
+        # Variant B: Reassign W1 -> W2 with CP1, then reassign W2 -> pool("Researcher") WITHOUT checkpoint,
+        # then W1 claims from the pool -> NO reassign_cp_ steer is published!
+        setup_b = await _setup_reassigned_subtask(
+            env_b, clock_b, root_task_id="root_c41b", task_id="sub_c41b", from_checkpoint=cp1
+        )
+        clock_b.advance(400)
+        await env_b["write_host_record"](env_b["w1_id"], issued_at=clock_b.now)
+        env_b["js"].published.clear()
+        reply_b_pool = await env_b["custody_ops"].handle(
+            env_b["verify_svc_team_frame"](
+                env_b["lead_id"],
+                kind="custody.decide",
+                body={
+                    "request_id": "dec_c41b_pool_no_cp",
+                    "task_id": "sub_c41b",
+                    "seen_custody_token": 2,
+                    "decision": {"type": "reassign", "to": {"target": "pool", "pool": "Researcher"}},
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=setup_b["lead_auth"],
+            )
+        )
+        assert reply_b_pool == {"outcome": "ok", "custody_token": 3}
+        row_b_pool = env_b["custody_repo"].get(TEAM, "sub_c41b")
+        assert row_b_pool is not None and row_b_pool.from_checkpoint is None
+        await env_b["work_inbox"].handle_delivery(
+            env_b["verify_to_team_work"](
+                env_b["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c41b_w1", "task_id": "sub_c41b", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        assert _reassign_cp_steers(env_b) == []
+
+        # Variant C: Reassign W1 -> W2 with CP1, W2 hands back (B3) -> handback clears from_checkpoint!
+        await _setup_reassigned_subtask(
+            env_c, clock_c, root_task_id="root_c41c", task_id="sub_c41c", from_checkpoint=cp1
+        )
+        env_c["js"].published.clear()
+        await env_c["work_inbox"].handle_delivery(
+            env_c["verify_to_team_work"](
+                env_c["w2_id"],
+                kind="task.handback",
+                body={
+                    "handback_id": "hb_c41c",
+                    "task_id": "sub_c41c",
+                    "custody_token": 2,
+                    "disposition": "interrupted",
+                    "launch_id": "launch_c41c",
+                    "reason": "host_draining",
+                    "actions": [],
+                },
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+        row_c_hb = env_c["custody_repo"].get(TEAM, "sub_c41c")
+        assert row_c_hb is not None and row_c_hb.from_checkpoint is None
+
+        # Variant D: Reassign W1 -> pool("Researcher") WITH CP1 -> W2 claims -> W2 gets CP1 ONCE
+        # and from_checkpoint is cleared to NULL so a later handback + W1 claim gets NO reassign_cp_ steer!
+        await env_d["place_and_open_session"](
+            "lead_1", host_identity=env_d["lead_id"], agent_type="TeamArchitect", agent_role="lead", sess_id="s-lead"
+        )
+        await env_d["place_and_open_session"](
+            "worker_1", host_identity=env_d["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
+        )
+        await env_d["place_and_open_session"](
+            "worker_2", host_identity=env_d["w2_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w2"
+        )
+        await env_d["write_host_record"](env_d["w1_id"], issued_at=clock_d.now)
+        await env_d["write_host_record"](env_d["w2_id"], issued_at=clock_d.now)
+        lead_auth_d = root_task_token(
+            env_d["gw_id"],
+            team=TEAM,
+            root_task_id="root_c41d",
+            request_id="req_c41d",
+            person_ref=env_d["alice_ref"],
+            issued=clock_d.now,
+            lifetime_seconds=3600,
+        )
+        await env_d["work_inbox"].handle_delivery(
+            env_d["verify_to_team_work"](
+                env_d["lead_id"],
+                kind="task.request",
+                body={
+                    "task_id": "sub_c41d",
+                    "target": {"kind": "pool", "id": "Researcher"},
+                    "work": {
+                        "origin": "delegation",
+                        "root_task_id": "root_c41d",
+                        "parent_task_id": "root_c41d",
+                        "reply_to": {"target": "agent", "id": "lead_1"},
+                        "topology": "hub_and_spoke",
+                    },
+                    "instructions": "Pool reassign checkpoint once",
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=lead_auth_d,
+            )
+        )
+        await env_d["work_inbox"].handle_delivery(
+            env_d["verify_to_team_work"](
+                env_d["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c41d_w1", "task_id": "sub_c41d", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        clock_d.advance(400)
+        await env_d["write_host_record"](env_d["w2_id"], issued_at=clock_d.now)
+        env_d["js"].published.clear()
+        reply_d_pool = await env_d["custody_ops"].handle(
+            env_d["verify_svc_team_frame"](
+                env_d["lead_id"],
+                kind="custody.decide",
+                body={
+                    "request_id": "dec_c41d_pool_cp1",
+                    "task_id": "sub_c41d",
+                    "seen_custody_token": 1,
+                    "decision": {
+                        "type": "reassign",
+                        "to": {"target": "pool", "pool": "Researcher"},
+                        "from_checkpoint": cp1,
+                    },
+                },
+                agent="lead_1",
+                session="s-lead",
+                authority=lead_auth_d,
+            )
+        )
+        assert reply_d_pool == {"outcome": "ok", "custody_token": 2}
+        assert _reassign_cp_steers(env_d) == []  # Pool reassign waits until a pool worker claims!
+
+        # W2 claims from pool -> receives CP1 steer ONCE and column is consumed to NULL!
+        await env_d["work_inbox"].handle_delivery(
+            env_d["verify_to_team_work"](
+                env_d["w2_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c41d_w2", "task_id": "sub_c41d", "recovered": False},
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+        steers_d1 = _reassign_cp_steers(env_d)
+        assert len(steers_d1) == 1
+        assert steers_d1[0]["audience"]["id"] == "worker_2"
+        row_d_claimed = env_d["custody_repo"].get(TEAM, "sub_c41d")
+        assert row_d_claimed is not None and row_d_claimed.from_checkpoint is None
+
+        # W2 now hands back and W1 claims -> NO second reassign_cp_ steer!
+        env_d["js"].published.clear()
+        await env_d["work_inbox"].handle_delivery(
+            env_d["verify_to_team_work"](
+                env_d["w2_id"],
+                kind="task.handback",
+                body={
+                    "handback_id": "hb_c41d",
+                    "task_id": "sub_c41d",
+                    "custody_token": 3,
+                    "disposition": "interrupted",
+                    "launch_id": "launch_c41d",
+                    "reason": "host_draining",
+                    "actions": [],
+                },
+                agent="worker_2",
+                session="s-w2",
+            )
+        )
+        await env_d["work_inbox"].handle_delivery(
+            env_d["verify_to_team_work"](
+                env_d["w1_id"],
+                kind="task.claimed",
+                body={"claim_id": "clm_c41d_w1_again", "task_id": "sub_c41d", "recovered": False},
+                agent="worker_1",
+                session="s-w1",
+            )
+        )
+        assert _reassign_cp_steers(env_d) == []
+
+    asyncio.run(_run())
+
+
+

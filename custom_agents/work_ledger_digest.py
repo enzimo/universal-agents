@@ -230,27 +230,12 @@ def _format_holder_pending_report_lines(task: Optional[WorkLedgerTaskRow]) -> li
         if cp_name:
             lines.append(f"- Running checkpoint: {cp_name}")
     if task.assumptions:
-        rework_count = sum(
-            1
-            for a in task.assumptions
-            if bool(a.get("_rework_required"))
-            or bool(a.get("needs_rework"))
-            or str(a.get("status") or "") == "corrected"
-        )
+        rework_count = sum(1 for a in task.assumptions if bool(a.get("_rework_required")))
         suffix = f" ({rework_count} marked for rework)" if rework_count else ""
         lines.append(f"- Recorded assumptions: {len(task.assumptions)}{suffix}")
         for asm in task.assumptions[:3]:
             text = _sanitize_inline(asm.get("text"), max_len=80)
-            is_rework = (
-                bool(asm.get("_rework_required"))
-                or bool(asm.get("needs_rework"))
-                or str(asm.get("status") or "") == "corrected"
-            )
-            status_tag = (
-                " [rework]"
-                if is_rework
-                else (f" [{asm.get('status')}]" if asm.get("status") else "")
-            )
+            status_tag = " [rework]" if bool(asm.get("_rework_required")) else ""
             if text:
                 lines.append(f"  - {asm.get('assumption_id', 'asm')}{status_tag}: {text}")
     if task.held_actions:

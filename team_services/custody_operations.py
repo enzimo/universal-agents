@@ -1042,11 +1042,16 @@ class CustodyOperations:
                     correlation={"task_id": updated.task_id, "holder": target_id, "reason": "reassigned"},
                 )
 
+            # 6. Commit custody transfer + outbox frames + stored CommandOutcome atomically.
+            raw_from_checkpoint = decision.get("from_checkpoint")
+            from_checkpoint = (
+                dict(raw_from_checkpoint) if isinstance(raw_from_checkpoint, Mapping) else None
+            )
+
             def _build_checkpoint_steer(
                 updated: TeamTaskCustodyRecord,
             ) -> Optional[NewDurableOutboxEntry]:
-                cp = updated.from_checkpoint
-                if cp is None:
+                if from_checkpoint is None:
                     return None
                 return build_reassignment_checkpoint_steer_outbox(
                     outbox,
@@ -1054,15 +1059,10 @@ class CustodyOperations:
                     team_id=self._team_id,
                     rec=updated,
                     recipient_agent_id=target_id,
-                    checkpoint_ref=cp,
+                    checkpoint_ref=from_checkpoint,
                     now=now,
                 )
 
-            # 6. Commit custody transfer + outbox frames + stored CommandOutcome atomically.
-            raw_from_checkpoint = decision.get("from_checkpoint")
-            from_checkpoint = (
-                dict(raw_from_checkpoint) if isinstance(raw_from_checkpoint, Mapping) else None
-            )
             expected_seq = (
                 int(row.custody_sequence) if (override is None and row.state == STATE_CLAIMED) else None
             )
@@ -1086,7 +1086,11 @@ class CustodyOperations:
                     expected_custody_sequence=expected_seq,
                     build_moved_outbox=_build_moved,
                     build_confirmed_outbox=_build_confirmed if target_kind == "agent" else None,
-                    build_checkpoint_steer_outbox=_build_checkpoint_steer if target_kind == "agent" else None,
+                    build_checkpoint_steer_outbox=(
+                        _build_checkpoint_steer
+                        if target_kind == "agent" and from_checkpoint is not None
+                        else None
+                    ),
                 )
                 break
             except CustodySequenceChanged:
