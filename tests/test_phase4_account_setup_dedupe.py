@@ -1277,3 +1277,87 @@ async def test_c68_outbox_expiry_closes_lead_form_wait_so_next_request_is_not_ot
     )
     assert second is not None
     assert second.wait_kind == "credential_form"
+
+
+@pytest.mark.asyncio
+async def test_f16_recover_collections_settles_waiter_when_primary_session_missing(tmp_path: Path) -> None:
+    """F16: Unrecoverable primary whose session disappeared is NOT added to active_primary_ids,
+    so attached waiters settle immediately as orphaned instead of waiting until deadline_at_utc."""
+
+    clock = _MutableClock()
+    broker = _ControllableBroker(clock=clock, ttl_seconds=600)
+    config = _config(tmp_path)
+    store = GatewayStateStore(str(tmp_path / "f16_orphan.db"))
+    gateway = UserGateway(config, state_store=store, secure_broker=broker)  # type: ignore[arg-type]
+    p1 = attach_gateway_protocol1_work(gateway)
+    gateway._credential_workflow._clock = clock
+    gateway._credential_workflow._settings = replace(
+        gateway._credential_workflow._settings,
+        poll_interval_seconds=0.01,
+    )
+    await gateway._manager_client.confirm_lead("manager_1", source="agent_records")
+
+    # Seed ONLY the waiter's session (primary's session "sess_missing" does not exist).
+    store.create_session(
+        session_key="sess_waiter_f16",
+        conversation_id="conv_w_f16",
+        manager_agent_id="manager_1",
+        owner_canonical_user_id="alice",
+    )
+    now_iso = clock.now_utc().isoformat()
+    exp_iso = (clock.now_utc() + timedelta(minutes=10)).isoformat()
+    store.credential_collection_repository.record_credential_collection(
+        CredentialCollectionRecord(
+            credential_request_id="prim_missing_sess",
+            broker_session_id="bsess_missing",
+            session_key="sess_missing",
+            person_id="alice",
+            correlation_id="corr_missing",
+            conversation_id="conv_missing",
+            parent_task_id="task_missing",
+            service_name="OpenAI",
+            credential_key="openai_api_key",
+            display_name="OpenAI",
+            flow="credential_collection",
+            source=None,
+            source_item_id=None,
+            source_item_name=None,
+            continue_task=True,
+            expires_at_utc=exp_iso,
+            dedupe_key="person:alice:openai_api_key",
+        )
+    )
+    store.credential_collection_repository.record_credential_waiter(
+        CredentialCollectionWaiterRecord(
+            waiter_credential_request_id="waiter_f16",
+            primary_credential_request_id="prim_missing_sess",
+            dedupe_key="person:alice:openai_api_key",
+            person_id="alice",
+            session_key="sess_waiter_f16",
+            correlation_id="corr_w_f16",
+            conversation_id="conv_w_f16",
+            parent_task_id="task_w_f16",
+            service_name="OpenAI",
+            credential_key="openai_api_key",
+            display_name="OpenAI",
+            flow="credential_collection",
+            source=None,
+            source_item_id=None,
+            source_item_name=None,
+            continue_task=True,
+            deadline_at_utc=exp_iso,
+            created_at_utc=now_iso,
+        )
+    )
+    try:
+        recovered = await gateway._credential_workflow.recover_collections()
+        assert recovered == 0  # Primary was unrecoverable!
+        # Waiter settles IMMEDIATELY without advancing the clock to deadline_at_utc!
+        frames = await _wait_for_results(p1, 1)
+        decoded = decode_captured_credential_form_result(frames[0])
+        assert decoded.credential_request_id == "waiter_f16"
+        assert decoded.status == "credential_unavailable"
+        assert store.credential_collection_repository.list_credential_waiters() == []
+    finally:
+        await gateway.close()
+

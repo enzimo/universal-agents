@@ -385,12 +385,17 @@ async def shared_work(
                 task_id=task_id,
                 resource=str(body.get("resource") or ""),
             )
-        elif act == "wait" and reply.get("outcome") == "refused":
+        elif act == "wait" and reply.get("outcome") in ("would_loop", "holds_claim"):
+            refusal_reason = (
+                "holds_claim"
+                if reply.get("outcome") == "holds_claim"
+                else str(reply.get("reason") or "")
+            )
             await record_coordination_wait_refused(
                 agent,
                 task_id=task_id,
                 target=body["on"],
-                reason=str(reply.get("reason") or ""),
+                reason=refusal_reason,
             )
         if act == "wait" and reply.get("outcome") == "ok":
             if tool_context is not None and callable(getattr(tool_context, "interrupt", None)):

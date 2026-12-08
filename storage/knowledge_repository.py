@@ -1005,6 +1005,16 @@ class _RelationalKnowledgeRepository:
             now=now,
         )
         self._record_ledger(conn, page, change.actor, planned, now=now)
+        if current is not None and current.status is not PageStatus.ARCHIVED and change.status is PageStatus.ARCHIVED:
+            arch_res_key, arch_scope = _page_coordination_key(page.key)
+            on_record_removed(
+                conn,
+                self._dialect,
+                team_id=page.team_id,
+                resource_key=arch_res_key,
+                person_scope=arch_scope,
+                now=now,
+            )
         return page
 
     # -- the change ledger (storage.change_ledger) ---------------------------------------

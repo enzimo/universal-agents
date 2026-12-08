@@ -430,6 +430,22 @@ def test_phase_s_lead_schedule_creation_and_manage_kind_defaults(
             assert "schedule_id" in worker_sched
             # Worker keeps its own type (ResearchWorker), NOT the team default (AnalystWorker)!
             assert installed[-1].claim_named_agent_type == "ResearchWorker"
+            # F5: Even with authorization off, a worker calling remember=True is explicitly refused!
+            worker_remember = json.loads(
+                str(
+                    create_scheduled_job(
+                        instruction="Worker tries to save default",
+                        schedule_name="Worker Remember",
+                        interval_seconds=3600,
+                        schedule_kind="worker custom kind",
+                        target_agent_type="ResearchWorker",
+                        remember=True,
+                    )
+                )
+            )
+            assert worker_remember["status"] == "error"
+            assert "remember=true" in worker_remember["error"].lower()
+            assert store.get_kind_default("team_phase_s", "worker custom kind") is None
     finally:
         set_agent_ref(None)
 
@@ -509,10 +525,16 @@ def test_phase_s_cedar_access_control_enforces_schedule_kind_defaults(
         team_id=team,
     )
     try:
-        # Give TeamArchitect (the team lead) standard delegable access (including fn:schedules) for user_member.
+        # Give TeamArchitect standard delegable access for both a regular member and an admin.
         apply_starter_profile(
             service,
             PersonPrincipal("user_member", team, ("member",)),
+            "trusted",
+            lead_agent_type="TeamArchitect",
+        )
+        apply_starter_profile(
+            service,
+            PersonPrincipal("user_admin", team, ("admin",)),
             "trusted",
             lead_agent_type="TeamArchitect",
         )
@@ -522,14 +544,43 @@ def test_phase_s_cedar_access_control_enforces_schedule_kind_defaults(
             assert decision is not None
             return bool(decision.allowed)
 
-        # Team lead (even working for a regular member) is allowed to list/set defaults and remember=True.
-        lead_agent = _make_cedar_agent(
+        # F5: Team-wide schedule_kind_defaults is owner_scope=administrators, so TeamLead
+        # working for a non-admin member is DENIED by real Cedar (guard:admin-only-tools).
+        lead_for_member = _make_cedar_agent(
             agent_type="TeamArchitect", lead=True, role="team_lead", person_roles=("member",)
         )
-        assert _allowed(lead_agent, "manage_schedule_kind_defaults", {"action": "list"}) is True
+        assert _allowed(lead_for_member, "manage_schedule_kind_defaults", {"action": "list"}) is False
         assert (
             _allowed(
-                lead_agent,
+                lead_for_member,
+                "manage_schedule_kind_defaults",
+                {"action": "set", "schedule_kind": "news brief", "target_agent_type": "ResearchWorker"},
+            )
+            is False
+        )
+        assert (
+            _allowed(
+                lead_for_member,
+                "create_scheduled_job",
+                {
+                    "instruction": "News",
+                    "interval_seconds": 3600,
+                    "schedule_kind": "news brief",
+                    "target_agent_type": "ResearchWorker",
+                    "remember": True,
+                },
+            )
+            is False
+        )
+
+        # F5: TeamLead working for a team administrator is ALLOWED by real Cedar.
+        lead_for_admin = _make_cedar_agent(
+            agent_type="TeamArchitect", lead=True, role="team_lead", person_roles=("admin",)
+        )
+        assert _allowed(lead_for_admin, "manage_schedule_kind_defaults", {"action": "list"}) is True
+        assert (
+            _allowed(
+                lead_for_admin,
                 "manage_schedule_kind_defaults",
                 {"action": "set", "schedule_kind": "news brief", "target_agent_type": "ResearchWorker"},
             )
@@ -537,7 +588,7 @@ def test_phase_s_cedar_access_control_enforces_schedule_kind_defaults(
         )
         assert (
             _allowed(
-                lead_agent,
+                lead_for_admin,
                 "create_scheduled_job",
                 {
                     "instruction": "News",
@@ -551,9 +602,9 @@ def test_phase_s_cedar_access_control_enforces_schedule_kind_defaults(
         )
 
         # Worker is refused manage_schedule_kind_defaults and create_scheduled_job(remember=True)
-        # by the real Cedar access hook (with no hand-down from TeamLead).
+        # by real Cedar even when working for an administrator.
         worker_agent = _make_cedar_agent(
-            agent_type="ResearchWorker", lead=False, role="worker", person_roles=("member",)
+            agent_type="ResearchWorker", lead=False, role="worker", person_roles=("admin",)
         )
         assert _allowed(worker_agent, "manage_schedule_kind_defaults", {"action": "list"}) is False
         assert (

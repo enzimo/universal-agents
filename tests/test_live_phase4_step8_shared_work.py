@@ -8,19 +8,20 @@ pytest process following the repository's live NATS harness pattern) generated f
 ``contracts/messages/v1/generated/permissions/*.json`` and verifies:
 
 1. Separate-identity worker coordination + Phase D ``claims_seen`` + busy-inbox control wake:
-   - ``worker-host-1`` (``researcher-2``) claims ``folder:team/live-report`` via ``shared_work.claim``
+   - ``worker-host-1`` (``researcher-2``) claims ``file:team/live-report/`` via ``shared_work.claim``
      on ``svc.team``.
    - ``worker-host-2`` (``researcher-3``, with ``inbox_ready=lambda: False`` simulating a busy work
      inbox) sees ``shared_work.count == 1``, ``shared_work.check`` returning Request 1's claim,
-     ``shared_work.claim`` returning ``record_busy``, and Phase D ``check_writable_folder_claims``
-     blocking a command on ``team/live-report`` until ``claims_seen=True``.
-   - ``researcher-3`` calls ``shared_work.wait`` on ``folder:team/live-report``.
+     ``shared_work.claim`` returning ``claimed``, a covered write returning ``record_busy``, and
+     Phase D ``check_writable_folder_claims`` blocking a command on ``team/live-report`` until
+     ``claims_seen=True``.
+   - ``researcher-3`` calls ``shared_work.wait`` on ``file:team/live-report/``.
    - ``researcher-2`` calls ``shared_work.release`` -> ``SharedWorkOperations`` grants the claim to
      Request 2 and delivers signed ``wait.ended(why="claim_granted")`` on
      ``work.control.researcher-3``, waking ``researcher-3`` even though its inbox is busy.
 
 2. Restart mid-wait FIFO reconciliation & ``record_removed``:
-   - Two waiting requests queue on ``folder:team/fifo-dir`` (Request B first, Request C second).
+   - Two waiting requests queue on ``file:team/fifo-dir/`` (Request B first, Request C second).
    - After Request A's claim expires/releases before flush, a restarted ``SharedWorkOperations``
      runs ``prepare()`` -> Request B (FIFO #1) receives signed ``wait.ended(why="claim_granted")``
      on ``work.control.researcher-2`` while Request C stays waiting.

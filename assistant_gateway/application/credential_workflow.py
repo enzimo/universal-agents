@@ -977,8 +977,8 @@ class GatewayCredentialWorkflow:
         recovered = 0
         active_primary_ids: set[str] = set()
         for record in self._collections.list_credential_collections():
-            active_primary_ids.add(record.credential_request_id)
             if record.credential_request_id in self._collection_watches:
+                active_primary_ids.add(record.credential_request_id)
                 continue
             session = self._session_repository.get_session(record.session_key)
             if session is None or session.owner_canonical_user_id != record.person_id:
@@ -996,6 +996,7 @@ class GatewayCredentialWorkflow:
                 )},
             )
             self._watch_collection(record, request)
+            active_primary_ids.add(record.credential_request_id)
             recovered += 1
 
         recovered_waiters = 0

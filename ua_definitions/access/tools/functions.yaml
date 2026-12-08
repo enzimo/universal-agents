@@ -472,7 +472,7 @@ tools:
     provider: schedule_kind_defaults
     display_name: Schedule kind defaults
     description: View, set, or remove team-wide default agent types for schedule kinds.
-    owner_scope: platform
+    owner_scope: administrators
     tool_sets: [team_lead_runtime]
     functions:
       manage_schedule_kind_defaults:

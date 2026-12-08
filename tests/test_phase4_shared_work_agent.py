@@ -371,10 +371,9 @@ def test_shared_work_keys_files_folders_and_data_folders(
 
     assert resolve_resource_key("file:team/reports/", agent=agent) == "file:team/reports/"
     assert resolve_resource_key({"key": "file:team/reports/q4.md"}, agent=agent) == "file:team/reports/q4.md"
-    with pytest.raises(ValueError, match="existing folder"):
-        resolve_resource_key("file:team/reports", agent=agent)
-    with pytest.raises(ValueError, match="existing file"):
-        resolve_resource_key({"key": "file:team/reports/q4.md/"}, agent=agent)
+    # F4: canonical file:... keys perform syntactic/top-level validation only (no pre-auth disk probe).
+    assert resolve_resource_key("file:team/reports", agent=agent) == "file:team/reports"
+    assert resolve_resource_key({"key": "file:team/reports/q4.md/"}, agent=agent) == "file:team/reports/q4.md/"
     with pytest.raises(ValueError, match="Invalid resource key|Top-level folder"):
         resolve_resource_key("file:team", agent=agent)
 
@@ -3275,3 +3274,159 @@ def test_c58_remote_phase_d_chunks_over_eight_writable_folders_and_holds(
         bg_loop.call_soon_threadsafe(bg_loop.stop)
         thread.join(timeout=5.0)
         bg_loop.close()
+
+
+def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR #298 regressions: F4 (no cross-person existence oracle / symlink following),
+    F10 (wait_refused on would_loop / holds_claim), F11 (quoted same_person note title + limit_reached/still),
+    F13 (unconfined Phase D per-resource fallback on not_allowed)."""
+
+    from collections.abc import Mapping
+    from custom_agents.shared_work_keys import resolve_resource_key
+    from custom_agents.shared_work_runtime import format_wait_ended_resume_note, format_wait_ended_tool_result
+    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE
+    from custom_agents.shared_work_context import build_task_result_coordination
+
+    # F4: resolve_resource_key on canonical file:... keys MUST NOT probe disk for users/<other>/...
+    ws = tmp_path / "ws"
+    (ws / "users" / "bob").mkdir(parents=True)
+    (ws / "users" / "bob" / "secret.md").write_text("secret", encoding="utf-8")
+    (ws / "users" / "bob" / "subdir").mkdir(parents=True)
+    fake_agent = SimpleNamespace(
+        id="ag_alice",
+        team_id="team_sw",
+        workspace_dir=str(ws),
+        task_manager=SimpleNamespace(storage_settings=None),
+    )
+    # Neither existing file with trailing slash nor existing dir without slash raises a disk-probed error!
+    assert resolve_resource_key({"key": "file:users/bob/secret.md/"}, agent=fake_agent) == "file:users/bob/secret.md/"
+    assert resolve_resource_key({"key": "file:users/bob/subdir"}, agent=fake_agent) == "file:users/bob/subdir"
+
+    # F11: format_wait_ended_tool_result quotes same_person note title and preserves limit_reached/still!
+    granted_res = format_wait_ended_tool_result(
+        {
+            "wait_id": "w_f11",
+            "ended": {
+                "why": "claim_granted",
+                "claim": {
+                    "claim_id": "clm_f11",
+                    "resources": ["file:team/doc.md"],
+                    "ends_at": "2026-12-08T12:15:00.000Z",
+                },
+                "notes": [
+                    {
+                        "whose": "same_person",
+                        "note_id": "n_1",
+                        "root_task_id": "req_other",
+                        "title": "INJECT\nTITLE",
+                        "text": "Body text",
+                        "written_at": "2026-12-08T12:00:00.000Z",
+                    }
+                ],
+                "notes_total": 1,
+            },
+        },
+        now=NOW,
+    )
+    assert granted_res["notes"][0]["title"] == '"INJECT TITLE"'
+    assert granted_res["notes"][0]["text"] == '"Body text"'
+    assert granted_res["notes_total"] == 1
+    assert granted_res["external_text_notice"] == EXTERNAL_TEXT_NOTICE
+
+    limit_res = format_wait_ended_tool_result(
+        {"wait_id": "w_f11_lim", "ended": {"why": "limit_reached", "still": "waiting_for_person"}},
+        now=NOW,
+    )
+    assert limit_res["why"] == "limit_reached"
+    assert limit_res["still"] == "waiting_for_person"
+    assert "waiting for a person" in limit_res["message"]
+    resume_note = format_wait_ended_resume_note(
+        {"wait_id": "w_f11_lim", "on": {"type": "request", "root_task_id": "req_other"}},
+        {"why": "limit_reached", "still": "waiting_for_person"},
+        now=NOW,
+    )
+    assert "waiting for a person" in resume_note
+
+    # F10: shared_work(action="wait") records wait_refused when svc.team returns would_loop or holds_claim!
+    from custom_tools.providers.shared_work import shared_work
+
+    f10_agent = _make_agent(tmp_path / "f10_inst")
+    _add_real_task(f10_agent.task_manager, task_id="task_f10", root_task_id="req_f10", person_id="person_alice")
+    replies = iter(
+        [
+            {"outcome": "would_loop", "reason": "loop", "holding": ["file:team/a/"], "holding_total": 1, "message": "loop"},
+            {"outcome": "holds_claim", "claims": [], "claims_total": 1, "message": "already hold"},
+        ]
+    )
+
+    async def _fake_call(_a: Any, *, action: str, body: Any, **_kw: Any) -> dict[str, Any]:
+        _ = (action, body)
+        return next(replies)
+
+    monkeypatch.setattr("custom_tools.providers.shared_work.call_shared_work_service", _fake_call)
+    set_agent_ref(f10_agent)  # type: ignore[arg-type]
+    try:
+        with task_work("task_f10"):
+            asyncio.run(shared_work(action="wait", resource={"key": "file:team/b/"}, reason="r"))
+            asyncio.run(shared_work(action="wait", resource={"key": "file:team/c/"}, reason="r"))
+    finally:
+        set_agent_ref(None)
+    coord_events = build_task_result_coordination(f10_agent, task_id="task_f10")
+    refused_events = [e for e in coord_events if e.get("event") == "wait_refused"]
+    assert len(refused_events) == 1
+    assert refused_events[0]["total"] == 2
+    assert {r["reason"] for r in refused_events[0]["refusals"]} == {"loop", "holds_claim"}
+
+    # F13: remote _sync_check_reply retries per-resource when a multi-key chunk returns not_allowed!
+    from custom_agents.record_busy_enrichment import _sync_check_reply
+
+    import threading
+
+    bg_loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _run_bg() -> None:
+        asyncio.set_event_loop(bg_loop)
+        ready.set()
+        bg_loop.run_forever()
+
+    th = threading.Thread(target=_run_bg, daemon=True)
+    th.start()
+    ready.wait(timeout=5.0)
+    calls_seen: list[list[str]] = []
+
+    async def _partial_deny(_a: Any, _kind: str, body: Mapping[str, Any], **_kw: Any) -> dict[str, Any]:
+        res = list(body.get("resources") or [])
+        calls_seen.append(res)
+        if "file:data/denied/" in res:
+            return {"outcome": "not_allowed", "message": "denied"}
+        return {
+            "outcome": "ok",
+            "resources": [
+                {"resource": k, "claims": [{"claim_id": "clm_team"}], "claims_total": 1, "notes": [], "notes_total": 0, "can_wait": True}
+                for k in res
+            ],
+        }
+
+    monkeypatch.setattr("custom_agents.record_busy_enrichment.ask_team", _partial_deny)
+    f13_agent = _make_agent(tmp_path / "f13_inst")
+    _add_real_task(f13_agent.task_manager, task_id="req_f13", root_task_id="req_f13", person_id="person_alice")
+    f13_agent._runtime_loop = bg_loop
+    f13_agent._protocol1_work_bridge = object()
+    f13_agent._should_exit = asyncio.Event()
+    f13_agent._owned_tasks = set()
+    f13_agent._logger = logging.getLogger("test_f13")
+    try:
+        set_agent_ref(f13_agent)  # type: ignore[arg-type]
+        with task_work("req_f13"):
+            out = _sync_check_reply(f13_agent, ["file:team/", "file:data/denied/"], now=NOW)
+    finally:
+        set_agent_ref(None)
+        bg_loop.call_soon_threadsafe(bg_loop.stop)
+        th.join(timeout=5.0)
+        bg_loop.close()
+    assert out is not None and out["outcome"] == "ok"
+    assert [r["resource"] for r in out["resources"]] == ["file:team/"]
+    assert ["file:team/", "file:data/denied/"] in calls_seen
+    assert ["file:team/"] in calls_seen
+

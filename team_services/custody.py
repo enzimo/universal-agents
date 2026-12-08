@@ -2314,6 +2314,7 @@ class TeamCustodyService:
                 record.progress_state,
             )
             await self._sync_view_best_effort(record, moment)
+            await self.notify_shared_work_task_transition(record, is_terminal=True)
         return closed
 
     async def sweep_dead_holder_stop_requested(
@@ -2404,6 +2405,7 @@ class TeamCustodyService:
                                 exc_info=True,
                             )
                     await self._sync_view_best_effort(updated, moment)
+                    await self.notify_shared_work_task_transition(updated, is_terminal=True)
                     self._logger.info(
                         "Closed stop_requested custody row whose holder is no longer active. "
                         "event=team_custody_dead_holder_stop_closed team=%s task_id=%s prior_holder=%s",

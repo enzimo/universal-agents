@@ -296,37 +296,52 @@ def _sync_check_reply(
         return None
     from custom_tools.providers._runtime import _run_agent_coroutine
 
-    merged_resources: list[dict[str, Any]] = []
-    any_ok = False
-    for start in range(0, len(cleaned), MAX_LIST_ITEMS):
-        chunk = cleaned[start : start + MAX_LIST_ITEMS]
+    def _query_chunk(keys_to_check: list[str]) -> Optional[Mapping[str, Any]]:
         try:
-            reply = _run_agent_coroutine(
+            res = _run_agent_coroutine(
                 agent,
-                ask_team(agent, "shared_work.check", {"task_id": active_tid, "resources": chunk}, authority=token),
+                ask_team(agent, "shared_work.check", {"task_id": active_tid, "resources": keys_to_check}, authority=token),
                 timeout=5.0,
             )
+            return res if isinstance(res, Mapping) else None
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Remote shared_work.check lookup failed during sync tool check. "
                 "event=record_busy_sync_check_failed task_id=%s resources=%s error=%s",
                 active_tid,
-                ",".join(chunk[:4]),
+                ",".join(keys_to_check[:4]),
                 exc,
             )
+            return None
+
+    merged_resources: list[dict[str, Any]] = []
+    any_ok = False
+    for start in range(0, len(cleaned), MAX_LIST_ITEMS):
+        chunk = cleaned[start : start + MAX_LIST_ITEMS]
+        reply = _query_chunk(chunk)
+        if reply is None:
             continue
-        if isinstance(reply, Mapping) and reply.get("outcome") == "ok":
+        if reply.get("outcome") == "ok":
             any_ok = True
             entries = reply.get("resources")
             if isinstance(entries, list):
                 merged_resources.extend(dict(e) for e in entries if isinstance(e, Mapping))
+        elif reply.get("outcome") == "not_allowed" and len(chunk) > 1:
+            # F13: One denied resource must not blind Phase D for the rest of the chunk.
+            for single_key in chunk:
+                single_reply = _query_chunk([single_key])
+                if single_reply is not None and single_reply.get("outcome") == "ok":
+                    any_ok = True
+                    entries = single_reply.get("resources")
+                    if isinstance(entries, list):
+                        merged_resources.extend(dict(e) for e in entries if isinstance(e, Mapping))
         else:
             logger.warning(
                 "Remote shared_work.check returned non-ok outcome during sync tool check. "
                 "event=record_busy_check_enrichment_non_ok task_id=%s resource=%s outcome=%s",
                 active_tid,
                 chunk[0],
-                reply.get("outcome") if isinstance(reply, Mapping) else type(reply).__name__,
+                reply.get("outcome"),
             )
     if not any_ok:
         return None
@@ -477,14 +492,33 @@ def _writable_folder_keys_for_command(
 ) -> list[str]:
     """Derive canonical ``file:<folder>/`` keys for folders this command may write."""
 
+    from custom_agents.access_runtime import authorization_enabled
     from custom_agents.code_access import CodeAccessRefused, code_access
 
     writable_paths: list[Path] = []
     if unconfined:
-        writable_paths.extend(Path(r) for r in getattr(scope, "roots", ()))
-        for df in data_folders:
-            if getattr(df, "writable", False):
-                writable_paths.append(Path(df.path))
+        if authorization_enabled(agent):
+            # F13: Filter writable data folders through code_access so ungranted data folders are
+            # neither leaked from local DB nor allowed to poison remote shared_work.check chunks.
+            writable_paths.extend(Path(r) for r in getattr(scope, "roots", ()))
+            try:
+                planned = code_access(
+                    agent,
+                    scope,
+                    tool_id=tool_id,
+                    unconfined=False,
+                    data_folders=data_folders,
+                )
+                for p in planned.read_write:
+                    if p not in writable_paths:
+                        writable_paths.append(p)
+            except (CodeAccessRefused, Exception):  # noqa: BLE001
+                logger.debug("Using task workspace roots for unconfined Phase D claim check.", exc_info=True)
+        else:
+            writable_paths.extend(Path(r) for r in getattr(scope, "roots", ()))
+            for df in data_folders:
+                if getattr(df, "writable", False):
+                    writable_paths.append(Path(df.path))
     else:
         try:
             planned = code_access(

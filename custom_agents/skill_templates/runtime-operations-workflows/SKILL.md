@@ -1701,12 +1701,14 @@ and operator denies win. Starting a worker does not grant tool access.
 For an ordinary user-owned scheduled root task, select the named worker type and
 configure its automatic worker policy with `configure_scheduled_worker`. Use
 `create_scheduled_job` with `target_agent_type`, `worker_policy_json`, and
-`requirements_json` when creating the job. When recurring work falls under a
-person's `schedule_kind` default, pass `schedule_kind` (and `remember=true` to
-save the chosen worker type as that person's default, or manage defaults with
-`manage_schedule_kind_defaults` in `fn:schedule_kind_defaults`); if you pick a
-different worker type than the saved default, pass `override_reason`. Saving or
-removing a default grants no tool access and moves no existing schedules. A cron expression is read in the
+`requirements_json` when creating the job. When recurring work matches a
+team-wide `schedule_kind` default, pass `schedule_kind` (administrators may
+also pass `remember=true` to save the chosen worker type as the team-wide
+default, or manage team-wide defaults with `manage_schedule_kind_defaults` in
+`fn:schedule_kind_defaults`, which is administrator-only); if you pick a
+different worker type than the saved default, you may pass `override_reason` to
+record why. Saving or removing a team-wide default grants no tool access and
+moves no existing schedules. A cron expression is read in the
 person's own time zone ("0 9 * * *" is 9:00 where they live), so write the
 local time they asked for, never a UTC conversion; pass `cron_timezone` only
 when they name another zone. Keep known-blocked jobs as inactive drafts. Declare each requirement as a tool catalog id and one of its operations

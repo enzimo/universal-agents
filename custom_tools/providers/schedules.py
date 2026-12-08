@@ -673,8 +673,20 @@ def create_scheduled_job(
                         )
                     if remember_default:
                         should_save_kind_default = True
-            elif remember_default and normalized_kind and resolved_target_agent_type:
-                should_save_kind_default = True
+            elif remember_default:
+                return json.dumps(
+                    {
+                        "status": "error",
+                        "error": "Workers cannot save team-wide schedule kind defaults (remember=true).",
+                    }
+                )
+        elif remember_default and not is_lead:
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": "Workers cannot save team-wide schedule kind defaults (remember=true).",
+                }
+            )
         if should_save_kind_default:
             resolved_target_agent_type = _validate_target_agent_type_for_kind_default(
                 agent, resolved_target_agent_type

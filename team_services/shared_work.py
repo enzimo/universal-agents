@@ -47,10 +47,13 @@ from custom_messages.contracts.access_v2 import (
     AccessLevel,
     ClassificationSource,
     OperationResolutionV1,
+    TargetKind,
+    TargetRefV1,
 )
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
+from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from id_generation import new_id
 from knowledge_base.sensitive_content import SensitiveContentRules
@@ -98,6 +101,7 @@ from storage.coordination_repository import (
     list_resource_notes,
     lock_team_coordination,
     note_record_from_row as _row_to_note,
+    on_record_removed,
     parse_utc,
     person_scope_for_key,
     record_exists_readonly,
@@ -189,6 +193,92 @@ def _validate_reply(adapter: Any, payload: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], validated.model_dump(mode="json", exclude_none=True))
 
 
+def _trim_coordination_reply_to_budget(
+    reply: dict[str, Any],
+    *,
+    max_bytes: int = REPLY_BODY_MAX_BYTES,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Fit a coordination reply within ``max_bytes`` per contracts/messages/v1/README.md (F15).
+
+    Omits oldest notes first, then claims ending soonest first, without ever dropping a
+    requested resource or changing any ``*_total`` count. As a last resort for huge
+    ``shared_work.list`` pages, drops trailing ``requests`` entries and updates ``next_offset``.
+    """
+
+    if encoded_size(reply) <= max_bytes:
+        return reply
+
+    # 1. Omit oldest notes first (notes are newest-first, so tail element is oldest).
+    note_containers: list[list[dict[str, Any]]] = []
+    for key in ("requests", "resources", "notes"):
+        raw = reply.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("notes"), list):
+                note_containers.append(item["notes"])
+
+    while encoded_size(reply) > max_bytes:
+        best_idx = -1
+        best_ts = "\uffff"
+        for idx, notes_list in enumerate(note_containers):
+            if not notes_list:
+                continue
+            tail = notes_list[-1]
+            ts = str(tail.get("written_at") or "") if isinstance(tail, dict) else ""
+            if best_idx < 0 or ts < best_ts:
+                best_idx = idx
+                best_ts = ts
+        if best_idx < 0:
+            break
+        note_containers[best_idx].pop()
+
+    if encoded_size(reply) <= max_bytes:
+        return reply
+
+    # 2. Omit claims ending soonest first.
+    claim_containers: list[list[dict[str, Any]]] = []
+    this_req = reply.get("this_request")
+    if isinstance(this_req, dict) and isinstance(this_req.get("claims"), list):
+        claim_containers.append(this_req["claims"])
+    for key in ("requests", "resources", "conflicts"):
+        raw = reply.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("claims"), list):
+                claim_containers.append(item["claims"])
+
+    while encoded_size(reply) > max_bytes:
+        best_c_idx = -1
+        best_item_idx = -1
+        best_ends = "\uffff"
+        for c_idx, claims_list in enumerate(claim_containers):
+            for i_idx, claim_item in enumerate(claims_list):
+                ends = str(claim_item.get("ends_at") or "") if isinstance(claim_item, dict) else ""
+                if best_c_idx < 0 or ends < best_ends:
+                    best_c_idx = c_idx
+                    best_item_idx = i_idx
+                    best_ends = ends
+        if best_c_idx < 0:
+            break
+        claim_containers[best_c_idx].pop(best_item_idx)
+
+    if encoded_size(reply) <= max_bytes:
+        return reply
+
+    # 3. Last resort for shared_work.list: shorten the requests page and set next_offset.
+    req_list = reply.get("requests")
+    if isinstance(req_list, list):
+        while len(req_list) > 0 and encoded_size(reply) > max_bytes:
+            req_list.pop()
+            total = int(reply.get("total") or 0)
+            if offset + len(req_list) < total:
+                reply["next_offset"] = offset + len(req_list)
+    return reply
+
+
 def _wire_ts(raw: datetime | str) -> str:
     return format_timestamp(parse_utc(raw))
 
@@ -267,10 +357,10 @@ def detect_wait_loop(
         FROM {WORK_CLAIM_RESOURCES_TABLE} r
         JOIN {WORK_CLAIMS_TABLE} c
           ON c.team_id = r.team_id AND c.claim_id = r.claim_id
-        WHERE r.team_id = {p} AND c.state = {p} AND c.ends_at_utc > {p}
+        WHERE r.team_id = {p} AND r.state = {p} AND c.state = {p} AND c.ends_at_utc > {p}
         ORDER BY c.created_at_utc DESC, r.claim_id DESC
         """,
-        (team_id, ClaimState.ACTIVE.value, now_iso),
+        (team_id, ClaimState.ACTIVE.value, ClaimState.ACTIVE.value, now_iso),
     ).fetchall()
     claim_entries: list[tuple[str, str, str]] = [
         (str(r[0]), str(r[1] or ""), str(r[2])) for r in active_claim_res_rows
@@ -669,7 +759,20 @@ class SharedWorkOperations:
                 hand_on_for_task=False,
             )
             if not decision.allowed:
-                return _message_reply("not_allowed", decision.reason or "Access to that folder is not allowed.")
+                can_hand_on = (
+                    not decision.blocking_policy_ids
+                    and bool(decision.folder_id)
+                    and not is_person_folder(target_id)
+                    and access_service.may_hand_on_for_task(
+                        agent_principal,
+                        person_principal,
+                        TargetRefV1(kind=TargetKind.FOLDER, id=str(decision.folder_id)),
+                        level,
+                        caller.request_id,
+                    )
+                )
+                if not can_hand_on:
+                    return _message_reply("not_allowed", decision.reason or "Access to that folder is not allowed.")
         return None
 
     def _check_owned_record_access(
@@ -745,7 +848,18 @@ class SharedWorkOperations:
                 hand_on_for_task=False,
             )
             if not decision.allowed:
-                return _message_reply("not_allowed", decision.reason or "Access to that account tool is not allowed.")
+                can_hand_on = (
+                    not decision.blocking_policy_ids
+                    and access_service.may_hand_on_for_task(
+                        agent_principal,
+                        person_principal,
+                        TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+                        level,
+                        caller.request_id,
+                    )
+                )
+                if not can_hand_on:
+                    return _message_reply("not_allowed", decision.reason or "Access to that account tool is not allowed.")
         return None
 
     def _validate_resource_list(self, raw_resources: Any) -> tuple[Optional[list[str]], Optional[dict[str, Any]]]:
@@ -863,7 +977,7 @@ class SharedWorkOperations:
                        reason, created_at_utc, ends_by_utc, state, ended_why, granted_claim_id, ended_at_utc
                 FROM {WORK_WAITS_TABLE}
                 WHERE team_id = {p} AND request_id = {p} AND state = {p} AND ends_by_utc > {p}
-                ORDER BY seq ASC
+                ORDER BY seq DESC
                 """,
                 (self._team_id, caller.request_id, WaitState.WAITING.value, now_iso),
             ).fetchall()
@@ -1045,6 +1159,7 @@ class SharedWorkOperations:
         }
         if offset + len(requests_wire) < total:
             reply["next_offset"] = offset + len(requests_wire)
+        _trim_coordination_reply_to_budget(reply, offset=offset)
         return _validate_reply(_LIST_REPLY, reply)
 
     # -- shared_work.check -------------------------------------------------------------
@@ -1130,13 +1245,12 @@ class SharedWorkOperations:
                 can_wait_fn=_can_wait_for_key,
             )
 
-        return _validate_reply(
-            _CHECK_REPLY,
-            {
-                "outcome": "ok",
-                "resources": resources_wire,
-            },
-        )
+        reply: dict[str, Any] = {
+            "outcome": "ok",
+            "resources": resources_wire,
+        }
+        _trim_coordination_reply_to_budget(reply)
+        return _validate_reply(_CHECK_REPLY, reply)
 
     # -- shared_work.claim (CP5) -------------------------------------------------------
 
@@ -1267,13 +1381,13 @@ class SharedWorkOperations:
                         }
                         for key, overlaps, waiting_requests in conflicts_raw
                     ]
-                    raise _CommandRefusal(
-                        {
-                            "outcome": "claimed",
-                            "conflicts": conflicts_wire,
-                            "message": "One or more requested resources are already claimed or have waiting requests ahead.",
-                        }
-                    )
+                    refusal_payload: dict[str, Any] = {
+                        "outcome": "claimed",
+                        "conflicts": conflicts_wire,
+                        "message": "One or more requested resources are already claimed or have waiting requests ahead.",
+                    }
+                    _trim_coordination_reply_to_budget(refusal_payload)
+                    raise _CommandRefusal(refusal_payload)
 
                 claim_id = new_id("clm")
                 ends_at = now + CLAIM_INITIAL_DURATION
@@ -1322,14 +1436,13 @@ class SharedWorkOperations:
                     for key, notes, notes_total in raw_notes_per_key
                 ]
 
-                reply = _validate_reply(
-                    _CLAIM_REPLY,
-                    {
-                        "outcome": "ok",
-                        "claim": _claim_wire(claim),
-                        "notes": resource_notes_wire,
-                    },
-                )
+                claim_payload: dict[str, Any] = {
+                    "outcome": "ok",
+                    "claim": _claim_wire(claim),
+                    "notes": resource_notes_wire,
+                }
+                _trim_coordination_reply_to_budget(claim_payload)
+                reply = _validate_reply(_CLAIM_REPLY, claim_payload)
                 once.outcome.save(conn, dialect, reply)
                 conn.commit()
                 return reply
@@ -1429,9 +1542,9 @@ class SharedWorkOperations:
                     f"""
                     UPDATE {WORK_CLAIM_RESOURCES_TABLE}
                     SET ends_at_utc = {p}
-                    WHERE team_id = {p} AND claim_id = {p}
+                    WHERE team_id = {p} AND claim_id = {p} AND state = {p}
                     """,
-                    (new_ends_iso, self._team_id, claim_id),
+                    (new_ends_iso, self._team_id, claim_id, ClaimState.ACTIVE.value),
                 )
 
                 updated = ClaimRecord(
@@ -1616,6 +1729,17 @@ class SharedWorkOperations:
                     raise _CommandRefusal(_message_reply("request_closed", "This request has already ended."))
 
                 scope = person_scope_for_key(resource_key, caller.person_id)
+                if not record_exists_readonly(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    resource_key=resource_key,
+                    person_scope=scope,
+                    now=now,
+                ):
+                    raise _CommandRefusal(
+                        _message_reply("invalid_request", f"Record {resource_key} does not exist or has been removed.")
+                    )
                 count_row = conn.execute(
                     f"""
                     SELECT COUNT(*) FROM {RESOURCE_NOTES_TABLE}
@@ -1689,6 +1813,30 @@ class SharedWorkOperations:
             },
         }
 
+    def _load_root_trees_and_activity(
+        self,
+        root_ids: Sequence[str],
+    ) -> tuple[dict[str, RootTree], dict[str, Any]]:
+        """Read open custody trees and activity snapshots outside ``lock_team_coordination`` (F15)."""
+
+        unique_roots = sorted({str(r).strip() for r in root_ids if str(r or "").strip()})
+        trees_by_root: dict[str, RootTree] = {}
+        activities_by_root: dict[str, Any] = {}
+        if not unique_roots:
+            return trees_by_root, activities_by_root
+        custody_rows = self._custody.list_by_root_tasks(self._team_id, unique_roots, open_only=True)
+        grouped: dict[str, list[TeamTaskCustodyRecord]] = {}
+        for row in custody_rows:
+            grouped.setdefault(row.root_task_id, []).append(row)
+        for rid, rows_for_root in grouped.items():
+            root_row = next((r for r in rows_for_root if r.task_id == rid), None)
+            if root_row is None:
+                root_row = max(rows_for_root, key=lambda r: r.updated_at)
+            trees_by_root[rid] = RootTree(root_task_id=rid, root_row=root_row, rows=rows_for_root)
+        if self._activity is not None and trees_by_root:
+            activities_by_root = self._activity.read_roots(list(trees_by_root.values()))
+        return trees_by_root, activities_by_root
+
     def _is_request_waiting_for_person(
         self,
         conn: Any,
@@ -1697,6 +1845,7 @@ class SharedWorkOperations:
         request_id: str,
         root_task_id: str,
         now: datetime,
+        preloaded: Optional[tuple[dict[str, RootTree], dict[str, Any]]] = None,
     ) -> bool:
         """Whether ``request_id`` is currently in derived ``waiting_for_person`` state."""
 
@@ -1713,16 +1862,10 @@ class SharedWorkOperations:
         waiting_req_ids = {request_id} if waiting_row is not None else set()
 
         rid = root_task_id or request_id
-        custody_rows = self._custody.list_by_root_tasks(self._team_id, [rid], open_only=True)
-        trees_by_root: dict[str, RootTree] = {}
-        activities_by_root: dict[str, Any] = {}
-        if custody_rows:
-            root_row = next((r for r in custody_rows if r.task_id == rid), None)
-            if root_row is None:
-                root_row = max(custody_rows, key=lambda r: r.updated_at)
-            trees_by_root[rid] = RootTree(root_task_id=rid, root_row=root_row, rows=custody_rows)
-            if self._activity is not None:
-                activities_by_root = self._activity.read_roots([trees_by_root[rid]])
+        if preloaded is not None:
+            trees_by_root, activities_by_root = preloaded
+        else:
+            trees_by_root, activities_by_root = self._load_root_trees_and_activity([rid])
 
         return (
             self._derive_request_state(
@@ -1796,6 +1939,23 @@ class SharedWorkOperations:
                 refusal = self._check_resource_access(conn, dialect, caller, resource_key, level=AccessLevel.WRITE)
                 if refusal is not None:
                     raise _CommandRefusal(refusal)
+
+                # F15: Preload blocking holders' custody/activity outside lock_team_coordination.
+                scope_preview = person_scope_for_key(resource_key, caller.person_id)
+                pre_overlaps = find_overlapping_claims(
+                    conn,
+                    dialect,
+                    team_id=self._team_id,
+                    resource_key=resource_key,
+                    person_scope=scope_preview,
+                    now=now,
+                )
+                pre_root_ids = [
+                    oc.claim.root_task_id or oc.claim.request_id
+                    for oc in pre_overlaps
+                    if caller.person_id and oc.claim.person_id == caller.person_id and oc.claim.request_id != caller.request_id
+                ]
+                preloaded = self._load_root_trees_and_activity(pre_root_ids) if pre_root_ids else None
 
                 conn.begin_write()
                 lock_team_coordination(conn, dialect, self._team_id)
@@ -1913,7 +2073,16 @@ class SharedWorkOperations:
                     }
                     payload["holder_waiting_for_person"] = any(
                         self._is_request_waiting_for_person(
-                            conn, dialect, request_id=h_req, root_task_id=h_root, now=now
+                            conn,
+                            dialect,
+                            request_id=h_req,
+                            root_task_id=h_root,
+                            now=now,
+                            preloaded=(
+                                preloaded
+                                if (preloaded is not None and (h_root or h_req) in pre_root_ids)
+                                else None
+                            ),
                         )
                         for h_req, h_root in sorted(seen_holders)
                     )
@@ -1949,6 +2118,8 @@ class SharedWorkOperations:
         p = dialect.bind
 
         def attempt() -> dict[str, Any]:
+            # F15: Preload target request custody/activity outside lock_team_coordination.
+            preloaded_req = self._load_root_trees_and_activity([target_root_id])
             with self._repository.connect() as conn:
                 conn.begin_write()
                 lock_team_coordination(conn, dialect, self._team_id)
@@ -2036,7 +2207,12 @@ class SharedWorkOperations:
                 )
 
                 holder_waiting = self._is_request_waiting_for_person(
-                    conn, dialect, request_id=target_req_id, root_task_id=resolved_root, now=now
+                    conn,
+                    dialect,
+                    request_id=target_req_id,
+                    root_task_id=resolved_root,
+                    now=now,
+                    preloaded=preloaded_req if resolved_root == target_root_id else None,
                 )
                 reply = _validate_reply(
                     _WAIT_REPLY,
@@ -2107,6 +2283,58 @@ class SharedWorkOperations:
         request_waiters_reconciled = 0
         freed_resources: list[tuple[str, str]] = []
 
+        # F8/F15: Preload external custody and activity data OUTSIDE lock_team_coordination.
+        preloaded_req_targets: Optional[tuple[dict[str, RootTree], dict[str, Any]]] = None
+        preloaded_req_root_ids: set[str] = set()
+        terminal_claim_roots: set[str] = set()
+        wait_task_custody: dict[str, TeamTaskCustodyRecord] = {}
+
+        with self._repository.connect() as pre_conn:
+            due_req_rows = pre_conn.execute(
+                f"""
+                SELECT DISTINCT target_root_task_id, target_request_id
+                FROM {WORK_WAITS_TABLE}
+                WHERE team_id = {p} AND state = {p} AND target_type = 'request' AND ends_by_utc <= {p}
+                """,
+                (self._team_id, WaitState.WAITING.value, now_iso),
+            ).fetchall()
+            preloaded_req_root_ids = {
+                str(r[0] or r[1] or "").strip() for r in due_req_rows if str(r[0] or r[1] or "").strip()
+            }
+            startup_claim_roots: set[str] = set()
+            startup_wait_tasks: set[str] = set()
+            if reconcile_on_startup:
+                claim_root_rows = pre_conn.execute(
+                    f"""
+                    SELECT DISTINCT root_task_id, request_id FROM {WORK_CLAIMS_TABLE}
+                    WHERE team_id = {p} AND state = {p} AND ends_at_utc > {p}
+                    """,
+                    (self._team_id, ClaimState.ACTIVE.value, now_iso),
+                ).fetchall()
+                startup_claim_roots = {
+                    str(r[0] or r[1] or "").strip() for r in claim_root_rows if str(r[0] or r[1] or "").strip()
+                }
+                wait_task_rows = pre_conn.execute(
+                    f"""
+                    SELECT DISTINCT task_id FROM {WORK_WAITS_TABLE}
+                    WHERE team_id = {p} AND state = {p} AND ends_by_utc > {p}
+                    """,
+                    (self._team_id, WaitState.WAITING.value, now_iso),
+                ).fetchall()
+                startup_wait_tasks = {str(r[0]).strip() for r in wait_task_rows if str(r[0] or "").strip()}
+
+        if preloaded_req_root_ids:
+            preloaded_req_targets = self._load_root_trees_and_activity(sorted(preloaded_req_root_ids))
+        if reconcile_on_startup:
+            for root_id in sorted(startup_claim_roots):
+                rec = self._custody.get(self._team_id, root_id)
+                if rec is not None and rec.is_terminal:
+                    terminal_claim_roots.add(root_id)
+            for task_id in sorted(startup_wait_tasks):
+                rec = self._custody.get(self._team_id, task_id)
+                if rec is not None:
+                    wait_task_custody[task_id] = rec
+
         with self._repository.connect() as conn:
             conn.begin_write()
             lock_team_coordination(conn, dialect, self._team_id)
@@ -2123,8 +2351,8 @@ class SharedWorkOperations:
                 cid, ends_str = str(crow[0]), str(crow[1])
                 rrows = conn.execute(
                     f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} "
-                    f"WHERE team_id = {p} AND claim_id = {p}",
-                    (self._team_id, cid),
+                    f"WHERE team_id = {p} AND claim_id = {p} AND state = {p}",
+                    (self._team_id, cid, ClaimState.ACTIVE.value),
                 ).fetchall()
                 for rr in rrows:
                     freed_resources.append((str(rr[0]), str(rr[1])))
@@ -2176,10 +2404,20 @@ class SharedWorkOperations:
                         freed_resources.append((rkey, pscope))
                     still_val = "claimed"
                 else:
+                    target_rid = t_root or t_req
                     still_val = (
                         "waiting_for_person"
                         if self._is_request_waiting_for_person(
-                            conn, dialect, request_id=t_req or t_root, root_task_id=t_root or t_req, now=now
+                            conn,
+                            dialect,
+                            request_id=t_req or t_root,
+                            root_task_id=target_rid,
+                            now=now,
+                            preloaded=(
+                                preloaded_req_targets
+                                if (preloaded_req_targets is not None and target_rid in preloaded_req_root_ids)
+                                else None
+                            ),
                         )
                         else "running"
                     )
@@ -2199,8 +2437,129 @@ class SharedWorkOperations:
                 )
                 waits_expired += 1
 
-            # 3. Startup reconciliation: check ALL pending waits for already-closed target requests or eligible resources.
+            # 3. Startup reconciliation (§8, F8): end claims of closed/terminal requests, cancel waits of
+            #    closed requests or tasks no longer held by the waiting agent, end active record: claims/waits
+            #    whose record expired during downtime, wake waits on closed target requests, and run FIFO grants.
             if reconcile_on_startup:
+                # 3a. End orphaned active claims whose change_requests row is closed or root custody is terminal.
+                active_claims = conn.execute(
+                    f"""
+                    SELECT c.claim_id, c.request_id, c.root_task_id, cr.state
+                    FROM {WORK_CLAIMS_TABLE} c
+                    LEFT JOIN {CHANGE_REQUESTS_TABLE} cr
+                      ON cr.team_id = c.team_id AND cr.request_id = c.request_id
+                    WHERE c.team_id = {p} AND c.state = {p} AND c.ends_at_utc > {p}
+                    """,
+                    (self._team_id, ClaimState.ACTIVE.value, now_iso),
+                ).fetchall()
+                for crow in active_claims:
+                    cid, _c_req, c_root, cr_state = (
+                        str(crow[0]),
+                        str(crow[1]),
+                        str(crow[2] or crow[1]),
+                        str(crow[3]) if crow[3] is not None else None,
+                    )
+                    if (cr_state is not None and cr_state != RequestState.OPEN.value) or (
+                        c_root in terminal_claim_roots
+                    ):
+                        rrows = conn.execute(
+                            f"SELECT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE} "
+                            f"WHERE team_id = {p} AND claim_id = {p} AND state = {p}",
+                            (self._team_id, cid, ClaimState.ACTIVE.value),
+                        ).fetchall()
+                        for rr in rrows:
+                            freed_resources.append((str(rr[0]), str(rr[1])))
+                        conn.execute(
+                            f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} "
+                            f"WHERE team_id = {p} AND claim_id = {p}",
+                            (ClaimState.ENDED.value, now_iso, self._team_id, cid),
+                        )
+                        conn.execute(
+                            f"UPDATE {WORK_CLAIM_RESOURCES_TABLE} SET state = {p} "
+                            f"WHERE team_id = {p} AND claim_id = {p}",
+                            (ClaimState.ENDED.value, self._team_id, cid),
+                        )
+                        claims_expired += 1
+
+                # 3b. Cancel WAITING waits whose own request is closed or whose task is no longer held by wait.agent_id.
+                open_waits = conn.execute(
+                    f"""
+                    SELECT w.wait_id, w.task_id, w.agent_id, w.target_type, w.resource_key, w.person_scope, cr.state
+                    FROM {WORK_WAITS_TABLE} w
+                    LEFT JOIN {CHANGE_REQUESTS_TABLE} cr
+                      ON cr.team_id = w.team_id AND cr.request_id = w.request_id
+                    WHERE w.team_id = {p} AND w.state = {p} AND w.ends_by_utc > {p}
+                    ORDER BY w.seq ASC
+                    """,
+                    (self._team_id, WaitState.WAITING.value, now_iso),
+                ).fetchall()
+                for ow in open_waits:
+                    wid, w_task, w_agent, ttype, rkey, pscope = (
+                        str(ow[0]),
+                        str(ow[1]),
+                        str(ow[2]),
+                        str(ow[3]),
+                        str(ow[4]),
+                        str(ow[5]),
+                    )
+                    cr_state = str(ow[6]) if ow[6] is not None else None
+                    cust_rec = wait_task_custody.get(w_task)
+                    task_lost_holder = cust_rec is not None and (
+                        cust_rec.state != STATE_CLAIMED or cust_rec.holder_agent_id != w_agent
+                    )
+                    if (cr_state is not None and cr_state != RequestState.OPEN.value) or task_lost_holder:
+                        conn.execute(
+                            f"""
+                            UPDATE {WORK_WAITS_TABLE}
+                            SET state = {p}, ended_why = 'cancelled', ended_at_utc = {p}
+                            WHERE team_id = {p} AND wait_id = {p}
+                            """,
+                            (WaitState.ENDED.value, now_iso, self._team_id, wid),
+                        )
+                        if ttype == "resource" and rkey:
+                            freed_resources.append((rkey, pscope))
+
+                # 3c. End active record: claims/waits whose backing record disappeared or expired during downtime.
+                record_keys_to_check: set[tuple[str, str]] = set()
+                active_rec_claims = conn.execute(
+                    f"""
+                    SELECT DISTINCT resource_key, person_scope FROM {WORK_CLAIM_RESOURCES_TABLE}
+                    WHERE team_id = {p} AND state = {p} AND ends_at_utc > {p}
+                      AND resource_key LIKE 'record:%'
+                    """,
+                    (self._team_id, ClaimState.ACTIVE.value, now_iso),
+                ).fetchall()
+                for ar in active_rec_claims:
+                    record_keys_to_check.add((str(ar[0]), str(ar[1])))
+                active_rec_waits = conn.execute(
+                    f"""
+                    SELECT DISTINCT resource_key, person_scope FROM {WORK_WAITS_TABLE}
+                    WHERE team_id = {p} AND state = {p} AND target_type = 'resource' AND ends_by_utc > {p}
+                      AND resource_key LIKE 'record:%'
+                    """,
+                    (self._team_id, WaitState.WAITING.value, now_iso),
+                ).fetchall()
+                for aw in active_rec_waits:
+                    record_keys_to_check.add((str(aw[0]), str(aw[1])))
+                for rkey, pscope in sorted(record_keys_to_check):
+                    if not record_exists_readonly(
+                        conn,
+                        dialect,
+                        team_id=self._team_id,
+                        resource_key=rkey,
+                        person_scope=pscope,
+                        now=now,
+                    ):
+                        on_record_removed(
+                            conn,
+                            dialect,
+                            team_id=self._team_id,
+                            resource_key=rkey,
+                            person_scope=pscope,
+                            now=now,
+                        )
+
+                # 3d. Reconcile remaining WAITING target_type='request' waits whose target request is already closed.
                 req_waits = conn.execute(
                     f"""
                     SELECT w.wait_id, w.root_task_id, w.task_id, w.agent_id, w.target_root_task_id, w.target_request_id

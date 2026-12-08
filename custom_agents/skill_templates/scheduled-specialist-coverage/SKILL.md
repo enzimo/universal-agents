@@ -98,11 +98,13 @@ when creating recurring specialist work or repairing an orphaned occurrence.
   overrides for one job; use type or team defaults only for shared needs.
   Recheck saved eligibility, policy, readiness, and actual outcome before
   closing repair.
-- When a person has a preferred worker type for a kind of recurring work
-  (`schedule_kind`), use `manage_schedule_kind_defaults` (in
-  `fn:schedule_kind_defaults`) or pass `schedule_kind` and `remember=true` on
-  `create_scheduled_job`. If a saved default exists for `schedule_kind` and you
-  choose a different worker type, pass `override_reason` explaining why.
+- Team-wide `schedule_kind` defaults map a kind of recurring work to a default
+  worker type for the whole team. Only TeamLead working for a team administrator
+  can view or change them with `manage_schedule_kind_defaults` (in
+  `fn:schedule_kind_defaults`) or save one with `schedule_kind` and
+  `remember=true` on `create_scheduled_job` (workers cannot pass
+  `remember=true`). If a saved default exists for `schedule_kind` and you choose
+  a different worker type, you may pass `override_reason` to explain why.
   Setting or removing a default never grants tool access and never moves
   existing schedules.
 

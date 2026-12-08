@@ -44,7 +44,7 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # decide_steering + set_intent (fn:steering) in Phase 4 Step 5, and
     # record_task_assumption (fn:work_ledger) + decide_late_work + reassign_subtask_custody
     # (fn:custody) in Phase 4 Step 6, ask_about_change (fn:change_review) in Phase 4 Step 7,
-    # and shared_work (fn:shared_work) + manage_schedule_kind_defaults (fn:schedules) in Phase 4 Step 8.
+    # and shared_work (fn:shared_work) + manage_schedule_kind_defaults (fn:schedule_kind_defaults) in Phase 4 Step 8.
     assert len(ALL_PROVIDER_TOOLS) == 195
 
 

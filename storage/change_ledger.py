@@ -1317,15 +1317,17 @@ def check_live_claim_for_change(
     change: PlannedChange,
     now: datetime,
 ) -> None:
-    """Refuse a covered write with ``record_busy`` if another request holds a live claim (C01, C11, C15).
+    """Refuse a covered write with ``record_busy`` if another request holds a live claim (C01, C11, C15, F2).
 
-    Runs for every writer kind (including ``SYSTEM`` and ``checked=False``) and every change type
-    (including ``CREATE`` and ``APPEND``). Returns immediately when coordination tables are absent
+    Runs for agent/system/scheduled writers (including ``SYSTEM`` and ``checked=False``) and every
+    change type (including ``CREATE`` and ``APPEND``). Exempts ``ChangeWriterKind.PERSON`` so a
+    person's own direct controls (e.g. Objective pause/stop/resume/abandon/delete) are never
+    blocked by advisory agent claims. Returns immediately when coordination tables are absent
     and never imports heavy wire modules while holding a database write lock (C15). Never raises on
     unmappable keys: logs ``event=shared_work_key_unmappable`` and skips only the claim check.
     """
 
-    if not team_id:
+    if not team_id or writer.kind is ChangeWriterKind.PERSON:
         return
     from storage import coordination_repository as _coord
 

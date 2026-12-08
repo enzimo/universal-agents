@@ -1259,14 +1259,24 @@ def on_record_removed(
             )
             for crow in affected_claims:
                 cid = str(crow[0])
-                rem = conn.execute(
-                    f"SELECT 1 FROM {WORK_CLAIM_RESOURCES_TABLE} WHERE team_id = {p} AND claim_id = {p} AND state = {p} LIMIT 1",
+                rem_rows = conn.execute(
+                    f"""
+                    SELECT resource_key FROM {WORK_CLAIM_RESOURCES_TABLE}
+                    WHERE team_id = {p} AND claim_id = {p} AND state = {p}
+                    ORDER BY resource_key ASC
+                    """,
                     (tid, cid, ClaimState.ACTIVE.value),
-                ).fetchone()
-                if rem is None:
+                ).fetchall()
+                if not rem_rows:
                     conn.execute(
                         f"UPDATE {WORK_CLAIMS_TABLE} SET state = {p}, ended_at_utc = {p} WHERE team_id = {p} AND claim_id = {p} AND state = {p}",
                         (ClaimState.ENDED.value, now_iso, tid, cid, ClaimState.ACTIVE.value),
+                    )
+                else:
+                    remaining_keys = [str(r[0]) for r in rem_rows if r[0]]
+                    conn.execute(
+                        f"UPDATE {WORK_CLAIMS_TABLE} SET resources_json = {p} WHERE team_id = {p} AND claim_id = {p} AND state = {p}",
+                        (json.dumps(remaining_keys), tid, cid, ClaimState.ACTIVE.value),
                     )
         # 2. Mark active notes on this record removed.
         conn.execute(
@@ -1834,8 +1844,14 @@ def record_exists_readonly(
             return True
         obj_id = resource_key.removeprefix("record:objective:")
         row = conn.execute(
-            f"SELECT 1 FROM objectives WHERE objective_id = {p} LIMIT 1",
-            (obj_id,),
+            f"""
+            SELECT 1 FROM objectives
+            WHERE objective_id = {p}
+              AND status <> 'deleted'
+              AND (team_id IS NULL OR team_id = '' OR team_id = {p})
+            LIMIT 1
+            """,
+            (obj_id, team_id),
         ).fetchone()
         return row is not None
 
@@ -1881,7 +1897,7 @@ def record_exists_readonly(
                 redir = conn.execute(
                     f"""
                     SELECT 1 FROM knowledge_redirects
-                    WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND old_slug = {p}
+                    WHERE team_id = {p} AND space = {p} AND owner_person_id = {p} AND from_slug = {p}
                     LIMIT 1
                     """,
                     (team_id, space, person_scope, slug),
@@ -1890,7 +1906,7 @@ def record_exists_readonly(
                 redir = conn.execute(
                     f"""
                     SELECT 1 FROM knowledge_redirects
-                    WHERE team_id = {p} AND space = {p} AND old_slug = {p}
+                    WHERE team_id = {p} AND space = {p} AND from_slug = {p}
                     LIMIT 1
                     """,
                     (team_id, space, slug),
@@ -2047,6 +2063,30 @@ def grant_eligible_waits_tx(
         if still_row is None or str(still_row[0]) != WaitState.WAITING.value or str(still_row[1]) <= now_iso:
             continue
 
+        # F8/C10/C19: check record existence BEFORE live-claim short-circuit so an expired/removed
+        # record shadowed by an unexpired claim immediately ends both the claim and waits with
+        # record_removed instead of stranding them until claim expiry.
+        if w.resource_key.startswith("record:") and not record_exists_readonly(
+            conn,
+            dialect,
+            team_id=team_id,
+            resource_key=w.resource_key,
+            person_scope=w.person_scope,
+            now=now_dt,
+        ):
+            staged_removed = on_record_removed(
+                conn,
+                dialect,
+                team_id=team_id,
+                resource_key=w.resource_key,
+                person_scope=w.person_scope,
+                now=now_dt,
+            )
+            for item in staged_removed:
+                handled_wait_ids.add(item.wait_id)
+            handled_wait_ids.add(w.wait_id)
+            continue
+
         # 2026-11-06 holdback: ANY live overlapping claim (including w.request_id's own claim) blocks grant.
         live_claims = find_overlapping_claims(
             conn,
@@ -2069,37 +2109,6 @@ def grant_eligible_waits_tx(
             now=now_dt,
         )
         if any(other.request_id != w.request_id and other.seq < w.seq for other in overlapping_waits):
-            continue
-
-        # C10/C19: never grant a claim on a removed record.
-        if not record_exists_readonly(
-            conn,
-            dialect,
-            team_id=team_id,
-            resource_key=w.resource_key,
-            person_scope=w.person_scope,
-            now=now_dt,
-        ):
-            conn.execute(
-                f"""
-                UPDATE {WORK_WAITS_TABLE}
-                SET state = {p}, ended_why = 'record_removed', ended_at_utc = {p}
-                WHERE team_id = {p} AND wait_id = {p}
-                """,
-                (WaitState.ENDED.value, now_iso, team_id, w.wait_id),
-            )
-            _stage_pending_wait_end_tx(
-                conn,
-                dialect,
-                team_id=team_id,
-                wait_id=w.wait_id,
-                root_task_id=w.root_task_id,
-                task_id=w.task_id,
-                agent_id=w.agent_id,
-                ended={"why": "record_removed"},
-                now_iso=now_iso,
-            )
-            handled_wait_ids.add(w.wait_id)
             continue
 
         claim_id = new_id("clm")

@@ -9769,45 +9769,49 @@ frames, and adds zero-turn fixed-message reminders:
   cleanup (`storage.person_departure_repository`) and retention pruning (`storage.retention_rules`)
   clean up personal claims, waits, notes, and expired rows cleanly.
 - **Team services `shared_work.*` & durable `wait.ended` (`team_services.shared_work`, `team_services.wire_helpers`, `team_services.tasks`, `team_services.schedules`, `team_services.memory`, `team_services.custody`):**
-  `SharedWorkOperations` serves all eight frozen-wire `svc.team` operations (`shared_work.claim`,
-  `shared_work.renew`, `shared_work.release`, `shared_work.check`, `shared_work.note`,
-  `shared_work.wait`, `shared_work.unwait`, `shared_work.count`) with zero wire contract changes.
+  `SharedWorkOperations` serves all eight frozen-wire `svc.team` operations (`shared_work.count`,
+  `shared_work.list`, `shared_work.check`, `shared_work.claim`, `shared_work.extend`,
+  `shared_work.release`, `shared_work.note`, `shared_work.wait`) with zero wire contract changes.
   Privacy filtering (`coordination_seen_claim_wire`, `coordination_seen_note_wire`,
   `collect_check_resources_tx`) exposes holder titles/reasons only to `this_request`,
   `same_person`, or `team_maintenance` and hides other members' details behind `another_member`.
-  When claims release, expire, or are revoked by an operator/owner, FIFO waiters are granted
-  atomically and queued through `Protocol1DurableOutbox` onto `work.control.<agent>` as
-  `wait.ended` (`claim_granted`, `timed_out`, `record_removed`, `cancelled`, `task_ended`,
-  `claim_ended`, `waiter_ended`). Background reconciliation sweeps expired claims/waits,
-  missing/terminal targets, and unqueued `coordination_pending_wait_ends` rows across restarts.
-  `tasks.inventory.reply` includes live `claims` and `waiting_for` per task, and covered record
-  deletions/mutations propagate `ChangeRefusal.RECORD_BUSY` and `record_removed` wakes.
-- **Agent `shared_work` tool, waits, covered-write enrichment, Phase D `claims_seen`, and UI (`custom_tools.providers.shared_work`, `custom_agents.shared_work_runtime`, `custom_agents.shared_work_keys`, `custom_agents.shared_work_context`, `custom_agents.shared_work_text`, `custom_agents.record_busy_enrichment`, `custom_agents.protocol1_control_work`, `assistant_gateway.application.website_tasks`, `assistant_gateway.onboarding_web/assets/task_controls.js`):**
+  When claims release or expire, FIFO waiters are granted atomically and queued through
+  `Protocol1DurableOutbox` onto `work.control.<agent>` as `wait.ended` (`claim_granted`,
+  `request_ended`, `record_removed`, `limit_reached`). Background reconciliation sweeps expired
+  claims/waits, closed/terminal request claims, non-held task waits, expired backing records, and
+  unqueued `coordination_pending_wait_ends` rows across restarts. `tasks.inventory.reply` includes
+  live `claims` and `waiting_for` per task, and covered agent/scheduled/system record mutations
+  propagate `ChangeRefusal.RECORD_BUSY` (while exempting direct `ChangeWriterKind.PERSON` actions)
+  and `record_removed` wakes.
+- **Agent `shared_work` tool, waits, covered-write enrichment, Phase D `claims_seen`, and UI (`custom_tools.providers.shared_work`, `custom_agents.shared_work_runtime`, `custom_agents.shared_work_keys`, `custom_agents.shared_work_context`, `custom_agents.shared_work_text`, `custom_agents.record_busy_enrichment`, `custom_agents.protocol1_control_work`, `assistant_gateway.application.website_tasks`, `assistant_gateway/onboarding_web/assets/task_controls.js`):**
   Agents use `shared_work` (catalog tool `fn:shared_work`, read/write levels in
   `ua_definitions/access/tools/functions.yaml`) with trusted resource-key derivation
-  (`custom_agents.shared_work_keys`, never raw agent paths), durable `WaitReason.SHARED_WORK_WAIT`
-  waits that wake via `work.control.<agent>` even while an agent's work inbox is busy, prompt
-  context and periodic renewal reminders (`custom_agents.shared_work_context`), quoted external
-  text sanitization (`custom_agents.shared_work_text`), host-side `shared_work.check` enrichment
-  for `ChangeRefusal.RECORD_BUSY` across file/knowledge/memory/schedule/objective/heartbeat write
+  (`custom_agents.shared_work_keys`, never probing the filesystem before authorization), durable
+  `WaitReason.SHARED_WORK_WAIT` waits that wake via `work.control.<agent>` even while an agent's
+  work inbox is busy, prompt context and periodic renewal reminders
+  (`custom_agents.shared_work_context`), quoted external text sanitization
+  (`custom_agents.shared_work_text`), host-side `shared_work.check` enrichment for
+  `ChangeRefusal.RECORD_BUSY` across file/knowledge/memory/schedule/objective/heartbeat write
   tools (`custom_agents.record_busy_enrichment`), and Phase D pre-execution checks on `shell` and
   `python_env` (`check_writable_folder_claims`, pausing once with
   `reason_code=claims_in_writable_folders` until re-called with `claims_seen=true`). Settings ->
   Tasks and thread status cards (`assistant_gateway.application.website_tasks`,
-  `assistant_gateway.onboarding_web/assets/task_controls.js`, `chat_thread_list.mjs`) surface
-  live claims and waits and allow authorized owners/administrators to release claims or stop
-  waiting tasks.
+  `assistant_gateway/onboarding_web/assets/task_controls.js`, `chat_thread_list.mjs`) display live
+  claims and waits and allow authorized owners/administrators to stop or remove waiting tasks.
 - **Schedule kind defaults — Phase S (`storage.schedule_repository`, `custom_tools.providers.schedules`, `custom_agents.call_access_checks`, `assistant_gateway.application.schedule_management`, `team_transfer.schedules`):**
-  Per-person defaults mapping normalized `schedule_kind` keys to a configured worker type live in
+  Team-wide defaults mapping normalized `schedule_kind` keys to a configured worker type live in
   `schedule_kind_defaults` (exported/imported in `ScheduleTransferRecordV2` and
-  `data/schemas/team-transfer/section-contracts.json`). TeamLead manages them through
-  `manage_schedule_kind_defaults` (dedicated catalog tool `fn:schedule_kind_defaults` in
-  `team_lead_runtime`) or `create_scheduled_job(..., schedule_kind=..., remember=True)` (with
+  `data/schemas/team-transfer/section-contracts.json`). TeamLead manages them only when working for
+  a team administrator through `manage_schedule_kind_defaults` (dedicated catalog tool
+  `fn:schedule_kind_defaults` with `owner_scope: administrators` in `team_lead_runtime`) or
+  `create_scheduled_job(..., schedule_kind=..., remember=True)` (with
   `custom_agents.call_access_checks` bundling `fn:schedule_kind_defaults` into the same atomic
-  Cedar decision so refusals never spend a one-time `fn:schedules` grant), and overriding a saved
-  default requires `override_reason`. People manage their own defaults in Settings -> Schedules
-  (`assistant_gateway.application.schedule_management`, `SCHEDULE_KIND_DEFAULT_CHANGE_KIND`).
-  Changing or removing a default grants no tool access and never moves existing schedules.
+  Cedar decision so refusals never spend a one-time `fn:schedules` grant; workers always refuse
+  `remember=True`), and `override_reason` is optional (recording an explanation when picking a
+  different worker type than the saved default). Team administrators manage these team-wide
+  defaults in Settings -> Schedules (`assistant_gateway.application.schedule_management`,
+  `SCHEDULE_KIND_DEFAULT_CHANGE_KIND`). Changing or removing a default grants no tool access and
+  never moves existing schedules.
 - **Account setup deduplication — 11A.12, B11, CG-3 (`secure_tools.credential_dedupe`, `storage.gateway_state_repository`, `assistant_gateway.account_sharing`, `assistant_gateway.application.credential_workflow`, `custom_agents.work_ledger`, `custom_agents.protocol1_work`):**
   Concurrent credential-collection requests for the same canonical dedupe key
   (`credential_form_dedupe_key`) coalesce onto one active primary browser form while durable

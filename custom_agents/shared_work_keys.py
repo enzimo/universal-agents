@@ -170,6 +170,13 @@ def account_resource_key(tool_id: str, owner: str) -> str:
 
 
 def _validate_existing_file_key_semantics(key: str, *, agent: Any = None) -> str:
+    """Validate canonical ``file:...`` key syntax without probing the filesystem (F4).
+
+    Never calls ``Path.exists()`` or ``Path.is_dir()`` before Cedar folder authorization,
+    preventing cross-person/ungranted data-folder existence oracles and symlink following.
+    """
+
+    _ = agent
     raw_target = key.removeprefix("file:").rstrip("/")
     try:
         normalized = normalize_folder_id(raw_target)
@@ -178,27 +185,6 @@ def _validate_existing_file_key_semantics(key: str, *, agent: Any = None) -> str
     wants_folder = is_folder_key(key)
     if not wants_folder and _is_top_level_root_target(normalized):
         raise ValueError(f"Top-level folder key {key!r} must end with '/'.")
-
-    # When an agent workspace is available, check on-disk type consistency (file vs directory).
-    resolved_agent = agent if agent is not None else get_agent_ref()
-    if resolved_agent is not None:
-        try:
-            scope = current_workspace_scope(resolved_agent)
-            real_workspaces = Path(os.path.realpath(scope.workspaces_dir))
-            data_folders = lazy_data_folders(resolved_agent)() if normalized.startswith("data/") else ()
-            roots = FolderRoots(real_workspaces, data_folders)
-            root_path, parts = roots.root_and_parts(normalized)
-            candidate = root_path.joinpath(*parts)
-            on_disk_dir = _existing_on_disk_is_dir(candidate)
-            if wants_folder and on_disk_dir is False:
-                raise ValueError(f"Resource key {key!r} names an existing file with a trailing '/'.")
-            if not wants_folder and on_disk_dir is True:
-                raise ValueError(f"Resource key {key!r} names an existing folder without a trailing '/'.")
-        except ValueError:
-            raise
-        except Exception:
-            # Unconfigured workspace or unregistered data folder: let team_services access checks decide.
-            pass
     return key
 
 

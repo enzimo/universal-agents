@@ -1862,3 +1862,219 @@ def test_cp3_person_departure_and_retention_postgres() -> None:
     _seed_retention_and_verify(settings, POSTGRES)
 
 
+def test_pr298_f1_f2_f3_f6_f7_storage_regressions(tmp_path: Path) -> None:
+    """PR #298 regressions: F1 (from_slug), F2 (PERSON writer exempt from record_busy),
+    F3 (deleted objectives excluded), F6 (multi-resource resources_json), F7 (archive knowledge page)."""
+
+    from custom_messages.records.objectives import ObjectiveRecord
+    from knowledge_base.records import KnowledgeActor, PageChange, PageDraft, PageKey, PageMerge
+    from knowledge_base.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
+    from storage.coordination_repository import (
+        claim_record_from_row,
+        grant_eligible_waits_tx,
+        record_exists_readonly,
+    )
+    from storage.knowledge_repository import create_knowledge_repository
+    from storage.objective_changes import ObjectiveWriter
+    from storage.objective_repository import create_objective_repository
+
+    def _pc(
+        key: PageKey,
+        actor: KnowledgeActor,
+        page_draft: PageDraft,
+        *,
+        base_revision: int = 0,
+        status: PageStatus = PageStatus.ACTIVE,
+        kind: ChangeKind | None = None,
+    ) -> PageChange:
+        return PageChange(
+            key=key,
+            base_revision=base_revision,
+            draft=page_draft,
+            status=status,
+            change_kind=kind or (ChangeKind.CREATE if base_revision == 0 else ChangeKind.EDIT),
+            change_summary="test",
+            actor=actor,
+            link_targets=(),
+            fingerprint=f"fp_{key.slug}_{base_revision}_{status.value}",
+        )
+
+    settings = _sqlite_settings(tmp_path / "pr298_store.db")
+    coord = create_coordination_repository(settings)
+    kb = create_knowledge_repository(settings)
+    objs = create_objective_repository(settings)
+
+    actor_a = KnowledgeActor(
+        kind=ActorKind.AGENT,
+        actor_id="ag_a",
+        team_id=TEAM,
+        work_person_id=ALICE,
+        request_id="req_a",
+        work_id="req_a",
+    )
+    draft = PageDraft(title="Guide", page_type="guide", summary="s", tags=("t",), body="Hello world")
+    src_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="old-slug", owner_person_id="")
+    dst_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="new-slug", owner_person_id="")
+    arch_key = PageKey(team_id=TEAM, space=KnowledgeSpace.TEAM, slug="arch-slug", owner_person_id="")
+
+    src_page = kb.apply_page_change(_pc(src_key, actor_a, draft), limits=None, now=NOW)
+    dst_page = kb.apply_page_change(_pc(dst_key, actor_a, draft), limits=None, now=NOW)
+    arch_page = kb.apply_page_change(_pc(arch_key, actor_a, draft), limits=None, now=NOW)
+    kb.merge_pages(
+        PageMerge(
+            source=_pc(src_key, actor_a, draft, base_revision=src_page.revision, status=PageStatus.ARCHIVED, kind=ChangeKind.MERGE),
+            target=_pc(dst_key, actor_a, draft, base_revision=dst_page.revision, kind=ChangeKind.MERGE),
+            refuse_frozen=False,
+        ),
+        now=NOW,
+    )
+
+    # F1: knowledge_redirects uses from_slug (not old_slug): brand-new slug returns True, merged slug returns False.
+    with coord.connect() as conn:
+        assert (
+            record_exists_readonly(
+                conn, SQLITE, team_id=TEAM, resource_key="record:knowledge_page:team:brand-new", person_scope="", now=NOW
+            )
+            is True
+        )
+        assert (
+            record_exists_readonly(
+                conn, SQLITE, team_id=TEAM, resource_key="record:knowledge_page:team:old-slug", person_scope="", now=NOW
+            )
+            is False
+        )
+
+    # F7: archiving a knowledge page calls on_record_removed, ending active claims and waits immediately.
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_arch", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="editing arch",
+            resources=["record:knowledge_page:team:arch-slug"],
+            created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_arch", request_id="req_b", root_task_id="root_b",
+            task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
+            resource_key="record:knowledge_page:team:arch-slug", reason="waiting arch",
+            created_at=NOW, ends_by=NOW + timedelta(minutes=30),
+        )
+        conn.commit()
+    kb.apply_page_change(
+        _pc(arch_key, actor_a, draft, base_revision=arch_page.revision, status=PageStatus.ARCHIVED),
+        limits=None,
+        now=NOW,
+    )
+    with coord.connect() as conn:
+        assert (
+            record_exists_readonly(
+                conn, SQLITE, team_id=TEAM, resource_key="record:knowledge_page:team:arch-slug", person_scope="", now=NOW
+            )
+            is False
+        )
+        clm_state = conn.execute(
+            f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?", (TEAM, "clm_arch")
+        ).fetchone()
+        assert clm_state is not None and str(clm_state[0]) == "ended"
+        pending = list_pending_wait_ends(conn, SQLITE, team_id=TEAM)
+        assert any(p.wait_id == "wait_arch" and p.ended == {"why": "record_removed"} for p in pending)
+
+    # F2 + F3: Person can pause and delete an Objective claimed by an agent; deleted Objective is not live.
+    live_now = datetime.now(timezone.utc)
+    obj_rec = ObjectiveRecord(
+        objective_id="obj_f2_f3",
+        owner_agent_id="lead_1",
+        title="Quarterly plan",
+        desired_outcome="Ship Q1",
+        why="test",
+        horizon="finite",
+        created_at=live_now.isoformat(),
+        updated_at=live_now.isoformat(),
+    )
+    ow_a = ObjectiveWriter(team_id=TEAM, writer=work_writer(person_id=ALICE, request_id="req_a", checked=True))
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_a", person_id=ALICE, now=live_now, root_task_id="root_a")
+        conn.commit()
+    objs.insert_objective(obj_rec, writer=ow_a)
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_obj_f2", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="updating objective",
+            resources=["record:objective:obj_f2_f3"],
+            created_at=live_now, ends_at=live_now + timedelta(minutes=15),
+        )
+        conn.commit()
+    # F2: ChangeWriterKind.PERSON succeeds even while agent holds live claim!
+    person_writer = ObjectiveWriter.person(TEAM, ALICE)
+
+    def _pause_obj(o: ObjectiveRecord) -> bool:
+        o.status = ObjectiveStatus.PAUSED
+        o.updated_at = (live_now + timedelta(seconds=1)).isoformat()
+        return True
+
+    def _delete_obj(o: ObjectiveRecord) -> bool:
+        o.status = ObjectiveStatus.DELETED
+        o.deleted_at = (live_now + timedelta(seconds=2)).isoformat()
+        o.updated_at = (live_now + timedelta(seconds=2)).isoformat()
+        return True
+
+    paused = objs.change_objective("obj_f2_f3", change=_pause_obj, owner_agent_id="lead_1", writer=person_writer)
+    assert paused is not None and paused.status is ObjectiveStatus.PAUSED
+    deleted = objs.change_objective("obj_f2_f3", change=_delete_obj, owner_agent_id="lead_1", writer=person_writer)
+    assert deleted is not None and deleted.status is ObjectiveStatus.DELETED
+
+    # F3: record_exists_readonly returns False for status='deleted' Objectives, and waits end record_removed!
+    with coord.connect() as conn:
+        assert (
+            record_exists_readonly(
+                conn, SQLITE, team_id=TEAM, resource_key="record:objective:obj_f2_f3", person_scope="", now=live_now
+            )
+            is False
+        )
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_del_obj", request_id="req_b", root_task_id="root_b",
+            task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
+            resource_key="record:objective:obj_f2_f3", reason="waiting deleted obj",
+            created_at=live_now, ends_by=live_now + timedelta(minutes=30),
+        )
+        grants = grant_eligible_waits_tx(
+            conn, SQLITE, team_id=TEAM, freed_resources=[("record:objective:obj_f2_f3", "")], now=live_now
+        )
+        conn.commit()
+        assert grants == []
+        pending = list_pending_wait_ends(conn, SQLITE, team_id=TEAM)
+        assert any(p.wait_id == "wait_del_obj" and p.ended == {"why": "record_removed"} for p in pending)
+
+    # F6: partial on_record_removed on multi-resource claim updates work_claims.resources_json!
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_multi_f6", request_id="req_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="two schedules",
+            resources=["record:schedule:s1", "record:schedule:s2"],
+            created_at=NOW, ends_at=NOW + timedelta(minutes=15),
+        )
+        on_record_removed(conn, SQLITE, team_id=TEAM, resource_key="record:schedule:s1", person_scope="", now=NOW)
+        row = conn.execute(
+            f"""
+            SELECT team_id, claim_id, request_id, root_task_id, person_id, agent_id, task_id,
+                   reason, resources_json, created_at_utc, ends_at_utc, extensions_used, state, ended_at_utc
+            FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?
+            """,
+            (TEAM, "clm_multi_f6"),
+        ).fetchone()
+        conn.commit()
+    assert row is not None
+    updated_claim = claim_record_from_row(row)
+    assert updated_claim.state is ClaimState.ACTIVE
+    assert updated_claim.resources == ("record:schedule:s2",)
+
+
+

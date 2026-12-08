@@ -484,7 +484,8 @@ def test_cp4_count_and_list_with_derived_states_and_pagination(tmp_path: Path) -
     assert page1["this_request"]["claims_total"] == 2
     assert [c["claim_id"] for c in page1["this_request"]["claims"]] == ["clm_a2", "clm_a1"]
     assert page1["this_request"]["waits_total"] == 2
-    assert page1["this_request"]["waits"][1]["on"] == {
+    # F15: this_request.waits is newest-first (ORDER BY seq DESC).
+    assert page1["this_request"]["waits"][0]["on"] == {
         "type": "request",
         "root_task_id": "root_r2",
         "title": "Hourly digest",
@@ -3795,5 +3796,256 @@ async def test_c43_subtask_completion_keeps_request_claim_and_terminal_holder_ca
     assert b2_after is not None and str(b2_after[0]) == "released"
     assert c_wait is not None and str(c_wait[0]) == "granted" and str(c_wait[1]) == "claim_granted"
     assert str(c_wait[2]) != ""
+
+
+def test_pr298_f6_f8_f9_f12_f15_service_regressions(tmp_path: Path) -> None:
+    """PR #298 regressions: F6 (detect_wait_loop ignores ended resource), F8 (startup reconciliation),
+    F9 (shared_work.note refuses removed record), F12 (may_hand_on_for_task for workers),
+    F15 (reply trimming + newest-first this_request.waits)."""
+
+    from custom_messages.enums import ObjectiveStatus
+    from custom_messages.records.objectives import ObjectiveRecord
+    from storage.change_ledger import RequestState, close_request, open_request
+    from storage.coordination_repository import (
+        WORK_CLAIMS_TABLE,
+        WORK_WAITS_TABLE,
+        insert_claim_tx,
+        insert_wait_tx,
+        lock_team_coordination,
+        on_record_removed,
+    )
+    from storage.objective_changes import ObjectiveWriter
+    from storage.objective_repository import create_objective_repository
+    from team_services.people import RootTaskCaller
+    from team_services.shared_work import _trim_coordination_reply_to_budget, detect_wait_loop
+
+    st = _settings(tmp_path, "pr298_svc.db")
+    coord = create_coordination_repository(st)
+    custody = TeamCustodyRepository(st)
+    people = _people()
+    objs = create_objective_repository(st)
+
+    def clock() -> datetime:
+        return NOW
+
+    ops = SharedWorkOperations(coord, people, custody, clock=clock)
+
+    _claim_custody_task(custody, task_id="task_a", root_task_id="root_a", holder_agent_id="ag_a", person_ref=ALICE_REF)
+    _claim_custody_task(custody, task_id="task_b", root_task_id="root_b", holder_agent_id="ag_b", person_ref=ALICE_REF)
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="root_a", person_id=ALICE, now=clock())
+        open_request(conn, SQLITE, team_id=TEAM, request_id="root_b", person_id=ALICE, now=clock())
+        conn.commit()
+
+    # F6: partial on_record_removed on multi-resource claim must NOT cause phantom detect_wait_loop!
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_f6_a", request_id="root_a", root_task_id="root_a",
+            person_id=ALICE, agent_id="ag_a", task_id="task_a", reason="two",
+            resources=["record:schedule:f6_s1", "record:schedule:f6_s2"],
+            created_at=clock(), ends_at=clock() + timedelta(minutes=15),
+        )
+        on_record_removed(conn, SQLITE, team_id=TEAM, resource_key="record:schedule:f6_s1", person_scope="", now=clock())
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_f6_b", request_id="root_b", root_task_id="root_b",
+            person_id=ALICE, agent_id="ag_b", task_id="task_b", reason="s3",
+            resources=["record:schedule:f6_s3"],
+            created_at=clock(), ends_at=clock() + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_f6_b", request_id="root_b", root_task_id="root_b",
+            task_id="task_b", person_id=ALICE, agent_id="ag_b", target_type="resource",
+            resource_key="record:schedule:f6_s1", reason="waiting s1",
+            created_at=clock(), ends_by=clock() + timedelta(minutes=30),
+        )
+        would_loop, held = detect_wait_loop(
+            conn, SQLITE, team_id=TEAM, waiting_request_id="root_a", blockers={"root_b"}, now=clock()
+        )
+        conn.commit()
+    assert would_loop is False and held == []
+
+    # F9: shared_work.note refuses a deleted Objective with invalid_request!
+    objs.insert_objective(
+        ObjectiveRecord(
+            objective_id="obj_f9",
+            owner_agent_id="lead_1",
+            title="F9 Obj",
+            desired_outcome="Goal",
+            why="test",
+            horizon="finite",
+            created_at=clock().isoformat(),
+            updated_at=clock().isoformat(),
+        ),
+        writer=ObjectiveWriter.person(TEAM, ALICE),
+    )
+
+    def _del_f9(o: ObjectiveRecord) -> bool:
+        o.status = ObjectiveStatus.DELETED
+        o.deleted_at = clock().isoformat()
+        o.updated_at = (clock() + timedelta(seconds=1)).isoformat()
+        return True
+
+    objs.change_objective("obj_f9", change=_del_f9, owner_agent_id="lead_1", writer=ObjectiveWriter.person(TEAM, ALICE))
+    note_refused = ops.answer(
+        _make_verified(
+            kind="shared_work.note",
+            body={
+                "request_id": "cmd_note_f9",
+                "task_id": "task_a",
+                "resource": "record:objective:obj_f9",
+                "text": "Should be refused",
+            },
+            agent_id="ag_a",
+            root_task_id="root_a",
+            request_id="root_a",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert note_refused["outcome"] == "invalid_request"
+
+    # F15: this_request.waits is newest-first (ORDER BY seq DESC) & reply budget trimmer trims notes then claims.
+    with coord.connect() as conn:
+        conn.begin_write()
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_f15_old", request_id="root_a", root_task_id="root_a",
+            task_id="task_a", person_id=ALICE, agent_id="ag_a", target_type="resource",
+            resource_key="file:team/a1/", reason="older",
+            created_at=clock(), ends_by=clock() + timedelta(minutes=30),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_f15_new", request_id="root_a", root_task_id="root_a",
+            task_id="task_a", person_id=ALICE, agent_id="ag_a", target_type="resource",
+            resource_key="file:team/a2/", reason="newer",
+            created_at=clock() + timedelta(seconds=5), ends_by=clock() + timedelta(minutes=30),
+        )
+        conn.commit()
+    lst = ops.answer(
+        _make_verified(
+            kind="shared_work.list",
+            body={"task_id": "task_a"},
+            agent_id="ag_a",
+            root_task_id="root_a",
+            request_id="root_a",
+            person_ref=ALICE_REF,
+        )
+    )
+    assert lst["outcome"] == "ok"
+    assert [w["wait_id"] for w in lst["this_request"]["waits"][:2]] == ["wait_f15_new", "wait_f15_old"]
+
+    big_reply: dict[str, Any] = {
+        "outcome": "ok",
+        "resources": [
+            {
+                "resource": "file:team/big/",
+                "claims": [
+                    {"claim_id": "c_late", "ends_at": "2026-12-08T12:30:00.000Z"},
+                    {"claim_id": "c_soon", "ends_at": "2026-12-08T12:05:00.000Z"},
+                ],
+                "claims_total": 2,
+                "notes": [
+                    {"note_id": "n_new", "written_at": "2026-12-08T12:02:00.000Z", "text": "x" * 200},
+                    {"note_id": "n_old", "written_at": "2026-12-08T12:01:00.000Z", "text": "y" * 200},
+                ],
+                "notes_total": 2,
+                "can_wait": True,
+            }
+        ],
+    }
+    _trim_coordination_reply_to_budget(big_reply, max_bytes=420)
+    res_list = big_reply["resources"]
+    assert len(res_list) == 1  # Never drops requested resource!
+    assert res_list[0]["notes_total"] == 2
+    assert res_list[0]["claims_total"] == 2
+    assert len(res_list[0]["notes"]) < 2  # Oldest note dropped first!
+
+    # F8: startup reconciliation ends orphaned claims of closed change_requests and cancels waits of closed requests!
+    with coord.connect() as conn:
+        conn.begin_write()
+        open_request(conn, SQLITE, team_id=TEAM, request_id="req_closed_f8", person_id=ALICE, now=clock())
+        close_request(conn, SQLITE, team_id=TEAM, request_id="req_closed_f8", person_id=ALICE, state=RequestState.ENDED, now=clock())
+        lock_team_coordination(conn, SQLITE, TEAM)
+        insert_claim_tx(
+            conn, SQLITE, team_id=TEAM, claim_id="clm_orphan_f8", request_id="req_closed_f8",
+            root_task_id="req_closed_f8", person_id=ALICE, agent_id="ag_dead", task_id="task_dead",
+            reason="orphaned", resources=["file:team/orphan/"],
+            created_at=clock(), ends_at=clock() + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn, SQLITE, team_id=TEAM, wait_id="wait_orphan_f8", request_id="req_closed_f8",
+            root_task_id="req_closed_f8", task_id="task_dead", person_id=ALICE, agent_id="ag_dead",
+            target_type="resource", resource_key="file:team/other/", reason="orphaned wait",
+            created_at=clock(), ends_by=clock() + timedelta(minutes=30),
+        )
+        conn.commit()
+    ops._sweep_due_sync(reconcile_on_startup=True)
+    with coord.connect() as conn:
+        clm_row = conn.execute(
+            f"SELECT state FROM {WORK_CLAIMS_TABLE} WHERE team_id = ? AND claim_id = ?", (TEAM, "clm_orphan_f8")
+        ).fetchone()
+        wait_row = conn.execute(
+            f"SELECT state, ended_why FROM {WORK_WAITS_TABLE} WHERE team_id = ? AND wait_id = ?", (TEAM, "wait_orphan_f8")
+        ).fetchone()
+    assert clm_row is not None and str(clm_row[0]) == "ended"
+    assert wait_row is not None and str(wait_row[0]) == "ended" and str(wait_row[1]) == "cancelled"
+
+    # F12: delegated worker with lead-delegable access passes _check_folder_key_access and _check_account_key_access
+    # via read-only may_hand_on_for_task before its first real tool call!
+    from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel, TargetKind
+
+    hand_on_calls: list[tuple[TargetKind, str, AccessLevel]] = []
+
+    class _FakeAccessService:
+        def agent_role_of(self, _agent_type: str) -> str:
+            return "worker"
+
+        def decide_folder(self, *, target_id: str, is_file: bool, level: AccessLevel, **_kw: Any) -> AccessDecisionV1:
+            return AccessDecisionV1(
+                allowed=False,
+                tool_id="fn:files",
+                operation=f"{'file' if is_file else 'folder'}.{level.value}",
+                level=level,
+                folder_id=target_id,
+                reason="no task grant yet",
+            )
+
+        def decide(self, *, resolution: Any, **_kw: Any) -> AccessDecisionV1:
+            return AccessDecisionV1(
+                allowed=False,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+                level=resolution.level,
+                reason="no task grant yet",
+            )
+
+        def may_hand_on_for_task(
+            self, _agent: Any, _person: Any, target: Any, level: AccessLevel, _task_id: Any
+        ) -> bool:
+            hand_on_calls.append((target.kind, target.id, level))
+            return True
+
+    ops_f12 = SharedWorkOperations(
+        coord, people, custody, access_service_fn=lambda: _FakeAccessService(), clock=clock  # type: ignore[arg-type,return-value]
+    )
+    worker_caller = RootTaskCaller(
+        agent_id="ag_b",
+        agent_type="ResearchWorker",
+        task_id="task_b",
+        root_task_id="root_b",
+        request_id="root_b",
+        person_id=ALICE,
+        person_ref=ALICE_REF,
+        schedule_id=None,
+        person=None,
+        decision_roles=("member",),
+    )
+    assert ops_f12._check_folder_key_access(worker_caller, "file:data/finance/", level=AccessLevel.WRITE) is None
+    assert ops_f12._check_account_key_access(worker_caller, "account:http:gmail:team", level=AccessLevel.WRITE) is None
+    assert (TargetKind.FOLDER, "data/finance", AccessLevel.WRITE) in hand_on_calls
+    assert (TargetKind.TOOL, "http:gmail", AccessLevel.WRITE) in hand_on_calls
+
 
 

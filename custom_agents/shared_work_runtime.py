@@ -53,7 +53,7 @@ from custom_agents.shared_work_text import (
     SHARED_WORK_WAIT_KIND,
     SHARED_WORK_WAIT_RESPONSE_KIND,
     SHARED_WORK_WAIT_STARTED_EVENT,
-    quote_external_text,
+    sanitize_seen_note,
 )
 from custom_agents.task_authority import (
     extract_authority_token_from_meta,
@@ -336,6 +336,20 @@ def format_wait_ended_tool_result(
         if other_root:
             payload["other_root_task_id"] = other_root
         payload["message"] = "The other request you waited on has ended."
+    elif why == "limit_reached":
+        still = str(ended.get("still") or "").strip()
+        if still:
+            payload["still"] = still
+        if still == "waiting_for_person":
+            payload["message"] = (
+                "The wait reached its time limit; the other request is still waiting for a person."
+            )
+        elif still == "running":
+            payload["message"] = "The wait reached its time limit; the other request is still running."
+        elif still == "claimed":
+            payload["message"] = "The wait reached its time limit; the resource is still claimed."
+        else:
+            payload["message"] = "The wait reached its time limit without becoming free."
     elif why == "timed_out":
         if response.get("handed_on"):
             payload["message"] = (
@@ -353,20 +367,20 @@ def format_wait_ended_tool_result(
     else:
         payload["message"] = f"The shared-work wait ended ({why})."
 
-    # Quote any notes returned alongside a granted claim if present.
+    # Quote any notes returned alongside a granted claim via the single shared sanitizer (§7.5, F11).
     notes = ended.get("notes")
     if isinstance(notes, list) and notes:
         quoted_notes = []
         any_quoted = False
         for item in notes:
             if isinstance(item, Mapping):
-                copy = dict(item)
-                if copy.get("whose") in ("same_person", "team_maintenance") and "text" in copy:
-                    copy["text"] = quote_external_text(copy["text"])
-                    any_quoted = True
-                quoted_notes.append(copy)
+                sanitized, item_quoted = sanitize_seen_note(item, from_other_request=False)
+                quoted_notes.append(sanitized)
+                any_quoted = any_quoted or item_quoted
         if quoted_notes:
             payload["notes"] = quoted_notes
+        if ended.get("notes_total") is not None:
+            payload["notes_total"] = ended.get("notes_total")
         if any_quoted:
             payload["external_text_notice"] = EXTERNAL_TEXT_NOTICE
     shared_work_ctx = str(response.get("shared_work_context") or "").strip()
@@ -413,6 +427,17 @@ def format_wait_ended_resume_note(
         return (
             f"Shared-work wait {wait_id} ({target_desc}) ended: request {other_root} finished. "
             "Continue your work."
+        )
+    if why == "limit_reached":
+        still = str(ended.get("still") or "").strip()
+        still_note = {
+            "waiting_for_person": " (the other request is still waiting for a person)",
+            "running": " (the other request is still running)",
+            "claimed": " (the resource is still claimed)",
+        }.get(still, "")
+        return (
+            f"Shared-work wait {wait_id} ({target_desc}) reached its time limit{still_note}. "
+            "Re-check current claims before deciding whether to retry, wait again, or inform the person."
         )
     if why == "timed_out":
         suffix = " (local end-time fallback)" if fallback else ""
