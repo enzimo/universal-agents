@@ -9810,18 +9810,23 @@ frames, and adds zero-turn fixed-message reminders:
   Changing or removing a default grants no tool access and never moves existing schedules.
 - **Account setup deduplication — 11A.12, B11, CG-3 (`secure_tools.credential_dedupe`, `storage.gateway_state_repository`, `assistant_gateway.account_sharing`, `assistant_gateway.application.credential_workflow`, `custom_agents.work_ledger`, `custom_agents.protocol1_work`):**
   Concurrent credential-collection requests for the same canonical dedupe key
-  (`credential_form_dedupe_key`: personal by default, promoted to team-shared scope only by
-  trusted gateway catalog + `TeamAccountSharing` lookup via
-  `is_team_shared_credential_for_team`, never by lead-supplied hints, and never for
-  `SIGN_IN_TOOLS`) coalesce onto one active primary browser form while durable secondary rows in
-  `gateway_credential_waiters` wait on the primary collection across gateway restarts. When the
-  primary finishes, same-person waiters receive the stored outcome, different-person team waiters
-  receive a scrubbed stored outcome (omitting the primary's `broker_session_id` and restricting
-  metadata), and all non-stored outcomes (decline, expiry, cancel, error) settle waiters as
-  `credential_unavailable`. On the lead side, `WorkLedger` records display-only pending
-  credential-form waits with bounded deadlines (`DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS`), closed
-  on `credential.form.result` or outbox expiry (`_fail_expired_credential_form_request`), without
-  blocking independent requests or changing wire contracts.
+  (`credential_form_dedupe_key`) coalesce onto one active primary browser form while durable
+  secondary rows in `gateway_credential_waiters` wait on the primary collection across gateway
+  restarts. Dedupe scope always matches the opened broker form's storage scope: because
+  `credential.form.request` forms store at user scope (`CredentialOwnerScope.user`, carrying no
+  `owner_scope_kind="team"`), `GatewayCredentialWorkflow` deduplicates strictly per
+  `(person_id, credential_key)` on that path so another person is never attached to a personal
+  form or falsely told a credential was stored; team-wide scope requires both an
+  `owner_scope_kind="team"` broker form and the trusted gateway catalog + `TeamAccountSharing`
+  check (`is_team_shared_credential_for_team`, never lead-supplied hints and never
+  `SIGN_IN_TOOLS`). When the primary finishes, same-person waiters receive the stored outcome,
+  different-person team waiters receive a scrubbed stored outcome (omitting the primary's
+  `broker_session_id` and restricting metadata), and all non-stored outcomes (decline, expiry,
+  cancel, error) settle waiters as `credential_unavailable`. On the lead side, `WorkLedger`
+  records display-only pending credential-form waits with bounded deadlines
+  (`DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS`), closed on `credential.form.result` or outbox expiry
+  (`_fail_expired_credential_form_request`), without blocking independent requests or changing
+  wire contracts.
 - **Verification:** `tests/test_phase4_shared_work_store.py` (A1, SQLite + PostgreSQL 19),
   `tests/test_phase4_shared_work_service.py` (A2), `tests/test_phase4_shared_work_agent.py` (A3),
   `tests/test_website_tasks.py`, `tests/task_controls.test.mjs`, `tests/chat_thread_list.test.mjs`,

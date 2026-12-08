@@ -27,6 +27,8 @@ which tell a task waiting on the same setup when the person finished it.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, get_args
@@ -197,6 +199,7 @@ class GatewayCredentialWorkflow:
         self._settled_waiters: set[str] = set()
         self._waiter_settle_lock = asyncio.Lock()
         self._dedupe_locks: dict[str, asyncio.Lock] = {}
+        self._dedupe_lock_refs: dict[str, int] = {}
         self._is_team_shared_credential = is_team_shared_credential
         self._kept_results_wait_for_records = kept_results_wait_for_records
         self._kept_result_wakes: set[asyncio.Event] = set()
@@ -257,22 +260,55 @@ class GatewayCredentialWorkflow:
     def pending_poll_count(self) -> int:
         return self._watches.count
 
-    def _dedupe_lock_for(self, dedupe_key: str) -> asyncio.Lock:
+    @asynccontextmanager
+    async def _dedupe_lock_scope(self, dedupe_key: str) -> AsyncIterator[None]:
+        """Serialize start/attach per dedupe key with refcount-safe lock pruning (C71)."""
+
         lock = self._dedupe_locks.get(dedupe_key)
         if lock is None:
             lock = asyncio.Lock()
             self._dedupe_locks[dedupe_key] = lock
-        return lock
+        self._dedupe_lock_refs[dedupe_key] = self._dedupe_lock_refs.get(dedupe_key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._dedupe_lock_refs.get(dedupe_key, 1) - 1
+            if remaining <= 0:
+                self._dedupe_lock_refs.pop(dedupe_key, None)
+            else:
+                self._dedupe_lock_refs[dedupe_key] = remaining
+            self._prune_dedupe_lock(dedupe_key)
+
+    def _prune_dedupe_lock(self, dedupe_key: str) -> None:
+        """Drop a per-key lock only when no caller holds or awaits it and no open form uses it."""
+
+        if self._dedupe_lock_refs.get(dedupe_key, 0) > 0:
+            return
+        lock = self._dedupe_locks.get(dedupe_key)
+        if lock is None or lock.locked():
+            return
+        still_used = any(
+            self._record_dedupe_key(rec) == dedupe_key
+            for rec in self._collections.list_credential_collections()
+        )
+        if not still_used:
+            self._dedupe_locks.pop(dedupe_key, None)
 
     def _resolve_dedupe_key(
         self,
         request_content: SecureCredentialCollectionRequest,
         owner_canonical_user_id: str,
+        *,
+        stores_at_team_scope: bool = False,
     ) -> str | None:
+        # Dedupe scope must match the scope the opened broker form actually stores to (C70):
+        # forms without owner_scope_kind="team" store in the requesting person's user catalog,
+        # so they must stay scoped per (person_id, credential_key) and never attach another person.
         team_shared = (
-            bool(self._is_team_shared_credential(request_content))
-            if self._is_team_shared_credential is not None
-            else False
+            stores_at_team_scope
+            and self._is_team_shared_credential is not None
+            and bool(self._is_team_shared_credential(request_content))
         )
         return credential_form_dedupe_key(
             team_id=self._settings.team_id,
@@ -462,12 +498,24 @@ class GatewayCredentialWorkflow:
                 ),
             )
 
-        dedupe_key = self._resolve_dedupe_key(request_content, owner_canonical_user_id)
+        broker_request_payload = request_content.model_dump(
+            mode="json",
+            exclude_none=True,
+        )
+        stores_at_team_scope = (
+            str(broker_request_payload.get("owner_scope_kind") or "user").strip().lower() == "team"
+        )
+        dedupe_key = self._resolve_dedupe_key(
+            request_content,
+            owner_canonical_user_id,
+            stores_at_team_scope=stores_at_team_scope,
+        )
         if dedupe_key is not None:
-            async with self._dedupe_lock_for(dedupe_key):
+            async with self._dedupe_lock_scope(dedupe_key):
                 return await self._start_or_attach_collection_locked(
                     request_content=request_content,
                     request_envelope=request_envelope,
+                    broker_request_payload=broker_request_payload,
                     correlation_id=correlation_id,
                     conversation_id=conversation_id,
                     session=session,
@@ -478,6 +526,7 @@ class GatewayCredentialWorkflow:
         return await self._start_or_attach_collection_locked(
             request_content=request_content,
             request_envelope=request_envelope,
+            broker_request_payload=broker_request_payload,
             correlation_id=correlation_id,
             conversation_id=conversation_id,
             session=session,
@@ -491,6 +540,7 @@ class GatewayCredentialWorkflow:
         *,
         request_content: SecureCredentialCollectionRequest,
         request_envelope: MessageEnvelope,
+        broker_request_payload: dict[str, Any],
         correlation_id: str,
         conversation_id: str | None,
         session: SessionRecord,
@@ -584,10 +634,7 @@ class GatewayCredentialWorkflow:
                 )
         try:
             session_payload = await self._broker.create_collection_session(
-                request=request_content.model_dump(
-                    mode="json",
-                    exclude_none=True,
-                ),
+                request=broker_request_payload,
                 context=self._broker_context(
                     owner_canonical_user_id=owner_canonical_user_id,
                     task_id=request_content.parent_task_id,
@@ -815,15 +862,7 @@ class GatewayCredentialWorkflow:
         async with self._waiter_settle_lock:
             if waiter_id in self._settled_waiters:
                 return False
-            get_waiter = getattr(self._collections, "get_credential_waiter", None)
-            if callable(get_waiter):
-                exists = get_waiter(waiter_id) is not None
-            else:
-                exists = any(
-                    row.waiter_credential_request_id == waiter_id
-                    for row in self._collections.list_credential_waiters()
-                )
-            if not exists:
+            if self._collections.get_credential_waiter(waiter_id) is None:
                 return False
             self._settled_waiters.add(waiter_id)
             wake = self._waiter_wake_events.get(waiter_id)
@@ -1134,7 +1173,7 @@ class GatewayCredentialWorkflow:
         primary_id = request_content.credential_request_id
         # Atomically stop new waiters from attaching to this finishing primary and snapshot attached waiters.
         if dedupe_key:
-            async with self._dedupe_lock_for(dedupe_key):
+            async with self._dedupe_lock_scope(dedupe_key):
                 self._closing_primaries.add(primary_id)
                 attached_waiters = self._collections.list_credential_waiters(primary_id)
         else:
@@ -1205,14 +1244,7 @@ class GatewayCredentialWorkflow:
             for waiter in claimed_waiters:
                 self._settled_waiters.discard(waiter.waiter_credential_request_id)
             if dedupe_key:
-                lock = self._dedupe_locks.get(dedupe_key)
-                if lock is not None and not lock.locked():
-                    still_used = any(
-                        self._record_dedupe_key(rec) == dedupe_key
-                        for rec in self._collections.list_credential_collections()
-                    )
-                    if not still_used:
-                        self._dedupe_locks.pop(dedupe_key, None)
+                self._prune_dedupe_lock(dedupe_key)
 
     async def publish_result(
         self,

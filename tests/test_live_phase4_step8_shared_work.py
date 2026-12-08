@@ -2,10 +2,12 @@
 
 Fails loudly (never skips) if ``nats-server`` is absent or older than 2.15.3.
 
-Runs real operator-mode ``nats-server`` 2.15.3 with per-role user JWTs generated from
+Runs real operator-mode ``nats-server`` 2.15.3 with separate per-role user JWT identities and
+distinct NATS connections (team services, worker 1, worker 2, and gateway, hosted within the
+pytest process following the repository's live NATS harness pattern) generated from
 ``contracts/messages/v1/generated/permissions/*.json`` and verifies:
 
-1. Cross-process worker coordination + Phase D ``claims_seen`` + busy-inbox control wake:
+1. Separate-identity worker coordination + Phase D ``claims_seen`` + busy-inbox control wake:
    - ``worker-host-1`` (``researcher-2``) claims ``folder:team/live-report`` via ``shared_work.claim``
      on ``svc.team``.
    - ``worker-host-2`` (``researcher-3``, with ``inbox_ready=lambda: False`` simulating a busy work
@@ -242,11 +244,12 @@ class _DummySessions(SessionService):
 
 
 @pytest.mark.asyncio
-async def test_live_cross_process_claim_wait_busy_inbox_control_wake_and_phase_d(
+async def test_live_separate_identities_claim_wait_busy_inbox_control_wake_and_phase_d(
     isolated_broker: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch  # noqa: F811
 ) -> None:
-    """A5 Scenario 1+3: worker1 claims folder -> worker2 count/check/record_busy/Phase D/wait ->
-    release -> wait.ended(claim_granted) wakes worker2 on work.control.<agent> even when inbox is busy."""
+    """A5 Scenario 1+3 (separate NATS identities): worker1 claims folder -> worker2
+    count/check/record_busy/Phase D/wait -> release -> wait.ended(claim_granted) wakes worker2 on
+    work.control.<agent> even when inbox is busy."""
 
     now = utc_now()
     trust_env = _issue_live_trust(tmp_path / "trust_s1", now)

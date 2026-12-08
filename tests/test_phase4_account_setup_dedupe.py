@@ -492,96 +492,133 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         assert gateway._credential_workflow._dedupe_locks == {}
 
         # 2. Team shared account (real catalog tool cli:huggingface via gateway's wired TeamAccountSharing):
-        # Alice declines -> Alice gets credential_declined, Bob gets credential_unavailable (C07b, C67)!
-        req_team_a = SecureCredentialCollectionRequest(
-            credential_request_id="cred_team_a",
-            parent_task_id="task_team_a",
+        # 2. Same-person decline: primary gets credential_declined, waiter gets credential_unavailable (C07b, C67)!
+        req_dec_1 = SecureCredentialCollectionRequest(
+            credential_request_id="cred_dec_1",
+            parent_task_id="task_dec_1",
             service_name="Hugging Face",
             credential_key="huggingface_token",
-            purpose="Store shared Hugging Face token",
+            purpose="Store Alice's Hugging Face token",
             continue_task=True,
         )
-        req_team_b = SecureCredentialCollectionRequest(
-            credential_request_id="cred_team_b",
-            parent_task_id="task_team_b",
+        req_dec_2 = SecureCredentialCollectionRequest(
+            credential_request_id="cred_dec_2",
+            parent_task_id="task_dec_2",
             service_name="Hugging Face",
             credential_key="huggingface_token",
-            purpose="Bob also needs shared Hugging Face token",
+            purpose="Alice's second request for Hugging Face token",
             continue_task=True,
         )
-        r_ta = await gateway._credential_workflow.start_collection(
-            request_content=req_team_a,
-            request_envelope=MessageEnvelope(msg_content=req_team_a),
-            correlation_id="corr_ta",
+        r_d1 = await gateway._credential_workflow.start_collection(
+            request_content=req_dec_1,
+            request_envelope=MessageEnvelope(msg_content=req_dec_1),
+            correlation_id="corr_d1",
             conversation_id="conv_a1",
             session_key="sess_alice_1",
         )
-        r_tb = await gateway._credential_workflow.start_collection(
-            request_content=req_team_b,
-            request_envelope=MessageEnvelope(msg_content=req_team_b),
-            correlation_id="corr_tb",
+        r_d2 = await gateway._credential_workflow.start_collection(
+            request_content=req_dec_2,
+            request_envelope=MessageEnvelope(msg_content=req_dec_2),
+            correlation_id="corr_d2",
+            conversation_id="conv_a2",
+            session_key="sess_alice_2",
+        )
+        assert r_d1.transient_action is not None
+        assert r_d2.transient_action is None
+        assert len(broker.created_sessions) == 2  # Deduplicated for Alice's two requests!
+
+        # 2b. C70: Even for a team-shared catalog tool (cli:huggingface), credential.form.request
+        # opens a user-scoped broker form (no owner_scope_kind="team", stored in Alice's personal
+        # catalog). Bob MUST open his own personal form and NEVER attach to Alice's personal form
+        # or be falsely told credential_stored!
+        req_bob_hf = SecureCredentialCollectionRequest(
+            credential_request_id="cred_bob_hf",
+            parent_task_id="task_bob_hf",
+            service_name="Hugging Face",
+            credential_key="huggingface_token",
+            purpose="Bob needs his own Hugging Face token",
+            continue_task=True,
+        )
+        r_bhf = await gateway._credential_workflow.start_collection(
+            request_content=req_bob_hf,
+            request_envelope=MessageEnvelope(msg_content=req_bob_hf),
+            correlation_id="corr_bhf",
             conversation_id="conv_b1",
             session_key="sess_bob_1",
         )
-        assert r_ta.transient_action is not None
-        assert r_tb.transient_action is None
-        assert len(broker.created_sessions) == 2  # Only +1 for the shared team account!
+        assert r_bhf.transient_action is not None  # Bob gets his own form!
+        assert len(broker.created_sessions) == 3  # +1 separate user-scoped form for Bob!
+        assert broker.created_sessions[1]["request"].get("owner_scope_kind", "user") == "user"
+        assert broker.created_sessions[2]["request"].get("owner_scope_kind", "user") == "user"
 
+        # Alice declines her form -> Alice primary gets credential_declined, Alice waiter gets
+        # credential_unavailable (NOT credential_declined); Bob's form stays independent and stores!
         broker.finish(broker.created_sessions[1]["session_id"], status="credential_declined")
         frames = await _wait_for_results(p1, 4)
         assert len(frames) == 4
-        team_decoded = {
+        dec_decoded = {
             decode_captured_credential_form_result(f).credential_request_id: decode_captured_credential_form_result(f)
-            for f in frames[2:]
+            for f in frames[2:4]
         }
-        assert set(team_decoded.keys()) == {"cred_team_a", "cred_team_b"}
-        assert team_decoded["cred_team_a"].status == "credential_declined"
-        # Bob never saw Alice's form -> gets credential_unavailable, NOT credential_declined!
-        assert team_decoded["cred_team_b"].status == "credential_unavailable"
-        assert "closed without storing" in (team_decoded["cred_team_b"].message or "")
+        assert set(dec_decoded.keys()) == {"cred_dec_1", "cred_dec_2"}
+        assert dec_decoded["cred_dec_1"].status == "credential_declined"
+        assert dec_decoded["cred_dec_2"].status == "credential_unavailable"
+        assert "closed without storing" in (dec_decoded["cred_dec_2"].message or "")
 
-        # 2b. After the declined form closed, a new shared Hugging Face form opens, deduplicates
-        # Alice & Bob, and on credential_stored Bob gets credential_stored with scrubbed session_id!
-        req_bw_a = SecureCredentialCollectionRequest(
-            credential_request_id="cred_bw_a",
-            parent_task_id="task_bw_a",
-            service_name="Hugging Face",
-            credential_key="huggingface_token",
-            purpose="Store shared Hugging Face token (retry)",
-            continue_task=True,
-        )
-        req_bw_b = SecureCredentialCollectionRequest(
-            credential_request_id="cred_bw_b",
-            parent_task_id="task_bw_b",
-            service_name="Hugging Face",
-            credential_key="huggingface_token",
-            purpose="Bob also needs shared Hugging Face token",
-            continue_task=True,
-        )
-        await gateway._credential_workflow.start_collection(
-            request_content=req_bw_a,
-            request_envelope=MessageEnvelope(msg_content=req_bw_a),
-            correlation_id="corr_bwa",
-            conversation_id="conv_a1",
-            session_key="sess_alice_1",
-        )
-        await gateway._credential_workflow.start_collection(
-            request_content=req_bw_b,
-            request_envelope=MessageEnvelope(msg_content=req_bw_b),
-            correlation_id="corr_bwb",
-            conversation_id="conv_b1",
-            session_key="sess_bob_1",
-        )
-        assert len(broker.created_sessions) == 3
         broker.finish(broker.created_sessions[2]["session_id"], status="credential_stored")
-        frames = await _wait_for_results(p1, 6)
-        bw_decoded = {
-            decode_captured_credential_form_result(f).credential_request_id: decode_captured_credential_form_result(f)
-            for f in frames[4:6]
-        }
-        assert bw_decoded["cred_bw_a"].status == "credential_stored"
-        assert bw_decoded["cred_bw_b"].status == "credential_stored"
-        assert not bw_decoded["cred_bw_b"].broker_session_id
+        frames = await _wait_for_results(p1, 5)
+        bob_decoded = decode_captured_credential_form_result(frames[4])
+        assert bob_decoded.credential_request_id == "cred_bob_hf"
+        assert bob_decoded.status == "credential_stored"
+
+        # 2c. Direct unit verification of _waiter_result_payload for a team-scoped form:
+        # different-person waiter gets scrubbed credential_stored (no primary session_id) on store,
+        # and credential_unavailable on any non-stored outcome.
+        team_waiter = CredentialCollectionWaiterRecord(
+            waiter_credential_request_id="w_team_1",
+            primary_credential_request_id="p_team_1",
+            dedupe_key="team:team_dedupe:huggingface_token",
+            person_id="bob",
+            session_key="sess_bob_1",
+            correlation_id="corr_w_team",
+            conversation_id="conv_b1",
+            parent_task_id="task_w_team",
+            service_name="Hugging Face",
+            credential_key="huggingface_token",
+            display_name="Hugging Face",
+            flow="credential_collection",
+            source=None,
+            source_item_id=None,
+            source_item_name=None,
+            continue_task=True,
+            deadline_at_utc=(clock.now_utc() + timedelta(minutes=5)).isoformat(),
+            created_at_utc=clock.now_utc().isoformat(),
+        )
+        scrubbed = gateway._credential_workflow._waiter_result_payload(
+            {
+                "session_id": "primary_secret_sess",
+                "status": "credential_stored",
+                "result": {
+                    "status": "ok",
+                    "content": {
+                        "status": "credential_stored",
+                        "metadata": {"flow": "credential_collection", "source_item_id": "private-item"},
+                        "message": "Stored by Alice",
+                    },
+                },
+            },
+            waiter=team_waiter,
+            primary_person_id="alice",
+        )
+        assert scrubbed["status"] == "credential_stored"
+        assert scrubbed["session_id"] == ""
+        assert scrubbed["result"]["content"]["metadata"] == {"flow": "credential_collection"}
+        unavail = gateway._credential_workflow._waiter_result_payload(
+            {"session_id": "primary_secret_sess", "status": "credential_declined", "result": {"status": "error"}},
+            waiter=team_waiter,
+            primary_person_id="alice",
+        )
+        assert unavail["status"] == "credential_unavailable"
 
         # 3. Untrusted "team"-hinted key with no catalog tool stays strictly personal (C67)!
         req_fake_a = SecureCredentialCollectionRequest(
@@ -650,6 +687,104 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         assert r_gha.transient_action is not None
         assert r_ghb.transient_action is not None
         assert len(broker.created_sessions) == 7  # +2 distinct personal forms!
+    finally:
+        await gateway.close()
+
+
+@pytest.mark.asyncio
+async def test_dedupe_lock_pruning_preserves_lock_while_waiter_is_queued(tmp_path: Path) -> None:
+    """C71: Refcount-safe _dedupe_lock_scope never drops a lock while another caller is queued on it."""
+
+    clock = _MutableClock()
+    gate = asyncio.Event()
+    first_entered = asyncio.Event()
+    calls = 0
+
+    class _SlowFailThenSucceedBroker(_ControllableBroker):
+        async def create_collection_session(
+            self,
+            *,
+            request: dict[str, Any],
+            context: Any,
+        ) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_entered.set()
+                await gate.wait()
+                raise RuntimeError("transient broker error")
+            return await super().create_collection_session(request=request, context=context)
+
+    broker = _SlowFailThenSucceedBroker(clock=clock)
+    config = _config(tmp_path)
+    store = GatewayStateStore(str(tmp_path / "lock_prune.db"))
+    gateway = UserGateway(config, state_store=store, secure_broker=broker)  # type: ignore[arg-type]
+    attach_gateway_protocol1_work(gateway)
+    gateway._credential_workflow._clock = clock
+    gateway._credential_workflow._settings = replace(
+        gateway._credential_workflow._settings,
+        poll_interval_seconds=0.01,
+    )
+    await gateway._manager_client.confirm_lead("manager_1", source="agent_records")
+    for sess, conv in (("sess_a1", "conv_a1"), ("sess_a2", "conv_a2")):
+        store.create_session(
+            session_key=sess,
+            conversation_id=conv,
+            manager_agent_id="manager_1",
+            owner_canonical_user_id="alice",
+        )
+
+    req1 = SecureCredentialCollectionRequest(
+        credential_request_id="cred_lock_1",
+        parent_task_id="task_lock_1",
+        service_name="OpenAI",
+        credential_key="openai_api_key",
+        purpose="First attempt",
+    )
+    req2 = SecureCredentialCollectionRequest(
+        credential_request_id="cred_lock_2",
+        parent_task_id="task_lock_2",
+        service_name="OpenAI",
+        credential_key="openai_api_key",
+        purpose="Second concurrent attempt",
+    )
+    try:
+        t1 = asyncio.create_task(
+            gateway._credential_workflow.start_collection(
+                request_content=req1,
+                request_envelope=MessageEnvelope(msg_content=req1),
+                correlation_id="corr_l1",
+                conversation_id="conv_a1",
+                session_key="sess_a1",
+            )
+        )
+        await first_entered.wait()
+        lock_before = gateway._credential_workflow._dedupe_locks["person:alice:openai_api_key"]
+        t2 = asyncio.create_task(
+            gateway._credential_workflow.start_collection(
+                request_content=req2,
+                request_envelope=MessageEnvelope(msg_content=req2),
+                correlation_id="corr_l2",
+                conversation_id="conv_a2",
+                session_key="sess_a2",
+            )
+        )
+        await asyncio.sleep(0.02)
+        assert gateway._credential_workflow._dedupe_lock_refs["person:alice:openai_api_key"] == 2
+        gate.set()
+        res1, res2 = await asyncio.gather(t1, t2)
+        assert res1.transient_action is None
+        assert res2.transient_action is not None
+        # Lock instance stayed intact while t2 was queued, and refs returned to 0!
+        assert gateway._credential_workflow._dedupe_locks["person:alice:openai_api_key"] is lock_before
+        assert "person:alice:openai_api_key" not in gateway._credential_workflow._dedupe_lock_refs
+        # After the opened form finishes, the idle lock is pruned cleanly.
+        broker.finish(broker.created_sessions[0]["session_id"], status="credential_stored")
+        for _ in range(200):
+            if "person:alice:openai_api_key" not in gateway._credential_workflow._dedupe_locks:
+                break
+            await asyncio.sleep(0.01)
+        assert "person:alice:openai_api_key" not in gateway._credential_workflow._dedupe_locks
     finally:
         await gateway.close()
 
