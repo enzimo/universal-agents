@@ -262,6 +262,17 @@ def _check_reply(
         request_state = str(reply.get("request_state") or "").strip()
         details = {"request_state": request_state} if request_state else {}
         raise ChangeRefused(ChangeRefusal.REQUEST_CLOSED, message, details=details)
+    if outcome == "record_busy":
+        busy_details = (
+            dict(resolved_brief)
+            if isinstance(resolved_brief, Mapping)
+            else {
+                k: v
+                for k, v in reply.items()
+                if k in {"retry_at", "claim"}
+            }
+        )
+        raise ChangeRefused(ChangeRefusal.RECORD_BUSY, message, details=busy_details)
     if outcome == "not_allowed":
         raise PermissionError(message)
     if outcome in ("invalid_request", "id_in_use", "not_found", "not_system_managed"):
@@ -412,13 +423,22 @@ async def _send_install_with_resend(
                 ask_team(agent, "schedules.install", body, authority=authority_token, timeout=attempt_timeout),
                 timeout=attempt_timeout,
             )
-            resolved_brief = None
+            resolved_brief: Any = None
             if (
                 isinstance(reply, dict)
                 and reply.get("outcome") == "change_conflict"
                 and isinstance(reply.get("brief"), Mapping)
             ):
                 resolved_brief = await _fetch_conflict_brief(agent, reply["brief"], timeout=attempt_timeout)
+            elif isinstance(reply, dict) and reply.get("outcome") == "record_busy":
+                from custom_agents.record_busy_enrichment import enrich_record_busy_via_check
+
+                busy_base = {k: v for k, v in reply.items() if k in {"retry_at", "claim"}}
+                resolved_brief = await enrich_record_busy_via_check(
+                    agent,
+                    busy_base,
+                    authority=authority_token,
+                )
             return _check_reply(schedule_id, reply, resolved_brief=resolved_brief), None
         except Exception as exc:
             if not _is_retryable_no_answer(exc):

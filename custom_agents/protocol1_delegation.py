@@ -46,6 +46,7 @@ from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
     TaskAnswer,
+    TaskHistoryEntry,
     TaskQuery,
     TaskQueryChoiceOption,
 )
@@ -56,6 +57,7 @@ from custom_messages.enums import (
     RecoverablePauseTrigger,
     RequesterType,
     TaskHistoryImportance,
+    TaskHistoryType,
     TaskQueryDecision,
     TaskQueryReason,
 )
@@ -896,6 +898,28 @@ def decode_task_result_body_to_envelope(
     sender_id = sender_agent_id or sender_runtime_id
     timestamp = issued_at if isinstance(issued_at, str) else format_timestamp(issued_at)
 
+    decoded_history: list[TaskHistoryEntry] = []
+    if decoded_coordination:
+        from custom_agents.shared_work_context import (
+            SUBTASK_COORDINATION_SUMMARY_EVENT,
+            render_coordination_events_line,
+        )
+
+        coord_line = render_coordination_events_line(decoded_coordination)
+        if coord_line:
+            decoded_history.append(
+                TaskHistoryEntry(
+                    timestamp=timestamp,
+                    entry_type=TaskHistoryType.SUBTASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    summary=f"Coordination: {coord_line}",
+                    details={
+                        "event": SUBTASK_COORDINATION_SUMMARY_EVENT,
+                        "coordination": list(decoded_coordination),
+                    },
+                )
+            )
+
     task = Task(
         task_id=task_id,
         task_type=MessageMetaType.RESPONSE,
@@ -905,7 +929,7 @@ def decode_task_result_body_to_envelope(
         errors=errors,
         failure=task_failure,
         attachments=decoded_attachments,
-        coordination=list(decoded_coordination) if decoded_coordination else None,
+        execution_history=decoded_history,
     )
     envelope = MessageEnvelope(
         msg_content=task,

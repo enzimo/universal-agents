@@ -27,6 +27,7 @@ from strands.types.tools import ToolContext
 
 from custom_agents.agent_requests import ask_team
 from custom_agents.shared_work_context import (
+    clamp_extensions_left,
     record_claim_lifecycle,
     record_coordination_note_left,
     record_coordination_wait_refused,
@@ -352,11 +353,12 @@ async def shared_work(
                     claim_id=str(claim_obj["claim_id"]),
                     resources=list(claim_obj.get("resources") or body.get("resources") or ()),
                     ends_at_iso=str(claim_obj.get("ends_at") or ""),
-                    extensions_used=int(claim_obj.get("extensions_used") or 0),
+                    extensions_left=clamp_extensions_left(claim_obj.get("extensions_left")),
                 )
         elif act == "extend" and reply.get("outcome") == "ok":
             claim_obj = reply.get("claim") if isinstance(reply.get("claim"), Mapping) else None
             if claim_obj is not None and claim_obj.get("claim_id"):
+                raw_left = claim_obj.get("extensions_left")
                 await record_claim_lifecycle(
                     agent,
                     task_id=task_id,
@@ -364,7 +366,11 @@ async def shared_work(
                     claim_id=str(claim_obj["claim_id"]),
                     resources=list(claim_obj.get("resources") or ()),
                     ends_at_iso=str(claim_obj.get("ends_at") or ""),
-                    extensions_used=int(claim_obj.get("extensions_used") or 0),
+                    extensions_left=(
+                        clamp_extensions_left(raw_left)
+                        if isinstance(raw_left, int) and not isinstance(raw_left, bool)
+                        else None
+                    ),
                 )
         elif act == "release" and reply.get("outcome") == "ok":
             await record_claim_lifecycle(
@@ -423,7 +429,7 @@ async def shared_work(
                         claim_id=str(granted["claim_id"]),
                         resources=list(granted.get("resources") or ()),
                         ends_at_iso=str(granted.get("ends_at") or ""),
-                        extensions_used=int(granted.get("extensions_used") or 0),
+                        extensions_left=clamp_extensions_left(granted.get("extensions_left")),
                     )
                 return json.dumps(formatted, default=str)
         return json.dumps(sanitize_shared_work_reply(reply), default=str)

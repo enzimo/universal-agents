@@ -149,12 +149,17 @@ def _objective_payload(agent: "UniversalAgent", objective: ObjectiveRecord) -> d
 def _refused(refusal: ChangeRefused) -> dict[str, Any]:
     """A change the store refused (``changed_since_read`` or change-ledger conflict), as a failed result."""
 
+    details = refusal.details
+    if refusal.reason.value == "record_busy":
+        from custom_agents.record_busy_enrichment import enrich_record_busy_details
+
+        details = enrich_record_busy_details(get_agent_ref(), refusal.details)
     return failed(
         {
             "error": refusal.message,
             "error_code": refusal.reason.value,
             "reason_code": refusal.reason.value,
-            **refusal.details,
+            **details,
         }
     )
 

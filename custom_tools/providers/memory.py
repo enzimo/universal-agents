@@ -160,6 +160,11 @@ def _refused_by_ledger(bank: str, memory_id: Optional[int], refused: ChangeRefus
     """The failed result of a change the change ledger refused: its reason, message, case id and brief."""
 
     message = refused.message
+    details = refused.details
+    if refused.reason is ChangeRefusal.RECORD_BUSY:
+        from custom_agents.record_busy_enrichment import enrich_record_busy_details
+
+        details = enrich_record_busy_details(get_agent_ref(), refused.details)
     return failed(
         {
             "ok": False,
@@ -168,7 +173,7 @@ def _refused_by_ledger(bank: str, memory_id: Optional[int], refused: ChangeRefus
             "error": message,
             "bank": bank,
             "memory_id": memory_id,
-            **refused.details,
+            **details,
         }
     )
 

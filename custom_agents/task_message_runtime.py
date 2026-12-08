@@ -2750,10 +2750,15 @@ async def _handle_task_response(
         parent_task_id,
         subtask_info.task.task_id,
     )
-    if sub_task_response.coordination:
-        from custom_agents.shared_work_context import render_coordination_events_line
+    from custom_agents.shared_work_context import (
+        SUBTASK_COORDINATION_SUMMARY_EVENT,
+        extract_coordination_events_from_task,
+        render_coordination_events_line,
+    )
 
-        coord_line = render_coordination_events_line(sub_task_response.coordination)
+    subtask_coordination = extract_coordination_events_from_task(sub_task_response)
+    if subtask_coordination:
+        coord_line = render_coordination_events_line(subtask_coordination)
         if coord_line:
             await self.task_manager.operations_runtime.run(
                 partial(
@@ -2765,8 +2770,8 @@ async def _handle_task_response(
                     related_task_id=subtask_info.task.task_id,
                     agent_name=msg_meta.from_agent_name,
                     details={
-                        "event": "subtask_coordination_summary",
-                        "coordination": list(sub_task_response.coordination),
+                        "event": SUBTASK_COORDINATION_SUMMARY_EVENT,
+                        "coordination": subtask_coordination,
                     },
                 )
             )

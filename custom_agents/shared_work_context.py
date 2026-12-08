@@ -1,21 +1,27 @@
 """Turn-start count line (§7.2), 2-minute claim-expiry reminder (§7.4), and exception-only
-``task.result.coordination`` summaries (§7.9) for shared-work coordination (A3, CP12).
+``task.result.coordination`` summaries (§7.9) for shared-work coordination (A3, CP12–CP13).
 
 - **Count line (§7.2, §7.9):** one pinned line when the turn's verified person has other open
   requests (or, for the lead, when workers in this request are waiting for another request).
   Backed by a 60-second per-process cache per ``(team_id, person_id, request_id)``. System work
   and work for nobody always get an empty count line (§7.7).
-- **2-minute expiry reminder (§7.4):** once per claim period, when an active claim owned by this
-  task/request has ``0 < (ends_at - now) <= 120s``, emits one reminder line naming the resources,
-  UTC end time, and remaining extensions.
+- **2-minute expiry reminder (§7.4):** once per claim period, when an active claim held by THIS
+  task (``task_id``, C50) has ``0 < (ends_at - now) <= 120s``, emits one reminder line naming the
+  resources, UTC end time, and remaining extensions (tracked directly as ``extensions_left``, C49).
 - **Exception-only ``task.result.coordination`` (§7.9):** builds the frozen wire ``coordination``
   array on delegated worker results ONLY when an exception occurred (waited for resource/request,
-  wait refused, write refused, claim ran out after last extension, or note left). Ordinary claims
-  that start and end cleanly add nothing.
+  wait refused, write refused, claim ran out after last extension, or note left), reconstructed
+  solely from durable ``execution_history`` (C51). Ordinary claims that start and end cleanly add
+  nothing.
+- **Concurrency (C52):** async callers (``refresh_shared_work_count_cache`` and
+  ``build_shared_work_context_for_agent_async``) read ``task_info`` through
+  ``manager.operations_runtime.run`` and run storage queries in ``asyncio.to_thread`` so neither
+  task state nor DB I/O blocks the event loop.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import threading
@@ -61,6 +67,7 @@ MAX_COORDINATION_ITEMS_PER_EVENT = 8
 
 COORDINATION_EXCEPTION_EVENT = "shared_work_coordination_exception"
 SHARED_WORK_CLAIM_TRACKED_EVENT = "shared_work_claim_tracked"
+SUBTASK_COORDINATION_SUMMARY_EVENT = "subtask_coordination_summary"
 
 _MAX_CACHE_ENTRIES = 512
 _MAX_REMINDED_ENTRIES = 512
@@ -80,12 +87,15 @@ class SharedWorkContext:
 
 @dataclass(frozen=True)
 class TrackedClaim:
-    """Active or ended claim tracked for expiry reminders (§7.4) and ``claim_ran_out`` (§7.9)."""
+    """Active or ended claim tracked for expiry reminders (§7.4) and ``claim_ran_out`` (§7.9).
+
+    Stores ``extensions_left`` directly to match the frozen wire ``coordination_claim`` schema (C49).
+    """
 
     claim_id: str
     resources: tuple[str, ...]
     ends_at: datetime
-    extensions_used: int
+    extensions_left: int
     released: bool = False
 
 
@@ -103,24 +113,19 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def clamp_extensions_left(value: Any, *, default: int = CLAIM_MAX_EXTENSIONS) -> int:
+    """Clamp wire ``extensions_left`` to ``0..CLAIM_MAX_EXTENSIONS`` (C49)."""
+
+    if isinstance(value, int) and not isinstance(value, bool):
+        return max(0, min(CLAIM_MAX_EXTENSIONS, value))
+    return max(0, min(CLAIM_MAX_EXTENSIONS, default))
+
+
 def clear_shared_work_count_cache() -> None:
     """Clear the process-wide 60-second count cache (tests / explicit reset)."""
 
     with _COUNT_CACHE_LOCK:
         _COUNT_CACHE.clear()
-
-
-def invalidate_shared_work_count_cache(team_id: str, person_id: str = "") -> None:
-    """Invalidate cached counts for a team (optionally scoped to one person)."""
-
-    with _COUNT_CACHE_LOCK:
-        keys = [
-            key
-            for key in _COUNT_CACHE
-            if key[0] == team_id and (not person_id or key[1] == person_id)
-        ]
-        for key in keys:
-            _COUNT_CACHE.pop(key, None)
 
 
 def _cache_get(
@@ -213,9 +218,13 @@ def _read_active_claims_from_storage(
     task_id: str,
     now: datetime,
 ) -> list[TrackedClaim]:
-    """Read active claims owned by this request (or task) from local storage, if available."""
+    """Read active claims held by THIS specific task (``task_id``) from local storage (C50).
 
-    if not storage_settings or not team_id or (not request_id and not task_id):
+    Never returns claims taken by other tasks in the same request, so a worker or lead is only
+    reminded about claims it actually holds (§7.4).
+    """
+
+    if not storage_settings or not team_id or not task_id:
         return []
     if storage_settings.backend not in (STORAGE_BACKEND_SQLITE, STORAGE_BACKEND_POSTGRES):
         return []
@@ -233,10 +242,11 @@ def _read_active_claims_from_storage(
                     f"""
                     SELECT claim_id, ends_at_utc, extensions_used
                     FROM {WORK_CLAIMS_TABLE}
-                    WHERE team_id = {p} AND request_id = {p} AND state = {p} AND ends_at_utc > {p}
+                    WHERE team_id = {p} AND task_id = {p} AND request_id = {p}
+                      AND state = {p} AND ends_at_utc > {p}
                     ORDER BY ends_at_utc ASC, claim_id ASC
                     """,
-                    (team_id, request_id, ClaimState.ACTIVE.value, now_iso),
+                    (team_id, task_id, request_id, ClaimState.ACTIVE.value, now_iso),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -263,12 +273,13 @@ def _read_active_claims_from_storage(
                     (team_id, claim_id),
                 ).fetchall()
                 resources = tuple(str(r[0]) for r in res_rows if r and r[0])
+                used = max(0, int(row[2] or 0))
                 result.append(
                     TrackedClaim(
                         claim_id=claim_id,
                         resources=resources,
                         ends_at=ends_at,
-                        extensions_used=max(0, int(row[2] or 0)),
+                        extensions_left=clamp_extensions_left(CLAIM_MAX_EXTENSIONS - used),
                         released=False,
                     )
                 )
@@ -278,9 +289,9 @@ def _read_active_claims_from_storage(
             return []
         logger.warning(
             "Could not inspect active claims for expiry reminder. "
-            "event=shared_work_claim_reminder_read_failed team_id=%s request_id=%s",
+            "event=shared_work_claim_reminder_read_failed team_id=%s task_id=%s",
             team_id,
-            request_id,
+            task_id,
             exc_info=True,
         )
         return []
@@ -311,7 +322,7 @@ async def refresh_shared_work_count_cache(
     monotonic_now: Optional[float] = None,
     ttl_seconds: float = SHARED_WORK_COUNT_CACHE_TTL_SECONDS,
 ) -> Optional[PersonWorkCount]:
-    """Ensure the 60s count cache has a fresh entry for this turn (local DB or remote ``shared_work.count``)."""
+    """Ensure the 60s count cache has a fresh entry without blocking the event loop (C52)."""
 
     team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id)
     if not team_id or not person_id:
@@ -326,7 +337,8 @@ async def refresh_shared_work_count_cache(
     tm = getattr(agent, "task_manager", None)
     settings = getattr(tm, "storage_settings", None)
     if isinstance(settings, StorageSettings):
-        local_counts = _read_counts_from_storage(
+        local_counts = await asyncio.to_thread(
+            _read_counts_from_storage,
             settings,
             team_id=team_id,
             person_id=person_id,
@@ -359,7 +371,7 @@ async def refresh_shared_work_count_cache(
             authority=matched,
         )
     except Exception as exc:  # noqa: BLE001
-        logger.debug(
+        logger.warning(
             "shared_work.count refresh failed; leaving count line empty for this turn. "
             "event=shared_work_count_rpc_failed team_id=%s task_id=%s error=%s",
             team_id,
@@ -413,7 +425,7 @@ def render_shared_work_count_line(counts: PersonWorkCount, *, is_team_lead: bool
     return " ".join(parts)
 
 
-# -- 2-minute claim-expiry reminder (§7.4) & claim lifecycle tracking ------------------------
+# -- 2-minute claim-expiry reminder (§7.4) & durable claim lifecycle tracking ----------------
 
 
 def _reminded_claims_set(agent: Any) -> OrderedDict[tuple[str, str], None]:
@@ -426,32 +438,13 @@ def _reminded_claims_set(agent: Any) -> OrderedDict[tuple[str, str], None]:
     return reminded
 
 
-def _tracked_claims_store(agent: Any) -> dict[str, dict[str, TrackedClaim]]:
-    store: dict[str, dict[str, TrackedClaim]] | None = getattr(
-        agent, "_shared_work_tracked_claims", None
-    )
-    if store is None:
-        store = {}
-        agent._shared_work_tracked_claims = store
-    return store
-
-
-def _local_coord_events_store(agent: Any) -> dict[str, list[dict[str, Any]]]:
-    store: dict[str, list[dict[str, Any]]] | None = getattr(
-        agent, "_shared_work_task_coord_events", None
-    )
-    if store is None:
-        store = {}
-        agent._shared_work_task_coord_events = store
-    return store
-
-
-def _append_task_history_sync_best_effort(
+def _append_task_history_sync(
     agent: Any,
     *,
     task_id: str,
     summary: str,
     details: dict[str, Any],
+    kind_label: str,
 ) -> None:
     tm = getattr(agent, "task_manager", None)
     if tm is None or not task_id or not hasattr(tm, "append_history_entry"):
@@ -465,19 +458,22 @@ def _append_task_history_sync_best_effort(
             details=details,
         )
     except Exception:  # noqa: BLE001
-        logger.debug(
-            "Could not append shared_work tracking entry to task history. task_id=%s",
+        logger.warning(
+            "Failed to persist shared-work tracking entry in task history. "
+            "event=shared_work_history_append_failed task_id=%s kind=%s",
             task_id,
+            kind_label,
             exc_info=True,
         )
 
 
-async def _append_task_history_async_best_effort(
+async def _append_task_history_async(
     agent: Any,
     *,
     task_id: str,
     summary: str,
     details: dict[str, Any],
+    kind_label: str,
 ) -> None:
     tm = getattr(agent, "task_manager", None)
     if tm is None or not task_id or not hasattr(tm, "append_history_entry"):
@@ -504,65 +500,13 @@ async def _append_task_history_async_best_effort(
                 details=details,
             )
     except Exception:  # noqa: BLE001
-        logger.debug(
-            "Could not append shared_work tracking entry to task history. task_id=%s",
+        logger.warning(
+            "Failed to persist shared-work tracking entry in task history. "
+            "event=shared_work_history_append_failed task_id=%s kind=%s",
             task_id,
+            kind_label,
             exc_info=True,
         )
-
-
-def _apply_claim_lifecycle_in_memory(
-    agent: Any,
-    *,
-    task_id: str,
-    action: str,
-    claim_id: str,
-    resources: Sequence[str],
-    ends_at_iso: str,
-    extensions_used: Optional[int],
-) -> None:
-    if not task_id or not claim_id:
-        return
-    per_task = _tracked_claims_store(agent).setdefault(task_id, {})
-    existing = per_task.get(claim_id)
-    if action == "release":
-        if existing is not None:
-            per_task[claim_id] = TrackedClaim(
-                claim_id=existing.claim_id,
-                resources=existing.resources,
-                ends_at=existing.ends_at,
-                extensions_used=existing.extensions_used,
-                released=True,
-            )
-        else:
-            per_task[claim_id] = TrackedClaim(
-                claim_id=claim_id,
-                resources=tuple(str(r) for r in resources if r),
-                ends_at=utc_now(),
-                extensions_used=0,
-                released=True,
-            )
-        return
-    parsed_ends = parse_utc(ends_at_iso)
-    if parsed_ends is None:
-        if existing is None:
-            return
-        parsed_ends = existing.ends_at
-    resolved_resources = tuple(str(r) for r in resources if r) or (
-        existing.resources if existing is not None else ()
-    )
-    resolved_ext = (
-        max(0, int(extensions_used))
-        if extensions_used is not None
-        else (existing.extensions_used + 1 if (action == "extend" and existing is not None) else 0)
-    )
-    per_task[claim_id] = TrackedClaim(
-        claim_id=claim_id,
-        resources=resolved_resources,
-        ends_at=parsed_ends,
-        extensions_used=resolved_ext,
-        released=False,
-    )
 
 
 async def record_claim_lifecycle(
@@ -573,22 +517,14 @@ async def record_claim_lifecycle(
     claim_id: str,
     resources: Sequence[str] = (),
     ends_at_iso: str = "",
-    extensions_used: Optional[int] = None,
+    extensions_left: Optional[int] = None,
 ) -> None:
-    """Record a claim creation/grant/extension/release for expiry reminders and ``claim_ran_out``."""
+    """Persist a claim creation/grant/extension/release in durable task history (C49, C51)."""
 
     if not agent or not task_id or not claim_id:
         return
-    _apply_claim_lifecycle_in_memory(
-        agent,
-        task_id=task_id,
-        action=action,
-        claim_id=claim_id,
-        resources=resources,
-        ends_at_iso=ends_at_iso,
-        extensions_used=extensions_used,
-    )
-    await _append_task_history_async_best_effort(
+    clamped_left = clamp_extensions_left(extensions_left) if extensions_left is not None else None
+    await _append_task_history_async(
         agent,
         task_id=task_id,
         summary=f"Shared-work claim {claim_id} ({action}).",
@@ -598,13 +534,14 @@ async def record_claim_lifecycle(
             "claim_id": claim_id,
             "resources": [str(r) for r in resources if r],
             "ends_at": ends_at_iso or None,
-            "extensions_used": extensions_used,
+            "extensions_left": clamped_left,
         },
+        kind_label=f"claim:{action}",
     )
 
 
 def _tracked_claims_from_history(task_info: Any) -> dict[str, TrackedClaim]:
-    """Reconstruct this task's claim lifecycle map from durable ``execution_history``."""
+    """Reconstruct this task's claim lifecycle map solely from durable ``execution_history`` (C49, C51)."""
 
     claims: dict[str, TrackedClaim] = {}
     history = getattr(getattr(task_info, "task", None), "execution_history", None) or ()
@@ -631,7 +568,7 @@ def _tracked_claims_from_history(task_info: Any) -> dict[str, TrackedClaim]:
                         claim_id=cid,
                         resources=existing.resources,
                         ends_at=existing.ends_at,
-                        extensions_used=existing.extensions_used,
+                        extensions_left=existing.extensions_left,
                         released=True,
                     )
                 else:
@@ -639,7 +576,7 @@ def _tracked_claims_from_history(task_info: Any) -> dict[str, TrackedClaim]:
                         claim_id=cid,
                         resources=res_tuple,
                         ends_at=utc_now(),
-                        extensions_used=0,
+                        extensions_left=0,
                         released=True,
                     )
                 continue
@@ -648,17 +585,20 @@ def _tracked_claims_from_history(task_info: Any) -> dict[str, TrackedClaim]:
                 if existing is None:
                     continue
                 parsed_ends = existing.ends_at
-            ext_raw = details.get("extensions_used")
-            ext = (
-                max(0, int(ext_raw))
-                if isinstance(ext_raw, int) and not isinstance(ext_raw, bool)
-                else (existing.extensions_used + 1 if (act == "extend" and existing is not None) else 0)
-            )
+            left_raw = details.get("extensions_left")
+            if isinstance(left_raw, int) and not isinstance(left_raw, bool):
+                ext_left = clamp_extensions_left(left_raw)
+            elif act == "extend" and existing is not None:
+                ext_left = max(0, existing.extensions_left - 1)
+            elif existing is not None:
+                ext_left = existing.extensions_left
+            else:
+                ext_left = CLAIM_MAX_EXTENSIONS
             claims[cid] = TrackedClaim(
                 claim_id=cid,
                 resources=res_tuple or (existing.resources if existing is not None else ()),
                 ends_at=parsed_ends,
-                extensions_used=ext,
+                extensions_left=ext_left,
                 released=False,
             )
         elif (
@@ -677,42 +617,23 @@ def _tracked_claims_from_history(task_info: Any) -> dict[str, TrackedClaim]:
                     claim_id=cid,
                     resources=(res_key,),
                     ends_at=ends_at,
-                    extensions_used=0,
+                    extensions_left=CLAIM_MAX_EXTENSIONS,
                     released=False,
                 )
     return claims
 
 
-def _merged_task_claims(
-    agent: Any,
-    *,
-    team_id: str,
-    request_id: str,
-    task_id: str,
-    now: datetime,
-    include_storage: bool = True,
+def _merge_holder_claims(
+    task_info: Any,
+    db_claims: Sequence[TrackedClaim],
 ) -> dict[str, TrackedClaim]:
     merged: dict[str, TrackedClaim] = {}
-    tm = getattr(agent, "task_manager", None)
-    task_info = tm.get_task_info(task_id) if (tm is not None and task_id and hasattr(tm, "get_task_info")) else None
     if task_info is not None:
         merged.update(_tracked_claims_from_history(task_info))
-    in_mem = _tracked_claims_store(agent).get(task_id) or {}
-    for cid, claim in in_mem.items():
-        merged[cid] = claim
-    if include_storage and tm is not None:
-        settings = getattr(tm, "storage_settings", None)
-        if isinstance(settings, StorageSettings):
-            for db_claim in _read_active_claims_from_storage(
-                settings,
-                team_id=team_id,
-                request_id=request_id,
-                task_id=task_id,
-                now=now,
-            ):
-                existing = merged.get(db_claim.claim_id)
-                if existing is None or not existing.released:
-                    merged[db_claim.claim_id] = db_claim
+    for db_claim in db_claims:
+        existing = merged.get(db_claim.claim_id)
+        if existing is None or not existing.released:
+            merged[db_claim.claim_id] = db_claim
     return merged
 
 
@@ -729,71 +650,32 @@ def render_claim_expiry_reminder_line(claim: TrackedClaim, *, now: datetime) -> 
     shown = ", ".join(claim.resources[:3])
     if len(claim.resources) > 3:
         shown = f"{shown} (+{len(claim.resources) - 3} more)"
-    ext_left = max(0, CLAIM_MAX_EXTENSIONS - claim.extensions_used)
+    ext_left = clamp_extensions_left(claim.extensions_left)
     if ext_left > 0:
         ext_phrase = "1 extension left" if ext_left == 1 else f"{ext_left} extensions left"
         return f"Your claim on {shown} ends at {ends_hhmm} ({ext_phrase}): extend it, release it, or leave a note."
     return f"Your claim on {shown} ends at {ends_hhmm} (0 extensions left): release it or leave a note."
 
 
-def build_shared_work_context_for_agent(
+def _assemble_shared_work_context(
     agent: Any,
-    meta: Any,
     *,
-    task_id: str = "",
-    now: Optional[datetime] = None,
-    monotonic_now: Optional[float] = None,
-    ttl_seconds: float = SHARED_WORK_COUNT_CACHE_TTL_SECONDS,
+    counts: Optional[PersonWorkCount],
+    claims: Mapping[str, TrackedClaim],
+    moment: datetime,
 ) -> SharedWorkContext:
-    """Build the pinned turn-start shared-work count line (§7.2) + 2-min claim reminders (§7.4)."""
-
-    if agent is None or meta is None:
-        return SharedWorkContext()
-    team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id)
-    if not team_id:
-        return SharedWorkContext()
-    moment = (now or utc_now()).astimezone(timezone.utc)
-    mono = time.monotonic() if monotonic_now is None else float(monotonic_now)
-
     lines: list[str] = []
-
-    # 1) §7.2 / §7.9 count line (same verified person only; empty for system work per §7.7).
-    if person_id:
-        cache_key = (team_id, person_id, request_id)
-        counts = _cache_get(cache_key, monotonic_now=mono, ttl_seconds=ttl_seconds)
-        if counts is None:
-            tm = getattr(agent, "task_manager", None)
-            settings = getattr(tm, "storage_settings", None)
-            if isinstance(settings, StorageSettings):
-                counts = _read_counts_from_storage(
-                    settings,
-                    team_id=team_id,
-                    person_id=person_id,
-                    request_id=request_id,
-                    now=moment,
-                )
-                if counts is not None:
-                    _cache_put(cache_key, counts, monotonic_now=mono)
-        if counts is not None:
-            count_line = render_shared_work_count_line(
-                counts,
-                is_team_lead=bool(getattr(agent, "is_team_lead", False)),
-            )
-            if count_line:
-                lines.append(count_line)
-
-    # 2) §7.4 2-minute claim-expiry reminders (once per claim period).
-    reminded_keys_to_commit: list[tuple[str, str]] = []
-    if request_id or active_tid:
-        reminded = _reminded_claims_set(agent)
-        claims = _merged_task_claims(
-            agent,
-            team_id=team_id,
-            request_id=request_id,
-            task_id=active_tid,
-            now=moment,
-            include_storage=True,
+    if counts is not None:
+        count_line = render_shared_work_count_line(
+            counts,
+            is_team_lead=bool(getattr(agent, "is_team_lead", False)),
         )
+        if count_line:
+            lines.append(count_line)
+
+    reminded_keys_to_commit: list[tuple[str, str]] = []
+    if claims:
+        reminded = _reminded_claims_set(agent)
         for claim in sorted(claims.values(), key=lambda c: (c.ends_at, c.claim_id)):
             dedupe_key = (claim.claim_id, format_storage_utc(claim.ends_at))
             if dedupe_key in reminded:
@@ -808,6 +690,7 @@ def build_shared_work_context_for_agent(
 
     commit_cb: Optional[Callable[[], None]] = None
     if reminded_keys_to_commit:
+
         def _commit() -> None:
             store = _reminded_claims_set(agent)
             for key in reminded_keys_to_commit:
@@ -821,72 +704,117 @@ def build_shared_work_context_for_agent(
     return SharedWorkContext(text="\n".join(lines), commit=commit_cb)
 
 
-def apply_resumed_shared_work_context(strands_agent: Any, text: str) -> None:
-    """Update or clear the single resumed-turn shared-work status block on ``strands_agent`` (§7.2)."""
+def build_shared_work_context_for_agent(
+    agent: Any,
+    meta: Any,
+    *,
+    task_id: str = "",
+    now: Optional[datetime] = None,
+    monotonic_now: Optional[float] = None,
+    ttl_seconds: float = SHARED_WORK_COUNT_CACHE_TTL_SECONDS,
+) -> SharedWorkContext:
+    """Synchronous turn-start builder (invoked inside ``DefaultContextEngine.assemble`` on the ops lane)."""
 
-    if strands_agent is None:
-        return
-    previous: str = str(getattr(strands_agent, "_shared_work_resume_injected", "") or "")
-    content = getattr(strands_agent, "system_prompt_content", None)
-    if isinstance(content, list):
-        blocks = list(content)
-        if previous:
-            prev_block = {"text": previous}
-            if prev_block in blocks:
-                blocks.remove(prev_block)
-        if text:
-            blocks.append({"text": text})
-            strands_agent._shared_work_resume_injected = text
+    if agent is None or meta is None:
+        return SharedWorkContext()
+    team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id)
+    if not team_id:
+        return SharedWorkContext()
+    moment = (now or utc_now()).astimezone(timezone.utc)
+    mono = time.monotonic() if monotonic_now is None else float(monotonic_now)
+    tm = getattr(agent, "task_manager", None)
+    settings = getattr(tm, "storage_settings", None)
+
+    counts: Optional[PersonWorkCount] = None
+    if person_id:
+        cache_key = (team_id, person_id, request_id)
+        counts = _cache_get(cache_key, monotonic_now=mono, ttl_seconds=ttl_seconds)
+        if counts is None and isinstance(settings, StorageSettings):
+            counts = _read_counts_from_storage(
+                settings,
+                team_id=team_id,
+                person_id=person_id,
+                request_id=request_id,
+                now=moment,
+            )
+            if counts is not None:
+                _cache_put(cache_key, counts, monotonic_now=mono)
+
+    task_info = (
+        tm.get_task_info(active_tid)
+        if (tm is not None and active_tid and hasattr(tm, "get_task_info"))
+        else None
+    )
+    db_claims = (
+        _read_active_claims_from_storage(
+            settings,
+            team_id=team_id,
+            request_id=request_id,
+            task_id=active_tid,
+            now=moment,
+        )
+        if (active_tid and isinstance(settings, StorageSettings))
+        else []
+    )
+    claims = _merge_holder_claims(task_info, db_claims) if active_tid else {}
+    return _assemble_shared_work_context(agent, counts=counts, claims=claims, moment=moment)
+
+
+async def build_shared_work_context_for_agent_async(
+    agent: Any,
+    meta: Any,
+    *,
+    task_id: str = "",
+    now: Optional[datetime] = None,
+    monotonic_now: Optional[float] = None,
+    ttl_seconds: float = SHARED_WORK_COUNT_CACHE_TTL_SECONDS,
+) -> SharedWorkContext:
+    """Async builder for resumed turns: reads task state on ``operations_runtime`` and DB in ``to_thread`` (C52)."""
+
+    if agent is None or meta is None:
+        return SharedWorkContext()
+    team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id)
+    if not team_id:
+        return SharedWorkContext()
+    moment = (now or utc_now()).astimezone(timezone.utc)
+    mono = time.monotonic() if monotonic_now is None else float(monotonic_now)
+    tm = getattr(agent, "task_manager", None)
+    settings = getattr(tm, "storage_settings", None)
+
+    counts: Optional[PersonWorkCount] = None
+    if person_id:
+        counts = await refresh_shared_work_count_cache(
+            agent,
+            meta,
+            task_id=active_tid,
+            now=moment,
+            monotonic_now=mono,
+            ttl_seconds=ttl_seconds,
+        )
+
+    task_info = None
+    if tm is not None and active_tid and hasattr(tm, "get_task_info"):
+        ops = getattr(tm, "operations_runtime", None)
+        if ops is not None and hasattr(ops, "run"):
+            task_info = await ops.run(tm.get_task_info, active_tid)
         else:
-            strands_agent._shared_work_resume_injected = ""
-        strands_agent.system_prompt = blocks
-        return
+            task_info = tm.get_task_info(active_tid)
 
-    current = str(getattr(strands_agent, "system_prompt", None) or "")
-    if previous and previous in current:
-        had_prefix_gap = previous.startswith("\n\n")
-        at_start = current.startswith(previous)
-        current = current.replace(previous, "", 1)
-        if at_start and not had_prefix_gap and current.startswith("\n\n"):
-            current = current[2:]
-    if text:
-        block = f"\n\n{text}" if current else text
-        strands_agent.system_prompt = f"{current}{block}"
-        strands_agent._shared_work_resume_injected = block
-    else:
-        strands_agent.system_prompt = current
-        strands_agent._shared_work_resume_injected = ""
+    db_claims: list[TrackedClaim] = []
+    if active_tid and isinstance(settings, StorageSettings):
+        db_claims = await asyncio.to_thread(
+            _read_active_claims_from_storage,
+            settings,
+            team_id=team_id,
+            request_id=request_id,
+            task_id=active_tid,
+            now=moment,
+        )
+    claims = _merge_holder_claims(task_info, db_claims) if active_tid else {}
+    return _assemble_shared_work_context(agent, counts=counts, claims=claims, moment=moment)
 
 
 # -- §7.9 exception-only task.result.coordination --------------------------------------------
-
-
-def _record_coord_event_sync(agent: Any, *, task_id: str, payload: dict[str, Any]) -> None:
-    if not agent or not task_id:
-        return
-    event_id = new_id("sw_ev")
-    record = {**payload, "event": COORDINATION_EXCEPTION_EVENT, "coord_event_id": event_id}
-    _local_coord_events_store(agent).setdefault(task_id, []).append(record)
-    _append_task_history_sync_best_effort(
-        agent,
-        task_id=task_id,
-        summary=f"Shared-work coordination event: {payload.get('kind')}.",
-        details=record,
-    )
-
-
-async def _record_coord_event_async(agent: Any, *, task_id: str, payload: dict[str, Any]) -> None:
-    if not agent or not task_id:
-        return
-    event_id = new_id("sw_ev")
-    record = {**payload, "event": COORDINATION_EXCEPTION_EVENT, "coord_event_id": event_id}
-    _local_coord_events_store(agent).setdefault(task_id, []).append(record)
-    await _append_task_history_async_best_effort(
-        agent,
-        task_id=task_id,
-        summary=f"Shared-work coordination event: {payload.get('kind')}.",
-        details=record,
-    )
 
 
 async def record_coordination_wait_refused(
@@ -896,7 +824,7 @@ async def record_coordination_wait_refused(
     target: Mapping[str, Any],
     reason: str,
 ) -> None:
-    """Record a refused ``shared_work(action="wait")`` for §7.9 ``task.result.coordination``."""
+    """Persist a refused ``shared_work(action="wait")`` for §7.9 ``task.result.coordination``."""
 
     on_kind = str(target.get("type") or "")
     clean_reason = str(reason or "").strip()
@@ -904,68 +832,65 @@ async def record_coordination_wait_refused(
         res = str(target.get("resource") or "").strip()
         if not res or clean_reason not in _VALID_WAIT_REFUSAL_REASONS_RESOURCE:
             return
-        await _record_coord_event_async(
-            agent,
-            task_id=task_id,
-            payload={"kind": "wait_refused", "on": "resource", "resource": res, "reason": clean_reason},
-        )
+        payload = {"kind": "wait_refused", "on": "resource", "resource": res, "reason": clean_reason}
     elif on_kind == "request":
         other = str(target.get("root_task_id") or "").strip()
         if not other or clean_reason not in _VALID_WAIT_REFUSAL_REASONS_REQUEST:
             return
-        await _record_coord_event_async(
-            agent,
-            task_id=task_id,
-            payload={
-                "kind": "wait_refused",
-                "on": "request",
-                "other_root_task_id": other,
-                "reason": clean_reason,
-            },
-        )
+        payload = {
+            "kind": "wait_refused",
+            "on": "request",
+            "other_root_task_id": other,
+            "reason": clean_reason,
+        }
+    else:
+        return
+    await _append_task_history_async(
+        agent,
+        task_id=task_id,
+        summary="Shared-work wait refused.",
+        details={**payload, "event": COORDINATION_EXCEPTION_EVENT, "coord_event_id": new_id("sw_ev")},
+        kind_label="wait_refused",
+    )
 
 
 async def record_coordination_note_left(agent: Any, *, task_id: str, resource: str) -> None:
-    """Record a ``shared_work(action="note")`` for §7.9 ``task.result.coordination``."""
+    """Persist a ``shared_work(action="note")`` for §7.9 ``task.result.coordination``."""
 
     clean_res = str(resource or "").strip()
     if not clean_res:
         return
-    await _record_coord_event_async(
+    await _append_task_history_async(
         agent,
         task_id=task_id,
-        payload={"kind": "note_left", "resource": clean_res},
+        summary=f"Shared-work note left on {clean_res}.",
+        details={
+            "event": COORDINATION_EXCEPTION_EVENT,
+            "coord_event_id": new_id("sw_ev"),
+            "kind": "note_left",
+            "resource": clean_res,
+        },
+        kind_label="note_left",
     )
 
 
 def record_coordination_write_refused(agent: Any, *, task_id: str, resource: str) -> None:
-    """Record a ``record_busy`` write refusal for §7.9 ``task.result.coordination``."""
+    """Persist a ``record_busy`` write refusal for §7.9 ``task.result.coordination``."""
 
     clean_res = str(resource or "").strip()
     if not clean_res:
         return
-    _record_coord_event_sync(
+    _append_task_history_sync(
         agent,
         task_id=task_id,
-        payload={"kind": "write_refused", "resource": clean_res},
-    )
-
-
-def record_coordination_claim_ran_out(
-    agent: Any,
-    *,
-    task_id: str,
-    resources: Sequence[str],
-) -> None:
-    """Record a claim that expired after its last extension while work was unfinished (§7.9)."""
-
-    cleaned = [str(r).strip() for r in resources if str(r or "").strip()]
-    if not cleaned:
-        return
-    _record_coord_event_sync(
-        agent,
-        task_id=task_id,
-        payload={"kind": "claim_ran_out", "resources": cleaned},
+        summary=f"Write refused on claimed resource {clean_res}.",
+        details={
+            "event": COORDINATION_EXCEPTION_EVENT,
+            "coord_event_id": new_id("sw_ev"),
+            "kind": "write_refused",
+            "resource": clean_res,
+        },
+        kind_label="write_refused",
     )
 
 
@@ -990,7 +915,7 @@ def build_task_result_coordination(
     task_info: Any = None,
     now: Optional[datetime] = None,
 ) -> list[dict[str, Any]]:
-    """Build the §7.9 exception-only ``task.result.coordination`` list for ``task_id``.
+    """Build the §7.9 exception-only ``task.result.coordination`` list from durable history (C51).
 
     Returns an empty list when nothing exceptional happened (ordinary claims came and went
     cleanly), so callers omit ``coordination`` from the wire ``task.result`` body.
@@ -1003,6 +928,8 @@ def build_task_result_coordination(
         tm = getattr(agent, "task_manager", None)
         if tm is not None and hasattr(tm, "get_task_info"):
             task_info = tm.get_task_info(task_id)
+    if task_info is None:
+        return []
 
     waited_res: list[dict[str, str]] = []
     waited_req: list[dict[str, str]] = []
@@ -1014,17 +941,21 @@ def build_task_result_coordination(
     seen_coord_ids: set[str] = set()
     seen_wait_ids: set[str] = set()
 
-    def _consume_details(details: Mapping[str, Any]) -> None:
+    history = getattr(getattr(task_info, "task", None), "execution_history", None) or ()
+    for entry in history:
+        details = getattr(entry, "details", None)
+        if not isinstance(details, Mapping):
+            continue
         ev = details.get("event")
         if ev == SHARED_WORK_WAIT_ENDED_EVENT:
             wid = str(details.get("wait_id") or "")
             if wid and wid in seen_wait_ids:
-                return
+                continue
             if wid:
                 seen_wait_ids.add(wid)
             on_obj = details.get("on")
             if not isinstance(on_obj, Mapping):
-                return
+                continue
             why = str(details.get("why") or "timed_out")
             fb = bool(details.get("fallback"))
             on_type = str(on_obj.get("type") or "")
@@ -1038,13 +969,13 @@ def build_task_result_coordination(
                     waited_req.append(
                         {"other_root_task_id": other, "ended": _map_request_wait_ended(why, fallback=fb)}
                     )
-            return
+            continue
 
         if ev != COORDINATION_EXCEPTION_EVENT:
-            return
+            continue
         cid = str(details.get("coord_event_id") or "")
         if cid and cid in seen_coord_ids:
-            return
+            continue
         if cid:
             seen_coord_ids.add(cid)
         kind = str(details.get("kind") or "")
@@ -1063,42 +994,21 @@ def build_task_result_coordination(
             res = str(details.get("resource") or "").strip()
             if res:
                 write_refused.append(res)
-        elif kind == "claim_ran_out":
-            raw_res = details.get("resources")
-            if isinstance(raw_res, Sequence) and not isinstance(raw_res, (str, bytes)):
-                for item in raw_res:
-                    r = str(item or "").strip()
-                    if r:
-                        claim_ran_out.append(r)
         elif kind == "note_left":
             res = str(details.get("resource") or "").strip()
             if res:
                 note_left.append(res)
 
-    history = getattr(getattr(task_info, "task", None), "execution_history", None) or ()
-    for entry in history:
-        details = getattr(entry, "details", None)
-        if isinstance(details, Mapping):
-            _consume_details(details)
-
-    if agent is not None:
-        for local_rec in _local_coord_events_store(agent).get(task_id, ()):
-            _consume_details(local_rec)
-
-        # Detect any claim of this task that reached its last extension and expired while still un-released.
-        tracked: dict[str, TrackedClaim] = {}
-        if task_info is not None:
-            tracked.update(_tracked_claims_from_history(task_info))
-        tracked.update(_tracked_claims_store(agent).get(task_id) or {})
-        for claim in tracked.values():
-            if (
-                not claim.released
-                and claim.extensions_used >= CLAIM_MAX_EXTENSIONS
-                and claim.ends_at.astimezone(timezone.utc) <= moment
-            ):
-                for res in claim.resources:
-                    if res not in claim_ran_out:
-                        claim_ran_out.append(res)
+    # Detect any claim of this task that reached 0 extensions left and expired before release (C49).
+    for claim in _tracked_claims_from_history(task_info).values():
+        if (
+            not claim.released
+            and claim.extensions_left == 0
+            and claim.ends_at.astimezone(timezone.utc) <= moment
+        ):
+            for res in claim.resources:
+                if res not in claim_ran_out:
+                    claim_ran_out.append(res)
 
     events: list[dict[str, Any]] = []
     if waited_res:
@@ -1153,7 +1063,6 @@ def build_task_result_coordination(
     if not events:
         return []
 
-    # Validate against the frozen wire schema (TaskResultBody.coordination) before returning.
     validated_body = TaskResultBody.model_validate(
         {
             "task_id": task_id,
@@ -1168,6 +1077,21 @@ def build_task_result_coordination(
     )
     dumped = validated_body.model_dump(mode="json", exclude_none=True)
     return list(dumped.get("coordination") or ())
+
+
+def extract_coordination_events_from_task(task: Any) -> list[dict[str, Any]]:
+    """Read decoded §7.9 coordination events from a decoded ``Task``'s ``execution_history`` (C48)."""
+
+    history = getattr(task, "execution_history", None) or ()
+    for entry in reversed(history):
+        details = getattr(entry, "details", None)
+        if (
+            isinstance(details, Mapping)
+            and details.get("event") == SUBTASK_COORDINATION_SUMMARY_EVENT
+            and isinstance(details.get("coordination"), list)
+        ):
+            return [dict(item) for item in details["coordination"] if isinstance(item, Mapping)]
+    return []
 
 
 def _clean_token(raw: Any) -> str:
@@ -1264,15 +1188,16 @@ __all__ = [
     "MAX_COORDINATION_ITEMS_PER_EVENT",
     "SHARED_WORK_CLAIM_TRACKED_EVENT",
     "SHARED_WORK_COUNT_CACHE_TTL_SECONDS",
+    "SUBTASK_COORDINATION_SUMMARY_EVENT",
     "SharedWorkContext",
     "TrackedClaim",
-    "apply_resumed_shared_work_context",
     "build_shared_work_context_for_agent",
+    "build_shared_work_context_for_agent_async",
     "build_task_result_coordination",
+    "clamp_extensions_left",
     "clear_shared_work_count_cache",
-    "invalidate_shared_work_count_cache",
+    "extract_coordination_events_from_task",
     "record_claim_lifecycle",
-    "record_coordination_claim_ran_out",
     "record_coordination_note_left",
     "record_coordination_wait_refused",
     "record_coordination_write_refused",

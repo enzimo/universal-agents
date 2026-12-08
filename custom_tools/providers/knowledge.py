@@ -107,7 +107,12 @@ def _run(action: Any) -> str | dict[str, Any]:
     try:
         return json.dumps(action(knowledge_service(agent), knowledge_actor(agent)), default=str)
     except KnowledgeError as error:
-        return failed(error.payload())
+        payload = error.payload()
+        if error.code == "record_busy":
+            from custom_agents.record_busy_enrichment import enrich_record_busy_details
+
+            payload = enrich_record_busy_details(agent, payload)
+        return failed(payload)
 
 
 def _by(kind: str, agent_type: str) -> str:

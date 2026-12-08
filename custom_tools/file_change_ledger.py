@@ -46,7 +46,7 @@ from access_control import safe_open
 from access_control.folders import FolderRoots
 from access_control.safe_open import REASON_TOO_LARGE, UnsafePath
 from custom_agents.change_writers import agent_change_writer
-from custom_messages.enums import ChangeRecordKind
+from custom_messages.enums import ChangeRecordKind, ChangeRefusal
 from custom_tools import file_access
 from custom_tools.file_access import FileLocation, MAX_MOVE_BYTES, _for_writing, _safely, locate
 from custom_tools.path_policy import ensure_allowed_path
@@ -686,16 +686,21 @@ def checked_remove_env_tree(env_dir: Path, *, agent: Any = None) -> FileLocation
 def file_refusal_result(refusal: ChangeRefused) -> dict[str, Any]:
     """Format a ``ChangeRefused`` from a covered file tool with structured reason_code, case_id, and brief."""
 
+    details = refusal.details
+    if refusal.reason is ChangeRefusal.RECORD_BUSY:
+        from custom_agents.record_busy_enrichment import enrich_record_busy_details
+
+        details = enrich_record_busy_details(get_agent_ref(), refusal.details)
     payload: dict[str, Any] = {
         "error": refusal.message,
         "error_code": refusal.reason.value,
         "reason_code": refusal.reason.value,
-        **refusal.details,
+        **details,
     }
     return {
         "status": "error",
         "reason_code": refusal.reason.value,
-        **{k: v for k, v in refusal.details.items() if k in {"case_id", "brief"}},
+        **{k: v for k, v in details.items() if k in {"case_id", "brief", "claim", "holder_description", "notes", "choices", "external_text_notice"}},
         "content": [{"text": json.dumps(payload)}],
     }
 
