@@ -887,12 +887,6 @@ that leads to it (owner's request 2026-10-12).
   second request pauses behind another request's claim, show **Waiting for
   another request** with the claimed resource label (and release/expiry updates
   on refresh).
-- **Schedules** (in Settings → **Tasks** / schedule management views) show each
-  schedule's delivery kind: plain text reminders created with
-  `action_type="fixed_message"` display a **Reminder** badge (and a toggle when
-  creating/editing) noting that they send fixed text directly without starting a
-  model turn, while team-wide `schedule_kind` defaults show administrators which
-  specialist type handles each recurring work category by default.
   Limit description previews to 280 characters and waiting/activity previews to
   240 characters, with at most three visible lines per long preview. Offer a
   keyboard-accessible disclosure for the full received text. Keep expanded text
@@ -913,6 +907,11 @@ that leads to it (owner's request 2026-10-12).
   destructive request automatically. Preserve the outcome message when a purge
   shrinks the list to an earlier page; a refresh failure must label the old list
   as potentially outdated.
+- In the chat's runtime controls → **Schedules** view, each schedule card shows
+  whether it is a reminder that sends set text (**Fixed reminder (0 turns)**) or
+  an **Agent task**, with an action to **Switch to fixed reminder** or **Switch
+  to agent task**. Administrators also see team-wide schedule kind defaults
+  listed as `kind → agent type` with a remove control for each default.
 - Team shows running members and a separate **Defined agent classes** table with
   names and descriptions, including classes with no running instance. Catalog
   text is rendered as text. Task paging, refresh errors and mutation
@@ -1230,7 +1229,7 @@ that leads to it (owner's request 2026-10-12).
 - Decision buttons are bound to server choice keys: **Keep current**, **Use
   this change** (applied once against the recorded digest and refused with a
   plain-language conflict notice if the record or values changed again while
-  the review was open), and **Cancel both / Let the agent skip**.
+  the review was open), and **Stop request**.
 - Open change review cards expire automatically after **2 days** and withdraw
   automatically if the person sends a new message in that thread or stops the
   waiting task.

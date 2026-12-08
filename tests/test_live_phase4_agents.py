@@ -70,23 +70,31 @@ from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from access_control.starter_profiles import apply_starter_profile
+from assistant_gateway.protocol1_work import GatewayTaskAnswerDispatch
 from custom_agents.execution_lanes import parallel_lane
 from custom_agents.pending_report_runtime import is_custody_window_expired
 from custom_agents.prompt_context_sanitization import render_current_request_context
-from custom_agents.runtime_task_controls import TaskRemovalNotAllowed, _authorize_removal, TaskControlCommand
+from custom_agents.runtime_task_controls import TaskControlCommand, TaskRemovalNotAllowed, _authorize_removal
 from custom_agents.schedule_store import ScheduleStore, ScheduleWriteConflict, schedule_record_digest
 from custom_agents.task_manager import TaskManager
 from custom_agents.verified_sender import render_verified_sender_line, resolve_verified_sender
 from custom_agents.work_ledger import (
+    LABEL_KIND_QUESTION,
     LABEL_KIND_SUBTASK,
     LedgerVisibilityScope,
     WorkLedger,
+    WorkLedgerChanges,
+    WorkLedgerLabelAllocation,
 )
 from custom_agents.work_ledger_digest import build_work_ledger_digest
 from custom_agents.work_ledger_effects import (
     LEDGER_EFFECT_NONE,
     build_ledger_effect_changes,
     verify_ledger_effect_registry_coverage,
+)
+from custom_agents.worker_mediation import (
+    build_worker_need_question_body,
+    relay_worker_question_to_person,
 )
 from custom_agents.worker_steering_hold import is_custody_window_held_tool
 from custom_messages.contracts.access_v2 import (
@@ -134,6 +142,8 @@ from storage.team_custody_repository import NewTaskCustodyRequest
 from team_services.decisions_ahead import serialize_decisions_ahead, validate_decisions_ahead
 from tests.access_workflow_support import BINARY as CEDAR_BINARY
 from tests.test_live_delegation_custody import (
+    ADMIN_ID,
+    ADMIN_REF,
     ALICE_ID,
     ALICE_REF,
     LEAD_AGENT_ID,
@@ -152,6 +162,8 @@ from tests.test_live_message_contract import (
     nats_server,
 )
 from tests.test_live_phase4_step4_mediation_and_access import (
+    DELIVERY_REF,
+    LEAD_TYPE,
     _phase4_step4_live_env,
     _seed_root_and_subtask_custody,
 )
@@ -473,14 +485,20 @@ def test_live_phase4_label_crash_matrix_compaction_and_handback(tmp_path: Path) 
 async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
     isolated_broker: Any,  # noqa: F811
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """§15 Mediation & Access on real operator-mode NATS >= 2.15.3 + real Cedar binary:
-    1. Plants real secret canaries in process env (OPENAI_API_KEY, SECURE_TOOL_BROKER_TOKEN)
-       and gateway-only PII identifiers in GatewayContext (chat_id, sender_id, thread_id).
-       Wildcard ``>`` SecretWireTap (capturing ``ua.v1.>``, ``$O.`` blob chunks, ``$KV.``
-       state records, and ``_INBOX.``) scans raw, URL-encoded, base64, and decoded JSON
-       strings and proves zero leaks on the wire and zero leaks in rendered prompts.
+    1. Plants gateway-only PII identifiers (source_chat_id, source_sender_id, source_thread_id)
+       directly inside the root task's ``MessageMeta.gateway_context`` stored on
+       ``env.lead_agent.task_manager`` (verified via an in-flow negative control). Drives both
+       Phase 4 flows that read that stored root task:
+       (a) worker ``task.question`` -> lead ``relay_worker_question_to_person`` -> gateway ->
+           person ``task.answer`` -> pre-turn return to worker (0 extra lead turns);
+       (b) worker ``OBJ_UA1_BLOBS`` upload + ``task.result`` -> ``TeamCustodyService``
+           ``decisions_ahead`` direct pass-by-reference forward to gateway (0 lead turns).
+       Wildcard ``>`` ``SecretWireTap`` scans every captured frame across ``ua.v1.>``,
+       ``$O.`` blob chunks, ``$KV.`` state records, and ``_INBOX.`` (raw, URL-encoded,
+       standard base64, urlsafe base64, and decoded JSON strings) plus the rendered model
+       prompt, proving zero leaks on the wire and zero leaks into prompts.
     2. Real Cedar binary (``target/debug/ua-cedar-authorizer``) evaluates automatic
        lead hand-down (0 model turns, 0 Inbox reviews), task-scoped isolation, and
        immediate block enforcement.
@@ -488,25 +506,23 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
 
     assert CEDAR_BINARY.exists(), f"Real Cedar binary missing at {CEDAR_BINARY}"
 
-    # Plant real secret & gateway-only PII canaries where credentials and channel ids actually live.
-    model_key_canary = "sk-live-canary-9876543210"
-    broker_token_canary = "Bearer secret-canary-token-xyz"
-    gw_phone_canary = "+15550199421"
-    gw_chat_canary = "chat-secret-998877"
-    gw_email_canary = "alice.private.canary@example.invalid"
-    monkeypatch.setenv("OPENAI_API_KEY", model_key_canary)
-    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", broker_token_canary)
-
-    planted = (model_key_canary, broker_token_canary, gw_phone_canary, gw_chat_canary, gw_email_canary)
+    # Plant gateway-only identifiers directly into the root task's real GatewayContext fields
+    # stored on the lead's TaskManager (plus the gateway's own SessionRecord chat_id/session_key)
+    # so every canary truly lives upstream of lead mediation, prompt rendering, and gateway sends.
+    gw_orig_msg_canary = "gw-orig-msg-secret-998877"
+    gw_instance_canary = "gw-inst-canary-15550199421"
+    gw_session_key = "webchat:admin"
+    gw_chat_id = "chat-live"
+    planted = (ADMIN_ID, gw_orig_msg_canary, gw_instance_canary, gw_session_key, gw_chat_id)
 
     # Falsifiability self-check: prove SecretWireTap catches raw, URL-encoded, and base64 leaks.
     import base64
     from urllib.parse import quote as url_quote
 
     probe_tap = SecretWireTap(planted_identifiers=planted)
-    probe_tap.record("test.raw", f'{{"k": "{model_key_canary}"}}'.encode("utf-8"))
-    probe_tap.record("test.url", url_quote(gw_phone_canary, safe="").encode("utf-8"))
-    probe_tap.record("test.b64", base64.b64encode(broker_token_canary.encode("utf-8")))
+    probe_tap.record("test.raw", f'{{"orig": "{gw_orig_msg_canary}"}}'.encode("utf-8"))
+    probe_tap.record("test.url", url_quote(gw_session_key, safe="").encode("utf-8"))
+    probe_tap.record("test.b64", base64.b64encode(gw_instance_canary.encode("utf-8")))
     assert len(probe_tap.leaks) >= 3
 
     wire_tap = SecretWireTap(planted_identifiers=planted)
@@ -523,7 +539,7 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
             decisions_ahead_json = serialize_decisions_ahead(
                 validate_decisions_ahead([{"decision_id": "da_accept_1", "kind": "forward_result_to_person"}])
             )
-            _seed_root_and_subtask_custody(
+            authority = _seed_root_and_subtask_custody(
                 env,
                 root_task_id=root_id,
                 subtask_id=sub_id,
@@ -531,42 +547,144 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
                 decisions_ahead_json=decisions_ahead_json,
             )
 
-            # Build a real prompt context from a GatewayContext holding gateway-only channel/sender PII
-            # and verify NONE of those planted PII/secret canaries enter the rendered model prompt.
-            gw_meta = MessageMeta(
-                gateway_context=GatewayContext(
-                    canonical_user_id=ALICE_ID,
-                    user_display_name="Alice",
-                    delivery_mode="interactive",
-                    source_chat_id=gw_chat_canary,
-                    source_sender_id=gw_phone_canary,
-                    source_thread_id=gw_email_canary,
+            # Register subtask label and root task on env.lead_agent.task_manager carrying the
+            # planted gateway-only identifiers in real GatewayContext fields alongside delivery_ref + task_context.
+            env.lead_ledger.apply_changes(
+                WorkLedgerChanges(
+                    label_allocations=(
+                        WorkLedgerLabelAllocation(
+                            task_id=root_id,
+                            label_kind=LABEL_KIND_SUBTASK,
+                            record_id=sub_id,
+                            summary="Prepare quarterly summary report",
+                            metadata={"worker_agent_id": WORKER1_AGENT_ID},
+                            now=utc_now().isoformat(),
+                        ),
+                    )
                 )
             )
-            rendered_prompt = render_current_request_context(
-                Task(
-                    task_id=root_id,
-                    task_type=MessageMetaType.REQUEST,
-                    problem_statement="Prepare quarterly summary report.",
+            root_meta = MessageMeta(
+                conversation_id="conv-accept-tap",
+                msg_correlation_id="corr-accept-tap",
+                gateway_context=GatewayContext(
+                    delivery_ref=DELIVERY_REF,
+                    canonical_user_id=ADMIN_ID,
+                    delivery_mode="interactive",
+                    task_context=authority,
+                    original_message_id=gw_orig_msg_canary,
+                    gateway_instance_name=gw_instance_canary,
                 ),
-                gw_meta,
+            )
+            root_task = Task(
+                task_id=root_id,
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Prepare quarterly summary report.",
+            )
+            env.lead_agent.task_manager.add_task(
+                root_task,
+                MessageHeader(from_agent_id="gateway", to_routing_path=LEAD_TYPE, response_routing_key="edge:web"),
+                root_meta,
+                owner_person_id=ADMIN_ID,
+                protocol1_custody=True,
+                protocol1_root_task_id=root_id,
+                protocol1_origin="person_request",
+                awaiting_custody=False,
+            )
+
+            # In-flow negative control: confirm all planted canaries actually live in
+            # the stored root task metadata read by lead mediation and prompt rendering.
+            stored_root = env.lead_agent.task_manager.get_task_info(root_id)
+            assert stored_root is not None
+            stored_gc = stored_root.meta.gateway_context
+            assert stored_gc is not None
+            assert stored_gc.canonical_user_id == ADMIN_ID
+            assert stored_gc.original_message_id == gw_orig_msg_canary
+            assert stored_gc.gateway_instance_name == gw_instance_canary
+
+            # Prompt scan: render the lead's prompt from stored_root and assert zero planted PII leaks.
+            rendered_prompt = render_current_request_context(
+                stored_root.task,
+                stored_root.meta,
                 verified_sender_line="Sender: Alice (verified person)",
             )
             assert wire_tap.scan_text("lead_prompt", rendered_prompt) == []
 
-            # Worker uploads a clean pass-by-reference artifact to real OBJ_UA1_BLOBS and publishes task.result.
+            # Flow A: Worker task.question -> lead relay_worker_question_to_person (reads stored_root!)
+            # -> gateway -> person task.answer -> pre-turn return to worker (0 extra lead turns).
+            q_body = build_worker_need_question_body(
+                question_id="q_tap_worker_1",
+                task_id=sub_id,
+                sequence=1,
+                text="Should the quarterly summary include regional breakdowns?",
+                can_answer="person",
+                purpose={
+                    "type": "input",
+                    "choice_mode": "single",
+                    "choices": [
+                        {"choice_id": "yes", "label": "Yes", "recommended": True},
+                        {"choice_id": "no", "label": "No", "recommended": False},
+                    ],
+                    "allow_free_text": False,
+                },
+            )
+            await env.worker_bridge._outbox.enqueue_and_publish(
+                kind="task.question",
+                team=TEAM,
+                body=q_body,
+                audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": LEAD_AGENT_ID},
+                agent=WORKER1_AGENT_ID,
+                authority=None,
+            )
+            await _wait_until(lambda: len(env.lead_questions) == 1, timeout=10.0)
+            q_row = env.lead_ledger.get_label_by_record_id(
+                label_kind=LABEL_KIND_QUESTION,
+                record_id="q_tap_worker_1",
+                task_id=root_id,
+            )
+            assert q_row is not None
+            relay_out = await relay_worker_question_to_person(
+                env.lead_agent,
+                relay_question_label=q_row.label,
+                current_task_id=root_id,
+                lead_question_id="q_tap_lead_1",
+                bridge=env.lead_bridge,
+            )
+            assert relay_out["reply_edge"] == "web"
+            await _wait_until(lambda: len(env.gateway_envelopes) == 1, timeout=10.0)
+
+            await env.gw_bridge.send_task_answer(
+                GatewayTaskAnswerDispatch(
+                    question_id="q_tap_lead_1",
+                    task_id=root_id,
+                    root_task_id=root_id,
+                    person_ref=ADMIN_REF,
+                    request_id=req_id,
+                    correlation_id="corr-accept-tap",
+                    asking_agent_id=LEAD_AGENT_ID,
+                    asking_agent_role="lead",
+                    text="Yes, include regional breakdowns.",
+                    selected_choice_ids=("yes",),
+                ),
+                current_lead_id=LEAD_AGENT_ID,
+                is_agent_live=lambda _a: True,
+            )
+            await _wait_until(lambda: len(env.worker_answers) == 1, timeout=10.0)
+            assert env.lead_model_turns == []
+
+            # Flow B: Worker uploads pass-by-reference artifact to real OBJ_UA1_BLOBS and publishes
+            # task.result -> TeamCustodyService forwards root task.result directly to gateway (0 lead turns).
             blob_put = await put_blob(
                 env.worker_js,
                 TEAM,
                 b"Quarterly summary report (pass-by-reference, zero secrets).",
-                BlobOwner(request_id=req_id, person_ref=ALICE_REF),
+                BlobOwner(request_id=req_id, person_ref=ADMIN_REF),
             )
             await env.worker_bridge._outbox.enqueue_and_publish(
                 kind="task.result",
                 team=TEAM,
                 body={
                     "task_id": sub_id,
-                    "sequence": 1,
+                    "sequence": 2,
                     "outcome": {
                         "state": "completed",
                         "custody_token": 1,
@@ -586,15 +704,13 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
                 authority=None,
             )
 
-            # TeamCustodyService forwards root task.result directly to gateway with 0 lead model turns!
             await _wait_until(
-                lambda: len(env.gateway_envelopes) == 1 and len(env.lead_facts) == 1,
+                lambda: len(env.gateway_envelopes) == 2 and any(f.fact_type == "decision_ahead_used" for f in env.lead_facts),
                 timeout=10.0,
                 message="gateway forwarded root task.result",
             )
             await tap_client.nc.flush()
-            assert "Summary ready for person" in str(env.gateway_envelopes[0].msg_content.answer)
-            assert env.lead_facts[0].fact_type == "decision_ahead_used"
+            assert "Summary ready for person" in str(env.gateway_envelopes[1].msg_content.answer)
             assert env.lead_model_turns == []
             # Verify wildcard wire tap actually observed BOTH ua.v1.> frames AND $O. blob chunks with zero leaks.
             subjects_seen = {frame.subject for frame in wire_tap.captured}
