@@ -236,9 +236,21 @@ def answer_get(route: str, query: dict[str, list[str]]) -> dict[str, Any] | None
         return _history(parts[1], parts[2])
     if parts == ["counts"]:
         return {"status": "ok", "pending_proposals": len(_proposals())}
+    if parts == ["advance-approval"]:
+        return {"status": "ok", "advance_approval": _approval(False)}
     if parts[:1] == ["contributions"]:
         return _proposal_answer(parts[1:])
     return None
+
+
+def _approval(on: bool) -> dict[str, Any]:
+    """The Publishing without asking switch (assistant_gateway.knowledge_advance_approval); stateless here."""
+
+    return {
+        "available": True, "on": on, "yours": on, "notice": "",
+        "description": "Pages agents write for you go straight onto the team's pages instead of waiting here. "
+        "Changes with private details still wait for you.",
+    }
 
 
 def _proposal_answer(rest: list[str]) -> dict[str, Any] | None:
@@ -256,6 +268,10 @@ def answer_post(route: str, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str,
     """The status and JSON for a Knowledge change, or None when nothing matches."""
 
     parts = route.removeprefix(KNOWLEDGE_PREFIX).strip("/").split("/")
+    if parts == ["advance-approval"]:
+        on = body.get("on") is True
+        message = "Agents working for you now publish team pages without asking." if on else "Agents propose again."
+        return HTTPStatus.OK, {"status": "ok", "advance_approval": _approval(on), "message": message}
     if parts[:1] == ["contributions"] and len(parts) == 3:
         return HTTPStatus.OK, {"status": "ok", "page": _detail("team", _PROPOSAL["page"])}
     if parts[:1] != ["pages"] or len(parts) not in (2, 4):

@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { localTimeFormatter } from "../assistant_gateway/onboarding_web/assets/settings_support.mjs";
 import {
-  KNOWLEDGE_API, KNOWLEDGE_COUNTS_PATH, TEXT, bulkConfirmLabel, createKnowledgeClient, createKnowledgePage, mergedText,
+  KNOWLEDGE_API, KNOWLEDGE_APPROVAL_PATH, KNOWLEDGE_COUNTS_PATH, TEXT, bulkConfirmLabel, createKnowledgeClient, createKnowledgePage, mergedText,
   pendingProposals, proposalCountLabel,
 } from "../assistant_gateway/onboarding_web/assets/knowledge_page.mjs";
 import { describeFlag, lineDiff } from "../assistant_gateway/onboarding_web/assets/knowledge_render.mjs";
@@ -420,11 +420,22 @@ const PROPOSAL = {
   current: detail({ body: "Deploy on Tuesdays." }),
 };
 
+const APPROVAL = {
+  available: true, on: false, yours: false, notice: "",
+  description: "Pages agents write for you go straight onto the team's pages.",
+};
+
+/** Answers the switch's state read that follows the first proposals list. */
+function answerApproval(f, approval = APPROVAL) {
+  return answer(f.requests, `${KNOWLEDGE_APPROVAL_PATH}?`, jsonResponse({ status: "ok", advance_approval: approval }));
+}
+
 async function openProposal(f) {
   f.page.switchTab("proposals");
   await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({
     status: "ok", contributions: [{ ...PROPOSAL, body: "", current: null }], total: 1,
   }));
+  await answerApproval(f);
   click(byClass(f.nodes["knowledge-list"], "knowledge-list-button")[0]);
   await answer(f.requests, `${KNOWLEDGE_API}/contributions/kb_contrib_1?`, jsonResponse({ status: "ok", contribution: PROPOSAL }));
 }
@@ -491,10 +502,45 @@ const proposalRow = (id, title, extra = {}) => ({
   review_flags: [], base_revision: 0, ...extra,
 });
 
-async function openProposalList(f, rows, total = rows.length) {
+async function openProposalList(f, rows, total = rows.length, approval = APPROVAL) {
   f.page.switchTab("proposals");
   await answer(f.requests, `${KNOWLEDGE_API}/contributions?`, jsonResponse({ status: "ok", contributions: rows, total }));
+  await answerApproval(f, approval);
 }
+
+test("the Publishing without asking switch saves at once and shows what changed", async () => {
+  const f = fixture();
+  await openProposalList(f, []);
+  const section = byClass(f.nodes["knowledge-list"], "knowledge-approval")[0];
+  assert.match(section.textContent, /Publishing without asking.*go straight onto the team's pages.*Let agents publish team pages without asking/);
+  assert.match(f.nodes["knowledge-list"].textContent, /No proposals are waiting/, "shown even with nothing waiting");
+  const input = byClass(section, "knowledge-approval-input")[0];
+  assert.equal(input.getAttribute("role"), "switch");
+  assert.equal(input.checked, false);
+
+  tick(input);
+  assert.equal(input.disabled, true, "disabled while saving");
+  const saved = await answer(f.requests, KNOWLEDGE_APPROVAL_PATH, jsonResponse({
+    status: "ok", advance_approval: { ...APPROVAL, on: true, yours: true },
+    message: "Agents working for you now publish team pages without asking.",
+  }));
+  assert.equal(saved.body.on, true);
+  assert.deepEqual([input.checked, input.disabled], [true, false]);
+  assert.match(section.textContent, /now publish team pages without asking/);
+
+  tick(input, false);
+  await answer(f.requests, KNOWLEDGE_APPROVAL_PATH, jsonResponse({ status: "refused", error: "Not allowed now." }, 409));
+  assert.equal(input.checked, true, "a refusal puts the switch back");
+  assert.match(section.textContent, /Not allowed now\./);
+});
+
+test("without access control the switch is replaced by the gateway's explanation", async () => {
+  const f = fixture();
+  await openProposalList(f, [], 0, { available: false, on: false, notice: "Access control is off on this instance." });
+  const section = byClass(f.nodes["knowledge-list"], "knowledge-approval")[0];
+  assert.match(section.textContent, /Access control is off on this instance\./);
+  assert.equal(byClass(section, "knowledge-approval-input").length, 0);
+});
 
 const rowBoxes = f => byClass(f.nodes["knowledge-list"], "knowledge-row-select");
 const toolbarButton = (f, pattern) =>

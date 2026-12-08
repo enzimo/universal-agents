@@ -18,6 +18,7 @@ from typing import Any, Optional
 from strands import tool
 
 from custom_agents.change_writers import verified_work
+from custom_agents.knowledge_publish_access import may_publish
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from custom_tools.tool_results import failed
@@ -68,6 +69,9 @@ def knowledge_service(agent: Any) -> KnowledgeService:
         settings=settings,
         personal_memory=getattr(agent, "_pinned_memory_repository", None),
         send_notice_once=_notice_sender(agent),
+        # Advance approval (fn:knowledge_publish) is decided per change, only
+        # when an agent working for a person changes a team page.
+        may_publish=may_publish(agent),
         logger=getattr(agent, "_logger", None),
     )
 

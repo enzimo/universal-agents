@@ -567,6 +567,9 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                         self.knowledge.change_page,
                     ),
                     ("GET", "/api/web-chat/knowledge/counts", self.knowledge.counts),
+                    # The advance-approval switch is an access change (website_handlers.access_map).
+                    ("GET", "/api/web-chat/knowledge/advance-approval", self.access_map.knowledge_advance_approval),
+                    ("POST", "/api/web-chat/knowledge/advance-approval", self.access_map.set_knowledge_advance_approval),
                     ("GET", "/api/web-chat/knowledge/contributions", self.knowledge.list_contributions),
                     (
                         "GET",

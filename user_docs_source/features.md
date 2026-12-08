@@ -302,7 +302,11 @@ on (`agent.knowledge.enabled`).
   selected**; **Publish all** publishes every waiting proposal. Each asks you to
   confirm and says how many have flagged details. Afterwards you see how many
   were published and why any still wait, for example because the page changed
-  after it was proposed. Publishing an archive proposal archives
+  after it was proposed. To skip the proposals, turn on **Let agents publish
+  team pages without asking** at the top of the tab, or approve an agent's
+  request for it in the Inbox for one request or longer (see Access and
+  approval, "Publishing team knowledge pages without asking"); changes with
+  private details still wait here. Publishing an archive proposal archives
   the current page without changing its text, summary or tags. It has no edit
   option. Only you (or the knowledge curator
   working for you) can publish your proposals; a proposal with private details

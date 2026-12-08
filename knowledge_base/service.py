@@ -10,8 +10,12 @@ The service decides:
 2. **Where a team change goes.** An agent working for a person never changes
    the team space directly: its change becomes a pending contribution, private
    to that person, until the curator (working for that person) or the person
-   publishes it. System work and people editing in the gateway change the
-   team space directly.
+   publishes it. The one exception is advance approval: when the agent and
+   the person both hold ``fn:knowledge_publish`` for this work (decided by the
+   ``may_publish`` port, ``custom_agents.knowledge_publish_access``), a write,
+   note or archive without review flags is applied at once, with a fixed
+   history entry (``PUBLISHED_WITH_ADVANCE_APPROVAL``). System work and people
+   editing in the gateway change the team space directly.
 3. **What is never stored** (``knowledge_base.sensitive_content``): blocked
    content is refused everywhere; contact details, birth dates and text
    copied from the person's own memories are flagged for review on team-bound
@@ -98,6 +102,16 @@ PUBLISHED_AFTER_REVIEW: dict[ChangeKind, str] = {
     ChangeKind.EDIT: "Edit published after review",
     ChangeKind.ARCHIVE: "Archived after review",
 }
+# The team history entry of a change applied under the person's advance
+# approval (fn:knowledge_publish), written by trusted code for the same reason
+# as PUBLISHED_AFTER_REVIEW: the agent's own summary of work for one person may
+# carry that person's private context.
+PUBLISHED_WITH_ADVANCE_APPROVAL: dict[ChangeKind, str] = {
+    ChangeKind.CREATE: "New page published with advance approval",
+    ChangeKind.EDIT: "Edit published with advance approval",
+    ChangeKind.RESTORE: "Restored with advance approval",
+    ChangeKind.ARCHIVE: "Archived with advance approval",
+}
 # The longest freeze a curator or person may set (a week).
 MAX_FREEZE_MINUTES = 7 * 24 * 60
 _PERSONAL_PAGES_COMPARED = 100
@@ -111,6 +125,9 @@ _LINKS_RESOLVED = 100
 
 # Text of the person's own memories and personal pages, for the overlap check.
 PersonalTexts = Callable[[str], Iterable[str]]
+# Whether the acting agent may change team pages directly in this work for a
+# person (advance approval, fn:knowledge_publish); asked only when it applies.
+MayPublish = Callable[[KnowledgeActor], bool]
 
 
 @dataclass(frozen=True)
@@ -183,6 +200,7 @@ class KnowledgeService:
         settings: KnowledgeSettings,
         personal_texts: Optional[PersonalTexts] = None,
         send_notice_once: Optional[NoticeSender] = None,
+        may_publish: Optional[MayPublish] = None,
         logger: Optional[logging.Logger] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -194,6 +212,7 @@ class KnowledgeService:
         )
         self._personal_texts = personal_texts
         self._send_notice_once = send_notice_once
+        self._may_publish = may_publish
         self._logger = logger or logging.getLogger(__name__)
         self._clock = clock
 
@@ -473,11 +492,15 @@ class KnowledgeService:
             page_id=current.page_id if current else "",
             action=WriteAction.CREATE if current is None else WriteAction.EDIT,
         )
-        if self._needs_contribution(actor, key):
+        direct_summary = self._direct_summary(
+            actor, key, review, change_kind, change_summary, page_id=current.page_id if current else ""
+        )
+        if direct_summary is None:
             kind = ContributionKind.CREATE if current is None else ContributionKind.EDIT
             return self._propose(
                 actor, key, kind, page_draft, current, base_revision, change_summary, review, write_key=write_key
             )
+        change_summary = direct_summary
         self._require_review_confirmed(actor, review, confirm_review, page_id=current.page_id if current else "")
         page = self._repository.apply_page_change(
             self._change(key, base_revision, page_draft, PageStatus.ACTIVE, change_kind, change_summary, actor),
@@ -526,7 +549,9 @@ class KnowledgeService:
                 f"The note has {len(text)} characters; the limit is {self._limits.max_note_chars}. Shorten it.",
             )
         review = self._check_content(actor, page.key, (text,), page_id=page.page_id, action=WriteAction.NOTE)
-        if self._needs_contribution(actor, page.key):
+        if self._needs_contribution(actor, page.key) and not self._publishes_directly(
+            actor, review, page_id=page.page_id, slug=page.slug
+        ):
             draft = PageDraft(title=page.title, page_type=page.page_type, summary="", tags=(), body=text)
             return self._propose(actor, page.key, ContributionKind.NOTE, draft, page, page.revision, "", review)
         self._require_review_confirmed(actor, review, confirm_review, page_id=page.page_id)
@@ -558,8 +583,10 @@ class KnowledgeService:
         # The reason goes into the page's history, so it is checked like page text.
         review = self._check_content(actor, page.key, (summary,), page_id=page.page_id, action=WriteAction.ARCHIVE)
         draft = PageDraft(page.title, page.page_type, page.summary, page.tags, page.body)
-        if self._needs_contribution(actor, page.key):
+        direct_summary = self._direct_summary(actor, page.key, review, ChangeKind.ARCHIVE, summary, page_id=page.page_id)
+        if direct_summary is None:
             return self._propose(actor, page.key, ContributionKind.ARCHIVE, draft, page, base_revision, summary, review)
+        summary = direct_summary
         self._require_review_confirmed(actor, review, False, page_id=page.page_id)
         changed = self._repository.apply_page_change(
             self._change(page.key, base_revision, draft, PageStatus.ARCHIVED, ChangeKind.ARCHIVE, summary, actor),
@@ -1011,6 +1038,49 @@ class KnowledgeService:
 
         return key.space is KnowledgeSpace.TEAM and actor.is_agent and bool(actor.work_person_id)
 
+    def _direct_summary(
+        self,
+        actor: KnowledgeActor,
+        key: PageKey,
+        review: tuple[str, ...],
+        change_kind: ChangeKind,
+        change_summary: str,
+        *,
+        page_id: str,
+    ) -> Optional[str]:
+        """The history entry for a change applied directly, or None when it must be proposed.
+
+        Changes that need no proposal keep their own summary; an agent's team
+        change for a person under advance approval gets the fixed entry.
+        """
+
+        if not self._needs_contribution(actor, key):
+            return change_summary
+        if self._publishes_directly(actor, review, page_id=page_id, slug=key.slug):
+            return PUBLISHED_WITH_ADVANCE_APPROVAL[change_kind]
+        return None
+
+    def _publishes_directly(self, actor: KnowledgeActor, review: tuple[str, ...], *, page_id: str, slug: str) -> bool:
+        """Whether a team change an agent makes for a person skips the proposal (advance approval).
+
+        Only without review flags: flagged private details always wait for the
+        person or the curator, even with advance approval (owner's decision
+        2026-12-08), so a flagged change is proposed without asking the port
+        (whose check may record a worker's hand-on). The port is asked only
+        here, so writes that need no decision cost no access check.
+        """
+
+        if self._may_publish is None or review:
+            return False
+        if not self._may_publish(actor):
+            return False
+        self._logger.info(
+            "A team knowledge change is applied under the person's advance approval. "
+            "event=knowledge_advance_approval_applied agent_type=%s task_id=%s work_id=%s page_id=%s slug=%s",
+            actor.agent_type, actor.task_id, actor.work_id, page_id, slug,
+        )
+        return True
+
     def _limits_for(self, actor: KnowledgeActor) -> Optional[KnowledgeWriteLimits]:
         return self._limits if actor.is_agent else None
 
@@ -1276,6 +1346,7 @@ __all__ = [
     "MAX_FREEZE_MINUTES",
     "MergeResult",
     "PERSONAL_OVERLAP_KIND",
+    "PUBLISHED_WITH_ADVANCE_APPROVAL",
     "PageLink",
     "PageView",
     "WriteResult",
@@ -1297,6 +1368,7 @@ def knowledge_service_for(
     settings: KnowledgeSettings,
     personal_memory: Any = None,
     send_notice_once: Optional[NoticeSender] = None,
+    may_publish: Optional[MayPublish] = None,
     logger: Optional[logging.Logger] = None,
 ) -> KnowledgeService:
     """The knowledge service on a store, with a person's memories for the overlap check.
@@ -1304,6 +1376,7 @@ def knowledge_service_for(
     One builder for agents' tools (``custom_tools.providers.knowledge.knowledge_service``)
     and the team services' people's commands (``team_services.knowledge``), so both apply
     the same settings. ``personal_memory`` is the pinned memory store, or None.
+    ``may_publish`` decides advance approval for agents (None: agents always propose).
     """
 
     def personal_texts(person_id: str) -> list[str]:
@@ -1316,6 +1389,7 @@ def knowledge_service_for(
         settings=settings,
         personal_texts=personal_texts,
         send_notice_once=send_notice_once,
+        may_publish=may_publish,
         logger=logger,
     )
 

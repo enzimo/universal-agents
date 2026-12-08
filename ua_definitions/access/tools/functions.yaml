@@ -80,6 +80,13 @@ tool_sets:
   - tool_set_id: knowledge_review
     display_name: Knowledge review
     description: Publishing or rejecting team knowledge changes proposed from a person's work, and keeping the knowledge base tidy.
+  # Advance approval for team knowledge changes (fn:knowledge_publish, owner's
+  # decision 2026-12-08). Members hold it so each person can give it to agents
+  # for their own work; no agent holds it by default and no starter profile
+  # gives it, so agents keep proposing until a person says otherwise.
+  - tool_set_id: knowledge_publishing
+    display_name: Knowledge publishing without review
+    description: Letting agents working for a person change team knowledge pages directly instead of proposing each change.
   - tool_set_id: internet
     display_name: Internet access
     description: Web search and research tools, and the network for code in the sandbox. Every agent and person holds it unless someone blocks it.
@@ -357,6 +364,23 @@ tools:
       knowledge_write: {level: write, record_kind: knowledge_page, key_inputs: [body, title, base_revision]}
       knowledge_add_note: {level: write, record_kind: knowledge_page}
       knowledge_archive: {level: write, record_kind: knowledge_page}
+
+  # Decided inside knowledge_write, knowledge_add_note and knowledge_archive
+  # (custom_agents.knowledge_publish_access) when an agent working for a person
+  # changes a team page: with it, held by both the agent and the person, the
+  # change is applied at once instead of becoming a proposal (owner's decision
+  # 2026-12-08, an exception to the 2026-10-10 rule that only the curator or
+  # the person publishes). Changes with flagged private details still wait for
+  # review; blocked content and write limits apply as always. One-time grants
+  # never count (one page is not an approval of a request's pages), so agents
+  # ask for it for their task or until revoked; the Knowledge page's switch
+  # gives it to TeamLead, to hand on, for the person's work.
+  - tool_id: fn:knowledge_publish
+    display_name: Publish team knowledge pages without review
+    description: Let agents working for you change team knowledge pages directly instead of proposing each change. Changes with private details such as contact details still wait for your review.
+    tool_sets: [knowledge_publishing]
+    operations:
+      publish: write
 
   # KnowledgeCuratorAgent's tools (custom_tools/providers/knowledge_curation.py).
   # A contribution is reachable only in work for its own person; decisions are

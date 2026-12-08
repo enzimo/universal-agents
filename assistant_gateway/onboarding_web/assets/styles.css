@@ -9660,6 +9660,16 @@ body.is-theme-customizing {
   overflow-wrap: anywhere;
 }
 
+/* My proposals: the Publishing without asking switch reuses the Access page's
+   box and switch row (access-map-profile, access-map-history-switch). */
+.knowledge-approval {
+  margin-bottom: 0;
+}
+
+.knowledge-approval > .settings-subsection-title {
+  margin: 0;
+}
+
 /* My proposals: a checkbox left of each row's button and the Inbox Notices
    toolbar layout above the rows (ui/DESIGN.md, Knowledge Page). */
 .knowledge-list-item.has-select {

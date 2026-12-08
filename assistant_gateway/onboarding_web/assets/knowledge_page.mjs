@@ -15,7 +15,10 @@
  *   toolbar above the rows publishes or withdraws the ticked proposals, or
  *   publishes every waiting one, one request per proposal through the same
  *   routes as a single decision, then says how many it changed and why any
- *   were left waiting. The tab's badge counts them (ui/DESIGN.md, "Attention
+ *   were left waiting. Above them, the **Publishing without asking** switch
+ *   lets agents working for the person change team pages directly (an access
+ *   grant the gateway gives and removes, assistant_gateway.knowledge_advance_approval).
+ *   The tab's badge counts them (ui/DESIGN.md, "Attention
  *   counts"), kept current while the page is open; Settings' Knowledge link
  *   and the cog show the same count (settings_controls.mjs).
  *
@@ -42,6 +45,8 @@ import { HOME_PAGE, knowledgeAddress, readKnowledgeAddress } from "./knowledge_n
 export const KNOWLEDGE_API = "/api/web-chat/knowledge";
 // How many proposals wait for the signed-in person: `{status, pending_proposals}`.
 export const KNOWLEDGE_COUNTS_PATH = `${KNOWLEDGE_API}/counts`;
+// The advance-approval switch: `{status, advance_approval: {available, on, yours, description, notice}}`.
+export const KNOWLEDGE_APPROVAL_PATH = `${KNOWLEDGE_API}/advance-approval`;
 export const TABS = Object.freeze({ TEAM: "team", PERSONAL: "personal", PROPOSALS: "proposals" });
 export const CONFIRM_MS = 6000;
 export const TEXT = Object.freeze({
@@ -75,6 +80,10 @@ export const TEXT = Object.freeze({
   BULK_CONFLICT: "the page changed after this was proposed. Open the proposal to compare it with the page as it is now.",
   BULK_PAGE_EXISTS: "a page with the proposed name already exists. Open the proposal, then use Edit, then publish to choose another page name.",
   BULK_REVIEW: "it contains details that need your decision. Open the proposal to review them.",
+  APPROVAL_TITLE: "Publishing without asking",
+  APPROVAL_LABEL: "Let agents publish team pages without asking",
+  APPROVAL_UNREAD: "Whether agents may publish without asking could not be read. Refresh to try again.",
+  APPROVAL_NOT_SAVED: "The setting was not changed. Try again.",
 });
 
 /** The confirming label of a bulk decision: how many, and how many carry flagged details. */
@@ -195,7 +204,9 @@ export function createKnowledgePage({
   const state = { tab: TABS.TEAM, pageStatus: "active", query: "", offset: 0, total: 0, rows: [],
     selected: "", selectedPage: null, generation: 0, session: 0, view: 0, directory: false, active: false,
     // Ticked proposals (id → list row), kept across list pages until a bulk decision or tab change.
-    checked: new Map(), bulkBusy: false };
+    checked: new Map(), bulkBusy: false,
+    // The advance-approval switch's state from the gateway; null until read for the proposals tab.
+    approval: null };
   nodes.pageStatus.value = state.pageStatus;
 
   // -- small helpers -------------------------------------------------------------
@@ -403,6 +414,67 @@ export function createKnowledgePage({
     return listItem(text(proposal.title), detail, id, () => openProposal(id), select);
   }
 
+  // -- publishing without asking (advance approval) ------------------------------
+
+  function loadApproval() {
+    const session = state.session;
+    return get(KNOWLEDGE_APPROVAL_PATH, {}, TEXT.APPROVAL_UNREAD).then(payload => payload.advance_approval, error => ({
+      available: false, notice: failureMessage(error, TEXT.APPROVAL_UNREAD),
+    })).then(approval => {
+      if (session !== state.session) return;
+      state.approval = approval || { available: false, notice: TEXT.APPROVAL_UNREAD };
+      if (isProposals()) renderList();
+    });
+  }
+
+  /**
+   * The switch above the proposals (ui/DESIGN.md, Knowledge Page): flipping it
+   * saves at once; while saving it is disabled, and a refusal puts it back
+   * with the reason under it. The gateway decides whether the person may.
+   */
+  function approvalSection() {
+    const approval = state.approval || {};
+    const section = element(document, "section", "access-map-profile knowledge-approval");
+    const heading = element(document, "h4", "settings-subsection-title is-first", TEXT.APPROVAL_TITLE);
+    heading.id = "knowledge-approval-title";
+    section.setAttribute("aria-labelledby", heading.id);
+    section.append(heading);
+    if (!approval.available) {
+      if (text(approval.notice)) section.append(element(document, "p", "settings-subsection-copy", text(approval.notice)));
+      return section;
+    }
+    const row = element(document, "div", "access-map-history-switch knowledge-approval-switch");
+    const label = element(document, "span", "access-map-history-label", TEXT.APPROVAL_LABEL);
+    label.id = "knowledge-approval-label";
+    const toggle = element(document, "label", "toggle");
+    const input = element(document, "input", "knowledge-approval-input");
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.setAttribute("aria-labelledby", label.id);
+    input.checked = approval.on === true;
+    toggle.append(input, element(document, "span"));
+    row.append(label, toggle);
+    const message = element(document, "div", "knowledge-message");
+    message.hidden = true;
+    section.append(element(document, "p", "settings-subsection-copy", text(approval.description)), row, message);
+    input.addEventListener("change", () => {
+      const session = state.session;
+      const wanted = input.checked;
+      input.disabled = true;
+      post(KNOWLEDGE_APPROVAL_PATH, { on: wanted }, TEXT.APPROVAL_NOT_SAVED).then(payload => {
+        if (session !== state.session) return;
+        state.approval = payload.advance_approval || state.approval;
+        input.checked = state.approval.on === true;
+        showMessage(message, text(payload.message));
+      }).catch(error => {
+        if (session !== state.session) return;
+        input.checked = !wanted;
+        showMessage(message, failureMessage(error, TEXT.APPROVAL_NOT_SAVED), { error: true });
+      }).finally(() => { input.disabled = false; });
+    });
+    return section;
+  }
+
   // -- deciding several proposals ------------------------------------------------
 
   const bulk = { toolbar: null, selectPage: null, publishSelected: null, withdrawSelected: null, publishAll: null,
@@ -576,6 +648,7 @@ export function createKnowledgePage({
     const rows = state.rows.map(row => (isProposals() ? proposalListItem(row) : pageListItem(row)));
     const children = [];
     bulk.toolbar = null;
+    if (isProposals() && state.approval) children.push(approvalSection());
     if (rows.length && isProposals()) children.push(bulkToolbar());
     if (rows.length) {
       const list = element(document, "ul", "knowledge-list-items");
@@ -617,6 +690,7 @@ export function createKnowledgePage({
       if (isProposals()) proposalCount.set(state.total);
       state.offset = offset;
       renderList();
+      if (isProposals() && state.approval === null) loadApproval();
       nodes.list.scrollTop = 0;
       setPageStatus("", false);
       return true;
@@ -632,6 +706,7 @@ export function createKnowledgePage({
     Object.assign(state, { pageStatus: "active", query: "", offset: 0, total: 0, rows: [], selected: "", selectedPage: null,
       directory: false });
     state.checked.clear();
+    state.approval = null;
     nodes.searchInput.value = "";
     nodes.pageStatus.value = state.pageStatus;
     setTab(tab);
@@ -1129,6 +1204,8 @@ export function createKnowledgePage({
   });
   nodes.newButton.addEventListener("click", () => openEditor(null));
   nodes.refreshButton.addEventListener("click", () => {
+    // The proposals list reads the switch again once it has loaded.
+    if (isProposals()) state.approval = null;
     loadList();
     // The proposals list carries the count; the other tabs read it.
     if (!isProposals()) proposalCount.refresh();
@@ -1195,7 +1272,8 @@ export function createKnowledgePage({
       state.generation += 1;
       state.session += 1;
       Object.assign(state, { tab: TABS.TEAM, pageStatus: "active", query: "", offset: 0, total: 0, rows: [],
-        selected: "", selectedPage: null, message: null, directory: false, active: false, bulkBusy: false });
+        selected: "", selectedPage: null, message: null, directory: false, active: false, bulkBusy: false,
+        approval: null });
       state.checked.clear();
       bulk.toolbar = null;
       setTab(TABS.TEAM);

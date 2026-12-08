@@ -83,6 +83,7 @@ from access_control.grant_entries import lasting_order
 from assistant_gateway.access_choice_effects import ChoiceWords, chat_effect_lines, choice_effects, default_variant
 from assistant_gateway.access_map import LIFETIME_WORDS as MAP_LIFETIME_WORDS, GatewayAccessMap
 from assistant_gateway.access_setup import MembershipRoles
+from assistant_gateway.knowledge_advance_approval import GatewayKnowledgeAdvanceApproval
 from assistant_gateway.personal_setup import GatewayPersonalSetup, PersonalSetupSteps
 from assistant_gateway.proposal_follow_ups import (
     PendingFollowUpLink,
@@ -363,6 +364,13 @@ class GatewayAccessInbox:
             data_folders=self.data_folders,
             protected_locations=tuple(settings.protected_locations),
             schedule_name=self._schedule_name,
+        )
+        # The Knowledge page's advance-approval switch (fn:knowledge_publish).
+        self.knowledge_approval = GatewayKnowledgeAdvanceApproval(
+            requests=self.requests,
+            person=self.person,
+            lead_agent_type=settings.lead_agent_type,
+            authorization_enabled=settings.authorization_enabled,
         )
 
     @property
