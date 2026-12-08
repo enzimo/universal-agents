@@ -624,7 +624,15 @@ async def test_f10_shared_task_lock_serializes_stop_and_register_awaiting(tmp_pa
 
     # Once stop is recorded, register_awaiting_task must NOT arm a timer or clear _dropped_at!
     stopped_flag["stopped"] = True
-    custody_coord.record_unconfirmed_stop("t_race", reply_target="agent", reply_id="lead_1")
+    custody_coord.record_unconfirmed_stop(
+        "t_race",
+        task=Task(task_id="t_race", task_type=MessageMetaType.REQUEST, problem_statement="Race test"),
+        header=MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1"),
+        meta=MessageMeta(),
+        reason="Stopped before confirm.",
+        reply_target="agent",
+        reply_id="lead_1",
+    )
     reg_outcome = await custody_coord.register_awaiting_task(
         "t_race", reply_target="agent", reply_id="lead_1", fresh_admission=True
     )

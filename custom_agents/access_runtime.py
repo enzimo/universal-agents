@@ -1587,6 +1587,14 @@ def _clean_up_ended_task(agent: Any, task_id: str, state: ProgressState) -> None
     startup check (``end_grants_of_finished_tasks``).
     """
 
+    from custom_agents.change_review_runtime import withdraw_task_change_reviews
+
+    withdraw_task_change_reviews(
+        agent,
+        task_id,
+        expected_requester_agent_id=agent.id,
+        by="task_ended",
+    )
     requests = _withdraw_waiting_requests(
         agent,
         task_id,
@@ -2086,6 +2094,14 @@ def _on_custody_confirmed_task_requests(agent: Any, task_id: str) -> None:
 
     info = agent.task_manager.get_task_info(task_id)
     if info is not None and agent.task_manager.is_terminal_state(info.state):
+        from custom_agents.change_review_runtime import withdraw_task_change_reviews
+
+        withdraw_task_change_reviews(
+            agent,
+            task_id,
+            expected_requester_agent_id=agent.id,
+            by="task_ended",
+        )
         why = f"The task ended ({info.state.value}) first."
         _withdraw_waiting_requests(
             agent,
@@ -2131,6 +2147,17 @@ def _on_custody_confirmed_task_requests(agent: Any, task_id: str) -> None:
             keep_request_ids=frozenset(adopted_ids),
             trigger="confirm",
         )
+    try:
+        from custom_agents.change_review_runtime import rebind_change_reviews_for_task
+
+        rebind_change_reviews_for_task(agent, task_id)
+    except Exception:  # noqa: BLE001 - custody stays confirmed; periodic recovery retries
+        logger.exception(
+            "Could not rebind adopted task's waiting change reviews on custody confirmation. "
+            "event=change_review_confirm_rebind_failed task_id=%s agent_id=%s",
+            task_id,
+            agent.id,
+        )
 
 
 def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None) -> None:
@@ -2165,6 +2192,15 @@ def _clean_up_released_task(agent: Any, task_id: str, reason: str | None = None)
         why=why,
         expected_requester_agent_id=agent.id,
     )
+    if reason != CUSTODY_MOVED_REASSIGNED:
+        from custom_agents.change_review_runtime import withdraw_task_change_reviews
+
+        withdraw_task_change_reviews(
+            agent,
+            task_id,
+            expected_requester_agent_id=agent.id,
+            by="task_ended",
+        )
     clear_refused_actions_for_task(agent, task_id)
 
 
@@ -2758,6 +2794,7 @@ class AccessDecisionHook:
             return
         if outcome is None:
             _push_undecided_frame()
+            self._record_post_access_outward_begin(event, function, arguments)
             return
         if not outcome.decision.allowed:
             event.cancel_tool = refusal_text(outcome.decision, reason_code=outcome.refusal_reason_code)
@@ -2774,11 +2811,62 @@ class AccessDecisionHook:
                 ),
                 nested=nested,
             )
+        self._record_post_access_outward_begin(event, function, arguments, task_id=outcome.task_id)
+
+    def _record_post_access_outward_begin(
+        self,
+        event: BeforeToolCallEvent,
+        function: str,
+        arguments: Any,
+        *,
+        task_id: str | None = None,
+    ) -> None:
+        """Persist the single post-access in-flight outward marker once access passes (C06)."""
+
+        from custom_agents.worker_steering_hold import (
+            record_post_access_tool_begin,
+            tool_call_action_key,
+        )
+        from custom_tools.runtime_context import bound_task_id
+
+        resolved_task_id = task_id or bound_task_id()
+        if not resolved_task_id:
+            return
+        record_post_access_tool_begin(
+            self.agent,
+            task_id=resolved_task_id,
+            call_key=tool_call_action_key(event),
+            tool_name=function,
+            arguments=arguments if isinstance(arguments, Mapping) else None,
+            selected_tool=event.selected_tool,
+        )
 
     def after_tool_call(self, event: AfterToolCallEvent) -> None:
-        from custom_tools.runtime_context import end_active_tool_call
+        from custom_agents.worker_steering_hold import (
+            record_post_access_tool_end,
+            tool_call_action_key,
+        )
+        from custom_tools.runtime_context import bound_task_id, end_active_tool_call
 
         end_active_tool_call(_hook_call_key(event))
+        resolved_task_id = bound_task_id()
+        if resolved_task_id:
+            result = getattr(event, "result", None)
+            in_tool_denied = False
+            if isinstance(result, Mapping) and result.get("status") == "error":
+                content = result.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, Mapping) and '"access_denied"' in str(block.get("text") or ""):
+                            in_tool_denied = True
+                            break
+            record_post_access_tool_end(
+                self.agent,
+                task_id=resolved_task_id,
+                call_key=tool_call_action_key(event),
+                succeeded=(getattr(event, "exception", None) is None),
+                cancelled=bool(getattr(event, "cancel_tool", False) or in_tool_denied),
+            )
 
 
 __all__ = [

@@ -404,13 +404,14 @@ async def test_team_services_custody_claim_commits_ledger_fact_transactionally_c
     custody_repo = TeamCustodyRepository(settings)
     outbox_repo = Protocol1DurableOutboxRepository(settings)
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         js=None,
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
+        clock=lambda: now,
     )
-    now = datetime.now(timezone.utc)
     custody_repo.record_task_request_copy(
         NewTaskCustodyRequest(
             team_id=TEAM_EX,
@@ -441,6 +442,7 @@ async def test_team_services_custody_claim_commits_ledger_fact_transactionally_c
         team_view=None,  # type: ignore[arg-type]
         outbox_fn=lambda: outbox,
         installation_fn=lambda: INSTALL_EX,
+        clock=lambda: now,
     )
     claim_verified = _fake_verified_frame(
         kind="task.claimed",
@@ -500,13 +502,14 @@ async def test_team_services_access_decision_commits_ledger_fact_transactionally
     replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
     access_repo = AccessRepository(settings)
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         js=None,
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
+        clock=lambda: now,
     )
-    now = datetime.now(timezone.utc)
     custody_repo.record_task_request_copy(
         NewTaskCustodyRequest(
             team_id=TEAM_EX,

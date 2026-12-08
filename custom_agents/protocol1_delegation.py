@@ -62,9 +62,11 @@ from custom_messages.enums import (
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.models import WorkContextDeadline
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
+from default_values import AGENT_DEFAULTS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -407,6 +409,9 @@ def build_delegated_task_request_body(
     decisions_ahead: Sequence[Mapping[str, Any]] = (),
     intent_version: Optional[int] = None,
     intent_text: Optional[str] = None,
+    deadline_at: Optional[datetime | str] = None,
+    deadline_rule: Optional[str] = None,
+    expected_offline_until: Optional[datetime | str] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid protocol 1 ``task.request`` body for named-agent or pool dispatch."""
 
@@ -457,6 +462,24 @@ def build_delegated_task_request_body(
         )
         if validated_decisions:
             work["decisions_ahead"] = [entry.to_wire_dict() for entry in validated_decisions]
+    if deadline_at is not None:
+        deadline_dt = (
+            deadline_at.astimezone(timezone.utc)
+            if isinstance(deadline_at, datetime)
+            else parse_timestamp(str(deadline_at).strip())
+        )
+        resolved_rule = str(deadline_rule or AGENT_DEFAULTS.cutoff_deadline_action.value).strip()
+        validated_deadline = WorkContextDeadline.model_validate(
+            {"at": format_timestamp(deadline_dt), "rule": resolved_rule}
+        )
+        work["deadline"] = validated_deadline.model_dump(mode="json")
+    if expected_offline_until is not None:
+        offline_dt = (
+            expected_offline_until.astimezone(timezone.utc)
+            if isinstance(expected_offline_until, datetime)
+            else parse_timestamp(str(expected_offline_until).strip())
+        )
+        work["expected_offline_until"] = format_timestamp(offline_dt)
 
     inline_instructions = str(instructions or "")
     if len(inline_instructions) > LONG_TEXT_MAX:
@@ -764,18 +787,20 @@ class DecodedDelegatedTaskResult:
     steering_seen: Optional[str] = None
 
 
-def decode_delegated_task_result(
-    verified: VerifiedFrame,
+def decode_task_result_body_to_envelope(
+    body: Mapping[str, Any],
     *,
+    message_id: str,
+    idempotency_key: str,
+    sender_agent_id: str,
+    sender_runtime_id: str,
     receiver_agent_id: str,
+    issued_at: Any,
     answer_text_override: Optional[str] = None,
     attachments: Sequence[UserTaskAttachment] = (),
 ) -> DecodedDelegatedTaskResult:
-    """Decode a worker ``task.result`` frame into an internal ``Task(RESPONSE)`` envelope."""
+    """Decode a validated ``task.result`` wire body into an internal ``Task(RESPONSE)`` envelope (shared with C34)."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise FrameRefused("invalid_body", "task.result body must be an object", at="/body")
     outcome = body.get("outcome")
     if not isinstance(outcome, Mapping):
         raise FrameRefused("invalid_body", "task.result requires outcome object", at="/body/outcome")
@@ -861,11 +886,8 @@ def decode_delegated_task_result(
     )
     decoded_attachments = list(attachments) if attachments else decode_protocol1_attachments(artifact_refs)
 
-    issuer_agent = verified.frame.issuer.agent
-    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
-    sender_id = sender_agent_id or verified.frame.issuer.runtime
-    raw_issued = verified.frame.issued_at
-    timestamp = raw_issued if isinstance(raw_issued, str) else format_timestamp(raw_issued)
+    sender_id = sender_agent_id or sender_runtime_id
+    timestamp = issued_at if isinstance(issued_at, str) else format_timestamp(issued_at)
 
     task = Task(
         task_id=task_id,
@@ -880,8 +902,8 @@ def decode_delegated_task_result(
     envelope = MessageEnvelope(
         msg_content=task,
         msg_header=MessageHeader(
-            message_id=verified.frame.message_id,
-            idempotency_key=verified.frame.idempotency_key,
+            message_id=message_id,
+            idempotency_key=idempotency_key,
             from_agent_id=sender_id,
             to_routing_path=receiver_agent_id,
             agent_signature="",
@@ -907,11 +929,38 @@ def decode_delegated_task_result(
         progress_state=progress_state,
         custody_token=custody_token,
         sender_agent_id=sender_agent_id,
-        sender_runtime_id=verified.frame.issuer.runtime,
+        sender_runtime_id=sender_runtime_id,
         answer_text_file=answer_text_file,
         artifact_refs=artifact_refs,
         intent_version=decoded_intent_version,
         steering_seen=_optional_str(body, "steering_seen"),
+    )
+
+
+def decode_delegated_task_result(
+    verified: VerifiedFrame,
+    *,
+    receiver_agent_id: str,
+    answer_text_override: Optional[str] = None,
+    attachments: Sequence[UserTaskAttachment] = (),
+) -> DecodedDelegatedTaskResult:
+    """Decode a worker ``task.result`` frame into an internal ``Task(RESPONSE)`` envelope."""
+
+    body = verified.raw.get("body")
+    if not isinstance(body, Mapping):
+        raise FrameRefused("invalid_body", "task.result body must be an object", at="/body")
+    issuer_agent = verified.frame.issuer.agent
+    sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    return decode_task_result_body_to_envelope(
+        body,
+        message_id=verified.frame.message_id,
+        idempotency_key=verified.frame.idempotency_key,
+        sender_agent_id=sender_agent_id,
+        sender_runtime_id=verified.frame.issuer.runtime,
+        receiver_agent_id=receiver_agent_id,
+        issued_at=verified.frame.issued_at,
+        answer_text_override=answer_text_override,
+        attachments=attachments,
     )
 
 
@@ -1548,6 +1597,45 @@ def build_task_answer_body(
     return body
 
 
+def encode_wire_assumptions(
+    assumptions: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sanitize and bound a list of assumption dicts to ``common.$defs.assumption``."""
+
+    encoded: list[dict[str, Any]] = []
+    for idx, item in enumerate(assumptions[:MAX_LIST_ITEMS]):
+        if not isinstance(item, Mapping):
+            continue
+        raw_aid = str(item.get("assumption_id") or f"asm_{idx + 1}").strip()
+        aid = raw_aid if _RECORD_ID_RE.fullmatch(raw_aid) else f"asm_{idx + 1}"
+        text = str(item.get("text") or "").strip()[:1000]
+        if not text:
+            continue
+        entry: dict[str, Any] = {"assumption_id": aid, "text": text}
+        raw_affects = item.get("affects")
+        if isinstance(raw_affects, Sequence) and not isinstance(raw_affects, (str, bytes)):
+            affects = [
+                str(a).strip()[:200] for a in raw_affects if str(a or "").strip()
+            ][:MAX_LIST_ITEMS]
+            if affects:
+                entry["affects"] = affects
+        encoded.append(entry)
+    return encoded
+
+
+def encode_wire_held_actions(
+    held_actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Sanitize and bound held actions to ``common.$defs.held_action``."""
+
+    encoded: list[dict[str, Any]] = []
+    for item in held_actions[:MAX_HELD_ACTIONS]:
+        action = _encode_held_action(item)
+        if action is not None:
+            encoded.append(action)
+    return encoded
+
+
 def build_task_progress_body(
     *,
     task_id: str,
@@ -1555,7 +1643,10 @@ def build_task_progress_body(
     custody_token: int,
     status: str,
     state: str = "working",
-    expected_finish: Optional[datetime] = None,
+    checkpoint: Optional[Mapping[str, Any]] = None,
+    assumptions: Sequence[Mapping[str, Any]] = (),
+    held_actions: Sequence[DispatchedActionNoteV1 | Mapping[str, Any]] = (),
+    expected_finish: Optional[datetime | str] = None,
     steering_seen: Optional[str] = None,
 ) -> dict[str, Any]:
     """Build a schema-valid ``task.progress`` body."""
@@ -1571,11 +1662,26 @@ def build_task_progress_body(
         "status": (status.strip() or state)[:SHORT_TEXT_MAX],
         "state": state,
     }
+    if isinstance(checkpoint, Mapping) and checkpoint:
+        body["checkpoint"] = dict(checkpoint)
+    encoded_assumptions = encode_wire_assumptions(assumptions)
+    if encoded_assumptions:
+        body["assumptions"] = encoded_assumptions
+    encoded_held = encode_wire_held_actions(held_actions)
+    if encoded_held:
+        body["held_actions"] = encoded_held
     if expected_finish is not None:
-        body["expected_finish"] = format_timestamp(expected_finish.astimezone(timezone.utc))
+        ef_dt = (
+            expected_finish.astimezone(timezone.utc)
+            if isinstance(expected_finish, datetime)
+            else parse_timestamp(str(expected_finish).strip())
+        )
+        body["expected_finish"] = format_timestamp(ef_dt)
     if steering_seen and steering_seen.strip():
         body["steering_seen"] = steering_seen.strip()
-    return body
+    adapter, _ = body_model("task.progress")
+    validated = adapter.validate_python(body)
+    return cast(dict[str, Any], validated.model_dump(mode="json", exclude_none=True))
 
 
 @dataclass(frozen=True)
@@ -1588,6 +1694,10 @@ class DecodedTaskProgress:
     sender_agent_id: str
     sender_runtime_id: str
     steering_seen: Optional[str] = None
+    checkpoint: Optional[dict[str, Any]] = None
+    assumptions: tuple[dict[str, Any], ...] = ()
+    held_actions: tuple[dict[str, Any], ...] = ()
+    expected_finish: Optional[str] = None
 
 
 def decode_task_progress(verified: VerifiedFrame) -> DecodedTaskProgress:
@@ -1596,6 +1706,20 @@ def decode_task_progress(verified: VerifiedFrame) -> DecodedTaskProgress:
         raise FrameRefused("invalid_body", "task.progress body must be an object", at="/body")
     issuer_agent = verified.frame.issuer.agent
     sender_agent_id = issuer_agent.strip() if isinstance(issuer_agent, str) and issuer_agent.strip() else ""
+    raw_checkpoint = body.get("checkpoint")
+    checkpoint = dict(raw_checkpoint) if isinstance(raw_checkpoint, Mapping) else None
+    raw_assumptions = body.get("assumptions")
+    assumptions = (
+        tuple(dict(item) for item in raw_assumptions if isinstance(item, Mapping))
+        if isinstance(raw_assumptions, list)
+        else ()
+    )
+    raw_held = body.get("held_actions")
+    held_actions = (
+        tuple(dict(item) for item in raw_held if isinstance(item, Mapping))
+        if isinstance(raw_held, list)
+        else ()
+    )
     return DecodedTaskProgress(
         task_id=str(body["task_id"]),
         sequence=int(body["sequence"]),
@@ -1605,6 +1729,10 @@ def decode_task_progress(verified: VerifiedFrame) -> DecodedTaskProgress:
         sender_agent_id=sender_agent_id,
         sender_runtime_id=verified.frame.issuer.runtime,
         steering_seen=_optional_str(body, "steering_seen"),
+        checkpoint=checkpoint,
+        assumptions=assumptions,
+        held_actions=held_actions,
+        expected_finish=_optional_str(body, "expected_finish"),
     )
 
 
@@ -1636,28 +1764,8 @@ def build_task_account_body(
             if len(encoded_tools) >= MAX_LIST_ITEMS:
                 break
 
-        encoded_held: list[dict[str, Any]] = []
-        for item in held_actions[:MAX_HELD_ACTIONS]:
-            encoded = _encode_held_action(item)
-            if encoded is not None:
-                encoded_held.append(encoded)
-
-        encoded_assumptions: list[dict[str, Any]] = []
-        for idx, item in enumerate(assumptions[:MAX_LIST_ITEMS]):
-            if not isinstance(item, Mapping):
-                continue
-            raw_aid = str(item.get("assumption_id") or f"asm_{idx + 1}").strip()
-            aid = raw_aid if _RECORD_ID_RE.fullmatch(raw_aid) else f"asm_{idx + 1}"
-            text = str(item.get("text") or "").strip()[:1000]
-            if not text:
-                continue
-            entry: dict[str, Any] = {"assumption_id": aid, "text": text}
-            raw_affects = item.get("affects")
-            if isinstance(raw_affects, Sequence) and not isinstance(raw_affects, (str, bytes)):
-                affects = [str(a).strip()[:200] for a in raw_affects if str(a or "").strip()][:MAX_LIST_ITEMS]
-                if affects:
-                    entry["affects"] = affects
-            encoded_assumptions.append(entry)
+        encoded_held = encode_wire_held_actions(held_actions)
+        encoded_assumptions = encode_wire_assumptions(assumptions)
 
         stage: dict[str, Any] = {
             "type": "immediate",

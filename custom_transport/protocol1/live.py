@@ -187,7 +187,7 @@ def serving_subject(address: str, team: str, receiver_id: str) -> str:
 def build_frame(kind: str, body: Mapping[str, Any], audience: Mapping[str, Any], *, issuer: Mapping[str, Any],
                 issued: datetime, subject: str, authority: Optional[Mapping[str, Any]] = None,
                 answering: Optional[Frame] = None, causation_id: Optional[str] = None,
-                lifetime_seconds: Optional[int] = None) -> dict[str, Any]:
+                lifetime_seconds: Optional[int] = None, message_id: Optional[str] = None) -> dict[str, Any]:
     """An unsigned frame of ``kind`` from ``issuer``, its body checked against the kind's schema first.
 
     A sender's mistake is caught here rather than refused by the receiver. The caller
@@ -202,7 +202,7 @@ def build_frame(kind: str, body: Mapping[str, Any], audience: Mapping[str, Any],
     frame: dict[str, Any] = {
         "protocol": PROTOCOL,
         "kind": kind,
-        "message_id": new_message_id(int(issued.timestamp() * 1000)),
+        "message_id": message_id or new_message_id(int(issued.timestamp() * 1000)),
         "issuer": dict(issuer),
         "audience": dict(audience),
         "subject": subject,
@@ -273,6 +273,21 @@ class LiveHost:
         self.replay = LiveReplayRecord()
         self._handling: set[asyncio.Task[None]] = set()
         self._inbox_checked = False
+        self._rotation_waiters: set[asyncio.Event] = set()
+
+    def notify_connection_rotated(self) -> None:
+        """Wake in-flight requests that opt into a bounded post-rotation reply grace window.
+
+        Core NATS request-reply inboxes are at-most-once across TCP reconnects; if a reply
+        was sent while ``rotate_credentials()`` reconnected the socket, waiting out the full
+        30-60s kind expiry stalls idempotent session RPCs unnecessarily. Only idempotent
+        session RPCs (``sessions.open``, ``sessions.close``, ``sessions.renew`` via
+        ``AgentProcessHost._request``) opt in, because non-idempotent or legitimately slow
+        host/gateway RPCs must not be cut short or blindly retried on credential rotation.
+        """
+
+        for waiter in list(self._rotation_waiters):
+            waiter.set()
 
     def trust_state(self) -> tuple[Any, Any]:
         """The host's ``TrustStore`` paired with the lock that serializes its mutations."""
@@ -328,9 +343,54 @@ class LiveHost:
         named = reply_audience(request)
         return Receiver(named["installation"], named["team"], named["target"], named["id"], named["runtime"])
 
+    async def _await_request_reply(
+        self,
+        *,
+        kind: str,
+        subject: str,
+        data: bytes,
+        wait: float,
+        headers: dict[str, str],
+        post_rotation_grace_seconds: Optional[float],
+    ) -> Any:
+        if post_rotation_grace_seconds is None:
+            return await self.nc.request(subject, data, timeout=wait, headers=headers)
+        rotated = asyncio.Event()
+        self._rotation_waiters.add(rotated)
+        req_task = asyncio.create_task(self.nc.request(subject, data, timeout=wait, headers=headers))
+        rot_task = asyncio.create_task(rotated.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {req_task, rot_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if req_task in done:
+                return req_task.result()
+            grace = max(0.0, min(wait, post_rotation_grace_seconds))
+            try:
+                return await asyncio.wait_for(req_task, timeout=grace)
+            except asyncio.TimeoutError as error:
+                self.logger.warning(
+                    "A request got no answer after connection credential rotation. "
+                    "event=protocol1_request_unanswered kind=%s subject=%s reason=no_answer_after_rotation "
+                    "grace_seconds=%s",
+                    kind,
+                    subject,
+                    grace,
+                )
+                raise ServiceUnavailable(kind, subject, NO_ANSWER_IN_TIME) from error
+        finally:
+            self._rotation_waiters.discard(rotated)
+            if not rot_task.done():
+                rot_task.cancel()
+            if not req_task.done():
+                req_task.cancel()
+            await asyncio.gather(rot_task, req_task, return_exceptions=True)
+
     async def request(self, kind: str, body: Mapping[str, Any], audience: Mapping[str, Any], *, team: str,
                       agent: Optional[str] = None, authority: Optional[Mapping[str, Any]] = None,
-                      timeout: Optional[float] = None) -> VerifiedFrame:
+                      timeout: Optional[float] = None,
+                      post_rotation_grace_seconds: Optional[float] = None) -> VerifiedFrame:
         """Send a request and return its verified reply.
 
         Raises ``ServiceUnavailable`` when nobody serves the address or no answer came
@@ -345,7 +405,14 @@ class LiveHost:
         wait = min(timeout if timeout is not None else spec.expiry_seconds, spec.expiry_seconds)
         await before_send()
         try:
-            message = await self.nc.request(frame["subject"], data, timeout=wait, headers=headers)
+            message = await self._await_request_reply(
+                kind=kind,
+                subject=frame["subject"],
+                data=data,
+                wait=wait,
+                headers=headers,
+                post_rotation_grace_seconds=post_rotation_grace_seconds,
+            )
         except (NoRespondersError, NatsTimeoutError) as error:
             reason = NO_RESPONDERS if isinstance(error, NoRespondersError) else NO_ANSWER_IN_TIME
             self.logger.warning("A request got no answer. event=protocol1_request_unanswered kind=%s subject=%s reason=%s",

@@ -40,9 +40,11 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
     # read_memory_facts (fn:memory_read) was added for compact memory hydration lookup (2026-12-02).
     # send_message was removed from fn:communication in Phase 4 Step 2 (2026-12-06).
     # inspect_work_ledger (fn:work_ledger) was added in Phase 4 Step 3,
-    # withdraw_access_request (fn:access) in Phase 4 Step 4, and
-    # decide_steering + set_intent (fn:steering) in Phase 4 Step 5.
-    assert len(ALL_PROVIDER_TOOLS) == 189
+    # withdraw_access_request (fn:access) in Phase 4 Step 4,
+    # decide_steering + set_intent (fn:steering) in Phase 4 Step 5, and
+    # record_task_assumption (fn:work_ledger) + decide_late_work + reassign_subtask_custody
+    # (fn:custody) in Phase 4 Step 6, and ask_about_change (fn:change_review) in Phase 4 Step 7.
+    assert len(ALL_PROVIDER_TOOLS) == 193
 
 
 def test_provider_rejects_module_with_multiple_operations():

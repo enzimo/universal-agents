@@ -13,11 +13,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import logging
-from typing import Any, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence
 
 from custom_messages.enums import MessageMetaType
-from custom_messages.wire.frame import VerifiedFrame
-from custom_messages.wire.kinds import TOPOLOGIES
 from storage.thread_record_sql import (
     LINK_STATUS_CLOSED,
     LINK_STATUS_OPEN,
@@ -36,6 +34,9 @@ DEFAULT_THREAD_TOPOLOGY = "hub_and_spoke"
 _TOPOLOGY_AUTHOR_ROLES = frozenset({"lead", "gateway", "edge_adapter", "scheduler", "team_services"})
 _SERVICE_CERT_ROLES = ("gateway", "scheduler", "team_services", "edge_adapter")
 _AGENT_HOST_CERT_ROLES = frozenset({"lead_host", "worker_host"})
+if TYPE_CHECKING:
+    from custom_messages.wire.frame import VerifiedFrame
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -282,6 +283,8 @@ def _resolve_request_topology(
             allowed_topologies=allowed,
         )
     requested = raw_value.strip()
+    from custom_messages.wire.kinds import TOPOLOGIES
+
     if requested not in TOPOLOGIES:
         raise DisallowedTopologyError(
             f"Request {task_id!r} carried unknown work.topology {requested!r}.",

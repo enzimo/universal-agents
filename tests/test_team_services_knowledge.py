@@ -318,6 +318,11 @@ async def test_knowledge_merge_handles_long_blob_text_for_system_and_personal_sp
         )
         assert (await env.ops.handle(frame))["outcome"] == "ok"
 
+    from storage.change_ledger import ChangeRequestStore
+
+    ChangeRequestStore(resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "team.db")}})).open(
+        team_id=TEAM, request_id="task_req_alice_2", person_id="alice", now=datetime.now(timezone.utc)
+    )
     personal_merged = ("Personal merged text.\n" * 2_000).strip()
     personal_ref = await env.blob_service.put_and_register(
         personal_merged.encode("utf-8"),

@@ -31,7 +31,16 @@ ACCESS_REVIEW_CHOICE_LABELS: dict[str, str] = {
     AccessReviewChoice.APPROVE_READ.value: "Allow reading only",
     AccessReviewChoice.APPROVE_ALL.value: "Approve all as proposed",
     AccessReviewChoice.DENY.value: "Deny",
+    "keep_current": "Keep current",
+    "use_change": "Use this change",
+    "stop_request": "Stop request",
 }
+CHANGE_REVIEW_CHOICE_LABELS: dict[str, str] = {
+    "keep_current": "Keep current",
+    "use_change": "Use this change",
+    "stop_request": "Stop request",
+}
+CHANGE_REVIEW_CHOICES: tuple[str, ...] = ("keep_current", "use_change", "stop_request")
 # The web card's buttons: the "Keep for later tasks" checkbox says how long.
 WEB_REVIEW_CHOICE_LABELS: dict[str, str] = {
     AccessReviewChoice.APPROVE.value: "Approve",
@@ -58,6 +67,9 @@ _CHOICE_CODES = {
     AccessReviewChoice.APPROVE_TASK.value: "t",
     AccessReviewChoice.APPROVE_ALL.value: "p",
     AccessReviewChoice.DENY.value: "d",
+    "keep_current": "k",
+    "use_change": "u",
+    "stop_request": "s",
 }
 _CODE_CHOICES = {code: choice for choice, code in _CHOICE_CODES.items()}
 DECIDED_WORDS = {
@@ -66,6 +78,9 @@ DECIDED_WORDS = {
     AccessReviewChoice.APPROVE_TASK.value: "Allowed for this task",
     AccessReviewChoice.APPROVE_ALL.value: "Approved as proposed",
     AccessReviewChoice.DENY.value: "Denied",
+    "keep_current": "Kept current record",
+    "use_change": "Approved planned change",
+    "stop_request": "Stopped request",
 }
 # The status of a request a person approved that was refused when applied.
 REFUSED_STATUS = AccessRequestStatus.REFUSED.value
@@ -78,6 +93,11 @@ CLOSED_TEXT = {
     AccessRequestStatus.REFUSED.value: "This request was approved, but it could not be applied, so nothing was given.",
     AccessRequestStatus.WITHDRAWN.value: "This request is no longer waiting: its task ended.",
     TASK_MOVED_STATUS: "This request is no longer waiting: the task moved to another agent, which asks again if it needs to.",
+    "kept": "This change review was already decided (current record kept).",
+    "used": "This change review was already decided (planned change approved).",
+    "stopped": "This change review was already decided (request stopped).",
+    "expired": "This change review expired before a decision was made.",
+    "sending": "Your decision is already queued and waiting to be delivered.",
 }
 
 
@@ -156,6 +176,8 @@ class AccessReviewDecisionResultV1(BaseModel):
 __all__ = [
     "ACCESS_REVIEW_CHOICE_LABELS",
     "ACCESS_REVIEW_CONTROL_PREFIX",
+    "CHANGE_REVIEW_CHOICES",
+    "CHANGE_REVIEW_CHOICE_LABELS",
     "AccessReviewDecisionRequestV1",
     "AccessReviewDecisionResultV1",
     "AccessReviewOutcome",

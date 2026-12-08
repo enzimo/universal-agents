@@ -838,6 +838,7 @@ class TaskOperations:
         team_view: Optional[Any] = None,
         access_repository: Optional[AccessRepository] = None,
         access_decisions: Optional[Any] = None,
+        change_reviews: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
     ) -> None:
@@ -848,6 +849,7 @@ class TaskOperations:
         self._people = people
         self._schedule_store = schedule_store
         self._plan_repository = plan_repository
+        self._change_reviews = change_reviews
         self._activity = activity or TaskActivityReader(team_id=team_id, clock=clock, logger=logger)
         self._steering = steering
         self._steering_decisions = steering_decisions
@@ -1431,6 +1433,15 @@ class TaskOperations:
         if self._steering is None:
             return _message_reply("not_started", STEER_NOT_RECORDED)
 
+        # Phase 4 Step 7 (C06, C26): Withdraw open change reviews across the steered root's tree
+        # BEFORE accepting/forwarding steering so a failed gateway withdrawal never leaves the
+        # person's message blocked behind an ask_about_change wait.
+        if self._change_reviews is not None:
+            await self._change_reviews.withdraw_open_reviews_for_root_tree(
+                root_task_id=decision.root_task_id,
+                person_id=check.person.person_id,
+            )
+
         sent: list[Any] = []
         custody_req_holder: list[Optional[str]] = [None]
         steering = self._steering
@@ -1737,6 +1748,17 @@ class TaskOperations:
         stored = await asyncio.to_thread(once.stored_reply)
         if stored is not None:
             return stored
+        if self._change_reviews is not None:
+            cr_case = await asyncio.to_thread(
+                self._change_reviews.lookup_case_by_review_request, access_request_id
+            )
+            if cr_case is not None:
+                reply = await self._change_reviews.handle_change_review_withdraw(
+                    review_request_id=access_request_id,
+                    token_root_id=token_root_id,
+                    by="lead",
+                )
+                return await asyncio.to_thread(once.final, reply)
         if self._access_repository is None:
             return _message_reply("not_found", "Access request storage is unavailable.")
 

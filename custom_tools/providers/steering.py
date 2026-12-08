@@ -14,10 +14,6 @@ from typing import Any, Optional
 
 from strands import tool
 
-from custom_agents.lead_steering_controls import (
-    decide_steering_session,
-    set_request_intent,
-)
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 
@@ -69,6 +65,8 @@ async def decide_steering(
                     "message": "decision_type must be 'decided' or 'extend_hold'.",
                 }
             )
+        from custom_agents.lead_steering_controls import decide_steering_session
+
         reply = await decide_steering_session(
             agent,
             person_steering_id=person_steering_id,
@@ -109,6 +107,8 @@ async def set_intent(
     if agent is None:
         return json.dumps({"outcome": "error", "message": "No active agent runtime is bound."})
     try:
+        from custom_agents.lead_steering_controls import set_request_intent
+
         reply = await set_request_intent(
             agent,
             seen_version=seen_version,

@@ -70,6 +70,10 @@ def _no_work_ledger_digest(_request: ContextAssemblyRequest) -> Any:
     return ""
 
 
+def _no_changed_records_context(_meta: MessageMeta) -> Any:
+    return ""
+
+
 def _default_verified_sender_line(
     _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
 ) -> str:
@@ -102,6 +106,9 @@ class ContextEngineAdapters:
     # Code-built verified sender line derived strictly from verified frame/thread/roster/people
     # facts (custom_agents.verified_sender.build_verified_sender_line_for_agent), never meta.from_agent_name.
     build_verified_sender_line: Callable[[Any, Any, Any, Optional[str]], str] = _default_verified_sender_line
+    # Turn-start changed-record context line (R1d, custom_agents.changed_records_context):
+    # returns text or ChangedRecordsContext(text, commit).
+    build_changed_records_context: Callable[[MessageMeta], Any] = _no_changed_records_context
 
 
 class DefaultContextEngine:
@@ -170,10 +177,12 @@ class DefaultContextEngine:
         self._team_view_retry_cache: OrderedDict[tuple[Optional[str], Optional[str], Optional[str]], str] = (
             OrderedDict()
         )
-        # C01 + C33: Retry-safe per-assembly WorkLedger digest cursor commits keyed by unique
+        # C01 + C33 + C18: Retry-safe per-assembly cursor commits keyed by unique
         # assembly_token (never id(assembly), which can be reused after CancelledError GC).
+        # Both WorkLedger and R1d changed-records cursors advance only in post_invocation(error=None).
         self._ledger_commit_lock = threading.Lock()
         self._pending_ledger_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
+        self._pending_changed_records_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
 
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
@@ -277,6 +286,28 @@ class DefaultContextEngine:
             pinned=True,
             source="instance_delivery_context.build_instance_delivery_context",
         )
+
+        changed_records_commit: Optional[Callable[[], None]] = None
+        if "changed_records_context" not in degraded_sections:
+            raw_changed_records = self.adapters.build_changed_records_context(request.identity_meta)
+            changed_records_text = ""
+            if isinstance(raw_changed_records, str):
+                changed_records_text = raw_changed_records
+            elif raw_changed_records is not None:
+                changed_records_text = str(getattr(raw_changed_records, "text", "") or "")
+                maybe_cr_commit = getattr(raw_changed_records, "commit", None)
+                if callable(maybe_cr_commit):
+                    changed_records_commit = maybe_cr_commit
+            if changed_records_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="changed_records_context",
+                    text=changed_records_text,
+                    priority=26,
+                    pinned=True,
+                    source="changed_records_context.build_changed_records_context_for_agent",
+                )
 
         incoming_task = (
             request.incoming_content
@@ -679,6 +710,10 @@ class DefaultContextEngine:
             self._pending_ledger_commits.move_to_end(assembly_token)
             while len(self._pending_ledger_commits) > 64:
                 self._pending_ledger_commits.popitem(last=False)
+            self._pending_changed_records_commits[assembly_token] = changed_records_commit
+            self._pending_changed_records_commits.move_to_end(assembly_token)
+            while len(self._pending_changed_records_commits) > 64:
+                self._pending_changed_records_commits.popitem(last=False)
         return assembly
 
     def compact(
@@ -724,6 +759,7 @@ class DefaultContextEngine:
         token = getattr(assembly, "assembly_token", "") or ""
         with self._ledger_commit_lock:
             pending_commit = self._pending_ledger_commits.pop(token, None) if token else None
+            pending_changed_records = self._pending_changed_records_commits.pop(token, None) if token else None
         if pending_commit is not None and kwargs.get("error") is None:
             try:
                 pending_commit()
@@ -731,6 +767,16 @@ class DefaultContextEngine:
                 self.logger.warning(
                     "[%s] Failed to advance WorkLedger digest cursor after turn completion. "
                     "event=work_ledger_digest_cursor_commit_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+        if pending_changed_records is not None and kwargs.get("error") is None:
+            try:
+                pending_changed_records()
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to advance changed-records noticed cursor after turn completion. "
+                    "event=changed_records_cursor_commit_failed error=%s",
                     self.agent_id,
                     exc,
                 )

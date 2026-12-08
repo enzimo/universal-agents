@@ -864,6 +864,7 @@ class TaskManager(
         progress_summary: Optional[str] = None,
         root_conversation_id: Optional[str] = None,
         user_visible: bool = True,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.create_objective(
             title=title,
@@ -882,6 +883,7 @@ class TaskManager(
             progress_summary=progress_summary,
             root_conversation_id=root_conversation_id,
             user_visible=user_visible,
+            writer=writer,
         )
 
     def update_objective_progress(
@@ -895,6 +897,7 @@ class TaskManager(
         plan_id: Optional[str] = None,
         user_visible: bool = True,
         expected_version: Optional[str] = None,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.update_objective_progress(
             objective_id,
@@ -905,6 +908,7 @@ class TaskManager(
             plan_id=plan_id,
             user_visible=user_visible,
             expected_version=expected_version,
+            writer=writer,
         )
 
     def update_objective_status(
@@ -920,6 +924,7 @@ class TaskManager(
         user_visible: bool = True,
         deletion_operation_id: Optional[str] = None,
         expected_version: Optional[str] = None,
+        writer: Optional[Any] = None,
     ) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.update_objective_status(
             objective_id,
@@ -932,6 +937,7 @@ class TaskManager(
             user_visible=user_visible,
             deletion_operation_id=deletion_operation_id,
             expected_version=expected_version,
+            writer=writer,
         )
 
     def review_objective_after_task_terminal(
@@ -1713,6 +1719,8 @@ class TaskManager(
         task_id: Optional[str] = None,
         thread_changes: Any = None,
         admission_intent_text: Optional[str] = None,
+        admission_deadline_at: Optional[str] = None,
+        admission_deadline_rule: Optional[str] = None,
     ) -> Any:
         return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
@@ -1721,6 +1729,8 @@ class TaskManager(
             task_id=task_id,
             thread_changes=thread_changes,
             admission_intent_text=admission_intent_text,
+            admission_deadline_at=admission_deadline_at,
+            admission_deadline_rule=admission_deadline_rule,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -3003,6 +3013,8 @@ class TaskManager(
         thread_record: Any = None,
         received_request_attachments: Any = None,
         request_intent_text: Optional[str] = None,
+        request_deadline_at: Optional[str] = None,
+        request_deadline_rule: Optional[str] = None,
     ) -> bool:
         """
         Adds a new task to be managed.
@@ -3080,6 +3092,8 @@ class TaskManager(
                 task_id=task.task_id,
                 thread_changes=admission_thread_changes,
                 admission_intent_text=request_intent_text,
+                admission_deadline_at=request_deadline_at,
+                admission_deadline_rule=request_deadline_rule,
             )
             if _replay_status_out is not None:
                 _replay_status_out.append(replay_status)
@@ -4626,6 +4640,8 @@ def admit_task_with_replay(
     thread_record: Any = None,
     received_request_attachments: Any = None,
     request_intent_text: Optional[str] = None,
+    request_deadline_at: Optional[str] = None,
+    request_deadline_rule: Optional[str] = None,
 ) -> tuple[bool, Any]:
     """Run ``TaskManager.add_task`` and return ``(admitted, ReplayStatus)`` by value across the operations lane (C41)."""
 
@@ -4651,5 +4667,7 @@ def admit_task_with_replay(
         thread_record=thread_record,
         received_request_attachments=received_request_attachments,
         request_intent_text=request_intent_text,
+        request_deadline_at=request_deadline_at,
+        request_deadline_rule=request_deadline_rule,
     )
     return admitted, (box[-1] if box else None)

@@ -253,6 +253,7 @@ class GatewayThreadGuidance:
         clock: GatewayClock,
         team_commands: GatewayTeamCommandService,
         protocol1_work: GatewayProtocol1WorkPort | None = None,
+        before_send_steer: Callable[[str, str], Any] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         logger: logging.Logger | None = None,
     ) -> None:
@@ -266,6 +267,7 @@ class GatewayThreadGuidance:
         self._clock = clock
         self._team_commands = team_commands
         self._protocol1_work = protocol1_work
+        self._before_send_steer = before_send_steer
         self._monotonic = monotonic
         self._logger = logger or logging.getLogger(__name__)
         self._wake = asyncio.Event()
@@ -581,6 +583,21 @@ class GatewayThreadGuidance:
             body["attachments"] = wire_attachments
         if encoded_replied is not None:
             body["replied_message"] = encoded_replied
+
+        if self._before_send_steer is not None and held.conversation_id:
+            # Phase 4 Step 7 R2 (C06): Withdraw open change reviews in this thread BEFORE passing
+            # the person's message to tasks.steer so access.resolved(withdrawn_by_message) precedes it.
+            try:
+                await self._before_send_steer(held.conversation_id, person_id)
+            except Exception as exc:  # noqa: BLE001 - message delivery still proceeds
+                self._logger.warning(
+                    "Could not withdraw open change reviews before sending thread guidance. "
+                    "event=gateway_thread_guidance_change_review_withdraw_failed correlation_id=%s "
+                    "conversation_id=%s error_type=%s",
+                    held.correlation_id,
+                    held.conversation_id,
+                    type(exc).__name__,
+                )
 
         self._logger.info(
             "Gateway sending guidance via svc.team.tasks.steer. "

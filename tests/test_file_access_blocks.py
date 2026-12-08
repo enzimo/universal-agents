@@ -104,9 +104,19 @@ def _make_agent(
     task_id: str = "task-1",
     agent_id: str | None = None,
 ) -> SimpleNamespace:
+    from storage.change_ledger import ChangeRequestStore
+
     context = signed_context or signed_task_token(person, team_id=TEAM, roles=roles)
     meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=person, task_context=context))
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}})
+    req_id = getattr(getattr(context, "bound_to", None), "request_id", None)
+    if req_id and person:
+        ChangeRequestStore(storage).open(
+            team_id=TEAM,
+            request_id=req_id,
+            person_id=person,
+            now=datetime.now(timezone.utc),
+        )
     task_manager = SimpleNamespace(
         current_task_id=task_id,
         get_task_info=lambda _tid: SimpleNamespace(meta=meta),

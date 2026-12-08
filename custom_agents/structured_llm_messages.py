@@ -5,6 +5,7 @@ Structured payload contracts used for Strands structured output.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Annotated, Any, ClassVar, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
@@ -34,7 +35,28 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage, new_schedule
 from custom_messages.contracts.task_v1 import AfterActionReport, Task, TaskAnswer, TaskQueryChoiceOption, TaskQuery
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from runtime_settings.agents import CutoffDeadlineAction
 from storage.turn_attachments import INVENTORY_LIMIT
+
+
+def _normalize_optional_utc_timestamp(value: Optional[str], *, field_name: str) -> Optional[str]:
+    """Validate an optional ISO-8601 timestamp with timezone and normalize to UTC wire RFC3339."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty ISO-8601 timestamp with timezone (e.g. 2026-12-02T18:00:00Z).")
+    cleaned = value.strip()
+    iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
+    try:
+        parsed = datetime.fromisoformat(iso_candidate)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} must be a valid ISO-8601 timestamp with timezone: {value!r}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field_name} must include a timezone offset or trailing 'Z': {value!r}")
+    from custom_messages.wire.encoding import format_timestamp
+
+    return format_timestamp(parsed.astimezone(timezone.utc))
 
 
 SCHEDULE_REQUIRES_CONTINUATION = (
@@ -348,7 +370,7 @@ _CONTRACT_SCHEMA_DESCRIPTIONS: Mapping[
         },
     ),
     ManagerEscalationContext: (
-        None,
+        "Escalation metadata.",
         {
             "escalation_type": "Escalation reason.",
             "source_task_id": "Source task id.",
@@ -356,10 +378,16 @@ _CONTRACT_SCHEMA_DESCRIPTIONS: Mapping[
             "source_agent_name": "Worker name.",
             "source_named_agent_type": "Worker agent type.",
             "original_requester": "Work origin class.",
-            "target_specialist_type": "Target specialist for needs_specialist_support.",
+            "target_specialist_type": "Specialist for needs_specialist_support.",
             "choice_mode": "Choice mode for needs_user_input.",
             "choices": "Choice options for needs_user_input.",
-            "proposed_config_changes": "Non-secret proposed config changes.",
+            "proposed_config_changes": "Non-secret config changes.",
+            "can_answer": "Who can answer ('lead' or 'person').",
+            "allow_free_text": "Allow free-text with choices.",
+            "question_purpose_type": "Purpose (input, setup, scope, budget, coordination, help, outside_help).",
+            "question_purpose_details": "Purpose/deadline/assumption fields.",
+            "for_person": "Notify person now (worker report).",
+            "notice_urgency": "Urgency ('normal' or 'urgent').",
         },
     ),
     TaskQueryChoiceOption: (
@@ -872,6 +900,19 @@ class ModelTaskQueryPayload(_ModelTurnSchemaBase):
         return TaskQuery(**query_kwargs)
 
 
+class ModelWorkerTaskQueryPayload(ModelTaskQueryPayload):
+    """TaskQuery payload."""
+
+    message: str = Field(
+        min_length=1,
+        description="Query or response text.",
+    )
+    relay_question_label: SkipJsonSchema[None] = None
+    target_question_label: SkipJsonSchema[None] = None
+    answer_from_subtask: SkipJsonSchema[None] = None
+    wait_for_subtask: SkipJsonSchema[None] = None
+
+
 # It has no schedule id, so the action can only create. Before 2026-10-20 it
 # took one and the store saved over the schedule with that id, owner included,
 # so one person's request could replace another person's schedule. Existing
@@ -884,18 +925,15 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
 
     payload: Optional[ModelTaskRequestPayload] = Field(
         default=None,
-        description="Task to run when fired (required when action_type='task'; omit for plain fixed_message reminders).",
+        description="Task to run (required for 'task'; omit for fixed_message).",
     )
     action_type: Optional[Literal["task", "fixed_message"]] = Field(
         default=None,
-        description=(
-            "Use 'fixed_message' for plain reminders that need no model turn (default when "
-            "fixed_message_text is provided without payload); use 'task' when an agent turn must run."
-        ),
+        description="'fixed_message' for 0-turn reminders (default if fixed_message_text without payload); 'task' for agent turns.",
     )
     fixed_message_text: Optional[str] = Field(
         default=None,
-        description="Plain reminder text delivered directly with 0 model turns when action_type='fixed_message'.",
+        description="Reminder text delivered with 0 model turns when action_type='fixed_message'.",
     )
     interval_ms: Optional[int] = Field(
         default=None,
@@ -994,6 +1032,20 @@ class ModelScheduledMessagePayload(_ModelTurnSchemaBase):
         )
 
 
+class ModelWorkerScheduledMessagePayload(ModelScheduledMessagePayload):
+    """Create a new schedule; use schedule tools to edit."""
+
+    action_type: Optional[Literal["task", "fixed_message"]] = Field(
+        default=None,
+        description="'fixed_message' (0-turn reminder; default if text without payload) or 'task'.",
+    )
+    fixed_message_text: Optional[str] = Field(
+        default=None,
+        description="Reminder text for 0-turn fixed_message.",
+    )
+    decisions_ahead: SkipJsonSchema[None] = None
+
+
 # Which files a delegated task gets (``conversation_attachments.delegated_files``):
 # the model names attachment ids only, never records or storage paths. The same
 # text on every model-facing delegation variant and the runtime action.
@@ -1078,6 +1130,18 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
         max_length=8,
         description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
     )
+    deadline_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC deadline for this delegated task (work.deadline.at).",
+    )
+    deadline_rule: Optional[CutoffDeadlineAction] = Field(
+        default=None,
+        description="Optional action at deadline_at when cut off ('partial_result', 'stop', or 'continue'); defaults to team setting.",
+    )
+    expected_offline_until: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC timestamp until which the target host is expected to be offline.",
+    )
 
     @model_validator(mode="after")
     def validate_delegation_instructions_budget(self) -> "ModelDelegateTaskAction":
@@ -1090,6 +1154,13 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             )
         if self.decisions_ahead is not None and len(set(self.decisions_ahead)) != len(self.decisions_ahead):
             raise ValueError("decisions_ahead must not contain duplicate kinds.")
+        if self.deadline_rule is not None and not self.deadline_at:
+            raise ValueError("deadline_rule requires deadline_at to be set.")
+        self.deadline_at = _normalize_optional_utc_timestamp(self.deadline_at, field_name="deadline_at")
+        self.expected_offline_until = _normalize_optional_utc_timestamp(
+            self.expected_offline_until,
+            field_name="expected_offline_until",
+        )
         if self.manager_escalation is not None:
             _validate_model_escalation_payload(self.manager_escalation, str(self.task.problem_statement or ""))
         return self
@@ -1113,6 +1184,9 @@ class ModelDelegateTaskAction(_ModelTurnSchemaBase):
             manager_escalation=self.manager_escalation,
             attachment_ids=self.attachment_ids,
             decisions_ahead=normalized_decisions,
+            deadline_at=self.deadline_at,
+            deadline_rule=self.deadline_rule,
+            expected_offline_until=self.expected_offline_until,
         )
 
 
@@ -1129,6 +1203,9 @@ class ModelWorkerDelegateTaskAction(ModelDelegateTaskAction):
         description="Worker escalation metadata for TeamArchitect.",
     )
     decisions_ahead: SkipJsonSchema[None] = None
+    deadline_at: SkipJsonSchema[None] = None
+    deadline_rule: SkipJsonSchema[None] = None
+    expected_offline_until: SkipJsonSchema[None] = None
 
 
 class ModelManagerEscalationAction(_ModelTurnSchemaBase):
@@ -1258,6 +1335,14 @@ class ModelTaskResponseAction(_ModelTurnSchemaBase):
         )
 
 
+class ModelWorkerTaskResponseAction(ModelTaskResponseAction):
+    """Return final task answer."""
+
+    task: ModelTaskResponsePayload = Field(description="Task response payload.")
+    forward_subtask: SkipJsonSchema[None] = None
+    note: SkipJsonSchema[None] = None
+
+
 class ModelTaskQueryAction(_ModelTurnSchemaBase):
     """Send or answer a TaskQuery."""
 
@@ -1268,6 +1353,12 @@ class ModelTaskQueryAction(_ModelTurnSchemaBase):
 
     def to_runtime_action(self) -> "TaskQueryAction":
         return TaskQueryAction(task_query=self.task_query.to_task_query())
+
+
+class ModelWorkerTaskQueryAction(ModelTaskQueryAction):
+    """Send or answer a TaskQuery."""
+
+    task_query: ModelWorkerTaskQueryPayload
 
 
 class ModelScheduleMessageAction(_ModelTurnSchemaBase):
@@ -1282,6 +1373,12 @@ class ModelScheduleMessageAction(_ModelTurnSchemaBase):
         return ScheduleMessageAction(
             scheduled_message=self.scheduled_message.to_structured_scheduled_message_payload()
         )
+
+
+class ModelWorkerScheduleMessageAction(ModelScheduleMessageAction):
+    """Create a new schedule."""
+
+    scheduled_message: ModelWorkerScheduledMessagePayload
 
 
 class ModelSecureCredentialCollectionAction(_ModelTurnSchemaBase):
@@ -1399,9 +1496,9 @@ ModelWorkerTurnAction = Annotated[
     Union[
         ModelWorkerDelegateTaskAction,
         ModelManagerEscalationAction,
-        ModelTaskResponseAction,
-        ModelTaskQueryAction,
-        ModelScheduleMessageAction,
+        ModelWorkerTaskResponseAction,
+        ModelWorkerTaskQueryAction,
+        ModelWorkerScheduleMessageAction,
         ModelNoOpAction,
     ],
     Field(discriminator="action_type"),
@@ -1515,6 +1612,19 @@ class CompatibleModelTaskQueryPayload(FireworksModelTaskQueryPayload):
     """TaskQuery payload."""
 
 
+class CompatibleWorkerTaskQueryPayload(CompatibleModelTaskQueryPayload):
+    """TaskQuery payload."""
+
+    message: str = Field(
+        min_length=1,
+        description="Query or response text.",
+    )
+    relay_question_label: SkipJsonSchema[None] = None
+    target_question_label: SkipJsonSchema[None] = None
+    answer_from_subtask: SkipJsonSchema[None] = None
+    wait_for_subtask: SkipJsonSchema[None] = None
+
+
 CompatibleTurnActionType = Literal[
     "delegate_task",
     "manager_escalation",
@@ -1576,6 +1686,18 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
         max_length=8,
         description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION + " Only for delegate_task.",
     )
+    deadline_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC deadline (delegate_task only).",
+    )
+    deadline_rule: Optional[CutoffDeadlineAction] = Field(
+        default=None,
+        description="Optional action at deadline_at when cut off (delegate_task only).",
+    )
+    expected_offline_until: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC expected offline end time (delegate_task only).",
+    )
     forward_subtask: Optional[str] = Field(
         default=None,
         description="Completed subtask label (e.g. S1) to forward verbatim (task_response only).",
@@ -1590,6 +1712,21 @@ class FireworksModelTurnAction(_ModelTurnSchemaBase):
     def validate_action_payload(self) -> "FireworksModelTurnAction":
         if self.attachment_ids is not None and self.action_type != "delegate_task":
             raise ValueError("attachment_ids may only be set when action_type is delegate_task.")
+        if (
+            self.deadline_at is not None
+            or self.deadline_rule is not None
+            or self.expected_offline_until is not None
+        ) and self.action_type != "delegate_task":
+            raise ValueError("deadline_at, deadline_rule, and expected_offline_until may only be set when action_type is delegate_task.")
+        if self.deadline_rule is not None and not self.deadline_at:
+            raise ValueError("deadline_rule requires deadline_at to be set.")
+        if self.deadline_at is not None:
+            self.deadline_at = _normalize_optional_utc_timestamp(self.deadline_at, field_name="deadline_at")
+        if self.expected_offline_until is not None:
+            self.expected_offline_until = _normalize_optional_utc_timestamp(
+                self.expected_offline_until,
+                field_name="expected_offline_until",
+            )
         if self.decisions_ahead is not None:
             if self.action_type != "delegate_task":
                 raise ValueError("decisions_ahead may only be set when action_type is delegate_task.")
@@ -1736,15 +1873,24 @@ CompatibleWorkerTurnActionType = Literal[
 class CompatibleWorkerTurnAction(CompatibleModelTurnAction):
     """One runtime action for specialists."""
 
-    action_type: CompatibleWorkerTurnActionType = Field(  # type: ignore[assignment]
+    action_type: CompatibleWorkerTurnActionType = Field(
         description="Action type."
+    )
+    task_query: Optional[CompatibleWorkerTaskQueryPayload] = Field(
+        default=None,
+        description=_COMPATIBLE_TASK_QUERY_DESCRIPTION,
     )
     manager_escalation: Optional[Dict[str, Any]] = Field(
         default=None, description="Worker escalation metadata for TeamArchitect."
     )
-    secure_credential_collection_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
-    signup_automation_request: SkipJsonSchema[None] = None  # type: ignore[assignment]
+    secure_credential_collection_request: SkipJsonSchema[None] = None
+    signup_automation_request: SkipJsonSchema[None] = None
     decisions_ahead: SkipJsonSchema[None] = None
+    deadline_at: SkipJsonSchema[None] = None
+    deadline_rule: SkipJsonSchema[None] = None
+    expected_offline_until: SkipJsonSchema[None] = None
+    forward_subtask: SkipJsonSchema[None] = None
+    note: SkipJsonSchema[None] = None
 
 
 class CompatibleWorkerTurnDecision(CompatibleModelAgentTurnDecision):
@@ -1785,6 +1931,18 @@ class DelegateTaskAction(BaseModel):
         default=None,
         description=DELEGATION_DECISIONS_AHEAD_DESCRIPTION,
     )
+    deadline_at: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC deadline for this delegated task (work.deadline.at).",
+    )
+    deadline_rule: Optional[CutoffDeadlineAction] = Field(
+        default=None,
+        description="Optional action at deadline_at when cut off ('partial_result', 'stop', or 'continue').",
+    )
+    expected_offline_until: Optional[str] = Field(
+        default=None,
+        description="Optional ISO-8601 UTC timestamp until which the target host is expected to be offline.",
+    )
 
     @model_validator(mode="after")
     def validate_delegate_task(self) -> "DelegateTaskAction":
@@ -1797,6 +1955,13 @@ class DelegateTaskAction(BaseModel):
 
             normalized = normalize_model_decisions_ahead(self.decisions_ahead)
             self.decisions_ahead = normalized or None
+        if self.deadline_rule is not None and not self.deadline_at:
+            raise ValueError("deadline_rule requires deadline_at to be set.")
+        self.deadline_at = _normalize_optional_utc_timestamp(self.deadline_at, field_name="deadline_at")
+        self.expected_offline_until = _normalize_optional_utc_timestamp(
+            self.expected_offline_until,
+            field_name="expected_offline_until",
+        )
         return self
 
 

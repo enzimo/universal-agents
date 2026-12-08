@@ -303,6 +303,18 @@ def _project_agent(
             "steering_hold_margin_seconds",
             AGENT_DEFAULTS.steering_hold_margin_seconds.value,
         ),
+        "unreachable_overdue_seconds": agent_cfg.get(
+            "unreachable_overdue_seconds",
+            AGENT_DEFAULTS.unreachable_overdue_seconds.value,
+        ),
+        "checkpoint_interval_seconds": agent_cfg.get(
+            "checkpoint_interval_seconds",
+            AGENT_DEFAULTS.checkpoint_interval_seconds.value,
+        ),
+        "cutoff_deadline_action": agent_cfg.get(
+            "cutoff_deadline_action",
+            AGENT_DEFAULTS.cutoff_deadline_action.value,
+        ),
         "max_tool_calls_per_task": agent_cfg.get(
             "max_tool_calls_per_task", AGENT_DEFAULTS.max_tool_calls_per_task.value
         ),

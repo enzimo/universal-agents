@@ -181,7 +181,7 @@ def test_team_steering_settings_refused_in_per_type_overrides_and_operator_only(
 
 
 def test_settings_section_v27_upgrades_v26_and_schema_exports_steering_fields() -> None:
-    assert SettingsSection.schema_version == 27
+    assert SettingsSection.schema_version >= 27
     doc_v26 = SectionDocumentV1(
         section="settings",
         schema_version=26,

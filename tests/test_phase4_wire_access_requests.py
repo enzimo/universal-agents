@@ -522,7 +522,7 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
 
     cedar_bin = _require_cedar()
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "a42.db")}})
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
     repo = AccessRepository(storage)
     service = AccessService(
         store=repo,
@@ -1001,7 +1001,7 @@ async def test_agent_bridge_send_access_request_bounded_wait_and_withdraw(tmp_pa
     from tests.test_protocol1_trust_kernel import example_identity
 
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "a43_bridge.db")}})
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
     worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, sessions={"worker-1": "sess_w1"})
     js = _StubJetStream()
     outbox = Protocol1DurableOutbox(
@@ -1449,7 +1449,7 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
 
     cedar_bin = _require_cedar()
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c30_c31.db")}})
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
     repo = AccessRepository(storage)
     service = AccessService(
         store=repo,
@@ -2317,7 +2317,7 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
     from team_services.access_decisions import TeamAccessDecisionService
     from tests.test_protocol1_trust_kernel import example_identity
 
-    now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 22, 12, 0, tzinfo=timezone.utc)
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f4.db")}})
     access_repo = AccessRepository(storage)
     custody_repo = TeamCustodyRepository(storage)

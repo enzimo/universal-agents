@@ -784,6 +784,13 @@ class ToolCatalog:
         value = str((arguments or {}).get(binding.argument) or "").strip().lower()
         return binding.record_kinds.get(value)
 
+    def pauses_task(self, function: str, arguments: Mapping[str, Any] | None = None) -> bool:
+        """Whether a function call pauses its task for a decision or wait (runs one at a time, C22)."""
+
+        del arguments
+        binding = self.functions.get(function)
+        return bool(binding is not None and binding.pauses_task)
+
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:
         """The web API operation a request needs, found by its host."""
 

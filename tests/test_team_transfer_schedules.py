@@ -482,3 +482,79 @@ def test_f20_v7_schedule_archive_with_local_attachment_imports_cleanly_to_v8(
     assert len(imported_sched.payload.attachments) == 1
     assert imported_sched.payload.attachments[0].attachment_id == "att_v7_local_1"
     assert imported_sched.payload.attachments[0].storage_refs == []
+
+
+def test_schedules_v9_export_upgrades_and_imports_to_current_v10(tmp_path: Path) -> None:
+    """A2: A schedules v9 export (omitting v10 action_type/fixed_message/decisions_ahead/root_request)
+    upgrades cleanly to v10 with action_type defaulting to 'task'."""
+    from dataclasses import replace as _replace_export
+
+    import yaml
+
+    from assistant_gateway.config import GatewayInstanceConfig
+    from team_transfer.schedule_markdown import _BLOCK
+    from team_transfer.schedules import SchedulesSection
+
+    class SchedulesAsV9(SchedulesSection):
+        schema_version = 9
+
+        def export(self, source: Any, files: Any) -> Any:
+            exported = super().export(source, files)
+            v9_records = []
+            for rec in exported.records:
+                if rec.get("kind") == "schedule" and isinstance(rec.get("schedule"), dict):
+                    md = rec["schedule"]["markdown"]
+                    match = _BLOCK.search(md)
+                    assert match is not None
+                    parsed = yaml.safe_load(match.group(1))
+                    for v10_field in (
+                        "action_type",
+                        "fixed_message_text",
+                        "fixed_message_attachments",
+                        "fixed_message_edge_id",
+                    ):
+                        parsed.pop(v10_field, None)
+                    payload_meta = parsed.get("payload_meta")
+                    assert isinstance(payload_meta, dict), "expected exported schedule YAML to include payload_meta"
+                    for v10_meta_field in (
+                        "decisions_ahead",
+                        "root_request_blob_ref",
+                        "root_request_context_text",
+                    ):
+                        payload_meta.pop(v10_meta_field, None)
+                        assert v10_meta_field not in payload_meta
+                    dumped = yaml.safe_dump(parsed, sort_keys=False, allow_unicode=True)
+                    new_md = md[: match.start()] + "```yaml\n" + dumped + "```" + md[match.end() :]
+                    rec = {**rec, "schedule": {**rec["schedule"], "markdown": new_md}}
+                v9_records.append(rec)
+            return _replace_export(exported, records=v9_records)
+
+    config_path, _old_store = _old_instance(tmp_path / "old_v9")
+    v9_archive = tmp_path / "v9_schedules.uatransfer"
+    v9_sections = tuple(SchedulesAsV9() if s.name == "schedules" else s for s in SECTIONS)
+    export_team(
+        export_source(config_path),
+        v9_archive,
+        PASSPHRASE,
+        owner_person_id="usr_ana",
+        sections=v9_sections,
+        key_derivation=new_key_derivation(**FAST_KEYS),
+    )
+
+    with TransferReader.open(v9_archive, PASSPHRASE) as reader:
+        plan = import_team(reader, tmp_path / "new_v10", dry_run=False, sections=SECTIONS)
+
+    outcomes = {r.key: r for r in plan.records if r.section == "schedules"}
+    assert outcomes["schedule/sched_daily"].outcome is RecordOutcome.IMPORT
+
+    new_config = GatewayInstanceConfig.load(tmp_path / "new_v10" / "instance_config.yaml")
+    new_store = ScheduleStore(storage_settings=new_config.manager_storage_settings, default_cron_timezone="UTC")
+    imported_sched = new_store.get_scheduled_message("sched_daily")
+    assert imported_sched is not None
+    assert imported_sched.action_type == "task"
+    assert imported_sched.fixed_message_text is None
+    assert imported_sched.fixed_message_attachments is None
+    assert imported_sched.fixed_message_edge_id is None
+    assert imported_sched.payload_meta.decisions_ahead is None
+    assert imported_sched.payload_meta.root_request_blob_ref is None
+    assert imported_sched.payload_meta.root_request_context_text is None

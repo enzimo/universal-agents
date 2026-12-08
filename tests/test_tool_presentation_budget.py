@@ -122,6 +122,7 @@ def test_system_prompt_stays_within_reduction_target_vs_merge_baseline(prompt_ro
 FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
     "worker": frozenset(
         {
+            "ask_about_change",
             "brave_llm_context_artifact",
             "brave_web_search_artifact",
             "calculator",
@@ -159,6 +160,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "read_memory_facts",
             "record_plan_action",
             "record_scheduled_run",
+            "record_task_assumption",
             "request_access",
             "restrict_access",
             "revoke_access",
@@ -178,12 +180,14 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
         {
             "activate_plan_execution",
             "apply_change",
+            "ask_about_change",
             "brave_llm_context_artifact",
             "brave_web_search_artifact",
             "calculator",
             "capture_web_screenshot",
             "control_task_queue",
             "create_focused_conversation",
+            "decide_late_work",
             "decide_steering",
             "exa_get_contents",
             "exa_search",
@@ -236,8 +240,10 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "plan_runtime_setting_change",
             "query_agent_state",
             "read_memory_facts",
+            "reassign_subtask_custody",
             "record_plan_action",
             "record_scheduled_run",
+            "record_task_assumption",
             "request_access",
             "resolve_after_action_report_review",
             "resolve_memory_review_job",
@@ -262,6 +268,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
     ),
     "system": frozenset(
         {
+            "ask_about_change",
             "brave_llm_context_artifact",
             "brave_web_search_artifact",
             "calculator",
@@ -306,6 +313,7 @@ FULL_DEFINITIONS_SHOWN_BY_ROLE: dict[str, frozenset[str]] = {
             "read_memory_facts",
             "record_plan_action",
             "record_scheduled_run",
+            "record_task_assumption",
             "request_access",
             "resolve_memory_review_job",
             "restrict_access",

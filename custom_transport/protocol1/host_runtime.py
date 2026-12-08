@@ -185,6 +185,7 @@ class MessageHost:
     _liveness_sequence: int = 0
     # The state the last host record said, None before the first; records are written one at a time.
     _reported_state: Optional[str] = None
+    last_host_record_at: Optional[datetime] = None
     _reporting: asyncio.Lock = field(default_factory=asyncio.Lock)
     _last_trust_refresh: Optional[datetime] = None
     _last_forget: Optional[datetime] = None
@@ -480,6 +481,8 @@ class MessageHost:
                     )
             if rotate_adapter and self.adapter is not None and self.adapter.has_credential_source:
                 await self.adapter.rotate_credentials(str(token), active_keys.nats_signing_key())
+                if self.live is not None:
+                    self.live.notify_connection_rotated()
         if self.on_credential is None:
             return
         hook_result = self.on_credential(connection, partitions, rotated_nats_key)
@@ -764,6 +767,7 @@ class MessageHost:
                                        issued_at=now, expires_at=now + LIVENESS_LIFETIME)
         await self.records.put("host", runtime, document)
         self._reported_state = state
+        self.last_host_record_at = now
 
     async def renew_if_due(self) -> None:
         """Renew the certificate once two thirds of its life are gone; on another contract, only once drained."""

@@ -12,6 +12,7 @@ from storage.backends import STORAGE_BACKEND_SQLITE
 from default_values import STORAGE_DEFAULTS
 from id_generation import new_id
 from storage.config import StorageSettings, resolve_storage_settings
+from storage.heartbeat_changes import HeartbeatWriter
 from storage.heartbeat_repository import (
     HeartbeatItemRecord,
     HeartbeatSourceRecord,
@@ -130,6 +131,7 @@ class HeartbeatStore:
         enabled: bool = True,
         heartbeat_item_id: Optional[str] = None,
         source_key: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> HeartbeatItemRecord:
         normalized_source_key = str(source_key or "").strip() or None
         if normalized_source_key:
@@ -150,6 +152,7 @@ class HeartbeatStore:
             created_at=now,
             updated_at=now,
             source_key=normalized_source_key,
+            writer=writer,
         )
         return self.get_item(item_id)  # type: ignore[return-value]
 
@@ -162,6 +165,7 @@ class HeartbeatStore:
         target_agent_type: Optional[str] = None,
         objective_id: Optional[str] = None,
         expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> Optional[HeartbeatItemRecord]:
         """Change the given fields of the stored item (None leaves a field as it is); None when it is gone.
 
@@ -180,10 +184,16 @@ class HeartbeatStore:
             objective_id=objective_id,
             updated_at=utc_now_iso(),
             expected_version=expected_version,
+            writer=writer,
         )
 
     def set_item_enabled(
-        self, heartbeat_item_id: str, enabled: bool, *, expected_version: Optional[str] = None
+        self,
+        heartbeat_item_id: str,
+        enabled: bool,
+        *,
+        expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
     ) -> Optional[HeartbeatItemRecord]:
         """Turn the item on or off; None when it is gone.
 
@@ -196,6 +206,7 @@ class HeartbeatStore:
             enabled,
             updated_at=utc_now_iso(),
             expected_version=expected_version,
+            writer=writer,
         )
         if not updated:
             return None
@@ -222,10 +233,16 @@ class HeartbeatStore:
             if self.start_new_item_conversation(item.heartbeat_item_id) is not None
         )
 
-    def remove_item(self, heartbeat_item_id: str, *, expected_version: Optional[str] = None) -> bool:
+    def remove_item(
+        self,
+        heartbeat_item_id: str,
+        *,
+        expected_version: Optional[str] = None,
+        writer: Optional[HeartbeatWriter] = None,
+    ) -> bool:
         """Delete the item; False when it is gone. An agent passes the version it read."""
 
-        return self._repository.remove_item(heartbeat_item_id, expected_version=expected_version)
+        return self._repository.remove_item(heartbeat_item_id, expected_version=expected_version, writer=writer)
 
     def mark_item_run_started(self, heartbeat_item_id: str) -> None:
         timestamp = utc_now_iso()

@@ -1773,9 +1773,10 @@ async def recover_runtime_after_restart(agent: Any) -> None:
     work_ledger = work_ledger_for_agent(agent)
     if work_ledger is not None:
         try:
+            # C10: Pass a zero-arg closure so TaskOperationRuntime.run does not deep-copy
+            # live TaskManager state (event loop / contextvars / futures).
             await agent.task_manager.operations_runtime.run(
-                work_ledger.reconcile_terminal_tasks,
-                agent.task_manager,
+                lambda: work_ledger.reconcile_terminal_tasks(agent.task_manager),
             )
         except Exception as exc:
             agent._logger.warning(
@@ -1835,6 +1836,11 @@ async def _transition_recovered_tasks(
             steering_hold_seconds=hold_seconds,
             steering_hold_margin_seconds=hold_margin_seconds,
         )
+        # C23 + C06: Reconcile any lingering post-access in-flight outward markers from a crash
+        # before the task resumes so ambiguous external side effects are reported as outcome_unknown.
+        from custom_agents.pending_report_runtime import reconcile_task_in_flight_on_recovery
+
+        reconcile_task_in_flight_on_recovery(agent, task_id)
         for active_hold in hold_registry.active_sessions(task_id):
             schedule_hold_deadline_wakeup(
                 agent,

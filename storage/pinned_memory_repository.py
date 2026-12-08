@@ -67,7 +67,6 @@ from datetime import datetime, timezone
 from typing import Any, Collection, Iterator, Mapping, Optional, Protocol
 
 from id_generation import new_id
-from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST
 from custom_messages.enums import ChangeRefusal
 
@@ -82,7 +81,13 @@ from .operation_outcomes import (
     save_refusal,
     stored_outcome,
 )
-from .pinned_memory_changes import MemoryWriter, planned_creation, planned_removal, planned_update
+from .pinned_memory_changes import (
+    MemoryWriter,
+    pinned_memory_record_digest_values,
+    planned_creation,
+    planned_removal,
+    planned_update,
+)
 from .postgres_connection import (
     PINNED_MEMORY_WRITE_LOCK_KEY,
     DatabaseRow,
@@ -283,21 +288,6 @@ def pinned_memory_record_digest(row: PinnedMemoryFactRow) -> str:
     """
 
     return pinned_memory_record_digest_values(asdict(row))
-
-
-def pinned_memory_record_digest_values(row: Mapping[str, Any]) -> str:
-    """``pinned_memory_record_digest`` for a stored row or event snapshot given as a mapping."""
-
-    return contract_sha256(
-        {
-            "bank": row.get("bank"),
-            "team_id": row.get("team_id"),
-            "canonical_user_id": row.get("canonical_user_id"),
-            "memory_id": row.get("memory_id"),
-            "fact_uuid": row.get("fact_uuid"),
-            "updated_at_utc": row.get("updated_at_utc"),
-        }
-    )
 
 
 class PinnedMemoryRepository(Protocol):

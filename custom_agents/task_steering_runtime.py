@@ -115,6 +115,7 @@ from custom_agents.timed_waits import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
 from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
+    CHANGE_REVIEW_BLOCKER,
     clear_answered_blocker,
     clear_human_interaction_blocker,
     record_human_interaction_blocker,
@@ -130,10 +131,14 @@ from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
     ACCESS_REQUEST_IDS_KEY,
     ACCESS_REQUEST_INTERRUPT_KIND,
+    CHANGE_REVIEW_CASE_ID_KEY,
+    CHANGE_REVIEW_INTERRUPT_KIND,
+    CHANGE_REVIEW_REQUEST_ID_KEY,
     Task,
     TaskSteering,
     TaskSteeringInterruptRecord,
     access_interrupt_request_ids,
+    change_review_interrupt_request_id,
 )
 from custom_messages.enums import (
     ProgressState,
@@ -1122,7 +1127,14 @@ async def _finish_resumed_turn(
 
 # Waits trusted code ends in this process (people decide in the Inbox or on
 # setup pages, or the scheduler resumes a timed wait); never sent to a requester.
-_LOCAL_WAIT_KINDS = frozenset({ACCESS_REQUEST_INTERRUPT_KIND, TOOL_SETUP_RUN_KIND, TIMED_WAIT_KIND})
+_LOCAL_WAIT_KINDS = frozenset(
+    {
+        ACCESS_REQUEST_INTERRUPT_KIND,
+        CHANGE_REVIEW_INTERRUPT_KIND,
+        TOOL_SETUP_RUN_KIND,
+        TIMED_WAIT_KIND,
+    }
+)
 
 
 def _is_local_wait(record: TaskSteeringInterruptRecord) -> bool:
@@ -1142,6 +1154,10 @@ def _local_pause_kinds(records: list[TaskSteeringInterruptRecord]) -> str:
 
 def _is_access_request(record: TaskSteeringInterruptRecord) -> bool:
     return isinstance(record.reason, dict) and record.reason.get("kind") == ACCESS_REQUEST_INTERRUPT_KIND
+
+
+def _is_change_review(record: TaskSteeringInterruptRecord) -> bool:
+    return isinstance(record.reason, dict) and record.reason.get("kind") == CHANGE_REVIEW_INTERRUPT_KIND
 
 
 def _is_setup_run(record: TaskSteeringInterruptRecord) -> bool:
@@ -1197,6 +1213,7 @@ async def send_interrupt_request_for_result(
     # INTERRUPT_REQUEST_EVENT, or ProgressState.WAITING so the task is never
     # stranded in WAITING.
     access_interrupts = [record for record in interrupt_records if _is_access_request(record)]
+    change_review_interrupts = [record for record in interrupt_records if _is_change_review(record)]
     setup_runs = [record for record in interrupt_records if _is_setup_run(record)]
     timed_waits = [record for record in interrupt_records if _is_timed_wait(record)]
     upstream_interrupts = [record for record in interrupt_records if not _is_local_wait(record)]
@@ -1249,6 +1266,23 @@ async def send_interrupt_request_for_result(
                 "conversation_id": getattr(msg_meta, "conversation_id", None),
             },
         )
+    if change_review_interrupts:
+        cr_interrupt = change_review_interrupts[0]
+        assert isinstance(cr_interrupt.reason, dict)
+        cr_request_id = change_review_interrupt_request_id(cr_interrupt.reason)
+        await agent.task_manager.operations_runtime.run(
+            partial(record_human_interaction_blocker, agent.task_manager),
+            task.task_id,
+            {
+                "kind": CHANGE_REVIEW_BLOCKER,
+                CHANGE_REVIEW_REQUEST_ID_KEY: cr_request_id,
+                CHANGE_REVIEW_CASE_ID_KEY: str(cr_interrupt.reason.get(CHANGE_REVIEW_CASE_ID_KEY) or ""),
+                "interrupt_id": cr_interrupt.interrupt_id,
+                "summary": str(cr_interrupt.reason.get("summary") or ""),
+                "correlation_id": getattr(msg_meta, "msg_correlation_id", None),
+                "conversation_id": getattr(msg_meta, "conversation_id", None),
+            },
+        )
     staged_setup_run_ids: list[str] = []
     if setup_runs:
         # Stage setup runs (blocker record and run.interrupt_id) BEFORE
@@ -1274,8 +1308,12 @@ async def send_interrupt_request_for_result(
         # WAITING can never leave a waiting task without its wait record.
         from custom_agents.timed_wait_runtime import stage_timed_wait
 
-        deferred_by = "tool_setup_run" if setup_runs else "access_request"
-        defer_for_other_wait = bool(setup_runs)
+        deferred_by = (
+            "tool_setup_run"
+            if setup_runs
+            else ("change_review" if change_review_interrupts else "access_request")
+        )
+        defer_for_other_wait = bool(setup_runs or change_review_interrupts)
         for timed_wait in timed_waits:
             assert isinstance(timed_wait.reason, dict)
             timed_wait_decisions.append(
@@ -1327,6 +1365,10 @@ async def send_interrupt_request_for_result(
         from custom_agents.access_request_runtime import resume_live_access_interrupt_if_decided
 
         await resume_live_access_interrupt_if_decided(agent, task.task_id)
+    if change_review_interrupts:
+        from custom_agents.change_review_runtime import resume_live_change_review_interrupt_if_decided
+
+        await resume_live_change_review_interrupt_if_decided(agent, task.task_id)
     for run_id in staged_setup_run_ids:
         # set_up_tools paused the turn (now waiting); trusted code announces the workflow and opens its pages.
         from custom_agents.tool_setup_run_runtime import start_run

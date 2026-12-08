@@ -413,11 +413,13 @@ async def test_access_withdraw_enforces_root_ownership_idempotency_and_emits_dec
     replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"team_services:{TEAM_EX}")
     access_repo = AccessRepository(settings)
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         js=None,
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
+        clock=lambda: cert_now,
     )
     now = datetime.now(timezone.utc)
     _seed_open_root_and_child(
@@ -657,11 +659,13 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
     custody_repo = TeamCustodyRepository(settings)
     access_repo = AccessRepository(_sqlite_settings(tmp_path, "c34_access.db"))
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         js=None,
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
+        clock=lambda: cert_now,
     )
 
     # Seed root-1 + child-1 (HELD by worker-1) and root-2 + child-2 (HANDED_BACK, no holder)
@@ -960,11 +964,13 @@ async def test_c38_access_withdraw_raced_claim_between_lookup_and_pending_insert
     custody_repo = TeamCustodyRepository(settings)
     access_repo = AccessRepository(_sqlite_settings(tmp_path, "c38_access.db"))
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         js=None,
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
+        clock=lambda: cert_now,
     )
     _seed_open_root_and_child(
         custody_repo,
@@ -1097,11 +1103,13 @@ async def test_c39_pending_access_withdrawals_deleted_on_terminal_transition_and
     outbox_repo = Protocol1DurableOutboxRepository(settings)
     custody_repo = TeamCustodyRepository(settings)
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         js=None,
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
+        clock=lambda: cert_now,
     )
 
     _seed_open_root_and_child(
@@ -1335,11 +1343,13 @@ async def test_f7_deliver_lead_withdrawal_raises_without_outbox_and_uses_store_a
     custody_repo = TeamCustodyRepository(settings)
     access_repo = AccessRepository(_sqlite_settings(tmp_path, "f7_access.db"))
     ts_identity = example_identity("team-services-1", "test-services-key-1", 2)
+    cert_now = ts_identity.certificate.issued_at + timedelta(hours=1)
     outbox = Protocol1DurableOutbox(
         outbox_repo,
         js=None,
         owner_scope=f"team_services:{TEAM_EX}",
         identity_provider=lambda: ts_identity,
+        clock=lambda: cert_now,
     )
     _seed_open_root_and_child(
         custody_repo,

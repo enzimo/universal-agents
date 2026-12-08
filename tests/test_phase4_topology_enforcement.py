@@ -1991,10 +1991,11 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
     bound_to.id verification), while a plan-step or recovery task of the worker's own
     direct scheduled run is still allowed."""
 
+    from access_control.authority_verifier import use_process_verifier
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.routing_v1 import MessageHeader
     from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoveryTaskLink
-    from tests.broker_access_support import signed_scheduler_token
+    from tests.broker_access_support import broker_authority_verifier, signed_scheduler_token
 
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
@@ -2027,39 +2028,40 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
             task_context=lead_sched_token,
         ),
     )
-    assert tm.add_task(
-        Task(
-            task_id="delegated_d_c34",
-            parent_task_id="lead_sched_root",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Delegated work from lead's scheduled run",
-        ),
-        MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-        delegated_meta,
-        owner_person_id="alice",
-        protocol1_origin="delegation",
-        protocol1_root_task_id="lead_sched_root",
-    )
-    assert tm.add_task(
-        Task(
-            task_id="plan_step_task_del_c34",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Local plan step of delegated task D",
-        ),
-        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-        delegated_meta.model_copy(deep=True),
-        owner_person_id="alice",
-    )
-    assert tm.add_task(
-        Task(
-            task_id="recovery_task_del_c34",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Isolated recovery of delegated task D",
-        ),
-        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-        delegated_meta.model_copy(deep=True),
-        owner_person_id="alice",
-    )
+    with use_process_verifier(broker_authority_verifier()):
+        assert tm.add_task(
+            Task(
+                task_id="delegated_d_c34",
+                parent_task_id="lead_sched_root",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Delegated work from lead's scheduled run",
+            ),
+            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
+            delegated_meta,
+            owner_person_id="alice",
+            protocol1_origin="delegation",
+            protocol1_root_task_id="lead_sched_root",
+        )
+        assert tm.add_task(
+            Task(
+                task_id="plan_step_task_del_c34",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Local plan step of delegated task D",
+            ),
+            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+            delegated_meta.model_copy(deep=True),
+            owner_person_id="alice",
+        )
+        assert tm.add_task(
+            Task(
+                task_id="recovery_task_del_c34",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Isolated recovery of delegated task D",
+            ),
+            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+            delegated_meta.model_copy(deep=True),
+            owner_person_id="alice",
+        )
     tm.plan_state.plan_step_task_links["plan_step_task_del_c34"] = PlanStepTaskLink(
         root_task_id="delegated_d_c34",
         plan_id="plan_del_c34",
@@ -2087,38 +2089,39 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
             task_context=worker_own_sched_token,
         ),
     )
-    assert tm.add_task(
-        Task(
-            task_id="worker_sched_root",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Worker's own direct scheduled run",
-        ),
-        MessageHeader(from_agent_id="scheduler", to_routing_path="worker_1"),
-        own_sched_meta,
-        owner_person_id="alice",
-        protocol1_origin="schedule_run",
-        protocol1_root_task_id="worker_sched_root",
-    )
-    assert tm.add_task(
-        Task(
-            task_id="plan_step_task_own_c34",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Local plan step of worker's own scheduled run",
-        ),
-        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-        own_sched_meta.model_copy(deep=True),
-        owner_person_id="alice",
-    )
-    assert tm.add_task(
-        Task(
-            task_id="recovery_task_own_c34",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Isolated recovery of worker's own scheduled run",
-        ),
-        MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-        own_sched_meta.model_copy(deep=True),
-        owner_person_id="alice",
-    )
+    with use_process_verifier(broker_authority_verifier()):
+        assert tm.add_task(
+            Task(
+                task_id="worker_sched_root",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Worker's own direct scheduled run",
+            ),
+            MessageHeader(from_agent_id="scheduler", to_routing_path="worker_1"),
+            own_sched_meta,
+            owner_person_id="alice",
+            protocol1_origin="schedule_run",
+            protocol1_root_task_id="worker_sched_root",
+        )
+        assert tm.add_task(
+            Task(
+                task_id="plan_step_task_own_c34",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Local plan step of worker's own scheduled run",
+            ),
+            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+            own_sched_meta.model_copy(deep=True),
+            owner_person_id="alice",
+        )
+        assert tm.add_task(
+            Task(
+                task_id="recovery_task_own_c34",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement="Isolated recovery of worker's own scheduled run",
+            ),
+            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+            own_sched_meta.model_copy(deep=True),
+            owner_person_id="alice",
+        )
     tm.plan_state.plan_step_task_links["plan_step_task_own_c34"] = PlanStepTaskLink(
         root_task_id="worker_sched_root",
         plan_id="plan_own_c34",

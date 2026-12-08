@@ -132,7 +132,9 @@ def test_a_removal_overlaps_any_change_and_a_creation_overlaps_any_field(db):
     assert refused(db, {ALL_FIELDS}).reason is ChangeRefusal.CHANGE_CONFLICT
     removal = refused(db, {ALL_FIELDS})
     assert removal.reason is ChangeRefusal.NEEDS_PERSON_DECISION
-    assert removal.review is None
+    assert removal.review is not None
+    assert removal.review.case_id == removal.details["case_id"]
+    assert removal.review.planned_fields == (ALL_FIELDS,)
 
     write(db, other, set(), ChangeType.CREATE)
     assert refused(db, {"notes"}).reason is ChangeRefusal.CHANGE_CONFLICT

@@ -102,6 +102,13 @@ MAX_STEERING_HOLD_SECONDS = 3600
 MIN_STEERING_HOLD_MARGIN_SECONDS = 1
 MAX_STEERING_HOLD_MARGIN_SECONDS = 600
 
+# Bounds for team-wide cut-off waiting rules (Phase 4 Section 11A.10, Decisions 45 and 63).
+MIN_UNREACHABLE_OVERDUE_SECONDS = 5
+MAX_UNREACHABLE_OVERDUE_SECONDS = 604_800  # 7 days (Decision 45 hard cap)
+MIN_CHECKPOINT_INTERVAL_SECONDS = 5
+MAX_CHECKPOINT_INTERVAL_SECONDS = 300  # <= 5 minutes (Decision 63)
+VALID_CUTOFF_DEADLINE_ACTIONS: tuple[str, ...] = ("partial_result", "continue", "stop")
+
 
 @dataclass(frozen=True)
 class DefaultValue(Generic[T]):
@@ -826,6 +833,21 @@ class AgentDefaultValues:
     steering_hold_margin_seconds: DefaultValue[int] = default_value(
         30,
         f"Extra margin seconds added to steering_hold_seconds for a held worker's local fallback deadline ({MIN_STEERING_HOLD_MARGIN_SECONDS} to {MAX_STEERING_HOLD_MARGIN_SECONDS}).",
+        onboarding_overridable=False,
+    )
+    unreachable_overdue_seconds: DefaultValue[int] = default_value(
+        86_400,
+        f"Seconds to wait for unreachable delegated work with no task deadline before marking it overdue ({MIN_UNREACHABLE_OVERDUE_SECONDS} to {MAX_UNREACHABLE_OVERDUE_SECONDS}; 7-day cap per Decision 45).",
+        onboarding_overridable=False,
+    )
+    checkpoint_interval_seconds: DefaultValue[int] = default_value(
+        300,
+        f"Maximum seconds between periodic task.progress checkpoints sent by holders ({MIN_CHECKPOINT_INTERVAL_SECONDS} to {MAX_CHECKPOINT_INTERVAL_SECONDS}; <= 5 minutes per Decision 63).",
+        onboarding_overridable=False,
+    )
+    cutoff_deadline_action: DefaultValue[str] = default_value(
+        "partial_result",
+        "Default rule a cut-off holder follows when a task deadline expires ('partial_result', 'continue', or 'stop').",
         onboarding_overridable=False,
     )
     max_tool_calls_per_task: DefaultValue[Optional[int]] = default_value(

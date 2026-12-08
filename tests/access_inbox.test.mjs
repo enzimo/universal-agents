@@ -7,7 +7,7 @@ import {
   FOLLOW_UP_PAGES_BELOW, FOLLOW_UP_PAGES_IN_CONVERSATION, FOLLOW_UP_SETTLING_TEXT, LACKS_ACCESS_NOTE,
   NEEDS_DECISION, REFUSED_WHEN_APPLIED_LABEL, SHOW_CONVERSATION_LABEL, WAITING_FOR_APPROVER, INBOX_COUNTS_PATH, NOTICES_READ_PATH,
   activeFollowUpLinks, createAccessInbox, createFollowUpPageWatcher, createFollowUpWatcher, createInboxCounts,
-  decidableReviewCount, decisionOutcome, emptyNoticesText, followUpCardParts, followUpLinks, followUpOutcomes,
+  decidableReviewCount, decisionOutcome, decisionRequestBody, emptyNoticesText, followUpCardParts, followUpLinks, followUpOutcomes,
   handOffFollowUpLinks,
   inboxBadgeLabel, inboxBadgeText, inboxCounts, inboxPath, localTimeFormatter, markedText, parseAccessRequestLink,
   renderDecidedCard, renderNoticeRow, renderReviewCard, reviewCardModel, storedDecisionOutcome, unreadNoticeCount,
@@ -1650,4 +1650,96 @@ test("tool-removal rows render under Tool removals (not New tools or Tool change
   const compact = renderReviewCard(document, proposal, { formatTime, compact: true });
   const compactSections = byClass(compact, "access-review-row-section").map(node => node.textContent);
   assert.deepEqual(compactSections, ["Tool removals"]);
+});
+
+test("change_review card renders question, effects, 3 choices without Keep boxes, and sends only choice+note", () => {
+  const document = fakeDocument();
+  const cr = review({
+    request_id: "cr_req_1",
+    case_id: "cc_1",
+    kind: "change_review",
+    change_kind: "file",
+    title: "Review change to report.md",
+    summary: "report.md changed outside this request. Keep earlier content or use the new content?",
+    effect: [
+      "What changed: File changed outside this request.",
+      "Item: report.md (users/alice/report.md)",
+      "Version: v1 -> v2",
+    ],
+    rows: [],
+    agent_type: "TeamLead",
+    for_whose_work: "your request",
+    working_for_you: true,
+    reason: "File changed outside this request.",
+    expires_at_utc: "2026-12-09T12:00:00+00:00",
+    choices: [
+      { choice: "keep_current", label: "Keep current" },
+      { choice: "use_change", label: "Use this change" },
+      { choice: "stop_request", label: "Stop request" },
+    ],
+  });
+
+  const model = reviewCardModel(cr, formatTime);
+  assert.equal(model.isChangeReview, true);
+  assert.equal(model.reasonLabel, "Question (from TeamLead)");
+  assert.equal(model.choices.map(c => c.choice).join(","), "keep_current,use_change,stop_request");
+
+  let chosenPayload = null;
+  const card = renderReviewCard(document, cr, {
+    formatTime,
+    onChoose: chosen => {
+      chosen.note.value = "Use the updated numbers.";
+      chosenPayload = decisionRequestBody(chosen);
+    },
+  });
+  assert.equal(byClass(card, "access-review-keep-box").length, 0);
+  const buttons = byClass(card, "permission-choice-button");
+  assert.deepEqual(
+    buttons.map(btn => [btn.getAttribute("data-choice"), btn.textContent]),
+    [
+      ["keep_current", "Keep current"],
+      ["use_change", "Use this change"],
+      ["stop_request", "Stop request"],
+    ],
+  );
+  buttons[1].dispatchEvent(new Event("click"));
+  assert.deepEqual(chosenPayload, {
+    body: { choice: "use_change", note: "Use the updated numbers." },
+    kept: undefined,
+  });
+
+  const compact = renderReviewCard(document, cr, { formatTime, compact: true });
+  const compactChoices = byClass(compact, "permission-choice-button").map(b => b.getAttribute("data-choice"));
+  assert.deepEqual(compactChoices, ["keep_current", "use_change", "stop_request"]);
+});
+
+test("change_review outcomes render kept, used, stopped, expired, and withdrawn (person_message & task_ended)", () => {
+  const base = { kind: "change_review", decided_by_name: "Alice", decided_at_utc: "2026-12-07T15:00:00+00:00" };
+  assert.equal(decisionOutcome("keep_current", { ...base, status: "kept" }).label, "Kept current record");
+  assert.equal(decisionOutcome("use_change", { ...base, status: "used" }).label, "Approved planned change");
+  assert.equal(storedDecisionOutcome({ ...base, status: "kept" }, formatTime).label, "Kept current record");
+  assert.equal(storedDecisionOutcome({ ...base, status: "used" }, formatTime).label, "Approved planned change");
+  assert.equal(decisionOutcome("stop_request", { ...base, status: "stopped" }).label, "Stopped request");
+  assert.equal(decisionOutcome("keep_current", { ...base, status: "expired" }).label, "Expired");
+
+  const byMessage = storedDecisionOutcome({ ...base, status: "withdrawn", withdrawal_reason: "person_message" }, formatTime);
+  assert.equal(byMessage.label, "Withdrawn");
+  assert.match(byMessage.explanation, /reply in the thread/i);
+
+  const byTaskEnded = storedDecisionOutcome({ ...base, status: "withdrawn", withdrawal_reason: "task_ended" }, formatTime);
+  assert.equal(byTaskEnded.label, "Withdrawn");
+  assert.match(byTaskEnded.explanation, /request ended before a decision/i);
+
+  const storedStopped = storedDecisionOutcome({ ...base, status: "stopped" }, formatTime);
+  assert.equal(storedStopped.label, "Stopped request");
+  assert.equal(storedStopped.tone, "denied");
+
+  const storedExpired = storedDecisionOutcome({ ...base, status: "expired" }, formatTime);
+  assert.equal(storedExpired.label, "Expired");
+
+  const queuedOutcome = decisionOutcome("use_change", { ...base, status: "sending" });
+  assert.equal(queuedOutcome.label, "Sending decision…");
+  assert.match(queuedOutcome.explanation, /queued/i);
+  const storedQueued = storedDecisionOutcome({ ...base, status: "sending" }, formatTime);
+  assert.equal(storedQueued.label, "Sending decision…");
 });

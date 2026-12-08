@@ -42,6 +42,7 @@ def startup_probe(tmp_path):
         authorization_config={"enabled": False},
         _cleanup_nats_runtime_on_exit=AsyncMock(),
         _bind_task_manager_authority_verifier=lambda: None,
+        team_comms=SimpleNamespace(nats_adapter=None),
         task_manager=SimpleNamespace(
             _db_path=str(tmp_path / "runtime.db"),
             storage_settings=resolve_storage_settings(
@@ -55,6 +56,14 @@ def startup_probe(tmp_path):
         "_connect_nats",
     ):
         setattr(agent, method, MethodType(getattr(UniversalAgent, method), agent))
+
+    async def _acquire_host_adapter():
+        adapter = agent._ensure_nats_transport_adapter()
+        if hasattr(adapter, "connect"):
+            await adapter.connect()
+        return adapter, False
+
+    agent._acquire_host_adapter = _acquire_host_adapter
     return agent
 
 

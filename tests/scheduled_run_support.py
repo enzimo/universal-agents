@@ -216,9 +216,13 @@ def seed_test_task_custody(
     schedule_id: Optional[str] = None,
     person_ref: Optional[str] = None,
     authority_token: Optional[dict[str, Any]] = None,
+    request_id: Optional[str] = None,
+    person_id: Optional[str] = None,
 ) -> None:
-    """Seed one claimed custody row in ``team_services_task_custody`` for F18 holder-checked tests."""
+    """Seed one claimed custody row in ``team_services_task_custody`` (and open ``change_requests``) for tests."""
 
+    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+    from storage.change_ledger import ChangeRequestStore
     from storage.team_custody_repository import NewTaskCustodyRequest
 
     now = datetime.now(timezone.utc)
@@ -231,13 +235,14 @@ def seed_test_task_custody(
         or (person_ref is not None and existing.person_ref != person_ref)
     ):
         effective_task_id = f"seed:{effective_task_id}:{holder_agent_id}"
+    resolved_request_id = str(request_id or "").strip() or f"req_{effective_task_id}"
     custody_repo.record_task_request_copy(
         NewTaskCustodyRequest(
             team_id=team_id,
             task_id=effective_task_id,
             root_task_id=resolved_root,
             parent_task_id=parent_task_id,
-            request_id=f"req_{effective_task_id}",
+            request_id=resolved_request_id,
             task_number=1,
             origin="schedule_run" if schedule_id else ("delegation" if parent_task_id else "person_request"),
             requester_id="web",
@@ -265,6 +270,105 @@ def seed_test_task_custody(
         custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now,
     )
+    storage_settings = getattr(custody_repo, "settings", None) or getattr(custody_repo, "_storage_settings", None)
+    if storage_settings is not None and resolved_request_id and not is_schedule_permit_binding(resolved_request_id):
+        resolved_person = str(person_id or "").strip()
+        if not resolved_person and person_ref:
+            try:
+                rec = AccessRepository(storage_settings).team_person_by_ref(team_id, person_ref)
+                if rec is not None:
+                    resolved_person = str(rec.person_id)
+            except Exception:
+                pass
+            if not resolved_person:
+                try:
+                    rec = broker_people_store().team_person_by_ref(team_id, person_ref)
+                    if rec is not None:
+                        resolved_person = str(rec.person_id)
+                except Exception:
+                    pass
+        if resolved_person:
+            ChangeRequestStore(storage_settings).open(
+                team_id=team_id,
+                request_id=resolved_request_id,
+                person_id=resolved_person,
+                root_task_id=resolved_root,
+                now=now,
+            )
+
+
+def seed_test_permit_run(
+    store: ScheduleStore,
+    *,
+    team_id: str,
+    schedule_id: str,
+    task_id: str,
+    request_id: str,
+    agent_id: str,
+    person_id: str,
+    named_agent_type: str = "TeamArchitect",
+    now: Optional[datetime] = None,
+) -> None:
+    """Seed real production records for a locally claimed permit-backed scheduled run (C39).
+
+    Inserts an admitted ``ScheduleOccurrenceV1`` in ``schedule_occurrences`` and opens the
+    matching ``change_requests`` row with ``request_id=<context_id>`` and ``root_task_id=<task_id>``
+    (matching ``commit_admission`` + ``record_task_request_state``) without creating a custody row.
+    """
+
+    from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
+    from storage.change_ledger import ChangeRequestStore
+    from storage.schedule_worker_repository import occurrence_index_columns
+
+    at = now or datetime.now(timezone.utc)
+    occ = ScheduleOccurrenceV1(
+        occurrence_id=f"occ_{task_id}",
+        schedule_id=schedule_id,
+        due_at=at.isoformat(),
+        task_id=task_id,
+        team_id=team_id,
+        owner_canonical_user_id=person_id,
+        named_agent_type=named_agent_type,
+        execution_digest="test-digest",
+        agent_id=agent_id,
+        claim_token=f"claim_{task_id}",
+        state="admitted",
+        created_at_utc=at,
+        admitted_at_utc=at,
+    )
+    state, due_at, admitted_at, finished_at = occurrence_index_columns(occ)
+    repo = store.worker_records
+    p = repo.dialect.bind
+    with repo._connect() as conn:
+        conn.execute(
+            f"INSERT INTO schedule_occurrences("
+            f"occurrence_id,schedule_id,task_id,team_id,owner_id,agent_id,"
+            f"state,due_at,admitted_at,finished_at,payload_json"
+            f") VALUES ({','.join([p] * 11)}) ON CONFLICT(occurrence_id) DO NOTHING",
+            (
+                occ.occurrence_id,
+                occ.schedule_id,
+                occ.task_id,
+                occ.team_id,
+                occ.owner_canonical_user_id,
+                occ.agent_id,
+                state,
+                due_at,
+                admitted_at,
+                finished_at,
+                occ.model_dump_json(),
+            ),
+        )
+        conn.commit()
+    storage_settings = getattr(store, "_storage_settings", None)
+    if storage_settings is not None:
+        ChangeRequestStore(storage_settings).open(
+            team_id=team_id,
+            request_id=request_id,
+            person_id=person_id,
+            root_task_id=task_id,
+            now=at,
+        )
 
 
 class FakeSchedulerHost:
@@ -436,15 +540,19 @@ class FakeSchedulerHost:
                         team_id, sender_agent, seed_sched_id, person_ref=seed_person_ref
                     )
                 if needs_seed and seed_task_id:
-                    seed_test_task_custody(
-                        ops._custody_repository,
-                        team_id=team_id,
-                        task_id=seed_task_id,
-                        root_task_id=seed_root_id or seed_task_id,
-                        holder_agent_id=sender_agent,
-                        schedule_id=seed_sched_id,
-                        person_ref=seed_person_ref,
-                    )
+                    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+
+                    if not is_schedule_permit_binding(bound_id):
+                        seed_test_task_custody(
+                            ops._custody_repository,
+                            team_id=team_id,
+                            task_id=seed_task_id,
+                            root_task_id=seed_root_id or seed_task_id,
+                            holder_agent_id=sender_agent,
+                            schedule_id=seed_sched_id,
+                            person_ref=seed_person_ref,
+                            request_id=str(authority.get("bound_to", {}).get("request_id") or "").strip() or None,
+                        )
         verified = _verified_team_frame(
             kind, payload, sender_agent=sender_agent, authority=authority, team=team_id
         )

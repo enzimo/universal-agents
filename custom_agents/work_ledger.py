@@ -17,11 +17,12 @@ Provides:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import logging
 import re
-from typing import Any, Mapping, Optional, Sequence, cast
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Sequence, cast
 
-from custom_messages.wire.models import LedgerSnapshot
+from default_values import AGENT_DEFAULTS, MAX_UNREACHABLE_OVERDUE_SECONDS
 from storage.work_ledger_sql import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_BY_PREFIX,
@@ -52,6 +53,14 @@ from storage.work_ledger_sql import (
 
 _LOGGER = logging.getLogger(__name__)
 
+
+def format_timestamp(value: datetime) -> str:
+    """Lazily delegate to ``custom_messages.wire.encoding.format_timestamp`` so CLI imports stay light (C07)."""
+
+    from custom_messages.wire.encoding import format_timestamp as _wire_format_timestamp
+
+    return _wire_format_timestamp(value)
+
 # Contract schema limits (contracts/messages/v1/schemas/common.schema.json#/$defs/ledger_snapshot).
 MAX_SNAPSHOT_DELEGATIONS = 200
 MAX_SNAPSHOT_QUESTIONS = 50
@@ -76,11 +85,326 @@ _SNAPSHOT_DELEGATION_STATES: Mapping[str, str] = {
     "failed": "resolved",
     "cancelled": "resolved",
     "closed": "resolved",
+    "superseded": "resolved",
+    "abandoned": "resolved",
     "handed_back": "open",
     "late_work": "late_work",
 }
 
 _HELD_ACTION_STATES = frozenset({"held", "outcome_unknown", "sent", "completed"})
+
+# Requester stand-in factual states (Phase 4 Section 11A.10, Decisions 45 & 63).
+STANDIN_STATE_ACTIVE = "active"
+STANDIN_STATE_QUIET = "quiet"
+STANDIN_STATE_OFFLINE_AS_EXPECTED = "offline_as_expected"
+STANDIN_STATE_UNREACHABLE = "unreachable"
+STANDIN_STATE_OVERDUE = "overdue"
+STANDIN_STATE_RESOLVED = "resolved"
+STANDIN_STATE_SUPERSEDED = "superseded"
+STANDIN_STATE_ABANDONED = "abandoned"
+
+TERMINAL_STANDIN_STATES = frozenset(
+    {
+        STANDIN_STATE_RESOLVED,
+        STANDIN_STATE_SUPERSEDED,
+        STANDIN_STATE_ABANDONED,
+    }
+)
+MAX_CUTOFF_ABANDON_SECONDS = MAX_UNREACHABLE_OVERDUE_SECONDS  # 7 days (604,800s)
+DEFAULT_QUIET_AFTER_SECONDS = 300
+if TYPE_CHECKING:
+    OFFLINE_ROSTER_AVAILABILITIES: frozenset[str]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "OFFLINE_ROSTER_AVAILABILITIES":
+        from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+
+        return UNREACHABLE_ROSTER_AVAILABILITIES
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def parse_utc_opt(raw: Any) -> Optional[datetime]:
+    """Parse an optional ISO-8601 timestamp or datetime into timezone-aware UTC."""
+
+    if isinstance(raw, datetime):
+        return raw.replace(tzinfo=timezone.utc) if raw.tzinfo is None else raw.astimezone(timezone.utc)
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = raw.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+_parse_utc_opt = parse_utc_opt
+
+
+def resolve_delegation_deadline(
+    ledger: Optional["WorkLedger"],
+    *,
+    parent_task_id: Optional[str],
+    subtask_id: Optional[str] = None,
+    deadline_at: Optional[datetime | str] = None,
+    deadline_rule: Optional[str] = None,
+    expected_offline_until: Optional[datetime | str] = None,
+    default_deadline_rule: Optional[str] = None,
+    read_existing_standin: bool = False,
+    logger: Optional[logging.Logger] = None,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Single source of truth for delegation deadline inheritance, clamping, and rule resolution (C03, C11, C17).
+
+    Returns normalized ``(deadline_at, deadline_rule, expected_offline_until)`` UTC strings:
+    - Optionally fills unset values from an existing ``S<n>`` stand-in label (for outbox retries).
+    - Inherits ``deadline_at`` (and ``deadline_rule`` when unset) from the parent ``WorkLedger`` task row,
+      and clamps any child deadline later than its parent's deadline so a subtask never outlives its parent.
+    - Fills ``deadline_rule`` from ``default_deadline_rule`` (or ``AGENT_DEFAULTS.cutoff_deadline_action``)
+      whenever ``deadline_at`` is set.
+    """
+
+    log = logger or _LOGGER
+    resolved_dl_dt = parse_utc_opt(deadline_at)
+    resolved_dl: Optional[str] = format_timestamp(resolved_dl_dt) if resolved_dl_dt is not None else None
+    resolved_rule: Optional[str] = (
+        deadline_rule.strip() if isinstance(deadline_rule, str) and deadline_rule.strip() else None
+    )
+    resolved_off_dt = parse_utc_opt(expected_offline_until)
+    resolved_off: Optional[str] = format_timestamp(resolved_off_dt) if resolved_off_dt is not None else None
+
+    if ledger is not None and parent_task_id:
+        try:
+            if read_existing_standin and subtask_id and (
+                resolved_dl is None or resolved_rule is None or resolved_off is None
+            ):
+                existing_sub = ledger.get_label_by_record_id(
+                    label_kind=LABEL_KIND_SUBTASK,
+                    record_id=subtask_id,
+                    task_id=parent_task_id,
+                )
+                if existing_sub is not None:
+                    s_meta = existing_sub.metadata or {}
+                    if resolved_dl is None and s_meta.get("deadline_at"):
+                        parsed_sub_dl = parse_utc_opt(s_meta["deadline_at"])
+                        if parsed_sub_dl is not None:
+                            resolved_dl_dt = parsed_sub_dl
+                            resolved_dl = format_timestamp(parsed_sub_dl)
+                    if resolved_rule is None and isinstance(s_meta.get("deadline_rule"), str) and s_meta["deadline_rule"].strip():
+                        resolved_rule = s_meta["deadline_rule"].strip()
+                    if resolved_off is None and s_meta.get("expected_offline_until"):
+                        parsed_sub_off = parse_utc_opt(s_meta["expected_offline_until"])
+                        if parsed_sub_off is not None:
+                            resolved_off = format_timestamp(parsed_sub_off)
+            parent_row = ledger.get_task(parent_task_id)
+            if parent_row is not None and parent_row.deadline_at:
+                parent_dl_dt = parse_utc_opt(parent_row.deadline_at)
+                if parent_dl_dt is not None:
+                    parent_dl_iso = format_timestamp(parent_dl_dt)
+                    if resolved_dl_dt is None:
+                        resolved_dl_dt = parent_dl_dt
+                        resolved_dl = parent_dl_iso
+                        if resolved_rule is None and parent_row.deadline_rule:
+                            resolved_rule = parent_row.deadline_rule
+                    elif resolved_dl_dt > parent_dl_dt:
+                        resolved_dl_dt = parent_dl_dt
+                        resolved_dl = parent_dl_iso
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "Failed to resolve delegation deadline from WorkLedger. "
+                "event=delegation_deadline_lookup_failed task_id=%s subtask_id=%s error=%s",
+                parent_task_id,
+                subtask_id or "-",
+                exc,
+            )
+
+    if resolved_dl is not None and not resolved_rule:
+        resolved_rule = (
+            default_deadline_rule.strip()
+            if isinstance(default_deadline_rule, str) and default_deadline_rule.strip()
+            else AGENT_DEFAULTS.cutoff_deadline_action.value
+        )
+    return resolved_dl, resolved_rule, resolved_off
+
+
+@dataclass(frozen=True)
+class StandInEvaluation:
+    """Factual requester stand-in state derived strictly from records, liveness, and clocks (11A.10, C04)."""
+
+    state: str
+    unreachable_since: Optional[datetime] = None
+    expected_offline_until: Optional[datetime] = None
+    overdue_at: Optional[datetime] = None
+    abandoned_at: Optional[datetime] = None
+    reason: str = ""
+    transitioned: bool = False
+    should_wake_lead: bool = False
+
+
+def derive_standin_state(
+    *,
+    label_state: str,
+    metadata: Mapping[str, Any],
+    now: datetime,
+    holder_reachable: Optional[bool],
+    unreachable_overdue_seconds: int = AGENT_DEFAULTS.unreachable_overdue_seconds.value,
+    quiet_after_seconds: int = DEFAULT_QUIET_AFTER_SECONDS,
+    created_at: Optional[datetime | str] = None,
+    has_blocking_dependency: bool = False,
+    person_asked: bool = False,
+) -> StandInEvaluation:
+    """Derive factual requester stand-in state from facts only (11A.10, Decisions 45 & 63, C04).
+
+    Rules:
+    - Terminal label/stand-in states (``resolved``, ``superseded``, ``abandoned``) remain terminal.
+    - Abandonment counts from ``last_heard_at`` (falling back to ``delegated_at`` / ``created_at``)
+      and triggers at exactly 7 days (604,800s) with lead wake/notice.
+    - Overdue follows Decision 63 strictly: at ``deadline_at`` if the task has one; otherwise at
+      ``unreachable_since + min(unreachable_overdue_seconds, 604_800)``.
+    - When ``expected_offline_until`` is in the future and the holder is unreachable, state is
+      ``offline_as_expected`` (not a warning, does not wake the lead unless ``deadline_at`` passed).
+      Once ``now >= expected_offline_until`` while still unreachable, state switches to
+      ``unreachable`` with ``unreachable_since = expected_offline_until`` and the waiting rule
+      runs from there.
+    """
+
+    now_utc = _parse_utc_opt(now)
+    assert now_utc is not None
+    prev_state = str(metadata.get("standin_state") or "").strip().lower()
+    raw_lbl_state = str(label_state or "").strip().lower()
+
+    if raw_lbl_state in {"resolved", "completed", "partial", "failed", "cancelled", "closed"} or (
+        prev_state == STANDIN_STATE_RESOLVED
+    ):
+        return StandInEvaluation(state=STANDIN_STATE_RESOLVED, reason="resolved")
+    if raw_lbl_state == STANDIN_STATE_SUPERSEDED or prev_state == STANDIN_STATE_SUPERSEDED:
+        return StandInEvaluation(state=STANDIN_STATE_SUPERSEDED, reason="superseded")
+    if raw_lbl_state == STANDIN_STATE_ABANDONED or prev_state == STANDIN_STATE_ABANDONED:
+        return StandInEvaluation(
+            state=STANDIN_STATE_ABANDONED,
+            abandoned_at=_parse_utc_opt(metadata.get("abandoned_at")),
+            reason="abandoned",
+        )
+
+    last_heard = (
+        _parse_utc_opt(metadata.get("last_heard_at"))
+        or _parse_utc_opt(metadata.get("delegated_at"))
+        or _parse_utc_opt(created_at)
+        or now_utc
+    )
+    deadline_at = _parse_utc_opt(metadata.get("deadline_at"))
+    expected_offline_until = _parse_utc_opt(metadata.get("expected_offline_until"))
+    stored_unreachable_since = _parse_utc_opt(metadata.get("unreachable_since"))
+    capped_overdue_secs = max(
+        1, min(int(unreachable_overdue_seconds), MAX_CUTOFF_ABANDON_SECONDS)
+    )
+
+    abandon_at = last_heard + timedelta(seconds=MAX_CUTOFF_ABANDON_SECONDS)
+    if now_utc >= abandon_at:
+        return StandInEvaluation(
+            state=STANDIN_STATE_ABANDONED,
+            unreachable_since=stored_unreachable_since,
+            expected_offline_until=expected_offline_until,
+            abandoned_at=abandon_at,
+            reason="past_7_day_cutoff",
+            transitioned=(prev_state != STANDIN_STATE_ABANDONED),
+            should_wake_lead=(prev_state != STANDIN_STATE_ABANDONED),
+        )
+
+    # C21: Unreachability is sticky once established (even if holder_reachable later becomes None
+    # because the lead pruned the gone worker's AgentStateStore row or restarted and forgot in-memory
+    # TeamAgents departures). Cleared only by confirmed holder_reachable=True or fresh progress/claim.
+    is_offline = (holder_reachable is False) or (
+        holder_reachable is None and stored_unreachable_since is not None
+    )
+
+    # Task deadline applies whenever present (absolute requester clock, Rule 9).
+    if deadline_at is not None and now_utc >= deadline_at:
+        eff_unreach = stored_unreachable_since
+        if is_offline and eff_unreach is None:
+            eff_unreach = (
+                expected_offline_until
+                if expected_offline_until is not None and now_utc >= expected_offline_until
+                else now_utc
+            )
+        transitioned = prev_state != STANDIN_STATE_OVERDUE
+        return StandInEvaluation(
+            state=STANDIN_STATE_OVERDUE,
+            unreachable_since=eff_unreach if is_offline else None,
+            expected_offline_until=expected_offline_until,
+            overdue_at=deadline_at,
+            reason="past_task_deadline",
+            transitioned=transitioned,
+            should_wake_lead=transitioned or person_asked,
+        )
+
+    if is_offline:
+        if expected_offline_until is not None and now_utc < expected_offline_until:
+            return StandInEvaluation(
+                state=STANDIN_STATE_OFFLINE_AS_EXPECTED,
+                unreachable_since=None,
+                expected_offline_until=expected_offline_until,
+                reason="expected_offline",
+                transitioned=(prev_state != STANDIN_STATE_OFFLINE_AS_EXPECTED),
+                should_wake_lead=person_asked,
+            )
+        if expected_offline_until is not None and now_utc >= expected_offline_until:
+            if stored_unreachable_since is not None and stored_unreachable_since >= expected_offline_until:
+                eff_unreachable_since = stored_unreachable_since
+            else:
+                eff_unreachable_since = expected_offline_until
+        else:
+            eff_unreachable_since = stored_unreachable_since or now_utc
+
+        # C04 / Decision 63: overdue at task's deadline if set, else unreachable_since + unreachable_overdue_seconds.
+        if deadline_at is None:
+            overdue_at = min(
+                eff_unreachable_since + timedelta(seconds=capped_overdue_secs),
+                abandon_at,
+            )
+            if now_utc >= overdue_at:
+                transitioned = prev_state != STANDIN_STATE_OVERDUE
+                return StandInEvaluation(
+                    state=STANDIN_STATE_OVERDUE,
+                    unreachable_since=eff_unreachable_since,
+                    expected_offline_until=expected_offline_until,
+                    overdue_at=overdue_at,
+                    reason="unreachable_past_waiting_rule",
+                    transitioned=transitioned,
+                    should_wake_lead=transitioned or person_asked,
+                )
+        transitioned = prev_state != STANDIN_STATE_UNREACHABLE
+        return StandInEvaluation(
+            state=STANDIN_STATE_UNREACHABLE,
+            unreachable_since=eff_unreachable_since,
+            expected_offline_until=expected_offline_until,
+            overdue_at=deadline_at
+            or min(eff_unreachable_since + timedelta(seconds=capped_overdue_secs), abandon_at),
+            reason="holder_unreachable",
+            transitioned=transitioned,
+            should_wake_lead=bool(person_asked or (has_blocking_dependency and transitioned)),
+        )
+
+    quiet_threshold = max(1, int(quiet_after_seconds))
+    if (now_utc - last_heard).total_seconds() < quiet_threshold:
+        return StandInEvaluation(
+            state=STANDIN_STATE_ACTIVE,
+            expected_offline_until=expected_offline_until,
+            overdue_at=deadline_at,
+            reason="recent_activity",
+            transitioned=(prev_state != STANDIN_STATE_ACTIVE),
+            should_wake_lead=person_asked,
+        )
+    return StandInEvaluation(
+        state=STANDIN_STATE_QUIET,
+        expected_offline_until=expected_offline_until,
+        overdue_at=deadline_at,
+        reason="quiet_host_reachable",
+        transitioned=(prev_state != STANDIN_STATE_QUIET),
+        should_wake_lead=person_asked,
+    )
 
 
 @dataclass(frozen=True)
@@ -469,6 +793,7 @@ class WorkLedger:
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> list[WorkLedgerLabelRow]:
         return list(
             self._repository.list_work_ledger_labels(
@@ -477,6 +802,7 @@ class WorkLedger:
                 task_id=task_id,
                 label_kind=label_kind,
                 open_only=open_only,
+                include_closed_with_pending_wakes=include_closed_with_pending_wakes,
             )
         )
 
@@ -537,6 +863,18 @@ class WorkLedger:
             max_event_seq=max_seq,
         )
 
+    def get_event_by_id(self, event_id: str) -> Optional[WorkLedgerEventRow]:
+        """Indexed O(1) lookup of one ledger event by ``event_id`` (C31)."""
+
+        return cast(
+            Optional[WorkLedgerEventRow],
+            self._repository.get_work_ledger_event_by_id(
+                team_id=self.team_id,
+                owner_agent_id=self.owner_agent_id,
+                event_id=event_id,
+            ),
+        )
+
     def list_events_since(
         self,
         *,
@@ -587,6 +925,29 @@ class WorkLedger:
                 changes=changes,
                 durable=durable,
             ),
+        )
+
+    def allocate_progress_sequence(
+        self,
+        task_id: str,
+        *,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
+        durable: bool = True,
+    ) -> int:
+        """Atomically allocate the single durable holder sequence for ``task_id`` (C25, C29)."""
+
+        return int(
+            self._repository.allocate_work_ledger_progress_sequence(
+                team_id=self.team_id,
+                owner_agent_id=self.owner_agent_id,
+                task_id=task_id,
+                custody_token=custody_token,
+                emitted_at=emitted_at,
+                bump_sequence=bump_sequence,
+                durable=durable,
+            )
         )
 
     def register_task(
@@ -954,6 +1315,8 @@ class WorkLedger:
         if task.history_summary and task.history_summary.strip():
             snapshot["history_summary"] = task.history_summary.strip()[:MAX_SNAPSHOT_HISTORY_SUMMARY]
         # Validate against generated wire contract model so malformed snapshots never block handback.
+        from custom_messages.wire.models import LedgerSnapshot
+
         validated = LedgerSnapshot.model_validate(snapshot)
         return validated.model_dump(mode="json", exclude_none=True)
 
@@ -965,6 +1328,8 @@ class WorkLedger:
         durable: bool = False,
     ) -> WorkLedgerTaskRow:
         """Restore a validated ``common.$defs.ledger_snapshot`` into ``task_id``."""
+
+        from custom_messages.wire.models import LedgerSnapshot
 
         validated = LedgerSnapshot.model_validate(dict(snapshot))
         payload = validated.model_dump(mode="json", exclude_none=True)
@@ -979,6 +1344,332 @@ class WorkLedger:
         row = self.get_task(task_id)
         assert row is not None
         return row
+
+    # -- Requester stand-in & late-work helpers (Phase 4 Step 6, 11A.10) -----------
+
+    def list_subtask_standins(
+        self,
+        *,
+        task_id: Optional[str] = None,
+        scope: Optional[LedgerVisibilityScope] = None,
+        open_only: bool = True,
+        include_closed_with_pending_wakes: bool = False,
+    ) -> list[WorkLedgerLabelRow]:
+        """Return subtask stand-in label rows, optionally filtered by ``task_id`` and ``scope``."""
+
+        rows = self.list_labels(
+            task_id=task_id,
+            label_kind=LABEL_KIND_SUBTASK,
+            open_only=open_only,
+            include_closed_with_pending_wakes=include_closed_with_pending_wakes,
+        )
+        if scope is None:
+            return rows
+        visible_tasks = {t.task_id for t in self.list_tasks(scope=scope, open_only=False)}
+        return [r for r in rows if r.task_id in visible_tasks]
+
+    def update_subtask_standin(
+        self,
+        *,
+        parent_task_id: str,
+        subtask_id: str,
+        evaluation: StandInEvaluation,
+        now: Optional[datetime] = None,
+        person_ref: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        durable: bool = True,
+    ) -> Optional[WorkLedgerLabelRow]:
+        """Persist a factual stand-in state update and record a durable event on key transitions."""
+
+        now_utc = _parse_utc_opt(now) or datetime.now(timezone.utc)
+        now_iso = format_timestamp(now_utc)
+        meta_patch: dict[str, Any] = {
+            "standin_state": evaluation.state,
+            "standin_updated_at": now_iso,
+        }
+        if evaluation.unreachable_since is not None:
+            meta_patch["unreachable_since"] = format_timestamp(evaluation.unreachable_since)
+        elif evaluation.state in {STANDIN_STATE_ACTIVE, STANDIN_STATE_QUIET, STANDIN_STATE_OFFLINE_AS_EXPECTED}:
+            meta_patch["unreachable_since"] = None
+        if evaluation.overdue_at is not None:
+            meta_patch["overdue_at"] = format_timestamp(evaluation.overdue_at)
+        if evaluation.abandoned_at is not None:
+            meta_patch["abandoned_at"] = format_timestamp(evaluation.abandoned_at)
+
+        new_label_state: Optional[str] = None
+        if evaluation.state == STANDIN_STATE_ABANDONED:
+            new_label_state = STANDIN_STATE_ABANDONED
+        elif evaluation.state == STANDIN_STATE_SUPERSEDED:
+            new_label_state = STANDIN_STATE_SUPERSEDED
+
+        events: list[WorkLedgerEventAppend] = []
+        if evaluation.transitioned and evaluation.state in {
+            STANDIN_STATE_UNREACHABLE,
+            STANDIN_STATE_OFFLINE_AS_EXPECTED,
+            STANDIN_STATE_OVERDUE,
+            STANDIN_STATE_ABANDONED,
+        }:
+            if evaluation.state == STANDIN_STATE_ABANDONED:
+                summary = f"Subtask {subtask_id} abandoned after 7 days without resolution."
+            elif evaluation.state == STANDIN_STATE_OVERDUE:
+                summary = f"Subtask {subtask_id} is overdue ({evaluation.reason})."
+            elif evaluation.state == STANDIN_STATE_OFFLINE_AS_EXPECTED:
+                until_s = (
+                    format_timestamp(evaluation.expected_offline_until)
+                    if evaluation.expected_offline_until is not None
+                    else "expected time"
+                )
+                summary = f"Subtask {subtask_id} holder is offline as expected until {until_s}."
+            else:
+                since_s = (
+                    format_timestamp(evaluation.unreachable_since)
+                    if evaluation.unreachable_since is not None
+                    else now_iso
+                )
+                summary = f"Subtask {subtask_id} holder unreachable since {since_s}."
+            events.append(
+                WorkLedgerEventAppend(
+                    event_id=f"standin:{subtask_id}:{evaluation.state}:{now_iso}",
+                    task_id=parent_task_id,
+                    root_task_id=root_task_id or parent_task_id,
+                    person_ref=person_ref,
+                    kind="standin.state",
+                    effect="standin_state",
+                    summary=summary,
+                    details={
+                        "child_task_id": subtask_id,
+                        "standin_state": evaluation.state,
+                        "reason": evaluation.reason,
+                    },
+                    now=now_iso,
+                )
+            )
+
+        self.apply_changes(
+            WorkLedgerChanges(
+                label_updates=(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=subtask_id,
+                        state=new_label_state,
+                        metadata_patch=meta_patch,
+                        now=now_iso,
+                    ),
+                ),
+                events=tuple(events),
+            ),
+            durable=durable,
+        )
+        return self.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id=subtask_id,
+            task_id=parent_task_id,
+        )
+
+    def record_standin_late_work(
+        self,
+        *,
+        parent_task_id: Optional[str],
+        subtask_id: str,
+        message_id: str,
+        former_holder: str,
+        kind: str = "task.result",
+        summary: Optional[str] = None,
+        outcome_state: Optional[str] = None,
+        answer_preview: Optional[str] = None,
+        adoptable: bool = True,
+        person_ref: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+        durable: bool = True,
+    ) -> Optional[WorkLedgerLabelRow]:
+        """Record a deduplicated late-work entry on a subtask stand-in without auto-adopting (11A.10, C05)."""
+
+        now_iso = format_timestamp(_parse_utc_opt(now) or datetime.now(timezone.utc))
+        item: dict[str, Any] = {
+            "message_id": str(message_id).strip(),
+            "former_holder": str(former_holder).strip(),
+            "kind": str(kind).strip() or "task.result",
+            "status": "pending",
+            "adoptable": bool(adoptable),
+            "received_at": now_iso,
+        }
+        if summary and str(summary).strip():
+            item["summary"] = str(summary).strip()[:300]
+        if outcome_state and str(outcome_state).strip():
+            item["outcome_state"] = str(outcome_state).strip()
+        if answer_preview and str(answer_preview).strip():
+            item["answer_preview"] = str(answer_preview).strip()[:500]
+
+        self.apply_changes(
+            WorkLedgerChanges(
+                label_updates=(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=subtask_id,
+                        state=None,
+                        list_merge_patches={
+                            "late_work": ("message_id", (item,)),
+                            "former_holders": (None, (item["former_holder"],)),
+                        },
+                        list_merge_only_when_pending=frozenset({"late_work"}),
+                        now=now_iso,
+                    ),
+                ),
+                events=(
+                    WorkLedgerEventAppend(
+                        event_id=f"late_work:{subtask_id}:{item['message_id']}",
+                        task_id=parent_task_id,
+                        root_task_id=root_task_id or parent_task_id,
+                        person_ref=person_ref,
+                        kind="ledger.fact",
+                        effect="fact_recorded",
+                        summary=(
+                            f"Late {item['kind']} arrived from former holder {item['former_holder']} "
+                            f"(message {item['message_id']}); awaiting lead decision."
+                        ),
+                        details={
+                            "fact_type": "late_work",
+                            "child_task_id": subtask_id,
+                            "former_holder": item["former_holder"],
+                            "message_id": item["message_id"],
+                            "kind": item["kind"],
+                            "adoptable": bool(adoptable),
+                        },
+                        now=now_iso,
+                    ),
+                ),
+            ),
+            durable=durable,
+        )
+        return self.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id=subtask_id,
+            task_id=parent_task_id,
+        )
+
+    def resolve_standin_late_work(
+        self,
+        *,
+        parent_task_id: Optional[str],
+        subtask_id: str,
+        message_id: str,
+        resolution: str,  # "adopted" | "merged" | "dropped"
+        note: Optional[str] = None,
+        resolve_standin: bool = False,
+        person_ref: Optional[str] = None,
+        root_task_id: Optional[str] = None,
+        now: Optional[datetime] = None,
+        durable: bool = True,
+    ) -> Optional[WorkLedgerLabelRow]:
+        """Mark a stand-in's late-work item adopted/merged/dropped (and optionally resolve the stand-in)."""
+
+        if resolution not in {"adopted", "merged", "dropped"}:
+            raise ValueError(f"Unsupported late-work resolution {resolution!r}")
+        now_iso = format_timestamp(_parse_utc_opt(now) or datetime.now(timezone.utc))
+        patch_entry: dict[str, Any] = {
+            "message_id": str(message_id).strip(),
+            "status": resolution,
+            "resolved_at": now_iso,
+        }
+        if note and str(note).strip():
+            patch_entry["resolution_note"] = str(note).strip()[:300]
+        meta_patch: dict[str, Any] = {}
+        new_state: Optional[str] = None
+        if resolve_standin:
+            new_state = STANDIN_STATE_RESOLVED
+            meta_patch["standin_state"] = STANDIN_STATE_RESOLVED
+            meta_patch["adopted_late_message_id"] = str(message_id).strip()
+        self.apply_changes(
+            WorkLedgerChanges(
+                label_updates=(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=subtask_id,
+                        state=new_state,
+                        metadata_patch=meta_patch or None,
+                        list_merge_patches={"late_work": ("message_id", (patch_entry,))},
+                        now=now_iso,
+                    ),
+                ),
+                events=(
+                    WorkLedgerEventAppend(
+                        event_id=f"late_work_resolved:{subtask_id}:{message_id}:{resolution}",
+                        task_id=parent_task_id,
+                        root_task_id=root_task_id or parent_task_id,
+                        person_ref=person_ref,
+                        kind="custody.decide",
+                        effect="fact_recorded",
+                        summary=f"Late work {message_id} on {subtask_id} marked {resolution}.",
+                        details={
+                            "child_task_id": subtask_id,
+                            "message_id": str(message_id).strip(),
+                            "resolution": resolution,
+                        },
+                        now=now_iso,
+                    ),
+                ),
+            ),
+            durable=durable,
+        )
+        return self.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id=subtask_id,
+            task_id=parent_task_id,
+        )
+
+    def mark_standin_superseded(
+        self,
+        *,
+        parent_task_id: Optional[str],
+        subtask_id: str,
+        old_holder: Optional[str] = None,
+        new_holder: Optional[str] = None,
+        new_custody_token: Optional[int] = None,
+        close_standin: bool = False,
+        now: Optional[datetime] = None,
+        durable: bool = True,
+    ) -> Optional[WorkLedgerLabelRow]:
+        """Record a holder takeover/reassignment on a stand-in, tracking former holders (11A.10)."""
+
+        now_iso = format_timestamp(_parse_utc_opt(now) or datetime.now(timezone.utc))
+        meta_patch: dict[str, Any] = {
+            "standin_state": STANDIN_STATE_SUPERSEDED if close_standin else STANDIN_STATE_ACTIVE,
+            "last_heard_at": now_iso,
+            "unreachable_since": None,
+        }
+        if new_holder is not None:
+            meta_patch["holder"] = new_holder
+        if new_custody_token is not None:
+            meta_patch["custody_token"] = int(new_custody_token)
+            meta_patch["progress_sequence"] = 0
+        list_patches: dict[str, tuple[Optional[str], Sequence[Any]]] = {}
+        if old_holder and str(old_holder).strip():
+            list_patches["former_holders"] = (None, (str(old_holder).strip(),))
+        self.apply_changes(
+            WorkLedgerChanges(
+                label_updates=(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=subtask_id,
+                        state=STANDIN_STATE_SUPERSEDED if close_standin else None,
+                        metadata_patch=meta_patch,
+                        list_merge_patches=list_patches or None,
+                        now=now_iso,
+                    ),
+                ),
+            ),
+            durable=durable,
+        )
+        return self.get_label_by_record_id(
+            label_kind=LABEL_KIND_SUBTASK,
+            record_id=subtask_id,
+            task_id=parent_task_id,
+        )
 
     # -- Startup terminalization reconciliation (C08) ------------------------------
 
@@ -1034,6 +1725,8 @@ def build_admission_work_ledger_changes(
     thread_changes: Any = None,
     parent_root_task_id: Optional[str] = None,
     intent_text: Optional[str] = None,
+    deadline_at: Optional[str] = None,
+    deadline_rule: Optional[str] = None,
 ) -> Optional[WorkLedgerChanges]:
     """Build atomic ``WorkLedgerChanges`` for a newly admitted task (and any handback snapshot).
 
@@ -1097,6 +1790,18 @@ def build_admission_work_ledger_changes(
         if isinstance(intent_text, str) and intent_text.strip()
         else None
     )
+    raw_deadline_at = deadline_at or getattr(task_info, "deadline_at", None)
+    resolved_deadline_at = (
+        str(raw_deadline_at).strip()
+        if isinstance(raw_deadline_at, str) and raw_deadline_at.strip()
+        else None
+    )
+    raw_deadline_rule = deadline_rule or getattr(task_info, "deadline_rule", None)
+    resolved_deadline_rule = (
+        str(raw_deadline_rule).strip()
+        if isinstance(raw_deadline_rule, str) and raw_deadline_rule.strip()
+        else None
+    )
     task_upsert = WorkLedgerTaskUpsert(
         task_id=task_id,
         root_task_id=root_task_id,
@@ -1108,6 +1813,8 @@ def build_admission_work_ledger_changes(
         state="open",
         intent_version=intent_version,
         intent_text=cleaned_intent_text,
+        deadline_at=resolved_deadline_at,
+        deadline_rule=resolved_deadline_rule,
     )
 
     snapshot_restores: list[WorkLedgerSnapshotRestore] = []
@@ -1115,6 +1822,8 @@ def build_admission_work_ledger_changes(
     raw_snapshot = getattr(redispatch, "ledger_snapshot", None)
     if isinstance(raw_snapshot, Mapping):
         try:
+            from custom_messages.wire.models import LedgerSnapshot
+
             validated = LedgerSnapshot.model_validate(dict(raw_snapshot))
             snapshot_restores.append(
                 WorkLedgerSnapshotRestore(
@@ -1162,6 +1871,9 @@ def build_admission_work_ledger_changes(
 def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
     """Return a ``WorkLedger`` for ``agent`` when runtime storage and team identity exist."""
 
+    existing = getattr(agent, "_work_ledger", None)
+    if isinstance(existing, WorkLedger):
+        return existing
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     agent_id = str(getattr(agent, "id", "") or "").strip()
     manager = getattr(agent, "task_manager", None)
@@ -1181,6 +1893,7 @@ def work_ledger_for_agent(agent: Any) -> Optional[WorkLedger]:
 
 
 __all__ = [
+    "DEFAULT_QUIET_AFTER_SECONDS",
     "LABEL_KIND_ATTACHMENT",
     "LABEL_KIND_BY_PREFIX",
     "LABEL_KIND_QUESTION",
@@ -1189,13 +1902,25 @@ __all__ = [
     "LABEL_PREFIX_BY_KIND",
     "LabelResolutionError",
     "LedgerVisibilityScope",
+    "MAX_CUTOFF_ABANDON_SECONDS",
     "MAX_SNAPSHOT_ASSUMPTIONS",
     "MAX_SNAPSHOT_DELEGATIONS",
     "MAX_SNAPSHOT_HELD_ACTIONS",
     "MAX_SNAPSHOT_HISTORY_SUMMARY",
     "MAX_SNAPSHOT_QUESTIONS",
+    "OFFLINE_ROSTER_AVAILABILITIES",
     "ParsedLabelRef",
     "ResolvedLabelRef",
+    "STANDIN_STATE_ABANDONED",
+    "STANDIN_STATE_ACTIVE",
+    "STANDIN_STATE_OFFLINE_AS_EXPECTED",
+    "STANDIN_STATE_OVERDUE",
+    "STANDIN_STATE_QUIET",
+    "STANDIN_STATE_RESOLVED",
+    "STANDIN_STATE_SUPERSEDED",
+    "STANDIN_STATE_UNREACHABLE",
+    "StandInEvaluation",
+    "TERMINAL_STANDIN_STATES",
     "WorkLedger",
     "WorkLedgerApplyResult",
     "WorkLedgerChanges",
@@ -1213,6 +1938,7 @@ __all__ = [
     "WorkLedgerWaitRow",
     "WorkLedgerWaitUpsert",
     "build_admission_work_ledger_changes",
+    "derive_standin_state",
     "format_short_label",
     "format_task_label",
     "is_event_visible",

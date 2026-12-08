@@ -26,6 +26,10 @@ from custom_agents.work_ledger import (
     LABEL_KIND_REPORT,
     LABEL_KIND_SUBTASK,
     LedgerVisibilityScope,
+    STANDIN_STATE_ABANDONED,
+    STANDIN_STATE_OFFLINE_AS_EXPECTED,
+    STANDIN_STATE_OVERDUE,
+    STANDIN_STATE_UNREACHABLE,
     WorkLedger,
     WorkLedgerEventRow,
     WorkLedgerLabelRow,
@@ -134,6 +138,116 @@ def _stale_intent_tag(
     return None
 
 
+def _standin_status_bits(label_row: WorkLedgerLabelRow) -> list[str]:
+    """Build compact factual stand-in metadata tags for a delegated subtask label (11A.10)."""
+
+    if label_row.label_kind != LABEL_KIND_SUBTASK:
+        return []
+    meta = label_row.metadata or {}
+    bits: list[str] = []
+    standin_state = str(meta.get("standin_state") or "").strip().lower()
+    remote_team = str(meta.get("remote_team") or "").strip()
+    remote_inst = str(meta.get("remote_installation") or "").strip()
+    if standin_state == STANDIN_STATE_UNREACHABLE:
+        since = str(meta.get("unreachable_since") or "").strip()
+        if remote_team and remote_inst:
+            bits.append(
+                f"team {remote_team} in installation {remote_inst} is unreachable"
+                + (f" since {since}" if since else "")
+            )
+        else:
+            bits.append(f"unreachable since {since}" if since else "unreachable")
+    elif standin_state == STANDIN_STATE_OFFLINE_AS_EXPECTED:
+        until = str(meta.get("expected_offline_until") or "").strip()
+        bits.append(f"offline as expected until {until}" if until else "offline as expected")
+    elif standin_state == STANDIN_STATE_OVERDUE:
+        bits.append("OVERDUE")
+    elif standin_state == STANDIN_STATE_ABANDONED:
+        bits.append("abandoned (past 7d)")
+    elif standin_state and standin_state != label_row.state:
+        bits.append(standin_state)
+
+    last_prog = _sanitize_inline(meta.get("last_progress_status"), max_len=70)
+    if last_prog:
+        bits.append(f'progress="{last_prog}"')
+    exp_finish = str(meta.get("expected_finish") or "").strip()
+    if exp_finish:
+        bits.append(f"expected={exp_finish}")
+    raw_asm = meta.get("assumptions")
+    if isinstance(raw_asm, list) and raw_asm:
+        bits.append(f"assumptions={len(raw_asm)}")
+    if meta.get("pending_steering_unreceived") or (
+        meta.get("pending_steering_id") and meta.get("pending_steering_id") != meta.get("steering_seen")
+    ):
+        bits.append("steering not yet received")
+    return bits
+
+
+def _collect_pending_late_work_lines(
+    subtask_labels: Sequence[WorkLedgerLabelRow],
+    *,
+    task_label_map: dict[str, str],
+    current_task_id: Optional[str],
+    limit: int = 6,
+) -> list[str]:
+    lines: list[str] = []
+    for lbl in subtask_labels:
+        raw_late = (lbl.metadata or {}).get("late_work")
+        if not isinstance(raw_late, list):
+            continue
+        prefix = ""
+        if current_task_id and lbl.task_id != current_task_id:
+            t_lbl = task_label_map.get(lbl.task_id)
+            if t_lbl:
+                prefix = f"{t_lbl}."
+        for entry in raw_late:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("status") or "pending").strip().lower() != "pending":
+                continue
+            msg_id = str(entry.get("message_id") or "").strip()
+            former = str(entry.get("former_holder") or "former holder").strip()
+            kind = str(entry.get("kind") or "task.result").strip()
+            adopt_hint = "adoptable" if entry.get("adoptable", True) else "report-only"
+            preview = _sanitize_inline(entry.get("summary") or entry.get("answer_preview"), max_len=70)
+            desc = f": {preview}" if preview else ""
+            lines.append(
+                f"- {prefix}{lbl.label} [{kind}, {adopt_hint}, former_holder={former}, late_message_id={msg_id}]{desc}"
+            )
+            if len(lines) >= limit:
+                return lines
+    return lines
+
+
+def _format_holder_pending_report_lines(task: Optional[WorkLedgerTaskRow]) -> list[str]:
+    """Render concise holder pending-report summary (assumptions/rework, held actions, checkpoint)."""
+
+    if task is None:
+        return []
+    lines: list[str] = []
+    if task.checkpoint_ref:
+        cp_name = str(task.checkpoint_ref.get("name") or task.checkpoint_ref.get("sha256", "")[:12]).strip()
+        if cp_name:
+            lines.append(f"- Running checkpoint: {cp_name}")
+    if task.assumptions:
+        rework_count = sum(1 for a in task.assumptions if bool(a.get("_rework_required")))
+        suffix = f" ({rework_count} marked for rework)" if rework_count else ""
+        lines.append(f"- Recorded assumptions: {len(task.assumptions)}{suffix}")
+        for asm in task.assumptions[:3]:
+            text = _sanitize_inline(asm.get("text"), max_len=80)
+            status_tag = " [rework]" if bool(asm.get("_rework_required")) else ""
+            if text:
+                lines.append(f"  - {asm.get('assumption_id', 'asm')}{status_tag}: {text}")
+    if task.held_actions:
+        held = [a for a in task.held_actions if str(a.get("state") or "") == "held"]
+        unknown = [a for a in task.held_actions if str(a.get("state") or "") == "outcome_unknown"]
+        if held:
+            lines.append(f"- Held outward actions (awaiting custody confirmation): {len(held)}")
+        if unknown:
+            lines.append(f"- Uncertain outward actions (outcome_unknown, do not replay): {len(unknown)}")
+    return lines
+
+
 def _format_label_line(
     label_row: WorkLedgerLabelRow,
     *,
@@ -147,6 +261,7 @@ def _format_label_line(
         if t_lbl:
             prefix = f"{t_lbl}."
     meta_bits: list[str] = [label_row.state]
+    meta_bits.extend(_standin_status_bits(label_row))
     stale_tag = _stale_intent_tag(label_row, task_intent_map=task_intent_map)
     if stale_tag:
         meta_bits.append(stale_tag)
@@ -307,14 +422,24 @@ def build_work_ledger_digest(
         if lbl.task_id in visible_task_ids
     ][:MAX_OPEN_LABELS]
     stale_resolved_subtasks: list[WorkLedgerLabelRow] = []
+    visible_all_subtasks: list[WorkLedgerLabelRow] = []
     if visible_task_ids:
         all_subtask_labels = ledger.list_labels(label_kind=LABEL_KIND_SUBTASK, open_only=False)
         for lbl in all_subtask_labels:
-            if lbl.task_id not in visible_task_ids or lbl.state == "open":
+            if lbl.task_id not in visible_task_ids:
+                continue
+            visible_all_subtasks.append(lbl)
+            if lbl.state == "open":
                 continue
             if _stale_intent_tag(lbl, task_intent_map=task_intent_map) is not None:
                 stale_resolved_subtasks.append(lbl)
         stale_resolved_subtasks = stale_resolved_subtasks[:4]
+    late_work_lines = _collect_pending_late_work_lines(
+        visible_all_subtasks,
+        task_label_map=task_label_map,
+        current_task_id=current_task.task_id if current_task else effective_tid,
+    )
+    pending_report_lines = _format_holder_pending_report_lines(current_task)
     open_waits = [
         w
         for w in ledger.list_waits(open_only=True)
@@ -332,6 +457,8 @@ def build_work_ledger_digest(
         and not open_tasks
         and not open_labels
         and not stale_resolved_subtasks
+        and not late_work_lines
+        and not pending_report_lines
         and not open_waits
         and not scoped_events
         and not availability_lines
@@ -389,6 +516,14 @@ def build_work_ledger_digest(
                     task_intent_map=task_intent_map,
                 )
             )
+
+    if late_work_lines:
+        lines.append("Late work awaiting decision (decide_late_work in fn:custody):")
+        lines.extend(late_work_lines)
+
+    if pending_report_lines:
+        lines.append("Pending report:")
+        lines.extend(pending_report_lines)
 
     waiting_on = [w for w in open_waits if w.wait_kind != "owed_question"]
     owed_answers = [w for w in open_waits if w.wait_kind == "owed_question"]

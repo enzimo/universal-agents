@@ -580,6 +580,27 @@ class RuntimeStateStore:
             durable=durable,
         )
 
+    def allocate_work_ledger_progress_sequence(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
+        durable: bool = True,
+    ) -> int:
+        return self._repository.allocate_work_ledger_progress_sequence(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            task_id=task_id,
+            custody_token=custody_token,
+            emitted_at=emitted_at,
+            bump_sequence=bump_sequence,
+            durable=durable,
+        )
+
     def get_work_ledger_task(
         self, *, team_id: str, owner_agent_id: str, task_id: str
     ) -> Optional[WorkLedgerTaskRow]:
@@ -677,6 +698,7 @@ class RuntimeStateStore:
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> List[WorkLedgerLabelRow]:
         return self._repository.list_work_ledger_labels(
             team_id=team_id,
@@ -684,6 +706,7 @@ class RuntimeStateStore:
             task_id=task_id,
             label_kind=label_kind,
             open_only=open_only,
+            include_closed_with_pending_wakes=include_closed_with_pending_wakes,
         )
 
     def list_work_ledger_waits(
@@ -699,6 +722,15 @@ class RuntimeStateStore:
             owner_agent_id=owner_agent_id,
             task_id=task_id,
             open_only=open_only,
+        )
+
+    def get_work_ledger_event_by_id(
+        self, *, team_id: str, owner_agent_id: str, event_id: str
+    ) -> Optional[WorkLedgerEventRow]:
+        return self._repository.get_work_ledger_event_by_id(
+            team_id=team_id,
+            owner_agent_id=owner_agent_id,
+            event_id=event_id,
         )
 
     def list_work_ledger_events_since(

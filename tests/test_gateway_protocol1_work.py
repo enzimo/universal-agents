@@ -737,27 +737,45 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
 
     # 3. ReplyLeftovers (setup-incident fix 1): a second protocol 1 result left queued
     # when response_channel closes is never dropped and is handed to on_unsolicited.
+    # Use a fresh request/task with a non-terminal paused result followed by the
+    # terminal completed result (a root task delivers at most one terminal result).
+    request_service.record(
+        correlation_id="corr_leftover",
+        session_key="web:alice:late",
+        request_kind=REQUEST_KIND_INTERACTIVE,
+        request_text="Task with paused update then final answer",
+        conversation_id="conv_leftover",
+        followup_to_task_id=None,
+        active_task_id="task_leftover",
+        run_state=RUN_STATE_RUNNING,
+        original_message_id="web_req_78",
+    )
     leftover_signed1 = _sign_task_result(
         lead_id=env["lead_id"],
         clock=clock,
-        task_id="task_late",
+        task_id="task_leftover",
         delivery_ref=delivery_refs.ref("web:alice:late"),
-        conversation_id="conv_late",
-        answer_text="First response.",
-        sequence=2,
+        conversation_id="conv_leftover",
+        sequence=1,
+        outcome={
+            "state": "paused",
+            "custody_token": 1,
+            "trigger": "tool_call_budget_exceeded",
+            "detail": "First response.",
+        },
     )
     leftover_signed2 = _sign_task_result(
         lead_id=env["lead_id"],
         clock=clock,
-        task_id="task_late",
+        task_id="task_leftover",
         delivery_ref=delivery_refs.ref("web:alice:late"),
-        conversation_id="conv_late",
+        conversation_id="conv_leftover",
         answer_text="Queued leftover behind it.",
-        sequence=3,
+        sequence=2,
     )
 
     async def leftover_scenario() -> None:
-        async with manager_client.response_channel("corr_late", task_id="task_late") as queue:
+        async with manager_client.response_channel("corr_leftover", task_id="task_leftover") as queue:
             await edge_receiver._handle_message(
                 _FakeJetStreamMsg(
                     subject=leftover_signed1.subject,

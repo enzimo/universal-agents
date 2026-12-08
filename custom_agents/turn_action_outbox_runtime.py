@@ -1570,6 +1570,24 @@ async def _execute_turn_action_record(
     delegated_child_task_id: Optional[str] = None
     delegated_target_verified = False
     delegated_side_effects = dict(record.side_effects or {})
+    delegated_deadline_at: Optional[str] = (
+        str(delegated_side_effects["deadline_at"])
+        if isinstance(delegated_side_effects.get("deadline_at"), str)
+        and delegated_side_effects["deadline_at"].strip()
+        else None
+    )
+    delegated_deadline_rule: Optional[str] = (
+        str(delegated_side_effects["deadline_rule"])
+        if isinstance(delegated_side_effects.get("deadline_rule"), str)
+        and delegated_side_effects["deadline_rule"].strip()
+        else None
+    )
+    delegated_expected_offline_until: Optional[str] = (
+        str(delegated_side_effects["expected_offline_until"])
+        if isinstance(delegated_side_effects.get("expected_offline_until"), str)
+        and delegated_side_effects["expected_offline_until"].strip()
+        else None
+    )
 
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record, record_id, phase="local_commit"
@@ -1600,26 +1618,42 @@ async def _execute_turn_action_record(
                     )
             else:
                 # The model names the subtask's files by id or short A<n> label (``delegated_files``, C32).
+                # Preserve explicit empty lists ``[]`` (send no attachments) and resolve short
+                # labels / forbidden raw transport IDs through WorkLedger while letting raw
+                # attachment IDs pass through to ``_create_subtask_request`` / ``delegated_files``.
                 resolved_delegated_attachments: Optional[list[str]] = None
-                if isinstance(action, DelegateTaskAction) and action.attachment_ids:
-                    from custom_agents.label_intent import resolve_target_reference
-                    from custom_agents.work_ledger import LABEL_KIND_ATTACHMENT
+                if isinstance(action, DelegateTaskAction) and action.attachment_ids is not None:
+                    from custom_agents.label_intent import (
+                        is_forbidden_raw_transport_id,
+                        resolve_target_reference,
+                    )
+                    from custom_agents.work_ledger import (
+                        LABEL_KIND_ATTACHMENT,
+                        parse_label_ref,
+                    )
 
                     current_tid = (
                         getattr(incoming_content, "task_id", None)
                         or getattr(incoming_content, "parent_task_id", None)
                     )
-                    resolved_delegated_attachments = [
-                        resolve_target_reference(
-                            self,
-                            att_ref,
-                            expected_kind=LABEL_KIND_ATTACHMENT,
-                            current_task_id=current_tid,
-                            require_open=False,
-                            require_own_request=True,
-                        )
-                        for att_ref in action.attachment_ids
-                    ]
+                    resolved_delegated_attachments = []
+                    for att_ref in action.attachment_ids:
+                        cleaned_ref = str(att_ref or "").strip()
+                        if parse_label_ref(cleaned_ref) is not None or is_forbidden_raw_transport_id(
+                            cleaned_ref
+                        ):
+                            resolved_delegated_attachments.append(
+                                resolve_target_reference(
+                                    self,
+                                    cleaned_ref,
+                                    expected_kind=LABEL_KIND_ATTACHMENT,
+                                    current_task_id=current_tid,
+                                    require_open=False,
+                                    require_own_request=True,
+                                )
+                            )
+                        else:
+                            resolved_delegated_attachments.append(cleaned_ref)
                 task_info = await self._create_subtask_request(
                     comms_message,
                     attachment_ids=resolved_delegated_attachments,
@@ -1636,15 +1670,51 @@ async def _execute_turn_action_record(
                 meta, "to_named_agent_type", None
             )
             delegated_child_task_id = content.task_id
+            # C03 / C11 / C17: Resolve work.deadline + expected_offline_until via single shared helper.
+            from custom_agents.subtask_watchdog_runtime import resolve_cutoff_waiting_settings
+            from custom_agents.work_ledger import resolve_delegation_deadline, work_ledger_for_agent
+
+            if isinstance(action, DelegateTaskAction):
+                if delegated_deadline_at is None and action.deadline_at:
+                    delegated_deadline_at = action.deadline_at
+                if delegated_deadline_rule is None and action.deadline_rule:
+                    delegated_deadline_rule = action.deadline_rule
+                if delegated_expected_offline_until is None and action.expected_offline_until:
+                    delegated_expected_offline_until = action.expected_offline_until
+            _, _, default_cutoff_rule = resolve_cutoff_waiting_settings(self)
+            delegated_deadline_at, delegated_deadline_rule, delegated_expected_offline_until = (
+                await self.task_manager.operations_runtime.run(
+                    partial(
+                        resolve_delegation_deadline,
+                        work_ledger_for_agent(self),
+                        parent_task_id=content.parent_task_id,
+                        subtask_id=content.task_id,
+                        deadline_at=delegated_deadline_at,
+                        deadline_rule=delegated_deadline_rule,
+                        expected_offline_until=delegated_expected_offline_until,
+                        default_deadline_rule=default_cutoff_rule,
+                        read_existing_standin=False,
+                        logger=self._logger,
+                    )
+                )
+            )
+
+            local_side_effects: Dict[str, Any] = {
+                "delegated_task_id": content.task_id,
+                "parent_task_id": content.parent_task_id,
+                "target_named_agent_type": delegated_target_type,
+                "target_route": header.to_routing_path,
+            }
+            if delegated_deadline_at is not None:
+                local_side_effects["deadline_at"] = delegated_deadline_at
+            if delegated_deadline_rule is not None:
+                local_side_effects["deadline_rule"] = delegated_deadline_rule
+            if delegated_expected_offline_until is not None:
+                local_side_effects["expected_offline_until"] = delegated_expected_offline_until
             await self.task_manager.operations_runtime.run(
                 self.task_manager.mark_turn_action_record,
                 record_id,
-                side_effects={
-                    "delegated_task_id": content.task_id,
-                    "parent_task_id": content.parent_task_id,
-                    "target_named_agent_type": delegated_target_type,
-                    "target_route": header.to_routing_path,
-                },
+                side_effects=local_side_effects,
             )
             if content.parent_task_id:
                 # C09: Commit-before-show idempotent S<n> label allocation keyed by outbox action_id.
@@ -1657,6 +1727,12 @@ async def _execute_turn_action_record(
                 }
                 if isinstance(action, DelegateTaskAction) and action.decisions_ahead:
                     label_meta["decisions_ahead"] = list(action.decisions_ahead)
+                if delegated_deadline_at is not None:
+                    label_meta["deadline_at"] = delegated_deadline_at
+                if delegated_deadline_rule is not None:
+                    label_meta["deadline_rule"] = delegated_deadline_rule
+                if delegated_expected_offline_until is not None:
+                    label_meta["expected_offline_until"] = delegated_expected_offline_until
                 await self.task_manager.operations_runtime.run(
                     partial(
                         allocate_action_label_idempotent,
@@ -2162,7 +2238,12 @@ async def _execute_turn_action_record(
         from custom_agents.protocol1_work import send_agent_outbound
 
         publish_sequence = await send_agent_outbound(
-            self, message=out_env, routing_key=routing_key
+            self,
+            message=out_env,
+            routing_key=routing_key,
+            deadline_at=delegated_deadline_at,
+            deadline_rule=delegated_deadline_rule,
+            expected_offline_until=delegated_expected_offline_until,
         )
     await self.task_manager.operations_runtime.run(
         self.task_manager.mark_turn_action_record,

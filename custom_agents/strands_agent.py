@@ -213,6 +213,7 @@ from custom_agents.context_engine import (
     build_context_engine_plugins,
 )
 from custom_agents.access_runtime import authorization_enabled, verified_meta_person_id
+from custom_agents.changed_records_context import build_changed_records_context_for_agent
 from custom_agents.team_view_reader import team_view_digest_for_agent
 from custom_agents.work_ledger_digest import (
     build_work_ledger_digest_for_agent as _build_work_ledger_digest_for_agent,
@@ -829,6 +830,27 @@ class UniversalAgent(BaseModel):
     subtask_status_probe_timeout_seconds: float = Field(
         default=AGENT_DEFAULTS.subtask_status_probe_timeout_seconds.value,
         description="Seconds to wait for a protocol 1 task.probe response before failing an overdue subtask.",
+    )
+    unreachable_overdue_seconds: int = Field(
+        default=AGENT_DEFAULTS.unreachable_overdue_seconds.value,
+        description=(
+            "Seconds a delegated subtask holder may remain unreachable (without an explicit task "
+            "deadline) before its stand-in is marked overdue; capped at 7 days (Decision 45 / 63)."
+        ),
+    )
+    checkpoint_interval_seconds: int = Field(
+        default=AGENT_DEFAULTS.checkpoint_interval_seconds.value,
+        description=(
+            "Maximum seconds between periodic task.progress checkpoints on held tasks "
+            "(5 to 300 seconds; Decision 63)."
+        ),
+    )
+    cutoff_deadline_action: str = Field(
+        default=AGENT_DEFAULTS.cutoff_deadline_action.value,
+        description=(
+            "Default action when a held task passes its deadline while cut off: "
+            "partial_result, continue, or stop."
+        ),
     )
     restart_executing_task_grace_seconds: Optional[float] = Field(
         default=AGENT_DEFAULTS.restart_executing_task_grace_seconds.value,
@@ -1588,6 +1610,7 @@ class UniversalAgent(BaseModel):
                 build_team_view_context=lambda meta: team_view_digest_for_agent(self, meta),
                 build_work_ledger_digest=lambda req: _build_work_ledger_digest_for_agent(self, req),
                 build_verified_sender_line=self._build_verified_sender_line,
+                build_changed_records_context=lambda meta: build_changed_records_context_for_agent(self, meta),
             ),
         )
 

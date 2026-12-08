@@ -558,24 +558,42 @@ class Protocol1CustodyCoordinator:
         self,
         task_id: str,
         *,
+        task: Any,
+        header: Any,
+        meta: Any,
+        reason: str,
         reply_target: str,
         reply_id: str,
         sequence: Optional[int] = None,
         custody_token: int = 0,
     ) -> None:
-        """Mark an unconfirmed task as locally stopped so any late ``custody.confirmed`` emits a compensating handback (C17)."""
+        """Mark an awaiting-custody task as locally stopped so late ``custody.confirmed`` sends a cancelled ``task.result`` (A1.4, C05)."""
+
+        from custom_messages.enums import ProgressState
 
         self._cancel_timer(task_id)
         existing_meta = self._awaiting_meta.pop(task_id, None)
         self._pending_custody.pop(task_id, None)
         resolved_target = reply_target or (existing_meta.reply_target if existing_meta is not None else "agent")
         resolved_id = reply_id or (existing_meta.reply_id if existing_meta is not None else "")
-        self._record_dropped(
+        self.record_terminal_awaiting_custody_archived(
             task_id,
+            task=task,
+            header=header,
+            meta=meta,
+            reason=reason,
+            terminal_state=ProgressState.CANCELLED,
+            reply_target=resolved_target,
+            reply_id=resolved_id,
             sequence=sequence,
-            min_custody_token=max(2, int(custody_token) + 1),
+            custody_token=custody_token,
         )
-        self._record_timed_out_meta(task_id, resolved_target, resolved_id)
+
+    def clear_unconfirmed_stop_reply(self, task_id: str) -> None:
+        """Clear pending late-confirm cancelled reply metadata once a compensating reply already succeeded (C05)."""
+
+        self._dropped_terminal_reply_meta.pop(task_id, None)
+        self._timed_out_meta.pop(task_id, None)
 
     def record_task_closed(self, task_id: str, *, sequence: Optional[int] = None) -> None:
         """Record a terminal task's high-water sequence and clear any lingering custody state (C25)."""
@@ -1078,10 +1096,9 @@ class Protocol1CustodyCoordinator:
         return "confirmed"
 
     async def _emit_late_terminal_closing_result(self, task_id: str, custody_token: int) -> bool:
-        entry = self._dropped_terminal_reply_meta.pop(task_id, None)
+        entry = self._dropped_terminal_reply_meta.get(task_id)
         if entry is None:
             return False
-        self._timed_out_meta.pop(task_id, None)
         self._logger.warning(
             "Received late custody.confirmed after awaiting-custody terminal task was archived; "
             "emitting closing terminal response. "
@@ -1102,6 +1119,8 @@ class Protocol1CustodyCoordinator:
                 entry.terminal_state,
                 custody_token,
             )
+            self._dropped_terminal_reply_meta.pop(task_id, None)
+            self._timed_out_meta.pop(task_id, None)
             return True
         if entry.reply_target:
             if self._on_compensating_handback is not None:
@@ -1110,7 +1129,11 @@ class Protocol1CustodyCoordinator:
                 )
             else:
                 await self._on_timeout_handback(task_id, entry.reply_target, entry.reply_id)
+            self._dropped_terminal_reply_meta.pop(task_id, None)
+            self._timed_out_meta.pop(task_id, None)
             return True
+        self._dropped_terminal_reply_meta.pop(task_id, None)
+        self._timed_out_meta.pop(task_id, None)
         return False
 
     async def _emit_compensating_handback(self, task_id: str, custody_token: int) -> None:
@@ -2955,12 +2978,39 @@ def verify_requester_task_result_holder(
     receiver_agent_id: Optional[str] = None,
     receiver_is_lead: bool = False,
     allow_cancelled_terminal: bool = False,
+    sender_is_team_services: bool = False,
     logger: logging.Logger = _LOGGER,
 ) -> str:
     """Verify sender, recipient, and ``custody_token`` on a delegated ``task.result`` (raises ``DeliveryRefused``)."""
 
     row = team_custody_repo.get(team_id, task_id)
     if row is not None:
+        if sender_is_team_services and row.is_terminal:
+            if receiver_agent_id is not None and not receiver_is_lead and (
+                row.requester_target != "agent" or row.requester_id != receiver_agent_id
+            ):
+                logger.warning(
+                    "Non-requester agent refused team_services adopted task.result. "
+                    "event=requester_task_result_wrong_recipient team_id=%s task_id=%s receiver=%s "
+                    "expected_requester=%s:%s",
+                    team_id,
+                    task_id,
+                    receiver_agent_id,
+                    row.requester_target,
+                    row.requester_id,
+                )
+                raise DeliveryRefused(
+                    "not_holder",
+                    task_id=task_id,
+                    current_custody_token=row.custody_token if row.custody_token >= 1 else None,
+                )
+            if custody_token is not None and row.custody_token >= 1 and custody_token != row.custody_token:
+                raise DeliveryRefused(
+                    "stale_custody",
+                    task_id=task_id,
+                    current_custody_token=row.custody_token,
+                )
+            return row.holder_agent_id or "team_services"
         cancelled_prior_holder_match = bool(
             allow_cancelled_terminal
             and row.state in {STATE_CANCELLED, STATE_WITHDRAWN}
@@ -3025,6 +3075,19 @@ def verify_requester_task_result_holder(
 
     if delegated_repo is not None:
         record = delegated_repo.get(team_id, task_id)
+        if record is not None and sender_is_team_services:
+            if receiver_agent_id is not None and not receiver_is_lead and record.requester_agent_id != receiver_agent_id:
+                logger.warning(
+                    "Non-requester agent refused team_services adopted task.result against delegated record. "
+                    "event=requester_task_result_wrong_recipient team_id=%s task_id=%s "
+                    "receiver=%s expected_requester=%s",
+                    team_id,
+                    task_id,
+                    receiver_agent_id,
+                    record.requester_agent_id,
+                )
+                raise DeliveryRefused("not_holder", task_id=task_id)
+            return record.holder_agent_id or "team_services"
         if record is not None and sender_agent_id and record.holder_agent_id == sender_agent_id:
             if receiver_agent_id is not None and not receiver_is_lead and record.requester_agent_id != receiver_agent_id:
                 logger.warning(

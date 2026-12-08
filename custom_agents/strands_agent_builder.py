@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 from custom_agents.runtime_paths import agent_layout
 from custom_agents.context_debug_dump import register_context_debug_model_observer
 from custom_agents.person_model_runtime import PersonModelHook
+from custom_agents.protocol1_reconnect_barrier import ReconnectControlBarrierPlugin
 from custom_agents.runtime_guardrails import RuntimeGuardrailsPlugin
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_agents.strands_parts import StrandsParts
@@ -122,6 +123,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     agent_hooks = [
         tool_result_offloader,
         guardrails,
+        ReconnectControlBarrierPlugin(agent),
         WorkerSteeringHoldPlugin(agent),
         RuntimeSteeringPlugin(agent),
         access_hook,
@@ -153,6 +155,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         tool_executor=ChangesFirstToolExecutor(
             lambda fn, args: runtime_access(agent).catalog.record_kind(fn, args),
             resolve_name=resolve_group_name,
+            pauses_task_of=lambda fn, args: runtime_access(agent).catalog.pauses_task(fn, args),
         ),
         **agent_kwargs,
     )

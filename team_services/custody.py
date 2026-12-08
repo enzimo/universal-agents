@@ -53,7 +53,9 @@ from storage.protocol1_replay_ledger import ReplayStatus
 from storage.team_custody_repository import (
     CustodyRequestRefused,
     CustodyStopResult,
+    LateWorkRecord,
     NewTaskCustodyRequest,
+    STATE_CANCELLED,
     STATE_CLAIMED,
     STATE_REJECTED,
     STATE_WITHDRAWN,
@@ -78,6 +80,7 @@ from team_services.ledger_facts import (
     TeamLedgerFactPublisher,
     custody_confirmed_fact,
     decision_ahead_used_fact,
+    late_work_fact,
     normalize_fact_id,
     steering_seen_fact,
 )
@@ -449,16 +452,25 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         )
         raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
     if requester_target == "agent" and not (sender_is_team_services or sender_is_scheduler):
-        if not sender_is_lead_host or issuer_agent is None or requester_id != issuer_agent:
+        # Release 0.10 lead-only policy (C03 Option a): only an authenticated lead session
+        # on a lead_host may submit agent-replying task.request copies on work.team.
+        # Worker-originated agent-replying requests are refused across all hosts and
+        # topologies (peer-delegation custody is not enabled on release/0.10).
+        if (
+            not (sender_is_lead_host and session_role == "lead")
+            or issuer_agent is None
+            or requester_id != issuer_agent
+        ):
             _LOGGER.warning(
                 "Refused task.request copy with unauthorized or spoofed agent requester_id. "
                 "event=team_custody_request_requester_refused team=%s task_id=%s runtime=%s "
-                "issuer_agent=%s requester_id=%s roles=%s",
+                "issuer_agent=%s requester_id=%s session_role=%s roles=%s",
                 team_id,
                 task_id or "-",
                 verified.frame.issuer.runtime,
                 issuer_agent or "-",
                 requester_id or "-",
+                session_role or "-",
                 sorted(cert_roles),
             )
             raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
@@ -572,6 +584,79 @@ def _extract_request_fields(team_id: str, delivery: DurableDelivery, now: dateti
         reassignment_handback_id=reassignment_handback_id,
         decisions_ahead_json=decisions_ahead_json,
     )
+
+
+def build_reassignment_checkpoint_steer_outbox(
+    outbox: Any,
+    *,
+    installation: str,
+    team_id: str,
+    rec: TeamTaskCustodyRecord,
+    recipient_agent_id: str,
+    checkpoint_ref: Mapping[str, Any],
+    now: datetime,
+) -> Optional[NewDurableOutboxEntry]:
+    """Build a contract-valid ``task.steer(guidance)`` frame delivering ``from_checkpoint`` to the new holder.
+
+    Uses the existing ``task.steer`` guidance attachment schema (``kind="document"`` with
+    ``attachment_id="checkpoint_resume_<custody_token>"``) so taking-over workers receive the
+    verified ``UA1_BLOBS`` checkpoint reference without any wire contract changes.
+    """
+
+    sha = str(checkpoint_ref.get("sha256") or "").strip()
+    media_type = str(checkpoint_ref.get("media_type") or "").strip()
+    size = checkpoint_ref.get("size")
+    if not sha or not media_type or not isinstance(size, int) or isinstance(size, bool) or size < 0:
+        return None
+    clean_blob: dict[str, Any] = {
+        "sha256": sha,
+        "size": int(size),
+        "media_type": media_type,
+    }
+    raw_name = checkpoint_ref.get("name")
+    cp_name = str(raw_name).strip()[:255] if isinstance(raw_name, str) and raw_name.strip() else ""
+    if cp_name:
+        clean_blob["name"] = cp_name
+    label = cp_name or sha[:12]
+    token = max(1, int(rec.custody_token))
+    steer_id = f"reassign_cp_{rec.task_id}_{token}"[:128]
+    entry: NewDurableOutboxEntry = outbox.prepare_entry(
+        kind="task.steer",
+        team=team_id,
+        body={
+            "task_id": rec.task_id,
+            "steer_id": steer_id,
+            "action": {
+                "type": "guidance",
+                "source": "lead",
+                "text": (
+                    f"Reassigned task {rec.task_id}: resume from checkpoint {label} "
+                    f"(sha256={sha})."
+                ),
+                "attachments": [
+                    {
+                        "attachment_id": f"checkpoint_resume_{token}",
+                        "blob": clean_blob,
+                        "kind": "document",
+                        "caption": f"Resume checkpoint from prior holder ({label})"[:1000],
+                    }
+                ],
+            },
+        },
+        audience={
+            "installation": installation,
+            "team": team_id,
+            "target": "agent",
+            "id": recipient_agent_id,
+        },
+        authority=live_authority_token(rec.authority_token, now),
+        correlation={
+            "task_id": rec.task_id,
+            "holder": recipient_agent_id,
+            "reason": "reassignment_checkpoint",
+        },
+    )
+    return entry
 
 
 class TeamCustodyService:
@@ -979,6 +1064,7 @@ class TeamCustodyService:
             # C07 / A2: Commit ledger.fact(custody_confirmed) for the delegating agent in the
             # exact same DB transaction as process_claim so the requester's WorkLedger learns
             # the confirmed holder without waking its model.
+            extras: list[NewDurableOutboxEntry] = []
             if (
                 rec.requester_target == "agent"
                 and rec.requester_id
@@ -1002,8 +1088,20 @@ class TeamCustodyService:
                     ),
                 )
                 if fact_entry is not None:
-                    return (fact_entry,)
-            return ()
+                    extras.append(fact_entry)
+            if rec.from_checkpoint is not None:
+                cp_entry = build_reassignment_checkpoint_steer_outbox(
+                    outbox,
+                    installation=installation,
+                    team_id=self._team_id,
+                    rec=rec,
+                    recipient_agent_id=claimant_agent_id,
+                    checkpoint_ref=rec.from_checkpoint,
+                    now=now,
+                )
+                if cp_entry is not None:
+                    extras.append(cp_entry)
+            return tuple(extras)
 
         def _build_pending_withdrawals(
             rec: TeamTaskCustodyRecord,
@@ -1285,6 +1383,73 @@ class TeamCustodyService:
                     entries.append(fact_entry)
             return tuple(entries)
 
+        raw_causation = getattr(verified.frame, "causation_id", None)
+        primary_message_id = (
+            raw_causation.strip()
+            if isinstance(raw_causation, str) and raw_causation.strip()
+            else str(verified.frame.message_id)
+        )
+
+        def _build_former_holder_moved(
+            rec: TeamTaskCustodyRecord,
+            former_holder: str,
+            former_token: int,
+            moved_seq: int,
+        ) -> NewDurableOutboxEntry:
+            outbox, installation = self._require_outbox_and_installation()
+            reason = (
+                "cancelled"
+                if rec.state == STATE_CANCELLED
+                else ("withdrawn" if rec.state == STATE_WITHDRAWN else "reassigned")
+            )
+            return outbox.prepare_entry(
+                kind="custody.moved",
+                team=self._team_id,
+                body={
+                    "task_id": rec.task_id,
+                    "custody_token": max(1, int(former_token)),
+                    "sequence": int(moved_seq),
+                    "reason": reason,
+                },
+                audience={
+                    "installation": installation,
+                    "team": self._team_id,
+                    "target": "agent",
+                    "id": former_holder,
+                },
+                correlation={
+                    "task_id": rec.task_id,
+                    "former_holder": former_holder,
+                    "late_message_id": primary_message_id,
+                    "reason": reason,
+                },
+            )
+
+        def _build_late_work_fact(
+            rec: TeamTaskCustodyRecord,
+            late_rec: LateWorkRecord,
+        ) -> Sequence[NewDurableOutboxEntry]:
+            if (
+                rec.requester_target != "agent"
+                or not rec.requester_id
+                or rec.requester_id == late_rec.former_holder_agent_id
+            ):
+                return ()
+            outbox, installation = self._require_outbox_and_installation()
+            ledger_fact_pub = TeamLedgerFactPublisher(team_id=self._team_id, logger=self._logger)
+            fact_entry = ledger_fact_pub.prepare_entry(
+                outbox,
+                installation=installation,
+                recipient_agent_id=rec.requester_id,
+                fact_id=normalize_fact_id("late_work", rec.task_id, late_rec.message_id),
+                task_id=rec.task_id,
+                fact=late_work_fact(
+                    former_holder=late_rec.former_holder_agent_id,
+                    message_id=late_rec.message_id,
+                ),
+            )
+            return (fact_entry,) if fact_entry is not None else ()
+
         result = await asyncio.to_thread(
             self._repository.record_task_result_copy,
             team_id=self._team_id,
@@ -1296,7 +1461,27 @@ class TeamCustodyService:
             now=now,
             replay_admission=delivery.admission,
             build_decision_ahead_forward_outbox=_build_forward_result_outbox,
+            primary_message_id=primary_message_id,
+            copy_message_id=verified.frame.message_id,
+            result_body=body,
+            build_former_holder_moved_outbox=_build_former_holder_moved,
+            build_late_work_fact_outbox=_build_late_work_fact,
         )
+        if result.late_work_recorded is not None:
+            await self._publish_entry_best_effort(result.outbox_entry)
+            for extra_entry in result.extra_outbox_entries:
+                await self._publish_entry_best_effort(extra_entry)
+            self._logger.info(
+                "Stored late task.result from former holder without auto-adopting and notified requester. "
+                "event=team_custody_late_work_recorded team=%s task_id=%s former_holder=%s "
+                "message_id=%s outcome_state=%s",
+                self._team_id,
+                task_id,
+                result.late_work_recorded.former_holder_agent_id,
+                result.late_work_recorded.message_id,
+                result.late_work_recorded.outcome_state,
+            )
+            return result.replay_status
         if result.refusal_code is not None:
             self._logger.warning(
                 "Refused task.result copy on work.team due to holder/custody mismatch. "
@@ -2201,8 +2386,27 @@ class TeamCustodyService:
             )
         return pruned
 
+    async def purge_expired_late_work(self, *, now: Optional[datetime] = None) -> tuple[int, int]:
+        """Prune expired late-work and former-holder rows past retention (A3, C05)."""
+
+        moment = now or self._clock()
+        late_pruned, former_pruned = await asyncio.to_thread(
+            self._repository.purge_expired_late_work,
+            team_id=self._team_id,
+            now=moment,
+        )
+        if late_pruned > 0 or former_pruned > 0:
+            self._logger.info(
+                "Pruned expired late-work and former-holder custody rows. "
+                "event=team_custody_late_work_pruned team=%s late_work=%d former_holders=%d",
+                self._team_id,
+                late_pruned,
+                former_pruned,
+            )
+        return late_pruned, former_pruned
+
     async def maintain(self) -> None:
-        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, pending withdrawals, and flush team view (C56, C39)."""
+        """Upkeep pass: sweep expired copies, dead-holder stopped rows, legacy rows, pending withdrawals, late-work retention, and flush team view (C56, C39, C05)."""
 
         now = self._clock()
         steps = (
@@ -2210,6 +2414,7 @@ class TeamCustodyService:
             ("sweep_dead_holder_stop_requested", self.sweep_dead_holder_stop_requested),
             ("close_finished_legacy_migrated_rows", self.close_finished_legacy_migrated_rows),
             ("prune_terminal_pending_access_withdrawals", self.prune_terminal_pending_access_withdrawals),
+            ("purge_expired_late_work", self.purge_expired_late_work),
             ("sync_pending_team_view", self.sync_pending_team_view),
         )
         for step_name, step_fn in steps:

@@ -128,6 +128,7 @@ async def _run(args: dict[str, str]) -> None:
         from tests.broker_access_support import broker_people_store, broker_trust_store
         from tests.live_protocol1_work_support import (
             ensure_live_protocol1_streams,
+            live_agent_identity,
             publish_live_protocol1_task_request,
             start_live_agent_protocol1_work,
         )
@@ -153,6 +154,12 @@ async def _run(args: dict[str, str]) -> None:
                 subscribe_inbox=True,
                 subscribe_control=False,
             )
+            lead_identity = live_agent_identity(
+                args["team_id"],
+                args["reply_route"],
+                is_lead=True,
+                agent_type="TeamArchitect",
+            )
             await publish_live_protocol1_task_request(
                 js=js,
                 team_id=args["team_id"],
@@ -163,6 +170,10 @@ async def _run(args: dict[str, str]) -> None:
                 conversation_id="conv_power_loss",
                 reply_target="agent",
                 reply_id=args["reply_route"],
+                sender_identity=lead_identity,
+                sender_agent=args["reply_route"],
+                parent_task_id=f"root_{task_id}",
+                root_task_id=f"root_{task_id}",
             )
             tasks = agent.task_manager
             await _wait_for(

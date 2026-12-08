@@ -92,10 +92,12 @@ from .work_ledger_sql import (
     WorkLedgerLabelRow as WorkLedgerLabelRow,
     WorkLedgerTaskRow as WorkLedgerTaskRow,
     WorkLedgerWaitRow as WorkLedgerWaitRow,
+    allocate_work_ledger_progress_sequence_on_conn,
     apply_work_ledger_changes_on_conn,
     close_work_ledger_tasks_on_conn,
     delete_work_ledger_for_owners_on_conn,
     ensure_work_ledger_schema,
+    get_ledger_event_by_id_on_conn,
     get_ledger_label_by_idempotency_on_conn,
     get_ledger_label_by_record_id_on_conn,
     get_ledger_label_on_conn,
@@ -354,6 +356,18 @@ class RuntimeStateRepository(Protocol):
         durable: bool = False,
     ) -> WorkLedgerApplyResult: ...
 
+    def allocate_work_ledger_progress_sequence(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
+        durable: bool = True,
+    ) -> int: ...
+
     def get_work_ledger_task(
         self, *, team_id: str, owner_agent_id: str, task_id: str
     ) -> Optional[WorkLedgerTaskRow]: ...
@@ -414,6 +428,7 @@ class RuntimeStateRepository(Protocol):
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> list[WorkLedgerLabelRow]: ...
 
     def list_work_ledger_waits(
@@ -424,6 +439,10 @@ class RuntimeStateRepository(Protocol):
         task_id: Optional[str] = None,
         open_only: bool = False,
     ) -> list[WorkLedgerWaitRow]: ...
+
+    def get_work_ledger_event_by_id(
+        self, *, team_id: str, owner_agent_id: str, event_id: str
+    ) -> Optional[WorkLedgerEventRow]: ...
 
     def list_work_ledger_events_since(
         self,
@@ -470,6 +489,15 @@ class RuntimeStateRepository(Protocol):
         schedule_id: Optional[str],
         root_task_id: Optional[str] = None,
     ) -> bool: ...
+
+    def local_scheduled_run_task_ids(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> list[str]: ...
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]: ...
 
@@ -2054,8 +2082,27 @@ class _RelationalRuntimeStateRepository:
     ) -> bool:
         """Whether ``agent_id`` holds an active local scheduled run in runtime state/custody (#227 F18, C02, F4)."""
 
+        return bool(
+            self.local_scheduled_run_task_ids(
+                team_id,
+                agent_id,
+                schedule_id=schedule_id,
+                root_task_id=root_task_id,
+            )
+        )
+
+    def local_scheduled_run_task_ids(
+        self,
+        team_id: str,
+        agent_id: str,
+        *,
+        schedule_id: Optional[str],
+        root_task_id: Optional[str] = None,
+    ) -> list[str]:
+        """Return active local scheduled-run task ids held by ``agent_id`` in runtime state (C39)."""
+
         if not team_id or not agent_id:
-            return False
+            return []
         if root_task_id:
             with self._connect() as conn:
                 if self._team_custody_table_exists(conn):
@@ -2071,7 +2118,7 @@ class _RelationalRuntimeStateRepository:
                         # F4 / F3: Tasks owned by team_services_task_custody are decided exclusively by
                         # TeamCustodyRepository.holds_root_task / holds_schedule_task (with person_ref and
                         # schedule_id matching); never fall back to local snapshots.
-                        return False
+                        return []
         non_permit_root_task_id = (
             root_task_id
             if root_task_id and not is_schedule_permit_binding(str(root_task_id))
@@ -2094,6 +2141,9 @@ class _RelationalRuntimeStateRepository:
                     if ctx.get("task_context_id") == expected_root_id:
                         return True
             return False
+
+        matched_ids: list[str] = []
+        seen_ids: set[str] = set()
         terminal = {"completed", "partial", "failed", "cancelled", "rejected", "abandoned"}
         for snapshot in self.load_task_runtime_by_owner(agent_id):
             if snapshot.team_id != team_id:
@@ -2162,11 +2212,15 @@ class _RelationalRuntimeStateRepository:
                         if non_permit_root_task_id is None or _matches_root_task(
                             tid, task_ctx, gw_task_ctx, non_permit_root_task_id
                         ):
-                            return True
+                            if tid not in seen_ids:
+                                seen_ids.add(tid)
+                                matched_ids.append(tid)
                     continue
                 if root_task_id and _matches_root_task(tid, task_ctx, gw_task_ctx, root_task_id):
-                    return True
-        return False
+                    if tid not in seen_ids:
+                        seen_ids.add(tid)
+                        matched_ids.append(tid)
+        return matched_ids
 
     def get_task_runtime_team_id(self, owner_agent_id: str) -> Optional[str]:
         try:
@@ -3284,6 +3338,35 @@ class _RelationalRuntimeStateRepository:
             conn.commit()
             return result
 
+    def allocate_work_ledger_progress_sequence(
+        self,
+        *,
+        team_id: str,
+        owner_agent_id: str,
+        task_id: str,
+        custody_token: int,
+        emitted_at: Optional[str] = None,
+        bump_sequence: bool = True,
+        durable: bool = True,
+    ) -> int:
+        """Atomically allocate the single durable holder message sequence for ``task_id`` (C25, C29)."""
+
+        connect = self._connect_durable if durable else self._connect
+        with connect() as conn:
+            self._begin_recovery(conn)
+            seq = allocate_work_ledger_progress_sequence_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                task_id=task_id,
+                custody_token=custody_token,
+                emitted_at=emitted_at,
+                bump_sequence=bump_sequence,
+            )
+            conn.commit()
+            return seq
+
     def get_work_ledger_task(
         self, *, team_id: str, owner_agent_id: str, task_id: str
     ) -> Optional[WorkLedgerTaskRow]:
@@ -3404,6 +3487,7 @@ class _RelationalRuntimeStateRepository:
         task_id: Optional[str] = None,
         label_kind: Optional[str] = None,
         open_only: bool = False,
+        include_closed_with_pending_wakes: bool = False,
     ) -> list[WorkLedgerLabelRow]:
         with self._connect() as conn:
             return list_ledger_labels_on_conn(
@@ -3414,6 +3498,7 @@ class _RelationalRuntimeStateRepository:
                 task_id=task_id,
                 label_kind=label_kind,
                 open_only=open_only,
+                include_closed_with_pending_wakes=include_closed_with_pending_wakes,
             )
 
     def list_work_ledger_waits(
@@ -3432,6 +3517,18 @@ class _RelationalRuntimeStateRepository:
                 owner_agent_id=owner_agent_id,
                 task_id=task_id,
                 open_only=open_only,
+            )
+
+    def get_work_ledger_event_by_id(
+        self, *, team_id: str, owner_agent_id: str, event_id: str
+    ) -> Optional[WorkLedgerEventRow]:
+        with self._connect() as conn:
+            return get_ledger_event_by_id_on_conn(
+                conn,
+                self._dialect,
+                team_id=team_id,
+                owner_agent_id=owner_agent_id,
+                event_id=event_id,
             )
 
     def list_work_ledger_events_since(

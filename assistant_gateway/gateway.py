@@ -466,8 +466,8 @@ def _access_maintenance_tasks(
     ]
     if resend_kept_results_at_start:
         tasks.append(asyncio.create_task(tool_setups.resend_kept_results(), name="gateway_tool_setup_resend"))
+    tasks.append(asyncio.create_task(access_inbox.run(stop_event), name="gateway_access_inbox_loop"))
     if config.authorization.enabled:
-        tasks.append(asyncio.create_task(access_inbox.run(stop_event), name="gateway_access_inbox_loop"))
         tasks.append(
             asyncio.create_task(_report_stale_blocks(access_inbox, config.manager.team_id), name="gateway_stale_blocks")
         )
@@ -1535,6 +1535,9 @@ class UserGateway:
                 timeout_seconds=DEFAULT_GUIDANCE_STATUS_TIMEOUT_SECONDS,
             ),
             protocol1_work=self.protocol1_work_bridge,
+            before_send_steer=lambda conv_id, person_id: self.access_inbox.withdraw_open_change_reviews_for_conversation(
+                conv_id, person_id=person_id
+            ),
             logger=logger,
         )
         signed_in = SignedInPerson(sessions=self.session_repository, request_context=self._request_context_service)
@@ -1562,6 +1565,9 @@ class UserGateway:
             event_output=self._event_output,
             protocol1_work=self.protocol1_work_bridge,
             person_ref_resolver=ownership_bootstrap.people_directory.person_ref,
+            session_by_delivery_ref=lambda ref: self._delivery_projection.peek_session_for_delivery_ref(
+                delivery_ref=ref
+            ),
             logger=logger,
         )
         # Upload cleanup, people's storage notices, storage on the Status page

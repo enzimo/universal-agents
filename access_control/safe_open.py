@@ -40,7 +40,7 @@ import os
 import secrets
 import shutil
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
@@ -274,7 +274,14 @@ def entry_status(root: Path, parts: tuple[str, ...]) -> os.stat_result | None:
 
 @contextmanager
 def writable_file(
-    root: Path, parts: tuple[str, ...], *, create_directories: bool = False, exclusive: bool = False
+    root: Path,
+    parts: tuple[str, ...],
+    *,
+    create_directories: bool = False,
+    exclusive: bool = False,
+    expected_identity: tuple[int, ...] | None = None,
+    before_rename: Callable[[], None] | None = None,
+    around_rename: Callable[[Callable[[], None]], None] | None = None,
 ) -> Iterator[BinaryIO]:
     """A binary writer for ``root/parts``: a new file, or new content for an existing one.
 
@@ -282,24 +289,38 @@ def writable_file(
     in one rename when the block ends (module docstring). An existing file
     must be a one-link regular file; the new one keeps its mode and owner. A
     block that raises leaves the file as it was and removes the temporary
-    file.
+    file. When ``expected_identity`` is given as ``(st_dev, st_ino)`` or
+    ``(st_dev, st_ino, st_size, st_mtime_ns)`` (or ``(-1, -1)`` expecting the
+    target not to exist), ``_replacing`` verifies the target did not change
+    immediately before renaming. ``before_rename``, when provided, runs after
+    ``os.fsync`` and before the rename. ``around_rename``, when provided, wraps
+    the identity check and atomic rename/exclusive-link step so callers can hold
+    a short database lock only around the commit rather than during disk I/O (C17).
 
-    With ``exclusive`` the file must not exist at all and is created and
-    written in its place: there is no old content to mix with, a second
-    writer is refused, and callers that record the new file's identity before
-    writing it (``access_control.decision_effects.OwnedFile``) rely on the
-    name being reserved at once.
+    With ``exclusive`` the file must not exist at all: without ``around_rename``
+    it is created and written in its place (``_create_new``); with ``around_rename``
+    it is written and fsynced to a sibling temporary file first, then atomically
+    linked into place (never overwriting an existing destination) inside
+    ``around_rename``.
     """
 
     folder_parts, name = _split(_checked_parts(parts), root)
     shown = _display(root, parts)
     directory = open_directory(root, folder_parts, create=create_directories)
     try:
-        if exclusive:
+        if exclusive and around_rename is None:
             with os.fdopen(_create_new(directory, name, shown), "wb") as writer:
                 yield writer
         else:
-            with _replacing(directory, name, shown) as writer:
+            with _replacing(
+                directory,
+                name,
+                shown,
+                exclusive=exclusive,
+                expected_identity=expected_identity,
+                before_rename=before_rename,
+                around_rename=around_rename,
+            ) as writer:
                 yield writer
     finally:
         os.close(directory)
@@ -336,10 +357,26 @@ def _replaceable(directory: int, name: str, shown: Path) -> os.stat_result | Non
 
 
 @contextmanager
-def _replacing(directory: int, name: str, shown: Path) -> Iterator[BinaryIO]:
-    """A writer for a temporary file beside ``name`` that replaces it in one rename at the end."""
+def _replacing(
+    directory: int,
+    name: str,
+    shown: Path,
+    *,
+    exclusive: bool = False,
+    expected_identity: tuple[int, ...] | None = None,
+    before_rename: Callable[[], None] | None = None,
+    around_rename: Callable[[Callable[[], None]], None] | None = None,
+) -> Iterator[BinaryIO]:
+    """A writer for a temporary file beside ``name`` that replaces (or exclusively links) it at the end."""
 
-    replaced = _replaceable(directory, name, shown)
+    replaced = None if exclusive else _replaceable(directory, name, shown)
+    if exclusive:
+        try:
+            os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise UnsafePath(f"Already exists: {shown}", reason=REASON_OPEN_FAILED)
     temporary = f".{name[:_TEMPORARY_NAME_HEAD]}.{secrets.token_hex(8)}.tmp"
     try:
         descriptor = os.open(
@@ -350,6 +387,7 @@ def _replacing(directory: int, name: str, shown: Path) -> Iterator[BinaryIO]:
             f"Cannot write {shown}: its folder does not allow a new file ({exc.strerror}).",
             reason=REASON_OPEN_FAILED,
         ) from exc
+    renamed = False
     try:
         with os.fdopen(descriptor, "wb") as writer:
             if replaced is not None:
@@ -357,12 +395,87 @@ def _replacing(directory: int, name: str, shown: Path) -> Iterator[BinaryIO]:
             yield writer
             writer.flush()
             os.fsync(writer.fileno())  # the content is on disk before the name points at it
-        try:
-            os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-        except OSError as exc:
-            raise UnsafePath(f"Cannot replace {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+
+        def _do_finalize() -> None:
+            nonlocal renamed
+            if expected_identity is not None:
+                current = _replaceable(directory, name, shown)
+                if len(expected_identity) == 4:
+                    actual_identity: tuple[int, ...] = (
+                        (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
+                        if current is not None
+                        else (-1, -1, -1, -1)
+                    )
+                else:
+                    actual_identity = (current.st_dev, current.st_ino) if current is not None else (-1, -1)
+                if actual_identity != expected_identity:
+                    raise UnsafePath(
+                        f"Target file {shown} changed concurrently before atomic replacement.",
+                        reason=REASON_OPEN_FAILED,
+                    )
+            if callable(before_rename):
+                before_rename()
+            if exclusive:
+                try:
+                    os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                except FileExistsError as exc:
+                    raise UnsafePath(f"Already exists: {shown}", reason=REASON_OPEN_FAILED) from exc
+                except OSError as exc:
+                    if exc.errno in {errno.EPERM, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}:
+                        # C23: Some filesystems (vfat, exFAT, FUSE/SMB mounts) disallow hard links.
+                        # Fall back to O_CREAT|O_EXCL destination creation and copy from the staged temp file.
+                        logger.warning(
+                            "Hard link unsupported on destination filesystem; falling back to O_EXCL copy. "
+                            "event=safe_open_exclusive_link_fallback path=%s errno=%s",
+                            shown,
+                            exc.errno,
+                        )
+                        _copy_temporary_exclusive(directory, temporary, name, shown)
+                    else:
+                        raise UnsafePath(f"Cannot create {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+                renamed = True
+                _remove_temporary(directory, temporary, shown)
+            else:
+                try:
+                    os.rename(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+                except OSError as exc:
+                    raise UnsafePath(f"Cannot replace {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+                renamed = True
+
+        if callable(around_rename):
+            around_rename(_do_finalize)
+        else:
+            _do_finalize()
     except BaseException:
-        _remove_temporary(directory, temporary, shown)
+        if not renamed:
+            _remove_temporary(directory, temporary, shown)
+        raise
+
+
+def _copy_temporary_exclusive(directory: int, temporary: str, name: str, shown: Path) -> None:
+    """Fallback for exclusive creation when ``os.link`` is unsupported on the destination mount (C23)."""
+
+    try:
+        dst_fd = os.open(
+            name, _FILE_WRITE_FLAGS | os.O_CREAT | os.O_EXCL, _NEW_FILE_MODE, dir_fd=directory
+        )
+    except FileExistsError as exc:
+        raise UnsafePath(f"Already exists: {shown}", reason=REASON_OPEN_FAILED) from exc
+    except OSError as exc:
+        raise UnsafePath(f"Cannot create {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+    try:
+        src_fd = os.open(temporary, _FILE_READ_FLAGS, dir_fd=directory)
+    except OSError as exc:
+        os.close(dst_fd)
+        _remove_temporary(directory, name, shown)
+        raise UnsafePath(f"Cannot read temporary file for {shown}: {exc.strerror}", reason=REASON_OPEN_FAILED) from exc
+    try:
+        with os.fdopen(src_fd, "rb") as reader, os.fdopen(dst_fd, "wb") as writer:
+            shutil.copyfileobj(reader, writer, length=65536)
+            writer.flush()
+            os.fsync(writer.fileno())
+    except BaseException:
+        _remove_temporary(directory, name, shown)
         raise
 
 

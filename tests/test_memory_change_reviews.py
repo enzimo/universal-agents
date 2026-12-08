@@ -164,7 +164,12 @@ def test_people_and_scheduled_jobs_count_and_system_upkeep_does_not(storage, sto
     replace(store, request("req_a"), tags=["mine"])  # System upkeep never counts.
 
     replace(store, by(ChangeWriterKind.PERSON), fact_text="Trip on Thursday.")
-    replace(store, by(ChangeWriterKind.SCHEDULED), metadata={"audited": True})
+    open_requests(requests, "sched_run_1")
+    replace(
+        store,
+        MemoryWriter(TEAM, ChangeWriter(ChangeWriterKind.SCHEDULED, request_id="sched_run_1", person_id=ALICE)),
+        metadata={"audited": True},
+    )
     brief = refused(replace, store, request("req_a"), tags=["mine", "trip"]).details["brief"]
     assert [(change["by"], change["fields"]) for change in brief["changes"]] == [
         ("you (in the app)", ["fact_text"]),

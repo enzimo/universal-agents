@@ -18,6 +18,8 @@ from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.execution_lanes import lane_for_task
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
+    CHANGE_REVIEW_BLOCKER,
+    blocker_change_review_request_id,
     blocker_request_ids,
     clear_human_interaction_blocker,
     is_timed_wait_blocker,
@@ -383,31 +385,19 @@ def resume_wait_from_note(
     )
 
 
-def resume_access_wait_from_directive(
+def _resume_blocker_wait_from_directive(
     manager: Any,
     task_id: str,
     *,
-    request_id: str,
+    blocker: dict[str, Any],
+    kind: str,
+    wait_id: str,
     directive: str | None,
     history: str,
     history_details: dict[str, Any],
     timestamp: str,
     front: bool = True,
 ) -> str:
-    """Atomically clear an ``access_request`` blocker, save directive/history, move to ACCEPTED, and enqueue (C10).
-
-    Re-checks the blocker and task state inside the single blocking-IO write so
-    concurrent ``handle_access_decision`` and ``resume_decided_access_waits``
-    calls serialize cleanly, and rolls back every in-memory mutation if
-    ``_persist_runtime_state()`` raises so a crash or transient DB error never
-    strands a WAITING task without its blocker.
-    """
-
-    blocker = manager.task_state.human_interaction_blockers.get(task_id)
-    waited = blocker_request_ids(blocker) if isinstance(blocker, dict) else []
-    if not blocker or blocker.get("kind") != ACCESS_REQUEST_BLOCKER or request_id not in waited:
-        return "no_waiting_task"
-
     task_info = manager.get_task_info(task_id)
     if task_info is None or manager.is_terminal_state(task_info.state):
         clear_human_interaction_blocker(manager, task_id)
@@ -448,10 +438,71 @@ def resume_access_wait_from_directive(
         state_entry=state_entry,
         timestamp=timestamp,
         front=front,
-        kind=ACCESS_REQUEST_BLOCKER,
-        wait_id=request_id,
+        kind=kind,
+        wait_id=wait_id,
     )
     return "resumed_from_directive" if resumed else "no_waiting_task"
+
+
+def resume_access_wait_from_directive(
+    manager: Any,
+    task_id: str,
+    *,
+    request_id: str,
+    directive: str | None,
+    history: str,
+    history_details: dict[str, Any],
+    timestamp: str,
+    front: bool = True,
+) -> str:
+    """Atomically clear an ``access_request`` blocker, save directive/history, move to ACCEPTED, and enqueue (C10)."""
+
+    blocker = manager.task_state.human_interaction_blockers.get(task_id)
+    waited = blocker_request_ids(blocker) if isinstance(blocker, dict) else []
+    if not blocker or blocker.get("kind") != ACCESS_REQUEST_BLOCKER or request_id not in waited:
+        return "no_waiting_task"
+    return _resume_blocker_wait_from_directive(
+        manager,
+        task_id,
+        blocker=blocker,
+        kind=ACCESS_REQUEST_BLOCKER,
+        wait_id=request_id,
+        directive=directive,
+        history=history,
+        history_details=history_details,
+        timestamp=timestamp,
+        front=front,
+    )
+
+
+def resume_change_review_wait_from_directive(
+    manager: Any,
+    task_id: str,
+    *,
+    request_id: str,
+    directive: str | None,
+    history: str,
+    history_details: dict[str, Any],
+    timestamp: str,
+    front: bool = True,
+) -> str:
+    """Atomically clear a ``change_review`` blocker, save directive/history, move to ACCEPTED, and enqueue."""
+
+    blocker = manager.task_state.human_interaction_blockers.get(task_id)
+    if not isinstance(blocker, dict) or blocker_change_review_request_id(blocker) != request_id:
+        return "no_waiting_task"
+    return _resume_blocker_wait_from_directive(
+        manager,
+        task_id,
+        blocker=blocker,
+        kind=CHANGE_REVIEW_BLOCKER,
+        wait_id=request_id,
+        directive=directive,
+        history=history,
+        history_details=history_details,
+        timestamp=timestamp,
+        front=front,
+    )
 
 
 def clear_answered_blocker_with_resume_note(
@@ -556,5 +607,6 @@ __all__ = [
     "clear_answered_blocker_with_resume_note",
     "record_blocker_with_history",
     "resume_access_wait_from_directive",
+    "resume_change_review_wait_from_directive",
     "resume_wait_from_note",
 ]

@@ -410,12 +410,23 @@ async def handle_access_decision(
     decision: DecodedAccessDecision,
     pending_takeover_from_holder: str | None = None,
 ) -> str:
-    """Resume the task waiting on a verified protocol 1 ``access.decision`` (A3, C02, C04)."""
+    """Resume the task waiting on a verified protocol 1 ``access.decision`` (A3, C02, C04, Phase 4 Step 7 R2)."""
+
+    from custom_agents.change_review_runtime import (
+        handle_change_review_decision,
+        is_change_review_decision,
+    )
 
     pending_takeover_from_holder_arg = pending_takeover_from_holder
 
     manager = agent.task_manager
     run = manager.operations_runtime.run
+    if await run(partial(is_change_review_decision, agent, decision)):
+        return await handle_change_review_decision(
+            agent,
+            decision=decision,
+            pending_takeover_from_holder=pending_takeover_from_holder_arg,
+        )
     request = await run(partial(_decided_request_for_decision, agent, decision))
     if request is None:
         return "ignored"

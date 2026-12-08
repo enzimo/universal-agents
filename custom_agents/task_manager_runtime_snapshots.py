@@ -234,6 +234,8 @@ class RuntimeSnapshotCoordinator:
         thread_changes: Optional[ThreadRecordChanges] = None,
         work_ledger_changes: Optional[WorkLedgerChanges] = None,
         admission_intent_text: Optional[str] = None,
+        admission_deadline_at: Optional[str] = None,
+        admission_deadline_rule: Optional[str] = None,
     ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
         if not owner_agent_id:
@@ -297,6 +299,8 @@ class RuntimeSnapshotCoordinator:
         thread_changes: Optional[ThreadRecordChanges] = None,
         work_ledger_changes: Optional[WorkLedgerChanges] = None,
         admission_intent_text: Optional[str] = None,
+        admission_deadline_at: Optional[str] = None,
+        admission_deadline_rule: Optional[str] = None,
     ) -> Optional[ReplayStatus]:
         if not self.task_state.tasks:
             if work_ledger_changes is not None and not work_ledger_changes.is_empty:
@@ -330,6 +334,8 @@ class RuntimeSnapshotCoordinator:
                 thread_changes=thread_changes,
                 parent_root_task_id=parent_root_task_id,
                 intent_text=admission_intent_text,
+                deadline_at=admission_deadline_at,
+                deadline_rule=admission_deadline_rule,
             )
         extra_kwargs: dict[str, Any] = {}
         if schedule_admission is not None:

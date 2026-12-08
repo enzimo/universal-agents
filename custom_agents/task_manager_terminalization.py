@@ -939,11 +939,15 @@ class TaskManagerTerminalizationMixin:
     def _needs_requester_notification(
         task_info: TaskInfo, record: TaskTerminalizationRecord
     ) -> bool:
-        return (
-            record.terminal_state == ProgressState.FAILED
-            and not record.requester_notified
-            and bool(getattr(task_info.meta, "is_response_requested", False))
-        )
+        if record.requester_notified:
+            return False
+        if not bool(getattr(task_info.meta, "is_response_requested", False)):
+            return False
+        if record.terminal_state == ProgressState.FAILED:
+            return True
+        if record.terminal_state == ProgressState.CANCELLED:
+            return bool(getattr(task_info, "protocol1_custody", False))
+        return False
 
     @staticmethod
     def _record_retry_attempt_and_check_force_bound(
@@ -1181,9 +1185,12 @@ class TaskManagerTerminalizationMixin:
             )
             return True
 
+        should_defer_for_notification = (
+            defer_archive_until_notified or record.terminal_state == ProgressState.CANCELLED
+        )
         if (
             not awaiting_timed_out
-            and defer_archive_until_notified
+            and should_defer_for_notification
             and self._needs_requester_notification(task_info, record)
         ):
             if not self._record_retry_attempt_and_check_force_bound(
@@ -1437,12 +1444,19 @@ class TaskManagerTerminalizationMixin:
         review_objective: bool = True,
     ) -> bool:
         """Mark a task cancelled and emit terminal effects after a successful CAS."""
+        task_info = self.get_task_info(task_id)
+        awaiting_custody = (
+            bool(getattr(task_info, "awaiting_custody", False))
+            if task_info is not None
+            else False
+        )
         result = self._transition_and_terminalize(
             task_id,
             to_state=ProgressState.CANCELLED,
             reason=reason,
             timestamp=timestamp,
             review_objective=review_objective,
+            requester_notified=not awaiting_custody,
         )
         return result is not None
 

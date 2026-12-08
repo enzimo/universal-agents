@@ -48,6 +48,7 @@ from custom_messages.records.objectives import (
     ObjectiveRecord,
     ObjectiveScheduleLink,
 )
+from storage.change_ledger import ChangeRefused
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,7 @@ class ObjectiveStatusChange:
     policy_person_id: Optional[str] = None
     tolerate_missing_links: bool = False
     expected_version: Optional[str] = None
+    writer: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +185,7 @@ def _apply_objective_lifecycle_locked(
         user_visible=change.user_visible,
         deletion_operation_id=change.deletion_operation_id,
         expected_version=change.expected_version,
+        writer=change.writer,
     )
     if updated is None:
         return None
@@ -297,7 +300,7 @@ def _switch_links(
     for kind, item_id, link in _links(objective):
         if not _link_needs_switch(link, enabled=enabled):
             continue
-        result = _switch_one(objective.objective_id, links, kind, item_id, link, enabled)
+        result, failure_detail = _switch_one(objective.objective_id, links, kind, item_id, link, enabled)
         if result is LinkSwitchResult.MISSING:
             logger.warning(
                 "An Objective control found a linked item missing. "
@@ -312,7 +315,7 @@ def _switch_links(
         if result is LinkSwitchResult.SWITCHED:
             switched[(kind, item_id)] = not enabled
         elif result is LinkSwitchResult.FAILED:
-            failures.append(f"{kind}:{item_id}")
+            failures.append(failure_detail or f"{kind}:{item_id}")
         else:
             skipped.append(f"{kind}:{item_id}")
     return switched, failures, skipped
@@ -325,18 +328,38 @@ def _switch_one(
     item_id: str,
     link: Any,
     enabled: bool,
-) -> LinkSwitchResult:
+) -> tuple[LinkSwitchResult, Optional[str]]:
     """One switch under the caller's rules; an error counts as a failure.
 
     The status is already saved when links switch, so an error here must not
-    escape: the item is reported in ``incomplete`` and its link keeps saying
-    the control did not turn it off.
+    escape: the item is reported in ``incomplete`` (with ``case_id`` when
+    refused by the change ledger, C38) and its link keeps saying the control
+    did not turn it off.
     """
 
     try:
         if kind == OBJECTIVE_PART_SCHEDULE:
-            return links.switch_schedule(objective_id, link, enabled)
-        return links.switch_heartbeat(objective_id, link, enabled)
+            return links.switch_schedule(objective_id, link, enabled), None
+        return links.switch_heartbeat(objective_id, link, enabled), None
+    except ChangeRefused as refusal:
+        case_id = str(refusal.details.get("case_id") or "").strip()
+        logger.warning(
+            "An Objective control could not switch a linked item because of a change refusal. "
+            "event=objective_control_link_switch_refused objective_id=%s kind=%s item_id=%s "
+            "enabled=%s reason_code=%s case_id=%s",
+            objective_id,
+            kind,
+            item_id,
+            enabled,
+            refusal.reason.value,
+            case_id or "-",
+        )
+        detail = (
+            f"{kind}:{item_id} refused: {refusal.reason.value} case_id={case_id}"
+            if case_id
+            else f"{kind}:{item_id} refused: {refusal.reason.value}"
+        )
+        return LinkSwitchResult.FAILED, detail
     except Exception as exc:
         logger.warning(
             "An Objective control could not switch a linked item. "
@@ -349,7 +372,7 @@ def _switch_one(
             type(exc).__name__,
             exc_info=True,
         )
-        return LinkSwitchResult.FAILED
+        return LinkSwitchResult.FAILED, None
 
 
 def _record_switched_links(

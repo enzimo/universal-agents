@@ -145,6 +145,9 @@ AGENT_ADDRESS = "ctl.agent.{agent}"
 SKILLS_EVENT_ADDRESS = "evt.skills_changed"
 # How long a retry waits while the authority or the team services are not answering yet.
 RETRY_SECONDS = (0.5, 1.0, 2.0, 5.0, 10.0)
+# Bounded reply grace for idempotent session RPCs (sessions.open/close/renew) after an
+# operator-mode NATS credential rotation reconnects the socket mid-flight.
+SESSION_RPC_POST_ROTATION_GRACE_SECONDS = 1.0
 # How long a refused session waits before it is asked for again: the first, doubling up to the last.
 REFUSED_RETRY_SECONDS = (5.0, 300.0)
 # Why an agent has no session, as its component's code in the host record says (module docstring).
@@ -362,6 +365,7 @@ class AgentProcessHost:
     _background: set[asyncio.Task[Any]] = field(default_factory=set)
     _pending_closes: dict[str, tuple[str, str]] = field(default_factory=dict)
     _cleanup_needed: bool = True
+    _cleanup_wake: Optional[asyncio.Event] = None
     # The team's live agents (module docstring).
     team_agents: Optional[TeamAgents] = None
     # Verified 5-entry UA1_TEAM_VIEW_<team> watcher for turn digests and roster lookups.
@@ -414,6 +418,7 @@ class AgentProcessHost:
         if self.loop is None:
             self.loop = asyncio.get_running_loop()
             self._joined, self._stop = asyncio.Event(), asyncio.Event()
+            self._cleanup_wake = asyncio.Event()
             self._partition_wake = asyncio.Event()
             self.host = MessageHost(
                 self.layout,
@@ -428,6 +433,8 @@ class AgentProcessHost:
                 on_credential=self._on_credential_changed,
             )
             self.host.on_other_contract(self._other_contract)
+            if self.adapter is not None and hasattr(self.adapter, "add_reconnect_callback"):
+                self.adapter.add_reconnect_callback(self._arm_hosted_reconnect_barriers)
             self._task = self.loop.create_task(self._run(), name="agent_process_host")
 
     def attach(
@@ -447,6 +454,11 @@ class AgentProcessHost:
         assert self.loop is not None
         with self._draws_lock:
             self._recent_draws.pop(str(agent.id), None)
+        # C21: Bind host reference so stand-in watchdogs can consult live TeamAgents.left_for_good.
+        try:
+            setattr(agent, "_agent_host", self)
+        except Exception:  # noqa: BLE001
+            pass
         hosted = _HostedAgent(agent, agent_type, definition, display_name=str(getattr(agent, "name", "") or "")[:80],
                               state=state[0], accepting_work=state[1], work_bridge=work_bridge)
         self.loop.call_soon_threadsafe(self._spawn, lambda: self._open(hosted), "open_session")
@@ -546,11 +558,25 @@ class AgentProcessHost:
                         entry.task_id or "-",
                     )
 
+            def _can_sign(identity: HostIdentity, team: str, agent_id: Optional[str], moment: datetime) -> bool:
+                # C19: Consult live.trust as the single source of truth so in-place sessions.renew
+                # updates are visible immediately without relying on a stale snapshot.
+                msg_host = self.host
+                live = getattr(msg_host, "live", None)
+                trust_store = getattr(live, "trust", None)
+                return identity.can_sign_at(
+                    team=team,
+                    agent=agent_id,
+                    moment=moment,
+                    trust_store=trust_store,
+                )
+
             outbox = Protocol1DurableOutbox(
                 Protocol1DurableOutboxRepository(storage_settings),
                 _js_provider,
                 owner_scope=self.work_outbox_scope(),
                 identity_provider=_identity_provider,
+                can_sign=_can_sign,
                 on_expired=_dispatch_on_expired,
                 run_on_js_loop=host_loop_runner(self),
                 logger=self.logger,
@@ -1025,6 +1051,38 @@ class AgentProcessHost:
 
         return await self._on_host_loop(wait())
 
+    @property
+    def last_host_record_at(self) -> Optional[datetime]:
+        """Timestamp of the newest verified ``UA1_HOSTS`` liveness record written by this host (C26)."""
+
+        msg_host = self.host
+        if msg_host is None:
+            return None
+        raw = getattr(msg_host, "last_host_record_at", None)
+        return raw if isinstance(raw, datetime) else None
+
+    def _arm_hosted_reconnect_barriers(self) -> None:
+        """Arm every hosted agent's reconnect control-queue barrier on NATS reconnect (A4, C02)."""
+
+        from custom_agents.protocol1_reconnect_barrier import get_reconnect_barrier
+
+        for hosted in tuple(self.agents.values()):
+            barrier = get_reconnect_barrier(hosted.agent, create=False)
+            if barrier is not None:
+                barrier.arm_on_reconnect(reason="nats_reconnected")
+
+    @property
+    def is_connected(self) -> bool:
+        """Whether this host's NATS connection is currently connected."""
+
+        msg_host = self.host
+        if msg_host is None:
+            return False
+        nc = getattr(msg_host, "nc", None)
+        if nc is None:
+            return False
+        return bool(getattr(nc, "is_connected", False))
+
     def _call_on_agent_loop(self, hosted: _HostedAgent, function: Callable[[], Any], *, what: str) -> None:
         """Run ``function`` on the agent's own loop as a plain callback: callbacks run in the order they are handed."""
 
@@ -1217,7 +1275,13 @@ class AgentProcessHost:
 
     async def _request(self, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         assert self.host is not None and self.host.live is not None
-        reply = await self.host.live.request(kind, body, self._audience(), team=self.team)
+        reply = await self.host.live.request(
+            kind,
+            body,
+            self._audience(),
+            team=self.team,
+            post_rotation_grace_seconds=SESSION_RPC_POST_ROTATION_GRACE_SECONDS,
+        )
         return dict(reply.raw["body"])
 
     async def _close_earlier_sessions(self) -> None:
@@ -1288,13 +1352,26 @@ class AgentProcessHost:
 
     async def _session_cleanup(self) -> None:
         assert self._stop is not None
+        wake = self._cleanup_wake
         while not self._stop.is_set():
+            if wake is not None:
+                wake.clear()
             if self._cleanup_needed:
                 await self._close_earlier_sessions()
             for session in list(self._pending_closes):
                 await self._try_close(session)
+            if self._stop.is_set():
+                break
+            if wake is not None and wake.is_set():
+                continue
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=SESSION_CLEANUP_SECONDS)
+                if wake is not None:
+                    await asyncio.wait_for(
+                        _first_of(self._stop, wake),
+                        timeout=SESSION_CLEANUP_SECONDS,
+                    )
+                else:
+                    await asyncio.wait_for(self._stop.wait(), timeout=SESSION_CLEANUP_SECONDS)
             except asyncio.TimeoutError:
                 pass
 
@@ -1338,6 +1415,8 @@ class AgentProcessHost:
         agent_id = str(hosted.agent.id)
         if not opened:
             return
+        if self._cleanup_needed and self._cleanup_wake is not None:
+            self._cleanup_wake.set()
         if self.agents.get(agent_id) is not hosted:  # the agent left while its session was opening
             await self._close(agent_id, hosted.close_reason or "exited", hosted=hosted)
             return
@@ -1407,7 +1486,22 @@ class AgentProcessHost:
         agent_id = str(hosted.agent.id)
         self.host.live.trust.add(json.dumps(session).encode(), now=self.host.clock())
         hosted.session = str(session["body"]["session"])
-        self.host.live.identity = self.host.live.identity.with_session(agent_id, hosted.session)
+        session_record = self.host.live.trust.agent_session(
+            self.host.live.identity.installation,
+            self.team,
+            hosted.session,
+        )
+        self.host.live.identity = self.host.live.identity.with_session(
+            agent_id,
+            hosted.session,
+            record=session_record,
+        )
+        bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+        outbox = getattr(bridge, "_outbox", None)
+        if outbox is not None and callable(getattr(outbox, "notify_identity_renewed", None)):
+            outbox.notify_identity_renewed()
+        elif outbox is not None and callable(getattr(outbox, "signal_wakeup", None)):
+            outbox.signal_wakeup()
         if hosted.refusal is not None:
             hosted.refusal = None
             self._components_changed()
@@ -1968,6 +2062,27 @@ class AgentProcessHost:
             return
         if body["outcome"] == "ok":
             self.host.live.trust.add(json.dumps(body["session"]).encode(), now=self.host.clock())
+            # C19: Keep HostIdentity.session_records synchronized with in-place renewals and wake pending-sign rows.
+            renewed_record = self.host.live.trust.agent_session(
+                self.host.live.identity.installation,
+                self.team,
+                session,
+            )
+            self.host.live.identity = self.host.live.identity.with_session(
+                agent_id,
+                session,
+                record=renewed_record,
+            )
+            if self._work_outbox is not None and callable(getattr(self._work_outbox, "notify_identity_renewed", None)):
+                self._work_outbox.notify_identity_renewed()
+            bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+            agent_outbox = getattr(bridge, "_outbox", None)
+            if (
+                agent_outbox is not None
+                and agent_outbox is not self._work_outbox
+                and callable(getattr(agent_outbox, "notify_identity_renewed", None))
+            ):
+                agent_outbox.notify_identity_renewed()
             return
         self.logger.warning("An agent's session was not renewed; the host opens a new one. "
                             "event=agent_host_session_renew_refused runtime=%s agent=%s session=%s outcome=%s message=%s",
@@ -2004,6 +2119,8 @@ class AgentProcessHost:
     ) -> None:
         """Refresh usable partitions on every join/rejoin/renewal credential change and wake coordinator on drift."""
 
+        if self._work_outbox is not None and callable(getattr(self._work_outbox, "notify_identity_renewed", None)):
+            self._work_outbox.notify_identity_renewed()
         tracker = self.partitions
         if tracker is None:
             return

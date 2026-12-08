@@ -318,7 +318,9 @@ each. They run in parallel on as many workers as the team allows:
   `awaiting_custody` until `team_services` confirms or resolves custody
   (bounded strictly from `awaiting_custody_since` with its own attempt counter
   and recording a drop watermark + reply metadata so a late `custody.confirmed`
-  emits a closing result instead of buffering forever): takeover preparation
+  emits a closing result — including a cancelled `task.result` rather than
+  `task.handback(not_started)` when `task.stop` arrived before custody
+  confirmation — instead of buffering forever): takeover preparation
   (`runtime_recovery.py`), startup rearm and confirmation timeouts
   (`protocol1_custody_runtime.py`, reusing `can_drop_protocol1_task`'s sequence,
   token, and confirmation guards so stale `custody.moved` frames or late
@@ -1651,45 +1653,107 @@ knowledge base), plus task history:
   `tests/knowledge_privacy_checks.py`. Rationale and the storage benchmark:
   architecture repository, memory and context architecture.
 
-The change ledger (`storage/change_ledger.py`) records which of a person's
-requests changed which record, in one order shared by every store that uses
-it: personal knowledge pages and memory facts (both banks). A person can run several
-separate requests at once, and two of them may change the same page. A
-revision check stops only stale writes, so a request that read the newest
-revision could still overwrite what another writer had just changed without
-noticing. The store therefore refuses a request's change to a page that
-another writer changed after the request started, until the request has seen
-that change (`change_conflict`). The refusal carries a case id and a brief
-written by code: who changed which fields and when, the page's current values
-and the request's planned ones. Seeing it lets the request decide whether to
-adapt; neither the newer change nor the request's older instruction wins on
-its own (coordination plan 7.10, accepted 2026-10-30).
+The change ledger (`storage/change_ledger.py` and `storage/change_cases.py`) records
+which of a person's requests or scheduled runs changed which record, in one order shared
+by every covered store and tool: personal knowledge pages, memory facts (both banks),
+schedules (`storage/schedule_changes.py`), objectives (`storage/objective_changes.py`),
+heartbeat items (`storage/heartbeat_changes.py`), workspace files changed through the
+agent file tools (`file_write` and `file_move`, with `keep_original=True` for copies, in
+`custom_tools/non_interactive_file_tools.py` via `custom_tools/file_change_ledger.py`
+under `team/`, `agents/`, `users/<person>/`, and `data/<name>/`), and Python environment
+files written or deleted through `custom_tools/python_env_tool.py` (via
+`custom_tools/file_change_ledger.py`: `checked_write_text` and `checked_remove_env_tree`).
+Writes made directly by sandboxed shell or Python commands do not pass through those
+agent tools and are outside ledger tracking. A person can run several separate requests or
+scheduled jobs at once, and two of them may change the same record. A revision check stops
+only stale writes, so a request that read the newest revision could still overwrite what
+another writer had just changed without noticing. The store therefore refuses a request's
+change to a record that another writer changed after the request started, until the
+request has seen that change (`change_conflict`). The refusal carries a `case_id` and a
+brief written by code: who changed which fields and when, the record's current values, and
+the request's planned ones. Seeing it lets the request decide whether to adapt; neither
+the newer change nor the request's older instruction wins on its own (coordination plan
+7.10, accepted 2026-10-30).
 
-- **Writers.** Who wrote comes from the verified context only: a person's
-  request is a context the gateway signed for that person. Changes by another
-  request, by scheduled work and by people on the Knowledge page count
-  against a request; system upkeep and the request's own tasks never do. The
-  revision check applies to everyone. Scheduled work itself is not stopped by
-  this rule yet (coordination plan phase R3).
-- **Seen changes.** The ledger records the names of the fields each change
-  set, never their values. After the brief, the store saves how far the
-  request has seen (`change_reviews`, in a transaction of its own, because
-  the refused one rolled back) and its case (`change_cases`). Each newly shown
-  ledger position has a distinct case, even for the same request and page;
-  concurrent retries share its deterministic id and count only once. The request may
-  then save fields those changes did not set. A change that sets one of them,
-  or archives the page, is refused with `needs_person_decision`: the person
-  decides which to keep. A later change shows a new brief. If the review
-  cannot be saved, the store logs `event=knowledge_ledger_review_failed` and
-  the request is shown the same change again.
-- **Briefs.** Values come from the page the request is about to change, so
+- **Writers and scheduled runs (R3).** Who wrote comes from the verified context only: a
+  person's request is a context the gateway signed for that person, and a person's
+  scheduled run carries either a scheduler-signed `task_context` or a permit-backed
+  `ScheduleRunIdentityV1` (including child escalation/review tasks carrying a fresh
+  owner-permit `ScheduleRunIdentityV1`). Changes by another request, by a person's
+  scheduled run, and by people in the UI count against a request; system upkeep, system
+  schedules without a person, and the request's own tasks never do. The revision check
+  applies to everyone. Checked scheduled runs for a person admit and close their own
+  `change_requests` row, write as `ChangeWriterKind.SCHEDULED` with their verified run id
+  as `request_id`, and are subject to the same conflict rule (rule (b)); a checked
+  scheduled writer without a verified `request_id` is refused fail-closed. For
+  permit-backed `schedules.install` calls (which carry no `task_context`, so the permit
+  does not carry `schedule_run.context_id`), `ScheduleOperations._resolve_permit_run_request_id`
+  (`team_services/schedules.py`) gathers the sender's active task ids from worker
+  occurrences (`unfinished_occurrences`), in-process lead runtime snapshots
+  (`local_scheduled_run_task_ids`), and `schedule_run` custody rows and maps them through
+  `ChangeCaseStore.find_request_id_for_root_task` to the run's admitted `request_id`. If
+  there is not exactly one admitted match, the install is refused with `request_closed`
+  (`event=team_schedule_install_permit_run_unresolved`), except when
+  `agent.request_conflict_checks` is disabled, in which case it falls back to an
+  unchecked scheduled writer (`event=team_schedule_install_permit_checks_disabled`).
+- **Seen changes and single-use `use_change`.** The ledger records the names of the fields
+  each change set, never their values. After the brief, the store saves how far the
+  request has seen (`change_reviews`, in a transaction of its own, because the refused one
+  rolled back) and its case (`change_cases`, including `version_shown` and
+  `planned_digest`). Each newly shown ledger position has a distinct case, even for
+  the same request and record; concurrent retries share its deterministic id and count
+  only once. The request may then save fields those changes did not set. A change that
+  sets one of them, or archives/deletes the record, is refused with
+  `needs_person_decision`: the person decides which to keep. When the person approves
+  `use_change`, the approval is single-use and bound to both `version_shown` and
+  `planned_digest`: `check_change` consumes it once (`used_at_utc`) inside the
+  matching write transaction, rejects stale versions or altered planned values without
+  consuming it, and refuses a second write. Pausing or disabling a schedule never waits
+  for a change review. A later change shows a new brief. If a review cannot be saved, the
+  store logs `event=<store>_ledger_review_failed` and the request is shown the same change
+  again.
+- **Turn-start changed-record context line (R1d).** At the start of each model turn
+  (`custom_agents/context_engine/default.py`), if another writer changed any record the
+  request had previously touched since the last turn, `render_changed_records_line`
+  (`custom_agents/changed_records_context.py`) injects one short value-free line naming
+  the changed record kinds, labels, and writers, and advances `noticed_position` in
+  `change_reviews` once the invocation succeeds so each change is surfaced once.
+- **Change reviews over Protocol 1 (R2/R3).** When a write is refused with
+  `change_conflict` or `needs_person_decision`, the task holder calls
+  `ask_about_change(case_id, question)` (`custom_tools/providers/change_review.py`,
+  `fn:change_review`). It sends a signed Protocol 1 `access.request`
+  (`what.type='change_review'`) to `team_services` and pauses the task with a local
+  interrupt (`CHANGE_REVIEW_INTERRUPT_KIND`, `custom_agents/change_review_runtime.py`).
+  `TeamChangeReviewService` (`team_services/change_reviews.py`) stores the redacted brief
+  JSON in `OBJ_UA1_BLOBS`, enforces strict person-only authority (administrators, team
+  leads, and other members are refused with `not_the_decider`), emits
+  `access.review` (`open`, `decided`, `closed`, `refused`) and `access.decision`
+  (`waiting`, `change_decided`, `change_not_decided`, `withdrawn`, `refused`), invokes
+  `TeamTaskStopper.stop_root_tree` when the person chooses `stop_request`, caps scheduled
+  review expiry via `schedule_aware_expiry(schedule_store)` at
+  `min(now + 2 days, schedule.next_fire_at)`, and sweeps expired reviews periodically.
+  `GatewayAccessInbox` (`assistant_gateway/access_inbox.py`) lists open change reviews
+  strictly for the owning person (never administrators), works regardless of whether Cedar
+  authorization is enabled, announces each review once in Web Chat, Telegram, or Discord
+  when a delivery reference is present (or keeps it Inbox-only for scheduled runs without
+  a delivery reference), and withdraws open reviews (sending `access.resolved` with
+  `choice='withdrawn_by_message'`, recorded and delivered as `by='person_message'`) when
+  the person sends a new message in that conversation thread (including during
+  `tasks.steer`). The gateway reads/claims `change_cases` locally for Inbox listing and
+  single-announcement coordination while `team_services/change_reviews.py` owns all
+  authoritative state transitions and wire decisions. After restarts or lost notices,
+  `resume_decided_change_reviews` rebinds open reviews and resumes decided waits from the
+  persisted case record with the same deterministic directive as live delivery.
+- **Briefs.** Values come from the record the request is about to change, so
   its person may read them; anything that looks like a credential or an
   identity number is hidden, and each value is cut to 1,000 characters.
   Another person's writer is named only as "another team member".
-- **Escalation.** After three conflicts on one page within an hour, every
-  request's change to it is refused with `needs_person_decision` until the
-  hour has passed. Repeated conflicts in a single request count too.
-- **Creates and notes.** Creating a page and adding a note overwrite
+- **Escalation.** After three conflicts (`opened_by='conflict'`) on one record within an
+  hour, every request's change to it is refused with `needs_person_decision` until the
+  hour has passed or a person decision (`kept`, `used`, or `stopped`; never `withdrawn`
+  or `expired`) lifts escalation for earlier conflicts. Repeated conflicts in a single
+  request count too.
+- **Creates and notes.** Creating a record and adding a note overwrite
   nothing, so they are recorded and never refused by this rule.
 - **Closed requests.** A request that was stopped or has ended changes
   nothing (`request_closed`). This covers a worker still running after its
@@ -5167,6 +5231,11 @@ and `custom_messages.wire.topology.edge_allowed`) guard every message at:
 disallowed edges with durable `delivery.refused(reason='edge_not_allowed')` while
 preserving `fixed_rules` (direct `schedule_run`/`system_work` output to person,
 `task.probe` on `down`, and `access.request` to `team_services`).
+On release 0.10, `team_services/custody.py` also requires an authenticated lead
+session (`lead_host` certificate plus `session_role == "lead"`) for every
+agent-replying `task.request` copy on `work.team` so colocated workers on a lead
+host match remote workers and worker-originated delegations are refused under
+every topology (peer-delegation custody is not enabled).
 Every prompt renderer replaces self-claimed `from_agent_name` with a code-built
 `Verified Sender:` line derived from thread records, verified issuer roles,
 `TeamViewReader` roster, or verified people directory, and wraps all untrusted
@@ -9488,7 +9557,28 @@ frames, and adds zero-turn fixed-message reminders:
   `forward_result_to_person` / `forward_progress_to_person` forwards directly to the root
   request's gateway edge and emits `ledger.fact(decision_ahead_used)` to the lead (never
   duplicating edge-replying `schedule_run` frames, and clearing `decisions_ahead` on worker job
-  runs).
+  runs). To prevent double-answer races across >6s `team_services` outages:
+  (1) `team_services_task_custody` (`storage/team_custody_repository.py`) retains
+  `holder_agent_id` when `decisions_ahead` closes the root row (`decision_ahead_forwarded_at` /
+  `decision_ahead_result_forwarded`) and accepts a matching late lead `completed`/`partial` root
+  `task.result` copy idempotently without creating former-holder or late-work rows;
+  (2) the lead (`custom_agents/protocol1_work.py::_root_already_forwarded_by_decision_ahead`)
+  consults both durable root custody state and its paged `WorkLedger` (`decision_ahead_used`
+  facts) before publishing a root `task.result`; and
+  (3) the gateway (`gateway_requests` in `storage/gateway_state_repository.py` and
+  `assistant_gateway/protocol1_work.py`) persists the atomic `answered_message_id` /
+  `answered_at` single-answer claim via `claim_request_terminal_result` (serialized via SQLite
+  `BEGIN IMMEDIATE` and a per-task PostgreSQL `pg_advisory_xact_lock`, idempotent for the
+  winning `message_id` and refusing late non-winning messages) so at most one terminal answer is
+  delivered to the person across restarts or concurrent deliveries.
+- **Bounded post-rotation grace on idempotent session RPCs (`custom_transport.protocol1.live`, `custom_agents.agent_host`):**
+  When operator-mode NATS credential rotation (`rotate_credentials`) reconnects the client socket
+  in place, `MessageHost._notify_credential_change` calls `LiveHost.notify_connection_rotated()`.
+  Only idempotent session RPCs (`sessions.open`, `sessions.close`, `sessions.renew` via
+  `AgentProcessHost._request`) opt into `SESSION_RPC_POST_ROTATION_GRACE_SECONDS` (1.0 s) so a
+  core-NATS reply dropped during reconnect retries promptly with the same `request_id` instead of
+  stalling for the full 30 s kind expiry, while non-idempotent or slow host/gateway RPCs keep
+  their normal expiry window.
 - **Wire `access.request`, `access.review`, `access.resolved`, `access.decision`, and `access.withdraw`:**
   Agents submit access requests over signed protocol 1 `access.request` frames to `work.team`
   (`AgentProtocol1WorkBridge.send_access_request` / `custom_tools.providers.access`, with
@@ -9588,3 +9678,80 @@ frames, and adds zero-turn fixed-message reminders:
   `tests/test_phase4_lead_steering_controls_and_context.py`,
   `tests/test_phase4_lead_steering_turn_and_intent.py` (A4), and
   `tests/test_live_phase4_step5_intent_steering.py` (A5, live operator-mode NATS 2.15.3).
+
+### Phase 4 Step 6: Cut-Off Work (11A.10, A5, B3)
+
+- **Waiting-rule settings & transfer (`runtime_settings`, `team_transfer.settings` v28, `assistant_gateway`, `custom_agents.strands_agent`, `custom_agents.strands_team`):**
+  Three bounded team cut-off rules are configured per team (and transferred in `SettingsSection`
+  version 28, forwarded onto `UniversalAgent`): `unreachable_overdue_seconds` (default 86400s = 24h,
+  capped at 604800s = 7d per Decision 45), `checkpoint_interval_seconds` (default 300s = 5m,
+  range 5–300s per Decision 63's `<= 5m` bound), and `cutoff_deadline_action` (default
+  `"partial_result"`, enum `"partial_result" | "continue" | "stop"`).
+- **Factual requester stand-ins & `Your Work` digest (`custom_agents.work_ledger`, `custom_agents.work_ledger_digest`, `custom_agents.subtask_watchdog_runtime`):**
+  Requester subtask stand-ins derive factual status from `UA1_TEAM_VIEW_<team>` / host liveness
+  (requiring `last_host_record_at` to be older than 30s before treating a host as cut off),
+  `task.progress`, `expected_offline_until`, and the team waiting rule via one shared rule
+  (`derive_standin_state`): `active`, `quiet`, `unreachable` (with `unreachable_since`),
+  `offline_as_expected`, `overdue`, `resolved`, `superseded`, and `abandoned` (past 7 days with
+  notice). `Your Work` renders stand-ins, latest checkpoint/progress, assumptions (including
+  `[rework]` markers), pending steering, and pending late-work items (`decide_late_work` in
+  `fn:custody`); `evaluate_subtask_standins` wakes the lead only when a decision is needed
+  (dependency, person query, overdue waiting rule, or 7-day abandonment) via
+  `wake_parent_for_decision`.
+- **Holder pending reports, Decision 51 outward-action guard, checkpoints, and deadline handling (`custom_agents.pending_report_runtime`, `custom_agents.worker_steering_hold`, `custom_agents.code_access`, `custom_tools.providers.work_ledger`):**
+  `PendingReportRuntime` persists owed outputs, outbox depth, declared assumptions with
+  dependent rework markers (`record_task_assumption` in `fn:work_ledger`), Decision 51 held
+  outward actions once a cut-off host's custody window expires (enforced BEFORE
+  `AccessDecisionHook` so one-time grants stay unspent, with shell/Python sandbox network
+  disabled in broker mode and held in OpenShell mode while the window is expired, and never-sent
+  held actions dropped on `custody.moved` so at most one outward effect occurs), post-access
+  durable in-flight outward markers (with deterministic `action_id` normalization) that reconcile
+  to `outcome_unknown` across host crashes without eviction, content-addressed `UA1_BLOBS`
+  running checkpoints with coalesced periodic `task.progress` emissions
+  (`<= checkpoint_interval_seconds`), and cut-off deadline execution (`partial_result`,
+  `continue`, or `stop`) through `stop_task_execution` + `send_prepared_task_result` with
+  per-task error isolation.
+- **Late-work storage, `custody.decide`, and lead controls (`storage.team_late_work_sql`, `storage.team_custody_repository`, `team_services.custody`, `team_services.custody_operations`, `custom_agents.protocol1_late_work`, `custom_tools.providers.custody`):**
+  Two durable SQLite/PostgreSQL tables (`team_services_task_former_holders` and
+  `team_services_late_work`, with `FOR UPDATE`, strict `#1 -> #2 -> #3` lock order, and separate
+  short retention transactions) track every displaced holder and store late `task.result` frames
+  keyed by primary `message_id` without discarding or auto-adopting, atomically queueing
+  `custody.moved` (carrying the former holder's displaced `custody_token`) to the former holder
+  and `ledger.fact(late_work)` to the requester while keeping strict `delivery.refused(not_holder)`
+  for unrelated non-holders (A5), `task_closed` on already-terminal tasks, and suppressing benign
+  `cancelled` acks from displaced holders. Late `task.report` frames from a former holder are
+  recorded only on the requester's `WorkLedger` stand-in (`adoptable=False`, informational only)
+  and are never inserted into `team_services_late_work`. `CustodyOperations` handles
+  `custody.decide(adopt_late_work)` (advancing `custody_token`, always queueing
+  `custody.moved(adopted_elsewhere)` to a displaced claimed holder while `stop_current` gates
+  `task.stop`, and emitting `team_services`' single durable signed `task.result` carrying the
+  full adopted answer, assumptions, `intent_version`, `steering_seen`, and `coordination` to
+  either edge or agent requesters) and `custody.decide(reassign)` with `from_checkpoint`
+  persisted on custody and delivered to the taking-over worker via a signed `task.steer(guidance)`
+  attachment (recorded onto the worker's `WorkLedger.checkpoint_ref` without wire contract
+  changes) and `custody_window_open` enforcement (overridable only by an authorized gateway
+  command carrying `warning_shown="both_holders_may_act"`). TeamLead controls
+  `reassign_subtask_custody` and `decide_late_work` live in `fn:custody` using short `S<n>` labels.
+- **Reconnect control-queue ordering & 7-day boundaries (`custom_agents.protocol1_reconnect_barrier`, `custom_transport.protocol1.durable_receiver`, `custom_transport.nats_adapter`, `custom_agents.agent_host`):**
+  `ReconnectControlBarrier` observes the existing continuous `control~<agent>`
+  `Protocol1DurableReceiver` (no second consumer), reads its arm-time target strictly from
+  `CONSUMER.INFO` (`consumer_watermark`, marshaled onto the host JetStream loop when awaited from
+  an agent runtime loop, because agent hosts are intentionally not granted `STREAM.MSG.GET` on
+  partition streams), arms on every unplanned NATS reconnect (including renewal reconnects
+  following an unplanned disconnect), blocks `BeforeModelCallEvent` (order `-175.0`, ahead of
+  `WorkerSteeringHoldPlugin` at `-150.0`) and `AgentProtocol1WorkBridge._check_inbox_ready` /
+  `_check_pool_ready` until every control frame queued at arm time has completed at least one
+  handler attempt cleanly (`in_flight == 0` and `last_completed_stream_seq >= target_seq`,
+  advancing only on ack, duplicate, permanent set-aside, `DeliveryRefused`, or `DeferDelivery` —
+  never on `PAUSE_PULL`, `NAK_DELAY`, unexpected exceptions, or cancellation — so deferred
+  control frames leaving `num_ack_pending > 0` never deadlock with the inbox gate while transient
+  errors cannot release the barrier early), wakes all concurrent cross-loop waiters via
+  `call_soon_threadsafe`, and keeps admissions blocked on timeout without repeating full waits on
+  later model calls. Late arrivals past 7 days are set aside with notice using the same
+  `derive_standin_state` abandonment rule; rapid re-claims within 60s use fresh `claim_id`s
+  advancing `custody_token` (B3).
+- **Verification:** `tests/test_phase4_cutoff_standins_and_settings.py` (A1),
+  `tests/test_phase4_pending_report_and_checkpoints.py` (A2),
+  `tests/test_phase4_late_work_and_custody_decide.py` (A3),
+  `tests/test_phase4_cutoff_scenarios.py` (A4, reconnect barrier + all 13 scenarios of 11A.10),
+  and `tests/test_live_phase4_step6_cut_off_work.py` (A5, live operator-mode NATS 2.15.3 + A5/B3).

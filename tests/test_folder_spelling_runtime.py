@@ -91,9 +91,20 @@ def _make_agent(
     agent_type: str = "WebResearchAgent",
     task_id: str = "task-1",
 ) -> SimpleNamespace:
+    from datetime import datetime, timezone
+    from storage.change_ledger import ChangeRequestStore
+
     context = signed_task_token(person, team_id=TEAM, roles=roles)
     meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=person, task_context=context))
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}})
+    if person and context is not None:
+        ChangeRequestStore(storage).open(
+            team_id=TEAM,
+            request_id=context.bound_to.request_id,
+            person_id=person,
+            now=datetime.now(timezone.utc),
+            root_task_id=task_id,
+        )
     task_manager = SimpleNamespace(
         current_task_id=task_id,
         get_task_info=lambda _tid: SimpleNamespace(meta=meta),

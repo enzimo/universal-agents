@@ -216,8 +216,9 @@ async def test_abandoned_placements_release_capacity_but_handovers_stay(broker, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("saved_owner", ["this_agent", "gone_agent"])
-async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(broker, tmp_path, saved_owner):  # noqa: F811
+async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(tmp_path, saved_owner):
     from custom_agents.strands_agent import UniversalAgent
+    from tests.operator_nats_support import operator_nats_installation
 
     db = str(tmp_path / "tasks.db")
     old = TaskManager(db_path=db)
@@ -229,60 +230,60 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(b
     layout = InstanceLayout.at(tmp_path / "instance")
     profile = startup_agent_host_profile(TEAM, "agent-starting", "Researcher")
     process = AgentProcessHost(layout, profile, TEAM, drain_poll_seconds=0.02)
-    stop = asyncio.Event()
     configure_process_host(process)
-    with patch("custom_agents.strands_agent.Agent", return_value=MagicMock()), patch(
-        "custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()
-    ), patch("custom_agents.strands_agent.schedule_pending_work"):
-        agent = UniversalAgent(id="this_agent", name="Starting agent", team_id=TEAM,
-                               named_agent_type="Researcher", nats_servers=[broker],
-                               task_manager=TaskManager(db_path=db), workspace_dir=str(tmp_path),
-                               instance_root=str(tmp_path), memory_graph_enabled=False,
-                               activity_collector_base_url=None, tools=[])
-        adapter = agent._ensure_nats_transport_adapter()
-        await adapter.connect()
-        recover = agent._recover_runtime_after_restart
-        startup_paused, release = asyncio.Event(), asyncio.Event()
+    try:
+        async with operator_nats_installation(
+            tmp_path / "op_nats",
+            layout,
+            TEAM,
+            (team_services_profile(TEAM), profile),
+        ) as cluster, AsyncExitStack() as stack:
+            await cluster.start_team_services(stack)
+            with patch("custom_agents.strands_agent.Agent", return_value=MagicMock()), patch(
+                "custom_agents.strands_agent.UniversalAgent._configure_model", return_value=MagicMock()
+            ), patch("custom_agents.strands_agent.schedule_pending_work"):
+                agent = UniversalAgent(id="this_agent", name="Starting agent", team_id=TEAM,
+                                       named_agent_type="Researcher", nats_servers=[cluster.nats_url],
+                                       task_manager=TaskManager(db_path=db), workspace_dir=str(tmp_path),
+                                       instance_root=str(tmp_path), memory_graph_enabled=False,
+                                       activity_collector_base_url=None, tools=[])
+                recover = agent._recover_runtime_after_restart
+                startup_paused, release = asyncio.Event(), asyncio.Event()
 
-        async def delayed_recovery():
-            startup_paused.set()
-            await release.wait()
-            return await recover()
+                async def delayed_recovery():
+                    startup_paused.set()
+                    await release.wait()
+                    return await recover()
 
-        object.__setattr__(agent, "_recover_runtime_after_restart", delayed_recovery)
-        async with AsyncExitStack() as stack:
-            await installation(stack, broker, layout, team_services_profile(TEAM), profile)
-            services = MessageHost(layout, team_services_profile(TEAM), await connect(stack, broker, TEAM_SERVICES_RUNTIME))
-            serving = asyncio.create_task(serve_team(services, TEAM, stop, credentials_enforced=False))
-            running = asyncio.create_task(agent.connect())
-            try:
-                await asyncio.wait_for(startup_paused.wait(), 20)
-                await _until(lambda: _has_session(process, agent.id), timeout=20)
-                process.host.learned_other_contract("2" * 64, "startup-regression")
-                await _until(lambda: getattr(agent, "_contract_drain", None) is not None)
-                await asyncio.sleep(process.drain_poll_seconds * 3)
-                assert agent.id in process.agents and not process._draining.done()
-                release.set()
-                await _until(lambda: agent._worker_ready, timeout=20)
-                if saved_owner == agent.id:
-                    assert agent.task_manager.get_task_info("saved_task") is not None
-                    assert _has_session(process, agent.id)
-                    agent.task_manager.update_main_task_state("saved_task", ProgressState.COMPLETED,
-                                                              datetime.now(timezone.utc).isoformat())
-                else:
-                    assert agent.task_manager.get_task_info("saved_task") is None
-                    snapshots = agent.task_manager.runtime_state_store.peek_task_runtime_by_role(TEAM, "Researcher")
-                    assert any(row.owner_agent_id == saved_owner for row in snapshots)
-                await _until(lambda: process._draining.done(), timeout=20)
-                assert process.host.state == "drained" and agent.id not in process.agents
-            finally:
-                release.set()
-                running.cancel()
-                await asyncio.gather(running, return_exceptions=True)
-                await process.stop()
-                configure_process_host(None)
-                stop.set()
-                await asyncio.wait_for(serving, 10)
+                object.__setattr__(agent, "_recover_runtime_after_restart", delayed_recovery)
+                running = asyncio.create_task(agent.connect())
+                try:
+                    await asyncio.wait_for(startup_paused.wait(), 20)
+                    await _until(lambda: _has_session(process, agent.id), timeout=20)
+                    process.host.learned_other_contract("2" * 64, "startup-regression")
+                    await _until(lambda: getattr(agent, "_contract_drain", None) is not None)
+                    await asyncio.sleep(process.drain_poll_seconds * 3)
+                    assert agent.id in process.agents and not process._draining.done()
+                    release.set()
+                    await _until(lambda: agent._worker_ready, timeout=20)
+                    if saved_owner == agent.id:
+                        assert agent.task_manager.get_task_info("saved_task") is not None
+                        assert _has_session(process, agent.id)
+                        agent.task_manager.update_main_task_state("saved_task", ProgressState.COMPLETED,
+                                                                  datetime.now(timezone.utc).isoformat())
+                    else:
+                        assert agent.task_manager.get_task_info("saved_task") is None
+                        snapshots = agent.task_manager.runtime_state_store.peek_task_runtime_by_role(TEAM, "Researcher")
+                        assert any(row.owner_agent_id == saved_owner for row in snapshots)
+                    await _until(lambda: process._draining.done(), timeout=20)
+                    assert process.host.state == "drained" and agent.id not in process.agents
+                finally:
+                    release.set()
+                    running.cancel()
+                    await asyncio.gather(running, return_exceptions=True)
+                    await process.stop()
+    finally:
+        configure_process_host(None)
 
 
 @pytest.mark.asyncio

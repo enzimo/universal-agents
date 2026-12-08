@@ -358,6 +358,10 @@ class Protocol1DurableReceiver:
         self._refresh_task: Optional[asyncio.Task[None]] = None
         self._last_refresh_trigger: float = 0.0
         self._verified_in_flight: dict[int, VerifiedFrame] = {}
+        self._in_flight_count: int = 0
+        self._last_completed_stream_seq: int = 0
+        self._delivery_observers: list[Callable[[int, int], None]] = []
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop = asyncio.Event()
         self._runner = PullRunner(
             name=spec.name,
@@ -383,6 +387,62 @@ class Protocol1DurableReceiver:
     @property
     def hold_tracker(self) -> DeadLetterHoldTracker:
         return self._hold_tracker
+
+    @property
+    def in_flight_count(self) -> int:
+        """Number of pulled deliveries currently executing inside ``_handle_message`` (C02)."""
+
+        return self._in_flight_count
+
+    @property
+    def last_completed_stream_seq(self) -> int:
+        """Highest JetStream stream sequence whose handler finished on this receiver (C02)."""
+
+        return self._last_completed_stream_seq
+
+    def add_delivery_observer(self, observer: Callable[[int, int], None]) -> None:
+        """Register a lightweight callback invoked with ``(in_flight_count, last_completed_stream_seq)``."""
+
+        if observer not in self._delivery_observers:
+            self._delivery_observers.append(observer)
+
+    def remove_delivery_observer(self, observer: Callable[[int, int], None]) -> None:
+        """Remove a previously registered delivery observer."""
+
+        with contextlib.suppress(ValueError):
+            self._delivery_observers.remove(observer)
+
+    def _notify_delivery_observers(self) -> None:
+        for observer in tuple(self._delivery_observers):
+            with contextlib.suppress(Exception):
+                observer(self._in_flight_count, self._last_completed_stream_seq)
+
+    async def _consumer_watermark_on_own_loop(self) -> tuple[int, int, int]:
+        info = await self._js.consumer_info(self.spec.stream, self.spec.consumer)
+        num_pending = max(0, int(getattr(info, "num_pending", 0) or 0))
+        num_ack_pending = max(0, int(getattr(info, "num_ack_pending", 0) or 0))
+        delivered = getattr(info, "delivered", None)
+        delivered_stream_seq = max(0, int(getattr(delivered, "stream_seq", 0) or 0))
+        return num_pending, num_ack_pending, delivered_stream_seq
+
+    async def consumer_watermark(self) -> tuple[int, int, int]:
+        """Query ``(num_pending, num_ack_pending, delivered_stream_seq)`` from JetStream without pulling (C02).
+
+        Marshals automatically onto the receiver's own JetStream event loop when called from another
+        thread/loop (for example, an agent runtime loop calling ``ReconnectControlBarrier`` while the
+        receiver runs on ``AgentProcessHost.loop``).
+        """
+
+        target_loop = self._loop
+        if target_loop is not None and not target_loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not target_loop:
+                fut = asyncio.run_coroutine_threadsafe(self._consumer_watermark_on_own_loop(), target_loop)
+                return await asyncio.wrap_future(fut)
+        return await self._consumer_watermark_on_own_loop()
 
     def _is_stopping_or_closing(self) -> bool:
         return self._stop.is_set() or bool(self._is_closing())
@@ -463,6 +523,8 @@ class Protocol1DurableReceiver:
     async def start(self) -> None:
         """Bind to the authority-owned consumer (never creates it) and start pulling."""
 
+        with contextlib.suppress(RuntimeError):
+            self._loop = asyncio.get_running_loop()
         self._stop.clear()
         await self._runner.start()
         if self._on_started is not None:
@@ -555,13 +617,36 @@ class Protocol1DurableReceiver:
     async def _handle_message(self, message: Any) -> None:
         msg_key = id(message)
         self._verified_in_flight.pop(msg_key, None)
+        self._in_flight_count += 1
+        self._notify_delivery_observers()
+        stream_seq = 0
+        with contextlib.suppress(Exception):
+            meta = getattr(message, "metadata", None)
+            seq_obj = getattr(meta, "sequence", None)
+            raw_seq = getattr(seq_obj, "stream", None)
+            if isinstance(raw_seq, int) and raw_seq > 0:
+                stream_seq = raw_seq
+        completed = False
+        try:
+            completed = await self._handle_message_body(message, msg_key=msg_key)
+        finally:
+            self._in_flight_count = max(0, self._in_flight_count - 1)
+            # C38: Advance last_completed_stream_seq ONLY on clean ack, duplicate, permanent
+            # set-aside, DeliveryRefused, or DeferDelivery — never on PAUSE_PULL, NAK_DELAY,
+            # unexpected exceptions, or cancellation, so transient failures never release
+            # ReconnectControlBarrier early.
+            if completed and stream_seq > self._last_completed_stream_seq:
+                self._last_completed_stream_seq = stream_seq
+            self._notify_delivery_observers()
+
+    async def _handle_message_body(self, message: Any, *, msg_key: int) -> bool:
         now = self._live.clock()
         stored_at = _stored_at_utc(message, fallback=now)
         raw_bytes = bytes(message.data)
         raw_subject = str(message.subject)
         headers = dict(message.headers or {})
 
-        verified = await self._verify_message(
+        verified, verify_completed = await self._verify_message(
             message,
             raw_bytes=raw_bytes,
             raw_subject=raw_subject,
@@ -570,7 +655,7 @@ class Protocol1DurableReceiver:
             stored_at=stored_at,
         )
         if verified is None:
-            return
+            return verify_completed
 
         # Fast-path: if the exact same frame digest is already committed in the replay ledger,
         # acknowledge without re-running the domain handler.
@@ -590,7 +675,7 @@ class Protocol1DurableReceiver:
                 context="duplicate_fast_path",
                 run_before_send=False,
             )
-            return
+            return True
 
         admission = ReplayAdmission.from_verified(self._receiver_scope, verified, now=now)
         delivery = DurableDelivery(
@@ -604,7 +689,7 @@ class Protocol1DurableReceiver:
             self._verified_in_flight.pop(next(iter(self._verified_in_flight)))
         self._verified_in_flight[msg_key] = verified
         try:
-            await self._dispatch_with_wpi(delivery)
+            return await self._dispatch_with_wpi(delivery)
         except Exception:
             # Keep verified in _verified_in_flight until PullRunner._deliver invokes _on_handler_error,
             # which pops it and checks whether the replay ledger already committed (F26 / C75).
@@ -625,12 +710,12 @@ class Protocol1DurableReceiver:
         headers: dict[str, str],
         now: datetime,
         stored_at: datetime,
-    ) -> Optional[VerifiedFrame]:
+    ) -> tuple[Optional[VerifiedFrame], bool]:
         try:
             signed_subject = signed_subject_of(
                 raw_subject, count=self._live.trust.store.partition_count
             )
-            return await self._live.verify(
+            verified = await self._live.verify(
                 raw_bytes,
                 receiver=self._receiver,
                 arrived_on=signed_subject,
@@ -639,9 +724,10 @@ class Protocol1DurableReceiver:
                 replay=self._replay_lookup,
                 headers=headers,
             )
+            return verified, True
         except FrameRefused as refused:
-            await self._handle_frame_refused(message, raw_bytes=raw_bytes, refused=refused)
-            return None
+            completed = await self._handle_frame_refused(message, raw_bytes=raw_bytes, refused=refused)
+            return None, completed
 
     async def _handle_frame_refused(
         self,
@@ -649,7 +735,7 @@ class Protocol1DurableReceiver:
         *,
         raw_bytes: bytes,
         refused: FrameRefused,
-    ) -> None:
+    ) -> bool:
         action = classify_durable_refusal(
             refused,
             own_installation=self._receiver.installation,
@@ -668,7 +754,7 @@ class Protocol1DurableReceiver:
                 refused.code,
                 self._pause_on_revocations_seconds,
             )
-            return
+            return False
         if action is DurableRefusalAction.NAK_DELAY:
             self._logger.warning(
                 "Peer installation revocations not current; returning message with delay without set-aside. "
@@ -679,7 +765,7 @@ class Protocol1DurableReceiver:
             )
             with contextlib.suppress(Exception):
                 await message.nak(delay=PEER_REVOCATIONS_NAK_DELAY_SECONDS)
-            return
+            return False
 
         reason = _dlq_reason_for_refusal(refused)
         self._logger.warning(
@@ -698,8 +784,9 @@ class Protocol1DurableReceiver:
             stop=self._stop,
             ack_wait_seconds=self.spec.ack_wait_seconds,
         )
+        return True
 
-    async def _dispatch_with_wpi(self, delivery: DurableDelivery) -> None:
+    async def _dispatch_with_wpi(self, delivery: DurableDelivery) -> bool:
         stop_wpi = asyncio.Event()
         wpi_task = asyncio.create_task(self._wpi_heartbeat(delivery.message, stop_wpi))
         try:
@@ -707,17 +794,16 @@ class Protocol1DurableReceiver:
                 status = await self._handler(delivery)
             except DeliveryRefused as refused:
                 await self._handle_delivery_refused(delivery, refused)
-                return
+                return True
             except DeferDelivery as deferred:
                 await self._handle_deferred_delivery(delivery, deferred)
-                return
+                return True
             except FrameRefused as refused:
-                await self._handle_frame_refused(
+                return await self._handle_frame_refused(
                     delivery.message,
                     raw_bytes=bytes(delivery.message.data),
                     refused=refused,
                 )
-                return
         finally:
             stop_wpi.set()
             wpi_task.cancel()
@@ -740,12 +826,11 @@ class Protocol1DurableReceiver:
             )
         if status is ReplayStatus.CONFLICT:
             conflict = FrameRefused("replayed", "replay digest conflict on admission", at="/message_id")
-            await self._handle_frame_refused(
+            return await self._handle_frame_refused(
                 delivery.message,
                 raw_bytes=bytes(delivery.message.data),
                 refused=conflict,
             )
-            return
         if status is ReplayStatus.DUPLICATE:
             self._logger.debug(
                 "Acknowledged duplicate protocol 1 durable frame detected during transactional admission. "
@@ -761,7 +846,7 @@ class Protocol1DurableReceiver:
                 context="transactional_duplicate",
                 run_before_send=False,
             )
-            return
+            return True
         await self._ack_committed_message(
             delivery.message,
             kind=delivery.verified.frame.kind,
@@ -769,6 +854,7 @@ class Protocol1DurableReceiver:
             context="admitted",
             run_before_send=True,
         )
+        return True
 
     async def _wpi_heartbeat(self, message: Any, stop_wpi: asyncio.Event) -> None:
         while not stop_wpi.is_set() and not self._stop.is_set():

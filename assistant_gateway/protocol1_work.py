@@ -1523,6 +1523,35 @@ def _sender_role_flags(verified: VerifiedFrame) -> tuple[bool, bool, bool]:
     return is_lead, is_team_services, is_worker
 
 
+_TERMINAL_RESULT_OUTCOME_STATES = frozenset({"completed", "partial", "failed", "cancelled", "rejected"})
+
+
+class _PerTaskLockRegistry:
+    """Refcounted per-task ``asyncio.Lock`` registry that drops idle entries immediately (C09)."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[asyncio.Lock, int]] = {}
+
+    @contextlib.asynccontextmanager
+    async def lock(self, task_id: str) -> Any:
+        if not task_id:
+            yield
+            return
+        lock_obj, waiters = self._entries.get(task_id, (asyncio.Lock(), 0))
+        self._entries[task_id] = (lock_obj, waiters + 1)
+        try:
+            async with lock_obj:
+                yield
+        finally:
+            current = self._entries.get(task_id)
+            if current is not None:
+                cur_lock, cur_waiters = current
+                if cur_waiters <= 1:
+                    self._entries.pop(task_id, None)
+                else:
+                    self._entries[task_id] = (cur_lock, cur_waiters - 1)
+
+
 class GatewayProtocol1WorkBridge:
     """Own protocol 1 durable ``task.request`` sending and ``edge~<team>~<edge>`` receiving."""
 
@@ -1585,6 +1614,8 @@ class GatewayProtocol1WorkBridge:
         self._admin_notify_no_target_events: deque[AdminNotifyNoTarget] = deque(maxlen=64)
         # Last outbox pending_unsigned_generation cleanly observed empty by flush_pending_unsigned_receipts (C29).
         self._flushed_unsigned_generation: Optional[int] = None
+        # Self-reaping per-task locks serializing terminal task.result dedupe checks (C01, C09).
+        self._task_result_locks = _PerTaskLockRegistry()
 
     def _clear_admin_notify_no_target(self, edge_id: Optional[str] = None) -> None:
         """Remove recorded AdminNotifyNoTarget events once admin targets exist or deliver (C44)."""
@@ -2781,64 +2812,115 @@ class GatewayProtocol1WorkBridge:
         task_id = str(body.get("task_id") or "")
         raw_delivery_ref = body.get("delivery_ref")
         delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
-        if self._delivery_key(delivery) in self._delivered_unrecorded:
-            return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+        async with self._task_result_locks.lock(task_id):
+            if self._delivery_key(delivery) in self._delivered_unrecorded:
+                return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
-        is_lead, is_team_services, _ = _sender_role_flags(verified)
-        request_record = self._requests.get_by_task_id(task_id) if task_id else None
-        if not (is_lead or is_team_services) and request_record is not None:
-            self._logger.warning(
-                "Gateway refused protocol 1 task.result for a gateway-originated request from non-lead sender. "
-                "event=gateway_edge_result_not_holder task_id=%s message_id=%s issuer_runtime=%s issuer_agent=%s",
-                task_id or "-",
-                verified.frame.message_id,
-                verified.frame.issuer.runtime,
-                verified.frame.issuer.agent or "-",
+            is_lead, is_team_services, _ = _sender_role_flags(verified)
+            request_record = self._requests.get_by_task_id(task_id) if task_id else None
+            if not (is_lead or is_team_services) and request_record is not None:
+                self._logger.warning(
+                    "Gateway refused protocol 1 task.result for a gateway-originated request from non-lead sender. "
+                    "event=gateway_edge_result_not_holder task_id=%s message_id=%s issuer_runtime=%s issuer_agent=%s",
+                    task_id or "-",
+                    verified.frame.message_id,
+                    verified.frame.issuer.runtime,
+                    verified.frame.issuer.agent or "-",
+                )
+                raise DeliveryRefused("not_holder", task_id=task_id or None)
+            outcome = body.get("outcome")
+            outcome_state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
+            raw_token = outcome.get("custody_token") if isinstance(outcome, Mapping) else None
+            outcome_token = int(raw_token) if isinstance(raw_token, int) else None
+            view_entry = await self._enforce_team_view_holder(
+                verified=verified,
+                kind="task.result",
+                task_id=task_id or None,
+                known_request_exists=request_record is not None,
+                custody_token=outcome_token,
+                check_token=True,
+                allow_omitted_custody_token=(outcome_state == "rejected"),
             )
-            raise DeliveryRefused("not_holder", task_id=task_id or None)
-        outcome = body.get("outcome")
-        outcome_state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
-        raw_token = outcome.get("custody_token") if isinstance(outcome, Mapping) else None
-        outcome_token = int(raw_token) if isinstance(raw_token, int) else None
-        view_entry = await self._enforce_team_view_holder(
-            verified=verified,
-            kind="task.result",
-            task_id=task_id or None,
-            known_request_exists=request_record is not None,
-            custody_token=outcome_token,
-            check_token=True,
-            allow_omitted_custody_token=(outcome_state == "rejected"),
-        )
-        if self._team_view_active() and not is_team_services and view_entry is None:
-            scheduled_targets_only = True
-        else:
-            scheduled_targets_only = not (is_lead or is_team_services)
+            if self._team_view_active() and not is_team_services and view_entry is None:
+                scheduled_targets_only = True
+            else:
+                scheduled_targets_only = not (is_lead or is_team_services)
 
-        raw_conv = body.get("conversation_id")
-        conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
-        resolved = self._resolve_delivery_or_refuse(
-            kind="task.result",
-            delivery_ref=delivery_ref,
-            task_id=task_id or None,
-            conversation_id=conversation_id,
-            message_id=verified.frame.message_id,
-            scheduled_targets_only=scheduled_targets_only,
-            refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
-        )
-        answer_text_override, staged_artifacts = await self._resolve_result_blobs(
-            body,
-            person_id=resolved.owner_canonical_user_id,
-            task_id=task_id,
-            message_id=verified.frame.message_id,
-        )
-        envelope = decode_task_result_envelope(
-            verified,
-            resolved=resolved,
-            answer_text_override=answer_text_override,
-            attachments=staged_artifacts,
-        )
-        await self._manager_client.handle_response(envelope)
-        return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+            raw_conv = body.get("conversation_id")
+            conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+            resolved = self._resolve_delivery_or_refuse(
+                kind="task.result",
+                delivery_ref=delivery_ref,
+                task_id=task_id or None,
+                conversation_id=conversation_id,
+                message_id=verified.frame.message_id,
+                scheduled_targets_only=scheduled_targets_only,
+                refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
+            )
+            terminal_check_required = (
+                request_record is not None
+                and bool(task_id)
+                and outcome_state in _TERMINAL_RESULT_OUTCOME_STATES
+            )
+            # C13: Fast read-only check before staging blob attachments so a different-message
+            # duplicate for an already-answered root task leaves zero staged files behind.
+            if terminal_check_required:
+                existing_msg_id = await asyncio.to_thread(
+                    self._requests.get_terminal_result_message_id,
+                    active_task_id=task_id,
+                )
+                if existing_msg_id is not None and existing_msg_id != verified.frame.message_id:
+                    self._logger.info(
+                        "Gateway suppressed duplicate terminal protocol 1 task.result for an already-answered root task. "
+                        "event=gateway_edge_duplicate_terminal_result_suppressed task_id=%s message_id=%s "
+                        "answered_message_id=%s outcome_state=%s",
+                        task_id,
+                        verified.frame.message_id,
+                        existing_msg_id,
+                        outcome_state,
+                    )
+                    self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+                    return ReplayStatus.DUPLICATE
+            answer_text_override, staged_artifacts = await self._resolve_result_blobs(
+                body,
+                person_id=resolved.owner_canonical_user_id,
+                task_id=task_id,
+                message_id=verified.frame.message_id,
+            )
+            # C01/C13/C16: Atomically claim the one durable terminal task.result marker for this
+            # root task before handing the envelope to manager_client (never reusing status/run_state,
+            # which other flows overwrite). Claiming with the same message_id is idempotent so a
+            # failed handle_response or crash before _record_delivered_replay retries on JetStream
+            # redelivery without losing the answer (at worst re-rendering once if a crash occurs after
+            # display and before replay recording), while any different-message terminal result is
+            # always suppressed across >6s team_services outages or restarts.
+            if terminal_check_required:
+                claimed, existing_msg_id = await asyncio.to_thread(
+                    self._requests.claim_terminal_result_delivery,
+                    active_task_id=task_id,
+                    message_id=verified.frame.message_id,
+                    answered_at=format_timestamp(self._clock()),
+                )
+                if not claimed:
+                    self._logger.info(
+                        "Gateway suppressed duplicate terminal protocol 1 task.result for an already-answered root task. "
+                        "event=gateway_edge_duplicate_terminal_result_suppressed task_id=%s message_id=%s "
+                        "answered_message_id=%s outcome_state=%s",
+                        task_id,
+                        verified.frame.message_id,
+                        existing_msg_id or "-",
+                        outcome_state,
+                    )
+                    self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
+                    return ReplayStatus.DUPLICATE
+            envelope = decode_task_result_envelope(
+                verified,
+                resolved=resolved,
+                answer_text_override=answer_text_override,
+                attachments=staged_artifacts,
+            )
+            await self._manager_client.handle_response(envelope)
+            return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
     def _active_root_task_id_for_question(
         self,

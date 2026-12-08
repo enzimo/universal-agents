@@ -271,6 +271,8 @@ class DecodedAccessDecision:
     sender_runtime: str
     sender_is_team_services: bool
     expires_at_frame: datetime
+    choice: Optional[str] = None
+    seen_version: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -501,6 +503,8 @@ def decode_access_decision(verified: VerifiedFrame) -> DecodedAccessDecision:
         sender_runtime=sender_runtime,
         sender_is_team_services=is_ts,
         expires_at_frame=expires_at_frame,
+        choice=_opt_str(status.get("choice")),
+        seen_version=_opt_str(status.get("seen_version")),
     )
 
 
@@ -1569,10 +1573,16 @@ async def apply_protocol1_task_steer(
             clear_all_if_unspecified=clear_all_if_unspecified,
         )
 
-    allow_without_mid_turn = is_subtask and (
-        has_matching_hold
-        or decoded.person_steering_id is not None
-        or decoded.guidance_source in SESSION_GUIDANCE_SOURCES
+    is_reassignment_checkpoint_steer = bool(
+        decoded.sender_is_team_services and decoded.steer_id.startswith("reassign_cp_")
+    )
+    allow_without_mid_turn = is_reassignment_checkpoint_steer or (
+        is_subtask
+        and (
+            has_matching_hold
+            or decoded.person_steering_id is not None
+            or decoded.guidance_source in SESSION_GUIDANCE_SOURCES
+        )
     )
     if not mid_turn_steering_enabled(agent) and not allow_without_mid_turn:
         if _clear_matching_hold():
@@ -1637,6 +1647,63 @@ async def apply_protocol1_task_steer(
         pending_map = {}
         agent._pending_proactive_task_steering = pending_map
     pending_map.setdefault(task_id, []).append(steering)
+    # Record any reassignment checkpoint blob_ref in WorkLedger so Your Work and resume context
+    # expose the prior holder's checkpoint for fetching from UA1_BLOBS.
+    if is_reassignment_checkpoint_steer and decoded.attachments:
+        try:
+            from custom_agents.pending_report_runtime import get_pending_report_runtime
+
+            cp_runtime = get_pending_report_runtime(agent)
+            if cp_runtime is not None:
+                for raw_att in decoded.attachments:
+                    if not isinstance(raw_att, Mapping):
+                        continue
+                    att_id = str(raw_att.get("attachment_id") or "").strip()
+                    blob = raw_att.get("blob")
+                    if att_id.startswith("checkpoint_resume_") and isinstance(blob, Mapping):
+                        if cp_runtime.ledger.get_task(task_id) is None:
+                            cp_runtime.ledger.register_task(
+                                task_id=task_id,
+                                root_task_id=getattr(task_info, "root_task_id", None) or task_id,
+                                parent_task_id=getattr(task_info.task, "parent_task_id", None),
+                                durable=True,
+                            )
+                        cp_label = str(blob.get("name") or str(blob.get("sha256") or "")[:12]).strip()
+                        cp_runtime.record_checkpoint_ref(
+                            task_id,
+                            checkpoint_ref=dict(blob),
+                            summary=f"Resuming from reassignment checkpoint ({cp_label})",
+                        )
+                        break
+        except Exception:  # noqa: BLE001 - steering delivery must still finish cleanly
+            logger.warning(
+                "Failed to persist reassignment checkpoint_ref into WorkLedger; continuing steer delivery. "
+                "event=reassignment_checkpoint_ledger_record_failed agent_id=%s task_id=%s steer_id=%s",
+                getattr(agent, "id", "-"),
+                task_id,
+                decoded.steer_id,
+                exc_info=True,
+            )
+    # C23 + C30: Mark any declared assumptions referenced by this guidance for dependent rework.
+    # Best-effort so a transient storage error never aborts hold release or steering_seen confirmation.
+    try:
+        from custom_agents.pending_report_runtime import mark_steering_corrected_assumptions
+
+        mark_steering_corrected_assumptions(
+            agent,
+            task_id=task_id,
+            guidance_text=text,
+            steer_id=decoded.steer_id,
+        )
+    except Exception:  # noqa: BLE001 - steering delivery must still finish cleanly
+        logger.warning(
+            "Failed to mark referenced assumptions for rework during task.steer; continuing steer delivery. "
+            "event=steering_assumption_rework_mark_failed agent_id=%s task_id=%s steer_id=%s",
+            getattr(agent, "id", "-"),
+            task_id,
+            decoded.steer_id,
+            exc_info=True,
+        )
     # F1: Clear the matching hold and wake safe-point waiters ONLY AFTER attachments,
     # history, and pending_map are durably in place so the resumed worker reads guidance.
     _clear_matching_hold()
@@ -1955,6 +2022,10 @@ class Protocol1ControlCoordinator:
                         if coordinator is not None:
                             coordinator.record_unconfirmed_stop(
                                 decoded.task_id,
+                                task=task_info.task,
+                                header=task_info.header,
+                                meta=task_info.meta,
+                                reason=reason,
                                 reply_target=reply_target,
                                 reply_id=reply_id,
                                 sequence=info_seq if info_seq > 0 else None,
@@ -1978,6 +2049,20 @@ class Protocol1ControlCoordinator:
                                 agent_id=self._agent_id,
                                 logger=self._logger,
                             )
+                            if sent:
+                                if coordinator is not None:
+                                    coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
+                                from custom_agents.task_terminalization_runtime import (
+                                    mark_requester_notified_best_effort,
+                                )
+
+                                await mark_requester_notified_best_effort(
+                                    agent,
+                                    agent.task_manager,
+                                    decoded.task_id,
+                                    finish_archive=True,
+                                    clear_awaiting_custody=True,
+                                )
                         self.record_task_stopped(decoded.task_id, response_sent=sent)
                         return "stopped_unconfirmed"
 
@@ -2179,18 +2264,6 @@ class Protocol1ControlCoordinator:
             )
             if decoded.state == "waiting":
                 return "waiting_noop"
-            if decoded.state in PHASE4_CHANGE_DECISION_STATES:
-                self._logger.warning(
-                    "Ignored Phase 4 change-review access.decision state on Step 9. "
-                    "event=holder_access_decision_unsupported_phase4_state team_id=%s task_id=%s "
-                    "request_id=%s state=%s agent_id=%s",
-                    team_id,
-                    decoded.task_id,
-                    decoded.request_id,
-                    decoded.state,
-                    self._agent_id,
-                )
-                return "unsupported_phase4_state"
 
             manager = getattr(agent, "task_manager", None)
             task_info = (

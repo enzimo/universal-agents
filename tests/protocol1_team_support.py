@@ -20,7 +20,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Iterable
 
-import nats
 from nats.js.errors import NotFoundError
 
 from custom_agents.agent_host import AgentProcessHost, lead_host_profile
@@ -29,25 +28,13 @@ from custom_agents.live_controls import EVENT_HANDLERS, LIVE_CONTROL_HANDLERS
 from custom_agents.relayed_task_controls import RELAYED_HANDLERS
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_transport.protocol1.bucket_reads import list_keys
-from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_runtime import MessageHost
-from docker import message_hosts
-from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from live_nats_client import nats_connect_options, nats_transport_config_from_env
 from runtime_settings.instance_layout import InstanceLayout
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
 
 # Through the tests package, as tests/conftest.py imports it: the recorder state lives in that
 # module object, and a path-based import would load a second copy with none.
 from tests.live_nats_support import require_stream_recorder
-from tests.queue_limits_support import TEST_QUEUE_LIMITS
-
-
-async def _connect(stack: AsyncExitStack, runtime: str):
-    connection = await nats.connect(**nats_connect_options(nats_transport_config_from_env()),
-                                    inbox_prefix=f"_INBOX.{runtime}".encode(), allow_reconnect=False)
-    stack.push_async_callback(connection.close)
-    return connection
 
 
 async def _remove_what_the_team_left(nc, installation: str, team: str) -> None:
@@ -79,34 +66,39 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
                          session_limit: int = 8, enable_work: bool = False,
                          storage_settings: object | None = None) -> AsyncIterator[AgentProcessHost]:
     require_stream_recorder("protocol1_team")
+    from tests.operator_nats_support import operator_nats_installation
+
     layout = InstanceLayout.at(tmp_path / "protocol1")
     lead_profile = lead_host_profile(team_id, agent_types, session_limit)
     services_profile = team_services_profile(team_id)
-    stop = asyncio.Event()
-    async with AsyncExitStack() as stack:
-        hosts = {profile.runtime: message_hosts.expected_host(layout, profile)
-                 for profile in (services_profile, lead_profile)}
-        gateway_profile = None
-        if enable_work:
-            from custom_transport.protocol1.joining import HostProfile
-            from release_version import release_version
+    profiles = [services_profile, lead_profile]
+    edges_by_runtime: dict[str, dict[str, tuple[str, ...]]] = {}
+    gateway_profile = None
+    if enable_work:
+        from custom_transport.protocol1.joining import HostProfile
+        from release_version import release_version
 
-            gateway_profile = HostProfile(
-                "gateway",
-                (team_id,),
-                ("gateway",),
-                software={"name": "universal-agents", "version": release_version()},
-            )
-            hosts[gateway_profile.runtime] = message_hosts.expected_host(
-                layout, gateway_profile, edges={team_id: ("web",)}
-            )
-        installation = message_hosts.prepare_message_host_trust(layout, hosts, partitions=DEFAULT_PARTITION_COUNT)
-        authority = InstallationAuthority(layout, load_authority_keys(layout), load_host_keys(layout, AUTHORITY_RUNTIME),
-                                          partitions=DEFAULT_PARTITION_COUNT, queues=TEST_QUEUE_LIMITS)
-        authority_nc = await _connect(stack, AUTHORITY_RUNTIME)
-        await authority.start(authority_nc, teams=[team_id])
-        placement_task: asyncio.Task | None = None
-        services = MessageHost(layout, services_profile, await _connect(stack, TEAM_SERVICES_RUNTIME))
+        gateway_profile = HostProfile(
+            "gateway",
+            (team_id,),
+            ("gateway",),
+            software={"name": "universal-agents", "version": release_version()},
+        )
+        profiles.append(gateway_profile)
+        edges_by_runtime[gateway_profile.runtime] = {team_id: ("web",)}
+
+    stop = asyncio.Event()
+    async with operator_nats_installation(
+        tmp_path / "op_nats",
+        layout,
+        team_id,
+        profiles,
+        partitions=DEFAULT_PARTITION_COUNT,
+        edges_by_runtime=edges_by_runtime or None,
+    ) as cluster, AsyncExitStack() as stack:
+        services_adapter = cluster.build_adapter(TEAM_SERVICES_RUNTIME, jetstream=True)
+        services = MessageHost(layout, services_profile, None, adapter=services_adapter)
+        stack.push_async_callback(services_adapter.close)
         families = ()
         if enable_work:
             import logging
@@ -125,7 +117,6 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
             from team_services.team_view import TeamViewTaskWriter
             from team_services.work_inbox import TeamWorkInbox
 
-            placement_task = asyncio.create_task(authority.follow_placements(stop))
             ts_storage = storage_settings or resolve_storage_settings(
                 {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "team_services_work.db")}}
             )
@@ -178,7 +169,8 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
             )
             families = (work_inbox.family(),)
             tr = contract_transport()
-            auth_js = authority_nc.jetstream()
+            assert cluster.auth_adapter.nats_connection is not None
+            auth_js = cluster.auth_adapter.nats_connection.jetstream()
             edge_cons = edge_consumer(tr, team_id, "web")
             with contextlib.suppress(Exception):
                 await auth_js.add_consumer(edge_cons.stream, config=ConsumerConfig(**edge_cons.config))
@@ -188,13 +180,24 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
                     with contextlib.suppress(Exception):
                         await auth_js.add_consumer(p_cons.stream, config=ConsumerConfig(**p_cons.config))
 
-        serving = asyncio.create_task(serve_team(services, team_id, stop, families=families, credentials_enforced=False))
+        serving = asyncio.create_task(
+            serve_team(
+                services,
+                team_id,
+                stop,
+                families=families,
+                credential_lifetime_seconds=cluster.credential_lifetime_seconds,
+            )
+        )
+        from tests.test_live_team_services import until_team_services_serve
+
+        await until_team_services_serve(services, serving)
         gateway_host: MessageHost | None = None
         if enable_work and gateway_profile is not None:
-            gateway_host = MessageHost(layout, gateway_profile, await _connect(stack, gateway_profile.runtime))
-            await gateway_host.start(report=False)
+            gateway_host, _gw_adapter = await cluster.start_host(stack, gateway_profile)
         host = AgentProcessHost(layout, lead_profile, team_id, handlers={**RELAYED_HANDLERS, **LIVE_CONTROL_HANDLERS},
                                 event_handlers=dict(EVENT_HANDLERS))
+        host._test_nats_url = cluster.nats_url  # type: ignore[attr-defined]
         if gateway_host is not None:
             host._test_gateway_host = gateway_host  # type: ignore[attr-defined]
         configure_process_host(host)
@@ -205,10 +208,5 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(host.stop(), timeout=10)
             stop.set()
-            if placement_task is not None:
-                placement_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await asyncio.wait_for(placement_task, timeout=10)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(serving, timeout=10)
-            await _remove_what_the_team_left(authority_nc, installation, team_id)

@@ -1036,4 +1036,13 @@ OPERATOR_ONLY_RUNTIME_SETTINGS: dict[str, str] = {
     "agent.steering_hold_margin_seconds": (
         "Team steering hold margin governs held workers' local fallback deadline; only the operator changes it."
     ),
+    "agent.unreachable_overdue_seconds": (
+        "Team waiting rule for marking unreachable delegated work overdue (capped at 7 days); only the operator changes it."
+    ),
+    "agent.checkpoint_interval_seconds": (
+        "Team checkpoint cadence for periodic task.progress checkpoints (<= 5 minutes); only the operator changes it."
+    ),
+    "agent.cutoff_deadline_action": (
+        "Default action a cut-off holder follows when a task deadline expires; only the operator changes it."
+    ),
 }

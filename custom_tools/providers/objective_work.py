@@ -55,6 +55,7 @@ from custom_tools.runtime_context import (
 from id_generation import (
     new_id,
 )
+from storage.change_ledger import ChangeRefused
 
 if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
@@ -467,6 +468,15 @@ def _enable_sessions(
                 resolved_objective_id,
                 exc,
             )
+        if isinstance(exc, ChangeRefused):
+            return failed(
+                {
+                    "error": exc.message,
+                    "error_code": exc.reason.value,
+                    "reason_code": exc.reason.value,
+                    **exc.details,
+                }
+            )
         return failed({"error": str(exc)})
 
 
@@ -698,6 +708,15 @@ def _apply_profile_proposal(
                 agent,
                 policy=policy,
                 previous_policy=previous_policy,
+            )
+        if isinstance(exc, ChangeRefused):
+            return failed(
+                {
+                    "error": exc.message,
+                    "error_code": exc.reason.value,
+                    "reason_code": exc.reason.value,
+                    **exc.details,
+                }
             )
         return failed({"error": str(exc)})
 

@@ -8,11 +8,17 @@ from custom_tools.runtime_context import task_work
 from custom_messages.records.task_results import TaskResultUpdate
 
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, List, Optional
+from typing import Any, List, Mapping, Optional, Sequence
+
+from default_values import MAX_UNREACHABLE_OVERDUE_SECONDS
 
 from custom_agents.control_runtime import handle_interrupted_turn
+from custom_agents.pending_report_runtime import (
+    resolve_cutoff_waiting_settings as resolve_cutoff_waiting_settings,
+)
 from custom_agents.turn_failure_runtime import settle_failed_turn
 from custom_agents.conversation_runtime import finalize_conversation_turn
 from custom_agents.pending_work_runtime import schedule_pending_work
@@ -41,6 +47,516 @@ from custom_messages.enums import (
 
 SUBTASK_TIMEOUT_PROBE_THRESHOLDS: tuple[float, ...] = (0.25, 0.50, 0.75, 0.90, 0.95)
 SUBTASK_TIMEOUT_PROBE_ACTION = "delegated_subtask_timeout_probe"
+
+
+@dataclass(frozen=True)
+class StandInWatchdogResult:
+    """Factual stand-in evaluation summary for one watchdog pass (11A.10, C04)."""
+
+    evaluated_subtask_ids: frozenset[str] = frozenset()
+    woken_parent_task_ids: tuple[str, ...] = ()
+    overdue_subtask_ids: tuple[str, ...] = ()
+    abandoned_subtask_ids: tuple[str, ...] = ()
+
+
+_MISSING_ROSTER_REFRESH_INTERVAL_SECONDS = 60.0
+
+
+def _resolve_team_agents(agent: Any, team_view_reader: Any, explicit: Any = None) -> Any:
+    if explicit is not None:
+        return explicit
+    for candidate in (
+        getattr(agent, "_team_agents", None),
+        getattr(getattr(agent, "_agent_host", None), "team_agents", None),
+        getattr(getattr(team_view_reader, "_host", None), "team_agents", None),
+    ):
+        if candidate is not None:
+            return candidate
+    return None
+
+
+async def _resolve_holder_reachability(
+    agent: Any,
+    team_view_reader: Any,
+    holder_agent_id: Optional[str],
+    *,
+    now: datetime,
+    team_agents: Any = None,
+) -> tuple[Optional[bool], Optional[datetime]]:
+    """Infer ``(holder_reachable, departed_at_utc)`` from ``TeamViewReader``, ``TeamAgents``, and heartbeats (C14, C15, C16).
+
+    - Never treats an uncaught-up ``TeamViewReader`` (``cache_age_seconds() is None``) or a truly
+      never-seen remote-installation holder as unreachable.
+    - Rate-limits direct KV refresh lookups for missing holders to at most once per
+      ``_MISSING_ROSTER_REFRESH_INTERVAL_SECONDS`` per holder (C15).
+    - Distinguishes holders deleted from the roster because they left for good
+      (``TeamAgents.left_for_good``) or have stale/exiting local heartbeats (``_agent_state_store``)
+      from remote holders never seen on this team (C16).
+    """
+
+    from custom_agents.work_ledger import parse_utc_opt
+    from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
+
+    cleaned = str(holder_agent_id or "").strip()
+    if not cleaned:
+        return None, None
+    if team_view_reader is not None:
+        cache_age_fn = getattr(team_view_reader, "cache_age_seconds", None)
+        if callable(cache_age_fn):
+            try:
+                if cache_age_fn(now=now) is None:
+                    return None, None
+            except TypeError:
+                if cache_age_fn() is None:
+                    return None, None
+        entry: Any = None
+        roster_fn = getattr(team_view_reader, "roster_agent", None)
+        if callable(roster_fn):
+            entry = roster_fn(cleaned)
+        if entry is None:
+            lookup_fn = getattr(team_view_reader, "lookup_roster_agent", None)
+            if callable(lookup_fn):
+                refresh_cache: Optional[dict[str, datetime]] = getattr(
+                    agent, "_standin_missing_roster_refresh_at", None
+                )
+                if not isinstance(refresh_cache, dict):
+                    refresh_cache = {}
+                    try:
+                        setattr(agent, "_standin_missing_roster_refresh_at", refresh_cache)
+                    except Exception:  # noqa: BLE001
+                        refresh_cache = None
+                last_refresh = refresh_cache.get(cleaned) if refresh_cache is not None else None
+                due_refresh = (
+                    last_refresh is None
+                    or (now - last_refresh).total_seconds() >= _MISSING_ROSTER_REFRESH_INTERVAL_SECONDS
+                )
+                if due_refresh:
+                    if refresh_cache is not None:
+                        refresh_cache[cleaned] = now
+                    try:
+                        entry = await lookup_fn(cleaned, refresh=True)
+                    except Exception as exc:  # noqa: BLE001
+                        agent_logger = getattr(agent, "_logger", None)
+                        if agent_logger is not None:
+                            agent_logger.warning(
+                                "Failed to refresh TeamViewReader roster entry for stand-in reachability check. "
+                                "event=standin_roster_refresh_failed agent_id=%s holder=%s error=%s",
+                                getattr(agent, "id", "-"),
+                                cleaned,
+                                exc,
+                            )
+                        entry = None
+        if entry is not None:
+            avail = str(getattr(entry, "availability", "") or "").strip().lower()
+            if not avail:
+                return None, None
+            return (avail not in UNREACHABLE_ROSTER_AVAILABILITIES), None
+
+    # C16: Entry missing from roster (or no TeamViewReader). Distinguish a holder that left for good
+    # (roster entry deleted by sync_roster_changes) from a remote holder never seen on this team.
+    resolved_agents = _resolve_team_agents(agent, team_view_reader, team_agents)
+    if resolved_agents is not None:
+        left_fn = getattr(resolved_agents, "left_for_good", None)
+        if callable(left_fn) and left_fn(cleaned):
+            departed_at: Optional[datetime] = None
+            departed_fn = getattr(resolved_agents, "departed_agent", None)
+            if callable(departed_fn):
+                dep = departed_fn(cleaned)
+                if dep is not None:
+                    departed_at = parse_utc_opt(
+                        getattr(dep, "departed_at", None) or getattr(dep, "at", None)
+                    )
+            return False, departed_at
+
+    # Secondary factual signal even when TeamViewReader is present but missed the entry:
+    # local AgentStateStore heartbeats (C16).
+    state_store = getattr(agent, "_agent_state_store", None)
+    get_by_id = getattr(state_store, "get_by_id", None)
+    if callable(get_by_id):
+        try:
+            status = await asyncio.to_thread(get_by_id, cleaned)
+        except Exception as exc:  # noqa: BLE001
+            agent_logger = getattr(agent, "_logger", None)
+            if agent_logger is not None:
+                agent_logger.warning(
+                    "Failed to read local agent heartbeat for stand-in reachability check. "
+                    "event=standin_heartbeat_lookup_failed agent_id=%s holder=%s error=%s",
+                    getattr(agent, "id", "-"),
+                    cleaned,
+                    exc,
+                )
+            return None, None
+        if status is None:
+            return None, None
+        last_seen = parse_utc_opt(getattr(status, "last_seen_at", None))
+        if bool(getattr(status, "is_exiting", False)):
+            return False, last_seen
+        if last_seen is None:
+            return None, None
+        from custom_agents.agent_liveness import owner_gone_after
+
+        if (now - last_seen) >= owner_gone_after(agent):
+            return False, last_seen
+        return True, None
+
+    return None, None
+
+
+def _unnotified_pending_late_work_ids(metadata: Mapping[str, Any]) -> tuple[str, ...]:
+    raw_late = metadata.get("late_work")
+    if not isinstance(raw_late, list):
+        return ()
+    notified = {
+        str(mid).strip()
+        for mid in (metadata.get("late_work_notified_ids") or ())
+        if str(mid or "").strip()
+    }
+    pending_new: list[str] = []
+    for item in raw_late:
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("status") or "pending").strip().lower() != "pending":
+            continue
+        mid = str(item.get("message_id") or "").strip()
+        if mid and mid not in notified:
+            pending_new.append(mid)
+    return tuple(pending_new)
+
+
+def _split_wake_reasons(raw: Any) -> list[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _standin_wake_directive(items: Sequence[tuple[str, str, Optional[str], str, tuple[str, ...]]]) -> str:
+    """Build a clear plain-language runtime instruction for waking a WAITING parent lead (C10)."""
+
+    lines = [
+        "Runtime instruction: One or more delegated subtasks need your decision based on factual stand-in status:",
+    ]
+    for label, subtask_id, holder, state, reasons in items:
+        who = f" (holder {holder})" if holder else ""
+        reason_text = ", ".join(reasons)
+        lines.append(f"- {label} [{subtask_id}]{who}: state={state}, reason={reason_text}.")
+    lines.append(
+        "Check Your Work in your context and decide how to proceed: keep waiting (end this turn without "
+        "a final answer), reassign or stop overdue work, adopt/merge/drop any pending late work, or answer "
+        "the requester with partial results."
+    )
+    return "\n".join(lines)
+
+
+async def evaluate_subtask_standins(
+    agent: Any,
+    *,
+    now: Optional[datetime] = None,
+    team_view_reader: Optional[Any] = None,
+    team_agents: Optional[Any] = None,
+    person_asked_subtasks: frozenset[str] = frozenset(),
+    blocking_dependency_subtasks: frozenset[str] = frozenset(),
+    unreachable_overdue_seconds: Optional[int] = None,
+) -> StandInWatchdogResult:
+    """Evaluate WorkLedger subtask stand-ins factually and wake WAITING leads only when needed (11A.10, C04, C10, C14).
+
+    Never auto-fails unreachable or expected-offline subtasks; transitions open stand-ins across
+    ``active`` / ``quiet`` / ``offline_as_expected`` / ``unreachable`` / ``overdue`` / ``abandoned``
+    (past 7 days) strictly from liveness facts, progress timestamps, deadlines, and waiting rules.
+    Records owed wakes durably on each ``S<n>`` label and clears them only after
+    ``wake_parent_for_decision`` succeeds (keeping them when the parent's lane is busy or the
+    parent is not yet ``WAITING``).
+    """
+
+    from custom_agents.delegation_wake import wake_parent_for_decision
+    from custom_agents.work_ledger import (
+        STANDIN_STATE_ABANDONED,
+        STANDIN_STATE_OVERDUE,
+        derive_standin_state,
+        work_ledger_for_agent,
+    )
+    from storage.work_ledger_sql import (
+        LABEL_KIND_SUBTASK,
+        WorkLedgerChanges,
+        WorkLedgerLabelStateUpdate,
+    )
+
+    ledger = work_ledger_for_agent(agent)
+    if ledger is None:
+        return StandInWatchdogResult()
+
+    now_utc = now if now is not None else datetime.now(timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        now_utc = now_utc.astimezone(timezone.utc)
+
+    resolved_overdue_secs, _, _ = resolve_cutoff_waiting_settings(agent)
+    if unreachable_overdue_seconds is not None:
+        resolved_overdue_secs = min(int(unreachable_overdue_seconds), MAX_UNREACHABLE_OVERDUE_SECONDS)
+
+    reader = team_view_reader
+    if reader is None:
+        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        sources_fn = getattr(bridge, "digest_sources", None)
+        if callable(sources_fn):
+            try:
+                sources = sources_fn()
+                if isinstance(sources, Mapping):
+                    reader = sources.get("team_view_reader")
+            except Exception as exc:  # noqa: BLE001
+                agent_logger = getattr(agent, "_logger", None)
+                if agent_logger is not None:
+                    agent_logger.warning(
+                        "Failed to read digest_sources for TeamViewReader lookup during stand-in evaluation. "
+                        "event=standin_digest_sources_failed agent_id=%s error=%s",
+                        getattr(agent, "id", "-"),
+                        exc,
+                    )
+                reader = None
+
+    # C15: Bound SQL scan to open stand-ins plus only closed stand-ins that still owe a wake
+    # or carry pending late work (never rescan full closed history on every 15s tick).
+    all_standins = await asyncio.to_thread(
+        ledger.list_subtask_standins,
+        open_only=True,
+        include_closed_with_pending_wakes=True,
+    )
+    if not all_standins:
+        return StandInWatchdogResult()
+
+    evaluated_ids: set[str] = set()
+    evaluated_holders: set[str] = set()
+    woken_parents: list[str] = []
+    overdue_ids: list[str] = []
+    abandoned_ids: list[str] = []
+    # parent_task_id -> list of (label, subtask_id, holder, state, reasons, unnotified_late_ids)
+    owed_by_parent: dict[str, list[tuple[str, str, Optional[str], str, tuple[str, ...], tuple[str, ...]]]] = {}
+
+    for row in all_standins:
+        subtask_id = row.record_id
+        parent_task_id = row.task_id
+        meta = dict(row.metadata or {})
+        prior_owed_reasons = _split_wake_reasons(meta.get("wake_owed_reason"))
+        unnotified_late_ids = _unnotified_pending_late_work_ids(meta)
+        if not row.is_open:
+            # Closed stand-ins (e.g. abandoned while parent lane was busy, or late work after supersession)
+            # do not re-evaluate state, but still deliver any owed wake or unnotified late work.
+            if not prior_owed_reasons and not unnotified_late_ids:
+                continue
+            reasons = list(prior_owed_reasons)
+            if unnotified_late_ids and "late_work" not in reasons:
+                reasons.append("late_work")
+            if reasons != prior_owed_reasons:
+                await asyncio.to_thread(
+                    ledger.apply_changes,
+                    WorkLedgerChanges(
+                        label_updates=(
+                            WorkLedgerLabelStateUpdate(
+                                task_id=parent_task_id,
+                                label_kind=LABEL_KIND_SUBTASK,
+                                record_id=subtask_id,
+                                state=None,
+                                metadata_patch={"wake_owed_reason": ", ".join(reasons)},
+                            ),
+                        )
+                    ),
+                    durable=True,
+                )
+            holder = str(meta.get("holder") or "").strip() or None
+            state_str = str(meta.get("standin_state") or row.state)
+            owed_by_parent.setdefault(parent_task_id, []).append(
+                (row.label, subtask_id, holder, state_str, tuple(reasons), unnotified_late_ids)
+            )
+            continue
+
+        evaluated_ids.add(subtask_id)
+        holder = str(meta.get("holder") or "").strip() or None
+        if holder:
+            evaluated_holders.add(holder)
+        reachable, departed_at = await _resolve_holder_reachability(
+            agent,
+            reader,
+            holder,
+            now=now_utc,
+            team_agents=team_agents,
+        )
+        if reachable is False and departed_at is not None and not meta.get("unreachable_since"):
+            from custom_messages.wire.encoding import format_timestamp
+
+            meta["unreachable_since"] = format_timestamp(departed_at)
+        effective_overdue_secs = resolved_overdue_secs
+        raw_agreement_secs = meta.get("agreement_overdue_seconds")
+        if isinstance(raw_agreement_secs, int) and not isinstance(raw_agreement_secs, bool) and raw_agreement_secs > 0:
+            effective_overdue_secs = min(int(raw_agreement_secs), MAX_UNREACHABLE_OVERDUE_SECONDS)
+
+        evaluation = derive_standin_state(
+            label_state=row.state,
+            metadata=meta,
+            now=now_utc,
+            holder_reachable=reachable,
+            unreachable_overdue_seconds=effective_overdue_secs,
+            created_at=row.created_at,
+            has_blocking_dependency=(subtask_id in blocking_dependency_subtasks),
+            person_asked=(subtask_id in person_asked_subtasks),
+        )
+
+        parent_row = await asyncio.to_thread(ledger.get_task, parent_task_id)
+        person_ref = parent_row.person_ref if parent_row is not None else None
+        root_task_id = parent_row.root_task_id if parent_row is not None else parent_task_id
+
+        await asyncio.to_thread(
+            ledger.update_subtask_standin,
+            parent_task_id=parent_task_id,
+            subtask_id=subtask_id,
+            evaluation=evaluation,
+            now=now_utc,
+            person_ref=person_ref,
+            root_task_id=root_task_id,
+        )
+
+        if evaluation.state == STANDIN_STATE_OVERDUE:
+            overdue_ids.append(subtask_id)
+        elif evaluation.state == STANDIN_STATE_ABANDONED:
+            abandoned_ids.append(subtask_id)
+
+        reasons = list(prior_owed_reasons)
+        if evaluation.should_wake_lead:
+            wake_tag = evaluation.reason or evaluation.state
+            if subtask_id in person_asked_subtasks and "person_asked" not in reasons:
+                reasons.append("person_asked")
+            elif subtask_id in blocking_dependency_subtasks and evaluation.state not in {
+                STANDIN_STATE_OVERDUE,
+                STANDIN_STATE_ABANDONED,
+            }:
+                if "blocking_dependency" not in reasons:
+                    reasons.append("blocking_dependency")
+            elif wake_tag and wake_tag not in reasons:
+                reasons.append(wake_tag)
+        if unnotified_late_ids and "late_work" not in reasons:
+            reasons.append("late_work")
+
+        if reasons:
+            owed_reason_str = ", ".join(reasons)
+            if owed_reason_str != str(meta.get("wake_owed_reason") or ""):
+                await asyncio.to_thread(
+                    ledger.apply_changes,
+                    WorkLedgerChanges(
+                        label_updates=(
+                            WorkLedgerLabelStateUpdate(
+                                task_id=parent_task_id,
+                                label_kind=LABEL_KIND_SUBTASK,
+                                record_id=subtask_id,
+                                state=None,
+                                metadata_patch={"wake_owed_reason": owed_reason_str},
+                            ),
+                        )
+                    ),
+                    durable=True,
+                )
+            owed_by_parent.setdefault(parent_task_id, []).append(
+                (row.label, subtask_id, holder, evaluation.state, tuple(reasons), unnotified_late_ids)
+            )
+
+    # C10: Deliver owed wakes through wake_parent_for_decision (WAITING -> IN_PROGRESS CAS).
+    # Clear wake_owed_reason and mark late_work_notified_ids ONLY after wake succeeds (or parent is terminal).
+    manager = getattr(agent, "task_manager", None)
+    lanes = getattr(agent, "_execution_lanes", None)
+    can_wake = (
+        manager is not None
+        and lanes is not None
+        and callable(getattr(manager, "try_transition_task_state", None))
+        and callable(getattr(agent, "_execution_scope", None))
+    )
+    for parent_task_id, items in owed_by_parent.items():
+        if not can_wake:
+            agent_logger = getattr(agent, "_logger", None)
+            if agent_logger is not None:
+                agent_logger.warning(
+                    "Cannot wake parent task for stand-in update because execution lanes or TaskManager is unavailable. "
+                    "event=standin_wake_runtime_unavailable agent_id=%s parent_task_id=%s",
+                    getattr(agent, "id", "-"),
+                    parent_task_id,
+                )
+            continue
+        if lanes.lane_busy(await lane_of(agent, parent_task_id)):
+            continue
+        directive_items = [(lbl, sid, h, st, rs) for lbl, sid, h, st, rs, _ in items]
+        all_reasons = list(dict.fromkeys(r for _, _, _, _, rs, _ in items for r in rs))
+        reason_text = f"stand-in update ({', '.join(all_reasons)})"
+        directive = _standin_wake_directive(directive_items)
+        woke = await wake_parent_for_decision(
+            agent,
+            parent_task_id=parent_task_id,
+            directive=directive,
+            reason=reason_text,
+        )
+        clear_owed = woke
+        if not woke:
+            ops_runtime = getattr(manager, "operations_runtime", None)
+            if ops_runtime is not None and callable(getattr(ops_runtime, "run", None)):
+                parent_info = await ops_runtime.run(manager.get_task_info, parent_task_id)
+            else:
+                parent_info = await asyncio.to_thread(manager.get_task_info, parent_task_id)
+            if parent_info is None or (
+                callable(getattr(manager, "is_terminal_state", None))
+                and manager.is_terminal_state(parent_info.state)
+            ):
+                clear_owed = True
+        if clear_owed:
+            from custom_messages.wire.encoding import format_timestamp
+
+            now_iso = format_timestamp(now_utc)
+            updates: list[WorkLedgerLabelStateUpdate] = []
+            for _, subtask_id, _, _, _, late_ids in items:
+                list_patches: dict[str, tuple[Optional[str], Sequence[Any]]] = {}
+                if late_ids:
+                    # C15: Always mark late_work_notified_ids when clearing owed wakes; when the
+                    # parent is already finished/gone (not woke), also set aside pending late work
+                    # so future 15s watchdog passes neither scan nor rewrite this row.
+                    list_patches["late_work_notified_ids"] = (None, late_ids)
+                    if not woke:
+                        list_patches["late_work"] = (
+                            "message_id",
+                            tuple(
+                                {
+                                    "message_id": mid,
+                                    "status": "set_aside",
+                                    "resolved_at": now_iso,
+                                    "resolution_note": "parent task already finished",
+                                }
+                                for mid in late_ids
+                            ),
+                        )
+                updates.append(
+                    WorkLedgerLabelStateUpdate(
+                        task_id=parent_task_id,
+                        label_kind=LABEL_KIND_SUBTASK,
+                        record_id=subtask_id,
+                        state=None,
+                        metadata_patch={"wake_owed_reason": None},
+                        list_merge_patches=list_patches or None,
+                    )
+                )
+            await asyncio.to_thread(
+                ledger.apply_changes,
+                WorkLedgerChanges(label_updates=tuple(updates)),
+                durable=True,
+            )
+            if woke:
+                woken_parents.append(parent_task_id)
+
+    # C15: Prune per-holder missing-roster refresh timestamps to live evaluated holders.
+    refresh_cache_obj = getattr(agent, "_standin_missing_roster_refresh_at", None)
+    if isinstance(refresh_cache_obj, dict):
+        for stale_holder in [h for h in refresh_cache_obj if h not in evaluated_holders]:
+            refresh_cache_obj.pop(stale_holder, None)
+
+    return StandInWatchdogResult(
+        evaluated_subtask_ids=frozenset(evaluated_ids),
+        woken_parent_task_ids=tuple(woken_parents),
+        overdue_subtask_ids=tuple(overdue_ids),
+        abandoned_subtask_ids=tuple(abandoned_ids),
+    )
 
 
 async def _resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
@@ -1018,19 +1534,26 @@ def _log_probe_not_possible(agent: Any, parent_task_id: str, task_id: str, reaso
 
 
 async def _recover_stalled_subtasks(self) -> None:
-    timeout_seconds = self.subtask_timeout_seconds
-    if timeout_seconds is None or timeout_seconds <= 0:
-        return
     if self.paused:
         return
 
     now = datetime.now(timezone.utc)
+    standin_result = await evaluate_subtask_standins(self, now=now)
+    timeout_seconds = self.subtask_timeout_seconds
+    if timeout_seconds is None or timeout_seconds <= 0:
+        if standin_result.woken_parent_task_ids:
+            schedule_pending_work(self)
+        return
     pre_timeout_probe_due: List[tuple[str, TaskInfo, float, float, Optional[str]]] = []
     overdue: List[tuple[str, TaskInfo, float, Optional[str]]] = []
     holders = await _delegated_holders(self)
     for subtask_info in await self.task_manager.operations_runtime.run(
         self.task_manager.get_pending_subtasks,
     ):
+        # Phase 4 Step 6 (11A.10): Delegated subtasks tracked by WorkLedger stand-ins are
+        # governed factually by stand-in state + waiting rules, never ad-hoc timeout failures.
+        if subtask_info.task.task_id in standin_result.evaluated_subtask_ids:
+            continue
         parent_task_id = await self.task_manager.operations_runtime.run(
             self.task_manager.get_parent_task_id, subtask_info.task.task_id
         )
@@ -1311,6 +1834,8 @@ async def _recover_stalled_subtasks(self) -> None:
 
     # Check-back times the requester's model set on its delegations.
     recovered_any = bool(await wake_due_check_backs(self)) or recovered_any
+    if standin_result.woken_parent_task_ids:
+        recovered_any = True
     if recovered_any:
         # The retained drain runs the recovered work, never this scheduler pass.
         schedule_pending_work(self)

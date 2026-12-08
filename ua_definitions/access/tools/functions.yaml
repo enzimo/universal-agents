@@ -189,10 +189,11 @@ tools:
   - tool_id: fn:work_ledger
     provider: work_ledger
     display_name: Work ledger
-    description: Inspect your open tasks, subtasks, questions, attachments, reports, waits, and recent changes by short label.
+    description: Inspect your open tasks, subtasks, questions, attachments, reports, waits, and recent changes by short label, and record working assumptions on the current task.
     tool_sets: [agent_runtime, standard]
     functions:
       inspect_work_ledger: read
+      record_task_assumption: write
 
   - tool_id: fn:steering
     provider: steering
@@ -202,6 +203,15 @@ tools:
     functions:
       decide_steering: write
       set_intent: write
+
+  - tool_id: fn:custody
+    provider: custody
+    display_name: Task custody and late work
+    description: Reassign a cut-off or overdue subtask to another agent or worker pool (optionally from its latest checkpoint) and adopt, merge, or drop late work from a former holder.
+    tool_sets: [team_lead_runtime]
+    functions:
+      reassign_subtask_custody: write
+      decide_late_work: write
 
   # Worker pools (owner's decision 2026-10-04): delegated tasks wait in their
   # worker type's shared queue and the runtime starts workers up to each pool
@@ -647,6 +657,18 @@ tools:
       restrict_access: write
       revoke_access: write
       withdraw_access_request: write
+
+  # Asking the person the request works for to decide a record change conflict
+  # or repeated-conflict case (Phase 4 Step 7 R2). Standard for every role
+  # (agent_runtime); kept in the index rather than always_shown so core tool
+  # budgets stay unchanged.
+  - tool_id: fn:change_review
+    provider: change_review
+    display_name: Asking about record changes
+    description: Ask the person this request works for to decide when another writer changed a stored record while this request worked on it.
+    tool_sets: [agent_runtime]
+    functions:
+      ask_about_change: {level: write, pauses_task: true}
 
   # Searching the catalog, inspecting tool inputs, adding tools that load on
   # request (on_request below) to the agent's tool list for its task, and

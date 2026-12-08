@@ -1186,7 +1186,7 @@ def _save_due_timed_wait_for_owner(db_path: Path, owner_id: str, task_id: str, r
 @pytest.mark.asyncio
 @pytest.mark.parametrize("draining", [True, False], ids=["draining", "not_draining"])
 async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adopts_no_other(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draining: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draining: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     """At start, a draining agent resumes its own due timed wait from a note and takes over no gone agent's wait."""
 
@@ -1226,13 +1226,38 @@ async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adop
             holds_back_unstarted=True,
         )
 
-    await runtime_recovery.recover_runtime_after_restart(agent)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await runtime_recovery.recover_runtime_after_restart(agent)
+    # C10: Startup WorkLedger terminal reconciliation must succeed with zero pickle/reconcile warnings.
+    assert "work_ledger_terminal_reconcile_failed" not in caplog.text
     mgr = agent.task_manager
 
     if not draining:
-        assert sorted(mgr.task_state.task_queue) == sorted([own_task, gone_task])
+        # Phase 4 Step 1 C08 Option a: an agent with its own saved state restores its own work first
+        # (resuming own_task), while a fresh non-draining replacement without own saved state takes
+        # over gone_owner's saved timed wait and resumes gone_task.
+        assert list(mgr.task_state.task_queue) == [own_task]
         assert mgr.read_runtime_resume_directive(own_task) == timed_waits_rules.resume_note(own_rec, now=now_box[0])
-        assert mgr.read_runtime_resume_directive(gone_task) == timed_waits_rules.resume_note(gone_rec, now=now_box[0])
+        replacement = _make_runtime_agent(db_path, add_initial_task=False)
+        replacement.id = "agent-fresh-worker-tw"
+        replacement.task_manager.set_owner_identity(
+            "agent-fresh-worker-tw", "WorkerFresh", TEST_TEAM, "Worker"
+        )
+        replacement.same_role_runtime_takeover_enabled = True
+        replacement._recovery_retry_deadline_seconds = lambda: None
+        replacement.deferred_inbox = SimpleNamespace(
+            stored_team_id=AsyncMock(return_value=None),
+            restore_role=AsyncMock(return_value=False),
+            restore=AsyncMock(return_value=False),
+        )
+        with caplog.at_level(logging.WARNING):
+            await runtime_recovery.recover_runtime_after_restart(replacement)
+        assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+        assert list(replacement.task_manager.task_state.task_queue) == [gone_task]
+        assert replacement.task_manager.read_runtime_resume_directive(gone_task) == timed_waits_rules.resume_note(
+            gone_rec, now=now_box[0]
+        )
         return
 
     assert list(mgr.task_state.task_queue) == [own_task]
@@ -1245,6 +1270,38 @@ async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adop
     assert mgr.get_task_info(gone_task) is None
     saved_owners = {row.owner_agent_id for row in mgr.runtime_state_store.peek_task_runtime_by_role(TEST_TEAM, "Worker")}
     assert gone_owner in saved_owners
+
+    # C22: A fresh draining replacement with NO saved work of its own must also refuse to adopt
+    # gone_owner's saved timed wait on startup (proving is_contract_draining blocks _take_over_saved_tasks).
+    draining_replacement = _make_runtime_agent(db_path, add_initial_task=False)
+    draining_replacement.id = "agent-fresh-draining-worker-tw"
+    draining_replacement.task_manager.set_owner_identity(
+        "agent-fresh-draining-worker-tw", "WorkerFreshDraining", TEST_TEAM, "Worker"
+    )
+    draining_replacement.same_role_runtime_takeover_enabled = True
+    draining_replacement._recovery_retry_deadline_seconds = lambda: None
+    draining_replacement.deferred_inbox = SimpleNamespace(
+        stored_team_id=AsyncMock(return_value=None),
+        restore_role=AsyncMock(return_value=False),
+        restore=AsyncMock(return_value=False),
+    )
+    draining_replacement._contract_drain = ContractDrain(
+        reason="another message contract",
+        started_at=now_box[0],
+        holds_back_unstarted=True,
+    )
+    with caplog.at_level(logging.WARNING):
+        await runtime_recovery.recover_runtime_after_restart(draining_replacement)
+    assert "work_ledger_terminal_reconcile_failed" not in caplog.text
+    assert list(draining_replacement.task_manager.task_state.task_queue) == []
+    assert draining_replacement.task_manager.get_task_info(gone_task) is None
+    saved_after = {
+        row.owner_agent_id
+        for row in draining_replacement.task_manager.runtime_state_store.peek_task_runtime_by_role(
+            TEST_TEAM, "Worker"
+        )
+    }
+    assert gone_owner in saved_after
 
     # Even a pool worker drain holding back unstarted tasks may start its own resumed wait.
     assert await may_start_next_task(agent) is True
