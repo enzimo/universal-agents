@@ -4314,7 +4314,12 @@ async def test_c75_f8_startup_custody_sweeps_and_real_cedar_f12_hand_on(tmp_path
         # Read-only may_hand_on_for_task MUST NOT persist any task grant!
         assert len(access_repo.task_grants(TEAM)) == task_grants_before
 
-        # Job-run worker (schedule_id set) does NOT inherit TeamLead hand-on -> refused not_allowed!
+        # C77: Job-run worker (schedule_id set, real CommandPerson) does NOT inherit TeamLead
+        # hand-on -> refused not_allowed for data/finance, while the paired control with
+        # schedule_id=None passes via read-only TeamLead hand-on.
+        from dataclasses import replace as dc_replace
+        from team_services.people import CommandPerson
+
         job_caller = RootTaskCaller(
             agent_id="worker_job_f12",
             agent_type="ResearchWorker",
@@ -4324,11 +4329,16 @@ async def test_c75_f8_startup_custody_sweeps_and_real_cedar_f12_hand_on(tmp_path
             person_id=ALICE,
             person_ref=ALICE_REF,
             schedule_id="sched_job_1",
-            person=None,
+            person=CommandPerson(person_id=ALICE, team_id=TEAM, roles=("member",)),
             decision_roles=("member",),
         )
         job_refusal = ops_cedar._check_folder_key_access(job_caller, "file:data/finance/", level=AccessLevel.READ)
         assert job_refusal is not None and job_refusal["outcome"] == "not_allowed"
+        assert "data/finance" in str(job_refusal.get("message") or "")
+        # Paired control: identical caller without schedule_id passes via TeamLead hand-on!
+        non_job_caller = dc_replace(job_caller, schedule_id=None)
+        assert ops_cedar._check_folder_key_access(non_job_caller, "file:data/finance/", level=AccessLevel.READ) is None
+        assert len(access_repo.task_grants(TEAM)) == task_grants_before
     finally:
         cedar.close()
 
