@@ -789,6 +789,8 @@ def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
 def _build_interrupt_response_blocks(
     session: StrandsInterruptedTurnSession,
     steering: TaskSteering,
+    *,
+    shared_work_note: str = "",
 ) -> List[Dict[str, Any]]:
     response_records = list(steering.interrupt_responses or [])
     if not response_records and steering.guidance_text:
@@ -810,6 +812,10 @@ def _build_interrupt_response_blocks(
         response = record.get("response", steering.guidance_text or "")
         if isinstance(response, str):
             response = _interrupt_reply_text(response, steering)
+            if shared_work_note and index == 0:
+                response = f"{response}\n\n{shared_work_note}" if response else shared_work_note
+        elif isinstance(response, dict) and shared_work_note and index == 0:
+            response = {**response, "shared_work_context": shared_work_note}
         payload: Dict[str, Any] = {"response": response}
         if interrupt_id:
             payload["interruptId"] = interrupt_id
@@ -887,7 +893,19 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         )
         return None
 
-    response_blocks = _build_interrupt_response_blocks(session, steering)
+    from custom_agents.shared_work_context import (
+        apply_resumed_shared_work_context,
+        build_shared_work_context_for_agent,
+        refresh_shared_work_count_cache,
+    )
+
+    await refresh_shared_work_count_cache(agent, session.msg_meta, task_id=task_id)
+    sw_ctx = build_shared_work_context_for_agent(agent, session.msg_meta, task_id=task_id)
+    response_blocks = _build_interrupt_response_blocks(
+        session,
+        steering,
+        shared_work_note=sw_ctx.text,
+    )
     if not response_blocks:
         session.resuming = False
         await agent.task_manager.operations_runtime.run(
@@ -946,8 +964,12 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
                 ProgressState.IN_PROGRESS,
                 datetime.now(timezone.utc).isoformat(),
             )
+            apply_resumed_shared_work_context(session.strands_agent, sw_ctx.text)
+            if sw_ctx.commit is not None:
+                sw_ctx.commit()
             return await _run_resumed_turn(agent, session, steering, task_info, response_blocks, tool_stop)
         except Exception as exc:
+            apply_resumed_shared_work_context(session.strands_agent, "")
             # The task holds the execution slot (IN_PROGRESS above). Unhandled, it
             # kept it and no queued task ever started again (turn_failure_runtime).
             agent._interrupted_turn_sessions.pop(task_id, None)
@@ -1131,6 +1153,9 @@ async def _finish_resumed_turn(
     """Apply a resumed turn's result to its task and free its Strands agent for later turns."""
 
     task_id = session.task_id
+    from custom_agents.shared_work_context import apply_resumed_shared_work_context
+
+    apply_resumed_shared_work_context(session.strands_agent, "")
     await agent._apply_task_processing_result(task_id, task_info, content)
     agent._interrupted_turn_sessions.pop(task_id, None)
     _mark_strands_resumable(agent, resumed=session.strands)

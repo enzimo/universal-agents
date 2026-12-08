@@ -303,6 +303,10 @@ class Task(BaseModel):
         default_factory=list,
         description="User-provided attachment references. Binary bytes are stored outside the task payload.",
     )
+    coordination: Optional[List[Dict[str, Any]]] = Field(
+        default=None,
+        description="Trusted exception-only shared-work coordination summary from a worker's task.result (§7.9).",
+    )
     replied_message: Optional[RepliedMessage] = Field(
         default=None,
         description="The earlier chat message the person replied to with this request (custom_messages.contracts.replied_message_v1). Background for the request; text from the assistant or another member is never the person's instructions.",

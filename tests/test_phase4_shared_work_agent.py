@@ -54,11 +54,13 @@ from custom_agents.shared_work_runtime import (
     MAX_WAIT_ENDED_DEFER_SECONDS,
     MAX_WAIT_ENDED_DEFERS,
     OVERDUE_GRACE_SECONDS,
+    SHARED_WORK_WAIT_ENDED_EVENT,
     SHARED_WORK_WAIT_RESPONSE_KIND,
     finish_shared_work_wait,
     format_wait_ended_resume_note,
     format_wait_ended_tool_result,
     handle_wait_ended,
+    is_wait_pausing,
     mark_wait_pausing,
     resume_due_shared_work_waits,
     seconds_until_next_shared_work_fallback,
@@ -701,6 +703,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     wait_calls: list[dict[str, Any]] = []
+    release_calls: list[dict[str, Any]] = []
 
     async def _stub_ask_team(
         _agent: Any, kind: str, body: dict[str, Any], *, authority: Any = None, timeout: Any = None
@@ -709,7 +712,14 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
         wait_calls.append(dict(body))
         return {"outcome": "ok", "wait_id": f"wait_real_{len(wait_calls)}", "ends_by": "2026-12-07T19:35:00.000Z"}
 
+    async def _stub_runtime_ask_team(
+        _agent: Any, kind: str, body: dict[str, Any], *, authority: Any = None, timeout: Any = None
+    ) -> dict[str, Any]:
+        release_calls.append({"kind": kind, **dict(body)})
+        return {"outcome": "ok", "claim_id": body.get("claim_id"), "ended_at": NOW.isoformat()}
+
     monkeypatch.setattr("custom_tools.providers.shared_work.ask_team", _stub_ask_team)
+    monkeypatch.setattr("custom_agents.shared_work_runtime.ask_team", _stub_runtime_ask_team)
 
     agent = _make_agent(tmp_path)
     tm = agent.task_manager
@@ -806,6 +816,30 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
                 work.strands = parts
                 result = await strands_agent.invoke_async("Wait on file:team/q4.md then finish.")
                 assert getattr(result, "stop_reason", None) == "interrupt"
+                # C46: Prove the REAL provider set the pausing marker under the exact same task_id
+                # that wait.ended carries, and it survives InterruptException until staging!
+                assert is_wait_pausing(agent, "task_real_1", "wait_real_1") is True
+                with pytest.raises(DeferDelivery):
+                    await handle_wait_ended(
+                        agent,
+                        wait_id="wait_real_1",
+                        task_id="task_real_1",
+                        ended={
+                            "why": "claim_granted",
+                            "claim": {
+                                "claim_id": "clm_real_1",
+                                "resources": ["file:team/q4.md"],
+                                "ends_at": future_ends_at,
+                                "extensions_left": 2,
+                                "reason": "Waiting for Q4",
+                            },
+                        },
+                        frame_expires_at=live_now + timedelta(days=7),
+                        delivery_attempt=7,
+                        stored_at=live_now - timedelta(seconds=90),
+                        now=live_now,
+                    )
+                assert release_calls == []
                 await send_interrupt_request_for_result(
                     agent,
                     result=result,
@@ -816,6 +850,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
                     callback_handler=lambda **_k: None,
                     full_prompt="Wait on file:team/q4.md then finish.",
                 )
+                assert is_wait_pausing(agent, "task_real_1", "wait_real_1") is False
         finally:
             set_agent_ref(None)
 
@@ -1529,3 +1564,684 @@ def test_cp9_task_wait_reasons_recognizes_shared_work_wait_blocker() -> None:
         now=ends_by + timedelta(seconds=OVERDUE_GRACE_SECONDS + 5),
     )
     assert saved_wait_reason(work_overdue, rec) is None
+
+
+# ---------------------------------------------------------------------------
+# 7. C45, C46, C47 & CP12 (§7.2 count line, §7.4 expiry reminder, §7.9 coordination)
+# ---------------------------------------------------------------------------
+
+
+def test_c45_redelivered_grant_recorded_in_history_or_completed_task_keeps_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C45: Redelivered claim_granted after live resume (history written) or task completion
+    MUST NOT release the claim the task used; different claim or fallback still releases."""
+
+    releases: list[dict[str, Any]] = []
+
+    async def _stub_ask_team(
+        _agent: Any, kind: str, body: dict[str, Any], *, authority: Any = None, timeout: Any = None
+    ) -> dict[str, Any]:
+        assert kind == "shared_work.release"
+        releases.append(dict(body))
+        return {"outcome": "ok", "claim_id": body["claim_id"], "ended_at": NOW.isoformat()}
+
+    monkeypatch.setattr("custom_agents.shared_work_runtime.ask_team", _stub_ask_team)
+    agent = _make_agent(tmp_path)
+    tm = agent.task_manager
+    assert tm is not None
+    _add_real_task(tm, task_id="task_c45", root_task_id="task_c45")
+    info = tm.get_task_info("task_c45")
+    assert info is not None
+
+    grant_ended = {
+        "why": "claim_granted",
+        "claim": {
+            "claim_id": "clm_c45_used",
+            "resources": ["file:team/q4.md"],
+            "ends_at": (NOW + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+            "extensions_left": 2,
+            "reason": "Edit Q4",
+        },
+    }
+
+    async def _run() -> None:
+        await stage_shared_work_wait(
+            agent,
+            task_id="task_c45",
+            interrupt_id="int_c45",
+            reason={
+                "wait_id": "wait_c45",
+                "ends_by": (NOW + timedelta(minutes=35)).isoformat().replace("+00:00", "Z"),
+                "on": {"type": "resource", "resource": "file:team/q4.md", "reason": "Edit Q4"},
+                "call_id": "call_c45",
+                "tool_use_id": "tu_c45",
+            },
+            msg_meta=info.meta,
+        )
+        tm.update_main_task_state("task_c45", ProgressState.WAITING, NOW.isoformat())
+        resumed = await handle_wait_ended(
+            agent,
+            wait_id="wait_c45",
+            task_id="task_c45",
+            ended=grant_ended,
+            now=NOW,
+        )
+        assert resumed is True
+        assert not releases
+
+        # (a) Redelivered exact same grant after history is written while task is running -> NO release!
+        dup_running = await handle_wait_ended(
+            agent,
+            wait_id="wait_c45",
+            task_id="task_c45",
+            ended=grant_ended,
+            now=NOW + timedelta(seconds=5),
+        )
+        assert dup_running is True
+        assert not releases
+
+        # (b) Task completes (terminal state) -> redelivered exact same grant STILL keeps claim alive!
+        tm.update_main_task_state("task_c45", ProgressState.COMPLETED, (NOW + timedelta(seconds=10)).isoformat())
+        dup_completed = await handle_wait_ended(
+            agent,
+            wait_id="wait_c45",
+            task_id="task_c45",
+            ended=grant_ended,
+            now=NOW + timedelta(seconds=12),
+        )
+        assert dup_completed is True
+        assert not releases
+
+        # (c) Different claim_id on the same wait_id MUST still be released!
+        diff_claim = await handle_wait_ended(
+            agent,
+            wait_id="wait_c45",
+            task_id="task_c45",
+            ended={
+                "why": "claim_granted",
+                "claim": {
+                    "claim_id": "clm_c45_other",
+                    "resources": ["file:team/q4.md"],
+                    "ends_at": (NOW + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+                    "extensions_left": 2,
+                    "reason": "Stale duplicate",
+                },
+            },
+            now=NOW + timedelta(seconds=14),
+        )
+        assert diff_claim is False
+        assert len(releases) == 1
+        assert releases[0]["claim_id"] == "clm_c45_other"
+
+    asyncio.run(_run())
+
+
+def test_c46_provider_clears_pausing_marker_when_interrupt_raises_plain_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C46: If tool_context.interrupt raises a non-InterruptException error, provider clears pausing marker."""
+
+    async def _stub_ask_team(
+        _agent: Any, kind: str, body: dict[str, Any], *, authority: Any = None, timeout: Any = None
+    ) -> dict[str, Any]:
+        assert kind == "shared_work.wait"
+        return {"outcome": "ok", "wait_id": "wait_err_c46", "ends_by": "2026-12-07T19:35:00.000Z"}
+
+    monkeypatch.setattr("custom_tools.providers.shared_work.ask_team", _stub_ask_team)
+    agent = _make_agent(tmp_path)
+    tm = agent.task_manager
+    assert tm is not None
+    _add_real_task(tm, task_id="task_c46_err", root_task_id="task_c46_err")
+
+    saw_marker_inside_interrupt: list[bool] = []
+
+    class _ExplodingToolContext:
+        tool_use = {"toolUseId": "tu_c46_err"}
+
+        def interrupt(self, _name: str, reason: Any = None) -> Any:
+            _ = reason
+            saw_marker_inside_interrupt.append(is_wait_pausing(agent, "task_c46_err", "wait_err_c46"))
+            raise RuntimeError("boom inside interrupt")
+
+    async def _run() -> None:
+        set_agent_ref(agent)  # type: ignore[arg-type]
+        try:
+            with task_work("task_c46_err"):
+                raw = await shared_work(
+                    action="wait",
+                    resource={"key": "file:team/q4.md"},
+                    reason="Will fail",
+                    tool_context=_ExplodingToolContext(),
+                )
+        finally:
+            set_agent_ref(None)
+        parsed = json.loads(raw)
+        assert parsed["outcome"] == "runtime_error"
+        assert saw_marker_inside_interrupt == [True]
+        assert is_wait_pausing(agent, "task_c46_err", "wait_err_c46") is False
+
+    asyncio.run(_run())
+
+
+def test_c47_non_grant_wait_ending_exhausting_pausing_budget_resumes_immediately_with_real_reason(
+    tmp_path: Path,
+) -> None:
+    """C47: When actively_pausing exhausts MAX_PAUSING_WAIT_ENDED_DEFERS for a non-grant reason
+    (e.g. request_ended), finish_shared_work_wait resumes immediately with that real reason."""
+
+    agent = _make_agent(tmp_path)
+    tm = agent.task_manager
+    assert tm is not None
+    _add_real_task(tm, task_id="task_c47", root_task_id="task_c47")
+    info = tm.get_task_info("task_c47")
+    assert info is not None
+    tm.update_main_task_state("task_c47", ProgressState.IN_PROGRESS, NOW.isoformat())
+
+    async def _run() -> None:
+        mark_wait_pausing(agent, "task_c47", "wait_c47")
+        res = await handle_wait_ended(
+            agent,
+            wait_id="wait_c47",
+            task_id="task_c47",
+            ended={"why": "request_ended", "other_root_task_id": "req_other_99"},
+            frame_expires_at=NOW + timedelta(days=7),
+            delivery_attempt=MAX_PAUSING_WAIT_ENDED_DEFERS,
+            stored_at=NOW,
+            now=NOW + timedelta(minutes=6),
+        )
+        assert res is False
+        await stage_shared_work_wait(
+            agent,
+            task_id="task_c47",
+            interrupt_id="int_c47",
+            reason={
+                "wait_id": "wait_c47",
+                "ends_by": (NOW + timedelta(minutes=35)).isoformat().replace("+00:00", "Z"),
+                "on": {"type": "request", "root_task_id": "req_other_99"},
+                "call_id": "call_c47",
+                "tool_use_id": "tu_c47",
+            },
+            msg_meta=info.meta,
+        )
+        tm.update_main_task_state("task_c47", ProgressState.WAITING, NOW.isoformat())
+        agent._interrupted_turn_sessions["task_c47"] = SimpleNamespace(
+            interrupts=[SimpleNamespace(interrupt_id="int_c47")],
+            strands=SimpleNamespace(replace_before_next_turn=False),
+        )
+        await finish_shared_work_wait(agent, "wait_c47", task_id="task_c47")
+        resp = agent._pending_interrupt_responses["task_c47"].interrupt_responses[0]["response"]
+        assert resp["ended"]["why"] == "request_ended"
+        assert resp["ended"]["other_root_task_id"] == "req_other_99"
+        assert resp["fallback"] is False
+        assert not resp.get("handed_on")
+        tool_reply = format_wait_ended_tool_result(resp, now=NOW)
+        assert tool_reply["why"] == "request_ended"
+        assert tool_reply["other_root_task_id"] == "req_other_99"
+
+    asyncio.run(_run())
+
+
+def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """§7.2 + §7.9: Count line wording, person filter, system-work empty, 60s cache (local & remote),
+    lead held-up workers addendum, DefaultContextEngine section, resumed-turn text, and prompt fragment."""
+
+    from custom_agents.agent_instructions import shared_agent_base_prompt
+    from custom_agents.context_engine.base import ContextAssemblyRequest
+    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.shared_work_context import (
+        apply_resumed_shared_work_context,
+        build_shared_work_context_for_agent,
+        clear_shared_work_count_cache,
+        refresh_shared_work_count_cache,
+        render_shared_work_count_line,
+    )
+    from custom_agents.task_steering_runtime import _build_interrupt_response_blocks
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringStatus, TaskSteeringType
+    from storage.change_ledger import open_request
+    from storage.coordination_repository import (
+        CoordinationRepository,
+        PersonWorkCount,
+        RequestKind,
+        insert_claim_tx,
+        insert_wait_tx,
+    )
+
+    clear_shared_work_count_cache()
+    assert 'shared_work(action="check")' in shared_agent_base_prompt
+
+    assert render_shared_work_count_line(PersonWorkCount(0, 0, 0, 0), is_team_lead=True) == ""
+    assert render_shared_work_count_line(PersonWorkCount(0, 0, 0, 2), is_team_lead=False) == ""
+    assert (
+        render_shared_work_count_line(PersonWorkCount(0, 0, 0, 1), is_team_lead=True)
+        == "1 of this request's workers is waiting for another request."
+    )
+    lead_line = render_shared_work_count_line(PersonWorkCount(3, 1, 1, 2), is_team_lead=True)
+    assert (
+        lead_line
+        == 'Other work for this person is running now: 3 requests (1 is a scheduled run; 1 holds claims). '
+        'Before changing shared files or records, check them with `shared_work(action="check")`. '
+        "2 of this request's workers are waiting for another request."
+    )
+    worker_line = render_shared_work_count_line(PersonWorkCount(3, 1, 1, 2), is_team_lead=False)
+    assert "workers are waiting" not in worker_line
+    assert "3 requests (1 is a scheduled run; 1 holds claims)" in worker_line
+
+    agent = _make_agent(tmp_path)
+    agent.is_team_lead = True
+    _add_real_task(agent.task_manager, task_id="req_alice_1", root_task_id="req_alice_1")
+    info = agent.task_manager.get_task_info("req_alice_1")
+    assert info is not None
+    from custom_agents.change_writers import verified_work_for_meta
+
+    alice1_req_id = verified_work_for_meta(agent, info.meta, root_task_id="req_alice_1").coordination_id
+    assert alice1_req_id
+    settings = agent.task_manager.storage_settings  # type: ignore[union-attr]
+    repo = CoordinationRepository(settings)
+    with repo.connect() as conn:
+        conn.begin_write()
+        open_request(conn, repo.dialect, team_id="team_sw", request_id=alice1_req_id, person_id="person_alice", now=NOW, root_task_id="req_alice_1")
+        open_request(conn, repo.dialect, team_id="team_sw", request_id="req_alice_2", person_id="person_alice", now=NOW, root_task_id="req_alice_2")
+        open_request(conn, repo.dialect, team_id="team_sw", request_id="req_bob_1", person_id="person_bob", now=NOW, root_task_id="req_bob_1")
+        insert_claim_tx(
+            conn,
+            repo.dialect,
+            team_id="team_sw",
+            claim_id="clm_alice_2",
+            request_id="req_alice_2",
+            root_task_id="req_alice_2",
+            person_id="person_alice",
+            agent_id="agent_worker_1",
+            task_id="sub_a2",
+            resources=("file:team/q4.md",),
+            reason="Editing Q4",
+            created_at=NOW,
+            ends_at=NOW + timedelta(minutes=15),
+        )
+        insert_wait_tx(
+            conn,
+            repo.dialect,
+            team_id="team_sw",
+            wait_id="wait_alice_1",
+            request_id=alice1_req_id,
+            root_task_id="req_alice_1",
+            person_id="person_alice",
+            agent_id="agent_worker_2",
+            task_id="sub_a1",
+            target_type="resource",
+            resource_key="file:team/q4.md",
+            reason="Waiting for Q4",
+            created_at=NOW,
+            ends_by=NOW + timedelta(minutes=35),
+        )
+        conn.commit()
+    repo.update_request_metadata(team_id="team_sw", request_id="req_alice_2", kind=RequestKind.SCHEDULED_RUN.value, title="Morning digest")
+
+    ctx1 = build_shared_work_context_for_agent(agent, info.meta, task_id="req_alice_1", now=NOW, monotonic_now=100.0)
+    assert "1 request (1 is a scheduled run; 1 holds claims)" in ctx1.text
+    assert "1 of this request's workers is waiting for another request." in ctx1.text
+
+    with repo.connect() as conn:
+        conn.begin_write()
+        open_request(conn, repo.dialect, team_id="team_sw", request_id="req_alice_3", person_id="person_alice", now=NOW, root_task_id="req_alice_3")
+        conn.commit()
+    ctx_cached = build_shared_work_context_for_agent(agent, info.meta, task_id="req_alice_1", now=NOW, monotonic_now=130.0)
+    assert "1 request (" in ctx_cached.text
+
+    ctx_fresh = build_shared_work_context_for_agent(agent, info.meta, task_id="req_alice_1", now=NOW, monotonic_now=161.0)
+    assert "2 requests (1 is a scheduled run; 1 holds claims)" in ctx_fresh.text
+
+    sys_meta = MessageMeta(from_agent_name="system", to_named_agent_type="TeamArchitect")
+    ctx_sys = build_shared_work_context_for_agent(agent, sys_meta, task_id="sys_task", now=NOW, monotonic_now=162.0)
+    assert ctx_sys.text == ""
+
+    clear_shared_work_count_cache()
+    rpc_calls: list[dict[str, Any]] = []
+
+    async def _stub_count_rpc(
+        _agent: Any, kind: str, body: dict[str, Any], *, authority: Any = None, timeout: Any = None
+    ) -> dict[str, Any]:
+        assert kind == "shared_work.count"
+        rpc_calls.append(dict(body))
+        return {
+            "outcome": "ok",
+            "other_requests": 2,
+            "scheduled_runs": 0,
+            "holding_claims": 1,
+            "waiting_in_this_request": 0,
+        }
+
+    monkeypatch.setattr("custom_agents.shared_work_context.ask_team", _stub_count_rpc)
+    remote_worker = _make_agent(tmp_path / "remote")
+    remote_worker.is_team_lead = False
+    remote_worker._protocol1_work_bridge = SimpleNamespace()
+    _add_real_task(remote_worker.task_manager, task_id="req_alice_1", root_task_id="req_alice_1")
+    r_info = remote_worker.task_manager.get_task_info("req_alice_1")
+    assert r_info is not None
+
+    async def _run_remote() -> None:
+        c1 = await refresh_shared_work_count_cache(remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=200.0)
+        assert c1 is not None and c1.other_requests == 2
+        c2 = await refresh_shared_work_count_cache(remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=220.0)
+        assert c2 is not None and c2.other_requests == 2
+        assert len(rpc_calls) == 1
+
+    asyncio.run(_run_remote())
+    ctx_remote = build_shared_work_context_for_agent(
+        remote_worker, r_info.meta, task_id="req_alice_1", now=NOW, monotonic_now=225.0
+    )
+    assert "2 requests (1 holds claims)" in ctx_remote.text
+
+    engine = DefaultContextEngine(
+        agent_id="agent_lead_1",
+        logger=agent._logger,
+        task_manager=agent.task_manager,
+        conversation_store=None,
+        conversation_compactor=None,
+        workspace_dir=agent.workspace_dir,
+        model=SimpleNamespace(count_tokens=lambda *_a, **_k: 10),
+        is_team_lead=True,
+        adapters=ContextEngineAdapters(
+            build_request_time_context=lambda _m: "",
+            build_request_conversation_context=lambda _m, _t: "",
+            build_team_routing_prompt_context=lambda: "",
+            verified_person_of=lambda _m: "person_alice",
+            build_shared_work_context=lambda m, tid=None: build_shared_work_context_for_agent(
+                agent, m, task_id=tid or "", now=NOW, monotonic_now=300.0
+            ),
+        ),
+    )
+    assembly = engine.assemble(
+        ContextAssemblyRequest(
+            incoming_content=info.task,
+            incoming_header=info.header,
+            incoming_meta=info.meta,
+            identity_meta=info.meta,
+            execution_task_id="req_alice_1",
+            incoming_message_json="{}",
+        )
+    )
+    sw_sections = [s for s in assembly.sections if s.name == "shared_work_context"]
+    assert len(sw_sections) == 1 and sw_sections[0].pinned is True
+    assert "2 requests (1 is a scheduled run; 1 holds claims)" in sw_sections[0].text
+
+    fake_session = SimpleNamespace(interrupts=[SimpleNamespace(interrupt_id="int_r1")])
+    str_steering = TaskSteering(
+        steering_id="st_1",
+        task_id="req_alice_1",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        status=TaskSteeringStatus.PENDING,
+        interrupt_responses=[{"interrupt_id": "int_r1", "response": "Yes, go ahead."}],
+    )
+    blocks_str = _build_interrupt_response_blocks(fake_session, str_steering, shared_work_note=ctx_fresh.text)  # type: ignore[arg-type]
+    assert "Yes, go ahead." in blocks_str[0]["interruptResponse"]["response"]
+    assert "2 requests (1 is a scheduled run; 1 holds claims)" in blocks_str[0]["interruptResponse"]["response"]
+
+    dict_steering = TaskSteering(
+        steering_id="st_2",
+        task_id="req_alice_1",
+        steering_type=TaskSteeringType.INTERRUPT_RESPONSE,
+        status=TaskSteeringStatus.PENDING,
+        interrupt_responses=[
+            {
+                "interrupt_id": "int_r1",
+                "response": {
+                    "kind": SHARED_WORK_WAIT_RESPONSE_KIND,
+                    "wait_id": "w1",
+                    "ended": {"why": "request_ended", "other_root_task_id": "req_alice_2"},
+                },
+            }
+        ],
+    )
+    blocks_dict = _build_interrupt_response_blocks(fake_session, dict_steering, shared_work_note=ctx_fresh.text)  # type: ignore[arg-type]
+    formatted = format_wait_ended_tool_result(blocks_dict[0]["interruptResponse"]["response"], now=NOW)
+    assert "2 requests (1 is a scheduled run; 1 holds claims)" in formatted["shared_work_context"]
+
+    fake_strands = SimpleNamespace(system_prompt="Base prompt.")
+    apply_resumed_shared_work_context(fake_strands, ctx_fresh.text)
+    assert "2 requests (1 is a scheduled run; 1 holds claims)" in fake_strands.system_prompt
+    apply_resumed_shared_work_context(fake_strands, "")
+    assert fake_strands.system_prompt == "Base prompt."
+
+
+def test_cp12_claim_expiry_reminder_two_minutes_deduped_per_period(tmp_path: Path) -> None:
+    """§7.4: 2-minute claim-expiry reminder fires once per (claim_id, ends_at) inside 120s,
+    fires again after extension (new ends_at), and stays silent when >120s, released, or expired."""
+
+    from custom_agents.shared_work_context import (
+        build_shared_work_context_for_agent,
+        clear_shared_work_count_cache,
+        record_claim_lifecycle,
+    )
+
+    clear_shared_work_count_cache()
+    agent = _make_agent(tmp_path)
+    tm = agent.task_manager
+    assert tm is not None
+    _add_real_task(tm, task_id="task_rem", root_task_id="task_rem")
+    info = tm.get_task_info("task_rem")
+    assert info is not None
+    ends_p1 = NOW + timedelta(minutes=15)
+
+    async def _run() -> None:
+        await record_claim_lifecycle(
+            agent,
+            task_id="task_rem",
+            action="claim",
+            claim_id="clm_rem_1",
+            resources=["file:team/reports/"],
+            ends_at_iso=ends_p1.isoformat().replace("+00:00", "Z"),
+            extensions_used=0,
+        )
+        c_early = build_shared_work_context_for_agent(
+            agent, info.meta, task_id="task_rem", now=ends_p1 - timedelta(seconds=180)
+        )
+        assert c_early.text == ""
+
+        c_due = build_shared_work_context_for_agent(
+            agent, info.meta, task_id="task_rem", now=ends_p1 - timedelta(seconds=90)
+        )
+        expected_hhmm = ends_p1.strftime("%H:%M UTC")
+        assert (
+            f"Your claim on file:team/reports/ ends at {expected_hhmm} (2 extensions left): "
+            "extend it, release it, or leave a note."
+        ) in c_due.text
+        assert c_due.commit is not None
+        c_due.commit()
+
+        c_dup = build_shared_work_context_for_agent(
+            agent, info.meta, task_id="task_rem", now=ends_p1 - timedelta(seconds=60)
+        )
+        assert c_dup.text == ""
+
+        ends_p2 = ends_p1 + timedelta(minutes=10)
+        await record_claim_lifecycle(
+            agent,
+            task_id="task_rem",
+            action="extend",
+            claim_id="clm_rem_1",
+            resources=["file:team/reports/"],
+            ends_at_iso=ends_p2.isoformat().replace("+00:00", "Z"),
+            extensions_used=1,
+        )
+        c_due2 = build_shared_work_context_for_agent(
+            agent, info.meta, task_id="task_rem", now=ends_p2 - timedelta(seconds=100)
+        )
+        assert f"ends at {ends_p2.strftime('%H:%M UTC')} (1 extension left)" in c_due2.text
+
+        await record_claim_lifecycle(agent, task_id="task_rem", action="release", claim_id="clm_rem_1")
+        c_rel = build_shared_work_context_for_agent(
+            agent, info.meta, task_id="task_rem", now=ends_p2 - timedelta(seconds=30)
+        )
+        assert c_rel.text == ""
+
+    asyncio.run(_run())
+
+
+def test_cp12_task_result_coordination_exception_only_all_six_events_wire_roundtrip_and_lead_rendering(
+    tmp_path: Path,
+) -> None:
+    """§7.9: Ordinary claims omit task.result.coordination; all 6 exception kinds validate against
+    frozen TaskResultBody, cap at 8 with accurate total, survive wire decode, and render for lead."""
+
+    from custom_agents.prompt_context_sanitization import render_incoming_message_summary
+    from custom_agents.protocol1_delegation import decode_task_result_body_to_envelope
+    from custom_agents.protocol1_work import build_task_result_body
+    from custom_agents.shared_work_context import (
+        build_task_result_coordination,
+        record_claim_lifecycle,
+        record_coordination_note_left,
+        record_coordination_wait_refused,
+        record_coordination_write_refused,
+        render_coordination_events_line,
+    )
+    from custom_messages.wire.models import TaskResultBody
+
+    agent = _make_agent(tmp_path)
+    tm = agent.task_manager
+    assert tm is not None
+
+    async def _run() -> None:
+        _add_real_task(tm, task_id="sub_clean", root_task_id="root_1")
+        await record_claim_lifecycle(
+            agent,
+            task_id="sub_clean",
+            action="claim",
+            claim_id="clm_clean",
+            resources=["file:team/clean.md"],
+            ends_at_iso=(NOW + timedelta(minutes=15)).isoformat().replace("+00:00", "Z"),
+            extensions_used=0,
+        )
+        await record_claim_lifecycle(agent, task_id="sub_clean", action="release", claim_id="clm_clean")
+        clean_events = build_task_result_coordination(agent, "sub_clean", now=NOW)
+        assert clean_events == []
+        clean_task = Task(
+            task_id="sub_clean",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            task_state=[(ProgressState.COMPLETED, NOW.isoformat())],
+            answer="Done cleanly.",
+        )
+        clean_body = build_task_result_body(
+            task=clean_task,
+            delivery_ref=None,
+            require_delivery_ref=False,
+            coordination=clean_events,
+        )
+        assert "coordination" not in clean_body
+        TaskResultBody.model_validate(clean_body)
+
+        _add_real_task(tm, task_id="sub_exc", root_task_id="root_1")
+        tm.append_history_entry(
+            "sub_exc",
+            "Waited for resource",
+            details={
+                "event": SHARED_WORK_WAIT_ENDED_EVENT,
+                "wait_id": "w_res_1",
+                "on": {"type": "resource", "resource": "file:team/q4.md"},
+                "why": "claim_granted",
+                "claim_id": "clm_g1",
+                "fallback": False,
+            },
+        )
+        tm.append_history_entry(
+            "sub_exc",
+            "Waited for request",
+            details={
+                "event": SHARED_WORK_WAIT_ENDED_EVENT,
+                "wait_id": "w_req_1",
+                "on": {"type": "request", "root_task_id": "root_other"},
+                "why": "request_ended",
+                "fallback": False,
+            },
+        )
+        await record_coordination_wait_refused(
+            agent,
+            task_id="sub_exc",
+            target={"type": "resource", "resource": "file:team/q4.md"},
+            reason="loop",
+        )
+        record_coordination_write_refused(agent, task_id="sub_exc", resource="file:team/budget.md")
+        await record_claim_lifecycle(
+            agent,
+            task_id="sub_exc",
+            action="extend",
+            claim_id="clm_expired_max",
+            resources=["file:team/old.md"],
+            ends_at_iso=(NOW - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+            extensions_used=2,
+        )
+        for i in range(10):
+            await record_coordination_note_left(agent, task_id="sub_exc", resource=f"file:team/n{i}.md")
+
+        # Simulate process restart: drop in-memory mirrors so build_task_result_coordination
+        # must reconstruct all 6 events from durable execution_history alone!
+        agent._shared_work_task_coord_events.clear()
+        agent._shared_work_tracked_claims.clear()
+        exc_events = build_task_result_coordination(agent, "sub_exc", now=NOW)
+        assert len(exc_events) == 6
+        by_kind = {e["event"]: e for e in exc_events}
+        assert by_kind["waited_for_resource"] == {
+            "event": "waited_for_resource",
+            "waits": [{"resource": "file:team/q4.md", "ended": "claim_granted"}],
+            "total": 1,
+        }
+        assert by_kind["waited_for_request"] == {
+            "event": "waited_for_request",
+            "waits": [{"other_root_task_id": "root_other", "ended": "request_ended"}],
+            "total": 1,
+        }
+        assert by_kind["wait_refused"]["refusals"] == [
+            {"on": "resource", "resource": "file:team/q4.md", "reason": "loop"}
+        ]
+        assert by_kind["write_refused"]["resources"] == ["file:team/budget.md"]
+        assert by_kind["claim_ran_out"]["resources"] == ["file:team/old.md"]
+        assert len(by_kind["note_left"]["resources"]) == 8
+        assert by_kind["note_left"]["total"] == 10
+
+        exc_task = Task(
+            task_id="sub_exc",
+            parent_task_id="root_1",
+            task_type=MessageMetaType.RESPONSE,
+            task_state=[(ProgressState.COMPLETED, NOW.isoformat())],
+            answer="Done with caveats.",
+        )
+        wire_body = build_task_result_body(
+            task=exc_task,
+            delivery_ref=None,
+            require_delivery_ref=False,
+            coordination=exc_events,
+        )
+        TaskResultBody.model_validate(wire_body)
+        decoded = decode_task_result_body_to_envelope(
+            wire_body,
+            message_id="019a0000-0000-7000-8000-000000009955",
+            idempotency_key="ik_exc",
+            sender_agent_id="worker_1",
+            sender_runtime_id="rt_w1",
+            receiver_agent_id="agent_lead_1",
+            issued_at=NOW,
+        )
+        assert len(decoded.coordination) == 6
+        assert isinstance(decoded.envelope.msg_content, Task)
+        assert decoded.envelope.msg_content.coordination is not None
+        assert len(decoded.envelope.msg_content.coordination) == 6
+
+        line = render_coordination_events_line(decoded.coordination)
+        assert "waited for file:team/q4.md (claim granted)" in line
+        assert "waited for request root_other (request ended)" in line
+        assert "wait refused on file:team/q4.md (loop)" in line
+        assert "write refused on file:team/budget.md" in line
+        assert "claim ran out after last extension on file:team/old.md" in line
+        assert "(+2 more)" in line
+        summary = render_incoming_message_summary(
+            content=decoded.envelope.msg_content,
+            header=decoded.envelope.msg_header,
+            meta=decoded.envelope.msg_meta,
+        )
+        assert "- Coordination: " in summary
+
+    asyncio.run(_run())

@@ -836,6 +836,7 @@ def build_task_result_body(
     intent_version: Optional[int] = None,
     steering_seen: Optional[str] = None,
     assumptions: Sequence[Mapping[str, Any]] = (),
+    coordination: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build a contract-valid protocol 1 ``task.result`` body from an agent's terminal ``Task``.
 
@@ -878,6 +879,8 @@ def build_task_result_body(
     encoded_assumptions = encode_wire_assumptions(assumptions)
     if encoded_assumptions:
         body["assumptions"] = encoded_assumptions
+    if coordination:
+        body["coordination"] = [dict(item) for item in coordination]
     return body
 
 
@@ -3653,6 +3656,7 @@ class AgentProtocol1WorkBridge:
         intent_version: Optional[int] = None,
         steering_seen: Optional[str] = None,
         assumptions: Sequence[Mapping[str, Any]] = (),
+        coordination: Sequence[Mapping[str, Any]] = (),
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue (copy-first to ``work.team``), and publish ``task.result``."""
 
@@ -3722,6 +3726,7 @@ class AgentProtocol1WorkBridge:
                 intent_version=intent_version,
                 steering_seen=steering_seen,
                 assumptions=resolved_assumptions,
+                coordination=coordination,
             )
             audience = {
                 "installation": identity.installation,
@@ -4350,6 +4355,7 @@ class AgentProtocol1WorkBridge:
         intent_version: Optional[int] = None,
         steering_seen: Optional[str] = None,
         assumptions: Sequence[Mapping[str, Any]] = (),
+        coordination: Sequence[Mapping[str, Any]] = (),
     ) -> PublishAttemptResult:
         """Sign once and enqueue (copy-first to ``work.team``) a delegated ``task.result`` to ``requester_agent_id``."""
 
@@ -4418,6 +4424,7 @@ class AgentProtocol1WorkBridge:
                 intent_version=intent_version,
                 steering_seen=steering_seen,
                 assumptions=resolved_assumptions,
+                coordination=coordination,
             )
             audience = {
                 "installation": identity.installation,
@@ -8129,6 +8136,13 @@ async def dispatch_agent_protocol1_outbound(
                 or ()
             )
             result_steering_seen = extract_last_steering_seen_from_history(history_source)
+        from custom_agents.shared_work_context import build_task_result_coordination
+
+        result_coordination = build_task_result_coordination(
+            agent,
+            content.task_id,
+            task_info=task_info,
+        )
         await bridge.send_delegated_task_result(
             task=content,
             requester_agent_id=requester_agent_id,
@@ -8139,6 +8153,7 @@ async def dispatch_agent_protocol1_outbound(
             person_id=person_id,
             intent_version=result_intent_version,
             steering_seen=result_steering_seen,
+            coordination=result_coordination,
         )
         coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
             bridge, "custody_coordinator", None

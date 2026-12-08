@@ -2750,6 +2750,26 @@ async def _handle_task_response(
         parent_task_id,
         subtask_info.task.task_id,
     )
+    if sub_task_response.coordination:
+        from custom_agents.shared_work_context import render_coordination_events_line
+
+        coord_line = render_coordination_events_line(sub_task_response.coordination)
+        if coord_line:
+            await self.task_manager.operations_runtime.run(
+                partial(
+                    self.task_manager.append_history_entry,
+                    parent_task_id,
+                    f"Subtask {subtask_info.task.task_id} coordination: {coord_line}",
+                    entry_type=TaskHistoryType.SUBTASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    related_task_id=subtask_info.task.task_id,
+                    agent_name=msg_meta.from_agent_name,
+                    details={
+                        "event": "subtask_coordination_summary",
+                        "coordination": list(sub_task_response.coordination),
+                    },
+                )
+            )
     if next_state == ProgressState.PAUSED:
         paused_trigger = (
             self._recoverable_trigger_from_task_history(sub_task_response)

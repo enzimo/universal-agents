@@ -26,6 +26,11 @@ from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from custom_agents.agent_requests import ask_team
+from custom_agents.shared_work_context import (
+    record_claim_lifecycle,
+    record_coordination_note_left,
+    record_coordination_wait_refused,
+)
 from custom_agents.shared_work_keys import resolve_resource_key
 from custom_agents.shared_work_runtime import (
     SHARED_WORK_WAIT_KIND,
@@ -337,6 +342,50 @@ async def shared_work(
                 raise ValueError("wait requires either resource (with reason) or root_task_id.")
 
         reply = await call_shared_work_service(agent, action=act, body=body)
+        if act == "claim" and reply.get("outcome") == "ok":
+            claim_obj = reply.get("claim") if isinstance(reply.get("claim"), Mapping) else None
+            if claim_obj is not None and claim_obj.get("claim_id"):
+                await record_claim_lifecycle(
+                    agent,
+                    task_id=task_id,
+                    action="claim",
+                    claim_id=str(claim_obj["claim_id"]),
+                    resources=list(claim_obj.get("resources") or body.get("resources") or ()),
+                    ends_at_iso=str(claim_obj.get("ends_at") or ""),
+                    extensions_used=int(claim_obj.get("extensions_used") or 0),
+                )
+        elif act == "extend" and reply.get("outcome") == "ok":
+            claim_obj = reply.get("claim") if isinstance(reply.get("claim"), Mapping) else None
+            if claim_obj is not None and claim_obj.get("claim_id"):
+                await record_claim_lifecycle(
+                    agent,
+                    task_id=task_id,
+                    action="extend",
+                    claim_id=str(claim_obj["claim_id"]),
+                    resources=list(claim_obj.get("resources") or ()),
+                    ends_at_iso=str(claim_obj.get("ends_at") or ""),
+                    extensions_used=int(claim_obj.get("extensions_used") or 0),
+                )
+        elif act == "release" and reply.get("outcome") == "ok":
+            await record_claim_lifecycle(
+                agent,
+                task_id=task_id,
+                action="release",
+                claim_id=str(body.get("claim_id") or ""),
+            )
+        elif act == "note" and reply.get("outcome") == "ok":
+            await record_coordination_note_left(
+                agent,
+                task_id=task_id,
+                resource=str(body.get("resource") or ""),
+            )
+        elif act == "wait" and reply.get("outcome") == "refused":
+            await record_coordination_wait_refused(
+                agent,
+                task_id=task_id,
+                target=body["on"],
+                reason=str(reply.get("reason") or ""),
+            )
         if act == "wait" and reply.get("outcome") == "ok":
             if tool_context is not None and callable(getattr(tool_context, "interrupt", None)):
                 tool_use_id, call_id = _extract_tool_use_and_call_id(agent, tool_context)
@@ -359,7 +408,24 @@ async def shared_work(
                     clear_wait_pausing(agent, task_id, wait_id)
                     raise
                 clear_wait_pausing(agent, task_id, wait_id)
-                return json.dumps(format_wait_ended_tool_result(response, wait_id=wait_id), default=str)
+                formatted = format_wait_ended_tool_result(response, wait_id=wait_id)
+                if (
+                    formatted.get("why") == "claim_granted"
+                    and not formatted.get("claim_already_expired")
+                    and isinstance(formatted.get("claim"), Mapping)
+                    and formatted["claim"].get("claim_id")
+                ):
+                    granted = formatted["claim"]
+                    await record_claim_lifecycle(
+                        agent,
+                        task_id=task_id,
+                        action="grant",
+                        claim_id=str(granted["claim_id"]),
+                        resources=list(granted.get("resources") or ()),
+                        ends_at_iso=str(granted.get("ends_at") or ""),
+                        extensions_used=int(granted.get("extensions_used") or 0),
+                    )
+                return json.dumps(formatted, default=str)
         return json.dumps(sanitize_shared_work_reply(reply), default=str)
     except InterruptException:
         raise
