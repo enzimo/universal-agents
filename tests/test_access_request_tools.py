@@ -562,3 +562,17 @@ async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refu
     assert by_id[refused_id]["status"] == "refused" and "data/reports/q1.csv" in by_id[refused_id]["reason"]
     assert "refused when applied only with the corrected target" in directive
     await asyncio.wait_for(worker._pending_work_task, 2)
+
+
+def test_advance_approval_for_knowledge_pages_is_never_asked_for_one_use() -> None:
+    """fn:knowledge_publish counts no one-time grant (access_control.knowledge_publish), so asking for one is refused."""
+
+    from custom_messages.contracts.access_v2 import GrantLifetime, TargetKind, TargetRefV1
+    from custom_tools.providers.access import _refuse_one_time_only_tool
+
+    publish = TargetRefV1(kind=TargetKind.TOOL, id="fn:knowledge_publish")
+    with pytest.raises(ValueError, match="lifetime 'task'"):
+        _refuse_one_time_only_tool(publish, GrantLifetime.ONE_TIME)
+    for lifetime in (GrantLifetime.TASK, GrantLifetime.UNTIL_REVOKED):
+        _refuse_one_time_only_tool(publish, lifetime)
+    _refuse_one_time_only_tool(TargetRefV1(kind=TargetKind.TOOL, id="fn:schedules"), GrantLifetime.ONE_TIME)

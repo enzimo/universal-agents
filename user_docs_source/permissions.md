@@ -454,6 +454,33 @@ much is older than 30, 90, 180 and 365 days.
 With authorization off, TeamLead asks for your agreement in the chat before
 each clean-up.
 
+## Publishing team knowledge pages without asking
+
+Agents working for you only *propose* changes to team knowledge pages; each
+proposal waits under **Knowledge → My proposals** until you or the knowledge
+curator publish it. When you ask an agent for many team pages, you can approve
+them ahead of time instead (tool `fn:knowledge_publish`):
+
+- **Ahead of a request.** Before writing several team pages for you, an agent
+  asks once. In the Inbox, **Approve** with **Keep for later tasks** unticked
+  covers that request's pages; ticked, it also covers later requests until you
+  remove it. When TeamLead asks with **TeamLead may hand on** ticked, the
+  agents it asks to help get it too.
+- **For all your work.** Turn on **Let agents publish team pages without
+  asking** at the top of **My proposals**, or send
+  `/access grant agent-type:TeamArchitect fn:knowledge_publish write --delegate-depth 1`.
+  TeamLead passes it on to the agents it asks to help with your work. Turning
+  the switch off removes every approval of this tool for your work, including
+  ones for a single request, and agents propose again from their next change.
+- **What still waits for you.** Changes with private details the fixed rules
+  notice (contact details, birth dates, text copied from your memories) stay
+  proposals. Passwords, keys, tokens and identity numbers are refused as always,
+  and the agents' write limits still apply. The page history says "published
+  with advance approval", never the agent's own description of your work.
+- One-time approvals are never offered for it: one page is not a request's
+  pages. With access control off (`authorization.enabled: false`) there are no
+  approvals, so agents always propose and you publish from **My proposals**.
+
 ## Access proposals
 
 Some access cannot be handed on or asked for one tool at a time: a service that

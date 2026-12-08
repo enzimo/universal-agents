@@ -1620,7 +1620,21 @@ knowledge base), plus task history:
   `knowledge_curation_team`; `custom_agents/knowledge_curation_runtime.py`
   skips a run with nothing to review). Its tools (`fn:knowledge_curation`) are
   in the `knowledge_review` tool set that the curator and people hold, never
-  the team lead. The `knowledge_recall` memory step adds matching page titles
+  the team lead. Advance approval (`fn:knowledge_publish`, owner's decision
+  2026-12-08) is the one exception to "agents only propose": when the agent
+  and the person both hold it for this work, the service applies an agent's
+  team write, note or archive at once with a fixed history entry, unless it
+  has review flags. The service asks through a port
+  (`may_publish`, `custom_agents/knowledge_publish_access.py`) only for agents'
+  team changes in work for a person; the check
+  (`access_control/knowledge_publish.py`) reads grants without spending any,
+  counts no one-time grant, and records a worker's hand-on from TeamLead's
+  delegable grant through the ordinary decision. It never refuses a call, so
+  it is not bundled into the pre-tool hook's `decide_all`. People give it in
+  the Inbox (for one request or until revoked), with `/access`, or with the
+  Knowledge page switch (`assistant_gateway/knowledge_advance_approval.py`),
+  which gives TeamLead a lasting, automatically delegable grant for the
+  person's work and, turned off, removes every grant of the tool for it. The `knowledge_recall` memory step adds matching page titles
   to the team lead's turns. Exact duplicate active team pages, found from the
   existing content fingerprints, trigger cleanup even when nothing else is
   wrong. Frozen notes stay open until a later run can merge them after the

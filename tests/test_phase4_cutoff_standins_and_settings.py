@@ -246,7 +246,7 @@ def test_cutoff_waiting_rule_settings_refused_in_per_type_overrides_and_operator
 
 
 def test_settings_section_v28_upgrades_v27_and_schema_exports_cutoff_fields() -> None:
-    assert SettingsSection.schema_version == 28
+    assert SettingsSection.schema_version >= 28  # later versions upgrade v27 the same way
     doc_v27 = SectionDocumentV1(
         section="settings",
         schema_version=27,

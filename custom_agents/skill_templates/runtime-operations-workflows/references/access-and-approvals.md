@@ -176,6 +176,15 @@ operator).
   operator's `mcp.load_retry_window_minutes`) and then tell administrators in
   the Inbox; `find_tools` and `mcp_connections(action="list")` show the reason
   (`load_status`), so tell the person instead of asking for a restart.
+- **Team knowledge pages**: in work for a person, `team/` page changes wait
+  as proposals under **Knowledge → My proposals** unless the person approved
+  ahead of time with `fn:knowledge_publish`. Before writing several team pages
+  for one request, call `request_access` once for it (level write, lifetime
+  until_revoked, `hand_on=true` when workers write them) and name the pages;
+  the person approves for this request or keeps it, or has already turned on
+  **Let agents publish team pages without asking** on the Knowledge page.
+  Changes with flagged private details still wait for review, and one-time
+  requests for it are refused.
 - **Code**: shell commands and Python run in a sandbox that reaches the
   person's own folder and the shared `team/` and `agents/` folders, and the
   network through internet access. Running outside the sandbox

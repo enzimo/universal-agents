@@ -196,6 +196,20 @@ def _lifetime(lifetime: str) -> GrantLifetime:
         raise ValueError("lifetime is one_time, task, until (with hours) or until_revoked.") from exc
 
 
+def _refuse_one_time_only_tool(target: Any, lifetime: GrantLifetime) -> None:
+    """Advance approval for team knowledge changes counts no one-time grant
+    (``custom_agents.knowledge_publish_access``), so asking for one would get an
+    approval that changes nothing."""
+
+    from access_control.knowledge_publish import KNOWLEDGE_PUBLISH_TOOL_ID
+
+    if lifetime is GrantLifetime.ONE_TIME and getattr(target, "id", "") == KNOWLEDGE_PUBLISH_TOOL_ID:
+        raise ValueError(
+            f"{KNOWLEDGE_PUBLISH_TOOL_ID} approves the team pages of a whole request, not one page. "
+            "Ask with lifetime 'task' (this request) or 'until_revoked' (the person chooses whether to keep it)."
+        )
+
+
 def _context() -> tuple[Any, AccessRequests, Any, Any, str | None]:
     """The agent, its request service, its principal, its person and task id."""
 
@@ -391,6 +405,7 @@ def request_access(
         target = _target(tool_id, "", folder)
         parsed_level = _level(level)
         parsed_lifetime = _lifetime(lifetime)
+        _refuse_one_time_only_tool(target, parsed_lifetime)
         parsed_hours = int(hours) or None
         tool_use_id = str(tool_context.tool_use.get("toolUseId") or "") or None
 

@@ -17,8 +17,10 @@ Agents hold them by role. Members hold the runtime sets too, because an agent
 never exceeds the person it works for and these sets only let agents do their
 own work. Members also hold the ``standard`` set (everyday tools, never code
 or platform controls), the ``sandboxed_code`` set (shell and Python in the
-sandbox, never unconfined) and the ``mcp_servers`` set (MCP servers an
-administrator installed), so that they can authorize agents for their own
+sandbox, never unconfined), the ``mcp_servers`` set (MCP servers an
+administrator installed), ``knowledge_review`` (publishing their own proposed
+team knowledge changes) and ``knowledge_publishing`` (letting agents change
+team pages without a proposal, ``fn:knowledge_publish``), so that they can authorize agents for their own
 work (decision D13) without an administrator deciding each request; an
 administrator restricts a member with a block. Sandboxed code reaches only the
 person's own folders and the shared folders, and the network only with
@@ -77,6 +79,10 @@ MCP_SERVERS_SET = MCP_SERVERS_TOOL_SET
 # (fn:knowledge_curation): only the curator's agent type and people hold it
 # (owner's decision 2026-10-10). Other system duties do not authorize publication.
 KNOWLEDGE_REVIEW_SET = "knowledge_review"
+# Advance approval for team knowledge changes (fn:knowledge_publish): members
+# hold it so they can give it to agents for their own work; no agent role or
+# type holds it by default (owner's decision 2026-12-08).
+KNOWLEDGE_PUBLISHING_SET = "knowledge_publishing"
 # The tool that opens the network for sandboxed code (custom_agents.code_access).
 INTERNET_TOOL_ID = "fn:internet"
 STANDARD_TOOL_SETS_BY_ROLE: dict[str, tuple[str, ...]] = {
@@ -89,7 +95,8 @@ STANDARD_TOOL_SETS_BY_ROLE: dict[str, tuple[str, ...]] = {
     # person the person side still applies, as for every agent.
     AGENT_ROLE_SYSTEM: (AGENT_RUNTIME_SET, SYSTEM_DUTIES_SET, SANDBOXED_CODE_SET),
     PERSON_ROLE_MEMBER: (
-        AGENT_RUNTIME_SET, TEAM_LEAD_RUNTIME_SET, STANDARD_SET, SANDBOXED_CODE_SET, MCP_SERVERS_SET, KNOWLEDGE_REVIEW_SET
+        AGENT_RUNTIME_SET, TEAM_LEAD_RUNTIME_SET, STANDARD_SET, SANDBOXED_CODE_SET, MCP_SERVERS_SET, KNOWLEDGE_REVIEW_SET,
+        KNOWLEDGE_PUBLISHING_SET,
     ),
 }
 STANDARD_TOOL_SETS_BY_AGENT_TYPE: dict[str, tuple[str, ...]] = {
@@ -157,6 +164,7 @@ __all__ = [
     "AGENT_RUNTIME_SET",
     "INTERNET_SET",
     "INTERNET_TOOL_ID",
+    "KNOWLEDGE_PUBLISHING_SET",
     "MCP_SERVERS_SET",
     "SANDBOXED_CODE_SET",
     "STANDARD_SET",

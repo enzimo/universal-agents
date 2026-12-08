@@ -31,7 +31,7 @@ class KnowledgeWriteLimits(BaseModel):
     # All knowledge writes (pages, notes, contributions, archives) one agent may make per hour.
     writes_per_agent_per_hour: int = Field(default=30, ge=1, le=10000)
     # New pages (direct or proposed) one person's request may create.
-    new_pages_per_work: int = Field(default=10, ge=1, le=1000)
+    new_pages_per_work: int = Field(default=20, ge=1, le=1000)
     # Applied or proposed archives one agent may make per hour.
     archives_per_agent_per_hour: int = Field(default=5, ge=1, le=1000)
     # An edit equal to the current text or one of this many earlier revisions is refused.

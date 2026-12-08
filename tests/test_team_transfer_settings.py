@@ -917,3 +917,33 @@ def test_version_27_export_upgrades_with_cutoff_waiting_defaults_and_v28_carries
     assert imported_v28.agent.unreachable_overdue_seconds == 7_200
     assert imported_v28.agent.checkpoint_interval_seconds == 120
     assert imported_v28.agent.cutoff_deadline_action == "stop"
+
+
+def test_version_28_export_takes_the_new_page_limit_default_and_v29_carries_choice(tmp_path: Path) -> None:
+    """Settings v29 raises the default of agent.knowledge.limits.new_pages_per_work from 10 to 20."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV28(SettingsSection):
+        schema_version = 28
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path, _config = _old_instance(tmp_path / "src-v28")
+    target = tmp_path / "from-v28"
+    plan = _import(_export(tmp_path / "src-v28", path, ExportedAsV28()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    assert GatewayInstanceConfig.load(target / "instance_config.yaml").agent.knowledge.limits.new_pages_per_work == 20
+
+    def set_limit(config: Any) -> None:
+        config.agent.knowledge.limits.new_pages_per_work = 7
+
+    path2, _config2 = _old_instance(tmp_path / "src-v29", set_limit)
+    out2 = _export(tmp_path / "src-v29", path2)
+    assert {record.dotted: record.value for record in _records(out2)}["agent.knowledge.limits.new_pages_per_work"] == 7
+    target2 = tmp_path / "to-v29"
+    plan2 = _import(out2, target2, dry_run=False)
+    assert not plan2.by_outcome(RecordOutcome.REFUSED)
+    assert GatewayInstanceConfig.load(target2 / "instance_config.yaml").agent.knowledge.limits.new_pages_per_work == 7

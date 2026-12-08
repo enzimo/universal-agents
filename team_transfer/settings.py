@@ -154,7 +154,8 @@ class SettingsSection:
     # 28: agent.unreachable_overdue_seconds (default 86400, max 604800),
     #     agent.checkpoint_interval_seconds (default 300, max 300), and
     #     agent.cutoff_deadline_action (default 'partial_result') joined it.
-    schema_version: ClassVar[int] = 28
+    # 29: agent.knowledge.limits.new_pages_per_work default rose from 10 to 20.
+    schema_version: ClassVar[int] = 29
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -881,10 +882,13 @@ __all__ = [
 # agent.checkpoint_interval_seconds (default 300, max 300), and
 # agent.cutoff_deadline_action (default 'partial_result'); older exports omit them and take their
 # defaults while explicit choices travel unchanged.
+# V29 raised the default of agent.knowledge.limits.new_pages_per_work from 10 to 20 (owner's decision
+# 2026-12-08, so a request can write more team pages); an older export that omits it takes 20, and an
+# explicit choice travels unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 28 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 29 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -903,6 +907,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

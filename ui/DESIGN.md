@@ -1479,6 +1479,16 @@ knowledge pages. It applies the existing rules; it adds none.
   The meta line names the proposed page (`team/<name>`). Publishing a new page
   keeps that name; **Edit, then publish** on a new page adds a **Page name**
   field, filled with it, for when the name was taken meanwhile.
+- **My proposals** opens with **Publishing without asking**, in the Access
+  page's profile box: a line saying what it does (pages agents write for the
+  person go straight onto team pages; changes with private details still
+  wait; TeamArchitect passes it on to its helpers) and the standard slider
+  switch labeled **Let agents publish team pages without asking**, like the
+  Access page's history clean-up switch: flipping it saves at once, the
+  switch is disabled while saving, the gateway's sentence appears under it,
+  and a refusal puts it back with the reason. It shows even with nothing
+  waiting. Without access control, or for someone who is not a member, the
+  box holds only the gateway's explanation and no switch.
 - **My proposals** deciding several at once follows the Inbox **Notices**
   toolbar: above the rows, **Select all on this page** (a checkbox) on its own
   line, then **Publish selected (<n>)** (primary), **Withdraw selected (<n>)**

@@ -606,7 +606,7 @@ agent:
       window_minutes: 30                        # Window for the per-page edit limit and the edit-war check.
       page_edits_per_agent: 5                   # Edits one agent may make to the same page within the window.
       writes_per_agent_per_hour: 30             # All knowledge writes one agent may make per hour.
-      new_pages_per_work: 10                    # New pages one person's request may create (all its agents together).
+      new_pages_per_work: 20                    # New pages one person's request may create (all its agents together).
       archives_per_agent_per_hour: 5            # Applied or proposed page archives one agent may make per hour.
       recent_revisions_compared: 5              # An edit repeating the current text or one of this many earlier revisions is refused.
       edit_war_edits: 8                         # More edits than this within the window from 2+ agents freezes the page for agents.
