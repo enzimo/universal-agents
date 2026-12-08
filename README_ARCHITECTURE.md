@@ -9752,3 +9752,88 @@ frames, and adds zero-turn fixed-message reminders:
   `tests/test_phase4_late_work_and_custody_decide.py` (A3),
   `tests/test_phase4_cutoff_scenarios.py` (A4, reconnect barrier + all 13 scenarios of 11A.10),
   and `tests/test_live_phase4_step6_cut_off_work.py` (A5, live operator-mode NATS 2.15.3 + A5/B3).
+
+### Phase 4 Step 8: Shared-Work Coordination, Schedule Kind Defaults (Phase S), and Account Setup Deduplication (11A.12, B11, CG-3)
+
+- **Coordination storage (`storage.coordination_repository`, `storage.change_ledger`, `storage.retention_rules`, `storage.person_departure_repository`):**
+  Six durable SQLite/PostgreSQL tables store team-scoped shared-work coordination under strict
+  per-team transaction serialization (`coordination_team_locks` via `FOR UPDATE` on PostgreSQL and
+  `BEGIN IMMEDIATE` on SQLite): `work_claims`, `work_claim_resources`, `resource_notes`,
+  `work_waits`, and `coordination_pending_wait_ends`. Claims cover normalized resource keys
+  (`file:<folder>/`, `file:<path>`, `record:<kind>:...`, `account:<tool_id>:<team|person>`) with
+  ancestor/descendant folder overlap checks, strict `person_scope` isolation (personal folders and
+  records never collide across people), idempotent `(team_id, request_id)` retries, bounded
+  `expires_at` renewal and pruning, FIFO resource-wait granting, atomic `coordination_pending_wait_ends`
+  intent logging so `wait.ended` notices survive restarts, and covered-write `ChangeRefusal.RECORD_BUSY`
+  enforcement inside `check_change` (returning slim holder details plus `notes_total`). Departure
+  cleanup (`storage.person_departure_repository`) and retention pruning (`storage.retention_rules`)
+  clean up personal claims, waits, notes, and expired rows cleanly.
+- **Team services `shared_work.*` & durable `wait.ended` (`team_services.shared_work`, `team_services.wire_helpers`, `team_services.tasks`, `team_services.schedules`, `team_services.memory`, `team_services.custody`):**
+  `SharedWorkOperations` serves all eight frozen-wire `svc.team` operations (`shared_work.count`,
+  `shared_work.list`, `shared_work.check`, `shared_work.claim`, `shared_work.extend`,
+  `shared_work.release`, `shared_work.note`, `shared_work.wait`) with zero wire contract changes.
+  Privacy filtering (`coordination_seen_claim_wire`, `coordination_seen_note_wire`,
+  `collect_check_resources_tx`) exposes holder titles/reasons only to `this_request`,
+  `same_person`, or `team_maintenance` and hides other members' details behind `another_member`.
+  When claims release or expire, FIFO waiters are granted atomically and queued through
+  `Protocol1DurableOutbox` onto `work.control.<agent>` as `wait.ended` (`claim_granted`,
+  `request_ended`, `record_removed`, `limit_reached`). Background reconciliation sweeps expired
+  claims/waits, closed/terminal request claims, non-held task waits, expired backing records, and
+  unqueued `coordination_pending_wait_ends` rows across restarts. `tasks.inventory.reply` includes
+  live `claims` and `waiting_for` per task, and covered agent/scheduled/system record mutations
+  propagate `ChangeRefusal.RECORD_BUSY` (while exempting direct `ChangeWriterKind.PERSON` actions)
+  and `record_removed` wakes.
+- **Agent `shared_work` tool, waits, covered-write enrichment, Phase D `claims_seen`, and UI (`custom_tools.providers.shared_work`, `custom_agents.shared_work_runtime`, `custom_agents.shared_work_keys`, `custom_agents.shared_work_context`, `custom_agents.shared_work_text`, `custom_agents.record_busy_enrichment`, `custom_agents.protocol1_control_work`, `assistant_gateway.application.website_tasks`, `assistant_gateway/onboarding_web/assets/task_controls.js`):**
+  Agents use `shared_work` (catalog tool `fn:shared_work`, read/write levels in
+  `ua_definitions/access/tools/functions.yaml`) with trusted resource-key derivation
+  (`custom_agents.shared_work_keys`, never probing the filesystem before authorization), durable
+  `WaitReason.SHARED_WORK_WAIT` waits that wake via `work.control.<agent>` even while an agent's
+  work inbox is busy, prompt context and periodic renewal reminders
+  (`custom_agents.shared_work_context`), quoted external text sanitization
+  (`custom_agents.shared_work_text`), host-side `shared_work.check` enrichment for
+  `ChangeRefusal.RECORD_BUSY` across file/knowledge/memory/schedule/objective/heartbeat write
+  tools (`custom_agents.record_busy_enrichment`), and Phase D pre-execution checks on `shell` and
+  `python_env` (`check_writable_folder_claims`, pausing once with
+  `reason_code=claims_in_writable_folders` until re-called with `claims_seen=true`). Settings ->
+  Tasks and thread status cards (`assistant_gateway.application.website_tasks`,
+  `assistant_gateway/onboarding_web/assets/task_controls.js`, `chat_thread_list.mjs`) display live
+  claims and waits and allow authorized owners/administrators to stop or remove waiting tasks.
+- **Schedule kind defaults — Phase S (`storage.schedule_repository`, `custom_tools.providers.schedules`, `custom_agents.call_access_checks`, `assistant_gateway.application.schedule_management`, `team_transfer.schedules`):**
+  Team-wide defaults mapping normalized `schedule_kind` keys to a configured worker type live in
+  `schedule_kind_defaults` (exported/imported in `ScheduleTransferRecordV2` and
+  `data/schemas/team-transfer/section-contracts.json`). TeamLead manages them only when working for
+  a team administrator through `manage_schedule_kind_defaults` (dedicated catalog tool
+  `fn:schedule_kind_defaults` with `owner_scope: administrators` in `team_lead_runtime`) or
+  `create_scheduled_job(..., schedule_kind=..., remember=True)` (with
+  `custom_agents.call_access_checks` bundling `fn:schedule_kind_defaults` into the same atomic
+  Cedar decision so refusals never spend a one-time `fn:schedules` grant; workers always refuse
+  `remember=True`), and `override_reason` is optional (recording an explanation when picking a
+  different worker type than the saved default). Team administrators manage these team-wide
+  defaults in Settings -> Schedules (`assistant_gateway.application.schedule_management`,
+  `SCHEDULE_KIND_DEFAULT_CHANGE_KIND`). Changing or removing a default grants no tool access and
+  never moves existing schedules.
+- **Account setup deduplication — 11A.12, B11, CG-3 (`secure_tools.credential_dedupe`, `storage.gateway_state_repository`, `assistant_gateway.account_sharing`, `assistant_gateway.application.credential_workflow`, `custom_agents.work_ledger`, `custom_agents.protocol1_work`):**
+  Concurrent credential-collection requests for the same canonical dedupe key
+  (`credential_form_dedupe_key`) coalesce onto one active primary browser form while durable
+  secondary rows in `gateway_credential_waiters` wait on the primary collection across gateway
+  restarts. Dedupe scope always matches the opened broker form's storage scope: because
+  `credential.form.request` forms store at user scope (`CredentialOwnerScope.user`, carrying no
+  `owner_scope_kind="team"`), `GatewayCredentialWorkflow` deduplicates strictly per
+  `(person_id, credential_key)` on that path so another person is never attached to a personal
+  form or falsely told a credential was stored; team-wide scope requires both an
+  `owner_scope_kind="team"` broker form and the trusted gateway catalog + `TeamAccountSharing`
+  check (`is_team_shared_credential_for_team`, never lead-supplied hints and never
+  `SIGN_IN_TOOLS`). When the primary finishes, same-person waiters receive the stored outcome,
+  different-person team waiters receive a scrubbed stored outcome (omitting the primary's
+  `broker_session_id` and restricting metadata), and all non-stored outcomes (decline, expiry,
+  cancel, error) settle waiters as `credential_unavailable`. On the lead side, `WorkLedger`
+  records display-only pending credential-form waits with bounded deadlines
+  (`DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS`), closed on `credential.form.result` or outbox expiry
+  (`_fail_expired_credential_form_request`), without blocking independent requests or changing
+  wire contracts.
+- **Verification:** `tests/test_phase4_shared_work_store.py` (A1, SQLite + PostgreSQL 19),
+  `tests/test_phase4_shared_work_service.py` (A2), `tests/test_phase4_shared_work_agent.py` (A3),
+  `tests/test_website_tasks.py`, `tests/task_controls.test.mjs`, `tests/chat_thread_list.test.mjs`,
+  `tests/test_phase4_schedule_kind_defaults.py` (A4 Phase S, real Cedar + SQLite/PG 19),
+  `tests/test_phase4_account_setup_dedupe.py` (A4 B11/CG-3, SQLite + PG 19), and
+  `tests/test_live_phase4_step8_shared_work.py` (A5, live operator-mode NATS 2.15.3).

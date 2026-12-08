@@ -44,8 +44,6 @@ LEDGER_EFFECT_NONE = "none"
 # Effects whose full wire runtime flows belong to later Phase 4 steps or admission/terminalization (C10, C24).
 FUTURE_STEP_EFFECT_OWNERS: Mapping[str, str] = {
     "access_wait_closed": "Phase 4 Step 4",
-    "form_wait_open": "Phase 4 Step 4",
-    "form_wait_closed": "Phase 4 Step 4",
     "setup_wait_open": "Phase 4 Step 4",
     "setup_wait_closed": "Phase 4 Step 4",
     "access_wait_open": "Phase 4 Step 5",
@@ -1071,6 +1069,102 @@ def _handle_hold_account_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     )
 
 
+def _handle_form_wait_open(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Track an open credential form wait (or display-only ``other_request_form`` wait; 11A.12, CG-3)."""
+
+    task_id = _resolve_task_id(ctx, "root_task_id", "task_id")
+    form_id = _str_opt(ctx.body.get("form_id")) or _str_opt(ctx.body.get("credential_request_id")) or ""
+    cred_key = _str_opt(ctx.body.get("credential_key")) or ""
+    service_name = _str_opt(ctx.body.get("service_name")) or ""
+    wait_kind = (
+        "other_request_form"
+        if _str_opt(ctx.body.get("wait_kind")) == "other_request_form"
+        else "credential_form"
+    )
+    deadline = _str_opt(ctx.body.get("deadline_at")) or _str_opt(ctx.body.get("expires_at"))
+    wait_upserts: tuple[WorkLedgerWaitUpsert, ...] = ()
+    if task_id and form_id:
+        meta: dict[str, Any] = {
+            "form_id": form_id,
+            "credential_key": cred_key,
+            "service_name": service_name,
+        }
+        if wait_kind == "other_request_form":
+            meta["display_only"] = True
+            primary_form_id = _str_opt(ctx.body.get("primary_form_id"))
+            primary_task_id = _str_opt(ctx.body.get("primary_task_id"))
+            if primary_form_id:
+                meta["primary_form_id"] = primary_form_id
+            if primary_task_id:
+                meta["primary_task_id"] = primary_task_id
+        dedupe_key = _str_opt(ctx.body.get("dedupe_key"))
+        if dedupe_key:
+            meta["dedupe_key"] = dedupe_key
+        summary = (
+            f"Waiting on another request's open credential form for {cred_key or 'account'}"
+            if wait_kind == "other_request_form"
+            else f"Waiting on credential form for {cred_key or 'account'}"
+        )
+        wait_upserts = (
+            WorkLedgerWaitUpsert(
+                wait_id=f"credential_form:{form_id}",
+                task_id=task_id,
+                wait_kind=wait_kind,
+                target_id=form_id,
+                state="open",
+                deadline_at=deadline,
+                summary=summary[:300],
+                metadata=meta,
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        wait_upserts=wait_upserts,
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Opened {wait_kind} wait for {cred_key or form_id or 'credential form'}",
+                details={
+                    "form_id": form_id,
+                    "credential_key": cred_key,
+                    "wait_kind": wait_kind,
+                },
+            ),
+        ),
+    )
+
+
+def _handle_form_wait_closed(ctx: LedgerEffectContext) -> WorkLedgerChanges:
+    """Close an open ``credential_form`` or ``other_request_form`` wait when its result arrives."""
+
+    task_id = _resolve_task_id(ctx, "root_task_id", "task_id")
+    form_id = _str_opt(ctx.body.get("form_id")) or _str_opt(ctx.body.get("credential_request_id")) or ""
+    status = _str_opt(ctx.body.get("status")) or "resolved"
+    wait_closes: tuple[WorkLedgerWaitClose, ...] = ()
+    if form_id:
+        wait_closes = (
+            WorkLedgerWaitClose(
+                wait_id=f"credential_form:{form_id}",
+                state=status,
+                summary=f"Credential form {form_id} finished ({status})"[:300],
+                metadata_patch={"status": status},
+                now=ctx.now,
+            ),
+        )
+    return WorkLedgerChanges(
+        wait_closes=wait_closes,
+        events=(
+            _event(
+                ctx,
+                task_id=task_id,
+                summary=f"Credential form result received ({status})",
+                details={"form_id": form_id, "status": status},
+            ),
+        ),
+    )
+
+
 def _record_event_only_effect(ctx: LedgerEffectContext) -> WorkLedgerChanges:
     """Shared event-only handler for Step 4–8 and lifecycle-owned effects (C08, C10, C24)."""
 
@@ -1112,10 +1206,11 @@ LEDGER_EFFECT_HANDLERS: Mapping[str, EffectHandler] = {
     "custody_confirmed": _handle_custody_confirmed_effect,
     "custody_lost": _handle_custody_lost_effect,
     "hold_account": _handle_hold_account_effect,
+    # Step 8 production-wired account setup / credential form wait handlers (11A.12, CG-3)
+    "form_wait_open": _handle_form_wait_open,
+    "form_wait_closed": _handle_form_wait_closed,
     # Step 4-8-owned effects mapped to shared event-only handler naming owning step (C10, C24)
     "access_wait_closed": _record_event_only_effect,
-    "form_wait_open": _record_event_only_effect,
-    "form_wait_closed": _record_event_only_effect,
     "setup_wait_open": _record_event_only_effect,
     "setup_wait_closed": _record_event_only_effect,
     "access_wait_open": _record_event_only_effect,

@@ -836,7 +836,11 @@ async def _resume_due_timed_waits_safely(agent: Any, state: LeaseLossWindDown) -
     """
 
     try:
-        return int(await resume_due_timed_waits(agent))
+        from custom_agents.shared_work_runtime import resume_due_shared_work_waits
+
+        timed_count = int(await resume_due_timed_waits(agent))
+        shared_count = int(await resume_due_shared_work_waits(agent))
+        return timed_count + shared_count
     except Exception:
         agent._logger.warning(
             "Could not check due timed waits during worker wind-down; retrying on the next poll. "

@@ -32,6 +32,12 @@ Every write runs in one transaction that first takes the store's write lock
 the revision check and the write limits are exact across processes. The 2026-10
 benchmark (``ua-architecture`` research note) showed writes stay in single
 milliseconds under this serialization with 200 agents.
+
+Shared-work coordination (C11, C20): pages are keyed by slug and are never
+renamed in place (``_page_for_update`` always resolves by ``change.key.slug``).
+Merging a source page into a target removes the source slug and calls
+``on_record_removed`` for the source key so any claims or waits on it end with
+``record_removed``.
 """
 
 from __future__ import annotations
@@ -103,12 +109,14 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
+    check_live_claim_for_change,
     ensure_ledger_tables,
     record_change,
     save_review,
     work_writer,
 )
 from storage.read_only import repositories_are_read_only
+from storage.coordination_repository import on_record_removed
 from storage.operation_outcomes import (
     CommandOutcome,
     StoredOutcome,
@@ -997,6 +1005,16 @@ class _RelationalKnowledgeRepository:
             now=now,
         )
         self._record_ledger(conn, page, change.actor, planned, now=now)
+        if current is not None and current.status is not PageStatus.ARCHIVED and change.status is PageStatus.ARCHIVED:
+            arch_res_key, arch_scope = _page_coordination_key(page.key)
+            on_record_removed(
+                conn,
+                self._dialect,
+                team_id=page.team_id,
+                resource_key=arch_res_key,
+                person_scope=arch_scope,
+                now=now,
+            )
         return page
 
     # -- the change ledger (storage.change_ledger) ---------------------------------------
@@ -1004,13 +1022,17 @@ class _RelationalKnowledgeRepository:
     def _check_ledger(
         self, conn: Any, key: PageKey, actor: KnowledgeActor, planned: PlannedChange, *, now: datetime
     ) -> None:
-        """Refuse a personal page change the person's request may not make now (team pages are reviewed instead)."""
+        """Refuse a page write blocked by a live claim (team or personal) or personal change-ledger rule (b)."""
 
-        if key.space is not KnowledgeSpace.PERSONAL:
-            return
         page_id = "" if planned.change_type is ChangeType.CREATE else planned.record.key
+        writer = _change_writer(actor)
         try:
-            check_change(conn, self._dialect, team_id=key.team_id, writer=_change_writer(actor), change=planned, now=now)
+            if key.space is not KnowledgeSpace.PERSONAL:
+                check_live_claim_for_change(
+                    conn, self._dialect, team_id=key.team_id, writer=writer, change=planned, now=now
+                )
+                return
+            check_change(conn, self._dialect, team_id=key.team_id, writer=writer, change=planned, now=now)
         except ChangeRefused as refused:
             raise KnowledgeError(
                 refused.reason.value, refused.message, {"page_id": page_id, **refused.details},
@@ -1331,6 +1353,15 @@ class _RelationalKnowledgeRepository:
                 ContributionStatus.PENDING.value,
             ),
         ).rowcount
+        src_res_key, src_scope = _page_coordination_key(source.key)
+        on_record_removed(
+            conn,
+            self._dialect,
+            team_id=source.team_id,
+            resource_key=src_res_key,
+            person_scope=src_scope,
+            now=now,
+        )
         self._logger.info(
             "Knowledge pages merged. event=knowledge_pages_merged team_id=%s source_page_id=%s target_page_id=%s "
             "target_revision=%s notes_moved=%s contributions_moved=%s actor_kind=%s actor_id=%s",
@@ -2412,6 +2443,14 @@ def _page_values(
     }
 
 
+def _page_coordination_key(key: PageKey) -> tuple[str, str]:
+    """Explicit ``(resource_key, person_scope)`` for a knowledge page built directly from ``PageKey`` (C11)."""
+
+    if key.space is KnowledgeSpace.PERSONAL:
+        return (f"record:knowledge_page:personal:{key.slug}", str(key.owner_person_id or ""))
+    return (f"record:knowledge_page:team:{key.slug}", "")
+
+
 def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -> PlannedChange:
     """Describe a page change for the change ledger: which fields it sets, and their values now and planned.
 
@@ -2420,9 +2459,16 @@ def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -
     """
 
     label = change.key.reference()
+    coord_key = _page_coordination_key(change.key)
     if current is None:
         record = RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, label)
-        return PlannedChange(record, ChangeType.CREATE, label=label, fields=frozenset({ALL_FIELDS}))
+        return PlannedChange(
+            record,
+            ChangeType.CREATE,
+            label=label,
+            fields=frozenset({ALL_FIELDS}),
+            coordination_key=coord_key,
+        )
     draft = change.draft
     now = _page_values(current.title, current.page_type, current.summary, current.tags, current.body, current.status)
     planned = _page_values(draft.title, draft.page_type, draft.summary, draft.tags, draft.body, change.status)
@@ -2436,12 +2482,16 @@ def _planned_page_change(change: PageChange, current: Optional[KnowledgePage]) -
         current=now,
         planned={name: planned[name] for name in sorted(changed)},
         current_version=str(current.revision),
+        coordination_key=coord_key,
     )
 
 
 def _noted_page(page: KnowledgePage) -> PlannedChange:
     return PlannedChange(
-        RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, page.page_id), ChangeType.APPEND, label=page.reference()
+        RecordRef(ChangeRecordKind.KNOWLEDGE_PAGE, page.page_id),
+        ChangeType.APPEND,
+        label=page.reference(),
+        coordination_key=_page_coordination_key(page.key),
     )
 
 
@@ -2456,8 +2506,9 @@ def _change_writer(actor: KnowledgeActor) -> ChangeWriter:
             request_id=actor.request_id,
             checked=actor.conflict_checks,
             scheduled=actor.is_scheduled,
+            coordination_request_id=actor.work_id,
         )
-    return ChangeWriter(ChangeWriterKind.SYSTEM)
+    return ChangeWriter(ChangeWriterKind.SYSTEM, coordination_request_id=actor.work_id)
 
 
 def _work_key(actor: KnowledgeActor) -> str:

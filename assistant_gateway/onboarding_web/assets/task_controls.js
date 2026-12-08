@@ -156,6 +156,28 @@
         if (!finished && task.is_parallel) label += " · Concurrent";
         copy.append(node("h4", "", label), taskText(task, "description", task.problem_statement || "No task description.", "memory-fact", DESCRIPTION_PREVIEW_LIMIT, "Description"));
         copy.append(node("p", "task-metadata", task.root_task_id + " · " + task.state.replaceAll("_", " ")));
+        if (task.waiting_for) {
+          var wf = task.waiting_for;
+          var wfTarget = wf.title ? ": " + wf.title : wf.resource ? " (" + wf.resource + ")" : "";
+          var wfEnds = wf.ends_by ? " · ends " + new Date(wf.ends_by).toLocaleString() : "";
+          copy.append(taskText(task, "waiting_for", "Waiting for another request" + wfTarget + wfEnds, "task-metadata task-waiting-for", INFO_PREVIEW_LIMIT, "Waiting for another request"));
+        }
+        if (Array.isArray(task.claims) && task.claims.length) {
+          var claimsTotal = Math.max(task.claims.length, Number(task.claims_total || 0));
+          var claimsBlock = node("div", "task-claims");
+          claimsBlock.append(node("p", "task-metadata task-claims-heading", "Live claims (" + claimsTotal + "):"));
+          task.claims.forEach(function (claim) {
+            var resLabel = Array.isArray(claim.resources) && claim.resources.length ? claim.resources.join(", ") : claim.claim_id;
+            var parts = [resLabel];
+            if (claim.reason) parts.push(claim.reason);
+            if (claim.ends_at) parts.push("until " + new Date(claim.ends_at).toLocaleString());
+            claimsBlock.append(node("p", "task-metadata task-claim-item", parts.join(" · ")));
+          });
+          if (claimsTotal > task.claims.length) {
+            claimsBlock.append(node("p", "task-metadata task-claims-more", "+" + (claimsTotal - task.claims.length) + " more claim(s)"));
+          }
+          copy.append(claimsBlock);
+        }
         if (task.blocker) copy.append(taskText(task, "blocker", "Waiting on: " + task.blocker, "task-metadata", INFO_PREVIEW_LIMIT, "Waiting reason"));
         if (task.latest_activity) copy.append(taskText(task, "activity", task.latest_activity, "task-metadata", INFO_PREVIEW_LIMIT, "Latest activity"));
         if (task.latest_activity_at) copy.append(node("p", "task-metadata", (finished ? "Finished " : "Updated ") + new Date(task.latest_activity_at).toLocaleString()));

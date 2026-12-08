@@ -74,6 +74,10 @@ def _no_changed_records_context(_meta: MessageMeta) -> Any:
     return ""
 
 
+def _no_shared_work_context(_meta: MessageMeta, _task_id: Optional[str] = None) -> Any:
+    return ""
+
+
 def _default_verified_sender_line(
     _content: Any, _header: Any, _meta: Any, _task_id: Optional[str]
 ) -> str:
@@ -109,6 +113,9 @@ class ContextEngineAdapters:
     # Turn-start changed-record context line (R1d, custom_agents.changed_records_context):
     # returns text or ChangedRecordsContext(text, commit).
     build_changed_records_context: Callable[[MessageMeta], Any] = _no_changed_records_context
+    # Turn-start shared-work count & 2-min claim-expiry reminder (§7.2, §7.4, custom_agents.shared_work_context):
+    # returns text or SharedWorkContext(text, commit).
+    build_shared_work_context: Callable[[MessageMeta, Optional[str]], Any] = _no_shared_work_context
 
 
 class DefaultContextEngine:
@@ -183,6 +190,7 @@ class DefaultContextEngine:
         self._ledger_commit_lock = threading.Lock()
         self._pending_ledger_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
         self._pending_changed_records_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
+        self._pending_shared_work_commits: OrderedDict[str, Optional[Callable[[], None]]] = OrderedDict()
 
     def assemble(self, request: ContextAssemblyRequest) -> AssembledContext:
         self._notify_plugins("ingest", request)
@@ -307,6 +315,31 @@ class DefaultContextEngine:
                     priority=26,
                     pinned=True,
                     source="changed_records_context.build_changed_records_context_for_agent",
+                )
+
+        shared_work_commit: Optional[Callable[[], None]] = None
+        if "shared_work_context" not in degraded_sections:
+            raw_shared_work = self.adapters.build_shared_work_context(
+                request.identity_meta,
+                request.execution_task_id,
+            )
+            shared_work_text = ""
+            if isinstance(raw_shared_work, str):
+                shared_work_text = raw_shared_work
+            elif raw_shared_work is not None:
+                shared_work_text = str(getattr(raw_shared_work, "text", "") or "")
+                maybe_sw_commit = getattr(raw_shared_work, "commit", None)
+                if callable(maybe_sw_commit):
+                    shared_work_commit = maybe_sw_commit
+            if shared_work_text:
+                self._append_prompt_section(
+                    sections,
+                    prompt_parts,
+                    name="shared_work_context",
+                    text=shared_work_text,
+                    priority=26,
+                    pinned=True,
+                    source="shared_work_context.build_shared_work_context_for_agent",
                 )
 
         incoming_task = (
@@ -714,6 +747,10 @@ class DefaultContextEngine:
             self._pending_changed_records_commits.move_to_end(assembly_token)
             while len(self._pending_changed_records_commits) > 64:
                 self._pending_changed_records_commits.popitem(last=False)
+            self._pending_shared_work_commits[assembly_token] = shared_work_commit
+            self._pending_shared_work_commits.move_to_end(assembly_token)
+            while len(self._pending_shared_work_commits) > 64:
+                self._pending_shared_work_commits.popitem(last=False)
         return assembly
 
     def compact(
@@ -760,6 +797,7 @@ class DefaultContextEngine:
         with self._ledger_commit_lock:
             pending_commit = self._pending_ledger_commits.pop(token, None) if token else None
             pending_changed_records = self._pending_changed_records_commits.pop(token, None) if token else None
+            pending_shared_work = self._pending_shared_work_commits.pop(token, None) if token else None
         if pending_commit is not None and kwargs.get("error") is None:
             try:
                 pending_commit()
@@ -777,6 +815,16 @@ class DefaultContextEngine:
                 self.logger.warning(
                     "[%s] Failed to advance changed-records noticed cursor after turn completion. "
                     "event=changed_records_cursor_commit_failed error=%s",
+                    self.agent_id,
+                    exc,
+                )
+        if pending_shared_work is not None and kwargs.get("error") is None:
+            try:
+                pending_shared_work()
+            except Exception as exc:
+                self.logger.warning(
+                    "[%s] Failed to commit shared-work reminder state after turn completion. "
+                    "event=shared_work_context_commit_failed error=%s",
                     self.agent_id,
                     exc,
                 )

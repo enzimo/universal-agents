@@ -98,6 +98,7 @@ from custom_agents.protocol1_control_work import (
     DecodedLedgerFact,
     DecodedTaskSteer,
     DecodedTaskStop,
+    DecodedWaitEnded,
     Protocol1ControlCoordinator,
     apply_protocol1_task_steer,
     build_task_steer_body,
@@ -106,6 +107,7 @@ from custom_agents.protocol1_control_work import (
     decode_ledger_fact,
     decode_task_steer,
     decode_task_stop,
+    decode_wait_ended,
     send_compensating_cancelled_result,
     verify_access_decision_sender_and_audience,
 )
@@ -168,6 +170,7 @@ from custom_transport.protocol1.durable_outbox import (
     PublishAttemptResult,
     jetstream_for_host,
 )
+from custom_transport.nats_pull import delivery_count
 from custom_transport.protocol1.durable_receiver import (
     DeliveryRefused,
     DurableConsumerSpec,
@@ -833,6 +836,7 @@ def build_task_result_body(
     intent_version: Optional[int] = None,
     steering_seen: Optional[str] = None,
     assumptions: Sequence[Mapping[str, Any]] = (),
+    coordination: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Build a contract-valid protocol 1 ``task.result`` body from an agent's terminal ``Task``.
 
@@ -875,6 +879,8 @@ def build_task_result_body(
     encoded_assumptions = encode_wire_assumptions(assumptions)
     if encoded_assumptions:
         body["assumptions"] = encoded_assumptions
+    if coordination:
+        body["coordination"] = [dict(item) for item in coordination]
     return body
 
 
@@ -1760,6 +1766,10 @@ LedgerFactHandler = Callable[
     [DecodedLedgerFact, VerifiedFrame, ReplayAdmission, Optional[str]],
     Awaitable[ReplayStatus],
 ]
+WaitEndedHandler = Callable[
+    [DecodedWaitEnded, VerifiedFrame, ReplayAdmission, Optional[str]],
+    Awaitable[ReplayStatus],
+]
 QuestionClosedHandler = Callable[
     [DecodedQuestionClosed, VerifiedFrame, ReplayAdmission, Optional[str]],
     Awaitable[ReplayStatus],
@@ -1822,6 +1832,7 @@ class AgentProtocol1WorkBridge:
         on_task_steer: Optional[TaskSteerHandler] = None,
         on_access_decision: Optional[AccessDecisionHandler] = None,
         on_ledger_fact: Optional[LedgerFactHandler] = None,
+        on_wait_ended: Optional[WaitEndedHandler] = None,
         on_question_closed: Optional[QuestionClosedHandler] = None,
         validate_question_closed: Optional[QuestionClosedValidator] = None,
         on_control_delivery: Optional[ControlDeliveryHandler] = None,
@@ -1901,6 +1912,7 @@ class AgentProtocol1WorkBridge:
         self._on_task_steer = on_task_steer
         self._on_access_decision = on_access_decision
         self._on_ledger_fact = on_ledger_fact
+        self._on_wait_ended = on_wait_ended
         self._on_question_closed = on_question_closed
         self._validate_question_closed = validate_question_closed
         self._on_control_delivery = on_control_delivery
@@ -2673,6 +2685,23 @@ class AgentProtocol1WorkBridge:
                 return await self._invoke_on_agent_loop(
                     lambda: fact_handler(
                         decoded_fact,
+                        delivery.verified,
+                        delivery.admission,
+                        taken_over_from_agent_id,
+                    )
+                )
+            return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
+        if kind == "wait.ended":
+            decoded_wait = decode_wait_ended(
+                delivery.verified,
+                delivery_attempt=delivery_count(delivery.message) or 1,
+                stored_at=delivery.stored_at,
+            )
+            if self._on_wait_ended is not None:
+                wait_handler = self._on_wait_ended
+                return await self._invoke_on_agent_loop(
+                    lambda: wait_handler(
+                        decoded_wait,
                         delivery.verified,
                         delivery.admission,
                         taken_over_from_agent_id,
@@ -3482,9 +3511,26 @@ class AgentProtocol1WorkBridge:
             )
             raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
         form_handler = self._on_credential_form_result
-        return await self._invoke_on_agent_loop(
+        status = await self._invoke_on_agent_loop(
             lambda: form_handler(decoded, delivery.admission)
         )
+        work_ledger = self._work_ledger()
+        if work_ledger is not None:
+            try:
+                await asyncio.to_thread(
+                    work_ledger.close_credential_form_wait,
+                    form_id=decoded.form_id,
+                    status=decoded.status,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "Could not close lead credential form wait in WorkLedger. "
+                    "event=agent_credential_form_wait_close_failed agent_id=%s form_id=%s error=%s",
+                    self.agent_id,
+                    decoded.form_id,
+                    exc,
+                )
+        return status
 
     async def _handle_tool_setup_result(
         self,
@@ -3627,6 +3673,7 @@ class AgentProtocol1WorkBridge:
         intent_version: Optional[int] = None,
         steering_seen: Optional[str] = None,
         assumptions: Sequence[Mapping[str, Any]] = (),
+        coordination: Sequence[Mapping[str, Any]] = (),
     ) -> PublishAttemptResult:
         """Sign once with this agent's session, enqueue (copy-first to ``work.team``), and publish ``task.result``."""
 
@@ -3696,6 +3743,7 @@ class AgentProtocol1WorkBridge:
                 intent_version=intent_version,
                 steering_seen=steering_seen,
                 assumptions=resolved_assumptions,
+                coordination=coordination,
             )
             audience = {
                 "installation": identity.installation,
@@ -4023,7 +4071,7 @@ class AgentProtocol1WorkBridge:
             "target": "edge",
             "id": reply_edge.strip(),
         }
-        return await self._enqueue_and_publish_checked(
+        publish_result = await self._enqueue_and_publish_checked(
             kind="credential.form.request",
             team=self.team_id,
             body=body,
@@ -4038,6 +4086,55 @@ class AgentProtocol1WorkBridge:
                 "reply_edge": reply_edge.strip(),
             },
         )
+        work_ledger = self._work_ledger()
+        if work_ledger is not None and not publish_result.expired:
+            from datetime import timedelta as _timedelta, timezone as _timezone
+            from custom_agents.work_ledger import DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS
+            from custom_messages.wire.kinds import KINDS as _KINDS
+
+            raw_payload = authority.get("payload")
+            auth_payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+            person_ref = str(
+                auth_payload.get("person")
+                or auth_payload.get("person_ref")
+                or auth_payload.get("sub")
+                or auth_payload.get("person_id")
+                or authority.get("person")
+                or authority.get("person_ref")
+                or authority.get("sub")
+                or authority.get("person_id")
+                or ""
+            ).strip()
+            kind_spec = _KINDS.get("credential.form.request")
+            max_expiry = (
+                int(kind_spec.expiry_seconds)
+                if kind_spec and kind_spec.expiry_seconds
+                else DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS
+            )
+            wait_ttl = min(DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS, max_expiry)
+            deadline_at = format_timestamp(
+                datetime.now(_timezone.utc) + _timedelta(seconds=wait_ttl)
+            )
+            try:
+                await asyncio.to_thread(
+                    work_ledger.record_credential_form_wait,
+                    task_id=resolved_root,
+                    form_id=str(body["form_id"]),
+                    credential_key=collection.credential_key,
+                    service_name=collection.service_name,
+                    person_id=person_ref,
+                    flow=collection.flow,
+                    deadline_at=deadline_at,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "Could not record lead credential form wait in WorkLedger after enqueue. "
+                    "event=agent_credential_form_wait_record_failed agent_id=%s form_id=%s error=%s",
+                    self.agent_id,
+                    body["form_id"],
+                    exc,
+                )
+        return publish_result
 
     async def send_tool_setup_request(
         self,
@@ -4324,6 +4421,7 @@ class AgentProtocol1WorkBridge:
         intent_version: Optional[int] = None,
         steering_seen: Optional[str] = None,
         assumptions: Sequence[Mapping[str, Any]] = (),
+        coordination: Sequence[Mapping[str, Any]] = (),
     ) -> PublishAttemptResult:
         """Sign once and enqueue (copy-first to ``work.team``) a delegated ``task.result`` to ``requester_agent_id``."""
 
@@ -4392,6 +4490,7 @@ class AgentProtocol1WorkBridge:
                 intent_version=intent_version,
                 steering_seen=steering_seen,
                 assumptions=resolved_assumptions,
+                coordination=coordination,
             )
             audience = {
                 "installation": identity.installation,
@@ -6504,6 +6603,34 @@ async def _fail_expired_credential_form_request(
         )
         raise
 
+    # C68: close the lead's display-only credential_form / other_request_form wait when outbox expires it.
+    try:
+        tm = getattr(owner_agent, "task_manager", None)
+        runtime_store = getattr(tm, "runtime_state_store", None) if tm is not None else None
+        team_id_val = str(getattr(owner_agent, "team_id", "") or "").strip()
+        agent_id_val = str(getattr(owner_agent, "id", "") or source_agent_id or "").strip()
+        if runtime_store is not None and team_id_val and agent_id_val:
+            from custom_agents.work_ledger import WorkLedger
+
+            ledger = WorkLedger(
+                repository=runtime_store,
+                team_id=team_id_val,
+                owner_agent_id=agent_id_val,
+            )
+            await asyncio.to_thread(
+                ledger.close_credential_form_wait,
+                form_id=form_id,
+                status="expired",
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not close expired credential form wait in WorkLedger. "
+            "event=agent_protocol1_outbox_expired_credential_wait_close_failed task_id=%s form_id=%s error=%s",
+            task_id,
+            form_id,
+            exc,
+        )
+
 
 _EXPIRED_AGENT_OUTBOX_KINDS = frozenset(
     {"task.request", "task.result", "task.question", "credential.form.request", "tool.setup.request"}
@@ -6866,6 +6993,7 @@ def create_agent_protocol1_work_bridge(
     on_task_steer: Optional[TaskSteerHandler] = None,
     on_access_decision: Optional[AccessDecisionHandler] = None,
     on_ledger_fact: Optional[LedgerFactHandler] = None,
+    on_wait_ended: Optional[WaitEndedHandler] = None,
     on_question_closed: Optional[QuestionClosedHandler] = None,
     validate_question_closed: Optional[QuestionClosedValidator] = None,
     on_control_delivery: Optional[ControlDeliveryHandler] = None,
@@ -6966,6 +7094,7 @@ def create_agent_protocol1_work_bridge(
         on_task_steer=on_task_steer,
         on_access_decision=on_access_decision,
         on_ledger_fact=on_ledger_fact,
+        on_wait_ended=on_wait_ended,
         on_question_closed=on_question_closed,
         validate_question_closed=validate_question_closed,
         on_control_delivery=on_control_delivery,
@@ -8101,6 +8230,13 @@ async def dispatch_agent_protocol1_outbound(
                 or ()
             )
             result_steering_seen = extract_last_steering_seen_from_history(history_source)
+        from custom_agents.shared_work_context import build_task_result_coordination
+
+        result_coordination = build_task_result_coordination(
+            agent,
+            content.task_id,
+            task_info=task_info,
+        )
         await bridge.send_delegated_task_result(
             task=content,
             requester_agent_id=requester_agent_id,
@@ -8111,6 +8247,7 @@ async def dispatch_agent_protocol1_outbound(
             person_id=person_id,
             intent_version=result_intent_version,
             steering_seen=result_steering_seen,
+            coordination=result_coordination,
         )
         coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
             bridge, "custody_coordinator", None
@@ -10383,6 +10520,21 @@ def build_agent_protocol1_work_bridge(
         )
         return status
 
+    async def _handle_wait_ended(
+        decoded: DecodedWaitEnded,
+        verified: VerifiedFrame,
+        replay_admission: ReplayAdmission,
+        taken_over_from_agent_id: Optional[str] = None,
+    ) -> ReplayStatus:
+        await control_coordinator.handle_wait_ended(
+            decoded,
+            verified,
+            agent=agent,
+            team_id=team_id,
+            taken_over_from_agent_id=taken_over_from_agent_id,
+        )
+        return await asyncio.to_thread(replay_ledger.record_standalone, replay_admission)
+
     async def _admit_credential_form_result(
         decoded: DecodedProtocol1CredentialFormResult,
         replay_admission: ReplayAdmission,
@@ -10625,6 +10777,7 @@ def build_agent_protocol1_work_bridge(
         on_task_steer=_handle_task_steer,
         on_access_decision=_handle_access_decision,
         on_ledger_fact=_handle_ledger_fact,
+        on_wait_ended=_handle_wait_ended,
         validate_question_closed=_validate_question_closed,
         handlers_apply_ledger_effects=True,
         on_terminal_result_task_closed=_on_terminal_result_task_closed,
@@ -10673,6 +10826,7 @@ __all__ = [
     "AgentTaskQuestionHandler",
     "ControlDeliveryHandler",
     "LedgerFactHandler",
+    "WaitEndedHandler",
     "QuestionClosedHandler",
     "CredentialFormResultAdmissionHandler",
     "CustodyConfirmedHandler",

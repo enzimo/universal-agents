@@ -2417,6 +2417,7 @@ class LLMTurnExecutor:
         )
         turn.turn_decision_model = self._turn_decision_structured_output_model()
         turn.turn_decision_tool_name = turn.turn_decision_model.__name__
+        await self.effects.refresh_shared_work_count(turn.msg_meta, turn.active_task_id)
         turn.context_request = ContextAssemblyRequest(
             incoming_content=turn.prompt_content,
             incoming_header=turn.msg_header,

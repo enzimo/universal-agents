@@ -20,6 +20,7 @@ from assistant_gateway.application.website_application import (
     WebTaskListRequestV1,
     WebTaskControlRequestV1,
     WebScheduleControlRequestV1,
+    WebScheduleKindDefaultControlRequestV1,
     WebsiteGatewayApplication,
 )
 from runtime_settings.appearance import OnboardingAppearanceSettings
@@ -408,6 +409,49 @@ class WebsiteControlsHandlers:
                         payload.get("expected_record_digest") or ""
                     ).strip(),
                     paused_until=payload.get("paused_until"),
+                )
+            )
+        except PermissionError as exc:
+            raise web.HTTPForbidden(text=str(exc)) from exc
+        except TimeoutError as exc:
+            raise web.HTTPGatewayTimeout(text=str(exc)) from exc
+        except (RuntimeError, ValueError, LookupError, OSError) as exc:
+            raise web.HTTPConflict(text=str(exc)) from exc
+        return self.operations._permission_json_response(
+            {"status": "ok", **result.model_dump(mode="json")}
+        )
+
+    async def _handle_web_chat_schedule_kind_default(
+        self,
+        request: web.Request,
+    ) -> web.Response:
+        """Set or remove a team-wide schedule kind default (administrators only, CSRF-protected)."""
+        web_session = self.operations._require_permission_write_authority(request)
+        payload = await self.operations._json_payload(request)
+        session_key = str(payload.get("session_key") or "").strip()
+        if not session_key:
+            raise web.HTTPBadRequest(text="session_key is required.")
+        context = await asyncio.to_thread(
+            self.operations._permission_api_context,
+            request,
+            web_session,
+            session_key=session_key,
+        )
+        raw_action = str(payload.get("action") or "").strip().lower()
+        if raw_action not in ("set", "remove"):
+            raise web.HTTPBadRequest(text="action must be 'set' or 'remove'.")
+        action = cast(Literal["set", "remove"], raw_action)
+        schedule_kind = str(payload.get("schedule_kind") or "").strip()
+        if not schedule_kind:
+            raise web.HTTPBadRequest(text="schedule_kind is required.")
+        raw_target = str(payload.get("target_agent_type") or "").strip() or None
+        try:
+            result = await self.application.operations.control_web_chat_schedule_kind_default(
+                WebScheduleKindDefaultControlRequestV1(
+                    context=context,
+                    action=action,
+                    schedule_kind=schedule_kind,
+                    target_agent_type=raw_target,
                 )
             )
         except PermissionError as exc:

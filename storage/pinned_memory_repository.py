@@ -81,8 +81,10 @@ from .operation_outcomes import (
     save_refusal,
     stored_outcome,
 )
+from .coordination_repository import on_record_removed, parse_utc
 from .pinned_memory_changes import (
     MemoryWriter,
+    fact_coordination_key,
     pinned_memory_record_digest_values,
     planned_creation,
     planned_removal,
@@ -851,7 +853,7 @@ class _RelationalPinnedMemoryRepository:
                 return 0
         with self._write() as conn:
             rows = self._expired_rows(conn, now_utc=now)
-            changed_at = utc_now_iso()
+            changed_at = now_utc or utc_now_iso()
             for row in rows:
                 self._expire(conn, row, changed_at=changed_at)
         return len(rows)
@@ -890,9 +892,16 @@ class _RelationalPinnedMemoryRepository:
             actor=dict(_PRUNER_ACTOR),
             created_at=changed_at,
         )
-        self._delete_active(conn, snapshot)
+        self._delete_active(conn, snapshot, changed_at=changed_at)
 
-    def _delete_active(self, conn: Any, row: Mapping[str, Any]) -> None:
+    def _delete_active(
+        self,
+        conn: Any,
+        row: Mapping[str, Any],
+        *,
+        changed_at: str,
+        team_id: str = "",
+    ) -> None:
         b = self._dialect.bind
         conn.execute(
             f"""
@@ -900,6 +909,15 @@ class _RelationalPinnedMemoryRepository:
             WHERE bank = {b} AND team_id = {b} AND canonical_user_id = {b} AND memory_id = {b}
             """,
             (row["bank"], row["team_id"], row["canonical_user_id"], row["memory_id"]),
+        )
+        res_key, person_scope = fact_coordination_key(row)
+        on_record_removed(
+            conn,
+            self._dialect,
+            team_id=str(row["team_id"] or team_id or ""),
+            resource_key=res_key,
+            person_scope=person_scope,
+            now=parse_utc(changed_at),
         )
 
     def get_event(self, event_id: str) -> Optional[PinnedMemoryEventRow]:
@@ -1013,7 +1031,7 @@ class _RelationalPinnedMemoryRepository:
             actor=undo.actor,
             created_at=undo.now,
         )
-        self._delete_active(undo.conn, snapshot)
+        self._delete_active(undo.conn, snapshot, changed_at=undo.now, team_id=undo.writer.team_id)
         self._record_ledger(undo.conn, undo.writer, planned, version="", now=undo.now)
         return {"event_id": undo_event_id, "deleted": True}
 
@@ -1458,7 +1476,7 @@ class _RelationalPinnedMemoryRepository:
             snapshot = dict(row)
             planned = planned_removal(snapshot)
             self._check_ledger(conn, writer, planned, now=now)
-            self._delete_active(conn, snapshot)
+            self._delete_active(conn, snapshot, changed_at=now, team_id=writer.team_id)
             event_id = self._insert_event(
                 conn,
                 event_type="delete",

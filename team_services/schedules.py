@@ -91,6 +91,7 @@ from team_services.decisions_ahead import (
 from team_services.outcomes import CommandOnce
 from team_services.people import CommandPerson, InstallActorCheck, command_person, schedule_install_actor
 from team_services.service import OperationFamily
+from team_services.wire_helpers import record_busy_reply
 
 SCHEDULE_KINDS = (
     "schedules.list",
@@ -1227,6 +1228,11 @@ class ScheduleOperations:
                 if case_id:
                     reply["case_id"] = case_id
                 return reply
+            if error.reason is ChangeRefusal.RECORD_BUSY:
+                busy = record_busy_reply(error.details, str(error))
+                if busy is not None:
+                    return busy
+                return _message("runtime_error", str(error))
             if error.reason is ChangeRefusal.CHANGE_CONFLICT:
                 case_id = str(error.details.get("case_id") or "").strip()
                 brief = error.details.get("brief")
@@ -1481,6 +1487,11 @@ class ScheduleOperations:
         return replies[-1]
 
     def _refusal(self, person: CommandPerson, action: str, body: dict[str, Any], error: Exception) -> dict[str, Any]:
+        if isinstance(error, ChangeRefused) and error.reason is ChangeRefusal.RECORD_BUSY:
+            busy = record_busy_reply(error.details, str(error))
+            if busy is not None:
+                return busy
+            return _message("runtime_error", str(error))
         if isinstance(error, ScheduleNotFound):
             return _message("not_found", str(error))
         if isinstance(error, SystemScheduleMutationDenied):

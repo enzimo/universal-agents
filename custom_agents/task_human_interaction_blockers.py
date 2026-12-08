@@ -42,6 +42,10 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any, Protocol
 
+from custom_agents.shared_work_text import (
+    SHARED_WORK_WAIT_KIND,
+    SHARED_WORK_WAIT_RESPONSE_KIND,
+)
 from custom_agents.task_runtime_state import TaskRuntimeState
 from custom_agents.timed_waits import TIMED_WAIT_KIND
 from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
@@ -60,11 +64,13 @@ CHANGE_REVIEW_BLOCKER = CHANGE_REVIEW_INTERRUPT_KIND
 CHANGE_REVIEW_DECISION_RESPONSE_KIND = "change_review_decision"
 SETUP_RUN_BLOCKER = TOOL_SETUP_RUN_KIND
 TIMED_WAIT_BLOCKER = TIMED_WAIT_KIND
+SHARED_WORK_WAIT_BLOCKER = SHARED_WORK_WAIT_KIND
 # Waits trusted code ends in this process, mapped to the record field that
 # identifies one wait of that kind.
 _WAIT_ID_KEYS: Mapping[str, str] = {
     SETUP_RUN_BLOCKER: "run_id",
     TIMED_WAIT_BLOCKER: "interrupt_id",
+    SHARED_WORK_WAIT_BLOCKER: "wait_id",
 }
 # The mark of a record whose answer waits in memory for the task's lane: when
 # (UTC, ISO 8601) and which agent process holds the answer. Agent ids are new
@@ -132,6 +138,12 @@ def is_timed_wait_blocker(blocker: Mapping[str, Any] | None, interrupt_id: str |
     """A ``wait`` / ``long_wait`` record; with ``interrupt_id``, only the one for that interrupt."""
 
     return is_wait_blocker(blocker, TIMED_WAIT_BLOCKER, interrupt_id)
+
+
+def is_shared_work_wait_blocker(blocker: Mapping[str, Any] | None, wait_id: str | None = None) -> bool:
+    """A ``shared_work(action="wait")`` record; with ``wait_id``, only the one for that wait."""
+
+    return is_wait_blocker(blocker, SHARED_WORK_WAIT_BLOCKER, wait_id)
 
 
 def answer_held(blocker: Mapping[str, Any] | None, holder_id: str | None = None) -> bool:
@@ -296,6 +308,11 @@ def _answers(blocker: Mapping[str, Any], response: Mapping[str, Any]) -> bool:
         )
     if kind == SETUP_RUN_BLOCKER:
         return response.get("kind") == TOOL_SETUP_RUN_RESPONSE_KIND and response.get("run_id") == blocker.get("run_id")
+    if kind == SHARED_WORK_WAIT_BLOCKER:
+        return (
+            response.get("kind") == SHARED_WORK_WAIT_RESPONSE_KIND
+            and response.get("wait_id") == blocker.get("wait_id")
+        )
     return False
 
 

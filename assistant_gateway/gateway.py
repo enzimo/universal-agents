@@ -11,7 +11,10 @@ if TYPE_CHECKING:
     from assistant_gateway.team_view import GatewayTeamView, TeamLeadFollower
 
 from assistant_gateway.access_commands import GatewayAccessCommands
-from assistant_gateway.account_sharing import GatewayAccountSharing
+from assistant_gateway.account_sharing import (
+    GatewayAccountSharing,
+    is_team_shared_credential_for_team,
+)
 from assistant_gateway.status_page import StatusPage
 from assistant_gateway.execution_ssh import ExecutionSSHRevokeBroker, GatewayExecutionSSH
 from assistant_gateway.file_retention import GatewayFileRetention
@@ -1457,6 +1460,8 @@ class UserGateway:
             delivery_refs=schedule_delivery_refs,
             logger=logger,
         )
+        from storage.schedule_repository import create_schedule_repository
+
         self._schedule_application = GatewayScheduleApplication(
             settings=GatewayScheduleSettings(
                 instance_name=config.instance_name,
@@ -1466,6 +1471,7 @@ class UserGateway:
                 default_session_key=config.user.default_session_key,
                 default_owner_canonical_user_id=config.user.canonical_user_id,
                 manager_unavailable_text=transition_settings.unavailable_notice(),
+                team_id=config.manager.team_id,
             ),
             sessions=self._session_service,
             request_context=self._request_context_service,
@@ -1478,6 +1484,17 @@ class UserGateway:
             # may make platform changes directly (PersonChangeCheck).
             person_changes=(
                 person_changes := PersonChangeCheck(config, MembershipRoles(self.identity_repository))
+            ),
+            kind_defaults_store=create_schedule_repository(config.manager_storage_settings),
+            available_agent_types=lambda: sorted(
+                {
+                    *(
+                        str(item.get("named_agent_type") or "").strip()
+                        for item in configured_agent_classes(config)
+                    ),
+                    str(config.manager.named_agent_type or "").strip(),
+                }
+                - {""}
             ),
         )
         self._person_changes = person_changes
@@ -1637,6 +1654,13 @@ class UserGateway:
             # With a team view the route is the lead follower's (TeamLeadFollower); without one, the saved route.
             kept_results_wait_for_records=self._team_view is not None,
             protocol1_work=self.protocol1_work_bridge,
+            is_team_shared_credential=lambda req: is_team_shared_credential_for_team(
+                catalog=self.access_inbox.catalog(),
+                access_store=self.access_inbox.access_store(),
+                team_id=config.manager.team_id,
+                credential_key=req.credential_key,
+                service_name=req.service_name,
+            ),
             logger=logger,
         )
         # An approved access proposal opens its account link forms for the
@@ -1869,6 +1893,11 @@ class UserGateway:
                 ),
             ),
         )
+        website_team_commands = _team_commands(
+            resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
+        )
+        from assistant_gateway.application.website_tasks import ThreadCoordinationCache
+
         website_sessions = WebsiteSessionApplication(
             sessions=self._session_service,
             session_repository=self.session_repository,
@@ -1884,15 +1913,14 @@ class UserGateway:
             proactive_session_key=config.heartbeat.session_key,
             clock=self._clock,
             request_agents=self.request_agents,
+            thread_coordination=ThreadCoordinationCache(website_team_commands, logger=logger),
         )
         website_operations = WebsiteOperationsApplication(
             team=self.team_presence,
             mcp=self.mcp_controls,
             event_output=self._event_output,
             operational_controls=self._operational_controls,
-            team_commands=_team_commands(
-                resolved_manager_runtime, team_services, references=ownership_bootstrap.people_directory
-            ),
+            team_commands=website_team_commands,
             schedules=self._schedule_application,
             memory_operations=self._command_operations,
             workspace_browser=WebsiteWorkspaceBrowser(

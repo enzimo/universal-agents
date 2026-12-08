@@ -149,6 +149,8 @@ class FunctionBinding:
     # Whether this function pauses the running task with a local Strands interrupt
     # (so it cannot run inside a tool script, custom_agents.tool_index).
     pauses_task: bool = False
+    # For argument-dispatched functions, specific argument values that pause the task.
+    pauses_task_values: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True)
@@ -176,7 +178,7 @@ def _level(value: Any, *, where: str) -> AccessLevel:
 NO_RECORD_KIND = "none"
 _COMMON_FUNCTION_KEYS = frozenset({"always_shown", "key_inputs", "pauses_task"})
 _FIXED_FUNCTION_KEYS = frozenset({"level", "record_kind"}) | _COMMON_FUNCTION_KEYS
-_ARGUMENT_FUNCTION_KEYS = frozenset({"argument", "values", "record_kinds"}) | _COMMON_FUNCTION_KEYS
+_ARGUMENT_FUNCTION_KEYS = frozenset({"argument", "values", "record_kinds", "pauses_task_values"}) | _COMMON_FUNCTION_KEYS
 
 
 def _record_kind(value: Any, *, where: str) -> ChangeRecordKind | None:
@@ -269,6 +271,25 @@ def _function_binding(
     unknown = sorted(set(kinds) - set(values))
     if unknown:
         raise CatalogError(f"{where}: record kinds for values it does not take: {unknown}")
+    raw_pause_vals = spec.get("pauses_task_values")
+    pauses_task_values: frozenset[str] = frozenset()
+    if raw_pause_vals is not None:
+        if not isinstance(raw_pause_vals, list):
+            raise CatalogError(f"{where}: pauses_task_values must be a list of strings")
+        parsed_pause: list[str] = []
+        seen_pause: set[str] = set()
+        for item in raw_pause_vals:
+            if not isinstance(item, str) or not item.strip() or item != item.strip():
+                raise CatalogError(f"{where}: pauses_task_values entries must be non-empty strings, not {item!r}")
+            low = item.lower()
+            if low in seen_pause:
+                raise CatalogError(f"{where}: duplicate pauses_task_values entry {item!r}")
+            seen_pause.add(low)
+            parsed_pause.append(low)
+        unknown_pause = sorted(seen_pause - {v.lower() for v in values})
+        if unknown_pause:
+            raise CatalogError(f"{where}: pauses_task_values for values it does not take: {unknown_pause}")
+        pauses_task_values = frozenset(parsed_pause)
     binding = FunctionBinding(
         tool_id,
         function,
@@ -278,6 +299,7 @@ def _function_binding(
         always_shown=always_shown,
         key_inputs=key_inputs,
         pauses_task=pauses_task,
+        pauses_task_values=pauses_task_values,
     )
     return binding, {f"{function}.{value}": kind for value, kind in kinds.items()}
 
@@ -787,9 +809,15 @@ class ToolCatalog:
     def pauses_task(self, function: str, arguments: Mapping[str, Any] | None = None) -> bool:
         """Whether a function call pauses its task for a decision or wait (runs one at a time, C22)."""
 
-        del arguments
         binding = self.functions.get(function)
-        return bool(binding is not None and binding.pauses_task)
+        if binding is None:
+            return False
+        if binding.pauses_task:
+            return True
+        if binding.argument is not None and binding.pauses_task_values:
+            value = str((arguments or {}).get(binding.argument) or "").strip().lower()
+            return value in binding.pauses_task_values
+        return False
 
     def resolve_http(self, method: str, url: str) -> OperationResolutionV1:
         """The web API operation a request needs, found by its host."""

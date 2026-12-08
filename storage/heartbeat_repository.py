@@ -39,6 +39,7 @@ from storage.change_ledger import (
     record_change,
     save_review,
 )
+from storage.coordination_repository import on_record_removed
 from storage.heartbeat_changes import (
     HeartbeatWriter,
     heartbeat_ledger_version,
@@ -700,6 +701,15 @@ class _RelationalHeartbeatRepository(ABC):
                     writer,
                     planned,
                     version=f"deleted_{current_version[:100]}",
+                    now=now,
+                )
+                hb_team = writer.team_id if writer is not None and writer.team_id else ""
+                on_record_removed(
+                    conn,
+                    self._dialect,
+                    team_id=hb_team,
+                    resource_key=f"record:heartbeat_item:{heartbeat_item_id}",
+                    person_scope="",
                     now=now,
                 )
                 conn.commit()

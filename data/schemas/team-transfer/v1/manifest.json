@@ -71,7 +71,7 @@
     {
       "filename": "ScheduleTransferRecordV2.schema.json",
       "model": "ScheduleTransferRecordV2",
-      "sha256": "aa1882cad58134449cdfa1330c8fc02d41410a69c138aaa25be33b21dc9bbd1a"
+      "sha256": "149328baa5e4b75fa2d8c8c3e42e10ef34b38398a15a4a6d57818031d43a032a"
     },
     {
       "filename": "PinnedMemoryFactRecordV1.schema.json",
@@ -302,7 +302,7 @@
         "WorkerPoolLimitV1"
       ],
       "record_model": "ScheduleTransferRecordV2",
-      "schema_version": 10
+      "schema_version": 11
     },
     {
       "name": "pinned_memory",
