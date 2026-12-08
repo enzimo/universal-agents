@@ -2068,10 +2068,13 @@ class Protocol1ControlCoordinator:
                     )
                     if archived is None or _archived_is_cancelled(archived):
                         from custom_agents.task_terminalization_runtime import (
+                            _in_flight_failure_replies,
                             failure_reply_in_flight,
                             mark_requester_notified_best_effort,
                         )
 
+                        if decoded.task_id in _in_flight_failure_replies(agent):
+                            return "already_stopped"
                         with failure_reply_in_flight(agent, decoded.task_id):
                             sent = await send_compensating_cancelled_result(
                                 agent,
@@ -2117,28 +2120,30 @@ class Protocol1ControlCoordinator:
                     sent = False
                     if _task_obj_is_cancelled(task_info):
                         from custom_agents.task_terminalization_runtime import (
+                            _in_flight_failure_replies,
                             failure_reply_in_flight,
                             mark_requester_notified_best_effort,
                         )
 
-                        with failure_reply_in_flight(agent, decoded.task_id):
-                            sent = await send_compensating_cancelled_result(
-                                agent,
-                                row=row,
-                                task_id=decoded.task_id,
-                                reason=reason,
-                                agent_id=self._agent_id,
-                                logger=self._logger,
-                            )
-                            if sent:
-                                await mark_requester_notified_best_effort(
+                        if decoded.task_id not in _in_flight_failure_replies(agent):
+                            with failure_reply_in_flight(agent, decoded.task_id):
+                                sent = await send_compensating_cancelled_result(
                                     agent,
-                                    agent.task_manager,
-                                    decoded.task_id,
-                                    finish_archive=not bool(
-                                        getattr(task_info, "awaiting_custody", False)
-                                    ),
+                                    row=row,
+                                    task_id=decoded.task_id,
+                                    reason=reason,
+                                    agent_id=self._agent_id,
+                                    logger=self._logger,
                                 )
+                                if sent:
+                                    await mark_requester_notified_best_effort(
+                                        agent,
+                                        agent.task_manager,
+                                        decoded.task_id,
+                                        finish_archive=not bool(
+                                            getattr(task_info, "awaiting_custody", False)
+                                        ),
+                                    )
                     self.record_task_stopped(decoded.task_id, response_sent=sent)
                     return "already_terminal"
 

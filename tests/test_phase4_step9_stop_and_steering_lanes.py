@@ -405,6 +405,130 @@ async def test_c03_duplicate_task_stop_compensating_send_marks_notified_and_prev
 
 
 @pytest.mark.asyncio
+async def test_c07_no_reply_stop_of_running_confirmed_turn_archives_and_sweep_sends_zero_replies(
+    tmp_path: Path,
+) -> None:
+    """C07: stop_task_execution(send_response=False) on a running confirmed turn (e.g. cut-off deadline)
+    archives immediately without leaving requester_notified=False for recovery sweeps."""
+    agent, tm, _custody_repo, _db_path = _make_confirmed_p1_agent(
+        tmp_path, db_name="c07_noreply.db", task_id="task_c07_noreply"
+    )
+    info = tm.get_task_info("task_c07_noreply")
+    assert info is not None
+    assert tm.update_main_task_state("task_c07_noreply", ProgressState.IN_PROGRESS, NOW.isoformat())
+
+    started = asyncio.Event()
+
+    async def _running_turn() -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    turn = asyncio.create_task(_running_turn())
+    register_turn(agent, "task_c07_noreply", turn)
+
+    async def _owner() -> None:
+        try:
+            await turn
+        except asyncio.CancelledError:
+            await control_runtime.handle_interrupted_turn(
+                agent, task_id="task_c07_noreply", task_info=info
+            )
+
+    owner = asyncio.create_task(_owner())
+    try:
+        await started.wait()
+        await control_runtime.stop_task_execution(
+            agent,
+            task_info=info,
+            reason="Cut-off deadline partial result already sent.",
+            cascade_to_subtasks=False,
+            send_response=False,
+        )
+    finally:
+        await asyncio.wait_for(owner, 5.0)
+
+    # Task must be archived immediately, and a non-spaced sweep must send zero cancelled replies.
+    assert tm.get_task_info("task_c07_noreply") is None
+    assert "task_c07_noreply" not in tm.execution_state.terminalization_records
+    archived = tm.get_task_from_db("task_c07_noreply")
+    assert archived is not None and archived["status"] == ProgressState.CANCELLED.value
+    assert agent.team_comms.send_message.await_count == 0
+
+    await task_terminalization_runtime._notify_pending_cancelled_requesters(
+        agent,
+        tm,
+        now_ts=(NOW + timedelta(seconds=5)).isoformat(),
+        spaced_pass=False,
+    )
+    assert agent.team_comms.send_message.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", ["stopped_tasks", "is_terminal"])
+async def test_c08_duplicate_task_stop_skips_compensating_send_while_other_reply_in_flight(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    branch: str,
+) -> None:
+    """C08: duplicate task.stop skips compensating send when another path holds failure_reply_in_flight."""
+    control_runtime.register_protocol1_stop_executor_hook()
+    task_id = f"task_c08_inflight_{branch}"
+    agent, tm, custody_repo, _db_path = _make_confirmed_p1_agent(
+        tmp_path, db_name=f"c08_{branch}.db", task_id=task_id
+    )
+    assert tm.cancel_task(task_id, "Stopped earlier.", NOW.isoformat(), requester_notified=False)
+
+    comp_calls = {"count": 0}
+
+    async def _fake_compensating_send(*_args: Any, **_kwargs: Any) -> bool:
+        comp_calls["count"] += 1
+        return True
+
+    monkeypatch.setattr(
+        "custom_agents.protocol1_control_work.send_compensating_cancelled_result",
+        _fake_compensating_send,
+    )
+
+    ctrl = Protocol1ControlCoordinator(agent_id=agent.id, logger=logging.getLogger(__name__))
+    if branch == "stopped_tasks":
+        ctrl.record_task_stopped(task_id, response_sent=False)
+
+    decoded = DecodedTaskStop(
+        task_id=task_id,
+        stop_id=f"stop_c08_{branch}",
+        reason="Stopped by requester.",
+        cascade_to_subtasks=False,
+        sender_agent_id=None,
+        sender_runtime="team_services",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=NOW + timedelta(minutes=10),
+    )
+    verified: Any = SimpleNamespace(
+        frame=SimpleNamespace(
+            message_id=f"msg_stop_c08_{branch}",
+            issuer=SimpleNamespace(agent=None, runtime="team_services"),
+        ),
+        certificate=SimpleNamespace(roles=("team_services",)),
+        session=None,
+        authority=None,
+    )
+
+    with task_terminalization_runtime.failure_reply_in_flight(agent, task_id):
+        outcome = await ctrl.handle_task_stop(
+            decoded,
+            verified,
+            agent=agent,
+            team_custody_repo=custody_repo,
+            team_id=TEAM_ID,
+        )
+
+    assert outcome == ("already_stopped" if branch == "stopped_tasks" else "already_terminal")
+    assert comp_calls["count"] == 0
+    assert tm.get_task_info(task_id) is not None
+
+
+@pytest.mark.asyncio
 async def test_c01_steering_keeps_main_lane_serialized_and_orders_parallel_steering_first_within_cap(
     tmp_path: Path,
 ) -> None:

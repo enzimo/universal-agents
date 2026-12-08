@@ -39,8 +39,10 @@ Overlapping changes are checked by the stores and change ledger:
   turns rule (b) conflict checks off while keeping version checks on), and
   change reviews route overlapping conflicts to the person's Inbox.
 - Shared-work claims and waits (``storage.coordination_repository``) protect
-  in-progress files, folders, and covered records with ``record_busy``, and
-  shell/Python commands check writable-folder claims (``claims_seen``).
+  in-progress files, folders, and covered records with ``record_busy``.
+- Shell and Python writes are not checked by the change ledger. They only see
+  a claims pre-check that ``claims_seen=true`` skips, and the person who turns
+  on Run concurrently accepts that.
 
 The functions here read task state, so they run on the task manager's
 operations lane (``TaskManager.operations_runtime``).

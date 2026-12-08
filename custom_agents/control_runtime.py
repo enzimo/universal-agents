@@ -547,21 +547,25 @@ async def handle_interrupted_turn(
     # including when this handler resumes after its grace period.
     stop_reason = agent._consume_stop_reason(task_id)
     cancel_reason = stop_reason or "Task cancelled by stop command."
+    stop_reply_owners = getattr(agent, "_stop_reply_owner_task_ids", None)
+    explicit_stop_owns_reply = isinstance(stop_reply_owners, set) and task_id in stop_reply_owners
     if (
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task_id
         )
         is not None
     ):
-        # Keep confirmed Protocol 1 root tasks unarchived with requester_notified=False
-        # even when stop_reason is set (send_response=False), because stop_task_execution
-        # still owns sending the reply and will mark notified + archive afterward (C31/C02).
+        # Hold back requester_notified only when a closing reply will still be sent:
+        # either by this handler itself (stop_reason is None) or by an explicit
+        # stop_task_execution(send_response=True). A no-reply stop (e.g. cut-off
+        # deadline stop_task_execution(send_response=False)) archives immediately so
+        # recovery sweeps never emit a duplicate cancelled result (C07).
         await agent._cancel_task_tree_locally(
             task_info=task_info,
             reason=cancel_reason,
             signal_pending_subtasks=False,
             send_response=stop_reason is None,
-            defer_requester_notification=True,
+            defer_requester_notification=(stop_reason is None) or explicit_stop_owns_reply,
         )
 
 
@@ -685,50 +689,74 @@ async def stop_task_execution(
     )
     for graph_task_id in graph_task_ids:
         agent._stop_reasons_by_task_id[graph_task_id] = reason
+    reply_owners = getattr(agent, "_stop_reply_owner_task_ids", None)
+    if not isinstance(reply_owners, set):
+        reply_owners = set()
+        try:
+            setattr(agent, "_stop_reply_owner_task_ids", reply_owners)
+        except Exception:  # noqa: BLE001 - minimal test doubles without mutable attributes
+            reply_owners = None
+    if send_response and reply_owners is not None:
+        reply_owners.update(graph_task_ids)
     # Hold failure_reply_in_flight across interrupt + local cancellation + reply so a
     # non-spaced sweep cannot race between handle_interrupted_turn and stop_task_execution (C03).
     in_flight_guard = failure_reply_in_flight(agent, task_id) if send_response else nullcontext()
-    with in_flight_guard:
-        stopped = await _interrupt_active_execution(
-            agent,
-            root_task_id=task_id,
-            graph_task_ids=graph_task_ids,
-            reason=TASK_STOPPED_REASON,
-        )
-        # Every stopped request gets one final reply, which ends it for its
-        # requester (the gateway frees the thread only then). This stop owns
-        # the reply; handle_interrupted_turn may clean up but suppresses its own
-        # reply for this explicit stop, even when cleanup exceeds the grace.
-        if stopped is not None:
-            active_task = stopped.turn_owner
-            assert active_task is not None
-            current_task_info = await agent.task_manager.operations_runtime.run(
-                agent.task_manager.get_task_info, task_id
-            ) or await agent.task_manager.operations_runtime.run(
-                agent.task_manager.get_task_info, stopped.task_id
+    try:
+        with in_flight_guard:
+            stopped = await _interrupt_active_execution(
+                agent,
+                root_task_id=task_id,
+                graph_task_ids=graph_task_ids,
+                reason=TASK_STOPPED_REASON,
             )
-            if current_task_info is None:
-                if send_response:
-                    await send_task_cancel_response(
-                        agent,
-                        root_task_info.task,
-                        root_task_info.header,
-                        root_task_info.meta,
-                        reason,
-                        custody_token=_captured_custody_token(root_task_info),
-                    )
-                return {
-                    "task_id": task_id,
-                    "cancelled_task_count": 1,
-                    "pending_subtask_count": 0,
-                    "stop_signals_sent": 0,
-                    "active_execution_cancelled": True,
-                    "durable_cancellation_recorded": (durable_cancellation_recorded),
-                }
+            # Every stopped request gets one final reply, which ends it for its
+            # requester (the gateway frees the thread only then). This stop owns
+            # the reply; handle_interrupted_turn may clean up but suppresses its own
+            # reply for this explicit stop, even when cleanup exceeds the grace.
+            if stopped is not None:
+                active_task = stopped.turn_owner
+                assert active_task is not None
+                current_task_info = await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.get_task_info, task_id
+                ) or await agent.task_manager.operations_runtime.run(
+                    agent.task_manager.get_task_info, stopped.task_id
+                )
+                if current_task_info is None:
+                    if send_response:
+                        await send_task_cancel_response(
+                            agent,
+                            root_task_info.task,
+                            root_task_info.header,
+                            root_task_info.meta,
+                            reason,
+                            custody_token=_captured_custody_token(root_task_info),
+                        )
+                    return {
+                        "task_id": task_id,
+                        "cancelled_task_count": 1,
+                        "pending_subtask_count": 0,
+                        "stop_signals_sent": 0,
+                        "active_execution_cancelled": True,
+                        "durable_cancellation_recorded": (durable_cancellation_recorded),
+                    }
 
+                result = await cancel_task_tree_locally(
+                    agent,
+                    task_info=current_task_info,
+                    reason=reason,
+                    signal_pending_subtasks=cascade_to_subtasks,
+                    canonical_user_id=canonical_user_id,
+                    command_id=command_id,
+                    send_response=send_response,
+                    durable_cancellation_recorded=durable_cancellation_recorded,
+                )
+                result["active_execution_cancelled"] = (
+                    active_task.cancelled() or not active_task.done()
+                )
+                return result
             result = await cancel_task_tree_locally(
                 agent,
-                task_info=current_task_info,
+                task_info=root_task_info,
                 reason=reason,
                 signal_pending_subtasks=cascade_to_subtasks,
                 canonical_user_id=canonical_user_id,
@@ -736,22 +764,11 @@ async def stop_task_execution(
                 send_response=send_response,
                 durable_cancellation_recorded=durable_cancellation_recorded,
             )
-            result["active_execution_cancelled"] = (
-                active_task.cancelled() or not active_task.done()
-            )
+            result["active_execution_cancelled"] = False
             return result
-        result = await cancel_task_tree_locally(
-            agent,
-            task_info=root_task_info,
-            reason=reason,
-            signal_pending_subtasks=cascade_to_subtasks,
-            canonical_user_id=canonical_user_id,
-            command_id=command_id,
-            send_response=send_response,
-            durable_cancellation_recorded=durable_cancellation_recorded,
-        )
-        result["active_execution_cancelled"] = False
-        return result
+    finally:
+        if send_response and reply_owners is not None:
+            reply_owners.difference_update(graph_task_ids)
 
 
 def register_protocol1_stop_executor_hook() -> None:
