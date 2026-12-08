@@ -95,11 +95,9 @@ def _missing_version() -> dict[str, Any]:
 def _refused(refusal: ChangeRefused) -> dict[str, Any]:
     """A change the store refused (``changed_since_read`` or change-ledger conflict), as a failed result."""
 
-    details = refusal.details
-    if refusal.reason.value == "record_busy":
-        from custom_agents.record_busy_enrichment import enrich_record_busy_details
+    from custom_agents.record_busy_enrichment import refusal_details
 
-        details = enrich_record_busy_details(get_agent_ref(), refusal.details)
+    details = refusal_details(get_agent_ref(), refusal.reason, refusal.details)
     return failed(
         {
             "error": refusal.message,

@@ -159,12 +159,10 @@ def _changed_since_read(action: str, bank: str, memory_id: Optional[int], error:
 def _refused_by_ledger(bank: str, memory_id: Optional[int], refused: ChangeRefused) -> dict[str, Any]:
     """The failed result of a change the change ledger refused: its reason, message, case id and brief."""
 
-    message = refused.message
-    details = refused.details
-    if refused.reason is ChangeRefusal.RECORD_BUSY:
-        from custom_agents.record_busy_enrichment import enrich_record_busy_details
+    from custom_agents.record_busy_enrichment import refusal_details
 
-        details = enrich_record_busy_details(get_agent_ref(), refused.details)
+    message = refused.message
+    details = refusal_details(get_agent_ref(), refused.reason, refused.details)
     return failed(
         {
             "ok": False,

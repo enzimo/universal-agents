@@ -122,6 +122,8 @@ from team_services.wire_helpers import (
     DEFAULT_COORDINATION_REASON as _FALLBACK_REASON,
     DEFAULT_COORDINATION_TITLE as _FALLBACK_TITLE,
     coordination_claim_wire as _claim_wire,
+    coordination_seen_claim_wire as _seen_claim_wire,
+    coordination_seen_note_wire as _seen_note_wire,
     coordination_wait_target_wire as _wait_target_wire,
     message_reply as _message_reply,
     short_text,
@@ -1061,34 +1063,12 @@ class SharedWorkOperations:
         overlap: OverlappingClaim,
         titles: Mapping[str, str],
     ) -> dict[str, Any]:
-        claim = overlap.claim
-        if claim.request_id == caller.request_id:
-            holder: dict[str, Any] = {
-                "whose": "this_request",
-                "agent": claim.agent_id,
-                "reason": _clean_reason(claim.reason),
-            }
-        elif not claim.person_id:
-            holder = {
-                "whose": "team_maintenance",
-                "reason": _clean_reason(claim.reason),
-            }
-        elif caller.person_id and claim.person_id == caller.person_id:
-            holder = {
-                "whose": "same_person",
-                "root_task_id": claim.root_task_id,
-                "title": titles.get(claim.request_id, _FALLBACK_TITLE),
-                "reason": _clean_reason(claim.reason),
-            }
-        else:
-            holder = {"whose": "another_member"}
-        return {
-            "claim_id": claim.claim_id,
-            "resource": overlap.resource_key,
-            "relation": overlap.relation,
-            "ends_at": _wire_ts(claim.ends_at_utc),
-            "holder": holder,
-        }
+        return _seen_claim_wire(
+            overlap,
+            viewer_request_id=caller.request_id,
+            viewer_person_id=caller.person_id,
+            titles=titles,
+        )
 
     def _format_seen_note(
         self,
@@ -1096,31 +1076,12 @@ class SharedWorkOperations:
         note: ResourceNoteRecord,
         titles: Mapping[str, str],
     ) -> dict[str, Any]:
-        text = short_text(note.text, max_len=NOTE_MAX_CHARS, fallback="Note")
-        if note.request_id == caller.request_id:
-            return {
-                "whose": "this_request",
-                "note_id": note.note_id,
-                "text": text,
-                "written_at": _wire_ts(note.written_at_utc),
-            }
-        if not note.person_id:
-            return {
-                "whose": "team_maintenance",
-                "note_id": note.note_id,
-                "text": text,
-                "written_at": _wire_ts(note.written_at_utc),
-            }
-        if caller.person_id and note.person_id == caller.person_id:
-            return {
-                "whose": "same_person",
-                "note_id": note.note_id,
-                "root_task_id": note.root_task_id,
-                "title": titles.get(note.request_id, _FALLBACK_TITLE),
-                "text": text,
-                "written_at": _wire_ts(note.written_at_utc),
-            }
-        return {"whose": "another_member"}
+        return _seen_note_wire(
+            note,
+            viewer_request_id=caller.request_id,
+            viewer_person_id=caller.person_id,
+            titles=titles,
+        )
 
     def _caller_request_closed(self, conn: Any, dialect: SqlDialect, caller: RootTaskCaller) -> bool:
         p = dialect.bind

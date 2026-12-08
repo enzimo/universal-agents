@@ -232,11 +232,9 @@ def _run_change(
     try:
         result = change_schedule(agent, request)
     except ChangeRefused as refusal:
-        details = refusal.details
-        if refusal.reason.value == "record_busy":
-            from custom_agents.record_busy_enrichment import enrich_record_busy_details
+        from custom_agents.record_busy_enrichment import refusal_details
 
-            details = enrich_record_busy_details(agent, refusal.details)
+        details = refusal_details(agent, refusal.reason, refusal.details)
         return failed(
             {
                 "schedule_id": request.schedule_id,
@@ -769,11 +767,9 @@ def create_scheduled_job(
             wake_scheduler(agent)
         return json.dumps(payload)
     except ChangeRefused as refusal:
-        details = refusal.details
-        if refusal.reason.value == "record_busy":
-            from custom_agents.record_busy_enrichment import enrich_record_busy_details
+        from custom_agents.record_busy_enrichment import refusal_details
 
-            details = enrich_record_busy_details(agent, refusal.details)
+        details = refusal_details(agent, refusal.reason, refusal.details)
         return failed(
             {
                 "error": refusal.message,

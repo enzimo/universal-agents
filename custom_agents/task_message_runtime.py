@@ -2694,18 +2694,36 @@ async def _handle_task_response(
     )
     if subtask_info is None:
         return
+    from custom_agents.shared_work_context import (
+        SUBTASK_COORDINATION_SUMMARY_EVENT,
+        extract_coordination_events_from_task,
+        render_coordination_events_line,
+    )
+
     if sub_task_response.execution_history:
-        subtask_info = await self.task_manager.operations_runtime.run(
-            self.task_manager.update_task_result,
-            subtask_info.task.task_id,
-            TaskResultUpdate(
-                execution_history=self._task_response_history_transport_copy(
-                    sub_task_response
-                )
-            ),
-        )
-        if subtask_info is None:
-            return
+        # C54: Protocol 1 decoded coordination entries are appended (never passed to
+        # update_task_result) so lead-side subtask history (e.g. redispatch counters) is preserved!
+        non_coord_history = [
+            entry
+            for entry in sub_task_response.execution_history
+            if not (
+                isinstance(getattr(entry, "details", None), dict)
+                and entry.details.get("event") == SUBTASK_COORDINATION_SUMMARY_EVENT
+            )
+        ]
+        if non_coord_history:
+            history_source = sub_task_response.model_copy(update={"execution_history": non_coord_history})
+            subtask_info = await self.task_manager.operations_runtime.run(
+                self.task_manager.update_task_result,
+                subtask_info.task.task_id,
+                TaskResultUpdate(
+                    execution_history=self._task_response_history_transport_copy(
+                        history_source
+                    )
+                ),
+            )
+            if subtask_info is None:
+                return
     if sub_task_response.task_plan:
         await self.task_manager.operations_runtime.run(
             self.task_manager.set_task_plan,
@@ -2750,16 +2768,24 @@ async def _handle_task_response(
         parent_task_id,
         subtask_info.task.task_id,
     )
-    from custom_agents.shared_work_context import (
-        SUBTASK_COORDINATION_SUMMARY_EVENT,
-        extract_coordination_events_from_task,
-        render_coordination_events_line,
-    )
-
     subtask_coordination = extract_coordination_events_from_task(sub_task_response)
     if subtask_coordination:
         coord_line = render_coordination_events_line(subtask_coordination)
         if coord_line:
+            await self.task_manager.operations_runtime.run(
+                partial(
+                    self.task_manager.append_history_entry,
+                    subtask_info.task.task_id,
+                    f"Coordination: {coord_line}",
+                    entry_type=TaskHistoryType.SUBTASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    agent_name=msg_meta.from_agent_name,
+                    details={
+                        "event": SUBTASK_COORDINATION_SUMMARY_EVENT,
+                        "coordination": subtask_coordination,
+                    },
+                )
+            )
             await self.task_manager.operations_runtime.run(
                 partial(
                     self.task_manager.append_history_entry,

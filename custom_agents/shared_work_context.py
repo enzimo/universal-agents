@@ -449,14 +449,27 @@ def _append_task_history_sync(
     tm = getattr(agent, "task_manager", None)
     if tm is None or not task_id or not hasattr(tm, "append_history_entry"):
         return
+    ops = getattr(tm, "operations_runtime", None)
     try:
-        tm.append_history_entry(
-            task_id,
-            summary,
-            entry_type=TaskHistoryType.TASK_EVENT,
-            importance=TaskHistoryImportance.LOW,
-            details=details,
-        )
+        if ops is not None and hasattr(ops, "run_sync"):
+            ops.run_sync(
+                partial(
+                    tm.append_history_entry,
+                    task_id,
+                    summary,
+                    entry_type=TaskHistoryType.TASK_EVENT,
+                    importance=TaskHistoryImportance.LOW,
+                    details=details,
+                )
+            )
+        else:
+            tm.append_history_entry(
+                task_id,
+                summary,
+                entry_type=TaskHistoryType.TASK_EVENT,
+                importance=TaskHistoryImportance.LOW,
+                details=details,
+            )
     except Exception:  # noqa: BLE001
         logger.warning(
             "Failed to persist shared-work tracking entry in task history. "
@@ -1036,26 +1049,29 @@ def build_task_result_coordination(
             }
         )
     if write_refused:
+        unique_write_refused = list(dict.fromkeys(write_refused))
         events.append(
             {
                 "event": "write_refused",
-                "resources": write_refused[:MAX_COORDINATION_ITEMS_PER_EVENT],
+                "resources": unique_write_refused[:MAX_COORDINATION_ITEMS_PER_EVENT],
                 "total": len(write_refused),
             }
         )
     if claim_ran_out:
+        unique_ran_out = list(dict.fromkeys(claim_ran_out))
         events.append(
             {
                 "event": "claim_ran_out",
-                "resources": claim_ran_out[:MAX_COORDINATION_ITEMS_PER_EVENT],
+                "resources": unique_ran_out[:MAX_COORDINATION_ITEMS_PER_EVENT],
                 "total": len(claim_ran_out),
             }
         )
     if note_left:
+        unique_notes = list(dict.fromkeys(note_left))
         events.append(
             {
                 "event": "note_left",
-                "resources": note_left[:MAX_COORDINATION_ITEMS_PER_EVENT],
+                "resources": unique_notes[:MAX_COORDINATION_ITEMS_PER_EVENT],
                 "total": len(note_left),
             }
         )
