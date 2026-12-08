@@ -469,12 +469,15 @@ def _enable_sessions(
                 exc,
             )
         if isinstance(exc, ChangeRefused):
+            from custom_agents.record_busy_enrichment import refusal_details
+
+            details = refusal_details(agent, exc.reason, exc.details)
             return failed(
                 {
                     "error": exc.message,
                     "error_code": exc.reason.value,
                     "reason_code": exc.reason.value,
-                    **exc.details,
+                    **details,
                 }
             )
         return failed({"error": str(exc)})
@@ -710,12 +713,15 @@ def _apply_profile_proposal(
                 previous_policy=previous_policy,
             )
         if isinstance(exc, ChangeRefused):
+            from custom_agents.record_busy_enrichment import refusal_details
+
+            details = refusal_details(agent, exc.reason, exc.details)
             return failed(
                 {
                     "error": exc.message,
                     "error_code": exc.reason.value,
                     "reason_code": exc.reason.value,
-                    **exc.details,
+                    **details,
                 }
             )
         return failed({"error": str(exc)})

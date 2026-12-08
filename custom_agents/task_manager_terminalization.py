@@ -1442,21 +1442,32 @@ class TaskManagerTerminalizationMixin:
         timestamp: str,
         *,
         review_objective: bool = True,
+        requester_notified: Optional[bool] = None,
     ) -> bool:
-        """Mark a task cancelled and emit terminal effects after a successful CAS."""
+        """Mark a task cancelled and emit terminal effects after a successful CAS.
+
+        When ``requester_notified`` is omitted, confirmed tasks default to ``True``
+        so direct callers preserve immediate archival while ``awaiting_custody``
+        tasks stay unnotified until confirmation. Callers that send the closing
+        reply after cancellation (``control_runtime.cancel_task_tree_locally``)
+        pass ``requester_notified=False`` so confirmed Protocol 1 tasks remain
+        unarchived until the reply succeeds and ``mark_terminal_requester_notified``
+        runs (C31/C32).
+        """
         task_info = self.get_task_info(task_id)
         awaiting_custody = (
             bool(getattr(task_info, "awaiting_custody", False))
             if task_info is not None
             else False
         )
+        notified = (not awaiting_custody) if requester_notified is None else bool(requester_notified)
         result = self._transition_and_terminalize(
             task_id,
             to_state=ProgressState.CANCELLED,
             reason=reason,
             timestamp=timestamp,
             review_objective=review_objective,
-            requester_notified=not awaiting_custody,
+            requester_notified=notified,
         )
         return result is not None
 

@@ -10,8 +10,10 @@ import {
   THREAD_SECTION,
   createSectionCollapse,
   defaultThread,
+  formatLiveClaims,
   formatThreadAge,
   formatThreadAgeWords,
+  formatWaitingForAnotherRequest,
   groupThreadSections,
   isOrdinaryMessage,
   messageSnippet,
@@ -187,4 +189,69 @@ test("snooze choices are worked out in local time; this evening only before 5 PM
   assert.deepEqual(sunday.map(choice => choice.id), ["hour", "evening", "tomorrow"], "on a Sunday tomorrow is next week");
   const monday = snoozeChoices(new Date(2026, 10, 23, 8, 0), hint).find(choice => choice.id === "next_week");
   assert.equal(monday.until.getDate(), 30, "on a Monday, next week is the following Monday");
+});
+
+test("thread status line shows waiting for another request with title and end time, and live claims (§7.8)", () => {
+  const fmt = iso => iso.replace("T", " ").replace(".000Z", " UTC");
+  const wf = formatWaitingForAnotherRequest(
+    { type: "request", title: "Q4 Board Deck", root_task_id: "req_other", ends_by: "2026-12-07T19:45:00.000Z" },
+    fmt,
+  );
+  assert.equal(wf.text, "Waiting for another request: Q4 Board Deck · ends 2026-12-07 19:45:00 UTC");
+
+  const wfRes = formatWaitingForAnotherRequest(
+    { type: "resource", resource: "file:team/budget.csv", ends_by: "2026-12-07T19:50:00.000Z" },
+    fmt,
+  );
+  assert.equal(wfRes.text, "Waiting for another request (file:team/budget.csv) · ends 2026-12-07 19:50:00 UTC");
+
+  const claims = formatLiveClaims(
+    [
+      { claim_id: "clm_1", resources: ["file:team/q4.md"], reason: "Drafting Q4", ends_at: "2026-12-07T19:30:00.000Z" },
+      { claim_id: "clm_2", resources: ["record:schedule:s1"], reason: "Updating cadence", ends_at: "2026-12-07T19:35:00.000Z" },
+    ],
+    3,
+    fmt,
+  );
+  assert.equal(claims.text, "3 live claims: file:team/q4.md, record:schedule:s1 (+1 more)");
+  assert.match(claims.description, /Live claims \(3\): file:team\/q4\.md — Drafting Q4/);
+  assert.match(claims.description, /\(\+1 more\)/);
+
+  // Priority: needsYou > waitingFor > claims > lastMessage.
+  const detailWaiting = threadDetail(
+    thread("t1", {
+      waitingFor: { type: "request", title: "Q4 Board Deck", ends_by: "2026-12-07T19:45:00.000Z" },
+      claims: [{ claim_id: "clm_1", resources: ["file:team/q4.md"], ends_at: "2026-12-07T19:30:00.000Z" }],
+      claimsTotal: 1,
+      lastMessage: { role: "assistant", text: "Older update" },
+    }),
+    "Assistant",
+    { formatTime: fmt },
+  );
+  assert.equal(detailWaiting.kind, "waiting_request");
+  assert.equal(detailWaiting.text, "Waiting for another request: Q4 Board Deck · ends 2026-12-07 19:45:00 UTC");
+  assert.match(detailWaiting.description, /Live claims \(1\): file:team\/q4\.md/);
+
+  const detailNeedsYou = threadDetail(
+    thread("t2", {
+      needsYou: "question",
+      waitingFor: { type: "request", title: "Q4 Board Deck", ends_by: "2026-12-07T19:45:00.000Z" },
+    }),
+    "Assistant",
+    { formatTime: fmt },
+  );
+  assert.equal(detailNeedsYou.kind, "waiting");
+  assert.equal(detailNeedsYou.text, NEEDS_YOU_LABELS.question);
+
+  const detailClaims = threadDetail(
+    thread("t3", {
+      claims: [{ claim_id: "clm_1", resources: ["file:team/q4.md"], ends_at: "2026-12-07T19:30:00.000Z" }],
+      claimsTotal: 1,
+      lastMessage: { role: "assistant", text: "Older update" },
+    }),
+    "Assistant",
+    { formatTime: fmt },
+  );
+  assert.equal(detailClaims.kind, "claims");
+  assert.equal(detailClaims.text, "1 live claim: file:team/q4.md");
 });

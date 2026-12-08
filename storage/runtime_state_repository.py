@@ -1871,6 +1871,7 @@ class _RelationalRuntimeStateRepository:
             task=task,
             now=datetime.now(timezone.utc),
             verifier=self._authority_verifier,
+            previous_state=previous_state if isinstance(previous_state, ProgressState) else None,
         )
         if task.state != previous_state:
             # Only on entering a state: a later save of an old failure must

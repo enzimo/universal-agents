@@ -198,6 +198,11 @@ tools:
       - remind me every monday at nine
       - create a recurring scheduled task
       - pause a scheduled job for two hours
+  fn:schedule_kind_defaults:
+    queries:
+      - set the default agent type for a schedule kind
+      - list saved schedule kind defaults for the team
+      - remove a schedule kind default worker assignment
   fn:skills:
     queries:
       - load the instructions of a skill
@@ -213,6 +218,12 @@ tools:
       - change a schedule the runtime manages
       - pause a system managed schedule
       - remove a built-in runtime schedule
+  fn:shared_work:
+    queries:
+      - check if another running request is already editing this folder or file
+      - claim a shared folder before I reorganize it so other requests do not collide
+      - leave a handoff note on a file for the next request working on it
+      - wait until another request finishes using a shared record before I continue
   fn:task_queue:
     queries:
       - what tasks are waiting in my queue

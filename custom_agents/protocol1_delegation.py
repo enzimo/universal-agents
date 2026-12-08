@@ -46,6 +46,7 @@ from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
     TaskAnswer,
+    TaskHistoryEntry,
     TaskQuery,
     TaskQueryChoiceOption,
 )
@@ -56,6 +57,7 @@ from custom_messages.enums import (
     RecoverablePauseTrigger,
     RequesterType,
     TaskHistoryImportance,
+    TaskHistoryType,
     TaskQueryDecision,
     TaskQueryReason,
 )
@@ -785,6 +787,7 @@ class DecodedDelegatedTaskResult:
     artifact_refs: tuple[dict[str, Any], ...]
     intent_version: Optional[int] = None
     steering_seen: Optional[str] = None
+    coordination: tuple[dict[str, Any], ...] = ()
 
 
 def decode_task_result_body_to_envelope(
@@ -886,8 +889,36 @@ def decode_task_result_body_to_envelope(
     )
     decoded_attachments = list(attachments) if attachments else decode_protocol1_attachments(artifact_refs)
 
+    raw_coordination = body.get("coordination")
+    decoded_coordination = (
+        tuple(dict(item) for item in raw_coordination if isinstance(item, Mapping))
+        if isinstance(raw_coordination, list)
+        else ()
+    )
     sender_id = sender_agent_id or sender_runtime_id
     timestamp = issued_at if isinstance(issued_at, str) else format_timestamp(issued_at)
+
+    decoded_history: list[TaskHistoryEntry] = []
+    if decoded_coordination:
+        from custom_agents.shared_work_context import (
+            SUBTASK_COORDINATION_SUMMARY_EVENT,
+            render_coordination_events_line,
+        )
+
+        coord_line = render_coordination_events_line(decoded_coordination)
+        if coord_line:
+            decoded_history.append(
+                TaskHistoryEntry(
+                    timestamp=timestamp,
+                    entry_type=TaskHistoryType.SUBTASK_EVENT,
+                    importance=TaskHistoryImportance.HIGH,
+                    summary=f"Coordination: {coord_line}",
+                    details={
+                        "event": SUBTASK_COORDINATION_SUMMARY_EVENT,
+                        "coordination": list(decoded_coordination),
+                    },
+                )
+            )
 
     task = Task(
         task_id=task_id,
@@ -898,6 +929,7 @@ def decode_task_result_body_to_envelope(
         errors=errors,
         failure=task_failure,
         attachments=decoded_attachments,
+        execution_history=decoded_history,
     )
     envelope = MessageEnvelope(
         msg_content=task,
@@ -934,6 +966,7 @@ def decode_task_result_body_to_envelope(
         artifact_refs=artifact_refs,
         intent_version=decoded_intent_version,
         steering_seen=_optional_str(body, "steering_seen"),
+        coordination=decoded_coordination,
     )
 
 

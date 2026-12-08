@@ -446,6 +446,7 @@ def python_env(
     recreate: bool = False,
     reason: Optional[str] = None,
     unconfined: bool = False,
+    claims_seen: bool = False,
 ) -> dict[str, Any]:
     """
     Create and use managed Python virtual environments for generated code.
@@ -476,7 +477,10 @@ def python_env(
     work; a request cannot lift a block, so tell the person.
     OpenShell mode uses its own sandbox. If a task needs more, ask with
     request_access and say exactly why; with tool_id='code:unconfined' approved,
-    `install` and `run` accept unconfined=true to run outside the sandbox.
+    `install` and `run` accept unconfined=true to run outside the sandbox. If
+    another request holds a live claim inside a writable folder, `install` and
+    `run` return those claims once before running; pass claims_seen=true to
+    proceed after reviewing them.
     """
     # The call counts as running until its commands end, keeps its task (and
     # person) throughout, and its commands stop when the task stops
@@ -499,6 +503,7 @@ def python_env(
             recreate=recreate,
             reason=reason,
             unconfined=unconfined,
+            claims_seen=claims_seen,
             tool_stop=tool_stop,
         )
 
@@ -519,6 +524,7 @@ def _python_env_action(
     recreate: bool,
     reason: Optional[str],
     unconfined: bool,
+    claims_seen: bool = False,
     tool_stop: ToolStop | None,
 ) -> dict[str, Any]:
     """Carry out one python_env action; its commands stop with ``tool_stop``."""
@@ -531,6 +537,23 @@ def _python_env_action(
         if normalized_action == "list":
             payload = _list_envs()
             return _tool_result("success", f"Found {len(payload['envs'])} managed Python env(s).", payload=payload)
+
+        if normalized_action in {"run", "install"} and not parse_bool_arg(claims_seen, default=False):
+            from custom_agents.code_access import CODE_PYTHON_TOOL_ID
+            from custom_agents.record_busy_enrichment import check_writable_folder_claims
+            from custom_tools.path_rules import configured_data_folders
+
+            agent = get_agent_ref()
+            scope = current_workspace_scope(agent) if agent is not None else current_workspace_scope()
+            claim_hold = check_writable_folder_claims(
+                agent,
+                scope,
+                tool_id=CODE_PYTHON_TOOL_ID,
+                unconfined=parse_bool_arg(unconfined, default=False),
+                data_folders=configured_data_folders(agent) if agent is not None else (),
+            )
+            if claim_hold is not None:
+                return claim_hold
 
         safe_name = _safe_env_name(env_name)
         env_dir = _env_dir(safe_name)

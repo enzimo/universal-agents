@@ -214,6 +214,10 @@ from custom_agents.context_engine import (
 )
 from custom_agents.access_runtime import authorization_enabled, verified_meta_person_id
 from custom_agents.changed_records_context import build_changed_records_context_for_agent
+from custom_agents.shared_work_context import (
+    build_shared_work_context_for_agent,
+    refresh_shared_work_count_cache,
+)
 from custom_agents.team_view_reader import team_view_digest_for_agent
 from custom_agents.work_ledger_digest import (
     build_work_ledger_digest_for_agent as _build_work_ledger_digest_for_agent,
@@ -1159,6 +1163,7 @@ class UniversalAgent(BaseModel):
     _liveness_decisions: Dict[Any, Any] = PrivateAttr(default_factory=dict)
     _status_clock_ahead: set[str] = PrivateAttr(default_factory=set)
     _stop_reasons_by_task_id: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _stop_reply_owner_counts: Dict[str, int] = PrivateAttr(default_factory=dict)
     # Set once this worker loses its launch lease; see lease_loss_wind_down.
     _lease_loss_wind_down: Any = PrivateAttr(default=None)
     # Set by the worker pool controller when the pool is above its limit: the
@@ -1611,6 +1616,7 @@ class UniversalAgent(BaseModel):
                 build_work_ledger_digest=lambda req: _build_work_ledger_digest_for_agent(self, req),
                 build_verified_sender_line=self._build_verified_sender_line,
                 build_changed_records_context=lambda meta: build_changed_records_context_for_agent(self, meta),
+                build_shared_work_context=self._build_shared_work_context,
             ),
         )
 
@@ -2480,15 +2486,18 @@ class UniversalAgent(BaseModel):
         reason: str,
         signal_pending_subtasks: bool,
         send_response: bool = True,
+        defer_requester_notification: Optional[bool] = None,
     ) -> Dict[str, Any]:
         # send_response=False when an explicit stop already owns the final
-        # reply (control_runtime.handle_interrupted_turn).
+        # reply (control_runtime.handle_interrupted_turn); defer_requester_notification
+        # keeps a confirmed Protocol 1 root unarchived until that reply succeeds (C31).
         return await cancel_task_tree_locally(
             self,
             task_info=task_info,
             reason=reason,
             signal_pending_subtasks=signal_pending_subtasks,
             send_response=send_response,
+            defer_requester_notification=defer_requester_notification,
         )
 
     async def _stop_task_execution(
@@ -5400,9 +5409,20 @@ class UniversalAgent(BaseModel):
                     wait_for_steering_hold_before_commit=self._wait_for_steering_hold_before_commit,
                     build_lead_steering_context=self._build_lead_steering_context,
                     build_worker_intent_context=self._build_worker_intent_context,
+                    refresh_shared_work_count=self._refresh_shared_work_count,
                 ),
             )
         return self._llm_turn_executor
+
+    def _build_shared_work_context(
+        self, meta: Optional[MessageMeta], task_id: Optional[str] = None
+    ) -> Any:
+        return build_shared_work_context_for_agent(self, meta, task_id=task_id or "")
+
+    async def _refresh_shared_work_count(
+        self, meta: Optional[MessageMeta], task_id: Optional[str] = None
+    ) -> None:
+        await refresh_shared_work_count_cache(self, meta, task_id=task_id or "")
 
     def _mark_steering_turn_active(self, task_id: Optional[str]) -> None:
         if not task_id:

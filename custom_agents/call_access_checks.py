@@ -587,6 +587,18 @@ def _aar_review_extra_ops(
     return (OperationCheck(resolution=resolution, hand_on_for_task=True),)
 
 
+def _create_scheduled_job_extra_ops(
+    catalog: ToolCatalog,
+    args: Mapping[str, Any],
+) -> tuple[OperationCheck, ...]:
+    """Bundle ``fn:schedule_kind_defaults`` (write) when ``create_scheduled_job(remember=True)`` (C63)."""
+
+    if not parse_bool_arg(args.get("remember"), default=False):
+        return ()
+    resolution = catalog.resolve_function("manage_schedule_kind_defaults", {"action": "set"})
+    return (OperationCheck(resolution=resolution, hand_on_for_task=False),)
+
+
 class _PostConsumeStoreView:
     """Read-only view of ``AccessRepository`` reflecting grants about to be decremented by one use."""
 
@@ -1183,6 +1195,8 @@ def extra_operation_checks(
         return _python_env_extra_ops(args, agent=agent, person_id=person_id, context_id=context_id)
     if function == "resolve_after_action_report_review":
         return _aar_review_extra_ops(catalog, args, agent=agent, person_id=person_id)
+    if function == "create_scheduled_job":
+        return _create_scheduled_job_extra_ops(catalog, args)
     if function == "set_up_tools":
         valid, checked_args = _validate_selected_tool_args(
             selected_tool, args, function=function, agent=agent

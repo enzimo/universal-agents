@@ -107,8 +107,10 @@ from custom_agents.requester_waits import RUNNING_STATES, last_started_at, waits
 from custom_agents.task_human_interaction_blockers import (
     answer_held,
     is_setup_run_blocker,
+    is_shared_work_wait_blocker,
     is_timed_wait_blocker,
 )
+from custom_agents.shared_work_runtime import shared_work_wait_running
 from custom_agents.timed_waits import timer_running, utc_now
 from custom_agents.tool_setup_runs import ToolSetupRunV1, still_waits
 from custom_messages.contracts.runtime_snapshot_v3 import (
@@ -153,6 +155,7 @@ class WaitReason(StrEnum):
     REQUESTER_ANSWER = "requester_answer"
     ANSWER_HELD = "answer_held"
     TIMED_WAIT = "timed_wait"
+    SHARED_WORK_WAIT = "shared_work_wait"
     ISOLATED_RECOVERY = "isolated_recovery"
     QUEUE_PAUSE = "queue_pause"
     ACCESS_REQUEST = "access_request"
@@ -196,6 +199,8 @@ class SavedWork:
     tasks_with_answer_held: frozenset[str]
     # Timed-wait records whose timer (plus overdue grace) is still running.
     tasks_with_running_timer: frozenset[str]
+    # Shared-work wait records whose ends_by (plus overdue grace) is still running.
+    tasks_with_shared_work_wait: frozenset[str]
     # The run each other setup-run record names; the run store decides those.
     setup_run_waited: Mapping[str, str]
 
@@ -212,15 +217,27 @@ class SavedWork:
         blockers = snapshot.human_interaction_blockers
         setup_records = {task_id: blocker for task_id, blocker in blockers.items() if is_setup_run_blocker(blocker)}
         timed_records = {task_id: blocker for task_id, blocker in blockers.items() if is_timed_wait_blocker(blocker)}
+        shared_work_records = {
+            task_id: blocker for task_id, blocker in blockers.items() if is_shared_work_wait_blocker(blocker)
+        }
         held = frozenset(
             task_id
-            for task_id, blocker in (*setup_records.items(), *timed_records.items())
+            for task_id, blocker in (
+                *setup_records.items(),
+                *timed_records.items(),
+                *shared_work_records.items(),
+            )
             if answer_held(blocker, owner_agent_id)
         )
         running_timers = frozenset(
             task_id
             for task_id, blocker in timed_records.items()
             if task_id not in held and timer_running(blocker, moment)
+        )
+        running_shared_waits = frozenset(
+            task_id
+            for task_id, blocker in shared_work_records.items()
+            if task_id not in held and shared_work_wait_running(blocker, moment)
         )
 
         def is_open(task_id: str) -> bool:
@@ -259,9 +276,12 @@ class SavedWork:
                 for link in snapshot.recovery_links.values()
                 if link.merge_status == UNMERGED_RECOVERY and is_open(link.recovery_task_id)
             ),
-            tasks_waiting_on_person=frozenset(set(blockers) - set(setup_records) - set(timed_records)),
+            tasks_waiting_on_person=frozenset(
+                set(blockers) - set(setup_records) - set(timed_records) - set(shared_work_records)
+            ),
             tasks_with_answer_held=held,
             tasks_with_running_timer=running_timers,
+            tasks_with_shared_work_wait=running_shared_waits,
             setup_run_waited={
                 task_id: str(blocker.get("run_id") or "")
                 for task_id, blocker in setup_records.items()
@@ -351,6 +371,7 @@ def saved_wait_reason(work: SavedWork, record: TaskSnapshotRecord) -> WaitReason
         (WaitReason.PERSON_DECISION, task_id in work.tasks_waiting_on_person),
         (WaitReason.ANSWER_HELD, task_id in work.tasks_with_answer_held),
         (WaitReason.TIMED_WAIT, task_id in work.tasks_with_running_timer),
+        (WaitReason.SHARED_WORK_WAIT, task_id in work.tasks_with_shared_work_wait),
         (WaitReason.ISOLATED_RECOVERY, task_id in work.tasks_in_isolated_recovery),
     )
     for reason, holds in checks:

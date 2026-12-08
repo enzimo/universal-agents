@@ -334,6 +334,7 @@ def checked_write_bytes(
             fields=frozenset({ALL_FIELDS}),
             planned={"content": new_preview},
             planned_canonical={"content_sha256": new_version},
+            coordination_key=(f"file:{record_key}", ""),
         )
     else:
         planned = PlannedChange(
@@ -345,6 +346,7 @@ def checked_write_bytes(
             planned={"content": new_preview},
             current_version=snapshot.version,
             planned_canonical={"content_sha256": new_version},
+            coordination_key=(f"file:{record_key}", ""),
         )
 
     def _commit_under_lock(do_rename: Callable[[], None]) -> None:
@@ -463,6 +465,7 @@ def checked_move_file(
             fields=frozenset({ALL_FIELDS}),
             planned={"content": data_preview},
             planned_canonical={"content_sha256": data_version},
+            coordination_key=(f"file:{target_key}", ""),
         )
         src_planned: Optional[PlannedChange] = None
         if not keep_original and origin_key:
@@ -473,6 +476,7 @@ def checked_move_file(
                 fields=frozenset({ALL_FIELDS}),
                 current={"content": data_preview},
                 current_version=data_version,
+                coordination_key=(f"file:{origin_key}", ""),
             )
         with _ledger_write_tx(settings, team_id=team_id, record_keys=lock_keys) as (conn, dialect):
             if not keep_original:
@@ -624,6 +628,7 @@ def checked_remove_env_tree(env_dir: Path, *, agent: Any = None) -> FileLocation
                     fields=frozenset({ALL_FIELDS}),
                     current={"content": snap.preview},
                     current_version=snap.version,
+                    coordination_key=(f"file:{key}", ""),
                 )
                 check_change(conn, dialect, team_id=team_id, writer=writer, change=planned, now=now)
                 planned_removals.append((planned, f"deleted_{snap.version}"))
@@ -681,16 +686,19 @@ def checked_remove_env_tree(env_dir: Path, *, agent: Any = None) -> FileLocation
 def file_refusal_result(refusal: ChangeRefused) -> dict[str, Any]:
     """Format a ``ChangeRefused`` from a covered file tool with structured reason_code, case_id, and brief."""
 
+    from custom_agents.record_busy_enrichment import refusal_details
+
+    details = refusal_details(get_agent_ref(), refusal.reason, refusal.details)
     payload: dict[str, Any] = {
         "error": refusal.message,
         "error_code": refusal.reason.value,
         "reason_code": refusal.reason.value,
-        **refusal.details,
+        **details,
     }
     return {
         "status": "error",
         "reason_code": refusal.reason.value,
-        **{k: v for k, v in refusal.details.items() if k in {"case_id", "brief"}},
+        **{k: v for k, v in details.items() if k in {"case_id", "brief", "claim", "holder_description", "notes", "choices", "external_text_notice"}},
         "content": [{"text": json.dumps(payload)}],
     }
 

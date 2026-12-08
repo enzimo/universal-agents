@@ -117,6 +117,37 @@ class WebChatThreadMessage:
 
 
 @dataclass(frozen=True)
+class ThreadClaim:
+    """One live coordination claim held by a thread's running request (§7.8)."""
+
+    claim_id: str
+    resources: tuple[str, ...]
+    ends_at: str
+    extensions_left: int = 0
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ThreadWaitingFor:
+    """What a thread's running request is currently waiting for (§7.8)."""
+
+    type: str
+    ends_by: str
+    title: str | None = None
+    root_task_id: str | None = None
+    resource: str | None = None
+
+
+@dataclass(frozen=True)
+class ThreadCoordination:
+    """Live coordination state (waiting_for and claims) for one thread's request (§7.8)."""
+
+    waiting_for: ThreadWaitingFor | None = None
+    claims: tuple[ThreadClaim, ...] = ()
+    claims_total: int = 0
+
+
+@dataclass(frozen=True)
 class WebChatThread:
     """One row of the Web Chat thread list. ``title`` is ``None`` until named.
 
@@ -148,6 +179,7 @@ class WebChatThread:
     running_task_id: str | None = None
     working: tuple[WorkingAgent, ...] = ()
     agent_names: Mapping[str, str] = field(default_factory=dict)
+    coordination: ThreadCoordination | None = None
 
 
 def thread_kind(session_key: str, *, proactive_session_key: str) -> WebChatThreadKind:
@@ -431,6 +463,35 @@ def working_payload(working: tuple[WorkingAgent, ...]) -> list[dict[str, object]
     return [{"agent_type": agent.agent_type, "lead": agent.lead, "name": agent.name} for agent in working]
 
 
+def waiting_for_payload(waiting_for: ThreadWaitingFor | None) -> dict[str, object] | None:
+    if waiting_for is None:
+        return None
+    payload: dict[str, object] = {
+        "type": waiting_for.type,
+        "ends_by": waiting_for.ends_by,
+    }
+    if waiting_for.title:
+        payload["title"] = waiting_for.title
+    if waiting_for.root_task_id:
+        payload["root_task_id"] = waiting_for.root_task_id
+    if waiting_for.resource:
+        payload["resource"] = waiting_for.resource
+    return payload
+
+
+def claims_payload(claims: tuple[ThreadClaim, ...]) -> list[dict[str, object]]:
+    return [
+        {
+            "claim_id": claim.claim_id,
+            "resources": list(claim.resources),
+            "ends_at": claim.ends_at,
+            "extensions_left": claim.extensions_left,
+            "reason": claim.reason,
+        }
+        for claim in claims
+    ]
+
+
 def thread_list_payload(thread: WebChatThread) -> dict[str, object]:
     """One row of the sessions route's ``sessions`` list, as the page reads it.
 
@@ -465,6 +526,9 @@ def thread_list_payload(thread: WebChatThread) -> dict[str, object]:
         "snoozed_until": thread.snoozed_until,
         "trail": trail_payload(thread),
         "working": working_payload(thread.working),
+        "waiting_for": waiting_for_payload(thread.coordination.waiting_for if thread.coordination else None),
+        "claims": claims_payload(thread.coordination.claims if thread.coordination else ()),
+        "claims_total": thread.coordination.claims_total if thread.coordination else 0,
     }
 
 __all__ = [
@@ -473,12 +537,16 @@ __all__ = [
     "InvalidThreadPlacement",
     "NeedsYouReason",
     "SNOOZE_MAX_AHEAD",
+    "ThreadClaim",
+    "ThreadCoordination",
     "ThreadListState",
     "TITLE_MAX_CHARACTERS",
     "ThreadPlacement",
+    "ThreadWaitingFor",
     "WebChatThread",
     "WebChatThreadKind",
     "WebChatThreadMessage",
+    "claims_payload",
     "first_message_title",
     "last_message",
     "needs_you_reason",
@@ -486,5 +554,6 @@ __all__ = [
     "thread_kind",
     "thread_list_payload",
     "thread_list_state",
+    "waiting_for_payload",
     "web_chat_thread",
 ]

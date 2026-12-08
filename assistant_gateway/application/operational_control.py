@@ -442,6 +442,33 @@ def _render_inventory_text(
             blocker_text = _unwrap_inline_text(root.get("blocker"))
             if blocker_text:
                 lines.append(f"  Waiting on: {blocker_text}")
+            waiting_for = root.get("waiting_for")
+            if isinstance(waiting_for, Mapping):
+                raw_on = waiting_for.get("on")
+                ends_by = str(waiting_for.get("ends_by") or "").strip()
+                if isinstance(raw_on, Mapping):
+                    target_label = (
+                        str(raw_on.get("title") or "").strip()
+                        if raw_on.get("type") == "request"
+                        else str(raw_on.get("resource") or "").strip()
+                    )
+                    suffix = f" ({target_label})" if target_label else ""
+                    ends_part = f" until {ends_by}" if ends_by else ""
+                    lines.append(f"  Waiting for another request{suffix}{ends_part}")
+            raw_claims = root.get("claims")
+            if isinstance(raw_claims, list) and raw_claims:
+                claim_labels = []
+                for claim in raw_claims:
+                    if not isinstance(claim, Mapping):
+                        continue
+                    res = ", ".join(str(r) for r in (claim.get("resources") or ()) if r)
+                    ends_at = str(claim.get("ends_at") or "").strip()
+                    if res:
+                        claim_labels.append(f"{res} (until {ends_at})" if ends_at else res)
+                if claim_labels:
+                    total_claims = max(len(claim_labels), int(root.get("claims_total") or 0))
+                    extra = f" (+{total_claims - len(claim_labels)} more)" if total_claims > len(claim_labels) else ""
+                    lines.append("  Live claims: " + "; ".join(claim_labels) + extra)
             children = root.get("children") or ()
             if children:
                 worker_labels = [

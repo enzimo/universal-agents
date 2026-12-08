@@ -76,6 +76,7 @@ from storage.change_ledger import (
     CHANGE_REVIEWS_TABLE,
 )
 from storage.config import StorageSettings
+from storage.coordination_repository import delete_person_coordination_records
 from storage.operation_outcomes import OUTCOME_PERSON_COLUMN, OUTCOMES_TABLE
 from storage.pinned_memory_repository import USERMEM_BANK
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
@@ -459,14 +460,30 @@ class PersonDepartureRepository:
         return deleted
 
     def delete_person_records(self, person_id: str, *, include_objectives: bool = True) -> dict[str, int]:
-        """Delete the person's task records and (optionally) objectives in one transaction; rows deleted by table."""
+        """Delete the person's task records, coordination rows, and (optionally) objectives in one transaction."""
 
         deleted: dict[str, int] = {}
+        p = self.dialect.bind
         with self._connect() as conn:
             conn.begin_write()
+            departed_request_ids: list[tuple[str, str]] = []
+            if self._table_exists(conn, CHANGE_REQUESTS_TABLE):
+                req_rows = conn.execute(
+                    f"SELECT team_id, request_id FROM {CHANGE_REQUESTS_TABLE} WHERE {CHANGE_PERSON_COLUMN} = {p}",
+                    (person_id,),
+                ).fetchall()
+                departed_request_ids = [(str(r[0]), str(r[1])) for r in req_rows if r[0] and r[1]]
             for record_set in self._deleted_record_sets(conn, person_id, include_objectives=include_objectives):
                 if self._table_exists(conn, record_set.table):
                     deleted[record_set.table] = deleted.get(record_set.table, 0) + self._delete(conn, record_set)
+            # Canonical lock order (C10): covered-store deletes first, coordination team lock last.
+            for table, count in delete_person_coordination_records(
+                conn,
+                self.dialect,
+                person_id=person_id,
+                departed_request_ids=departed_request_ids,
+            ).items():
+                deleted[table] = deleted.get(table, 0) + count
             conn.commit()
         return deleted
 

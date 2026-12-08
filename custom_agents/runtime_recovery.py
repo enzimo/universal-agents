@@ -2122,6 +2122,7 @@ async def _resume_due_timed_waits(agent: Any) -> None:
     their resume time pass; due waits are queued from a durable note without
     waking the drain (startup wakes the drain once ready).
     """
+    from custom_agents.shared_work_runtime import resume_due_shared_work_waits
     from custom_agents.timed_wait_runtime import resume_due_timed_waits
 
     try:
@@ -2130,6 +2131,14 @@ async def _resume_due_timed_waits(agent: Any) -> None:
         agent._logger.exception(
             "Could not resume tasks whose timed wait ended during the restart. "
             "event=timed_wait_recovery_failed agent_id=%s",
+            agent.id,
+        )
+    try:
+        await resume_due_shared_work_waits(agent, wake=False)
+    except Exception:
+        agent._logger.exception(
+            "Could not resume tasks whose shared-work wait ended during the restart. "
+            "event=shared_work_wait_recovery_failed agent_id=%s",
             agent.id,
         )
 

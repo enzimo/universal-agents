@@ -200,7 +200,9 @@ def test_r3_scheduled_writer_enforces_rule_b_and_c01_missing_work_id_fails_close
     assert work.is_scheduled is True and work.request_id == "srun_1"
     sched_writer = agent_change_writer(p_agent)
     assert sched_writer == ChangeWriter(ChangeWriterKind.SCHEDULED, request_id="srun_1", person_id="alice", checked=True)
-    assert agent_change_writer(s_agent) == ChangeWriter(ChangeWriterKind.SYSTEM)
+    assert agent_change_writer(s_agent) == ChangeWriter(
+        ChangeWriterKind.SYSTEM, coordination_request_id="srun_sys"
+    )
 
     # Open scheduled run, record a concurrent person edit, then verify rule (b) refuses the scheduled run!
     with connect_sqlite(storage.sqlite_path) as conn:

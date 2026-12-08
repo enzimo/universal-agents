@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 from assistant_gateway.interactive_apps.website_support import require_website_runtime
 import json
 import logging
@@ -102,18 +103,14 @@ class WebsiteConversationHandlers:
         self.runtime = runtime
         self.settings = config
 
-    @off_loop
-    def _handle_web_chat_sessions(self, request: web.Request) -> web.Response:
-        web_session = self.operations._require_web_chat_session(request)
-        owner = self.operations._required_web_chat_owner(web_session)
-        event_cursor = self.application.transcripts.snapshot_cursor()
-        # The live read lists the same number of threads (one constant), so
-        # both give the same revision.
-        listed = self.application.sessions.list_web_chat_threads(
-            owner_canonical_user_id=owner,
-            limit=WEB_CHAT_THREAD_LIST_LIMIT,
-            include_last_message=True,
+    async def _handle_web_chat_sessions(self, request: web.Request) -> web.Response:
+        owner, event_cursor, listed = await asyncio.to_thread(
+            self._read_web_chat_sessions_sync, request
         )
+        has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
+        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
+        if has_active and callable(schedule_refresh):
+            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
         sessions = [thread_list_payload(thread) for thread in listed]
         return web.json_response(
             {
@@ -124,6 +121,21 @@ class WebsiteConversationHandlers:
                 "threads_revision": web_chat_threads_revision(listed),
             }
         )
+
+    def _read_web_chat_sessions_sync(
+        self, request: web.Request
+    ) -> tuple[str, str, list[Any]]:
+        web_session = self.operations._require_web_chat_session(request)
+        owner = self.operations._required_web_chat_owner(web_session)
+        event_cursor = self.application.transcripts.snapshot_cursor()
+        # The live read lists the same number of threads (one constant), so
+        # both give the same revision.
+        listed = self.application.sessions.list_web_chat_threads(
+            owner_canonical_user_id=owner,
+            limit=WEB_CHAT_THREAD_LIST_LIMIT,
+            include_last_message=True,
+        )
+        return owner, event_cursor, listed
 
     async def _handle_web_chat_new_session(
         self,
@@ -193,20 +205,65 @@ class WebsiteConversationHandlers:
             }
         )
 
-    @off_loop
-    def _handle_web_chat_events(self, request: web.Request) -> web.Response:
-        return self._web_chat_events_response(
+    async def _handle_web_chat_events(self, request: web.Request) -> web.Response:
+        return await self._web_chat_events_response_async(
             request, str(request.query.get("after") or "").strip() or None
         )
 
     async def _handle_web_chat_event_stream(self, request: web.Request) -> web.StreamResponse:
-        return await stream_events(
-            request, lambda cursor: self._web_chat_events_response(request, cursor)
-        )
+        async def _read_page(cursor: str | None) -> web.Response:
+            return await self._web_chat_events_response_async(request, cursor)
 
-    def _web_chat_events_response(
+        return await stream_events(request, _read_page)
+
+    async def _web_chat_events_response_async(
         self, request: web.Request, after_cursor: str | None
     ) -> web.Response:
+        sync_result = await asyncio.to_thread(
+            self._read_web_chat_events_sync, request, after_cursor
+        )
+        if isinstance(sync_result, web.Response):
+            return sync_result
+        owner, web_session, page, actions, listed = sync_result
+        has_active = any(thread.running_task_id or thread.has_open_request for thread in listed)
+        schedule_refresh = getattr(self.application.sessions, "schedule_thread_coordination_refresh", None)
+        if has_active and callable(schedule_refresh):
+            schedule_refresh(owner_canonical_user_id=owner, has_active=True)
+        build_states = getattr(self.application.sessions, "build_thread_states", None)
+        if callable(build_states):
+            thread_states = build_states(owner_canonical_user_id=owner, threads=listed)
+        else:
+            thread_states = await asyncio.to_thread(
+                self.application.sessions.web_chat_thread_states,
+                owner_canonical_user_id=owner,
+            )
+        return web.json_response(
+            {
+                "status": "ok",
+                **page.model_dump(mode="json"),
+                **thread_states.model_dump(mode="json"),
+                "team_activity": self._team_activity(web_session),
+                "transient_actions": [
+                    {
+                        "session_key": item.session_key,
+                        "kind": item.action.kind,
+                        "item_id": f"{item.action.kind}:{item.request_id}",
+                        "request_id": item.request_id,
+                        "correlation_id": item.correlation_id,
+                        "session_sequence": item.anchor.session_sequence,
+                        "created_at_utc": item.anchor.created_at_utc,
+                        "content": item.action.description,
+                        "action": transient_action_fields(item.action),
+                    }
+                    for item in actions
+                ],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    def _read_web_chat_events_sync(
+        self, request: web.Request, after_cursor: str | None
+    ) -> web.Response | tuple[str, Any, Any, Any, list[Any]]:
         web_session = self.operations._require_web_chat_session(request)
         owner = self.operations._required_web_chat_owner(web_session)
         try:
@@ -238,32 +295,10 @@ class WebsiteConversationHandlers:
         )
         # Thread renames, archives, new threads and running tasks write no
         # transcript row, so every read also carries live thread-list state.
-        thread_states = self.application.sessions.web_chat_thread_states(
-            owner_canonical_user_id=owner
+        listed = self.application.sessions.list_web_chat_threads(
+            owner_canonical_user_id=owner,
         )
-        return web.json_response(
-            {
-                "status": "ok",
-                **page.model_dump(mode="json"),
-                **thread_states.model_dump(mode="json"),
-                "team_activity": self._team_activity(web_session),
-                "transient_actions": [
-                    {
-                        "session_key": item.session_key,
-                        "kind": item.action.kind,
-                        "item_id": f"{item.action.kind}:{item.request_id}",
-                        "request_id": item.request_id,
-                        "correlation_id": item.correlation_id,
-                        "session_sequence": item.anchor.session_sequence,
-                        "created_at_utc": item.anchor.created_at_utc,
-                        "content": item.action.description,
-                        "action": transient_action_fields(item.action),
-                    }
-                    for item in actions
-                ],
-            },
-            headers={"Cache-Control": "no-store"},
-        )
+        return owner, web_session, page, actions, listed
 
     def _team_activity(self, web_session: Any) -> dict[str, Any] | None:
         """The team's live status for every live page (registered people only, as on /api/web-chat/team).

@@ -22,6 +22,7 @@ from assistant_gateway.domain.identity import (
 )
 from assistant_gateway.domain.request_state import (
     CredentialCollectionRecord,
+    CredentialCollectionWaiterRecord,
     PendingQueryAdded,
     HeldGuidanceRecord,
     PendingQueryRecord,
@@ -378,13 +379,27 @@ class RequestRepository(Protocol):
 
 @runtime_checkable
 class CredentialCollectionRepository(Protocol):
-    """Keep open broker form watches until their result has been published."""
+    """Keep open broker form watches and deduplicated waiters until results are published."""
 
     def record_credential_collection(self, record: CredentialCollectionRecord) -> None: ...
 
     def list_credential_collections(self) -> list[CredentialCollectionRecord]: ...
 
     def remove_credential_collection(self, credential_request_id: str) -> None: ...
+
+    def record_credential_waiter(self, record: CredentialCollectionWaiterRecord) -> None: ...
+
+    def get_credential_waiter(
+        self, waiter_credential_request_id: str
+    ) -> CredentialCollectionWaiterRecord | None: ...
+
+    def list_credential_waiters(
+        self, primary_credential_request_id: str | None = None
+    ) -> list[CredentialCollectionWaiterRecord]: ...
+
+    def remove_credential_waiter(self, waiter_credential_request_id: str) -> None: ...
+
+    def remove_credential_waiters_for_primary(self, primary_credential_request_id: str) -> None: ...
 
 
 @runtime_checkable

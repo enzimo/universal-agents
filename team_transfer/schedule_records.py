@@ -26,6 +26,7 @@ class ScheduleRecordKind(StrEnum):
     HEARTBEAT_ITEM = "heartbeat_item"
     WORKER_BINDING = "worker_binding"
     POOL_LIMIT = "pool_limit"
+    KIND_DEFAULT = "kind_default"
     EXECUTION_JOB = "execution_job"
     MANAGED_SERVICE = "managed_service"
 
@@ -94,6 +95,15 @@ class HeartbeatItemV1(TransferModel):
     source_key: Optional[str] = Field(default=None, max_length=500)
 
 
+class ScheduleKindDefaultV1(TransferModel):
+    """A team's default worker/agent type for one free-text schedule kind (Phase S)."""
+
+    schedule_kind: str = Field(min_length=1, max_length=120)
+    target_agent_type: str = Field(min_length=1, max_length=200)
+    set_by: str = Field(min_length=1, max_length=240)
+    set_at_utc: str = Field(min_length=1, max_length=80)
+
+
 class ExecutionRecordV1(TransferModel):
     """An automation job or managed service, listed so the operator sets it up again."""
 
@@ -113,6 +123,7 @@ _KIND_FIELD: dict[ScheduleRecordKind, str] = {
     # Versioned contracts: ScheduleWorkerBindingV1 and WorkerPoolLimitV1.
     ScheduleRecordKind.WORKER_BINDING: "document",
     ScheduleRecordKind.POOL_LIMIT: "document",
+    ScheduleRecordKind.KIND_DEFAULT: "kind_default",
     ScheduleRecordKind.EXECUTION_JOB: "execution",
     ScheduleRecordKind.MANAGED_SERVICE: "execution",
 }
@@ -127,6 +138,7 @@ class ScheduleTransferRecordV2(TransferModel):
     heartbeat_source: Optional[HeartbeatSourceV1] = None
     heartbeat_item: Optional[HeartbeatItemV1] = None
     document: Optional[dict[str, JsonValue]] = None
+    kind_default: Optional[ScheduleKindDefaultV1] = None
     execution: Optional[ExecutionRecordV1] = None
 
     @model_validator(mode="after")

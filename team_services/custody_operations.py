@@ -1135,6 +1135,7 @@ class CustodyOperations:
             moved_reason,
             override is not None,
         )
+        await self._custody.notify_shared_work_task_moved(task_id)
         return result.reply
 
     async def _handle_adopt_late_work(

@@ -112,6 +112,9 @@ TERMINAL_STANDIN_STATES = frozenset(
 )
 MAX_CUTOFF_ABANDON_SECONDS = MAX_UNREACHABLE_OVERDUE_SECONDS  # 7 days (604,800s)
 DEFAULT_QUIET_AFTER_SECONDS = 300
+# Matches the gateway's default 15-minute broker form TTL (assistant_gateway.http_secure_broker)
+# so display-only lead form waits always carry a bounded deadline (C68).
+DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS = 900
 if TYPE_CHECKING:
     OFFLINE_ROSTER_AVAILABILITIES: frozenset[str]
 
@@ -818,6 +821,134 @@ class WorkLedger:
                 owner_agent_id=self.owner_agent_id,
                 task_id=task_id,
                 open_only=open_only,
+            )
+        )
+
+    def record_credential_form_wait(
+        self,
+        *,
+        task_id: str,
+        form_id: str,
+        credential_key: str,
+        service_name: str = "",
+        person_id: str = "",
+        flow: str = "credential_collection",
+        deadline_at: Optional[str] = None,
+        team_shared: bool = False,
+        now: Optional[str] = None,
+    ) -> Optional[WorkLedgerWaitRow]:
+        """Record a lead-side credential form wait, marking ``other_request_form`` when deduplicated (11A.12, CG-3).
+
+        Display-only on the lead: ``GatewayCredentialWorkflow`` owns authoritative form deduplication,
+        waiter deadlines, and multi-request ``credential.form.result`` delivery. Always records a
+        bounded ``deadline_at`` (defaulting to ``DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS``) so a lost
+        result never leaves a stale wait open forever (C68). Setups never wait on non-form requests,
+        so no loop forms.
+        """
+
+        from secure_tools.credential_dedupe import credential_form_dedupe_key
+
+        clean_task = str(task_id or "").strip()
+        clean_form = str(form_id or "").strip()
+        clean_key = str(credential_key or "").strip()
+        if not clean_task or not clean_form:
+            return None
+
+        now_iso = now or format_timestamp(datetime.now(timezone.utc))
+        now_dt = parse_utc_opt(now_iso) or datetime.now(timezone.utc)
+        resolved_deadline = deadline_at or format_timestamp(
+            now_dt + timedelta(seconds=DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS)
+        )
+        dedupe_key = credential_form_dedupe_key(
+            team_id=self.team_id,
+            person_id=person_id,
+            credential_key=clean_key,
+            flow=flow,
+            service_name=service_name,
+            team_shared=team_shared,
+        )
+        matching_existing: Optional[WorkLedgerWaitRow] = None
+        if dedupe_key is not None:
+            for existing in self.list_waits(open_only=True):
+                if existing.task_id == clean_task:
+                    continue
+                if existing.wait_kind not in ("credential_form", "other_request_form"):
+                    continue
+                if existing.deadline_at:
+                    exp_dt = parse_utc_opt(existing.deadline_at)
+                    if exp_dt is not None and exp_dt <= now_dt:
+                        continue
+                meta = existing.metadata if isinstance(existing.metadata, Mapping) else {}
+                if str(meta.get("dedupe_key") or "") == dedupe_key:
+                    matching_existing = existing
+                    break
+
+        is_deduped = matching_existing is not None
+        wait_kind = "other_request_form" if is_deduped else "credential_form"
+        wait_id = f"credential_form:{clean_form}"
+        wait_meta: dict[str, Any] = {
+            "form_id": clean_form,
+            "credential_key": clean_key,
+            "service_name": str(service_name or "").strip(),
+        }
+        if dedupe_key is not None:
+            wait_meta["dedupe_key"] = dedupe_key
+        if matching_existing is not None:
+            wait_meta["display_only"] = True
+            wait_meta["primary_task_id"] = matching_existing.task_id
+            if matching_existing.target_id:
+                wait_meta["primary_form_id"] = matching_existing.target_id
+        summary = (
+            f"Waiting on another request's open credential form for {clean_key or 'account'}"
+            if is_deduped
+            else f"Waiting on credential form for {clean_key or 'account'}"
+        )
+        self.apply_changes(
+            WorkLedgerChanges(
+                wait_upserts=(
+                    WorkLedgerWaitUpsert(
+                        wait_id=wait_id,
+                        task_id=clean_task,
+                        wait_kind=wait_kind,
+                        target_id=clean_form,
+                        state="open",
+                        deadline_at=resolved_deadline,
+                        summary=summary[:300],
+                        metadata=wait_meta,
+                        now=now_iso,
+                    ),
+                ),
+            )
+        )
+        for row in self.list_waits(task_id=clean_task, open_only=True):
+            if row.wait_id == wait_id:
+                return row
+        return None
+
+    def close_credential_form_wait(
+        self,
+        *,
+        form_id: str,
+        status: str = "resolved",
+        now: Optional[str] = None,
+    ) -> None:
+        """Close a lead-side ``credential_form`` or ``other_request_form`` wait when its result arrives."""
+
+        clean_form = str(form_id or "").strip()
+        if not clean_form:
+            return
+        now_iso = now or format_timestamp(datetime.now(timezone.utc))
+        self.apply_changes(
+            WorkLedgerChanges(
+                wait_closes=(
+                    WorkLedgerWaitClose(
+                        wait_id=f"credential_form:{clean_form}",
+                        state=str(status or "resolved").strip() or "resolved",
+                        summary=f"Credential form {clean_form} finished ({status})"[:300],
+                        metadata_patch={"status": str(status or "resolved").strip() or "resolved"},
+                        now=now_iso,
+                    ),
+                ),
             )
         )
 

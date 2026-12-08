@@ -602,6 +602,7 @@ async def run_cancel_task(
     timestamp: str,
     *,
     review_objective: bool = True,
+    requester_notified: bool | None = None,
     post_write_event: str = "task_cancel_post_write_error",
     custody_moved_event: str = "task_cancel_custody_moved",
 ) -> TerminalizationOutcome:
@@ -617,6 +618,7 @@ async def run_cancel_task(
                     reason,
                     timestamp,
                     review_objective=review_objective,
+                    requester_notified=requester_notified,
                 )
             )
         )
@@ -1169,10 +1171,11 @@ async def _notify_single_cancelled_candidate(
     *,
     reason: str,
 ) -> bool:
-    """Send a confirmed Protocol 1 CANCELLED task's reply once custody is confirmed (C05/F1).
+    """Send a confirmed Protocol 1 CANCELLED task's reply once custody is confirmed (C05/F1, C32).
 
-    Returns ``False`` only when ``send_task_cancel_response`` raised transiently so callers
-    leave the task unarchived for retry instead of archiving before notifying.
+    Returns ``False`` when custody lookup failed transiently (``lookup_error``)
+    or when ``send_task_cancel_response`` raised transiently, leaving the task
+    unarchived for retry instead of archiving before notifying.
     """
     task_id = task_info.task.task_id
     custody_status, closed_state = await _custody_reply_status(agent, task_id)

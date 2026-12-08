@@ -122,6 +122,31 @@ class CredentialCollectionRecord:
     source_item_name: str | None
     continue_task: bool
     expires_at_utc: str
+    dedupe_key: str | None = None
+
+
+@dataclass(frozen=True)
+class CredentialCollectionWaiterRecord:
+    """A waiting request attached to an already-open credential form (11A.12, B11)."""
+
+    waiter_credential_request_id: str
+    primary_credential_request_id: str
+    dedupe_key: str
+    person_id: str
+    session_key: str
+    correlation_id: str
+    conversation_id: str | None
+    parent_task_id: str | None
+    service_name: str
+    credential_key: str
+    display_name: str | None
+    flow: str
+    source: str | None
+    source_item_id: str | None
+    source_item_name: str | None
+    continue_task: bool
+    deadline_at_utc: str
+    created_at_utc: str
 
 
 # A setup page still waiting for the person; a finished record keeps its
