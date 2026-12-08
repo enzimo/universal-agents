@@ -487,14 +487,16 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
     tmp_path: Path,
 ) -> None:
     """§15 Mediation & Access on real operator-mode NATS >= 2.15.3 + real Cedar binary:
-    1. Plants gateway-only PII identifiers (source_chat_id, source_sender_id, source_thread_id)
-       directly inside the root task's ``MessageMeta.gateway_context`` stored on
-       ``env.lead_agent.task_manager`` (verified via an in-flow negative control). Drives both
-       Phase 4 flows that read that stored root task:
-       (a) worker ``task.question`` -> lead ``relay_worker_question_to_person`` -> gateway ->
-           person ``task.answer`` -> pre-turn return to worker (0 extra lead turns);
+    1. Plants gateway-only identifiers directly into the root task's ``MessageMeta.gateway_context``
+       fields (``canonical_user_id=ADMIN_ID``, ``original_message_id``, ``gateway_instance_name``)
+       stored on ``env.lead_agent.task_manager`` (verified via an in-flow negative control),
+       alongside the gateway ``SessionRecord``'s ``session_key`` and ``chat_id``:
+       (a) worker ``task.question`` -> lead ``relay_worker_question_to_person`` (reads the stored
+           root task) -> gateway -> person ``task.answer`` -> pre-turn return to worker
+           (0 extra lead turns);
        (b) worker ``OBJ_UA1_BLOBS`` upload + ``task.result`` -> ``TeamCustodyService``
-           ``decisions_ahead`` direct pass-by-reference forward to gateway (0 lead turns).
+           ``decisions_ahead`` direct pass-by-reference forward to gateway (0 lead turns,
+           adding team-services and ``$O.`` blob frames to the wire scan).
        Wildcard ``>`` ``SecretWireTap`` scans every captured frame across ``ua.v1.>``,
        ``$O.`` blob chunks, ``$KV.`` state records, and ``_INBOX.`` (raw, URL-encoded,
        standard base64, urlsafe base64, and decoded JSON strings) plus the rendered model
