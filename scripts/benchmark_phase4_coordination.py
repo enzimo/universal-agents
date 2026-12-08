@@ -1251,11 +1251,15 @@ def _try_real_store_checked_write(
     tag: str,
     now: datetime,
 ) -> tuple[str, Any]:
-    """Attempt one atomic real-store write carrying the worker's verified request writer (F1).
+    """Attempt one atomic real-store write carrying the worker's verified request writer (F1, C23).
 
     Each of the five structured stores runs optimistic version checking, live-claim checking,
     and change-ledger checking inside one transaction, rolling back on any refusal so a refused
-    write never bumps the stored version. Returns ``(outcome, next_version)``.
+    write never bumps the stored version. On any refusal (``changed_since_read``,
+    ``change_conflict``, ``needs_person_decision``, or ``record_busy``), the worker re-reads the
+    current stored snapshot (matching the ledger's "read the record again and save it" guidance)
+    so later retries do not carry stale fields or trigger artificial cascade refusals.
+    Returns ``(outcome, next_version)``.
     """
     kind = slot_info.kind
 
@@ -1300,11 +1304,11 @@ def _try_real_store_checked_write(
             if exc.code in {CODE_CONFLICT, ChangeRefusal.CHANGED_SINCE_READ.value}:
                 return "changed_since_read", _read_real_store_version(stores, slot_info)
             if exc.code == ChangeRefusal.CHANGE_CONFLICT.value:
-                return "change_conflict", expected_version
+                return "change_conflict", _read_real_store_version(stores, slot_info)
             if exc.code == ChangeRefusal.NEEDS_PERSON_DECISION.value:
-                return "needs_person_decision", expected_version
+                return "needs_person_decision", _read_real_store_version(stores, slot_info)
             if exc.code == ChangeRefusal.RECORD_BUSY.value:
-                return "record_busy", expected_version
+                return "record_busy", _read_real_store_version(stores, slot_info)
             raise
 
     if kind is ChangeRecordKind.MEMORY_FACT:
@@ -1326,8 +1330,7 @@ def _try_real_store_checked_write(
             return "changed_since_read", _read_real_store_version(stores, slot_info)
         except ChangeRefused as exc:
             outcome = _classify_change_refusal(exc, kind)
-            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
-            return outcome, next_ver
+            return outcome, _read_real_store_version(stores, slot_info)
 
     if kind is ChangeRecordKind.SCHEDULE:
         base_sched: ScheduledMessage = expected_version
@@ -1347,8 +1350,7 @@ def _try_real_store_checked_write(
             return "changed_since_read", _read_real_store_version(stores, slot_info)
         except ChangeRefused as exc:
             outcome = _classify_change_refusal(exc, kind)
-            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
-            return outcome, next_ver
+            return outcome, _read_real_store_version(stores, slot_info)
 
     if kind is ChangeRecordKind.OBJECTIVE:
         def _mutate(rec: ObjectiveRecord) -> bool:
@@ -1370,8 +1372,7 @@ def _try_real_store_checked_write(
             return "succeeded", objective_version(updated_obj)
         except ChangeRefused as exc:
             outcome = _classify_change_refusal(exc, kind)
-            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
-            return outcome, next_ver
+            return outcome, _read_real_store_version(stores, slot_info)
 
     if kind is ChangeRecordKind.HEARTBEAT_ITEM:
         try:
@@ -1386,8 +1387,7 @@ def _try_real_store_checked_write(
             return "succeeded", heartbeat_item_version(updated_item)
         except ChangeRefused as exc:
             outcome = _classify_change_refusal(exc, kind)
-            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
-            return outcome, next_ver
+            return outcome, _read_real_store_version(stores, slot_info)
 
     raise RuntimeError(f"Unsupported structured store kind: {kind!r}")
 

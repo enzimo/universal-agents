@@ -301,3 +301,93 @@ def test_benchmark_knowledge_page_claim_key_matches_store_and_refused_write_keep
         assert next_ver == before_ver
         # F1: Refused write rolled back atomically so underlying store version did NOT change.
         assert _read_real_store_version(stores, slot) == before_ver
+
+
+def test_benchmark_c23_refusal_refreshes_snapshot_and_stored_versions_match_succeeded(tmp_path: Path) -> None:
+    """C23/F1: (1) a non-overlapping retry after change_conflict on knowledge_page uses the refreshed
+    snapshot and succeeds without reverting the other writer's field; (2) across the full concurrent
+    workload, stored page revision deltas and memory replace event counts equal reported succeeded counts."""
+    from datetime import datetime, timezone
+    from functools import partial
+
+    from scripts.benchmark_phase4_coordination import (
+        TEAM_ID,
+        _open_real_store_bundle,
+        _read_real_store_version,
+        _run_seeded_random_conflict_workload,
+        _seed_real_store_pool,
+        _try_real_store_checked_write,
+    )
+    from storage.change_ledger import ensure_ledger_tables, open_request, work_writer
+    from storage.config import resolve_storage_settings
+    from storage.coordination_repository import ensure_coordination_tables
+    from storage.sql_dialect import SQLITE
+    from storage.sqlite_connection import connect_sqlite
+
+    # 1. Non-overlapping retry after change_conflict refreshes snapshot and succeeds cleanly.
+    db_retry = tmp_path / "c23_retry.db"
+    settings_retry = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_retry)}})
+    now = datetime.now(timezone.utc)
+    with connect_sqlite(str(db_retry)) as conn:
+        ensure_ledger_tables(conn, SQLITE)
+        ensure_coordination_tables(conn, SQLITE)
+        conn.commit()
+    stores = _open_real_store_bundle(settings_retry)
+    pool = _seed_real_store_pool(stores, person_id="alice", p_idx=0, seed=202, now=now)
+    kp_slot = pool[ChangeRecordKind.KNOWLEDGE_PAGE][0]
+    with connect_sqlite(str(db_retry)) as conn:
+        open_request(conn, SQLITE, team_id=TEAM_ID, request_id="req_r1", person_id="alice", now=now)
+        open_request(conn, SQLITE, team_id=TEAM_ID, request_id="req_r2", person_id="alice", now=now)
+        conn.commit()
+
+    w1 = work_writer(request_id="req_r1", person_id="alice", checked=True)
+    w2 = work_writer(request_id="req_r2", person_id="alice", checked=True)
+    init_ver = _read_real_store_version(stores, kp_slot)
+
+    out1, ver1 = _try_real_store_checked_write(
+        stores, kp_slot, expected_version=init_ver, req_id="req_r1", writer=w1,
+        fields=frozenset({"title"}), tag="r1", now=now,
+    )
+    assert out1 == "succeeded" and ver1[0] == 2
+
+    # r2 tries to edit body using its pre-r1 snapshot -> refused with change_conflict, returns refreshed ver1.
+    out2a, ver2a = _try_real_store_checked_write(
+        stores, kp_slot, expected_version=init_ver, req_id="req_r2", writer=w2,
+        fields=frozenset({"body"}), tag="r2a", now=now,
+    )
+    assert out2a == "change_conflict"
+    assert ver2a == ver1  # C23: refreshed to r1's committed revision + title
+
+    # r2 retries non-overlapping body edit using refreshed ver2a -> succeeds without reverting r1's title.
+    out2b, ver2b = _try_real_store_checked_write(
+        stores, kp_slot, expected_version=ver2a, req_id="req_r2", writer=w2,
+        fields=frozenset({"body"}), tag="r2b", now=now,
+    )
+    assert out2b == "succeeded"
+    assert ver2b == (3, "Title r1", "body r2b")
+
+    # 2. Direct F1 proof across the full concurrent workload: stored version deltas == succeeded counts.
+    db_wl = tmp_path / "c23_workload.db"
+    settings_wl = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_wl)}})
+    with connect_sqlite(str(db_wl)) as conn:
+        ensure_ledger_tables(conn, SQLITE)
+        ensure_coordination_tables(conn, SQLITE)
+        conn.commit()
+    by_kind, _by_person = _run_seeded_random_conflict_workload(
+        SQLITE,
+        settings_wl,
+        partial(connect_sqlite, str(db_wl)),
+        seed=20261208,
+        ops_per_person=36,
+    )
+    counts = {row.record_kind: row for row in by_kind}
+    with connect_sqlite(str(db_wl)) as conn:
+        kp_delta = conn.execute(
+            "SELECT COALESCE(SUM(revision - 1), 0) FROM knowledge_pages WHERE team_id = ?",
+            (TEAM_ID,),
+        ).fetchone()[0]
+        mf_replaces = conn.execute(
+            "SELECT COUNT(*) FROM pinned_memory_fact_events WHERE event_type = 'replace'"
+        ).fetchone()[0]
+    assert int(kp_delta) == counts[ChangeRecordKind.KNOWLEDGE_PAGE.value].succeeded
+    assert int(mf_replaces) == counts[ChangeRecordKind.MEMORY_FACT.value].succeeded

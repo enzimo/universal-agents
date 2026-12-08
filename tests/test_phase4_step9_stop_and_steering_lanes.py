@@ -411,10 +411,14 @@ async def test_f3_duplicate_task_stop_compensating_send_clears_awaiting_custody_
     monkeypatch: pytest.MonkeyPatch,
     branch: str,
 ) -> None:
-    """F3: when a duplicate/terminal task.stop compensating send succeeds for a task whose
-    local TaskInfo still had awaiting_custody=True, clear_unconfirmed_stop_reply is called,
-    awaiting_custody is cleared, and the task archives cleanly so a late custody.confirmed
-    cannot emit a duplicate cancelled reply."""
+    """F3/C24: using a real Protocol1CustodyCoordinator, when a duplicate/terminal task.stop
+    compensating send succeeds for a task whose local TaskInfo still had awaiting_custody=True,
+    clear_unconfirmed_stop_reply disarms _dropped_terminal_reply_meta, awaiting_custody is cleared,
+    the task archives cleanly, and a subsequent late custody.confirmed (custody_token=1) emits
+    zero duplicate cancelled task.result replies."""
+    from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
+    from custom_agents.protocol1_delegation import DecodedCustodyConfirmed
+
     control_runtime.register_protocol1_stop_executor_hook()
     task_id = f"task_f3_await_{branch}"
     agent, tm, custody_repo, _db_path = _make_confirmed_p1_agent(
@@ -425,12 +429,42 @@ async def test_f3_duplicate_task_stop_compensating_send_clears_awaiting_custody_
     assert info is not None
     info.awaiting_custody = True
 
-    cleared_unconfirmed: list[str] = []
-    agent._protocol1_custody_coordinator = SimpleNamespace(
-        clear_unconfirmed_stop_reply=lambda tid: cleared_unconfirmed.append(tid)
+    late_results: list[tuple[str, str, int]] = []
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _on_late_terminal(
+        task: Any, _hdr: Any, _meta: Any, reason: str, _state: Any, token: int
+    ) -> None:
+        late_results.append((task.task_id, reason, token))
+
+    real_coord = Protocol1CustodyCoordinator(
+        agent_id=agent.id,
+        task_manager=tm,
+        on_timeout_handback=_noop,
+        on_confirmed=_noop,
+        on_late_terminal_custody_confirmed=_on_late_terminal,
+        ack_wait_seconds=60.0,
     )
+    real_coord.record_unconfirmed_stop(
+        task_id,
+        task=info.task,
+        header=info.header,
+        meta=info.meta,
+        reason="Stopped while unconfirmed.",
+        reply_target="agent",
+        reply_id="lead_1",
+        sequence=1,
+        custody_token=0,
+    )
+    assert task_id in real_coord._dropped_terminal_reply_meta
+    agent._protocol1_custody_coordinator = real_coord
+
+    comp_calls = {"count": 0}
 
     async def _fake_compensating_send(*_args: Any, **_kwargs: Any) -> bool:
+        comp_calls["count"] += 1
         return True
 
     monkeypatch.setattr(
@@ -473,10 +507,35 @@ async def test_f3_duplicate_task_stop_compensating_send_clears_awaiting_custody_
         team_id=TEAM_ID,
     )
     assert outcome == ("already_stopped" if branch == "stopped_tasks" else "already_terminal")
-    assert cleared_unconfirmed == [task_id]
+    assert comp_calls["count"] == 1
+    assert task_id not in real_coord._dropped_terminal_reply_meta
     assert tm.get_task_info(task_id) is None
     archived = tm.get_task_from_db(task_id)
     assert archived is not None and archived["status"] == ProgressState.CANCELLED.value
+
+    # C24: Deliver the in-flight custody.confirmed (custody_token=1 < floor 2) to the real coordinator
+    # and prove _emit_late_terminal_closing_result never fires a duplicate cancelled task.result.
+    late_confirmed = DecodedCustodyConfirmed(
+        task_id=task_id,
+        custody_token=1,
+        sequence=2,
+        reason="claim_confirmed",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        authority_token=None,
+        authority_token_record=None,
+        authority_person_ref=None,
+        authority_root_task_id=None,
+        access_list=None,
+    )
+    late_outcome = await real_coord.handle_custody_confirmed(
+        late_confirmed,
+        verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
+        host_connection_class="connected",
+    )
+    assert late_outcome == "stale"
+    assert real_coord.buffered_event_count == 0
+    assert late_results == []
+    assert agent.team_comms.send_message.await_count == 0
 
 
 @pytest.mark.asyncio
