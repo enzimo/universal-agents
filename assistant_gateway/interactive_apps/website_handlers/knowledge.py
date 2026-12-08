@@ -79,6 +79,9 @@ CONTRIBUTION_DECISIONS = {
 }
 # What a change request's body may set; everything else comes from the route or the session.
 CHANGE_FIELDS = ("title", "summary", "body", "tags", "note", "confirm_review", "base_revision", "revision", "edited")
+# A decision may also name the page a proposed new page is published under (the
+# editor's Page name field); page routes take the page from the address instead.
+DECISION_FIELDS = (*CHANGE_FIELDS, "page")
 NOT_VALID_TEXT = (
     "Nothing was saved because the request was not valid (a value is missing, too long or of the wrong kind). "
     "Check the fields and try again."
@@ -183,7 +186,7 @@ class WebsiteKnowledgeHandlers:
         if action is None:
             raise web.HTTPNotFound(text="There is no such decision.")
         route = {"action": action, "contribution_id": request.match_info.get("contribution_id", "")}
-        return await self._change(request, route)
+        return await self._change(request, route, allowed=DECISION_FIELDS)
 
     # -- shared --------------------------------------------------------------------
 
@@ -195,11 +198,16 @@ class WebsiteKnowledgeHandlers:
         return await self._run(request, web_session, str(request.query.get("session_key") or ""), fields)
 
     async def _change(
-        self, request: web.Request, route: dict[str, Any], *, new_page: bool = False
+        self,
+        request: web.Request,
+        route: dict[str, Any],
+        *,
+        new_page: bool = False,
+        allowed: tuple[str, ...] = CHANGE_FIELDS,
     ) -> web.Response:
         web_session = self.operations._require_permission_write_authority(request)
         body = await self.operations._json_payload(request)
-        fields = {name: body[name] for name in CHANGE_FIELDS if name in body}
+        fields = {name: body[name] for name in allowed if name in body}
         if new_page:
             # A new page is always created, never an edit of one with the same name.
             fields["base_revision"] = 0

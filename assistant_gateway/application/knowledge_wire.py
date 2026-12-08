@@ -118,6 +118,10 @@ def _publish_body(payload: KnowledgeCommandPayload) -> dict[str, Any]:
     body: dict[str, Any] = {"contribution_id": payload.contribution_id, "edited": payload.edited}
     if payload.base_revision:
         body["seen_version"] = str(payload.base_revision)
+    if payload.page:
+        # The name a proposed new page is published under; without one the
+        # person's publish keeps the proposed name (KnowledgeService.publish_contribution).
+        body["page"] = payload.page
     if payload.edited:
         # A page proposal publishes the edited fields; a note proposal publishes the text as the note.
         body.update(_draft_fields(payload))

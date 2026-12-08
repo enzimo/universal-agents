@@ -210,6 +210,32 @@ async def test_changes_need_csrf_origin_and_same_origin_fetch(site) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_publish_may_name_the_new_page_but_a_page_save_keeps_its_address(site) -> None:
+    async with TestClient(TestServer(site.app.build_app())) as client:
+        headers = await _signed_in(client)
+        named = await client.post(
+            "/api/web-chat/knowledge/contributions/kc_1/publish", headers=headers,
+            json={"session_key": SESSION_KEY, "page": "on-call-rota", "edited": True, "title": "On-call"},
+        )
+        unnamed = await client.post(
+            "/api/web-chat/knowledge/contributions/kc_2/publish", headers=headers, json={"session_key": SESSION_KEY},
+        )
+        saved = await client.post(
+            "/api/web-chat/knowledge/pages/team/deploys/save", headers=headers,
+            json={"session_key": SESSION_KEY, "page": "elsewhere", "body": "Deploy on Tuesdays.", "base_revision": 2},
+        )
+
+    assert (named.status, unnamed.status, saved.status) == (200, 200, 200)
+    (named_kind, named_body, _), (_, unnamed_body, _), (_, saved_body, _) = site.team.calls
+    assert (named_kind, named_body["contribution_id"], named_body["page"]) == (
+        "knowledge.publish_contribution", "kc_1", "on-call-rota",
+    )
+    # Without a name the team services keep the proposed one (KnowledgeService.publish_contribution).
+    assert "page" not in unnamed_body
+    assert saved_body["page"] == "deploys"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("error", "change", "message"),
     [

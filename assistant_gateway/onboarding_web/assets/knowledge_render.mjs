@@ -126,13 +126,24 @@ function editorField(document, label, input, help) {
  * The inline editor for a page (Memories style): title, summary, tags and
  * text, with Save and Cancel. Returns the form and its fields; the caller
  * owns submitting, so what the person typed stays after a refusal.
+ *
+ * `name` (a proposed new page's name) adds a **Page name** field, so a person
+ * publishing a proposal whose name was taken meanwhile can choose another;
+ * `values().page` is then that name.
  */
-export function pageEditor(document, page, { saveLabel = "Save", heading = "" } = {}) {
+export function pageEditor(document, page, { saveLabel = "Save", heading = "", name = null } = {}) {
   const form = element(document, "form", "memory-editor knowledge-editor");
   const title = element(document, "input", "memory-editor-input");
   title.type = "text";
   title.value = text(page.title);
   title.maxLength = 1000;
+  let nameInput = null;
+  if (name !== null) {
+    nameInput = element(document, "input", "memory-editor-input");
+    nameInput.type = "text";
+    nameInput.value = text(name);
+    nameInput.maxLength = 240;
+  }
   const summary = element(document, "input", "memory-editor-input");
   summary.type = "text";
   summary.value = text(page.summary);
@@ -156,6 +167,7 @@ export function pageEditor(document, page, { saveLabel = "Save", heading = "" } 
   form.append(
     message,
     editorField(document, "Title", title),
+    ...(nameInput ? [editorField(document, "Page name", nameInput, "The page's address: team/<page name>. Other pages link to it by this name.")] : []),
     editorField(document, "Summary", summary, "One line that says what the page is for."),
     editorField(document, "Tags", tags),
     editorField(document, "Text", body, "Markdown. Link to another page with [[page-name]]."),
@@ -164,10 +176,12 @@ export function pageEditor(document, page, { saveLabel = "Save", heading = "" } 
   return {
     form, message, actions, save, cancel, title,
     values() {
-      return {
+      const values = {
         title: String(title.value || "").trim(), summary: String(summary.value || "").trim(),
         tags: parseTags(tags.value), body: String(body.value || ""),
       };
+      if (nameInput) values.page = String(nameInput.value || "").trim();
+      return values;
     },
     focus() { title.focus(); },
   };

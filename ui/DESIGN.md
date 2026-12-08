@@ -1449,6 +1449,22 @@ knowledge pages. It applies the existing rules; it adds none.
   <agent>)**. Archive proposals describe a status change that keeps the current
   page's content. They offer **Publish** and **Withdraw**, with a notice when the
   page changed since the proposal, and no **Edit, then publish** action.
+  The meta line names the proposed page (`team/<name>`). Publishing a new page
+  keeps that name; **Edit, then publish** on a new page adds a **Page name**
+  field, filled with it, for when the name was taken meanwhile.
+- **My proposals** deciding several at once follows the Inbox **Notices**
+  toolbar: above the rows, **Select all on this page** (a checkbox) on its own
+  line, then **Publish selected (<n>)** (primary), **Withdraw selected (<n>)**
+  (danger) and **Publish all (<total>)** (ghost; it covers every page). Each row
+  starts with a checkbox left of its title. Ticks survive list pages and clear
+  after a decision, a tab change or sign-out. All three use the two-step
+  confirmation, whose second label counts what it acts on and how many carry
+  flagged details (**Confirm: publish 5, 2 with flagged details**). While they
+  run, the boxes and buttons are disabled and a status line under the toolbar
+  reads **Publishing 3 of 5…**. The viewer then reports **Published 4 of 5
+  proposals** and lists each proposal still waiting with its reason in plain
+  words (the page changed after it was proposed, its name was taken), and the
+  list and count re-read.
 
 ## Workspace Files
 

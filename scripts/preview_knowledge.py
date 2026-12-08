@@ -193,11 +193,32 @@ def _history(space: str, name: str) -> dict[str, Any] | None:
     return {"status": "ok", "action": "history", "pages": [detail], "revisions": revisions, "total": detail["revision"]}
 
 
-def _contribution(full: bool) -> dict[str, Any]:
-    proposal = dict(_PROPOSAL)
+def _new_page_proposal(name: str, title: str, body: str, flags: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        **_PROPOSAL, "contribution_id": f"kb_contrib_{name}", "kind": "create", "page": name, "title": title,
+        "page_type": "reference", "summary": "", "tags": ["tools"], "body": body, "base_revision": 0,
+        "change_summary": "New tool page for the tools index.", "agent_type": "TeamArchitect", "review_flags": flags,
+    }
+
+
+# New-page proposals beside the edit, so the My proposals toolbar (select, publish
+# selected, publish all) has several rows to review; one carries a flag.
+_NEW_PAGE_PROPOSALS = [
+    _new_page_proposal("tool-drag-and-drop", "Drag and drop", "A toolkit for sortable lists.\n\nBack to [[tools]].", []),
+    _new_page_proposal("tool-toasts", "Toasts", "Short notifications.\n\nMaintainer: maintainer@example.com", [_EMAIL_FLAG]),
+    _new_page_proposal("tool-popovers", "Popovers", "Positioning for floating elements.\n\nBack to [[tools]].", []),
+]
+
+
+def _proposals() -> list[dict[str, Any]]:
+    return [dict(_PROPOSAL), *(dict(proposal) for proposal in _NEW_PAGE_PROPOSALS)]
+
+
+def _contribution(proposal: dict[str, Any], full: bool) -> dict[str, Any]:
     if not full:
         return {**proposal, "body": "", "current": None}
-    return {**proposal, "current": _detail("team", proposal["page"])}
+    current = _detail("team", proposal["page"]) if proposal["kind"] != "create" else None
+    return {**proposal, "current": current}
 
 
 def answer_get(route: str, query: dict[str, list[str]]) -> dict[str, Any] | None:
@@ -214,12 +235,21 @@ def answer_get(route: str, query: dict[str, list[str]]) -> dict[str, Any] | None
     if parts[:1] == ["pages"] and len(parts) == 4 and parts[3] == "history":
         return _history(parts[1], parts[2])
     if parts == ["counts"]:
-        return {"status": "ok", "pending_proposals": 1}
-    if parts == ["contributions"]:
-        return {"status": "ok", "action": "list_contributions", "contributions": [_contribution(False)], "total": 1}
-    if parts[:1] == ["contributions"] and len(parts) == 2:
-        return {"status": "ok", "action": "read_contribution", "contribution": _contribution(True)}
+        return {"status": "ok", "pending_proposals": len(_proposals())}
+    if parts[:1] == ["contributions"]:
+        return _proposal_answer(parts[1:])
     return None
+
+
+def _proposal_answer(rest: list[str]) -> dict[str, Any] | None:
+    """The proposals list (``rest`` empty) or one proposal (``rest`` its id)."""
+
+    proposals = _proposals()
+    if not rest:
+        rows = [_contribution(proposal, False) for proposal in proposals]
+        return {"status": "ok", "action": "list_contributions", "contributions": rows, "total": len(rows)}
+    chosen = next((proposal for proposal in proposals if [proposal["contribution_id"]] == rest), None)
+    return {"status": "ok", "action": "read_contribution", "contribution": _contribution(chosen, True)} if chosen else None
 
 
 def answer_post(route: str, body: dict[str, Any]) -> tuple[HTTPStatus, dict[str, Any]] | None:

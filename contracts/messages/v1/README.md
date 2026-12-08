@@ -2402,9 +2402,10 @@ page for comparison when that page exists. A proposal has no independent
 revision; a proposed new page under a free name creates at revision zero.
 An explicit revision checks the page the reviewer compared. `edited: false`
 publishes as proposed. `edited: true` sends edited page fields or an edited
-inline-or-blob `note`. A `page` override is allowed only for a new-page proposal;
-otherwise the reviewed title supplies the new name, never an unreviewed proposed
-name. An archive publishes status only and refuses edited page fields.
+inline-or-blob `note`. A `page` override is allowed only for a new-page proposal.
+Without one, a person's publish keeps the proposed name, which the Knowledge page
+shows beside the proposal; the curator's publish uses the reviewed title, never an
+unreviewed proposed name. An archive publishes status only and refuses edited page fields.
 Successful publishing returns the page and, for a note proposal, the added note.
 
 Notes in requests and replies use inline-or-blob text. The receiver enforces
