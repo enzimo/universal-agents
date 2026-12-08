@@ -1615,9 +1615,7 @@ class UniversalAgent(BaseModel):
                 build_work_ledger_digest=lambda req: _build_work_ledger_digest_for_agent(self, req),
                 build_verified_sender_line=self._build_verified_sender_line,
                 build_changed_records_context=lambda meta: build_changed_records_context_for_agent(self, meta),
-                build_shared_work_context=lambda meta, task_id=None: build_shared_work_context_for_agent(
-                    self, meta, task_id=task_id or ""
-                ),
+                build_shared_work_context=self._build_shared_work_context,
             ),
         )
 
@@ -5407,12 +5405,20 @@ class UniversalAgent(BaseModel):
                     wait_for_steering_hold_before_commit=self._wait_for_steering_hold_before_commit,
                     build_lead_steering_context=self._build_lead_steering_context,
                     build_worker_intent_context=self._build_worker_intent_context,
-                    refresh_shared_work_count=lambda meta, task_id=None: refresh_shared_work_count_cache(
-                        self, meta, task_id=task_id or ""
-                    ),
+                    refresh_shared_work_count=self._refresh_shared_work_count,
                 ),
             )
         return self._llm_turn_executor
+
+    def _build_shared_work_context(
+        self, meta: Optional[MessageMeta], task_id: Optional[str] = None
+    ) -> Any:
+        return build_shared_work_context_for_agent(self, meta, task_id=task_id or "")
+
+    async def _refresh_shared_work_count(
+        self, meta: Optional[MessageMeta], task_id: Optional[str] = None
+    ) -> None:
+        await refresh_shared_work_count_cache(self, meta, task_id=task_id or "")
 
     def _mark_steering_turn_active(self, task_id: Optional[str]) -> None:
         if not task_id:

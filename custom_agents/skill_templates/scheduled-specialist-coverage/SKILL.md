@@ -98,6 +98,13 @@ when creating recurring specialist work or repairing an orphaned occurrence.
   overrides for one job; use type or team defaults only for shared needs.
   Recheck saved eligibility, policy, readiness, and actual outcome before
   closing repair.
+- When a person has a preferred worker type for a kind of recurring work
+  (`schedule_kind`), use `manage_schedule_kind_defaults` (in
+  `fn:schedule_kind_defaults`) or pass `schedule_kind` and `remember=true` on
+  `create_scheduled_job`. If a saved default exists for `schedule_kind` and you
+  choose a different worker type, pass `override_reason` explaining why.
+  Setting or removing a default never grants tool access and never moves
+  existing schedules.
 
 ## Refusals During Runs
 
@@ -129,8 +136,12 @@ when creating recurring specialist work or repairing an orphaned occurrence.
   saved); if refused with `needs_person_decision`, call
   `ask_about_change(case_id, question)` so the person can decide whether to keep
   the current version, use your planned change, or stop the request (pausing or
-  disabling a schedule never waits for a change review). The `schedule_message`
-  action only creates new schedules; it never changes an existing one.
+  disabling a schedule never waits for a change review). If a schedule change is
+  refused with `record_busy`, another request holds a live shared-work claim on
+  that schedule; review the returned holder and notes, then wait with
+  `shared_work(action="wait")`, carry on with other work, or ask the person. The
+  `schedule_message` action only creates new schedules; it never changes an
+  existing one.
 - Memory-review timers target `MemReviewAgent` directly and use the local
   scheduler. Do not forward these scheduled payloads over NATS. Old timers
   targeting you require the documented one-time offline upgrade, preserving

@@ -389,6 +389,10 @@ class CredentialCollectionRepository(Protocol):
 
     def record_credential_waiter(self, record: CredentialCollectionWaiterRecord) -> None: ...
 
+    def get_credential_waiter(
+        self, waiter_credential_request_id: str
+    ) -> CredentialCollectionWaiterRecord | None: ...
+
     def list_credential_waiters(
         self, primary_credential_request_id: str | None = None
     ) -> list[CredentialCollectionWaiterRecord]: ...

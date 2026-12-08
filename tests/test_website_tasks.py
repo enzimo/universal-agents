@@ -399,7 +399,7 @@ async def test_c60_hanging_inventory_backs_off_nonblocking_and_list_tasks_times_
     calls = 0
 
     class _HangingInventoryTeam:
-        async def request(self, kind: str, body: dict, *, person_id: str) -> dict:
+        async def request(self, kind: str, body: dict[str, object], *, person_id: str) -> dict[str, object]:
             nonlocal calls
             if kind == "tasks.list":
                 return {

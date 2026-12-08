@@ -42,7 +42,6 @@ from custom_agents.change_writers import (
 from custom_agents.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
 from custom_agents.task_authority import extract_authority_token_from_meta, match_root_task_authority
 from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
-from custom_messages.wire.models import TaskResultBody
 from id_generation import new_id
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
@@ -1078,6 +1077,8 @@ def build_task_result_coordination(
 
     if not events:
         return []
+
+    from custom_messages.wire.models import TaskResultBody
 
     validated_body = TaskResultBody.model_validate(
         {

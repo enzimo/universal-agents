@@ -70,7 +70,6 @@ from custom_agents.task_human_interaction_blockers import (
 from custom_agents.task_state_transitions import record_blocker_with_history
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ProgressState, TaskSteeringStatus, TaskSteeringType
-from custom_transport.protocol1.durable_receiver import DeferDelivery
 from id_generation import new_id
 
 logger = logging.getLogger(__name__)
@@ -825,6 +824,8 @@ async def _resume_matched_wait(
     run_ops = manager.operations_runtime.run
     if await run_ops(manager.is_executing_state, task_info.state):
         if not fallback:
+            from custom_transport.protocol1.durable_receiver import DeferDelivery
+
             raise DeferDelivery(0.25, reason=f"shared_work_wait_task_executing:{wait_id}")
         return False
 
@@ -997,6 +998,8 @@ async def handle_wait_ended(
         if not budget_exhausted and (
             frame_expires_at is None or moment < frame_expires_at.astimezone(timezone.utc)
         ):
+            from custom_transport.protocol1.durable_receiver import DeferDelivery
+
             if is_executing or task_info.state in (ProgressState.ACCEPTED, ProgressState.PARTIAL):
                 logger.info(
                     "Deferring early wait.ended until task finishes pausing into WAITING. "

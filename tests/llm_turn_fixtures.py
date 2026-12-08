@@ -71,6 +71,11 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
         ),
         transform_result=lambda content, result: result,
         publish=lambda **kwargs: subject.team_comms.send_message(**kwargs),
+        refresh_shared_work_count=getattr(
+            subject,
+            "refresh_shared_work_count",
+            getattr(subject, "_refresh_shared_work_count", lambda _meta=None, _tid=None: None),
+        ),
     )
     executor = LLMTurnExecutor(
         settings=lambda: TurnRuntimeSettings(

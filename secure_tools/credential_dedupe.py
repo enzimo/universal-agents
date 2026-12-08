@@ -2,14 +2,16 @@
 
 Both ``GatewayCredentialWorkflow`` (authoritative open-form deduplication and multi-waiter
 delivery) and the lead's local ``WorkLedger`` (display-only ``other_request_form`` wait
-tracking) compute the exact same dedupe key from a credential form request:
+tracking) compute the dedupe key from a credential form request:
 
 - Deletion flows (``CREDENTIAL_DELETION_FLOWS``) are never deduplicated.
 - Sign-in tools in ``secure_tools.auth_methods.SIGN_IN_TOOLS`` (GitHub, Google, X) are
-  **always personal** — even if ``store_target`` or ``source`` mentions ``team`` — because
-  personal OAuth/web sign-in belongs to each person individually.
-- Team shared accounts deduplicate per ``(team_id, credential_key)`` so multiple team
-  members' requests wait on one open team form instead of opening duplicate forms.
+  **always personal** — even if ``team_shared=True`` is passed — because personal
+  OAuth/web sign-in belongs to each person individually.
+- Team shared accounts deduplicate per ``(team_id, credential_key)`` **only** when trusted
+  code passes ``team_shared=True`` (resolved from ``TeamAccountSharing`` and the tool
+  catalog in the gateway, never from lead-supplied request hints such as ``store_target``
+  or a ``team:`` key prefix).
 - All other credentials deduplicate per ``(person_id, credential_key)``.
 """
 
@@ -18,7 +20,6 @@ from __future__ import annotations
 from custom_messages.contracts.credentials_v1 import CREDENTIAL_DELETION_FLOWS
 from secure_tools.auth_methods import SIGN_IN_TOOL_BY_PROVIDER, SIGN_IN_TOOLS
 
-_TEAM_SHARED_VALUES = frozenset({"team", "team_shared", "shared"})
 _SIGN_IN_TOOL_IDS = frozenset(tool_id.strip().lower() for tool_id in SIGN_IN_TOOLS)
 _SIGN_IN_PROVIDERS = frozenset(provider.strip().lower() for provider in SIGN_IN_TOOL_BY_PROVIDER)
 _SIGN_IN_DISPLAY_NAMES = frozenset(
@@ -51,36 +52,6 @@ def is_sign_in_tool_credential(credential_key: str, service_name: str = "") -> b
     return False
 
 
-def is_team_shared_credential_request(
-    *,
-    credential_key: str,
-    service_name: str = "",
-    store_target: str | None = None,
-    source: str | None = None,
-    owner_kind: str | None = None,
-) -> bool:
-    """Whether a credential form targets a team-shared account rather than a personal credential.
-
-    Always returns ``False`` for ``SIGN_IN_TOOLS`` credentials.
-    """
-
-    if is_sign_in_tool_credential(credential_key, service_name):
-        return False
-    norm_owner = str(owner_kind or "").strip().lower()
-    if norm_owner == "team":
-        return True
-    if norm_owner == "person":
-        return False
-    for raw_hint in (store_target, source):
-        hint = str(raw_hint or "").strip().lower()
-        if hint in _TEAM_SHARED_VALUES or hint.startswith("team:") or hint.startswith("team/"):
-            return True
-    norm_key = str(credential_key or "").strip().lower()
-    if norm_key.startswith("team:") or norm_key.startswith("team/"):
-        return True
-    return False
-
-
 def credential_form_dedupe_key(
     *,
     team_id: str,
@@ -88,12 +59,14 @@ def credential_form_dedupe_key(
     credential_key: str,
     flow: str = "credential_collection",
     service_name: str = "",
-    store_target: str | None = None,
-    source: str | None = None,
-    owner_kind: str | None = None,
-    team_shared_override: bool | None = None,
+    team_shared: bool = False,
 ) -> str | None:
-    """Compute the canonical dedupe key for an open credential form, or ``None`` if non-deduplicable."""
+    """Compute the canonical dedupe key for an open credential form, or ``None`` if non-deduplicable.
+
+    ``team_shared`` must come only from a trusted policy lookup (``TeamAccountSharing``);
+    untrusted lead-supplied request hints (``store_target``, ``source``, or a ``team:`` key
+    prefix) never widen a personal form to team scope.
+    """
 
     norm_flow = str(flow or "credential_collection").strip().lower()
     if norm_flow in CREDENTIAL_DELETION_FLOWS:
@@ -104,24 +77,11 @@ def credential_form_dedupe_key(
     norm_person = str(person_id or "").strip()
     norm_team = str(team_id or "").strip()
 
-    # SIGN_IN_TOOLS are always personal regardless of any team-shared override or hint.
+    # SIGN_IN_TOOLS are always personal regardless of team_shared.
     if is_sign_in_tool_credential(norm_key, service_name):
         return f"person:{norm_person}:{norm_key}" if norm_person else None
 
-    if team_shared_override is True:
-        is_team = True
-    elif team_shared_override is False:
-        is_team = False
-    else:
-        is_team = is_team_shared_credential_request(
-            credential_key=norm_key,
-            service_name=service_name,
-            store_target=store_target,
-            source=source,
-            owner_kind=owner_kind,
-        )
-
-    if is_team and norm_team:
+    if team_shared and norm_team:
         return f"team:{norm_team}:{norm_key}"
     if not norm_person:
         return None
@@ -131,5 +91,4 @@ def credential_form_dedupe_key(
 __all__ = [
     "credential_form_dedupe_key",
     "is_sign_in_tool_credential",
-    "is_team_shared_credential_request",
 ]

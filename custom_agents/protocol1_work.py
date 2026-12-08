@@ -2694,7 +2694,7 @@ class AgentProtocol1WorkBridge:
         if kind == "wait.ended":
             decoded_wait = decode_wait_ended(
                 delivery.verified,
-                delivery_attempt=delivery_count(delivery.message),
+                delivery_attempt=delivery_count(delivery.message) or 1,
                 stored_at=delivery.stored_at,
             )
             if self._on_wait_ended is not None:
@@ -3519,15 +3519,15 @@ class AgentProtocol1WorkBridge:
             try:
                 await asyncio.to_thread(
                     work_ledger.close_credential_form_wait,
-                    form_id=decoded.result.credential_request_id,
-                    status=decoded.result.status,
+                    form_id=decoded.form_id,
+                    status=decoded.status,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._logger.warning(
                     "Could not close lead credential form wait in WorkLedger. "
                     "event=agent_credential_form_wait_close_failed agent_id=%s form_id=%s error=%s",
                     self.agent_id,
-                    decoded.result.credential_request_id,
+                    decoded.form_id,
                     exc,
                 )
         return status
@@ -4087,13 +4087,34 @@ class AgentProtocol1WorkBridge:
             },
         )
         work_ledger = self._work_ledger()
-        if work_ledger is not None and publish_result.accepted:
+        if work_ledger is not None and not publish_result.expired:
+            from datetime import timedelta as _timedelta, timezone as _timezone
+            from custom_agents.work_ledger import DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS
+            from custom_messages.wire.kinds import KINDS as _KINDS
+
+            raw_payload = authority.get("payload")
+            auth_payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
             person_ref = str(
-                authority.get("person_ref")
+                auth_payload.get("person")
+                or auth_payload.get("person_ref")
+                or auth_payload.get("sub")
+                or auth_payload.get("person_id")
+                or authority.get("person")
+                or authority.get("person_ref")
                 or authority.get("sub")
                 or authority.get("person_id")
                 or ""
             ).strip()
+            kind_spec = _KINDS.get("credential.form.request")
+            max_expiry = (
+                int(kind_spec.expiry_seconds)
+                if kind_spec and kind_spec.expiry_seconds
+                else DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS
+            )
+            wait_ttl = min(DEFAULT_CREDENTIAL_FORM_WAIT_SECONDS, max_expiry)
+            deadline_at = format_timestamp(
+                datetime.now(_timezone.utc) + _timedelta(seconds=wait_ttl)
+            )
             try:
                 await asyncio.to_thread(
                     work_ledger.record_credential_form_wait,
@@ -4102,13 +4123,12 @@ class AgentProtocol1WorkBridge:
                     credential_key=collection.credential_key,
                     service_name=collection.service_name,
                     person_id=person_ref,
-                    store_target=collection.store_target,
-                    source=collection.source,
                     flow=collection.flow,
+                    deadline_at=deadline_at,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._logger.warning(
-                    "Could not record lead credential form wait in WorkLedger after publish. "
+                    "Could not record lead credential form wait in WorkLedger after enqueue. "
                     "event=agent_credential_form_wait_record_failed agent_id=%s form_id=%s error=%s",
                     self.agent_id,
                     body["form_id"],
@@ -6582,6 +6602,34 @@ async def _fail_expired_credential_form_request(
             exc_info=True,
         )
         raise
+
+    # C68: close the lead's display-only credential_form / other_request_form wait when outbox expires it.
+    try:
+        tm = getattr(owner_agent, "task_manager", None)
+        runtime_store = getattr(tm, "runtime_state_store", None) if tm is not None else None
+        team_id_val = str(getattr(owner_agent, "team_id", "") or "").strip()
+        agent_id_val = str(getattr(owner_agent, "id", "") or source_agent_id or "").strip()
+        if runtime_store is not None and team_id_val and agent_id_val:
+            from custom_agents.work_ledger import WorkLedger
+
+            ledger = WorkLedger(
+                repository=runtime_store,
+                team_id=team_id_val,
+                owner_agent_id=agent_id_val,
+            )
+            await asyncio.to_thread(
+                ledger.close_credential_form_wait,
+                form_id=form_id,
+                status="expired",
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not close expired credential form wait in WorkLedger. "
+            "event=agent_protocol1_outbox_expired_credential_wait_close_failed task_id=%s form_id=%s error=%s",
+            task_id,
+            form_id,
+            exc,
+        )
 
 
 _EXPIRED_AGENT_OUTBOX_KINDS = frozenset(

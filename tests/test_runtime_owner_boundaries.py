@@ -71,7 +71,7 @@ def build_turn_owner(
         _ = task_id
         return None
 
-    async def _no_shared_work_refresh(msg_meta=None, task_id=None):
+    async def _no_shared_work_refresh(msg_meta: object = None, task_id: object = None) -> None:
         _ = (msg_meta, task_id)
         return None
 

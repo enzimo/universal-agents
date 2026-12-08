@@ -429,10 +429,101 @@ class GatewayAccountSharing:
         return ""
 
 
+def resolve_account_tool_for_credential(
+    catalog: ToolCatalog,
+    *,
+    credential_key: str,
+    service_name: str = "",
+) -> ToolDefinitionV1 | None:
+    """Resolve the unique account-linked catalog tool for a credential request, or ``None``.
+
+    Returns ``None`` whenever no catalog tool matches unambiguously so unknown or
+    free-text keys stay strictly personal (C07, C67).
+    """
+
+    norm_key = str(credential_key or "").strip().lower()
+    norm_svc = str(service_name or "").strip().lower()
+    linked_tools = [tool for tool in catalog.tools.values() if tool.link_owners]
+
+    # 1. Exact tool_id match.
+    for candidate in (norm_key, norm_svc):
+        if not candidate:
+            continue
+        exact = catalog.tools.get(candidate)
+        if exact is not None and exact.link_owners:
+            return exact
+
+    # 2. Exact display-name match (full display name or base name before parenthetical CLI tag).
+    name_matches: list[ToolDefinitionV1] = []
+    for tool in linked_tools:
+        disp = str(tool.display_name or "").strip().lower()
+        base_disp = disp.split("(", 1)[0].strip()
+        if norm_svc and norm_svc in {disp, base_disp}:
+            name_matches.append(tool)
+        elif norm_key and norm_key in {disp, base_disp}:
+            name_matches.append(tool)
+    if len(name_matches) == 1:
+        return name_matches[0]
+    if len(name_matches) > 1:
+        return None
+
+    # 3. Unique tool_id suffix match (e.g., "cli:huggingface" -> "huggingface" or "huggingface_token").
+    suffix_matches: list[ToolDefinitionV1] = []
+    for tool in linked_tools:
+        if ":" not in tool.tool_id:
+            continue
+        suffix = tool.tool_id.split(":", 1)[1].strip().lower()
+        if not suffix:
+            continue
+        if norm_svc == suffix or norm_key == suffix:
+            suffix_matches.append(tool)
+        elif len(suffix) > 1 and (
+            norm_key.startswith(f"{suffix}_")
+            or norm_key.startswith(f"{suffix}-")
+            or norm_key.startswith(f"{suffix}:")
+            or norm_key.startswith(f"{suffix}/")
+        ):
+            suffix_matches.append(tool)
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    return None
+
+
+def is_team_shared_credential_for_team(
+    *,
+    catalog: ToolCatalog,
+    access_store: AccessRepository,
+    team_id: str,
+    credential_key: str,
+    service_name: str = "",
+) -> bool:
+    """Trusted gateway decision for whether a credential form serves a team-shared account (C07, C67).
+
+    Always returns ``False`` for ``SIGN_IN_TOOLS`` and for any credential that does not
+    resolve uniquely to an account-linked catalog tool whose ``TeamAccountSharing`` uses
+    the team account.
+    """
+
+    from secure_tools.credential_dedupe import is_sign_in_tool_credential
+
+    if is_sign_in_tool_credential(credential_key, service_name):
+        return False
+    tool = resolve_account_tool_for_credential(
+        catalog,
+        credential_key=credential_key,
+        service_name=service_name,
+    )
+    if tool is None or tool_sign_in(tool.tool_id) is not None:
+        return False
+    return TeamAccountSharing(access_store, team_id).team_account_used(tool)
+
+
 __all__ = [
     "GatewayAccountSharing",
     "MODEL_KEYS_NAME",
+    "is_team_shared_credential_for_team",
     "model_keys_line",
+    "resolve_account_tool_for_credential",
     "service_line",
     "tool_effect",
 ]

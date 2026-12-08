@@ -3412,6 +3412,21 @@ class _RelationalGatewayStateRepository:
             )
             conn.commit()
 
+    def get_credential_waiter(
+        self, waiter_credential_request_id: str
+    ) -> CredentialCollectionWaiterRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                f"SELECT * FROM gateway_credential_waiters "
+                f"WHERE waiter_credential_request_id = {self._dialect.bind}",
+                (waiter_credential_request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return CredentialCollectionWaiterRecord(
+            **{**dict(row), "continue_task": bool(row["continue_task"])}
+        )
+
     def list_credential_waiters(
         self, primary_credential_request_id: str | None = None
     ) -> list[CredentialCollectionWaiterRecord]:

@@ -153,3 +153,9 @@ Use this skill before calling the Universal Agents `shell` tool.
 - Treat folder-path, credential-command, loopback-target, and environment
   validation failures as policy decisions, not commands to evade with nested
   shells or alternate executables.
+- Before running a `shell` or `python_env` command, the runtime checks for live
+  shared-work claims inside folders the command may write to. If another request
+  holds a claim there, the call returns `reason_code=claims_in_writable_folders`
+  with the active claims and notes. Review them and either call again with
+  `claims_seen=true` when the command will not collide, wait with
+  `shared_work(action="wait")`, or work in another folder.

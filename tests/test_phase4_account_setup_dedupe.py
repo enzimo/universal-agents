@@ -166,8 +166,14 @@ def _make_gateway_store(tmp_path: Path, backend: str, name: str = "gateway.db") 
     )
 
 
-def test_credential_dedupe_key_scoping_and_sign_in_tools_personal() -> None:
-    """Personal vs team shared dedupe keys; SIGN_IN_TOOLS always personal; deletion never deduped."""
+def test_credential_dedupe_key_scoping_and_sign_in_tools_personal(tmp_path: Path) -> None:
+    """C67: Trusted TeamAccountSharing drives team scope; untrusted 'team:' hints & SIGN_IN_TOOLS stay personal."""
+
+    from access_catalog.catalog import load_catalog
+    from access_control.account_sharing import TeamAccountSharing
+    from assistant_gateway.account_sharing import is_team_shared_credential_for_team
+    from custom_messages.contracts.access_v2 import AccountSharing
+    from storage.access_repository import AccessRepository
 
     # Personal credential: scoped per (person_id, credential_key).
     assert (
@@ -179,34 +185,36 @@ def test_credential_dedupe_key_scoping_and_sign_in_tools_personal() -> None:
         )
         == "person:usr_alice:stripe_api_key"
     )
+    # Untrusted "team:" prefix with team_shared=False stays strictly personal!
     assert (
         credential_form_dedupe_key(
             team_id="team_1",
-            person_id="usr_bob",
-            credential_key="stripe_api_key",
+            person_id="usr_alice",
+            credential_key="team:stripe_prod_key",
             service_name="Stripe",
+            team_shared=False,
         )
-        == "person:usr_bob:stripe_api_key"
+        == "person:usr_alice:team:stripe_prod_key"
     )
 
-    # Team shared credential: scoped per (team_id, credential_key) across team members.
+    # Trusted team_shared=True scopes per (team_id, credential_key) across team members.
     alice_team = credential_form_dedupe_key(
         team_id="team_1",
         person_id="usr_alice",
-        credential_key="stripe_prod_key",
-        service_name="Stripe",
-        store_target="team",
+        credential_key="cli:huggingface",
+        service_name="Hugging Face",
+        team_shared=True,
     )
     bob_team = credential_form_dedupe_key(
         team_id="team_1",
         person_id="usr_bob",
-        credential_key="stripe_prod_key",
-        service_name="Stripe",
-        store_target="team",
+        credential_key="cli:huggingface",
+        service_name="Hugging Face",
+        team_shared=True,
     )
-    assert alice_team == bob_team == "team:team_1:stripe_prod_key"
+    assert alice_team == bob_team == "team:team_1:cli:huggingface"
 
-    # SIGN_IN_TOOLS (GitHub, Google, X) are ALWAYS personal even with store_target="team" or override=True.
+    # SIGN_IN_TOOLS (GitHub, Google, X) are ALWAYS personal even with team_shared=True.
     for key, svc in (
         ("cli:github", "GitHub"),
         ("github_token", "GitHub"),
@@ -219,16 +227,14 @@ def test_credential_dedupe_key_scoping_and_sign_in_tools_personal() -> None:
             person_id="usr_alice",
             credential_key=key,
             service_name=svc,
-            store_target="team",
-            team_shared_override=True,
+            team_shared=True,
         )
         k_b = credential_form_dedupe_key(
             team_id="team_1",
             person_id="usr_bob",
             credential_key=key,
             service_name=svc,
-            store_target="team",
-            team_shared_override=True,
+            team_shared=True,
         )
         assert k_a is not None and k_a.startswith("person:usr_alice:")
         assert k_b is not None and k_b.startswith("person:usr_bob:")
@@ -239,10 +245,65 @@ def test_credential_dedupe_key_scoping_and_sign_in_tools_personal() -> None:
         credential_form_dedupe_key(
             team_id="team_1",
             person_id="usr_alice",
-            credential_key="stripe_api_key",
+            credential_key="cli:huggingface",
             flow="credential_deletion",
+            team_shared=True,
         )
         is None
+    )
+
+    # Trusted gateway TeamAccountSharing resolver (C67):
+    catalog = load_catalog(None)
+    access_store = AccessRepository(
+        StorageSettings(
+            backend=STORAGE_BACKEND_SQLITE,
+            sqlite=SqliteStorageSettings(path=str(tmp_path / "access.db")),
+        )
+    )
+    assert (
+        is_team_shared_credential_for_team(
+            catalog=catalog,
+            access_store=access_store,
+            team_id="team_1",
+            credential_key="cli:huggingface",
+            service_name="Hugging Face",
+        )
+        is True
+    )
+    # Unknown "team:"-prefixed key with no catalog tool stays strictly personal!
+    assert (
+        is_team_shared_credential_for_team(
+            catalog=catalog,
+            access_store=access_store,
+            team_id="team_1",
+            credential_key="team:unlisted_secret",
+            service_name="Unlisted",
+        )
+        is False
+    )
+    # SIGN_IN_TOOLS always False.
+    assert (
+        is_team_shared_credential_for_team(
+            catalog=catalog,
+            access_store=access_store,
+            team_id="team_1",
+            credential_key="cli:github",
+            service_name="GitHub",
+        )
+        is False
+    )
+    # Switching cli:huggingface to PRIVATE via TeamAccountSharing flips it back to personal!
+    sharing = TeamAccountSharing(access_store, "team_1")
+    sharing.choose_tool(catalog.tools["cli:huggingface"], AccountSharing.PRIVATE, by="usr_admin")
+    assert (
+        is_team_shared_credential_for_team(
+            catalog=catalog,
+            access_store=access_store,
+            team_id="team_1",
+            credential_key="cli:huggingface",
+            service_name="Hugging Face",
+        )
+        is False
     )
 
 
@@ -320,6 +381,9 @@ def test_gateway_credential_waiters_repository_crud_and_restart(
 
     found_waiters = reopened_repo.list_credential_waiters("phase4_dedupe_primary_1")
     assert found_waiters == [waiter]
+    # C69: O(1) single-row waiter lookup.
+    assert reopened_repo.get_credential_waiter("phase4_dedupe_waiter_2") == waiter
+    assert reopened_repo.get_credential_waiter("nonexistent_waiter") is None
 
     reopened_repo.remove_credential_waiter("phase4_dedupe_waiter_2")
     assert reopened_repo.list_credential_waiters("phase4_dedupe_primary_1") == []
@@ -423,24 +487,26 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         assert decoded["cred_a2"].parent_task_id == "task_a2"
         assert store.credential_collection_repository.list_credential_collections() == []
         assert store.credential_collection_repository.list_credential_waiters() == []
+        # C69: settled waiter wake events and unused dedupe locks are pruned.
+        assert gateway._credential_workflow._waiter_wake_events == {}
+        assert gateway._credential_workflow._dedupe_locks == {}
 
-        # 2. Team shared account dedupe across Alice & Bob + decline fan-out!
+        # 2. Team shared account (real catalog tool cli:huggingface via gateway's wired TeamAccountSharing):
+        # Alice declines -> Alice gets credential_declined, Bob gets credential_unavailable (C07b, C67)!
         req_team_a = SecureCredentialCollectionRequest(
             credential_request_id="cred_team_a",
             parent_task_id="task_team_a",
-            service_name="Datadog",
-            credential_key="datadog_shared_key",
-            store_target="team",
-            purpose="Store shared Datadog key",
+            service_name="Hugging Face",
+            credential_key="huggingface_token",
+            purpose="Store shared Hugging Face token",
             continue_task=True,
         )
         req_team_b = SecureCredentialCollectionRequest(
             credential_request_id="cred_team_b",
             parent_task_id="task_team_b",
-            service_name="Datadog",
-            credential_key="datadog_shared_key",
-            store_target="team",
-            purpose="Bob also needs shared Datadog key",
+            service_name="Hugging Face",
+            credential_key="huggingface_token",
+            purpose="Bob also needs shared Hugging Face token",
             continue_task=True,
         )
         r_ta = await gateway._credential_workflow.start_collection(
@@ -470,24 +536,101 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         }
         assert set(team_decoded.keys()) == {"cred_team_a", "cred_team_b"}
         assert team_decoded["cred_team_a"].status == "credential_declined"
-        assert team_decoded["cred_team_b"].status == "credential_declined"
+        # Bob never saw Alice's form -> gets credential_unavailable, NOT credential_declined!
+        assert team_decoded["cred_team_b"].status == "credential_unavailable"
+        assert "closed without storing" in (team_decoded["cred_team_b"].message or "")
 
-        # 3. SIGN_IN_TOOLS (cli:github) is ALWAYS personal even with store_target="team":
-        # Alice and Bob MUST each get their own broker form!
+        # 2b. After the declined form closed, a new shared Hugging Face form opens, deduplicates
+        # Alice & Bob, and on credential_stored Bob gets credential_stored with scrubbed session_id!
+        req_bw_a = SecureCredentialCollectionRequest(
+            credential_request_id="cred_bw_a",
+            parent_task_id="task_bw_a",
+            service_name="Hugging Face",
+            credential_key="huggingface_token",
+            purpose="Store shared Hugging Face token (retry)",
+            continue_task=True,
+        )
+        req_bw_b = SecureCredentialCollectionRequest(
+            credential_request_id="cred_bw_b",
+            parent_task_id="task_bw_b",
+            service_name="Hugging Face",
+            credential_key="huggingface_token",
+            purpose="Bob also needs shared Hugging Face token",
+            continue_task=True,
+        )
+        await gateway._credential_workflow.start_collection(
+            request_content=req_bw_a,
+            request_envelope=MessageEnvelope(msg_content=req_bw_a),
+            correlation_id="corr_bwa",
+            conversation_id="conv_a1",
+            session_key="sess_alice_1",
+        )
+        await gateway._credential_workflow.start_collection(
+            request_content=req_bw_b,
+            request_envelope=MessageEnvelope(msg_content=req_bw_b),
+            correlation_id="corr_bwb",
+            conversation_id="conv_b1",
+            session_key="sess_bob_1",
+        )
+        assert len(broker.created_sessions) == 3
+        broker.finish(broker.created_sessions[2]["session_id"], status="credential_stored")
+        frames = await _wait_for_results(p1, 6)
+        bw_decoded = {
+            decode_captured_credential_form_result(f).credential_request_id: decode_captured_credential_form_result(f)
+            for f in frames[4:6]
+        }
+        assert bw_decoded["cred_bw_a"].status == "credential_stored"
+        assert bw_decoded["cred_bw_b"].status == "credential_stored"
+        assert not bw_decoded["cred_bw_b"].broker_session_id
+
+        # 3. Untrusted "team"-hinted key with no catalog tool stays strictly personal (C67)!
+        req_fake_a = SecureCredentialCollectionRequest(
+            credential_request_id="cred_fake_team_a",
+            parent_task_id="task_fake_a",
+            service_name="CustomService",
+            credential_key="team_custom_secret",
+            store_target="team",
+            purpose="Alice custom secret",
+        )
+        req_fake_b = SecureCredentialCollectionRequest(
+            credential_request_id="cred_fake_team_b",
+            parent_task_id="task_fake_b",
+            service_name="CustomService",
+            credential_key="team_custom_secret",
+            store_target="team",
+            purpose="Bob custom secret",
+        )
+        r_fa = await gateway._credential_workflow.start_collection(
+            request_content=req_fake_a,
+            request_envelope=MessageEnvelope(msg_content=req_fake_a),
+            correlation_id="corr_fa",
+            conversation_id="conv_a1",
+            session_key="sess_alice_1",
+        )
+        r_fb = await gateway._credential_workflow.start_collection(
+            request_content=req_fake_b,
+            request_envelope=MessageEnvelope(msg_content=req_fake_b),
+            correlation_id="corr_fb",
+            conversation_id="conv_b1",
+            session_key="sess_bob_1",
+        )
+        assert r_fa.transient_action is not None
+        assert r_fb.transient_action is not None
+        assert len(broker.created_sessions) == 5  # +2 distinct personal forms!
+
+        # 4. SIGN_IN_TOOLS (GitHub) is ALWAYS personal: Alice and Bob each get their own form!
         req_gh_a = SecureCredentialCollectionRequest(
             credential_request_id="cred_gh_a",
             parent_task_id="task_gh_a",
             service_name="GitHub",
-            credential_key="cli:github",
-            store_target="team",
+            credential_key="github_token",
             purpose="GitHub sign-in for Alice",
         )
         req_gh_b = SecureCredentialCollectionRequest(
             credential_request_id="cred_gh_b",
             parent_task_id="task_gh_b",
             service_name="GitHub",
-            credential_key="cli:github",
-            store_target="team",
+            credential_key="github_token",
             purpose="GitHub sign-in for Bob",
         )
         r_gha = await gateway._credential_workflow.start_collection(
@@ -506,7 +649,7 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         )
         assert r_gha.transient_action is not None
         assert r_ghb.transient_action is not None
-        assert len(broker.created_sessions) == 4  # +2 distinct personal forms!
+        assert len(broker.created_sessions) == 7  # +2 distinct personal forms!
     finally:
         await gateway.close()
 
@@ -899,7 +1042,7 @@ def test_lead_work_ledger_tracks_display_only_other_request_form_wait(
         credential_key="cli:github",
         service_name="GitHub",
         person_id="usr_alice",
-        store_target="team",
+        team_shared=True,
         now=now,
     )
     w_gh_b = ledger.record_credential_form_wait(
@@ -908,11 +1051,13 @@ def test_lead_work_ledger_tracks_display_only_other_request_form_wait(
         credential_key="cli:github",
         service_name="GitHub",
         person_id="usr_bob",
-        store_target="team",
+        team_shared=True,
         now=now,
     )
     assert w_gh_a is not None and w_gh_a.wait_kind == "credential_form"
+    assert w_gh_a.deadline_at is not None  # C68: always carries a bounded deadline!
     assert w_gh_b is not None and w_gh_b.wait_kind == "credential_form"
+    assert w_gh_b.deadline_at is not None
 
     # Closing via close_credential_form_wait and via build_ledger_effect_changes closes both waits cleanly.
     ledger.close_credential_form_wait(form_id="form_1", status="credential_stored", now=now)
@@ -929,3 +1074,71 @@ def test_lead_work_ledger_tracks_display_only_other_request_form_wait(
     remaining_ids = {w.wait_id for w in ledger.list_waits(open_only=True)}
     assert "credential_form:form_1" not in remaining_ids
     assert "credential_form:form_2" not in remaining_ids
+
+
+@pytest.mark.asyncio
+async def test_c68_outbox_expiry_closes_lead_form_wait_so_next_request_is_not_other_request_form(
+    tmp_path: Path,
+) -> None:
+    """C68: When credential.form.request expires in the outbox, its WorkLedger wait closes so the next request records credential_form."""
+
+    import logging
+    from types import SimpleNamespace
+    from custom_agents.protocol1_work import _fail_expired_credential_form_request
+
+    store = RuntimeStateStore(db_path=str(tmp_path / "lead_outbox_exp.db"))
+    ledger = WorkLedger(repository=store, team_id="team_1", owner_agent_id="lead_1")
+    now = "2026-12-08T12:00:00+00:00"
+    ledger.register_task(task_id="req_exp_1", root_task_id="req_exp_1", person_ref="usr_alice", state="waiting")
+    ledger.register_task(task_id="req_exp_2", root_task_id="req_exp_2", person_ref="usr_alice", state="waiting")
+
+    first = ledger.record_credential_form_wait(
+        task_id="req_exp_1",
+        form_id="form_outbox_1",
+        credential_key="stripe_key",
+        service_name="Stripe",
+        person_id="usr_alice",
+        now=now,
+    )
+    assert first is not None and first.wait_kind == "credential_form"
+    assert first.deadline_at is not None
+
+    received_envelopes: list[Any] = []
+
+    async def _admit(env: Any) -> None:
+        received_envelopes.append(env)
+
+    fake_agent = SimpleNamespace(
+        id="lead_1",
+        team_id="team_1",
+        task_manager=SimpleNamespace(runtime_state_store=store),
+        deferred_inbox=SimpleNamespace(admit=_admit),
+    )
+    fake_entry = SimpleNamespace(message_id="msg_outbox_exp_1")
+    await _fail_expired_credential_form_request(
+        fake_agent,
+        entry=fake_entry,  # type: ignore[arg-type]
+        body={
+            "form_id": "form_outbox_1",
+            "task_id": "req_exp_1",
+            "flow": {"type": "collect", "credential_key": "stripe_key", "service_name": "Stripe"},
+        },
+        task_id="req_exp_1",
+        form_id="form_outbox_1",
+        source_agent_id="lead_1",
+        logger=logging.getLogger("test_c68"),
+    )
+    assert len(received_envelopes) == 1
+    assert all(w.wait_id != "credential_form:form_outbox_1" for w in ledger.list_waits(open_only=True))
+
+    # Next request for the same key records `credential_form`, NOT `other_request_form`!
+    second = ledger.record_credential_form_wait(
+        task_id="req_exp_2",
+        form_id="form_outbox_2",
+        credential_key="stripe_key",
+        service_name="Stripe",
+        person_id="usr_alice",
+        now=now,
+    )
+    assert second is not None
+    assert second.wait_kind == "credential_form"

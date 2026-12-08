@@ -3373,7 +3373,8 @@ def test_c33_postgres_first_claim_serializes_with_empty_team_id_delete() -> None
         on_record_removed,
     )
     from storage.change_ledger import ChangeWriter, ChangeWriterKind
-    from storage.pinned_memory_repository import MemoryWriter, create_pinned_memory_repository
+    from storage.pinned_memory_changes import MemoryWriter
+    from storage.pinned_memory_repository import create_pinned_memory_repository
     from storage.postgres_connection import connect_postgres
     from storage.sql_dialect import POSTGRES
 

@@ -106,6 +106,12 @@ _RESULT_STATUSES: frozenset[str] = frozenset(get_args(SecureCredentialResultStat
 # A form's status that ends the watch: every result except the one that asks the
 # person for more (manual sign-up continues on the same form).
 _TERMINAL_COLLECTION_STATUSES = _RESULT_STATUSES - {"manual_signup_required"}
+# Outcomes where a credential was actually stored and therefore satisfies waiting requests (C07, C67).
+_STORED_CREDENTIAL_STATUSES = frozenset(
+    {"credential_stored", "manual_signup_collected", "signup_completed"}
+)
+# Non-identifying metadata keys safe to forward to a different person waiting on a team-shared form.
+_TEAM_WAITER_SAFE_METADATA_KEYS = frozenset({"flow", "expires_at"})
 
 TeamRolesResolver = Callable[[str], tuple[str, ...]]
 
@@ -186,6 +192,7 @@ class GatewayCredentialWorkflow:
         self._collections = collection_repository
         self._collection_watches: set[str] = set()
         self._waiter_watches: set[str] = set()
+        self._waiter_wake_events: dict[str, asyncio.Event] = {}
         self._closing_primaries: set[str] = set()
         self._settled_waiters: set[str] = set()
         self._waiter_settle_lock = asyncio.Lock()
@@ -262,18 +269,18 @@ class GatewayCredentialWorkflow:
         request_content: SecureCredentialCollectionRequest,
         owner_canonical_user_id: str,
     ) -> str | None:
-        override: bool | None = None
-        if self._is_team_shared_credential is not None:
-            override = bool(self._is_team_shared_credential(request_content))
+        team_shared = (
+            bool(self._is_team_shared_credential(request_content))
+            if self._is_team_shared_credential is not None
+            else False
+        )
         return credential_form_dedupe_key(
             team_id=self._settings.team_id,
             person_id=owner_canonical_user_id,
             credential_key=request_content.credential_key,
             flow=request_content.flow,
             service_name=request_content.service_name,
-            store_target=request_content.store_target,
-            source=request_content.source,
-            team_shared_override=override,
+            team_shared=team_shared,
         )
 
     def _record_dedupe_key(self, record: CredentialCollectionRecord) -> str | None:
@@ -285,8 +292,67 @@ class GatewayCredentialWorkflow:
             credential_key=record.credential_key,
             flow=record.flow,
             service_name=record.service_name,
-            source=record.source,
+            team_shared=False,
         )
+
+    @staticmethod
+    def _waiter_result_payload(
+        final_payload: dict[str, Any],
+        *,
+        waiter: CredentialCollectionWaiterRecord,
+        primary_person_id: str,
+    ) -> dict[str, Any]:
+        """Build a waiter's own outcome from the primary form's final payload (C07, C67).
+
+        - When the primary form stored the credential, same-person waiters receive the
+          stored outcome unchanged, while different-person team waiters receive the stored
+          status with non-identifying metadata only (no primary broker_session_id or personal details).
+        - On any non-stored outcome (decline, expiry, cancellation, or error), every waiter
+          receives ``credential_unavailable`` explaining that the other request's form closed
+          without storing the credential — never the primary person's own ``credential_declined``.
+        """
+
+        status = _collection_result_status(final_payload)
+        if status in _STORED_CREDENTIAL_STATUSES:
+            if waiter.person_id == primary_person_id:
+                return final_payload
+            result_payload = _mapping(final_payload.get("result"))
+            content_payload = _mapping(result_payload.get("content"))
+            raw_meta = _mapping(content_payload.get("metadata"))
+            safe_meta = {
+                key: raw_meta[key]
+                for key in _TEAM_WAITER_SAFE_METADATA_KEYS
+                if key in raw_meta
+            }
+            return {
+                "session_id": "",
+                "status": status,
+                "result": {
+                    "status": "ok",
+                    "content": {
+                        "status": status,
+                        "metadata": safe_meta,
+                        "message": "The shared credential was stored by another request's open form.",
+                    },
+                },
+            }
+        closed_message = (
+            "The other request's open credential form closed without storing the credential; "
+            "open a new form if it is still needed."
+        )
+        return {
+            "session_id": "",
+            "status": "credential_unavailable",
+            "result": {
+                "status": "error",
+                "error": closed_message,
+                "content": {
+                    "status": "credential_unavailable",
+                    "metadata": {},
+                    "message": closed_message,
+                },
+            },
+        }
 
     def _find_matching_open_collection(
         self,
@@ -359,6 +425,14 @@ class GatewayCredentialWorkflow:
         session_key: str,
         waiter_deadline_utc: str | None = None,
     ) -> GatewayResponse:
+        """Open a secure broker form or attach to a matching open form for the same dedupe key.
+
+        When a matching open form exists, the waiting request is persisted in
+        ``gateway_credential_waiters`` with its own deadline: ``waiter_deadline_utc`` when
+        explicitly supplied, or arrival time plus ``collection_ttl_seconds`` otherwise (so the
+        earlier-opened primary form's expiry normally settles the wait first unless a caller
+        supplies a tighter deadline).
+        """
         if not self._broker.available:
             return await self._collection_start_failure(
                 request_content=request_content,
@@ -730,6 +804,7 @@ class GatewayCredentialWorkflow:
                     conversation_id=record.conversation_id, session_key=record.session_key,
                     expires_at_utc=record.expires_at_utc,
                     dedupe_key=self._record_dedupe_key(record),
+                    primary_person_id=record.person_id,
                 )
             finally:
                 self._collection_watches.discard(record.credential_request_id)
@@ -740,13 +815,20 @@ class GatewayCredentialWorkflow:
         async with self._waiter_settle_lock:
             if waiter_id in self._settled_waiters:
                 return False
-            exists = any(
-                row.waiter_credential_request_id == waiter_id
-                for row in self._collections.list_credential_waiters()
-            )
+            get_waiter = getattr(self._collections, "get_credential_waiter", None)
+            if callable(get_waiter):
+                exists = get_waiter(waiter_id) is not None
+            else:
+                exists = any(
+                    row.waiter_credential_request_id == waiter_id
+                    for row in self._collections.list_credential_waiters()
+                )
             if not exists:
                 return False
             self._settled_waiters.add(waiter_id)
+            wake = self._waiter_wake_events.get(waiter_id)
+            if wake is not None:
+                wake.set()
             return True
 
     def _watch_waiter_deadline(self, waiter: CredentialCollectionWaiterRecord) -> None:
@@ -754,6 +836,7 @@ class GatewayCredentialWorkflow:
         if waiter_id in self._waiter_watches:
             return
         self._waiter_watches.add(waiter_id)
+        wake = self._waiter_wake_events.setdefault(waiter_id, asyncio.Event())
 
         async def watch_deadline_task() -> None:
             try:
@@ -762,13 +845,17 @@ class GatewayCredentialWorkflow:
                     return
                 poll_step = max(0.01, float(self._settings.poll_interval_seconds))
                 while True:
-                    if waiter_id in self._settled_waiters:
+                    if wake.is_set() or waiter_id in self._settled_waiters:
                         return
                     now = self._clock.now_utc()
                     if now >= deadline:
                         break
                     remaining = max(0.0, (deadline - now).total_seconds())
-                    await asyncio.sleep(min(poll_step, remaining))
+                    try:
+                        await asyncio.wait_for(wake.wait(), timeout=min(poll_step, remaining))
+                        return
+                    except asyncio.TimeoutError:
+                        continue
                 if not await self._claim_waiter_for_settlement(waiter_id):
                     return
                 timeout_payload = {
@@ -798,6 +885,7 @@ class GatewayCredentialWorkflow:
                     on_finished=lambda: self._collections.remove_credential_waiter(waiter_id),
                 )
             finally:
+                self._waiter_wake_events.pop(waiter_id, None)
                 self._settled_waiters.discard(waiter_id)
                 self._waiter_watches.discard(waiter_id)
 
@@ -998,6 +1086,7 @@ class GatewayCredentialWorkflow:
         session_key: str,
         expires_at_utc: str | None = None,
         dedupe_key: str | None = None,
+        primary_person_id: str = "",
     ) -> None:
         def read_failed(exc: Exception) -> None:
             self._logger.warning(
@@ -1057,12 +1146,22 @@ class GatewayCredentialWorkflow:
             if await self._claim_waiter_for_settlement(waiter.waiter_credential_request_id):
                 claimed_waiters.append(waiter)
 
+        resolved_primary_person = primary_person_id
+        if not resolved_primary_person:
+            sess = self._session_repository.get_session(session_key)
+            resolved_primary_person = str(getattr(sess, "owner_canonical_user_id", "") or "").strip()
+
         try:
             async def _deliver_waiter(waiter: CredentialCollectionWaiterRecord) -> bool:
                 wid = waiter.waiter_credential_request_id
+                waiter_payload = self._waiter_result_payload(
+                    final_payload,
+                    waiter=waiter,
+                    primary_person_id=resolved_primary_person,
+                )
                 return await self._deliver_result_with_retry(
                     request_content=self._waiter_to_request(waiter),
-                    session_payload=final_payload,
+                    session_payload=waiter_payload,
                     correlation_id=waiter.correlation_id,
                     conversation_id=waiter.conversation_id,
                     session_key=waiter.session_key,
@@ -1105,6 +1204,15 @@ class GatewayCredentialWorkflow:
             self._closing_primaries.discard(primary_id)
             for waiter in claimed_waiters:
                 self._settled_waiters.discard(waiter.waiter_credential_request_id)
+            if dedupe_key:
+                lock = self._dedupe_locks.get(dedupe_key)
+                if lock is not None and not lock.locked():
+                    still_used = any(
+                        self._record_dedupe_key(rec) == dedupe_key
+                        for rec in self._collections.list_credential_collections()
+                    )
+                    if not still_used:
+                        self._dedupe_locks.pop(dedupe_key, None)
 
     async def publish_result(
         self,

@@ -11,7 +11,10 @@ if TYPE_CHECKING:
     from assistant_gateway.team_view import GatewayTeamView, TeamLeadFollower
 
 from assistant_gateway.access_commands import GatewayAccessCommands
-from assistant_gateway.account_sharing import GatewayAccountSharing
+from assistant_gateway.account_sharing import (
+    GatewayAccountSharing,
+    is_team_shared_credential_for_team,
+)
 from assistant_gateway.status_page import StatusPage
 from assistant_gateway.execution_ssh import ExecutionSSHRevokeBroker, GatewayExecutionSSH
 from assistant_gateway.file_retention import GatewayFileRetention
@@ -1651,6 +1654,13 @@ class UserGateway:
             # With a team view the route is the lead follower's (TeamLeadFollower); without one, the saved route.
             kept_results_wait_for_records=self._team_view is not None,
             protocol1_work=self.protocol1_work_bridge,
+            is_team_shared_credential=lambda req: is_team_shared_credential_for_team(
+                catalog=self.access_inbox.catalog(),
+                access_store=self.access_inbox.access_store(),
+                team_id=config.manager.team_id,
+                credential_key=req.credential_key,
+                service_name=req.service_name,
+            ),
             logger=logger,
         )
         # An approved access proposal opens its account link forms for the
