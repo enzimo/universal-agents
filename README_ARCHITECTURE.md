@@ -599,9 +599,12 @@ schedules created elsewhere, heartbeat runs, other chat apps, and every
 worker) shares the main lane, one turn at a time, as before.
 Why: by turning Run concurrently on the person says the thread's requests do
 not overlap their other work (owner, 2026-10-27). Overlapping changes are checked
-across all six change-ledger record kinds: personal/team knowledge pages, pinned
+across all six change-ledger record kinds: personal knowledge pages, pinned
 memory facts, schedules, Objectives, heartbeat items, and workspace files
-(`file_write` / `file_move`). Before letting a second request overwrite another
+(`file_write` / `file_move`). Team knowledge pages stay outside the change
+ledger (governed by contribution review) while still enforcing optimistic
+version checks (`changed_since_read`) and live coordination claims (`record_busy`).
+Before letting a second request overwrite another
 writer's change, the change ledger shows what changed (`change_conflict`),
 escalates overlapping edits on the same fields to an Inbox change review card
 (`needs_person_decision` via `ask_about_change`, unless an operator turned these

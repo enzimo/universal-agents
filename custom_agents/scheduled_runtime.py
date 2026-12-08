@@ -817,13 +817,20 @@ async def _start_heartbeat_run(
     if not item.target_agent_type:
         # A crash-retry pass of the same launcher tick derives the exact same
         # deterministic task_id. Return early before mutating item run state so an
-        # in-flight first run is never marked failed or restarted.
+        # in-flight or already-archived first run is never marked failed or restarted.
         existing_task = await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task.task_id
         )
-        if existing_task is not None:
+        archived_task = (
+            None
+            if existing_task is not None
+            else await agent.task_manager.operations_runtime.run(
+                agent.task_manager.get_task_from_db, task.task_id
+            )
+        )
+        if existing_task is not None or archived_task is not None:
             agent._logger.info(
-                "[%s] Heartbeat item %s occurrence %s is already admitted; skipping duplicate dispatch. "
+                "[%s] Heartbeat item %s occurrence %s is already admitted or archived; skipping duplicate dispatch. "
                 "event=heartbeat_occurrence_already_admitted",
                 agent.id,
                 item.heartbeat_item_id,
@@ -855,12 +862,25 @@ async def _start_heartbeat_run(
             return worker_dispatched
     # The item's run is signed before it starts (_signed_heartbeat_runs), so
     # its meta proves whom the task works for.
+    from storage.task_custody_repository import TaskCustodyFinished
+
     owner_person_id = await asyncio.to_thread(verified_meta_person_id, agent, internal_meta)
-    if not await agent.task_manager.operations_runtime.run(
-        agent.task_manager.add_task, task, internal_header, internal_meta,
-        owner_person_id=owner_person_id,
-        **({"schedule_admission": admission} if admission is not None else {}),
-    ):
+    try:
+        admitted = await agent.task_manager.operations_runtime.run(
+            agent.task_manager.add_task, task, internal_header, internal_meta,
+            owner_person_id=owner_person_id,
+            **({"schedule_admission": admission} if admission is not None else {}),
+        )
+    except TaskCustodyFinished:
+        agent._logger.info(
+            "[%s] Heartbeat item %s occurrence %s was already archived concurrently; skipping duplicate dispatch. "
+            "event=heartbeat_occurrence_already_archived",
+            agent.id,
+            item.heartbeat_item_id,
+            task.task_id,
+        )
+        return True
+    if not admitted:
         existing_after = await agent.task_manager.operations_runtime.run(
             agent.task_manager.get_task_info, task.task_id
         )

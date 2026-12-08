@@ -429,6 +429,11 @@ async def cancel_task_tree_locally(
                     agent.task_manager.is_terminal_state, current.state
                 )
             )
+            raced_non_cancelled = bool(
+                current is not None
+                and already_terminal
+                and current.state != ProgressState.CANCELLED
+            )
             if current is not None and not already_terminal:
                 result = await _cancel_task_tree_once(
                     agent, task_id=task_id, cancel_tree=cancel_tree, root_task_info=current,
@@ -445,7 +450,7 @@ async def cancel_task_tree_locally(
             pending_subtask_count=len(pending_subtasks), stop_signals_sent=stop_signals_sent,
             unconfirmed_worker_count=len(pending_subtasks),
         )
-        if send_response:
+        if send_response and not raced_non_cancelled:
             await send_task_cancel_response(
                 agent,
                 root.task,
@@ -455,12 +460,12 @@ async def cancel_task_tree_locally(
                 custody_token=captured_token,
             )
             # Mark requester_notified=True only after send_task_cancel_response succeeds (C31).
-            # Confirmed tasks archive immediately once notified; awaiting_custody tasks stay
-            # unarchived until custody.confirmed or timeout (C30).
+            # Confirmed cancelled tasks archive immediately once notified; awaiting_custody tasks
+            # stay unarchived until custody.confirmed or timeout (C30).
             remaining_info = await agent.task_manager.operations_runtime.run(
                 agent.task_manager.get_task_info, task_id
             )
-            if remaining_info is not None:
+            if remaining_info is not None and remaining_info.state == ProgressState.CANCELLED:
                 await mark_requester_notified_best_effort(
                     agent,
                     agent.task_manager,

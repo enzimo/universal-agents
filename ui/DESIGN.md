@@ -1219,12 +1219,13 @@ that leads to it (owner's request 2026-10-12).
 
 ### Change Review Cards
 
-- When two concurrent requests try to change the same fields on a knowledge
-  page, memory fact, schedule, Objective, heartbeat item, or workspace file,
-  the waiting agent opens a **Change Review** card in Settings → **Inbox**
-  (and announces it once in the chat thread) via `ask_about_change`.
+- When two concurrent requests try to change the same fields on a personal
+  knowledge page, memory fact, schedule, Objective, heartbeat item, or
+  workspace file, the waiting agent opens a **Change review** card in
+  Settings → **Inbox** (and announces it once in the chat thread) via
+  `ask_about_change`.
 - The card uses the shared compact Inbox card layout and shows the record
-  name, **Current value** (what changed outside this request), **Planned
+  name, **Current values** (what changed outside this request), **Planned
   change** (what this request wants to save), and the agent's short question.
 - Decision buttons are bound to server choice keys: **Keep current**, **Use
   this change** (applied once against the recorded digest and refused with a

@@ -199,9 +199,16 @@ def _require_nats_server_2_15_3() -> None:
 
 
 @contextmanager
-def _acceptance_storage(tmp_path: Path, name: str) -> Iterator[tuple[StorageSettings, str]]:
-    """Use isolated disposable PostgreSQL 19 schema when LIVE_TEST_POSTGRES_DSN is set, else SQLite."""
+def _acceptance_storage(
+    tmp_path: Path, name: str, *, backend: str | None = None
+) -> Iterator[tuple[StorageSettings, str]]:
+    """Use isolated disposable PostgreSQL 19 schema when requested/available, else SQLite."""
     dsn = (os.environ.get("LIVE_TEST_POSTGRES_DSN") or "").strip()
+    if backend == "postgres":
+        if not dsn:
+            pytest.skip("LIVE_TEST_POSTGRES_DSN is required for real PostgreSQL 19 live tests")
+    elif backend == "sqlite":
+        dsn = ""
     if dsn:
         import psycopg
         from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
@@ -449,7 +456,8 @@ def test_live_phase4_label_crash_matrix_compaction_and_handback(tmp_path: Path) 
             ),
             durable=True,
         )
-        # Restart + simulate conversation compaction & worker handback (reopen ledger from storage):
+        # Restart and reopen ledger from storage (worker handback is covered in
+        # tests/test_live_phase4_step3_work_ledger.py):
         # Label table still maps sub_lbl_1 -> S1, and Your Work digest shows S1 and its result cleanly.
         store_4 = create_runtime_state_repository(settings)
         ledger_4 = WorkLedger(repository=store_4, team_id=TEAM, owner_agent_id=LEAD_AGENT_ID)
@@ -517,7 +525,8 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
     gw_chat_id = "chat-live"
     planted = (ADMIN_ID, gw_orig_msg_canary, gw_instance_canary, gw_session_key, gw_chat_id)
 
-    # Falsifiability self-check: prove SecretWireTap catches raw, URL-encoded, and base64 leaks.
+    # Falsifiability self-check: prove SecretWireTap catches raw, URL-encoded, base64,
+    # and shifted JWT/JWS base64url payloads at byte offsets 1 and 2 mod 3 (F5).
     import base64
     from urllib.parse import quote as url_quote
 
@@ -525,7 +534,16 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
     probe_tap.record("test.raw", f'{{"orig": "{gw_orig_msg_canary}"}}'.encode("utf-8"))
     probe_tap.record("test.url", url_quote(gw_session_key, safe="").encode("utf-8"))
     probe_tap.record("test.b64", base64.b64encode(gw_instance_canary.encode("utf-8")))
-    assert len(probe_tap.leaks) >= 3
+    jws_off1_body = f'{{"user_id": "{gw_orig_msg_canary}"}}'.encode("utf-8")
+    assert jws_off1_body.index(gw_orig_msg_canary.encode("utf-8")) % 3 == 1
+    jws_off1 = b"eyJhbGciOiJFZERTQSJ9." + base64.urlsafe_b64encode(jws_off1_body).rstrip(b"=") + b".sig"
+    probe_tap.record("test.jws_off1", jws_off1)
+    jws_off2_body = f'{{"user_id":  "{gw_orig_msg_canary}"}}'.encode("utf-8")
+    assert jws_off2_body.index(gw_orig_msg_canary.encode("utf-8")) % 3 == 2
+    jws_off2 = b"eyJhbGciOiJFZERTQSJ9." + base64.urlsafe_b64encode(jws_off2_body).rstrip(b"=") + b".sig"
+    probe_tap.record("test.jws_off2", jws_off2)
+    leaked_subjects = {subj for subj, _ in probe_tap.leaks}
+    assert {"test.raw", "test.url", "test.b64", "test.jws_off1", "test.jws_off2"}.issubset(leaked_subjects)
 
     wire_tap = SecretWireTap(planted_identifiers=planted)
 
@@ -975,10 +993,18 @@ async def test_live_phase4_7day_cutoff_expired_host_no_move_and_custody_window_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "sqlite",
+        pytest.param("postgres", marks=[pytest.mark.postgres]),
+    ],
+)
 async def test_live_phase4_separate_requests_postgres19_concurrency_and_lane_isolation(
     tmp_path: Path,
+    backend: str,
 ) -> None:
-    """§15 Separate requests (11A.12) on real PostgreSQL 19 (when LIVE_TEST_POSTGRES_DSN is set):
+    """§15 Separate requests (11A.12) on SQLite and real PostgreSQL 19 (explicitly parametrized):
     - Two concurrent requests collide on a real memory fact AND a real schedule ->
       CHANGE_CONFLICT brief -> NEEDS_PERSON_DECISION review case.
     - Verifies 2-day expiry (list_expired_reviews), stale-record refusal when values change
@@ -987,7 +1013,8 @@ async def test_live_phase4_separate_requests_postgres19_concurrency_and_lane_iso
       refusal, and multi-lane isolation (ToolCallScope + ExecutionLanes).
     """
 
-    with _acceptance_storage(tmp_path, "separate_requests_p4.db") as (settings, _backend):
+    with _acceptance_storage(tmp_path, f"separate_requests_p4_{backend}.db", backend=backend) as (settings, actual_backend):
+        assert actual_backend == backend
         now = datetime(2026, 12, 8, 6, 0, 0, tzinfo=timezone.utc)
         mem_store = create_pinned_memory_repository(settings)
         sched_store = ScheduleStore(storage_settings=settings, default_cron_timezone="UTC")

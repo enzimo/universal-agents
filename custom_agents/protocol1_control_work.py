@@ -2085,6 +2085,9 @@ class Protocol1ControlCoordinator:
                                 logger=self._logger,
                             )
                             if sent:
+                                coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                                if coordinator is not None:
+                                    coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
                                 current_info = await _run_tm_op(
                                     agent.task_manager,
                                     agent.task_manager.get_task_info,
@@ -2095,9 +2098,8 @@ class Protocol1ControlCoordinator:
                                         agent,
                                         agent.task_manager,
                                         decoded.task_id,
-                                        finish_archive=not bool(
-                                            getattr(current_info, "awaiting_custody", False)
-                                        ),
+                                        finish_archive=True,
+                                        clear_awaiting_custody=True,
                                     )
                                 self.record_task_stopped(decoded.task_id, response_sent=True)
                                 return "already_stopped"
@@ -2136,13 +2138,15 @@ class Protocol1ControlCoordinator:
                                     logger=self._logger,
                                 )
                                 if sent:
+                                    coordinator = getattr(agent, "_protocol1_custody_coordinator", None)
+                                    if coordinator is not None:
+                                        coordinator.clear_unconfirmed_stop_reply(decoded.task_id)
                                     await mark_requester_notified_best_effort(
                                         agent,
                                         agent.task_manager,
                                         decoded.task_id,
-                                        finish_archive=not bool(
-                                            getattr(task_info, "awaiting_custody", False)
-                                        ),
+                                        finish_archive=True,
+                                        clear_awaiting_custody=True,
                                     )
                     self.record_task_stopped(decoded.task_id, response_sent=sent)
                     return "already_terminal"

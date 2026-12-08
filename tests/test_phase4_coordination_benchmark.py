@@ -129,6 +129,10 @@ def test_benchmark_real_store_checks_random_workload_locks_and_report(
             + row.record_busy
             == row.attempts
         )
+        # F1: A refused write rolls back atomically and never bumps stored versions, so
+        # changed_since_read must be zero whenever no write succeeded for that kind.
+        if row.succeeded == 0:
+            assert stale_val == 0, f"{row.record_kind} had {stale_val} changed_since_read with 0 succeeded"
     assert total_kind_attempts == 60  # 2 people * 30 ops_per_person
     # C14: Real concurrent store updates across separate connections produce genuinely observed
     # stale-version refusals (zero coin-flip injection).
@@ -222,3 +226,78 @@ def test_benchmark_cli_writes_markdown_and_json_to_tmp_path(tmp_path: Path) -> N
     assert exit_code == 0
     assert md_out.exists() and "Execution Lane Wait Times" in md_out.read_text(encoding="utf-8")
     assert json_out.exists() and '"refusal_matrix"' in json_out.read_text(encoding="utf-8")
+
+
+def test_benchmark_knowledge_page_claim_key_matches_store_and_refused_write_keeps_version(tmp_path: Path) -> None:
+    """F1/F2: knowledge_page res_key matches _page_coordination_key so record_busy is reachable,
+    and refused writes roll back cleanly without bumping the stored version."""
+    from datetime import datetime, timedelta, timezone
+
+    from scripts.benchmark_phase4_coordination import (
+        TEAM_ID,
+        _open_real_store_bundle,
+        _read_real_store_version,
+        _seed_real_store_pool,
+        _try_real_store_checked_write,
+    )
+    from storage.change_ledger import ensure_ledger_tables, open_request, work_writer
+    from storage.config import resolve_storage_settings
+    from storage.coordination_repository import ensure_coordination_tables, insert_claim_tx
+    from storage.sql_dialect import SQLITE
+    from storage.sqlite_connection import connect_sqlite
+
+    db_path = tmp_path / "f1_f2.db"
+    settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
+    now = datetime.now(timezone.utc)
+    with connect_sqlite(str(db_path)) as conn:
+        ensure_ledger_tables(conn, SQLITE)
+        ensure_coordination_tables(conn, SQLITE)
+        conn.commit()
+
+    stores = _open_real_store_bundle(settings)
+    pool = _seed_real_store_pool(stores, person_id="alice", p_idx=0, seed=101, now=now)
+    kp_slot = pool[ChangeRecordKind.KNOWLEDGE_PAGE][0]
+    mf_slot = pool[ChangeRecordKind.MEMORY_FACT][0]
+
+    # F2: res_key must match coord_key[0] (no duplicate person_id segment).
+    assert kp_slot.coord_key is not None
+    assert kp_slot.res_key == kp_slot.coord_key[0]
+
+    with connect_sqlite(str(db_path)) as conn:
+        open_request(conn, SQLITE, team_id=TEAM_ID, request_id="req_holder", person_id="alice", now=now)
+        open_request(conn, SQLITE, team_id=TEAM_ID, request_id="req_other", person_id="alice", now=now)
+        for slot in (kp_slot, mf_slot):
+            insert_claim_tx(
+                conn,
+                SQLITE,
+                team_id=TEAM_ID,
+                claim_id=f"cl_{slot.kind.value}",
+                request_id="req_holder",
+                root_task_id="req_holder",
+                person_id="alice",
+                agent_id="lead_bench",
+                task_id="t_holder",
+                reason="hold record",
+                resources=(slot.res_key,),
+                created_at=now,
+                ends_at=now + timedelta(minutes=15),
+            )
+        conn.commit()
+
+    other_writer = work_writer(request_id="req_other", person_id="alice", checked=True)
+    for slot in (kp_slot, mf_slot):
+        before_ver = _read_real_store_version(stores, slot)
+        outcome, next_ver = _try_real_store_checked_write(
+            stores,
+            slot,
+            expected_version=before_ver,
+            req_id="req_other",
+            writer=other_writer,
+            fields=frozenset({"body"}),
+            tag="blocked",
+            now=now,
+        )
+        assert outcome == "record_busy", f"{slot.kind.value} expected record_busy, got {outcome}"
+        assert next_ver == before_ver
+        # F1: Refused write rolled back atomically so underlying store version did NOT change.
+        assert _read_real_store_version(stores, slot) == before_ver

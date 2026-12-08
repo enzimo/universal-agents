@@ -133,8 +133,10 @@ from storage.coordination_repository import (  # noqa: E402
     lock_team_coordination,
     record_ref_to_resource_key,
 )
+from storage.heartbeat_changes import HeartbeatWriter  # noqa: E402
 from storage.heartbeat_repository import heartbeat_item_version  # noqa: E402
 from storage.knowledge_repository import _page_coordination_key, create_knowledge_repository  # noqa: E402
+from storage.objective_changes import ObjectiveWriter  # noqa: E402
 from storage.objective_repository import create_objective_repository  # noqa: E402
 from storage.pinned_memory_changes import (  # noqa: E402
     MemoryWriter,
@@ -145,6 +147,7 @@ from storage.pinned_memory_repository import (  # noqa: E402
     PinnedMemoryConflictError,
     create_pinned_memory_repository,
 )
+from storage.schedule_changes import ScheduleWriter  # noqa: E402
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect  # noqa: E402
 from storage.sqlite_connection import connect_sqlite  # noqa: E402
 
@@ -293,13 +296,13 @@ async def benchmark_execution_lanes(
     request_count: int = 8,
     turn_ms: float = 500.0,
 ) -> list[LaneModeResult]:
-    """Measure admission wait times through real TaskManager + AgentExecutionLanes + start_parallel_lanes.
+    """Measure admission wait times through real TaskManager + AgentExecutionLanes + parallel_lanes_with_work.
 
     C13: All requests are queued first (measuring ``add_task`` separately), then one common
     scheduling start timestamp is taken before any lane begins executing so each request's wait
     reflects real lane scheduling rather than setup time for subsequent ``add_task`` calls.
     Per-request bookkeeping (``add_task``, ``next_ready_task``, state transitions) is reported
-    alongside the scheduling waits.
+    alongside the scheduling waits, using ``operations_runtime.run`` in both modes for parity (F6).
 
     Compares the two real product modes only:
     - ``serialized_main_lane``: ordinary threads on MAIN_LANE (1 turn at a time)
@@ -340,18 +343,22 @@ async def benchmark_execution_lanes(
     t_sched_main = time.perf_counter()
     while True:
         t_next = time.perf_counter()
-        next_tid = next_ready_task(tm_main, MAIN_LANE)
+        next_tid = await tm_main.operations_runtime.run(partial(next_ready_task, tm_main), MAIN_LANE)
         if next_tid is None:
             break
         next_ms_main.append((time.perf_counter() - t_next) * 1000.0)
         async with main_lanes.hold(MAIN_LANE):
             t_s1 = time.perf_counter()
-            assert tm_main.update_main_task_state(next_tid, ProgressState.IN_PROGRESS, BASE_NOW.isoformat())
+            assert await tm_main.operations_runtime.run(
+                tm_main.update_main_task_state, next_tid, ProgressState.IN_PROGRESS, BASE_NOW.isoformat()
+            )
             s1_ms = (time.perf_counter() - t_s1) * 1000.0
             waits_main.append((time.perf_counter() - t_sched_main) * 1000.0)
             await asyncio.sleep(turn_seconds)
             t_s2 = time.perf_counter()
-            assert tm_main.update_main_task_state(next_tid, ProgressState.WAITING, BASE_NOW.isoformat())
+            assert await tm_main.operations_runtime.run(
+                tm_main.update_main_task_state, next_tid, ProgressState.WAITING, BASE_NOW.isoformat()
+            )
             state_ms_main.append(s1_ms + (time.perf_counter() - t_s2) * 1000.0)
     total_main_ms = round((time.perf_counter() - t_sched_main) * 1000.0, 3)
     add_avg_main = round(statistics.fmean(add_ms_main), 3) if add_ms_main else 0.0
@@ -1057,6 +1064,7 @@ def _seed_real_store_pool(
     person_id: str,
     p_idx: int,
     seed: int,
+    now: datetime,
 ) -> dict[ChangeRecordKind, list[_SeededPoolSlot]]:
     """Pre-seed 2 real records per kind per person so concurrent requests hit real store versions (C14)."""
     krepo, mrepo, sstore, orepo, hstore = stores.krepo, stores.mrepo, stores.sstore, stores.orepo, stores.hstore
@@ -1095,13 +1103,14 @@ def _seed_real_store_pool(
                         fingerprint=f"fp-seed-{tag}",
                     ),
                     limits=None,
-                    now=BASE_NOW,
+                    now=now,
                 )
                 rec_key = f"personal:{person_id}:{pkey.slug}"
-                res_key = f"record:knowledge_page:{rec_key}"
                 coord_key = _page_coordination_key(pkey)
+                # F2: Use the store's own coordination resource key (without the duplicate person_id segment).
+                res_key = coord_key[0]
                 handle = pkey
-                init_ver = int(page.revision)
+                init_ver = (int(page.revision), page.title, page.body)
 
             elif kind is ChangeRecordKind.MEMORY_FACT:
                 created = mrepo.create_usermem(
@@ -1124,7 +1133,7 @@ def _seed_real_store_pool(
                     schedule_name=f"Pool {tag}",
                     interval_ms=3_600_000,
                     repeat_count=None,
-                    next_fire_at=(BASE_NOW + timedelta(hours=1)).isoformat(),
+                    next_fire_at=(now + timedelta(hours=1)).isoformat(),
                     enabled=True,
                     management_class=ScheduleManagementClass.USER,
                     payload=Task(task_id=f"t-{tag}", task_type=MessageMetaType.REQUEST, problem_statement="Run v0"),
@@ -1139,7 +1148,7 @@ def _seed_real_store_pool(
                 rec_key = sched_id
                 res_key, coord_key = _coordination_key_for(kind, rec_key, person_id)
                 handle = sched_id
-                init_ver = schedule_record_digest(stored)
+                init_ver = stored.model_copy(deep=True)
 
             elif kind is ChangeRecordKind.OBJECTIVE:
                 obj_id = f"obj-{tag}"
@@ -1200,7 +1209,7 @@ def _read_real_store_version(stores: _RealStoreBundle, slot_info: _SeededPoolSlo
     kind = slot_info.kind
     if kind is ChangeRecordKind.KNOWLEDGE_PAGE:
         page = stores.krepo.get_page(slot_info.store_handle)
-        return int(page.revision) if page is not None else 0
+        return (int(page.revision), page.title, page.body) if page is not None else (0, "", "")
     if kind is ChangeRecordKind.MEMORY_FACT:
         rows = stores.mrepo.list_usermem(canonical_user_id=slot_info.person_id)
         for row in rows:
@@ -1209,7 +1218,7 @@ def _read_real_store_version(stores: _RealStoreBundle, slot_info: _SeededPoolSlo
         return ""
     if kind is ChangeRecordKind.SCHEDULE:
         sched = stores.sstore.get_scheduled_message(str(slot_info.store_handle))
-        return schedule_record_digest(sched) if sched is not None else ""
+        return sched.model_copy(deep=True) if sched is not None else None
     if kind is ChangeRecordKind.OBJECTIVE:
         obj = stores.orepo.get_objective(str(slot_info.store_handle), owner_agent_id="lead_bench")
         return objective_version(obj) if obj is not None else ""
@@ -1219,40 +1228,61 @@ def _read_real_store_version(stores: _RealStoreBundle, slot_info: _SeededPoolSlo
     return None
 
 
-def _try_real_store_versioned_write(
+def _classify_change_refusal(exc: ChangeRefused, kind: ChangeRecordKind) -> str:
+    if exc.reason is ChangeRefusal.CHANGED_SINCE_READ:
+        return "changed_since_read"
+    if exc.reason is ChangeRefusal.CHANGE_CONFLICT:
+        return "change_conflict"
+    if exc.reason is ChangeRefusal.NEEDS_PERSON_DECISION:
+        return "needs_person_decision"
+    if exc.reason is ChangeRefusal.RECORD_BUSY:
+        return "record_busy"
+    raise RuntimeError(f"Unexpected ChangeRefusal reason for {kind.value}: {exc.reason!r}")
+
+
+def _try_real_store_checked_write(
     stores: _RealStoreBundle,
     slot_info: _SeededPoolSlot,
     *,
     expected_version: Any,
+    req_id: str,
+    writer: ChangeWriter,
+    fields: frozenset[str],
     tag: str,
-    step: int,
-) -> tuple[bool, Any]:
-    """Attempt a real store write with ``expected_version``.
+    now: datetime,
+) -> tuple[str, Any]:
+    """Attempt one atomic real-store write carrying the worker's verified request writer (F1).
 
-    Returns ``(True, new_version)`` on success or ``(False, refreshed_version)`` when the real
-    store refuses the write because another concurrent request changed the record since read.
+    Each of the five structured stores runs optimistic version checking, live-claim checking,
+    and change-ledger checking inside one transaction, rolling back on any refusal so a refused
+    write never bumps the stored version. Returns ``(outcome, next_version)``.
     """
     kind = slot_info.kind
-    if kind is ChangeRecordKind.FILE:
-        return True, None
 
     if kind is ChangeRecordKind.KNOWLEDGE_PAGE:
+        base_rev, last_title, last_body = expected_version
         actor = KnowledgeActor(
             team_id=TEAM_ID,
-            kind=ActorKind.PERSON,
-            actor_id=slot_info.person_id,
-            display_name=slot_info.person_id.title(),
+            kind=ActorKind.AGENT,
+            actor_id="lead_bench",
+            display_name="Lead",
+            work_person_id=slot_info.person_id,
+            work_id=req_id,
+            request_id=req_id,
+            conflict_checks=True,
         )
+        next_title = f"Title {tag}" if "title" in fields else last_title
+        next_body = f"body {tag}" if "body" in fields else last_body
         try:
             updated = stores.krepo.apply_page_change(
                 PageChange(
                     key=slot_info.store_handle,
-                    base_revision=int(expected_version),
+                    base_revision=int(base_rev),
                     draft=PageDraft(
-                        title=f"Title {tag}",
+                        title=next_title,
                         page_type=PageType.CONCEPT,
                         summary="s",
-                        body=f"body {tag}",
+                        body=next_body,
                         tags=(),
                     ),
                     status=PageStatus.ACTIVE,
@@ -1263,48 +1293,69 @@ def _try_real_store_versioned_write(
                     fingerprint=f"fp-{tag}",
                 ),
                 limits=None,
-                now=BASE_NOW + timedelta(seconds=step + 1),
+                now=now,
             )
-            return True, int(updated.revision)
+            return "succeeded", (int(updated.revision), updated.title, updated.body)
         except KnowledgeError as exc:
-            if exc.code == CODE_CONFLICT:
-                return False, _read_real_store_version(stores, slot_info)
+            if exc.code in {CODE_CONFLICT, ChangeRefusal.CHANGED_SINCE_READ.value}:
+                return "changed_since_read", _read_real_store_version(stores, slot_info)
+            if exc.code == ChangeRefusal.CHANGE_CONFLICT.value:
+                return "change_conflict", expected_version
+            if exc.code == ChangeRefusal.NEEDS_PERSON_DECISION.value:
+                return "needs_person_decision", expected_version
+            if exc.code == ChangeRefusal.RECORD_BUSY.value:
+                return "record_busy", expected_version
             raise
 
     if kind is ChangeRecordKind.MEMORY_FACT:
-        mem_writer = MemoryWriter(
-            team_id=TEAM_ID,
-            writer=ChangeWriter(ChangeWriterKind.PERSON, person_id=slot_info.person_id),
-        )
+        mem_writer = MemoryWriter(team_id=TEAM_ID, writer=writer)
+        fact_text = f"fact {tag}" if "body" in fields else None
+        tags = [f"tag-{tag}"] if "title" in fields else None
         try:
             res = stores.mrepo.replace_usermem(
                 canonical_user_id=slot_info.person_id,
                 memory_id=int(slot_info.store_handle),
-                fact_text=f"fact {tag}",
+                fact_text=fact_text,
+                tags=tags,
                 expected_record_digest=str(expected_version),
                 writer=mem_writer,
             )
             new_ver = pinned_memory_record_digest_values(asdict(res.fact)) if res and res.fact else expected_version
-            return True, new_ver
+            return "succeeded", new_ver
         except PinnedMemoryConflictError:
-            return False, _read_real_store_version(stores, slot_info)
+            return "changed_since_read", _read_real_store_version(stores, slot_info)
+        except ChangeRefused as exc:
+            outcome = _classify_change_refusal(exc, kind)
+            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
+            return outcome, next_ver
 
     if kind is ChangeRecordKind.SCHEDULE:
+        base_sched: ScheduledMessage = expected_version
+        candidate = base_sched.model_copy(deep=True)
+        if "title" in fields:
+            candidate.schedule_name = f"Sched {tag}"
+        if "body" in fields:
+            candidate.payload.problem_statement = f"Run {tag}"
         try:
-            current_sched = stores.sstore.get_scheduled_message(str(slot_info.store_handle))
-            next_enabled = not bool(getattr(current_sched, "enabled", True))
-            stores.sstore.set_enabled(
-                str(slot_info.store_handle),
-                next_enabled,
-                expected_record_digest=str(expected_version),
+            saved_sched = stores.sstore.update(
+                candidate,
+                base=base_sched,
+                change_writer=ScheduleWriter(team_id=TEAM_ID, writer=writer),
             )
-            return True, _read_real_store_version(stores, slot_info)
+            return "succeeded", saved_sched.model_copy(deep=True)
         except ScheduleWriteConflict:
-            return False, _read_real_store_version(stores, slot_info)
+            return "changed_since_read", _read_real_store_version(stores, slot_info)
+        except ChangeRefused as exc:
+            outcome = _classify_change_refusal(exc, kind)
+            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
+            return outcome, next_ver
 
     if kind is ChangeRecordKind.OBJECTIVE:
         def _mutate(rec: ObjectiveRecord) -> bool:
-            rec.title = f"Title {tag}"
+            if "title" in fields:
+                rec.title = f"Title {tag}"
+            if "body" in fields:
+                rec.desired_outcome = f"Outcome {tag}"
             return True
 
         try:
@@ -1313,28 +1364,32 @@ def _try_real_store_versioned_write(
                 owner_agent_id="lead_bench",
                 change=_mutate,
                 expected_version=str(expected_version),
+                writer=ObjectiveWriter(team_id=TEAM_ID, writer=writer),
             )
-            return True, objective_version(updated_obj)
+            assert updated_obj is not None
+            return "succeeded", objective_version(updated_obj)
         except ChangeRefused as exc:
-            if exc.reason is ChangeRefusal.CHANGED_SINCE_READ:
-                return False, _read_real_store_version(stores, slot_info)
-            raise
+            outcome = _classify_change_refusal(exc, kind)
+            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
+            return outcome, next_ver
 
     if kind is ChangeRecordKind.HEARTBEAT_ITEM:
         try:
             updated_item = stores.hstore.update_item(
                 str(slot_info.store_handle),
-                title=f"HB {tag}",
+                title=f"HB {tag}" if "title" in fields else None,
+                instruction=f"Check {tag}" if "body" in fields else None,
                 expected_version=str(expected_version),
+                writer=HeartbeatWriter(team_id=TEAM_ID, writer=writer),
             )
             assert updated_item is not None
-            return True, heartbeat_item_version(updated_item)
+            return "succeeded", heartbeat_item_version(updated_item)
         except ChangeRefused as exc:
-            if exc.reason is ChangeRefusal.CHANGED_SINCE_READ:
-                return False, _read_real_store_version(stores, slot_info)
-            raise
+            outcome = _classify_change_refusal(exc, kind)
+            next_ver = _read_real_store_version(stores, slot_info) if outcome == "changed_since_read" else expected_version
+            return outcome, next_ver
 
-    return True, expected_version
+    raise RuntimeError(f"Unsupported structured store kind: {kind!r}")
 
 
 def _run_seeded_random_conflict_workload(
@@ -1345,20 +1400,21 @@ def _run_seeded_random_conflict_workload(
     seed: int,
     ops_per_person: int = 36,
 ) -> tuple[list[KindConflictCounts], list[PersonConflictCounts]]:
-    """Run a truly concurrent seeded workload across separate threads & connections (C10, C14).
+    """Run a truly concurrent seeded workload across separate threads & connections (C10, C14, F1).
 
     Three concurrent request workers per person (6 threads total, each opening its own DB
-    connection) contend on a shared 2-record pool per kind in the real stores. Each worker
-    tracks its own ``last_read_version`` per record and writes through the real store check
-    path, so ``changed_since_read`` counts ONLY real stale-version refusals caused by another
-    concurrent request updating the record in between (zero injected coin flips).
+    connection) contend on a shared 2-record pool per kind in the real stores. For the five
+    structured stores, each worker executes its version check, live-claim check, and
+    change-ledger check inside one atomic store transaction using its own verified request
+    writer so refused writes roll back cleanly and never bump stored versions.
     """
     requests_per_person = 3
     ops_per_worker = max(4, ops_per_person // requests_per_person)
-    now = BASE_NOW
+    now = datetime.now(timezone.utc)
     field_choices = (frozenset({"body"}), frozenset({"title"}), frozenset({"body", "title"}))
 
-    # Pre-seed real store records and ledger baseline for both people before spawning concurrent workers.
+    # Pre-seed real store records and file-ledger baseline BEFORE opening concurrent requests
+    # so every worker starts at the same clean baseline version and ledger position.
     stores = _open_real_store_bundle(settings)
     pools: dict[str, dict[ChangeRecordKind, list[_SeededPoolSlot]]] = {}
     req_ids_by_person: dict[str, list[str]] = {}
@@ -1366,28 +1422,27 @@ def _run_seeded_random_conflict_workload(
         for p_idx, person_id in enumerate(PEOPLE):
             req_ids = [f"rnd_{person_id}_r{r}_{seed}" for r in range(requests_per_person)]
             req_ids_by_person[person_id] = req_ids
-            pool = _seed_real_store_pool(stores, person_id=person_id, p_idx=p_idx, seed=seed)
+            pool = _seed_real_store_pool(stores, person_id=person_id, p_idx=p_idx, seed=seed, now=now)
             pools[person_id] = pool
-            seed_writer = work_writer(request_id=req_ids[0], person_id=person_id, checked=True)
+            person_writer = ChangeWriter(ChangeWriterKind.PERSON, person_id=person_id)
             _begin_write(conn, dialect)
+            for slot_info in pool[ChangeRecordKind.FILE]:
+                ref = RecordRef(kind=ChangeRecordKind.FILE, key=slot_info.rec_key)
+                create = PlannedChange(
+                    record=ref,
+                    change_type=ChangeType.CREATE,
+                    label=f"rnd/{slot_info.rec_key}",
+                    fields=frozenset({"body", "title"}),
+                    planned={"body": "init", "title": "init"},
+                    current_version="",
+                    coordination_key=slot_info.coord_key,
+                )
+                check_change(conn, dialect, team_id=TEAM_ID, writer=person_writer, change=create, now=now)
+                record_change(
+                    conn, dialect, team_id=TEAM_ID, writer=person_writer, change=create, version="v1", now=now
+                )
             for rid in req_ids:
                 open_request(conn, dialect, team_id=TEAM_ID, request_id=rid, person_id=person_id, now=now)
-            for kind, slots in pool.items():
-                for slot_info in slots:
-                    ref = RecordRef(kind=kind, key=slot_info.rec_key)
-                    create = PlannedChange(
-                        record=ref,
-                        change_type=ChangeType.CREATE,
-                        label=f"rnd/{slot_info.rec_key}",
-                        fields=frozenset({"body", "title"}),
-                        planned={"body": "init", "title": "init"},
-                        current_version="",
-                        coordination_key=slot_info.coord_key,
-                    )
-                    check_change(conn, dialect, team_id=TEAM_ID, writer=seed_writer, change=create, now=now)
-                    record_change(
-                        conn, dialect, team_id=TEAM_ID, writer=seed_writer, change=create, version="v1", now=now
-                    )
             conn.commit()
 
     stats_lock = threading.Lock()
@@ -1472,26 +1527,32 @@ def _run_seeded_random_conflict_workload(
                         conn.commit()
                     except Exception:
                         conn.rollback()
+                        LOGGER.warning(
+                            "Claim toggle rolled back during concurrent workload. "
+                            "event=benchmark_claim_toggle_error request_id=%s resource=%s",
+                            req_id,
+                            slot_info.res_key,
+                            exc_info=True,
+                        )
 
-                outcome = "succeeded"
-                # Layer 1: attempt real store write with this request's last_read_version.
-                # If another concurrent request wrote the record in between, the real store
-                # refuses it with changed_since_read and we refresh our local snapshot.
+                # Structured stores run optimistic version check + live-claim check + change-ledger
+                # check in one atomic transaction (F1). Files have no structured DB row and run
+                # check_change + record_change directly on conn.
                 if kind is not ChangeRecordKind.FILE:
                     ver_key = (kind, slot_info.slot)
-                    ok, updated_ver = _try_real_store_versioned_write(
+                    outcome, updated_ver = _try_real_store_checked_write(
                         stores,
                         slot_info,
                         expected_version=last_read_ver[ver_key],
+                        req_id=req_id,
+                        writer=writer,
+                        fields=fields,
                         tag=f"s{seed}-{person_id}-r{req_idx}-{step}",
-                        step=req_idx * ops_per_worker + step,
+                        now=now,
                     )
                     last_read_ver[ver_key] = updated_ver
-                    if not ok:
-                        outcome = "changed_since_read"
-
-                # Layers 2 & 3: real coordination claim check + change-ledger conflict check.
-                if outcome == "succeeded":
+                else:
+                    outcome = "succeeded"
                     planned = PlannedChange(
                         record=ref,
                         change_type=ChangeType.CHANGE,
@@ -1519,12 +1580,7 @@ def _run_seeded_random_conflict_workload(
                         if exc.review is not None:
                             save_review(conn, dialect, exc.review)
                         conn.commit()
-                        if exc.reason is ChangeRefusal.CHANGE_CONFLICT:
-                            outcome = "change_conflict"
-                        elif exc.reason is ChangeRefusal.NEEDS_PERSON_DECISION:
-                            outcome = "needs_person_decision"
-                        elif exc.reason is ChangeRefusal.RECORD_BUSY:
-                            outcome = "record_busy"
+                        outcome = _classify_change_refusal(exc, kind)
 
                 with stats_lock:
                     kind_stats[kind]["attempts"] += 1
@@ -1732,7 +1788,7 @@ def _run_lock_contention(
         subsystem=subsystem,
         workers=workers,
         ops_per_worker=ops_per_worker,
-        total_ops=len(latencies_ms),
+        total_ops=succeeded + refused_conflict + deadlocks + lock_timeouts + other_errors,
         succeeded=succeeded,
         refused_conflict=refused_conflict,
         deadlocks=deadlocks,

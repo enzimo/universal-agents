@@ -193,7 +193,8 @@ If a memory changes while one of your requests is working (from another of
 your chats, a scheduled job, you in Settings or, for team memory, a team
 member), that request is first shown what changed. It may then still change
 the parts the other change left alone, such as the tags; a change to the same
-part, or deleting the memory, it leaves to you and says so in its reply
+part, or deleting the memory, pauses for your decision on a **Change Review**
+card in **Settings → Inbox**
 ([Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
 
 ### Knowledge base
@@ -373,19 +374,20 @@ request in the same thread. Runs of one schedule still never overlap: a run
 that comes due while the previous one is still working is skipped.
 Each thread keeps its own conversation history and summaries. Saved team facts
 and your preferences remain available across your threads. Use it only for work that does not intentionally edit the same records as your
-other running requests. When two concurrent requests change the same knowledge
-page, memory fact, schedule, Objective, heartbeat item, or workspace file
-(via file tools), the second request is shown what changed before saving, and
-overlapping edits to the same fields pause for your decision in **Settings →
-Inbox** (a **Change Review** card where you can choose **Keep current** or
-**Use this change**, unless an operator turned these checks off with
-`agent.request_conflict_checks`;
+other running requests. When two concurrent requests change the same personal
+knowledge page, memory fact, schedule, Objective, heartbeat item, or workspace
+file (via file tools), the second request is shown what changed before saving,
+and overlapping edits to the same fields pause for your decision in
+**Settings → Inbox** (a **Change Review** card where you can choose **Keep
+current**, **Use this change**, or **Stop request**, unless an operator turned
+these checks off with `agent.request_conflict_checks`;
 [Separate requests changing the same record](configuration.md#separate-requests-changing-the-same-record)).
 If the record changes again while the review is open, **Use this change** is
 refused safely; unanswered reviews expire after 2 days and are withdrawn
 automatically if you send a new message in the thread or stop the request.
-Structured stores (knowledge pages, memory facts, schedules, Objectives, and
-heartbeat items) also reject stale-version writes (`changed_since_read`).
+Structured stores (personal and team knowledge pages, memory facts, schedules,
+Objectives, and heartbeat items) also reject changes decided from an older
+version of the record and respect live claims.
 Commands the agent runs in its shell or Python are not checked by the change
 ledger and see only a live-claims check. The switch
 never moves when you send, and slash commands keep their usual behavior.

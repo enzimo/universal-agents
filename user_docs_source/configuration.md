@@ -133,41 +133,55 @@ The system uses two different YAML configuration tracks plus env files.
 
 A person can have several requests running at once, for example in separate
 Web Chat threads. When something else changes a record while a request is
-working on it (today, one of the person's own knowledge pages, or a memory
-fact), the request's own change is not saved over it straight away. This
-applies to changes made by another request, a scheduled job (such as the
+working on it — one of the person's own knowledge pages, a memory fact, a
+schedule, an Objective, a heartbeat item, or a workspace file changed through
+the file tools — the request's own change is not saved over it straight away.
+This applies to changes made by another request, a scheduled job (such as the
 person's memory reviews), or the person in the app; for team memory, also
 another team member's. Instead, the agent is shown what changed: who changed
 which parts, and when, next to what it planned. It then decides:
 
 - If its change touches only parts the other change left alone, it saves
   again and the change goes through.
-- If both changes set the same part, or it wants to archive the page or
-  delete the fact, it doesn't choose for you. It leaves the record as it is
-  and tells you in its reply what changed and what it planned.
+- If both changes set the same part, or it wants to archive the page, delete
+  the record, or overwrite a file another request changed, it does not choose
+  for you. It leaves the record as it is and opens a **Change Review** card in
+  **Settings → Inbox** (announced once in the chat thread) where you can choose
+  **Keep current**, **Use this change**, or **Stop request**.
+
+If the record changes again while the review is open, **Use this change** is
+refused safely so you do not overwrite a newer edit. Unanswered reviews expire
+after 2 days and are withdrawn automatically if you send a new message in that
+thread or stop the request.
 
 A memory fact's parts are its text, tags, details (metadata), start time and
 expiry, so an agent may still add a tag to a fact whose text another request
-just changed. Creating a page or a fact is never held up this way.
+just changed. Creating a new page, fact, schedule, Objective, heartbeat item,
+or file is never held up this way.
 
 If the record changes again before the agent saves, it is shown that change
-too. After three such conflicts on one record within an hour, agents leave
-that record alone for the rest of the hour. A request that was stopped or has finished
-changes nothing, including a helper agent still working on it. The memory
-review that runs right after a conversation turn is not part of that request:
-it runs as one of your scheduled memory reviews. Changes made from a copy that is
-out of date ("changed since you read it") are always refused. Schedules,
-heartbeat items and Objectives have only that "changed since you read it"
-check. Files the agent writes with its file tools, and its shell or
-Python commands, are not checked. A file tool write replaces the whole file at
-once, so another request never reads a half-written file and two writes never
-mix, but the later write still replaces the earlier one.
+too. After three such conflicts on one record within an hour, agents pause and
+ask for your decision on that record for the rest of the hour. A request that
+was stopped or has finished changes nothing, including a helper agent still
+working on it. The memory review that runs right after a conversation turn is
+not part of that request: it runs as one of your scheduled memory reviews.
+
+Changes made to structured records (knowledge pages, including team pages,
+memory facts, schedules, Objectives, and heartbeat items) from a copy that is
+out of date ("changed since you read it") are always refused, and live
+coordination claims stop another request from editing a record while a claim
+is active. Team knowledge pages are governed by contribution review rather than
+the change ledger, while still enforcing out-of-date version checks and live
+claims. A file tool write replaces the whole file atomically and participates
+in the change ledger and live-claims checks, though files do not carry a
+separate version check. Commands the agent runs in its shell or Python are not
+checked by the change ledger and see only a live-claims check before running.
 
 `agent.request_conflict_checks` (default `true`) turns the checks between
 requests on or off. With `false`, the later change is saved over the earlier
-one without the agent being shown what changed, as before this check existed, and the Status page shows a note while it is
-off. Agents cannot change this setting. Turning it on again counts only
-changes made from then on.
+one without the agent being shown what changed or opening a Change Review card,
+and the Status page shows a note while it is off. Agents cannot change this
+setting. Turning it on again counts only changes made from then on.
 
 ## File Roles
 

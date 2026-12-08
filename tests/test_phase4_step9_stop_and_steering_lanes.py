@@ -405,6 +405,81 @@ async def test_c03_duplicate_task_stop_compensating_send_marks_notified_and_prev
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("branch", ["stopped_tasks", "is_terminal"])
+async def test_f3_duplicate_task_stop_compensating_send_clears_awaiting_custody_and_unconfirmed_reply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    branch: str,
+) -> None:
+    """F3: when a duplicate/terminal task.stop compensating send succeeds for a task whose
+    local TaskInfo still had awaiting_custody=True, clear_unconfirmed_stop_reply is called,
+    awaiting_custody is cleared, and the task archives cleanly so a late custody.confirmed
+    cannot emit a duplicate cancelled reply."""
+    control_runtime.register_protocol1_stop_executor_hook()
+    task_id = f"task_f3_await_{branch}"
+    agent, tm, custody_repo, _db_path = _make_confirmed_p1_agent(
+        tmp_path, db_name=f"f3_{branch}.db", task_id=task_id
+    )
+    assert tm.cancel_task(task_id, "Stopped while unconfirmed.", NOW.isoformat(), requester_notified=False)
+    info = tm.get_task_info(task_id)
+    assert info is not None
+    info.awaiting_custody = True
+
+    cleared_unconfirmed: list[str] = []
+    agent._protocol1_custody_coordinator = SimpleNamespace(
+        clear_unconfirmed_stop_reply=lambda tid: cleared_unconfirmed.append(tid)
+    )
+
+    async def _fake_compensating_send(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(
+        "custom_agents.protocol1_control_work.send_compensating_cancelled_result",
+        _fake_compensating_send,
+    )
+
+    ctrl = Protocol1ControlCoordinator(
+        agent_id=agent.id,
+        logger=logging.getLogger(__name__),
+    )
+    if branch == "stopped_tasks":
+        ctrl.record_task_stopped(task_id, response_sent=False)
+
+    decoded = DecodedTaskStop(
+        task_id=task_id,
+        stop_id=f"stop_f3_{branch}",
+        reason="Stopped by requester.",
+        cascade_to_subtasks=False,
+        sender_agent_id=None,
+        sender_runtime="team_services",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=NOW + timedelta(minutes=10),
+    )
+    verified: Any = SimpleNamespace(
+        frame=SimpleNamespace(
+            message_id=f"msg_stop_f3_{branch}",
+            issuer=SimpleNamespace(agent=None, runtime="team_services"),
+        ),
+        certificate=SimpleNamespace(roles=("team_services",)),
+        session=None,
+        authority=None,
+    )
+    outcome = await ctrl.handle_task_stop(
+        decoded,
+        verified,
+        agent=agent,
+        team_custody_repo=custody_repo,
+        team_id=TEAM_ID,
+    )
+    assert outcome == ("already_stopped" if branch == "stopped_tasks" else "already_terminal")
+    assert cleared_unconfirmed == [task_id]
+    assert tm.get_task_info(task_id) is None
+    archived = tm.get_task_from_db(task_id)
+    assert archived is not None and archived["status"] == ProgressState.CANCELLED.value
+
+
+@pytest.mark.asyncio
 async def test_c07_no_reply_stop_of_running_confirmed_turn_archives_and_sweep_sends_zero_replies(
     tmp_path: Path,
 ) -> None:
