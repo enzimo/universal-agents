@@ -170,6 +170,7 @@ from custom_transport.protocol1.durable_outbox import (
     PublishAttemptResult,
     jetstream_for_host,
 )
+from custom_transport.nats_pull import delivery_count
 from custom_transport.protocol1.durable_receiver import (
     DeliveryRefused,
     DurableConsumerSpec,
@@ -2688,7 +2689,11 @@ class AgentProtocol1WorkBridge:
                 )
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "wait.ended":
-            decoded_wait = decode_wait_ended(delivery.verified)
+            decoded_wait = decode_wait_ended(
+                delivery.verified,
+                delivery_attempt=delivery_count(delivery.message),
+                stored_at=delivery.stored_at,
+            )
             if self._on_wait_ended is not None:
                 wait_handler = self._on_wait_ended
                 return await self._invoke_on_agent_loop(

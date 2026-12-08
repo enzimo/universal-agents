@@ -31,11 +31,15 @@ from custom_agents.shared_work_runtime import (
     SHARED_WORK_WAIT_KIND,
     find_started_shared_work_wait,
     format_wait_ended_tool_result,
-    shared_work_wait_call_id,
+    wait_ended_already_recorded,
     wait_target_summary,
 )
 from custom_agents.shared_work_text import sanitize_shared_work_reply
 from custom_agents.task_authority import resolve_active_root_task_authority
+from custom_agents.task_human_interaction_blockers import (
+    get_human_interaction_blocker,
+    is_shared_work_wait_blocker,
+)
 from custom_tools.provider_contract import ToolProvider
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from id_generation import new_id
@@ -70,14 +74,46 @@ def _wait_interrupt_reason(
 
 
 def _extract_tool_use_and_call_id(agent: Any, tool_context: Optional[ToolContext]) -> tuple[str, str]:
+    """Stable call id (step tracking_id + block position + toolUseId) via ``step_tool_call_id`` (C38)."""
+
     if tool_context is None:
         return "", ""
     tool_use = getattr(tool_context, "tool_use", None)
     tool_use_id = str(tool_use.get("toolUseId") or "").strip() if isinstance(tool_use, Mapping) else ""
     if not tool_use_id:
         return "", ""
-    step_id = str(getattr(agent, "_active_model_step_tracking_id", "") or "").strip()
-    return tool_use_id, shared_work_wait_call_id(tool_use_id, step_id)
+    from custom_agents.access_runtime import step_tool_call_id
+
+    resolved = step_tool_call_id(
+        agent,
+        getattr(tool_context, "agent", None),
+        tool_use_id,
+        tool_name="shared_work",
+        tool_use=tool_use,
+        invocation_state=getattr(tool_context, "invocation_state", None),
+    )
+    return tool_use_id, (resolved or tool_use_id)
+
+
+def _strands_has_wait_interrupt_response(tool_context: Optional[ToolContext], wait_id: str) -> bool:
+    """True if Strands' live ``_interrupt_state`` holds an interrupt response for ``wait_id`` (C38)."""
+
+    if tool_context is None or not wait_id:
+        return False
+    strands_agent = getattr(tool_context, "agent", None)
+    state = getattr(strands_agent, "_interrupt_state", None)
+    interrupts = getattr(state, "interrupts", None)
+    if not isinstance(interrupts, Mapping):
+        return False
+    for interrupt in interrupts.values():
+        if getattr(interrupt, "name", None) != SHARED_WORK_WAIT_KIND:
+            continue
+        if getattr(interrupt, "response", None) is None:
+            continue
+        reason = getattr(interrupt, "reason", None)
+        if isinstance(reason, Mapping) and str(reason.get("wait_id") or "") == wait_id:
+            return True
+    return False
 
 
 async def call_shared_work_service(
@@ -91,18 +127,13 @@ async def call_shared_work_service(
 
     kind = f"shared_work.{action}"
     authority = resolve_active_root_task_authority(agent)
-    client = getattr(agent, "_shared_work_client", None)
     attempts = _MAX_WRITE_ATTEMPTS if action in _WRITE_ACTIONS else 1
     last_error: Optional[Exception] = None
     last_reply: Optional[dict[str, Any]] = None
 
     for attempt in range(attempts):
         try:
-            if callable(client):
-                raw = client(kind, dict(body), authority=authority)
-                reply = await raw if asyncio.iscoroutine(raw) else raw
-            else:
-                reply = await ask_team(agent, kind, body, authority=authority, timeout=timeout)
+            reply = await ask_team(agent, kind, body, authority=authority, timeout=timeout)
             reply_dict = (
                 dict(reply) if isinstance(reply, Mapping) else {"outcome": "runtime_error", "message": "Invalid reply."}
             )
@@ -161,12 +192,23 @@ async def _maybe_resume_existing_wait(
     ops_runtime = getattr(manager, "operations_runtime", None)
     if ops_runtime is not None and hasattr(ops_runtime, "run"):
         task_info = await ops_runtime.run(manager.get_task_info, task_id)
+        current_blocker = await ops_runtime.run(get_human_interaction_blocker, manager, task_id)
     else:
         task_info = manager.get_task_info(task_id)
+        current_blocker = get_human_interaction_blocker(manager, task_id)
     started = find_started_shared_work_wait(task_info, call_id)
     if started is None:
         return None
     wait_id = str(started.get("wait_id") or "")
+    # C38 second guard: only take the replay branch if Strands carries a live interrupt response
+    # for this wait, OR this wait is still active/unended (never reuse an already-ended wait
+    # from a previous step even if toolUseId collided).
+    has_live_response = _strands_has_wait_interrupt_response(tool_context, wait_id)
+    still_active = (not wait_ended_already_recorded(task_info, wait_id)) or is_shared_work_wait_blocker(
+        current_blocker, wait_id
+    )
+    if not (has_live_response or still_active):
+        return None
     target_raw = started.get("on")
     target = target_raw if isinstance(target_raw, Mapping) else {}
     response = tool_context.interrupt(
@@ -294,18 +336,6 @@ async def shared_work(
 
         reply = await call_shared_work_service(agent, action=act, body=body)
         if act == "wait" and reply.get("outcome") == "ok":
-            pause_hook = getattr(agent, "_pause_for_shared_work_wait", None)
-            if callable(pause_hook):
-                paused = pause_hook(
-                    task_id=task_id,
-                    wait_reply=reply,
-                    target=body["on"],
-                    tool_context=tool_context,
-                )
-                if asyncio.iscoroutine(paused):
-                    paused = await paused
-                if isinstance(paused, Mapping):
-                    return json.dumps(dict(paused), default=str)
             if tool_context is not None and callable(getattr(tool_context, "interrupt", None)):
                 tool_use_id, call_id = _extract_tool_use_and_call_id(agent, tool_context)
                 wait_id = str(reply.get("wait_id") or "")

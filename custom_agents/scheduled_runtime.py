@@ -2337,7 +2337,7 @@ async def _idle_sleep_seconds(agent: Any, can_claim_scheduled_work: bool, *, par
     next_timed_wait = await seconds_until_next_resume(agent)
     if next_timed_wait is not None:
         sleep_seconds = min(sleep_seconds, next_timed_wait)
-    next_shared_work_wait = seconds_until_next_shared_work_fallback(agent)
+    next_shared_work_wait = await seconds_until_next_shared_work_fallback(agent)
     if next_shared_work_wait is not None:
         sleep_seconds = min(sleep_seconds, next_shared_work_wait)
     next_terminalization = await seconds_until_next_terminalization_retry(agent)

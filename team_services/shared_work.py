@@ -2154,8 +2154,8 @@ class SharedWorkOperations:
             self._signal_wake()
         return stats
 
-    def on_task_wait_ended(self, *, task_id: str) -> dict[str, int]:
-        """Cancel waits (and any un-delivered grants) when a task stops, ends, moves, or is handed back (C02)."""
+    def on_task_wait_ended(self, *, task_id: str, task_ended: bool = False) -> dict[str, int]:
+        """Cancel waits (and grants when task ended or unpublished) on custody transition (C02, C39)."""
 
         now = _utc(self._clock())
         with self._repository.connect() as conn:
@@ -2166,6 +2166,7 @@ class SharedWorkOperations:
                 team_id=self._team_id,
                 task_id=task_id,
                 now=now,
+                release_published_grants=task_ended,
             )
             conn.commit()
         if stats.get("grants_made"):

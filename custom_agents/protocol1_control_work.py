@@ -302,6 +302,8 @@ class DecodedWaitEnded:
     sender_runtime: str
     sender_is_team_services: bool
     expires_at_frame: datetime
+    delivery_attempt: int = 1
+    stored_at: Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -611,7 +613,12 @@ def verify_ledger_fact_sender_and_audience(
         )
 
 
-def decode_wait_ended(verified: VerifiedFrame) -> DecodedWaitEnded:
+def decode_wait_ended(
+    verified: VerifiedFrame,
+    *,
+    delivery_attempt: int = 1,
+    stored_at: Optional[datetime] = None,
+) -> DecodedWaitEnded:
     """Decode and schema-validate a verified protocol 1 ``wait.ended`` frame (A3, CP9)."""
 
     raw_body = verified.raw.get("body")
@@ -640,6 +647,8 @@ def decode_wait_ended(verified: VerifiedFrame) -> DecodedWaitEnded:
         sender_runtime=sender_runtime,
         sender_is_team_services=sender_is_team_services,
         expires_at_frame=_utc(parse_timestamp(verified.frame.expires_at)),
+        delivery_attempt=max(1, int(delivery_attempt or 1)),
+        stored_at=_utc(stored_at) if stored_at is not None else None,
     )
 
 
@@ -2657,6 +2666,8 @@ class Protocol1ControlCoordinator:
             task_id=decoded.task_id,
             ended=decoded.ended,
             frame_expires_at=decoded.expires_at_frame,
+            delivery_attempt=decoded.delivery_attempt,
+            stored_at=decoded.stored_at,
         )
 
 
