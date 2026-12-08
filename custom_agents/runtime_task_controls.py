@@ -268,12 +268,11 @@ async def apply_task_control(
         response.success = False
         response.message = "This task is no longer available. Refresh the task list."
         return
-    to_cancel = selected[:TASK_PURGE_MAX]
-    # Authorize every selected root before cancelling any so a mid-purge refusal
-    # cannot discard cancellation receipts already applied to earlier roots (C16).
-    for root in to_cancel:
+    # Authorize every selected root before cancelling any so a refusal partway
+    # through cannot drop cancellation receipts already earned.
+    for root in selected:
         _authorize_removal(root, command, person=person)
-    for root in to_cancel:
+    for root in selected:
         if len(response.cancellation_receipts) >= TASK_PURGE_MAX:
             break
         if (

@@ -72,6 +72,19 @@ every poll. A full TeamLead queue can still prevent review admission. Use
 **Settings → Tasks** to inspect and remove stale queued work; preserve valid work
 and repair the schedule blocker. Increasing the task limit does not fix that blocker.
 
+## Fixed-message reminders and schedule-kind defaults
+
+Not every scheduled job needs a model turn. When a schedule only needs to send
+fixed reminder text on a cadence (for example, a weekly standup prompt or daily
+check-in), create it with `action_type="fixed_message"` and `fixed_message_text`.
+The scheduler delivers the reminder directly to the person without waking any
+agent model or consuming token budget.
+
+For recurring work that does run a specialist, administrators can configure
+team-wide **schedule-kind defaults** (`schedule_kind`) mapping each recurring
+work category to its default specialist type so new schedules pick the right
+worker consistently.
+
 ## Give a scheduled worker its access
 
 A scheduled job a worker runs for a person holds its own access ("access

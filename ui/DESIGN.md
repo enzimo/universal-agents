@@ -882,7 +882,17 @@ that leads to it (owner's request 2026-10-12).
   one shows as current, not queued.
   When a task waits, show its reason as **Waiting on:** followed by the reason
   text. Do not add a request ID or claim that a request waits in the Inbox
-  merely because the task is waiting.
+  merely because the task is waiting. When a request holds a live coordination
+  claim (`shared_work`), show its active claim summary on the task row; when a
+  second request pauses behind another request's claim, show **Waiting for
+  another request** with the claimed resource label (and release/expiry updates
+  on refresh).
+- **Schedules** (in Settings → **Tasks** / schedule management views) show each
+  schedule's delivery kind: plain text reminders created with
+  `action_type="fixed_message"` display a **Reminder** badge (and a toggle when
+  creating/editing) noting that they send fixed text directly without starting a
+  model turn, while team-wide `schedule_kind` defaults show administrators which
+  specialist type handles each recurring work category by default.
   Limit description previews to 280 characters and waiting/activity previews to
   240 characters, with at most three visible lines per long preview. Offer a
   keyboard-accessible disclosure for the full received text. Keep expanded text
@@ -1207,6 +1217,23 @@ that leads to it (owner's request 2026-10-12).
 - Chat announcements and the Web Chat card lead with the change's one-line
   summary instead of the title (see Access Requests in Chat Channels); the
   Inbox card keeps the title and the full list.
+
+### Change Review Cards
+
+- When two concurrent requests try to change the same fields on a knowledge
+  page, memory fact, schedule, Objective, heartbeat item, or workspace file,
+  the waiting agent opens a **Change Review** card in Settings → **Inbox**
+  (and announces it once in the chat thread) via `ask_about_change`.
+- The card uses the shared compact Inbox card layout and shows the record
+  name, **Current value** (what changed outside this request), **Planned
+  change** (what this request wants to save), and the agent's short question.
+- Decision buttons are bound to server choice keys: **Keep current**, **Use
+  this change** (applied once against the recorded digest and refused with a
+  plain-language conflict notice if the record or values changed again while
+  the review was open), and **Cancel both / Let the agent skip**.
+- Open change review cards expire automatically after **2 days** and withdraw
+  automatically if the person sends a new message in that thread or stops the
+  waiting task.
 
 ### Decisions, Links, and Notices
 

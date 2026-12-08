@@ -815,7 +815,7 @@ async def _start_heartbeat_run(
             agent_id=agent.id, claim_token=claim_token,
         )
     if not item.target_agent_type:
-        # C15/B8: A crash-retry pass of the same launcher tick derives the exact same
+        # A crash-retry pass of the same launcher tick derives the exact same
         # deterministic task_id. Return early before mutating item run state so an
         # in-flight first run is never marked failed or restarted.
         existing_task = await agent.task_manager.operations_runtime.run(

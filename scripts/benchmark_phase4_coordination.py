@@ -1851,7 +1851,7 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
         "# Phase 4 Step 9: Multi-Lead-Turn & Coordination Telemetry Report",
         "",
         f"- **Generated (UTC):** `{data.generated_at_utc}`",
-        f"- **Deterministic seed:** `{data.seed}`",
+        f"- **Seed:** `{data.seed}` (fixes each worker's operation order; thread interleaving and observed counts vary per run)",
         f"- **Backends measured:** {', '.join(b.backend for b in data.backends)}",
         "- **Protocol label status:** `1.0-pre` (unchanged; zero edits under `contracts/messages/v1/`, `custom_messages/wire/`, or `storage/protocol1_replay_ledger.py`; Decision 26 requires explicit owner sign-off).",
         "",
@@ -1938,7 +1938,9 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
         lines.extend(
             [
                 "",
-                "### 3B. Seeded Random Concurrent Workload Rates by Record Kind",
+                "### 3B. Concurrent Workload Rates by Record Kind",
+                "",
+                "_Each worker's operation order is fixed by the seed above; thread interleaving and refusal counts vary across runs and backends._",
                 "",
                 "| Record Kind | Attempts | Succeeded | `change_conflict` | `needs_person_decision` | `changed_since_read` | `record_busy` | Conflict Rate |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -1956,7 +1958,7 @@ def render_markdown_report(data: BenchmarkReportData) -> str:
         lines.extend(
             [
                 "",
-                "### 3C. Seeded Random Workload by Person",
+                "### 3C. Concurrent Workload by Person",
                 "",
                 "| Person | Attempts | Succeeded | `change_conflict` | `needs_person_decision` | `changed_since_read` | `record_busy` |",
                 "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",

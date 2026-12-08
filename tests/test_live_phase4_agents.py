@@ -110,6 +110,8 @@ from custom_messages.enums import (
 from custom_messages.wire.kinds import KINDS, STATE_RECORDS
 from custom_tools.runtime_context import current_task_work, task_work
 from custom_transport.protocol1.blobs import BlobOwner, put_blob
+from custom_transport.protocol1.live import LiveHost, utc_now
+from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
 from runtime_hosting.agent_execution import AgentExecutionLanes
 from storage.access_repository import AccessRepository
 from storage.change_cases import ChangeCaseStore
@@ -128,14 +130,18 @@ from storage.pinned_memory_repository import (
     pinned_memory_record_digest,
 )
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.team_custody_repository import NewTaskCustodyRequest
 from team_services.decisions_ahead import serialize_decisions_ahead, validate_decisions_ahead
 from tests.access_workflow_support import BINARY as CEDAR_BINARY
 from tests.test_live_delegation_custody import (
     ALICE_ID,
     ALICE_REF,
     LEAD_AGENT_ID,
+    POOL_TYPE,
     WORKER1_AGENT_ID,
+    _issue_live_trust,
+    _run_in_stack,
+    _seed_people,
     _wait_until,
 )
 from tests.test_live_message_contract import (
@@ -149,6 +155,13 @@ from tests.test_live_phase4_step4_mediation_and_access import (
     _phase4_step4_live_env,
     _seed_root_and_subtask_custody,
 )
+from tests.test_live_step7b_stops_handbacks import (
+    _MutableClock,
+    _provision_step7b_topology,
+    _start_step7b_team_services,
+    _write_live_host_record,
+)
+from tests.wire_tap_support import SecretWireTap
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 pytestmark = [pytest.mark.live, pytest.mark.integration]
@@ -223,26 +236,53 @@ def test_live_phase4_133_kind_registry_ledger_effects_and_prompt_fencing() -> No
 
     none_count = 0
     non_none_count = 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sample_body = {
+        "task_id": "task_reg_check",
+        "subtask_id": "sub_reg_check",
+        "parent_task_id": "root_reg_check",
+        "question_id": "q_reg_check",
+        "request_id": "req_reg_check",
+        "report_id": "rep_reg_check",
+        "form_id": "form_reg_check",
+        "setup_id": "setup_reg_check",
+        "claim_id": "cl_reg_check",
+        "wait_id": "w_reg_check",
+        "steering_id": "st_reg_check",
+        "account_id": "acc_reg_check",
+        "case_id": "case_reg_check",
+        "fact_type": "note",
+        "summary": "registry check",
+        "state": "open",
+        "question": "Which quarter?",
+        "answer": {"form": "text", "text": "Q4"},
+        "outcome": {"state": "completed", "answer": {"form": "text", "text": "done"}},
+        "holder": WORKER1_AGENT_ID,
+        "worker_id": WORKER1_AGENT_ID,
+        "reason": "registry verification",
+        "status": "ok",
+        "custody_token": 1,
+        "sequence": 1,
+        "intent_version": 1,
+        "message": "check",
+        "fact": {"kind": "note", "summary": "registry check"},
+        "choice": "approve",
+        "decision": "granted",
+        "kind": "task.result",
+        "text": "registry check",
+        "held_at": now_iso,
+    }
     for kind_name, reg_entry in sorted(reg_kinds.items()):
         spec = KINDS[kind_name]
         assert spec.ledger == reg_entry["ledger"], f"Ledger effect drift for {kind_name}"
         changes = build_ledger_effect_changes(
             kind_name,
-            {
-                "task_id": "task_reg_check",
-                "subtask_id": "sub_reg_check",
-                "question_id": "q_reg_check",
-                "request_id": "req_reg_check",
-                "report_id": "rep_reg_check",
-                "fact_type": "note",
-                "summary": "registry check",
-                "state": "open",
-            },
+            sample_body,
             event_id=f"evt_{kind_name}",
             task_id="task_reg_check",
             root_task_id="root_reg_check",
             person_ref=ALICE_REF,
-            now=datetime.now(timezone.utc).isoformat(),
+            now=now_iso,
             sender_agent_id=WORKER1_AGENT_ID,
         )
         if spec.ledger == LEDGER_EFFECT_NONE:
@@ -250,7 +290,20 @@ def test_live_phase4_133_kind_registry_ledger_effects_and_prompt_fencing() -> No
             assert not changes.events and not changes.label_allocations and not changes.wait_upserts
         else:
             non_none_count += 1
-            assert changes is not None
+            has_concrete_effect = bool(
+                changes.events
+                or changes.label_allocations
+                or changes.label_updates
+                or changes.wait_upserts
+                or changes.wait_closes
+                or changes.task_upserts
+                or changes.intent_updates
+            )
+            assert has_concrete_effect, f"Kind {kind_name} ({spec.ledger}) emitted empty WorkLedgerChanges"
+            if changes.events:
+                assert any(evt.effect == spec.ledger for evt in changes.events), (
+                    f"Kind {kind_name} events {[e.effect for e in changes.events]} did not record {spec.ledger!r}"
+                )
     assert none_count == 108 and non_none_count == 25
 
     # Verified sender immutability + strict fencing of injected prompt headers.
@@ -420,29 +473,49 @@ def test_live_phase4_label_crash_matrix_compaction_and_handback(tmp_path: Path) 
 async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
     isolated_broker: Any,  # noqa: F811
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """§15 Mediation & Access on real operator-mode NATS >= 2.15.3 + real Cedar binary:
-    1. Wire-tap across ``ua1.>`` proves zero broker/host secret canaries ever traverse
-       NATS frames or reach model prompts during pass-by-reference blob forwarding.
+    1. Plants real secret canaries in process env (OPENAI_API_KEY, SECURE_TOOL_BROKER_TOKEN)
+       and gateway-only PII identifiers in GatewayContext (chat_id, sender_id, thread_id).
+       Wildcard ``>`` SecretWireTap (capturing ``ua.v1.>``, ``$O.`` blob chunks, ``$KV.``
+       state records, and ``_INBOX.``) scans raw, URL-encoded, base64, and decoded JSON
+       strings and proves zero leaks on the wire and zero leaks in rendered prompts.
     2. Real Cedar binary (``target/debug/ua-cedar-authorizer``) evaluates automatic
        lead hand-down (0 model turns, 0 Inbox reviews), task-scoped isolation, and
        immediate block enforcement.
     """
 
     assert CEDAR_BINARY.exists(), f"Real Cedar binary missing at {CEDAR_BINARY}"
-    secret_canaries = ("sk-live-canary-9876543210", "Bearer secret-canary-token-xyz")
-    captured_wire_payloads: list[bytes] = []
+
+    # Plant real secret & gateway-only PII canaries where credentials and channel ids actually live.
+    model_key_canary = "sk-live-canary-9876543210"
+    broker_token_canary = "Bearer secret-canary-token-xyz"
+    gw_phone_canary = "+15550199421"
+    gw_chat_canary = "chat-secret-998877"
+    gw_email_canary = "alice.private.canary@example.invalid"
+    monkeypatch.setenv("OPENAI_API_KEY", model_key_canary)
+    monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", broker_token_canary)
+
+    planted = (model_key_canary, broker_token_canary, gw_phone_canary, gw_chat_canary, gw_email_canary)
+
+    # Falsifiability self-check: prove SecretWireTap catches raw, URL-encoded, and base64 leaks.
+    import base64
+    from urllib.parse import quote as url_quote
+
+    probe_tap = SecretWireTap(planted_identifiers=planted)
+    probe_tap.record("test.raw", f'{{"k": "{model_key_canary}"}}'.encode("utf-8"))
+    probe_tap.record("test.url", url_quote(gw_phone_canary, safe="").encode("utf-8"))
+    probe_tap.record("test.b64", base64.b64encode(broker_token_canary.encode("utf-8")))
+    assert len(probe_tap.leaks) >= 3
+
+    wire_tap = SecretWireTap(planted_identifiers=planted)
 
     async with _phase4_step4_live_env(isolated_broker, tmp_path, tag="p4_accept_cedar") as env:
-        # Attach a live wire-tap subscriber on the real operator-mode NATS broker.
+        # Attach wildcard `>` wire tap capturing EVERY subject (ua.v1.>, $O.UA1_BLOBS, $KV., _INBOX.).
         async with AsyncExitStack() as tap_stack:
             tap_client = await connect(tap_stack, isolated_broker, "admin")
-
-            async def _on_wire(msg: Any) -> None:
-                captured_wire_payloads.append(bytes(msg.data))
-
-            tap_sub = await tap_client.nc.subscribe("ua.v1.>", cb=_on_wire)
-            await tap_client.nc.flush()
+            tap_sub = await wire_tap.attach(tap_client.nc, subject=">")
 
             root_id = "root_accept_tap_1"
             sub_id = "sub_accept_tap_1"
@@ -457,6 +530,29 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
                 request_id=req_id,
                 decisions_ahead_json=decisions_ahead_json,
             )
+
+            # Build a real prompt context from a GatewayContext holding gateway-only channel/sender PII
+            # and verify NONE of those planted PII/secret canaries enter the rendered model prompt.
+            gw_meta = MessageMeta(
+                gateway_context=GatewayContext(
+                    canonical_user_id=ALICE_ID,
+                    user_display_name="Alice",
+                    delivery_mode="interactive",
+                    source_chat_id=gw_chat_canary,
+                    source_sender_id=gw_phone_canary,
+                    source_thread_id=gw_email_canary,
+                )
+            )
+            rendered_prompt = render_current_request_context(
+                Task(
+                    task_id=root_id,
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="Prepare quarterly summary report.",
+                ),
+                gw_meta,
+                verified_sender_line="Sender: Alice (verified person)",
+            )
+            assert wire_tap.scan_text("lead_prompt", rendered_prompt) == []
 
             # Worker uploads a clean pass-by-reference artifact to real OBJ_UA1_BLOBS and publishes task.result.
             blob_put = await put_blob(
@@ -496,14 +592,15 @@ async def test_live_phase4_wire_tap_zero_secrets_and_real_cedar_access_on_nats(
                 timeout=10.0,
                 message="gateway forwarded root task.result",
             )
+            await tap_client.nc.flush()
             assert "Summary ready for person" in str(env.gateway_envelopes[0].msg_content.answer)
             assert env.lead_facts[0].fact_type == "decision_ahead_used"
             assert env.lead_model_turns == []
-            assert len(captured_wire_payloads) > 0
-            for raw in captured_wire_payloads:
-                text = raw.decode("utf-8", errors="ignore")
-                for canary in secret_canaries:
-                    assert canary not in text, f"Secret canary {canary!r} leaked onto NATS wire!"
+            # Verify wildcard wire tap actually observed BOTH ua.v1.> frames AND $O. blob chunks with zero leaks.
+            subjects_seen = {frame.subject for frame in wire_tap.captured}
+            assert any(s.startswith("ua.v1.") for s in subjects_seen), f"No ua.v1. frames tapped: {subjects_seen}"
+            assert any(s.startswith("$O.") for s in subjects_seen), f"No $O. blob chunks tapped: {subjects_seen}"
+            assert wire_tap.leaks == [], f"Secret/PII wire leaks detected: {wire_tap.leaks}"
             await tap_sub.unsubscribe()
 
     # Real Cedar binary evaluation: automatic hand-down (0 model turns, 0 Inbox reviews) + live block refusal.
@@ -580,18 +677,22 @@ async def test_live_phase4_7day_cutoff_expired_host_no_move_and_custody_window_h
     isolated_broker: Any,  # noqa: F811
     tmp_path: Path,
 ) -> None:
-    """§15 Cut-off work (11A.10 & 11A.14):
-    - Expired UA1_HOSTS liveness record (30s TTL elapsed) moves NO agent.
-    - Intermittent 5-day custody window allows outward actions through day 4, holds
-      outward tools once day 5 / day 7 passes while still permitting local-only tools.
-    - Connected host whose custody window lapsed holds after reconnect until refreshed.
-    - Non-holder / former-holder task.result after custody move is refused as normal completion (A5).
+    """§15 Cut-off work (11A.10 & 11A.14) on real operator-mode NATS >= 2.15.3 + live TeamCustodyService:
+    - Writes a real signed ``UA1_HOSTS`` host record for the worker host at t0 (30s TTL).
+    - Advances the live clock past the 30s TTL (+60s) and runs real
+      ``TeamCustodyService.sweep_dead_holder_stop_requested`` -> expired host record moves NO task.
+    - For an intermittent 5-day custody window with ``stop_requested`` set, sweeping at day 4
+      keeps the holder untouched (window still open); sweeping at day 7 closes it after the
+      5-day custody window elapsed, while an unstopped task still never moves automatically.
+    - Verifies outward tool hold vs local tool allowance after custody window expiry and A5
+      non-holder ``task.result`` refusal.
     """
 
     assert STATE_RECORDS["host"].bucket == "UA1_HOSTS"
     assert STATE_RECORDS["host"].ttl_seconds == 30
 
-    t0 = datetime(2026, 12, 8, 6, 0, 0, tzinfo=timezone.utc)
+    t0 = utc_now()
+    clock = _MutableClock(t0)
     day4 = t0 + timedelta(days=4)
     day5 = t0 + timedelta(days=5)
     day7 = t0 + timedelta(days=7)
@@ -609,7 +710,6 @@ async def test_live_phase4_7day_cutoff_expired_host_no_move_and_custody_window_h
     connected_window = {"renewed_by": "host_record", "seconds": 900}
     assert is_custody_window_expired(connected_window, now=t0 + timedelta(minutes=10), last_host_record_at=t0) is False
     assert is_custody_window_expired(connected_window, now=day7, last_host_record_at=t0) is True
-    # Once a fresh UA1_HOSTS record arrives on reconnect, the connected window recovers.
     assert is_custody_window_expired(connected_window, now=day7 + timedelta(seconds=5), last_host_record_at=day7) is False
 
     # Outward tools are held when the custody window expires; local workspace/ledger tools remain allowed.
@@ -618,61 +718,137 @@ async def test_live_phase4_7day_cutoff_expired_host_no_move_and_custody_window_h
     assert is_custody_window_held_tool(catalog_agent, "file_read", {}) is False
     assert is_custody_window_held_tool(catalog_agent, "inspect_work_ledger", {}) is False
 
-    # Verify in TeamCustodyRepository that an expired host record (30s TTL elapsed, or even +7d)
-    # moves NO task automatically, and a non-holder task.result is refused (A5).
-    with _acceptance_storage(tmp_path, "cutoff_custody.db") as (settings, _backend):
-        repo = TeamCustodyRepository(settings)
-        repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_cutoff_7d",
-                root_task_id="root_cutoff_7d",
-                parent_task_id="root_cutoff_7d",
-                request_id="req_cutoff_7d",
-                task_number=1,
-                origin="delegation",
-                requester_id=LEAD_AGENT_ID,
-                requester_target="agent",
-                target_kind="pool",
-                target_id="researcher",
-                dispatch_message_id="msg_cutoff_1",
-                authority_token=None,
-                person_ref=ALICE_REF,
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=day7 + timedelta(hours=1),
-                now=t0,
+    # Live operator-mode NATS + real UA1_HOSTS record expiry + real TeamCustodyService sweeper.
+    trust_env = _issue_live_trust(tmp_path, clock.now)
+    with _acceptance_storage(tmp_path, "cutoff_custody.db") as (storage, _backend):
+        access_repo = _seed_people(storage, clock.now)
+        async with AsyncExitStack() as stack:
+            admin = await connect(stack, isolated_broker, "admin")
+            services_conn = await connect(stack, isolated_broker, "services")
+            worker_conn = await connect(stack, isolated_broker, "worker")
+            await _provision_step7b_topology(
+                admin,
+                agents=(LEAD_AGENT_ID, WORKER1_AGENT_ID),
+                pools=(POOL_TYPE,),
+                with_state_buckets=True,
             )
-        )
-        claimed = repo.process_claim(
-            team_id=TEAM,
-            task_id="task_cutoff_7d",
-            claimant_agent_id=WORKER1_AGENT_ID,
-            claimant_runtime_id="worker_laptop_1",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window=intermittent_window,
-            now=t0,
-        )
-        assert claimed.decision == "confirmed"
-        assert claimed.record is not None and claimed.record.holder_agent_id == WORKER1_AGENT_ID
 
-        # After 30s host liveness TTL expires (and even at day 4 before custody_window ends),
-        # holder remains WORKER1_AGENT_ID; a rival worker's task.result is refused (A5).
-        non_holder_result = repo.record_task_result_copy(
-            team_id=TEAM,
-            task_id="task_cutoff_7d",
-            sender_agent_id="worker_impostor_99",
-            sender_is_team_services=False,
-            outcome_state="completed",
-            outcome_custody_token=1,
-            now=t0 + timedelta(seconds=60),
-        )
-        assert non_holder_result.applied is False
-        current = repo.get(TEAM, "task_cutoff_7d")
-        assert current is not None and current.holder_agent_id == WORKER1_AGENT_ID
+            w1_trust = trust_env["make_store"]("w1")
+            ts_trust = trust_env["make_store"]("ts")
+            stack.enter_context(
+                use_process_verifier(
+                    AuthorityTokenVerifier(trust=lambda: ts_trust.store, people=access_repo)
+                )
+            )
+
+            # Write a REAL signed UA1_HOSTS liveness record for worker1's host at t0 (expires at t0 + 30s).
+            await _write_live_host_record(
+                nc=worker_conn.nc,
+                identity=trust_env["worker1_id"],
+                trust=w1_trust,
+                issued_at=t0,
+                started_at=t0,
+            )
+
+            ts_live = LiveHost(services_conn.nc, trust_env["ts_id"], ts_trust, clock=clock)
+            inbox, custody_svc, _custody_ops, repo, _ts_records = _start_step7b_team_services(
+                tmp_path=tmp_path,
+                services_nc=services_conn.nc,
+                ts_live=ts_live,
+                ts_id=trust_env["ts_id"],
+                ts_trust=ts_trust,
+                storage=storage,
+                clock=clock,
+            )
+            await _run_in_stack(stack, inbox.run)
+
+            def _claim_task(task_id: str) -> None:
+                repo.record_task_request_copy(
+                    NewTaskCustodyRequest(
+                        team_id=TEAM,
+                        task_id=task_id,
+                        root_task_id=f"root_{task_id}",
+                        parent_task_id=f"root_{task_id}",
+                        request_id=f"req_{task_id}",
+                        task_number=1,
+                        origin="delegation",
+                        requester_id=LEAD_AGENT_ID,
+                        requester_target="agent",
+                        target_kind="pool",
+                        target_id=POOL_TYPE,
+                        dispatch_message_id=f"msg_{task_id}",
+                        authority_token=None,
+                        person_ref=ALICE_REF,
+                        schedule_id=None,
+                        objective_id=None,
+                        copy_expires_at=day7 + timedelta(hours=1),
+                        now=t0,
+                    )
+                )
+                claimed = repo.process_claim(
+                    team_id=TEAM,
+                    task_id=task_id,
+                    claimant_agent_id=WORKER1_AGENT_ID,
+                    claimant_runtime_id=trust_env["worker1_id"].runtime,
+                    claimant_agent_type=POOL_TYPE,
+                    claimant_roles=frozenset({"worker"}),
+                    claimant_agent_types=frozenset({POOL_TYPE}),
+                    claimant_session_role="worker",
+                    custody_window=intermittent_window,
+                    now=t0,
+                )
+                assert claimed.decision == "confirmed"
+                assert claimed.record is not None
+                assert claimed.record.holder_agent_id == WORKER1_AGENT_ID
+                assert claimed.record.custody_token == 1
+
+            _claim_task("task_cutoff_keep_7d")
+            _claim_task("task_cutoff_stopped_7d")
+
+            # Advance real clock past the 30s UA1_HOSTS TTL (+60s) and run the real sweeper:
+            # an expired host record moves NO agent and leaves both custody tokens unchanged.
+            clock.advance(60.0)
+            closed_after_host_ttl = await custody_svc.sweep_dead_holder_stop_requested(now=clock.now)
+            assert closed_after_host_ttl == []
+            keep_row = repo.get(TEAM, "task_cutoff_keep_7d")
+            assert keep_row is not None and keep_row.holder_agent_id == WORKER1_AGENT_ID and keep_row.custody_token == 1
+
+            # Request stop on task_cutoff_stopped_7d; at day 4 (custody window still open),
+            # sweeping does NOT forcibly move or close it while its 5-day window holds.
+            repo.record_task_stop_copy(
+                team_id=TEAM,
+                task_id="task_cutoff_stopped_7d",
+                sender_agent_id=LEAD_AGENT_ID,
+                sender_is_team_services=False,
+                sender_is_lead=True,
+                now=clock.now,
+            )
+            clock.advance((day4 - clock.now).total_seconds())
+            closed_day4 = await custody_svc.sweep_dead_holder_stop_requested(now=clock.now)
+            assert closed_day4 == []
+            stopped_day4 = repo.get(TEAM, "task_cutoff_stopped_7d")
+            assert stopped_day4 is not None and stopped_day4.holder_agent_id == WORKER1_AGENT_ID
+
+            # Rival worker's task.result while WORKER1_AGENT_ID still holds custody is refused (A5).
+            non_holder_result = repo.record_task_result_copy(
+                team_id=TEAM,
+                task_id="task_cutoff_keep_7d",
+                sender_agent_id="worker_impostor_99",
+                sender_is_team_services=False,
+                outcome_state="completed",
+                outcome_custody_token=1,
+                now=clock.now,
+            )
+            assert non_holder_result.applied is False
+
+            # Advance real clock to day 7 (past the 5-day custody window):
+            # - task_cutoff_stopped_7d IS now swept & closed cleanly (proving the real sweeper enforces ends_at);
+            # - task_cutoff_keep_7d (never stopped) STILL stays with WORKER1_AGENT_ID (never moved automatically).
+            clock.advance((day7 - clock.now).total_seconds())
+            closed_day7 = await custody_svc.sweep_dead_holder_stop_requested(now=clock.now)
+            assert [row.task_id for row in closed_day7] == ["task_cutoff_stopped_7d"]
+            keep_day7 = repo.get(TEAM, "task_cutoff_keep_7d")
+            assert keep_day7 is not None and keep_day7.holder_agent_id == WORKER1_AGENT_ID and keep_day7.custody_token == 1
 
 
 # ---------------------------------------------------------------------------
